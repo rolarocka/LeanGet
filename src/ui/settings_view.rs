@@ -27,6 +27,7 @@ const REGISTRATION_STATUS_TTL: Duration = Duration::from_secs(2);
 pub struct SettingsView {
     shared: Arc<SharedAppContext>,
     focus_handle: gpui::FocusHandle,
+    back_handle: gpui::FocusHandle,
     ext_id_input: Entity<TextInput>,
     custom_accent_input: Entity<TextInput>,
     custom_bg_input: Entity<TextInput>,
@@ -144,6 +145,7 @@ impl SettingsView {
         Self {
             shared,
             focus_handle: cx.focus_handle(),
+            back_handle: cx.focus_handle().tab_stop(true),
             ext_id_input,
             custom_accent_input,
             custom_bg_input,
@@ -455,7 +457,7 @@ impl SettingsView {
         &mut self,
         theme: ThemeTokens,
         on_back: impl Fn(&mut Window, &mut gpui::App) + 'static,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let cfg = self.shared.config_snapshot();
@@ -484,7 +486,13 @@ impl SettingsView {
             .text_color(theme.text_primary)
             .key_context("LeanGetSettings")
             .track_focus(&self.focus_handle)
-            .tab_stop(true)
+            .tab_stop(false)
+            .on_action(cx.listener(
+                |_, _: &crate::ui::main_view::FocusNext, window, _| window.focus_next(),
+            ))
+            .on_action(cx.listener(
+                |_, _: &crate::ui::main_view::FocusPrev, window, _| window.focus_prev(),
+            ))
             .on_action({
                 let on_back = std::rc::Rc::clone(&on_back);
                 move |_: &SettingsBack, window: &mut Window, cx: &mut gpui::App| {
@@ -538,6 +546,11 @@ impl SettingsView {
                             .border_color(theme.control_border)
                             .text_size(px(13.0))
                             .cursor_pointer()
+                            .track_focus(&self.back_handle)
+                            .tab_stop(true)
+                            .when(self.back_handle.is_focused(window), |el| {
+                                el.border_color(theme.text_primary)
+                            })
                             .hover(|s| s.bg(theme.surface_hover))
                             .active(|s| s.bg(theme.surface_hover).border_color(theme.accent))
                             .on_click({

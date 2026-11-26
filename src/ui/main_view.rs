@@ -26,7 +26,7 @@ use crate::ui::{
     hwnd_from_window, tnum,
 };
 
-actions!(leanget_main, [MainPaste, FocusSearch, CloseOverlay]);
+actions!(leanget_main, [MainPaste, FocusSearch, CloseOverlay, FocusNext, FocusPrev]);
 
 const SPARKLINE_SAMPLES: usize = 24;
 /// Clipboard is polled on a timer instead of on every render (~20 Hz).
@@ -165,6 +165,10 @@ pub fn bind_main_keys(cx: &mut App) {
         KeyBinding::new("ctrl-f", FocusSearch, Some("LeanGetMain")),
         KeyBinding::new("escape", CloseOverlay, Some("LeanGetMain")),
         KeyBinding::new("escape", SettingsBack, Some("LeanGetSettings")),
+        KeyBinding::new("tab", FocusNext, Some("LeanGetMain")),
+        KeyBinding::new("shift-tab", FocusPrev, Some("LeanGetMain")),
+        KeyBinding::new("tab", FocusNext, Some("LeanGetSettings")),
+        KeyBinding::new("shift-tab", FocusPrev, Some("LeanGetSettings")),
     ]);
 }
 
@@ -237,6 +241,8 @@ pub struct MainView {
     duplicate_prompt: Option<(DownloadItem, String)>,
     seen_completed: HashSet<DownloadId>,
     power_countdown: Option<(AfterCompletionAction, u8)>,
+    /// Stable focus handles for toolbar/footer/row controls (tab navigation).
+    focus_handles: HashMap<SharedString, FocusHandle>,
 }
 
 impl MainView {
@@ -440,6 +446,7 @@ impl MainView {
             duplicate_prompt: None,
             seen_completed,
             power_countdown: None,
+            focus_handles: HashMap::new(),
         };
         if this.shared.power_countdown().is_some() {
             this.start_power_display(cx);
@@ -591,8 +598,21 @@ impl MainView {
         }
     }
 
-    fn sync_taskbar_progress(&mut self, window: &Window) {
-        let Some(hwnd) = hwnd_from_window(window) else {
+    fn control_handle(
+        &mut self,
+        id: impl Into<SharedString>,
+        cx: &mut Context<Self>,
+    ) -> FocusHandle {
+        let key = id.into();
+        if let Some(handle) = self.focus_handles.get(&key) {
+            return handle.clone();
+        }
+        let handle = cx.focus_handle().tab_stop(true);
+        self.focus_handles.insert(key, handle.clone());
+        handle
+    }
+
+    fn sync_taskbar_progress(&mut self, window: &Window) {        let Some(hwnd) = hwnd_from_window(window) else {
             return;
         };
 
@@ -729,6 +749,83 @@ impl MainView {
         cx.notify();
     }
 
+    fn on_focus_next(&mut self, _: &FocusNext, window: &mut Window, _: &mut Context<Self>) {
+        window.focus_next();
+    }
+
+    fn on_focus_prev(&mut self, _: &FocusPrev, window: &mut Window, _: &mut Context<Self>) {
+        window.focus_prev();
+    }
+
+    fn toggle_after_hook(&mut self, cx: &mut Context<Self>) {
+        let next = match self.shared.after_completion_action() {
+            AfterCompletionAction::None => AfterCompletionAction::OpenFolder,
+            AfterCompletionAction::OpenFolder => AfterCompletionAction::Sleep,
+            AfterCompletionAction::Sleep => AfterCompletionAction::Shutdown,
+            AfterCompletionAction::Shutdown => AfterCompletionAction::None,
+        };
+        // Changing the hook cancels any countdown armed for the old one.
+        self.shared.cancel_power_countdown();
+        self.power_countdown = None;
+        self.shared.set_after_completion_action(next);
+        cx.notify();
+    }
+
+    fn toggle_focus_mode(&mut self, cx: &mut Context<Self>) {
+        self.shared.toggle_focus_mode();
+        self.show_speed_menu = false;
+        self.speed_input_error = None;
+        cx.notify();
+    }
+
+    fn toggle_speed_menu(&mut self, cx: &mut Context<Self>) {
+        self.show_speed_menu = !self.show_speed_menu;
+        self.speed_input_error = None;
+        cx.notify();
+    }
+
+    fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_settings = true;
+        let handle = self.settings_view.read(cx).panel_focus();
+        window.focus(&handle);
+        cx.notify();
+    }
+
+    fn run_empty_action(&mut self, cx: &mut Context<Self>) {
+        if self.snapshot.items.is_empty() {
+            if let Some(text) = cx.read_from_clipboard().and_then(|i| i.text()) {
+                let _ = self.add_urls_from_text(&text, cx);
+            }
+        } else {
+            self.status_filter = StatusFilter::All;
+            self.search_input
+                .update(cx, |input, cx| input.set_text(String::new(), cx));
+            cx.notify();
+        }
+    }
+
+    fn update_row_url(&mut self, id: DownloadId, cx: &mut Context<Self>) {
+        let raw = self.url_input.read(cx).text().trim().to_string();
+        if raw.is_empty() {
+            self.status_error = Some(
+                "Paste the new URL in the bar above, then click Update URL.".to_string(),
+            );
+            cx.notify();
+            return;
+        }
+        match self.shared.engine.update_url(id, raw) {
+            Ok(()) => {
+                self.url_input
+                    .update(cx, |input, cx| input.set_text(String::new(), cx));
+                self.status_error = None;
+            }
+            Err(err) => {
+                self.status_error = Some(err.to_string());
+            }
+        }
+        cx.notify();
+    }
+
     fn on_drop_paths(&mut self, paths: &ExternalPaths, _: &mut Window, cx: &mut Context<Self>) {
         for url in extract_urls_from_external_paths(paths.paths()) {
             let _ = self.add_urls_from_text(&url, cx);
@@ -743,12 +840,14 @@ impl MainView {
     }
 
     fn render_download_row(
-        shared: &Arc<SharedAppContext>,
+        &mut self,
         item: &DownloadItem,
         view: RowView<'_>,
         theme: ThemeTokens,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
+        let shared = Arc::clone(&self.shared);
         let RowView {
             shown_speed_bps,
             show_segments,
@@ -756,6 +855,16 @@ impl MainView {
             delete_armed,
         } = view;
         let id = item.id;
+        let open_handle = self.control_handle(format!("open-{}", id.0), cx);
+        let sha_handle = self.control_handle(format!("sha-{}", id.0), cx);
+        let copy_handle = self.control_handle(format!("cpy-{}", id.0), cx);
+        let reveal_handle = self.control_handle(format!("rev-{}", id.0), cx);
+        let next_handle = self.control_handle(format!("next-{}", id.0), cx);
+        let now_handle = self.control_handle(format!("now-{}", id.0), cx);
+        let reauth_handle = self.control_handle(format!("reauth-{}", id.0), cx);
+        let url_handle = self.control_handle(format!("url-{}", id.0), cx);
+        let toggle_handle = self.control_handle(format!("tog-{}", id.0), cx);
+        let delete_handle = self.control_handle(format!("del-{}", id.0), cx);
         let progress = item.progress_fraction().unwrap_or(0.0);
         let pct_width = (progress * 100.0).clamp(0.0, 100.0);
 
@@ -900,9 +1009,12 @@ impl MainView {
                             .gap_1p5()
                             .when(is_completed, |el| {
                                 let open_path = target_path.clone();
+                                let open_path_key = target_path.clone();
                                 let reveal_path = target_path.clone();
+                                let reveal_path_key = target_path.clone();
                                 let hash_path = target_path.clone();
-                                el.child(
+                                let hash_path_key = target_path.clone();
+                                el.child(focus_button(
                                     row_button(
                                         theme,
                                         SharedString::from(format!("open-{}", id.0)),
@@ -912,8 +1024,15 @@ impl MainView {
                                     .on_click(move |_, _, _| {
                                         let _ = win32_shell::open_file(&open_path);
                                     }),
-                                )
-                                .child(
+                                    &open_handle,
+                                    open_handle.is_focused(window),
+                                    theme,
+                                    cx,
+                                    move |_, _| {
+                                        let _ = win32_shell::open_file(&open_path_key);
+                                    },
+                                ))
+                                .child(focus_button(
                                     row_button(
                                         theme,
                                         SharedString::from(format!("sha-{}", id.0)),
@@ -923,9 +1042,14 @@ impl MainView {
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.verify_sha256(id, hash_path.clone(), cx);
                                     })),
-                                )
+                                    &sha_handle,
+                                    sha_handle.is_focused(window),
+                                    theme,
+                                    cx,
+                                    move |this, cx| this.verify_sha256(id, hash_path_key.clone(), cx),
+                                ))
                                 .when(show_copy_hash, |el| {
-                                    el.child(
+                                    el.child(focus_button(
                                         row_button(
                                             theme,
                                             SharedString::from(format!("cpy-{}", id.0)),
@@ -934,9 +1058,14 @@ impl MainView {
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.copy_hash(id, cx);
                                         })),
-                                    )
+                                        &copy_handle,
+                                        copy_handle.is_focused(window),
+                                        theme,
+                                        cx,
+                                        move |this, cx| this.copy_hash(id, cx),
+                                    ))
                                 })
-                                .child(
+                                .child(focus_button(
                                     row_button(
                                         theme,
                                         SharedString::from(format!("rev-{}", id.0)),
@@ -945,15 +1074,26 @@ impl MainView {
                                     .on_click(move |_, _, _| {
                                         let _ = win32_shell::reveal_in_explorer(&reveal_path);
                                     }),
-                                )
+                                    &reveal_handle,
+                                    reveal_handle.is_focused(window),
+                                    theme,
+                                    cx,
+                                    move |_, _| {
+                                        let _ =
+                                            win32_shell::reveal_in_explorer(&reveal_path_key);
+                                    },
+                                ))
                             })
                             .when(!is_completed, |el| {
-                                let shared_start = Arc::clone(shared);
-                                let shared_pause = Arc::clone(shared);
+                                let shared_start = Arc::clone(&shared);
+                                let shared_pause = Arc::clone(&shared);
+                                let shared_pause_key = Arc::clone(&shared);
                                 el.when(is_queued, |el| {
                                     let shared_next = Arc::clone(&shared_start);
+                                    let shared_next_key = Arc::clone(&shared_start);
                                     let shared_now = Arc::clone(&shared_start);
-                                    el.child(
+                                    let shared_now_key = Arc::clone(&shared_start);
+                                    el.child(focus_button(
                                         row_button(
                                             theme,
                                             SharedString::from(format!("next-{}", id.0)),
@@ -962,8 +1102,15 @@ impl MainView {
                                         .on_click(move |_, _, _| {
                                             shared_next.engine.download_next(id);
                                         }),
-                                    )
-                                    .child(
+                                        &next_handle,
+                                        next_handle.is_focused(window),
+                                        theme,
+                                        cx,
+                                        move |_, _| {
+                                            shared_next_key.engine.download_next(id);
+                                        },
+                                    ))
+                                    .child(focus_button(
                                         row_button(
                                             theme,
                                             SharedString::from(format!("now-{}", id.0)),
@@ -973,11 +1120,19 @@ impl MainView {
                                         .on_click(move |_, _, _| {
                                             shared_now.engine.start_now(id);
                                         }),
-                                    )
+                                        &now_handle,
+                                        now_handle.is_focused(window),
+                                        theme,
+                                        cx,
+                                        move |_, _| {
+                                            shared_now_key.engine.start_now(id);
+                                        },
+                                    ))
                                 })
                                 .when(is_auth_failure, |el| {
                                     let browser_url = reauth_target.clone();
-                                    el.child(
+                                    let browser_url_key = reauth_target.clone();
+                                    el.child(focus_button(
                                         row_button(
                                             theme,
                                             SharedString::from(format!("reauth-{}", id.0)),
@@ -987,64 +1142,73 @@ impl MainView {
                                         .on_click(move |_, _, _| {
                                             let _ = win32_shell::open_url_in_browser(&browser_url);
                                         }),
-                                    )
+                                        &reauth_handle,
+                                        reauth_handle.is_focused(window),
+                                        theme,
+                                        cx,
+                                        move |_, _| {
+                                            let _ = win32_shell::open_url_in_browser(&browser_url_key);
+                                        },
+                                    ))
                                 })
                                 .when(!is_running && !is_queued, |el| {
-                                    el.child(
+                                    el.child(focus_button(
                                         row_button(
                                             theme,
                                             SharedString::from(format!("url-{}", id.0)),
                                             "Update URL",
                                         )
                                         .on_click(cx.listener(move |this, _, _, cx| {
-                                            let raw =
-                                                this.url_input.read(cx).text().trim().to_string();
-                                            if raw.is_empty() {
-                                                this.status_error = Some(
-                                                    "Paste the new URL in the bar above, then click Update URL."
-                                                        .to_string(),
-                                                );
-                                                cx.notify();
-                                                return;
-                                            }
-                                            match this.shared.engine.update_url(id, raw) {
-                                                Ok(()) => {
-                                                    this.url_input.update(cx, |input, cx| {
-                                                        input.set_text(String::new(), cx);
-                                                    });
-                                                    this.status_error = None;
-                                                }
-                                                Err(err) => {
-                                                    this.status_error = Some(err.to_string());
-                                                }
-                                            }
-                                            cx.notify();
+                                            this.update_row_url(id, cx);
                                         })),
-                                    )
+                                        &url_handle,
+                                        url_handle.is_focused(window),
+                                        theme,
+                                        cx,
+                                        move |this, cx| this.update_row_url(id, cx),
+                                    ))
                                 })
-                                .child({
-                                    let label = if is_running || is_queued {
-                                        "Pause"
-                                    } else {
-                                        "Resume"
-                                    };
+                                .child(focus_button(
+                                    {
+                                        let label = if is_running || is_queued {
+                                            "Pause"
+                                        } else {
+                                            "Resume"
+                                        };
+                                        row_button(
+                                            theme,
+                                            SharedString::from(format!("tog-{}", id.0)),
+                                            label,
+                                        )
+                                        .on_click(move |_, _, _| {
+                                            if is_running || is_queued {
+                                                shared_pause.engine.pause(id);
+                                            } else {
+                                                shared_pause.engine.start_now(id);
+                                            }
+                                        })
+                                    },
+                                    &toggle_handle,
+                                    toggle_handle.is_focused(window),
+                                    theme,
+                                    cx,
+                                    move |_, _| {
+                                        if is_running || is_queued {
+                                            shared_pause_key.engine.pause(id);
+                                        } else {
+                                            shared_pause_key.engine.start_now(id);
+                                        }
+                                    },
+                                ))
+                            })
+                            .child(focus_button(
+                                {
+                                    let label = if delete_armed { "Confirm delete" } else { "×" };
                                     row_button(
                                         theme,
-                                        SharedString::from(format!("tog-{}", id.0)),
+                                        SharedString::from(format!("del-{}", id.0)),
                                         label,
                                     )
-                                    .on_click(move |_, _, _| {
-                                        if is_running || is_queued {
-                                            shared_pause.engine.pause(id);
-                                        } else {
-                                            shared_pause.engine.start_now(id);
-                                        }
-                                    })
-                                })
-                            })
-                            .child({
-                                let label = if delete_armed { "Confirm delete" } else { "×" };
-                                row_button(theme, SharedString::from(format!("del-{}", id.0)), label)
                                     .when(delete_armed, |el| {
                                         el.text_color(theme.danger).border_color(theme.danger)
                                     })
@@ -1061,7 +1225,13 @@ impl MainView {
                                             cx.notify();
                                         }
                                     }))
-                            }),
+                                },
+                                &delete_handle,
+                                delete_handle.is_focused(window),
+                                theme,
+                                cx,
+                                move |this, cx| this.on_delete_click(id, is_completed, false, cx),
+                            )),
                     ),
             )
             .child(progress_bar)
@@ -1120,6 +1290,26 @@ impl Render for MainView {
                 .into_any_element();
         }
 
+        let add_handle = self.control_handle("add-url-btn", cx);
+        let filter_handles: Vec<FocusHandle> = ["All", "Active", "Paused", "Done", "Failed"]
+            .iter()
+            .map(|label| self.control_handle(format!("flt-{label}"), cx))
+            .collect();
+        let retry_handle = self.control_handle("retry-failed", cx);
+        let clear_handle = self.control_handle("clear-completed", cx);
+        let after_handle = self.control_handle("after-hook-btn", cx);
+        let focus_handle = self.control_handle("focus-mode-btn", cx);
+        let speed_handle = self.control_handle("speed-pill", cx);
+        let mini_handle = self.control_handle("mini-btn", cx);
+        let settings_handle = self.control_handle("settings-btn", cx);
+        let paste_handle = self.control_handle("empty-paste", cx);
+        let clear_filter_handle = self.control_handle("empty-clear", cx);
+        let pill_handles: Vec<FocusHandle> =
+            [0u64, 2 * 1024 * 1024, 5 * 1024 * 1024, 10 * 1024 * 1024]
+                .iter()
+                .map(|bps| self.control_handle(format!("pill-{bps}"), cx))
+                .collect();
+
         let search_query = self.search_input.read(cx).text().trim().to_ascii_lowercase();
         let has_failed = self
             .snapshot
@@ -1142,7 +1332,7 @@ impl Render for MainView {
             "download-rows",
             list_items.len(),
             cx.processor(
-                move |this, range: std::ops::Range<usize>, _window, cx| {
+                move |this, range: std::ops::Range<usize>, window, cx| {
                     let this_cfg = this.shared.config_snapshot();
                     let row_theme = ThemeTokens::from_config(&this_cfg);
                     range
@@ -1156,8 +1346,7 @@ impl Render for MainView {
                                 div()
                                     .w_full()
                                     .pb_2()
-                                    .child(Self::render_download_row(
-                                        &this.shared,
+                                    .child(this.render_download_row(
                                         item,
                                         RowView {
                                             shown_speed_bps: this.speed_display.row(item.id),
@@ -1166,6 +1355,7 @@ impl Render for MainView {
                                             delete_armed,
                                         },
                                         row_theme,
+                                        window,
                                         cx,
                                     ))
                                     .into_any_element(),
@@ -1230,6 +1420,8 @@ impl Render for MainView {
             .on_action(cx.listener(Self::on_main_paste))
             .on_action(cx.listener(Self::on_focus_search))
             .on_action(cx.listener(Self::on_close_overlay))
+            .on_action(cx.listener(Self::on_focus_next))
+            .on_action(cx.listener(Self::on_focus_prev))
             .on_drop::<ExternalPaths>(cx.listener(Self::on_drop_paths))
             .child(
                 // Top intake bar
@@ -1261,9 +1453,24 @@ impl Render for MainView {
                                     .text_size(px(13.0))
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(theme.on_accent)
+                                    .border_1()
+                                    .border_color(if add_handle.is_focused(window) {
+                                        theme.on_accent
+                                    } else {
+                                        theme.accent
+                                    })
                                     .cursor_pointer()
+                                    .track_focus(&add_handle)
+                                    .tab_stop(true)
                                     .hover(|s| s.bg(theme.accent_hover))
                                     .active(|s| s.bg(theme.accent_hover))
+                                    .on_key_down(cx.listener(
+                                        |this, ev: &gpui::KeyDownEvent, _, cx| {
+                                            if is_activation_key(ev) {
+                                                this.submit_url_bar(cx);
+                                            }
+                                        },
+                                    ))
                                     .on_click(cx.listener(|this, _, _, cx| this.submit_url_bar(cx)))
                                     .child("Download"),
                             ),
@@ -1284,8 +1491,12 @@ impl Render for MainView {
                                 .gap_2()
                                 .child(
                                     div().flex().items_center().gap_1().children(
-                                        filter_chips.into_iter().map(|(label, filter)| {
+                                        filter_chips.into_iter().enumerate().map(
+                                            |(ix, (label, filter))| {
                                             let active = self.status_filter == filter;
+                                            let chip_handle = &filter_handles[ix];
+                                            let chip_focused = chip_handle.is_focused(window);
+                                            let chip_handle = chip_handle.clone();
                                             div()
                                                 .id(SharedString::from(format!("flt-{label}")))
                                                 .px_2()
@@ -1293,6 +1504,8 @@ impl Render for MainView {
                                                 .rounded_sm()
                                                 .text_size(px(13.0))
                                                 .cursor_pointer()
+                                                .track_focus(&chip_handle)
+                                                .tab_stop(true)
                                                 .bg(if active {
                                                     theme.accent
                                                 } else {
@@ -1304,7 +1517,13 @@ impl Render for MainView {
                                                     theme.text_muted
                                                 })
                                                 .border_1()
-                                                .border_color(if active {
+                                                .border_color(if chip_focused {
+                                                    if active {
+                                                        theme.on_accent
+                                                    } else {
+                                                        theme.text_primary
+                                                    }
+                                                } else if active {
                                                     theme.accent
                                                 } else {
                                                     theme.control_border
@@ -1313,6 +1532,14 @@ impl Render for MainView {
                                                     el.hover(|s| s.bg(theme.surface_hover))
                                                 })
                                                 .active(|s| s.border_color(theme.accent))
+                                                .on_key_down(cx.listener(
+                                                    move |this, ev: &gpui::KeyDownEvent, _, cx| {
+                                                        if is_activation_key(ev) {
+                                                            this.status_filter = filter;
+                                                            cx.notify();
+                                                        }
+                                                    },
+                                                ))
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     this.status_filter = filter;
                                                     cx.notify();
@@ -1339,8 +1566,21 @@ impl Render for MainView {
                                                             "Retry failed",
                                                         )
                                                         .bg(theme.surface)
-                                                        .border_color(theme.control_border)
+                                                        .border_color(if retry_handle.is_focused(window) {
+                                                            theme.text_primary
+                                                        } else {
+                                                            theme.control_border
+                                                        })
                                                         .text_color(theme.warning)
+                                                        .track_focus(&retry_handle)
+                                                        .tab_stop(true)
+                                                        .on_key_down(cx.listener(
+                                                            |this, ev: &gpui::KeyDownEvent, _, _| {
+                                                                if is_activation_key(ev) {
+                                                                    this.shared.engine.retry_failed();
+                                                                }
+                                                            },
+                                                        ))
                                                         .on_click(cx.listener(|this, _, _, _| {
                                                             this.shared.engine.retry_failed();
                                                         })),
@@ -1354,7 +1594,20 @@ impl Render for MainView {
                                                             "Clear completed",
                                                         )
                                                         .bg(theme.surface)
-                                                        .border_color(theme.control_border)
+                                                        .border_color(if clear_handle.is_focused(window) {
+                                                            theme.text_primary
+                                                        } else {
+                                                            theme.control_border
+                                                        })
+                                                        .track_focus(&clear_handle)
+                                                        .tab_stop(true)
+                                                        .on_key_down(cx.listener(
+                                                            |this, ev: &gpui::KeyDownEvent, _, _| {
+                                                                if is_activation_key(ev) {
+                                                                    this.shared.engine.clear_completed();
+                                                                }
+                                                            },
+                                                        ))
                                                         .on_click(cx.listener(|this, _, _, _| {
                                                             this.shared.engine.clear_completed();
                                                         })),
@@ -1567,27 +1820,29 @@ impl Render for MainView {
                                             .text_color(theme.text_muted)
                                             .child(empty_msg),
                                     )
-                                    .child(
-                                        row_button(theme, action_id, action_label).on_click(
-                                            cx.listener(move |this, _, _, cx| {
-                                                if this.snapshot.items.is_empty() {
-                                                    if let Some(text) = cx
-                                                        .read_from_clipboard()
-                                                        .and_then(|i| i.text())
-                                                    {
-                                                        let _ =
-                                                            this.add_urls_from_text(&text, cx);
+                                    .child({
+                                        let empty_handle = if list_empty {
+                                            paste_handle.clone()
+                                        } else {
+                                            clear_filter_handle.clone()
+                                        };
+                                        row_button(theme, action_id, action_label)
+                                            .when(empty_handle.is_focused(window), |el| {
+                                                el.border_color(theme.text_primary)
+                                            })
+                                            .track_focus(&empty_handle)
+                                            .tab_stop(true)
+                                            .on_key_down(cx.listener(
+                                                |this, ev: &gpui::KeyDownEvent, _, cx| {
+                                                    if is_activation_key(ev) {
+                                                        this.run_empty_action(cx);
                                                     }
-                                                } else {
-                                                    this.status_filter = StatusFilter::All;
-                                                    this.search_input.update(cx, |input, cx| {
-                                                        input.set_text(String::new(), cx);
-                                                    });
-                                                    cx.notify();
-                                                }
-                                            }),
-                                        ),
-                                    ),
+                                                },
+                                            ))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.run_empty_action(cx);
+                                            }))
+                                    }),
                             )
                     })
                     .when(has_rows, |el| el.child(download_list)),
@@ -1610,8 +1865,21 @@ impl Render for MainView {
                             ("10 MB/s", 10 * 1024 * 1024),
                         ]
                         .into_iter()
-                        .map(|(label, bps)| {
+                        .enumerate()
+                        .map(|(ix, (label, bps))| {
+                            let pill_handle = pill_handles[ix].clone();
+                            let pill_focused = pill_handle.is_focused(window);
                             row_button(theme, SharedString::from(format!("pill-{bps}")), label)
+                                .when(pill_focused, |el| el.border_color(theme.text_primary))
+                                .track_focus(&pill_handle)
+                                .tab_stop(true)
+                                .on_key_down(cx.listener(
+                                    move |this, ev: &gpui::KeyDownEvent, _, cx| {
+                                        if is_activation_key(ev) {
+                                            this.apply_speed_limit(bps, cx);
+                                        }
+                                    },
+                                ))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.apply_speed_limit(bps, cx);
                                 }))
@@ -1679,19 +1947,19 @@ impl Render for MainView {
                                     .when(after != AfterCompletionAction::None, |el| {
                                         el.text_color(theme.accent_text).border_color(theme.accent)
                                     })
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        let next = match this.shared.after_completion_action() {
-                                            AfterCompletionAction::None => AfterCompletionAction::OpenFolder,
-                                            AfterCompletionAction::OpenFolder => AfterCompletionAction::Sleep,
-                                            AfterCompletionAction::Sleep => AfterCompletionAction::Shutdown,
-                                            AfterCompletionAction::Shutdown => AfterCompletionAction::None,
-                                        };
-                                        // Changing the hook cancels any countdown armed for the old one.
-                                        this.shared.cancel_power_countdown();
-                                        this.power_countdown = None;
-                                        this.shared.set_after_completion_action(next);
-                                        cx.notify();
-                                    }))
+                                    .when(after_handle.is_focused(window), |el| {
+                                        el.border_color(theme.text_primary)
+                                    })
+                                    .track_focus(&after_handle)
+                                    .tab_stop(true)
+                                    .on_key_down(cx.listener(
+                                        |this, ev: &gpui::KeyDownEvent, _, cx| {
+                                            if is_activation_key(ev) {
+                                                this.toggle_after_hook(cx);
+                                            }
+                                        },
+                                    ))
+                                    .on_click(cx.listener(|this, _, _, cx| this.toggle_after_hook(cx)))
                             })
                             .child(
                                 row_button(theme, "focus-mode-btn", "Focus 2M")
@@ -1700,39 +1968,79 @@ impl Render for MainView {
                                             .border_color(theme.accent)
                                             .text_color(theme.on_accent)
                                     })
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.shared.toggle_focus_mode();
-                                        this.show_speed_menu = false;
-                                        this.speed_input_error = None;
-                                        cx.notify();
-                                    })),
+                                    .when(focus_handle.is_focused(window), |el| {
+                                        el.border_color(if focus_active {
+                                            theme.on_accent
+                                        } else {
+                                            theme.text_primary
+                                        })
+                                    })
+                                    .track_focus(&focus_handle)
+                                    .tab_stop(true)
+                                    .on_key_down(cx.listener(
+                                        |this, ev: &gpui::KeyDownEvent, _, cx| {
+                                            if is_activation_key(ev) {
+                                                this.toggle_focus_mode(cx);
+                                            }
+                                        },
+                                    ))
+                                    .on_click(cx.listener(|this, _, _, cx| this.toggle_focus_mode(cx))),
                             )
                             .child(
                                 tnum(
                                     row_button(theme, "speed-pill", SharedString::from(speed_label))
+                                        .when(speed_handle.is_focused(window), |el| {
+                                            el.border_color(theme.text_primary)
+                                        })
+                                        .track_focus(&speed_handle)
+                                        .tab_stop(true)
+                                        .on_key_down(cx.listener(
+                                            |this, ev: &gpui::KeyDownEvent, _, cx| {
+                                                if is_activation_key(ev) {
+                                                    this.toggle_speed_menu(cx);
+                                                }
+                                            },
+                                        ))
                                         .on_click(cx.listener(|this, _, _, cx| {
-                                            this.show_speed_menu = !this.show_speed_menu;
-                                            this.speed_input_error = None;
-                                            cx.notify();
+                                            this.toggle_speed_menu(cx);
                                         })),
                                 ),
                             )
                             .child(
-                                row_button(theme, "mini-btn", "Mini View").on_click(cx.listener(
-                                    |this, _, _, _| {
+                                row_button(theme, "mini-btn", "Mini View")
+                                    .when(mini_handle.is_focused(window), |el| {
+                                        el.border_color(theme.text_primary)
+                                    })
+                                    .track_focus(&mini_handle)
+                                    .tab_stop(true)
+                                    .on_key_down(cx.listener(
+                                        |this, ev: &gpui::KeyDownEvent, _, _| {
+                                            if is_activation_key(ev) {
+                                                this.shared.request_mode(AppMode::Mini);
+                                            }
+                                        },
+                                    ))
+                                    .on_click(cx.listener(|this, _, _, _| {
                                         this.shared.request_mode(AppMode::Mini);
-                                    },
-                                )),
+                                    })),
                             )
                             .child(
-                                row_button(theme, "settings-btn", "Settings").on_click(cx.listener(
-                                    |this, _, window, cx| {
-                                        this.show_settings = true;
-                                        let handle = this.settings_view.read(cx).panel_focus();
-                                        window.focus(&handle);
-                                        cx.notify();
-                                    },
-                                )),
+                                row_button(theme, "settings-btn", "Settings")
+                                    .when(settings_handle.is_focused(window), |el| {
+                                        el.border_color(theme.text_primary)
+                                    })
+                                    .track_focus(&settings_handle)
+                                    .tab_stop(true)
+                                    .on_key_down(cx.listener(
+                                        |this, ev: &gpui::KeyDownEvent, window, cx| {
+                                            if is_activation_key(ev) {
+                                                this.open_settings(window, cx);
+                                            }
+                                        },
+                                    ))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_settings(window, cx);
+                                    })),
                             ),
                     ),
             )
@@ -1759,6 +2067,30 @@ fn row_button(
         .hover(|s| s.bg(theme.surface_hover))
         .active(|s| s.bg(theme.surface_hover).border_color(theme.accent))
         .child(label.into())
+}
+
+/// Enter or Space activates a focused button.
+fn is_activation_key(ev: &gpui::KeyDownEvent) -> bool {
+    matches!(ev.keystroke.key.as_str(), "enter" | "space")
+}
+
+/// Adds a stable focus handle, a visible ring and Enter/Space activation to a row button.
+fn focus_button(
+    el: gpui::Stateful<gpui::Div>,
+    handle: &FocusHandle,
+    focused: bool,
+    theme: ThemeTokens,
+    cx: &Context<MainView>,
+    activate: impl Fn(&mut MainView, &mut Context<MainView>) + 'static,
+) -> gpui::Stateful<gpui::Div> {
+    el.track_focus(handle)
+        .tab_stop(true)
+        .when(focused, |el| el.border_color(theme.text_primary))
+        .on_key_down(cx.listener(move |this, ev: &gpui::KeyDownEvent, _, cx| {
+            if is_activation_key(ev) {
+                activate(this, cx);
+            }
+        }))
 }
 
 #[cfg(test)]
