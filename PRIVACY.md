@@ -15,7 +15,7 @@ LeanGet is an open-source, local-first Windows 11 download manager and companion
   - The download URLs you explicitly submit (via the UI, drag-and-drop `.url` shortcuts, CLI/single-instance launch, or the browser extension).
   - An **HTTP proxy** only if you explicitly configure one in **Settings → HTTP Proxy**.
   - The GitHub Releases API (`api.github.com/repos/rolarocka/LeanGet/releases/latest`) **only** when you manually click **Check for updates** in Settings — never automatically on startup or in the background.
-- **`leanget-host.exe`** makes **no network connections**; it bridges JSON messages locally between your browser and `leanget.exe` over the Windows Named Pipe `\\.\pipe\LeanGet.IPC`.
+- **`leanget-host.exe`** makes **no network connections**; it bridges JSON messages locally between your browser and `leanget.exe` over a per-user Windows Named Pipe (`\\.\pipe\LeanGet.IPC.<random>`, discovered via `%LOCALAPPDATA%\LeanGet\ipc-pipe`).
 - TLS connections use `rustls` with Windows native certificate roots (`rustls-native-certs`).
 
 ## 3. Browser Extension Permissions & Data Handling (`extension/`)

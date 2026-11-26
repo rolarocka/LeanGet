@@ -32,7 +32,7 @@ Minimalist, native Windows 11 HTTP/HTTPS download manager written in **Rust** wi
 ```mermaid
 flowchart LR
     EXT["Chromium Extension 2.0 (MV3)\nextension/background.js + content.js + popup.js"] -->|"Native Messaging\n(4-byte LE JSON)"| HOST["leanget-host.exe\nsrc/bin/leanget_host.rs"]
-    HOST -->|"Named Pipe\n\\\\.\\pipe\\LeanGet.IPC"| IPC["IpcServer (Single + AddBatch)\nsrc/io/ipc.rs"]
+    HOST -->|"Named Pipe\nper-user IPC name"| IPC["IpcServer (Single + AddBatch)\nsrc/io/ipc.rs"]
     IPC --> ENG["DownloadEngine (Tokio 2 threads)\nsrc/core/engine.rs"]
     ENG -->|"20 Hz watch::Receiver"| UI["GPUI Full / Mini / Dropped (0 VRAM)\nsrc/ui/"]
     ENG -->|"~1 Hz Tooltip + SleepInhibitor"| TRAY["Win32 Tray Thread\nsrc/io/win32_tray.rs"]
@@ -74,7 +74,7 @@ Packaging & Releases: see [packaging/leanget.iss](packaging/leanget.iss) (Inno S
 
 - Standard mode: `%APPDATA%\LeanGet\{config.toml,state.toml,leanget-host.json}`
 - Portable mode (when `portable.flag` exists next to `leanget.exe`): `<exe_dir>\data\`
-- Single-instance & bridge IPC pipe: `\\.\pipe\LeanGet.IPC`
+- Single-instance & bridge IPC pipe: per-user `\\.\pipe\LeanGet.IPC.<random>`, published in `%LOCALAPPDATA%\LeanGet\ipc-pipe`
 
 ## License, Privacy & Third Parties
 

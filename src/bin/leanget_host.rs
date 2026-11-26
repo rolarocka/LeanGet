@@ -7,8 +7,10 @@ use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-const PIPE_NAME: &str = r"\\.\pipe\LeanGet.IPC";
 const MAX_MESSAGE_BYTES: usize = 256 * 1024;
+const MAX_RESPONSE_BYTES: u64 = 256 * 1024;
+/// Prefix of this user's IPC pipe; the live name is read from the discovery file.
+const PIPE_NAME_PREFIX: &str = r"\\.\pipe\LeanGet.IPC.";
 /// Must exceed LeanGet's own startup-hold window (10 s) and stay below the extension's timeout.
 const PIPE_EXCHANGE_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -24,7 +26,7 @@ fn main() {
 fn run() -> Result<(), String> {
     let mut stdin = std::io::stdin().lock();
     let payload = read_native_message(&mut stdin)?;
-    let response = forward_to_pipe(PIPE_NAME, &payload)?;
+    let response = forward_with_discovery(&payload)?;
     write_native_message(response.as_bytes())
 }
 
@@ -60,14 +62,55 @@ fn write_native_message(payload: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-fn forward_to_pipe(pipe_name: &str, payload: &[u8]) -> Result<String, String> {
-    let mut pipe = match open_pipe_with_retry(pipe_name, Duration::from_millis(400)) {
-        Ok(file) => file,
-        Err(_) => {
-            launch_leanget_if_needed()?;
-            open_pipe_with_retry(pipe_name, Duration::from_secs(3))?
+/// Reads the pipe name that LeanGet published for this user. The file lives under
+/// `%LOCALAPPDATA%`, which is ACL-protected per user, so another local user cannot point the
+/// host at their own pipe.
+fn published_pipe_name() -> Option<String> {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    let raw = std::fs::read_to_string(base.join("LeanGet").join("ipc-pipe")).ok()?;
+    let name = raw.trim();
+    valid_pipe_name(name).then(|| name.to_string())
+}
+
+fn valid_pipe_name(name: &str) -> bool {
+    name.strip_prefix(PIPE_NAME_PREFIX).is_some_and(|suffix| {
+        !suffix.is_empty()
+            && suffix.len() <= 64
+            && suffix.bytes().all(|b| b.is_ascii_hexdigit())
+    })
+}
+
+/// Connects to the published pipe, launching LeanGet if no instance is running yet.
+fn forward_with_discovery(payload: &[u8]) -> Result<String, String> {
+    if let Some(name) = published_pipe_name()
+        && let Ok(response) = forward_to_pipe(&name, payload, Duration::from_secs(3))
+    {
+        return Ok(response);
+    }
+
+    launch_leanget_if_needed()?;
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        if let Some(name) = published_pipe_name()
+            && let Ok(response) = forward_to_pipe(&name, payload, Duration::from_millis(300))
+        {
+            return Ok(response);
         }
-    };
+        if Instant::now() >= deadline {
+            return Err("LeanGet did not publish an IPC pipe".to_string());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn forward_to_pipe(
+    pipe_name: &str,
+    payload: &[u8],
+    open_timeout: Duration,
+) -> Result<String, String> {
+    let mut pipe = open_pipe_with_retry(pipe_name, open_timeout)?;
 
     // Blocking pipe I/O has no timeout in std: bound the whole exchange so a wedged LeanGet can
     // never leave the browser extension waiting forever (the process exits right after).
@@ -80,11 +123,14 @@ fn forward_to_pipe(pipe_name: &str, payload: &[u8]) -> Result<String, String> {
         pipe.flush()
             .map_err(|e| format!("pipe flush failed: {e}"))?;
 
-        let mut reader = BufReader::new(pipe);
+        let mut reader = BufReader::new(pipe.take(MAX_RESPONSE_BYTES));
         let mut line = String::new();
         reader
             .read_line(&mut line)
             .map_err(|e| format!("pipe read failed: {e}"))?;
+        if !line.ends_with('\n') && line.len() as u64 >= MAX_RESPONSE_BYTES {
+            return Err("response from LeanGet exceeds the size cap".to_string());
+        }
         let trimmed = line.trim();
         if trimmed.is_empty() {
             return Err("empty response from LeanGet".to_string());
@@ -167,6 +213,16 @@ fn escape_json_str(input: &str) -> String {
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    #[test]
+    fn rejects_foreign_or_malformed_pipe_names() {
+        assert!(valid_pipe_name(
+            r"\\.\pipe\LeanGet.IPC.0123456789abcdef"
+        ));
+        assert!(!valid_pipe_name(r"\\.\pipe\Evil"));
+        assert!(!valid_pipe_name(r"\\.\pipe\LeanGet.IPC."));
+        assert!(!valid_pipe_name(r"\\.\pipe\LeanGet.IPC.abc\n"));
+    }
 
     #[test]
     fn native_message_framing_round_trip() {

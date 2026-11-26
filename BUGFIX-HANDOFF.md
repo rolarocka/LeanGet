@@ -33,13 +33,15 @@ Not verified: interactive GUI/Win32 flows (drag snap, tray-close, re-auth/cookie
 
 ```text
 cargo clippy --all-targets -- -D warnings                    PASS
-cargo test                                                   PASS (145 lib + 5 host)
+cargo test                                                   PASS (147 lib + 6 host)
 cargo build --release                                        PASS
 .\target\release\leanget.exe --smoke-exit-ms 1200            PASS (process exits)
 node --check extension\background.js|content.js|popup.js     PASS
 node extension\batch.test.js                                 PASS (200 items -> 3 messages <= 256 KiB)
 git diff --check                                             PASS
-leanget-host.exe ping over the real pipe (new DACL)          PASS ({"ok":true,"error":null})
+per-user pipe discovery + host ping                          PASS ({"ok":true,"error":null})
+second instance forwards and exits (one process)             PASS (exit 0)
+stale claim recovery after force kill                        PASS (new name, host ping ok)
 portable.flag runtime (IPC add -> <exe>\data\state.toml)     PASS
 ```
 
@@ -77,11 +79,26 @@ D:P(A;;GA;;;<current-user-SID>)(A;;GA;;;SY)(A;;GA;;;BA)
 
 Only the current user, SYSTEM and Administrators can open the endpoint; other local users are
 rejected even when the process default DACL would be broader. `PIPE_REJECT_REMOTE_CLIENTS` and
-`FILE_FLAG_FIRST_PIPE_INSTANCE` stay in place. If the descriptor cannot be built, the server logs
-and falls back to the process default DACL instead of disabling IPC.
+`FILE_FLAG_FIRST_PIPE_INSTANCE` stay in place. If the descriptor cannot be built, IPC is disabled
+(fail closed) instead of silently reverting to the process default DACL.
 
-Tests: `current_user_sid_is_resolvable`, `pipe_security_descriptor_is_created` plus the existing
-8 IPC round-trip/exclusivity tests (10/10 pass).
+A fixed global pipe name could still be squatted by another local user, so the server now binds
+`\\.\pipe\LeanGet.IPC.<random>` (GUID suffix). The active name is claimed atomically with
+`create_new` in `%LOCALAPPDATA%\LeanGet\ipc-pipe` (per-user ACL), which also makes the
+single-instance gate race-free. `leanget-host.exe` reads and validates that file, and a secondary
+`leanget.exe` forwards to the published owner or recovers a stale claim after a crash.
+
+Tests: `current_user_sid_is_resolvable`, `pipe_security_descriptor_is_created`,
+`generated_pipe_names_are_unique_and_valid`,
+`discovery_claim_is_atomic_and_only_removes_its_own_name`,
+`pipe_clients_cannot_choose_internal_fields` plus the existing IPC round-trip/exclusivity tests
+(12/12 pass). The host validates the discovery name (`rejects_foreign_or_malformed_pipe_names`,
+6/6 host tests). An independent `sentinel` review confirmed the DACL construction/lifetime and
+the `TOKEN_USER` handling, and flagged the fixed global name as the remaining P2; the per-user
+name/discovery above closes it.
+
+Runtime: host ping over discovery PASS; second instance forwards and exits (one process); a
+force-killed owner's stale claim is replaced with a new name and the host reconnects.
 
 ## LG-11: Power hook
 
@@ -116,6 +133,12 @@ countdown. `PowerCountdown::remaining_secs` is unit-tested.
   `content_disposition_rename_removes_stale_part_file`.
 - **LG-03 hardening:** the `TOKEN_USER` buffer is read with `read_unaligned`; the token buffer is
   a byte vector, so a direct reference would have been UB by alignment.
+- **Pipe name squatting (audit P2):** the fixed global pipe name is replaced by a per-user random
+  name and an atomically claimed discovery file; see LG-03 above.
+- **Untrusted pipe fields:** `sanitize_remote_command` now also clears `expected_sha256` and
+  `force_duplicate`, not just `target_dir`. Test: `pipe_clients_cannot_choose_internal_fields`.
+- **Unbounded host response:** `leanget-host.exe` caps the response read at 256 KiB and reports a
+  size error instead of growing a `String` without limit.
 
 ## Next steps on Windows
 

@@ -318,7 +318,12 @@ impl MainView {
                         if matches!(
                             act,
                             AfterCompletionAction::Sleep | AfterCompletionAction::Shutdown
-                        ) && this.shared.arm_power_countdown(act)
+                        ) {
+                            // Single-flight: the tray monitor may have armed it first.
+                            this.shared.arm_power_countdown(act);
+                        }
+                        if this.power_countdown.is_none()
+                            && this.shared.power_countdown().is_some()
                         {
                             this.start_power_display(cx);
                         }

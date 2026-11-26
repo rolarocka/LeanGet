@@ -14,7 +14,7 @@ LeanGet is a native Windows 11 HTTP/HTTPS download manager built with Rust, GPUI
 | Live global speed limiter (`GlobalThrottle`, `AtomicU64` token bucket) | [throttle.rs](src/core/throttle.rs) |
 | Typed `Config` (`config.toml`), `PersistedState` (`state.toml`), Portable Mode (`portable.flag`), `SiteRule`, `ScheduleConfig`, `.corrupt` backups | [config.rs](src/config.rs) |
 | Atomic `.tmp` writes, Windows Defender retry rename & NTFS `:Zone.Identifier` | [atomic_fs.rs](src/io/atomic_fs.rs) |
-| Named Pipe IPC server/client (`\\.\pipe\LeanGet.IPC`, `AddDownload`, `AddBatch`, `start_early`/`HandlerSlot`) | [ipc.rs](src/io/ipc.rs) |
+| Per-user Named Pipe IPC server/client (`\\.\pipe\LeanGet.IPC.<random>` via `%LOCALAPPDATA%\LeanGet\ipc-pipe`, `AddDownload`, `AddBatch`, `start_early`/`HandlerSlot`) | [ipc.rs](src/io/ipc.rs) |
 | Pure-`std` Chrome Native Messaging bridge (`leanget-host.exe`) | [leanget_host.rs](src/bin/leanget_host.rs) |
 | Win32 Tray icon, context menu, and pinned-thread `SleepInhibitor` | [win32_tray.rs](src/io/win32_tray.rs) |
 | Mini-View `HWND_TOPMOST`/`WS_EX_TOOLWINDOW`/`DWMWCP_ROUND`/Acrylic/Mica, edge snap, bounds clamping, `ITaskbarList3`, local clock & sleep/shutdown hooks | [win32_window.rs](src/io/win32_window.rs) |
@@ -37,6 +37,6 @@ LeanGet is a native Windows 11 HTTP/HTTPS download manager built with Rust, GPUI
 ## Key Entry Points & Relationships
 
 - [src/main.rs](src/main.rs) — Single-instance IPC check, 2-worker Tokio runtime (`DownloadEngine`), `IpcServer`, `TrayController`, and main-thread `AppMode` loop (`Full` / `Mini` / Zero-VRAM `Tray` / `Quit`).
-- [src/bin/leanget_host.rs](src/bin/leanget_host.rs) — Invoked by Chromium browsers; forwards 4-byte LE framed JSON over `\\.\pipe\LeanGet.IPC` and launches `leanget.exe` if needed.
+- [src/bin/leanget_host.rs](src/bin/leanget_host.rs) — Invoked by Chromium browsers; forwards 4-byte LE framed JSON to the pipe published in `%LOCALAPPDATA%\LeanGet\ipc-pipe` and launches `leanget.exe` if needed.
 - [extension/background.js](extension/background.js) — Intercepts `chrome.downloads.onCreated` (pauses before async handoff, resumes on fallback) and context-menu clicks, forwarding URL, referrer, user-agent, and cookies to `dev.rolarocka.leanget`; splits oversized Batch Grabber messages via [batch.js](extension/batch.js) (`node extension/batch.test.js`).
 - Dependency flow: `extension/` -> `leanget-host.exe` -> `io::ipc` -> `core::engine` -> `tokio::sync::watch` -> `ui/` & `io::win32_tray`.

@@ -19,7 +19,8 @@ use leanget::core::engine::{DownloadEngine, build_engine_runtime};
 use leanget::core::filename::resolve_filename;
 use leanget::core::model::{AddDownloadRequest, DownloadId, DownloadStatus};
 use leanget::io::ipc::{
-    DEFAULT_PIPE_NAME, HandlerSlot, IpcCommand, IpcError, IpcResponse, IpcServer, send_ipc_command,
+    HandlerSlot, IpcCommand, IpcError, IpcResponse, IpcServer, generate_pipe_name,
+    published_pipe_name, send_ipc_command, try_claim_pipe_name, unpublish_pipe_name,
 };
 use leanget::io::win32_shell;
 use leanget::io::win32_tray::{TrayController, TrayEvent};
@@ -76,9 +77,52 @@ enum InstanceRole {
     NoIpc(String),
 }
 
-/// Claims the `LeanGet.IPC` named pipe exclusively BEFORE any heavy initialization, so two processes
-/// started together (or a native host spawning a second `leanget.exe`) cannot both become
-/// primary. A losing process forwards its URL / "show" request to the owner and exits.
+/// Result of forwarding a command to an already-running primary instance.
+enum ForwardOutcome {
+    Delivered,
+    Rejected(String),
+    Stale,
+}
+
+/// Forwards a command to the owner published in the per-user discovery file. `Stale` means the
+/// name exists but no pipe is listening behind it (for example after a crash).
+fn forward_to_running(pipe_name: &str, cmd: &IpcCommand, deadline: Instant) -> ForwardOutcome {
+    let stale_after = Instant::now() + Duration::from_secs(3);
+    loop {
+        match send_ipc_command(pipe_name, cmd) {
+            Ok(resp) if resp.ok => return ForwardOutcome::Delivered,
+            Ok(resp) => {
+                let msg = resp
+                    .error
+                    .unwrap_or_else(|| "running instance rejected command".to_string());
+                if msg.contains("still starting") && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(100));
+                    continue;
+                }
+                return ForwardOutcome::Rejected(msg);
+            }
+            Err(IpcError::Io(err)) if matches!(err.raw_os_error(), Some(2) | Some(3)) => {
+                // The discovery file can exist a moment before the pipe is bound.
+                if Instant::now() < stale_after {
+                    std::thread::sleep(Duration::from_millis(100));
+                    continue;
+                }
+                return ForwardOutcome::Stale;
+            }
+            Err(err) => {
+                if Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(100));
+                    continue;
+                }
+                return ForwardOutcome::Rejected(err.to_string());
+            }
+        }
+    }
+}
+
+/// Claims this user's `LeanGet.IPC.<random>` pipe BEFORE any heavy initialization, so two
+/// processes started together (or a native host spawning a second `leanget.exe`) cannot both
+/// become primary. A losing process forwards its URL / "show" request to the owner and exits.
 fn claim_single_instance(cli: &CliArgs) -> InstanceRole {
     let forward_cmd = match cli.initial_url {
         Some(ref url) => IpcCommand::AddDownload(AddDownloadRequest {
@@ -89,36 +133,48 @@ fn claim_single_instance(cli: &CliArgs) -> InstanceRole {
         None => IpcCommand::ShowMain,
     };
 
-    // The owner may be mid-startup (requests are held until its handler is installed) or
-    // mid-shutdown (the pipe disappears and the next bind succeeds), so retry briefly.
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        match IpcServer::start_early(DEFAULT_PIPE_NAME) {
-            Ok((server, slot)) => return InstanceRole::Primary(server, slot),
-            Err(IpcError::AlreadyRunning) => {
-                match send_ipc_command(DEFAULT_PIPE_NAME, &forward_cmd) {
-                    Ok(resp) if resp.ok => return InstanceRole::AlreadyRunning,
-                    Ok(resp) => {
-                        let msg = resp
-                            .error
-                            .unwrap_or_else(|| "running instance rejected command".to_string());
-                        if msg.contains("still starting") && Instant::now() < deadline {
-                            std::thread::sleep(Duration::from_millis(100));
-                            continue;
-                        }
-                        return InstanceRole::ForwardFailed(msg);
-                    }
-                    Err(err) => {
-                        if Instant::now() >= deadline {
-                            return InstanceRole::ForwardFailed(err.to_string());
-                        }
-                        std::thread::sleep(Duration::from_millis(100));
-                    }
+    // Every process first tries the per-user discovery file. The file is then claimed with
+    // `create_new`, so two simultaneous starts cannot both become primary (the loser reads the
+    // winner's name and forwards instead). Random names prevent another local user from
+    // squatting the fixed global name that earlier builds used.
+    for _attempt in 0..2 {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        if let Some(existing) = published_pipe_name() {
+            match forward_to_running(&existing, &forward_cmd, deadline) {
+                ForwardOutcome::Delivered => return InstanceRole::AlreadyRunning,
+                ForwardOutcome::Rejected(reason) => return InstanceRole::ForwardFailed(reason),
+                ForwardOutcome::Stale => {
+                    // Crashed owner: drop only that exact claim, then race for a fresh name.
+                    unpublish_pipe_name(&existing);
                 }
             }
-            Err(err) => return InstanceRole::NoIpc(err.to_string()),
+        }
+
+        let pipe_name = generate_pipe_name();
+        match try_claim_pipe_name(&pipe_name) {
+            Ok(true) => {
+                return match IpcServer::start_early(&pipe_name) {
+                    Ok((server, slot)) => InstanceRole::Primary(server, slot),
+                    Err(err) => {
+                        // Release the claim so the next start can bind instead of waiting.
+                        unpublish_pipe_name(&pipe_name);
+                        InstanceRole::NoIpc(err.to_string())
+                    }
+                };
+            }
+            Ok(false) => {
+                // Lost the claim race; re-read the winner's name on the next attempt.
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(err) => {
+                return InstanceRole::NoIpc(format!("cannot claim the IPC pipe name: {err}"));
+            }
         }
     }
+
+    InstanceRole::ForwardFailed(
+        "the IPC pipe name is claimed but the owner is unreachable".to_string(),
+    )
 }
 
 fn install_panic_hook() {

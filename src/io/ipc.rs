@@ -1,5 +1,6 @@
-use std::fs::OpenOptions;
+use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
@@ -21,6 +22,7 @@ use windows::Win32::Security::Authorization::{
 use windows::Win32::Storage::FileSystem::{
     FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX, ReadFile, WriteFile,
 };
+use windows::Win32::System::Com::CoCreateGuid;
 use windows::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
     PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT, PeekNamedPipe, WaitNamedPipeW,
@@ -30,7 +32,9 @@ use windows::core::{HSTRING, PWSTR};
 
 use crate::core::model::AddDownloadRequest;
 
-pub const DEFAULT_PIPE_NAME: &str = r"\\.\pipe\LeanGet.IPC";
+/// Prefix for this user's IPC pipe. The random suffix prevents another local user from
+/// pre-creating (squatting) the name before LeanGet starts.
+pub const PIPE_NAME_PREFIX: &str = r"\\.\pipe\LeanGet.IPC.";
 const MAX_PIPE_REQUEST_BYTES: usize = 256 * 1024;
 
 /// Upper bound on simultaneously connected clients (one pipe instance + one worker thread each).
@@ -101,6 +105,88 @@ impl IpcResponse {
 fn log_ipc(msg: &str) {
     // Release builds have no console (`windows_subsystem = "windows"`); std ignores the missing handle.
     eprintln!("[leanget] ipc: {msg}");
+}
+
+/// Generates a fresh per-user pipe name from an OS GUID. Unlike a fixed global name, another
+/// local user cannot pre-create (squat) it before LeanGet starts.
+pub fn generate_pipe_name() -> String {
+    // SAFETY: `CoCreateGuid` takes no pointers and returns a fresh OS-generated GUID.
+    let suffix = match unsafe { CoCreateGuid() } {
+        Ok(guid) => format!("{:032x}", guid.to_u128()),
+        Err(err) => {
+            log_ipc(&format!(
+                "CoCreateGuid failed ({err}); using a clock-based pipe name"
+            ));
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            format!("{:x}{:x}", std::process::id(), nanos)
+        }
+    };
+    format!("{PIPE_NAME_PREFIX}{suffix}")
+}
+
+fn pipe_name_file_at(base: &Path) -> PathBuf {
+    base.join("LeanGet").join("ipc-pipe")
+}
+
+/// Per-user discovery file for the active pipe name. `%LOCALAPPDATA%` is ACL-protected per user,
+/// so another local user cannot read the name (and the pipe DACL blocks connecting to it).
+pub fn pipe_name_file() -> PathBuf {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    pipe_name_file_at(&base)
+}
+
+/// Atomically claims the discovery file for `pipe_name`. Returns `true` only for the process
+/// that created it, which makes the single-instance gate race-free across simultaneous starts.
+pub fn try_claim_pipe_name(pipe_name: &str) -> std::io::Result<bool> {
+    claim_pipe_name_at(&pipe_name_file(), pipe_name)
+}
+
+fn claim_pipe_name_at(path: &Path, pipe_name: &str) -> std::io::Result<bool> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    match OpenOptions::new().write(true).create_new(true).open(path) {
+        Ok(mut file) => {
+            file.write_all(pipe_name.as_bytes())?;
+            file.sync_all()?;
+            Ok(true)
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
+/// Reads and validates the published pipe name. `None` means missing, stale or tampered.
+pub fn published_pipe_name() -> Option<String> {
+    let raw = fs::read_to_string(pipe_name_file()).ok()?;
+    let name = raw.trim();
+    valid_pipe_name(name).then(|| name.to_string())
+}
+
+/// Accepts only names in our own namespace with a hex suffix, so a tampered discovery file
+/// cannot redirect the client to an arbitrary pipe.
+pub fn valid_pipe_name(name: &str) -> bool {
+    name.strip_prefix(PIPE_NAME_PREFIX).is_some_and(|suffix| {
+        !suffix.is_empty()
+            && suffix.len() <= 64
+            && suffix.bytes().all(|b| b.is_ascii_hexdigit())
+    })
+}
+
+/// Removes the discovery file if it still points at `pipe_name` (best effort).
+pub fn unpublish_pipe_name(pipe_name: &str) {
+    unpublish_pipe_name_at(&pipe_name_file(), pipe_name);
+}
+
+fn unpublish_pipe_name_at(path: &Path, pipe_name: &str) {
+    if fs::read_to_string(path).is_ok_and(|raw| raw.trim() == pipe_name) {
+        let _ = fs::remove_file(path);
+    }
 }
 
 struct OwnedTokenHandle(HANDLE);
@@ -311,18 +397,10 @@ impl IpcServer {
 
         // Create the first pipe instance synchronously (with FILE_FLAG_FIRST_PIPE_INSTANCE) so the
         // claim is atomic and callers can connect immediately. The explicit DACL is built once
-        // and reused for every instance; if it cannot be built we fall back to the process
-        // default DACL rather than disabling IPC entirely.
-        let security = match PipeSecurity::current_user_only() {
-            Ok(security) => Some(security),
-            Err(err) => {
-                log_ipc(&format!(
-                    "cannot build current-user pipe DACL ({err}); using process default"
-                ));
-                None
-            }
-        };
-        let first_pipe = create_pipe_instance(&pipe_name, true, security.as_ref())?;
+        // and reused for every instance; failing to build it is fatal for IPC (fail closed)
+        // instead of silently reverting to the process default DACL.
+        let security = PipeSecurity::current_user_only()?;
+        let first_pipe = create_pipe_instance(&pipe_name, true, &security)?;
 
         let server_pipe_name = pipe_name.clone();
         let server_shutdown = Arc::clone(&shutdown);
@@ -348,6 +426,7 @@ impl IpcServer {
 
 impl Drop for IpcServer {
     fn drop(&mut self) {
+        unpublish_pipe_name(&self.pipe_name);
         self.shutdown.store(true, Ordering::Release);
         let Some(handle) = self.thread.take() else {
             return;
@@ -377,7 +456,7 @@ fn accept_loop(
     first_pipe: OwnedPipeHandle,
     dispatch: Arc<IpcDispatch>,
     shutdown: Arc<AtomicBool>,
-    security: Option<PipeSecurity>,
+    security: PipeSecurity,
 ) {
     let mut listener = Some(first_pipe);
     let mut backoff = ACCEPT_BACKOFF_MIN;
@@ -385,7 +464,7 @@ fn accept_loop(
     while !shutdown.load(Ordering::Acquire) {
         let pipe = match listener.take() {
             Some(p) => p,
-            None => match create_pipe_instance(&pipe_name, false, security.as_ref()) {
+            None => match create_pipe_instance(&pipe_name, false, &security) {
                 Ok(p) => p,
                 Err(err) => {
                     log_ipc(&format!("cannot create pipe instance: {err}; retrying"));
@@ -420,7 +499,7 @@ fn accept_loop(
 
         // Re-arm a listening instance BEFORE serving, so there is never a zero-instance gap
         // (clients would see ERROR_FILE_NOT_FOUND and a second process could claim the name).
-        listener = match create_pipe_instance(&pipe_name, false, security.as_ref()) {
+        listener = match create_pipe_instance(&pipe_name, false, &security) {
             Ok(next) => Some(next),
             Err(err) => {
                 log_ipc(&format!("cannot re-arm pipe listener: {err}"));
@@ -450,19 +529,21 @@ fn sleep_unless_shutdown(total: Duration, shutdown: &AtomicBool) {
 /// Requests from the pipe are untrusted input: `target_dir` is an engine-internal field (the
 /// browser extension never sends it), so a pipe client cannot choose where files are written.
 fn sanitize_remote_command(cmd: IpcCommand) -> IpcCommand {
+    // Pipe clients are untrusted input: engine-internal fields (target directory, expected hash)
+    // and UI-only flags must not be settable from the pipe.
+    let sanitize = |mut req: AddDownloadRequest| {
+        req.target_dir = None;
+        req.expected_sha256 = None;
+        req.force_duplicate = false;
+        req
+    };
     match cmd {
-        IpcCommand::AddDownload(mut req) => {
-            req.target_dir = None;
-            IpcCommand::AddDownload(req)
-        }
+        IpcCommand::AddDownload(req) => IpcCommand::AddDownload(sanitize(req)),
         IpcCommand::AddBatch { items } => {
             let clean = items
                 .into_iter()
                 .take(MAX_BATCH_IPC_ITEMS)
-                .map(|mut req| {
-                    req.target_dir = None;
-                    req
-                })
+                .map(sanitize)
                 .collect();
             IpcCommand::AddBatch { items: clean }
         }
@@ -508,7 +589,7 @@ fn disconnect(pipe: &OwnedPipeHandle) {
 fn create_pipe_instance(
     pipe_name: &str,
     first: bool,
-    security: Option<&PipeSecurity>,
+    security: &PipeSecurity,
 ) -> Result<OwnedPipeHandle, IpcError> {
     let wide = HSTRING::from(pipe_name);
     let open_mode = if first {
@@ -516,12 +597,13 @@ fn create_pipe_instance(
     } else {
         PIPE_ACCESS_DUPLEX
     };
-    let attributes = security.map(PipeSecurity::attributes);
+    let attributes = security.attributes();
     // SAFETY: `wide` is a valid null-terminated UTF-16 pipe name that outlives the call.
-    // `attributes` (when present) is a stack SECURITY_ATTRIBUTES whose descriptor outlives the
-    // call through `security`. The DACL grants full control only to the current user, SYSTEM and
-    // Administrators, so other local users cannot open the pipe for writing. `PIPE_REJECT_REMOTE_CLIENTS`
-    // blocks network clients and `FILE_FLAG_FIRST_PIPE_INSTANCE` prevents name squatting/duplicates.
+    // `attributes` is a stack SECURITY_ATTRIBUTES whose descriptor outlives the call through
+    // `security`. The DACL grants full control only to the current user, SYSTEM and
+    // Administrators, so other local users cannot open the pipe for writing.
+    // `PIPE_REJECT_REMOTE_CLIENTS` blocks network clients and `FILE_FLAG_FIRST_PIPE_INSTANCE`
+    // prevents duplicate instances.
     let handle = unsafe {
         CreateNamedPipeW(
             &wide,
@@ -531,9 +613,7 @@ fn create_pipe_instance(
             64 * 1024,
             64 * 1024,
             0,
-            attributes
-                .as_ref()
-                .map(|attributes| attributes as *const SECURITY_ATTRIBUTES),
+            Some(&attributes as *const SECURITY_ATTRIBUTES),
         )
     };
     if handle == INVALID_HANDLE_VALUE || handle.is_invalid() {
@@ -750,6 +830,40 @@ mod tests {
         );
     }
 
+    #[test]
+    fn generated_pipe_names_are_unique_and_valid() {
+        let first = generate_pipe_name();
+        let second = generate_pipe_name();
+        assert_ne!(first, second);
+        assert!(valid_pipe_name(&first), "{first}");
+        assert!(valid_pipe_name(&second), "{second}");
+        assert!(!valid_pipe_name(r"\\.\pipe\evil"), "foreign namespace rejected");
+        assert!(
+            !valid_pipe_name(&format!("{PIPE_NAME_PREFIX}abc\n")),
+            "control characters rejected"
+        );
+    }
+
+    #[test]
+    fn discovery_claim_is_atomic_and_only_removes_its_own_name() {
+        let dir = std::env::temp_dir().join(format!("leanget_ipc_claim_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("LeanGet").join("ipc-pipe");
+        let first = r"\\.\pipe\LeanGet.IPC.aaaa";
+        let second = r"\\.\pipe\LeanGet.IPC.bbbb";
+
+        assert!(claim_pipe_name_at(&path, first).expect("first claim"));
+        assert!(!claim_pipe_name_at(&path, second).expect("second claim"));
+        assert_eq!(fs::read_to_string(&path).expect("read"), first);
+
+        unpublish_pipe_name_at(&path, second);
+        assert!(path.exists(), "a mismatched name must not remove the claim");
+        unpublish_pipe_name_at(&path, first);
+        assert!(!path.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     fn connect_raw(pipe: &str) -> std::fs::File {
         OpenOptions::new()
             .read(true)
@@ -800,7 +914,7 @@ mod tests {
     }
 
     #[test]
-    fn pipe_clients_cannot_choose_the_target_directory() {
+    fn pipe_clients_cannot_choose_internal_fields() {
         let pipe = test_pipe_name("targetdir");
         let received = Arc::new(Mutex::new(Vec::new()));
         let rec = Arc::clone(&received);
@@ -815,6 +929,8 @@ mod tests {
             &IpcCommand::AddDownload(AddDownloadRequest {
                 url: "https://example.com/a.bin".to_string(),
                 target_dir: Some(std::path::PathBuf::from(r"C:\Windows\System32")),
+                expected_sha256: Some("a".repeat(64)),
+                force_duplicate: true,
                 ..Default::default()
             }),
         )
@@ -826,6 +942,14 @@ mod tests {
             IpcCommand::AddDownload(req) => {
                 assert_eq!(req.url, "https://example.com/a.bin");
                 assert!(req.target_dir.is_none(), "target_dir from the pipe must be dropped");
+                assert!(
+                    req.expected_sha256.is_none(),
+                    "expected_sha256 from the pipe must be dropped"
+                );
+                assert!(
+                    !req.force_duplicate,
+                    "force_duplicate from the pipe must be cleared"
+                );
             }
             other => panic!("unexpected command {other:?}"),
         }
