@@ -1,10 +1,10 @@
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
-use windows::Win32::Foundation::ERROR_SUCCESS;
+use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
 use windows::Win32::System::Registry::{
     HKEY_CURRENT_USER, KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ, RRF_RT_REG_SZ,
-    RegCloseKey, RegCreateKeyExW, RegGetValueW, RegSetValueExW,
+    RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegGetValueW, RegOpenKeyExW, RegSetValueExW,
 };
 use windows::core::{HSTRING, PCWSTR};
 
@@ -12,6 +12,8 @@ use crate::config::app_data_dir;
 use crate::io::atomic_fs::{self, FsError};
 
 pub const NATIVE_HOST_NAME: &str = "dev.rolarocka.leanget";
+const RUN_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+const RUN_VALUE_NAME: &str = "LeanGet";
 
 const BROWSER_KEY_PATHS: [&str; 3] = [
     r"Software\Google\Chrome\NativeMessagingHosts\dev.rolarocka.leanget",
@@ -116,7 +118,35 @@ pub fn registration_status(host_exe_path: &Path) -> RegistrationStatus {
     }
 }
 
+pub fn format_autostart_command(exe_path: &Path, start_minimized: bool) -> String {
+    let exe = exe_path.to_string_lossy();
+    if start_minimized {
+        format!("\"{exe}\" --tray")
+    } else {
+        format!("\"{exe}\"")
+    }
+}
+
+/// Enables or disables Windows login autostart under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`
+/// without requiring admin/UAC.
+pub fn set_autostart(enabled: bool, exe_path: &Path, start_minimized: bool) -> Result<(), RegError> {
+    if enabled {
+        let cmd = format_autostart_command(exe_path, start_minimized);
+        write_hkcu_named_sz(RUN_SUBKEY, Some(RUN_VALUE_NAME), &cmd)
+    } else {
+        delete_hkcu_value(RUN_SUBKEY, RUN_VALUE_NAME)
+    }
+}
+
 fn write_hkcu_default_sz(subkey: &str, value: &str) -> Result<(), RegError> {
+    write_hkcu_named_sz(subkey, None, value)
+}
+
+fn write_hkcu_named_sz(
+    subkey: &str,
+    value_name: Option<&str>,
+    value: &str,
+) -> Result<(), RegError> {
     let wide_subkey = HSTRING::from(subkey);
     let mut hkey = Default::default();
 
@@ -144,8 +174,13 @@ fn write_hkcu_default_sz(subkey: &str, value: &str) -> Result<(), RegError> {
     let bytes: &[u8] =
         unsafe { std::slice::from_raw_parts(utf16.as_ptr().cast::<u8>(), utf16.len() * 2) };
 
-    // SAFETY: `hkey` is an open registry key from `RegCreateKeyExW`; `PCWSTR::null()` writes `(Default)`.
-    let set_status = unsafe { RegSetValueExW(hkey, PCWSTR::null(), None, REG_SZ, Some(bytes)) };
+    let wide_name = value_name.map(HSTRING::from);
+    let name_pcwstr = wide_name
+        .as_ref()
+        .map_or(PCWSTR::null(), |s| PCWSTR(s.as_ptr()));
+
+    // SAFETY: `hkey` is an open registry key from `RegCreateKeyExW`.
+    let set_status = unsafe { RegSetValueExW(hkey, name_pcwstr, None, REG_SZ, Some(bytes)) };
     // SAFETY: `hkey` must be closed regardless of `RegSetValueExW` outcome.
     unsafe {
         let _ = RegCloseKey(hkey);
@@ -155,6 +190,42 @@ fn write_hkcu_default_sz(subkey: &str, value: &str) -> Result<(), RegError> {
         return Err(RegError::Registry(set_status.0));
     }
     Ok(())
+}
+
+fn delete_hkcu_value(subkey: &str, value_name: &str) -> Result<(), RegError> {
+    let wide_subkey = HSTRING::from(subkey);
+    let mut hkey = Default::default();
+
+    // SAFETY: Opens `HKCU\subkey` with write access if it exists.
+    let open_status = unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            &wide_subkey,
+            None,
+            KEY_WRITE,
+            &mut hkey,
+        )
+    };
+    if open_status == ERROR_FILE_NOT_FOUND {
+        return Ok(());
+    }
+    if open_status != ERROR_SUCCESS {
+        return Err(RegError::Registry(open_status.0));
+    }
+
+    let wide_name = HSTRING::from(value_name);
+    // SAFETY: `hkey` is an open key and `wide_name` is a null-terminated UTF-16 value name.
+    let del_status = unsafe { RegDeleteValueW(hkey, &wide_name) };
+    // SAFETY: `hkey` must be closed regardless of `RegDeleteValueW` outcome.
+    unsafe {
+        let _ = RegCloseKey(hkey);
+    }
+
+    if del_status == ERROR_SUCCESS || del_status == ERROR_FILE_NOT_FOUND {
+        Ok(())
+    } else {
+        Err(RegError::Registry(del_status.0))
+    }
 }
 
 fn read_hkcu_default_sz(subkey: &str) -> Option<String> {
@@ -226,6 +297,19 @@ mod tests {
         assert_eq!(
             parsed["allowed_origins"][0],
             "chrome-extension://abcdefghijklmnopabcdefghijklmnop/"
+        );
+    }
+
+    #[test]
+    fn formats_autostart_command_with_and_without_tray_flag() {
+        let exe = Path::new(r"C:\Apps\LeanGet\leanget.exe");
+        assert_eq!(
+            format_autostart_command(exe, false),
+            r#""C:\Apps\LeanGet\leanget.exe""#
+        );
+        assert_eq!(
+            format_autostart_command(exe, true),
+            r#""C:\Apps\LeanGet\leanget.exe" --tray"#
         );
     }
 }

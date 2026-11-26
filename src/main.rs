@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -9,9 +10,11 @@ use gpui::{
 };
 use tokio::sync::watch;
 
-use leanget::config::{Config, LastVisibleMode, PersistedState, config_path, state_path};
+use leanget::config::{
+    BrowserDownloadBehavior, Config, LastVisibleMode, PersistedState, config_path, state_path,
+};
 use leanget::core::engine::{DownloadEngine, build_engine_runtime};
-use leanget::core::model::AddDownloadRequest;
+use leanget::core::model::{AddDownloadRequest, DownloadId, DownloadStatus};
 use leanget::io::ipc::{DEFAULT_PIPE_NAME, IpcCommand, IpcResponse, IpcServer, send_ipc_command};
 use leanget::io::win32_tray::{TrayController, TrayEvent};
 use leanget::ui::main_view::{MainView, bind_main_keys};
@@ -22,11 +25,13 @@ use leanget::ui::{AppMode, SharedAppContext, format_tray_tooltip};
 struct CliArgs {
     smoke_exit_ms: Option<u64>,
     initial_url: Option<String>,
+    start_in_tray: bool,
 }
 
 fn parse_cli_args() -> CliArgs {
     let mut smoke_exit_ms = None;
     let mut initial_url = None;
+    let mut start_in_tray = false;
     let mut args = std::env::args().skip(1);
 
     while let Some(arg) = args.next() {
@@ -36,6 +41,8 @@ fn parse_cli_args() -> CliArgs {
             {
                 smoke_exit_ms = Some(ms);
             }
+        } else if arg == "--tray" {
+            start_in_tray = true;
         } else if (arg.starts_with("http://") || arg.starts_with("https://"))
             && initial_url.is_none()
         {
@@ -46,6 +53,7 @@ fn parse_cli_args() -> CliArgs {
     CliArgs {
         smoke_exit_ms,
         initial_url,
+        start_in_tray,
     }
 }
 
@@ -101,7 +109,15 @@ fn main() {
         });
     }
 
-    let (mode_tx, _) = watch::channel(AppMode::Full);
+    let initial_mode = if cli.smoke_exit_ms.is_none()
+        && (cli.start_in_tray || config.start_minimized_to_tray)
+    {
+        AppMode::Tray
+    } else {
+        AppMode::Full
+    };
+
+    let (mode_tx, _) = watch::channel(initial_mode);
     let shared = Arc::new(SharedAppContext {
         engine: Arc::clone(&engine),
         config: Mutex::new(config),
@@ -123,7 +139,20 @@ fn main() {
                 IpcResponse::ok()
             }
             IpcCommand::AddDownload(req) => match shared_ipc.engine.add_download(req) {
-                Ok(_) => IpcResponse::ok(),
+                Ok(_) => {
+                    match shared_ipc.config_snapshot().on_browser_download {
+                        BrowserDownloadBehavior::StayInTray => {}
+                        BrowserDownloadBehavior::ShowMini => {
+                            if shared_ipc.current_mode() == AppMode::Tray {
+                                shared_ipc.request_mode(AppMode::Mini);
+                            }
+                        }
+                        BrowserDownloadBehavior::ShowFull => {
+                            shared_ipc.request_mode(AppMode::Full);
+                        }
+                    }
+                    IpcResponse::ok()
+                }
                 Err(err) => IpcResponse::err(err.to_string()),
             },
         })
@@ -156,24 +185,43 @@ fn main() {
     .ok()
     .map(Arc::new);
 
-    // Background monitor for ~1 Hz tray tooltip updates and pinned-thread SleepInhibitor.
+    // Background monitor for ~1 Hz tray tooltip updates, completion balloons, and pinned-thread SleepInhibitor.
     {
         let mut rx = engine.subscribe();
         let tray_monitor = tray.clone();
+        let shared_monitor = Arc::clone(&shared);
         runtime.spawn(async move {
             let mut last_tip_update = std::time::Instant::now() - Duration::from_secs(2);
             let mut prev_inhibit = false;
+            let mut seen_completed: HashSet<DownloadId> = rx
+                .borrow()
+                .items
+                .iter()
+                .filter(|i| matches!(i.status, DownloadStatus::Completed))
+                .map(|i| i.id)
+                .collect();
+
             loop {
                 let snap = rx.borrow().clone();
                 let inhibit = snap.active_count > 0;
-                if let Some(ref t) = tray_monitor
-                    && (inhibit != prev_inhibit
+                if let Some(ref t) = tray_monitor {
+                    if inhibit != prev_inhibit
                         || snap.active_count == 0
-                        || last_tip_update.elapsed() >= Duration::from_secs(1))
-                {
-                    t.update_status(&format_tray_tooltip(&snap), snap.all_paused, inhibit);
-                    prev_inhibit = inhibit;
-                    last_tip_update = std::time::Instant::now();
+                        || last_tip_update.elapsed() >= Duration::from_secs(1)
+                    {
+                        t.update_status(&format_tray_tooltip(&snap), snap.all_paused, inhibit);
+                        prev_inhibit = inhibit;
+                        last_tip_update = std::time::Instant::now();
+                    }
+                    let notify_enabled = shared_monitor.config_snapshot().notify_on_complete;
+                    for item in &snap.items {
+                        if matches!(item.status, DownloadStatus::Completed)
+                            && seen_completed.insert(item.id)
+                            && notify_enabled
+                        {
+                            t.show_balloon("Download completed", &item.filename);
+                        }
+                    }
                 }
                 if rx.changed().await.is_err() {
                     break;
@@ -286,5 +334,9 @@ fn main() {
             }
             AppMode::Quit => break,
         }
+    }
+
+    if shared.config_snapshot().auto_clear_completed_on_exit {
+        engine.clear_completed();
     }
 }

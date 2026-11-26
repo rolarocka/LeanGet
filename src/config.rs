@@ -39,6 +39,15 @@ pub enum LastVisibleMode {
     Mini,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum BrowserDownloadBehavior {
+    #[default]
+    StayInTray,
+    ShowMini,
+    ShowFull,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MiniWindowPos {
     pub x: i32,
@@ -57,6 +66,11 @@ pub struct Config {
     pub extension_id: String,
     pub mini_window_pos: Option<MiniWindowPos>,
     pub last_visible_mode: LastVisibleMode,
+    pub start_with_windows: bool,
+    pub start_minimized_to_tray: bool,
+    pub on_browser_download: BrowserDownloadBehavior,
+    pub notify_on_complete: bool,
+    pub auto_clear_completed_on_exit: bool,
 }
 
 impl Default for Config {
@@ -71,6 +85,11 @@ impl Default for Config {
             extension_id: String::new(),
             mini_window_pos: None,
             last_visible_mode: LastVisibleMode::Full,
+            start_with_windows: false,
+            start_minimized_to_tray: false,
+            on_browser_download: BrowserDownloadBehavior::StayInTray,
+            notify_on_complete: true,
+            auto_clear_completed_on_exit: false,
         }
     }
 }
@@ -206,6 +225,7 @@ mod tests {
             extension_id: "abcdefghijklmnop".to_string(),
             mini_window_pos: Some(MiniWindowPos { x: 100, y: 200 }),
             last_visible_mode: LastVisibleMode::Mini,
+            ..Config::default()
         };
         cfg.save_to(&path).expect("save config");
 

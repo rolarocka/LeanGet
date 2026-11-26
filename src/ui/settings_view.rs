@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use gpui::{Context, Entity, SharedString, Window, div, prelude::*, px};
 
-use crate::config::{CloseBehavior, ThemeMode};
+use crate::config::{BrowserDownloadBehavior, CloseBehavior, ThemeMode};
 use crate::io::{native_host_reg, win32_shell};
 use crate::ui::text_input::TextInput;
 use crate::ui::theme::ThemeTokens;
@@ -327,6 +327,113 @@ impl SettingsView {
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.shared
                                                     .update_config(|c| c.close_behavior = behavior);
+                                                cx.notify();
+                                            }))
+                                        })),
+                                ),
+                        ),
+                    )
+                    .child(
+                        section_card(theme, "Startup & Behavior").child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_wrap()
+                                        .gap_2()
+                                        .child(
+                                            action_chip(
+                                                theme,
+                                                "toggle-autostart",
+                                                "Start with Windows",
+                                                cfg.start_with_windows,
+                                            )
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                let next = !this.shared.config_snapshot().start_with_windows;
+                                                let minimized = this.shared.config_snapshot().start_minimized_to_tray;
+                                                if let Ok(exe) = std::env::current_exe() {
+                                                    let _ = native_host_reg::set_autostart(next, &exe, minimized);
+                                                }
+                                                this.shared.update_config(|c| c.start_with_windows = next);
+                                                cx.notify();
+                                            })),
+                                        )
+                                        .child(
+                                            action_chip(
+                                                theme,
+                                                "toggle-start-tray",
+                                                "Start minimized in Tray",
+                                                cfg.start_minimized_to_tray,
+                                            )
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                let next = !this.shared.config_snapshot().start_minimized_to_tray;
+                                                this.shared.update_config(|c| c.start_minimized_to_tray = next);
+                                                if this.shared.config_snapshot().start_with_windows
+                                                    && let Ok(exe) = std::env::current_exe()
+                                                {
+                                                    let _ = native_host_reg::set_autostart(true, &exe, next);
+                                                }
+                                                cx.notify();
+                                            })),
+                                        )
+                                        .child(
+                                            action_chip(
+                                                theme,
+                                                "toggle-notify-done",
+                                                "Notify on complete",
+                                                cfg.notify_on_complete,
+                                            )
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                let next = !this.shared.config_snapshot().notify_on_complete;
+                                                this.shared.update_config(|c| c.notify_on_complete = next);
+                                                cx.notify();
+                                            })),
+                                        )
+                                        .child(
+                                            action_chip(
+                                                theme,
+                                                "toggle-autoclear",
+                                                "Auto-clear completed on exit",
+                                                cfg.auto_clear_completed_on_exit,
+                                            )
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                let next = !this.shared.config_snapshot().auto_clear_completed_on_exit;
+                                                this.shared.update_config(|c| c.auto_clear_completed_on_exit = next);
+                                                cx.notify();
+                                            })),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .flex_wrap()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme.text_muted)
+                                                .child("On browser download:"),
+                                        )
+                                        .children([
+                                            ("Stay in Tray", BrowserDownloadBehavior::StayInTray),
+                                            ("Mini View", BrowserDownloadBehavior::ShowMini),
+                                            ("Full Window", BrowserDownloadBehavior::ShowFull),
+                                        ]
+                                        .into_iter()
+                                        .map(|(label, mode)| {
+                                            action_chip(
+                                                theme,
+                                                SharedString::from(format!("br-dl-{label}")),
+                                                label,
+                                                cfg.on_browser_download == mode,
+                                            )
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.shared
+                                                    .update_config(|c| c.on_browser_download = mode);
                                                 cx.notify();
                                             }))
                                         })),

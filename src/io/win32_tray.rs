@@ -6,8 +6,8 @@ use std::thread::{self, JoinHandle};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Shell::{
-    NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
-    Shell_NotifyIconW,
+    NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE, NIM_MODIFY,
+    NOTIFYICONDATAW, Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
@@ -25,6 +25,7 @@ const TRAY_ICON_ID: u32 = 1;
 const WM_TRAY_CALLBACK: u32 = WM_APP + 1;
 const WM_TRAY_UPDATE: u32 = WM_APP + 2;
 const WM_TRAY_SHUTDOWN: u32 = WM_APP + 3;
+const WM_TRAY_BALLOON: u32 = WM_APP + 4;
 
 const MENU_OPEN_MAIN: usize = 1001;
 const MENU_OPEN_MINI: usize = 1002;
@@ -50,6 +51,7 @@ pub enum TrayError {
 
 struct TrayShared {
     tooltip: Mutex<String>,
+    pending_balloon: Mutex<Option<(String, String)>>,
     all_paused: AtomicBool,
     inhibit_sleep: AtomicBool,
     on_event: Box<dyn Fn(TrayEvent) + Send + Sync>,
@@ -68,6 +70,7 @@ impl TrayController {
     {
         let shared = Arc::new(TrayShared {
             tooltip: Mutex::new(initial_tooltip.to_string()),
+            pending_balloon: Mutex::new(None),
             all_paused: AtomicBool::new(false),
             inhibit_sleep: AtomicBool::new(false),
             on_event: Box::new(on_event),
@@ -114,6 +117,20 @@ impl TrayController {
             // SAFETY: `hwnd` is the tray thread's live message-only window.
             unsafe {
                 let _ = PostMessageW(Some(hwnd), WM_TRAY_UPDATE, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+
+    pub fn show_balloon(&self, title: &str, body: &str) {
+        if let Ok(mut guard) = self.shared.pending_balloon.lock() {
+            *guard = Some((title.to_string(), body.to_string()));
+        }
+        let raw = self.hwnd_raw.load(Ordering::Acquire);
+        if raw != 0 {
+            let hwnd = HWND(raw as *mut _);
+            // SAFETY: `hwnd` is the tray thread's live message-only window.
+            unsafe {
+                let _ = PostMessageW(Some(hwnd), WM_TRAY_BALLOON, WPARAM(0), LPARAM(0));
             }
         }
     }
@@ -236,6 +253,23 @@ unsafe extern "system" fn tray_wnd_proc(
             }
             LRESULT(0)
         }
+        WM_TRAY_BALLOON => {
+            if let Some(shared) = shared_opt
+                && let Ok(mut guard) = shared.pending_balloon.lock()
+                && let Some((title, body)) = guard.take()
+            {
+                let mut nid = build_notify_icon_data(hwnd, HICON::default(), "");
+                nid.uFlags = NIF_INFO;
+                nid.dwInfoFlags = NIIF_INFO;
+                copy_utf16_into(&title, &mut nid.szInfoTitle);
+                copy_utf16_into(&body, &mut nid.szInfo);
+                // SAFETY: `nid` is initialized on the stack with `cbSize`.
+                unsafe {
+                    let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+                }
+            }
+            LRESULT(0)
+        }
         WM_TRAY_SHUTDOWN => {
             // SAFETY: `hwnd` is owned by this thread.
             unsafe {
@@ -310,6 +344,21 @@ fn load_tray_icon(hinstance: windows::Win32::Foundation::HINSTANCE) -> HICON {
     }
 }
 
+fn copy_utf16_into(src: &str, dst: &mut [u16]) {
+    if dst.is_empty() {
+        return;
+    }
+    let mut idx = 0usize;
+    for unit in src.encode_utf16() {
+        if idx + 1 >= dst.len() {
+            break;
+        }
+        dst[idx] = unit;
+        idx += 1;
+    }
+    dst[idx] = 0;
+}
+
 fn build_notify_icon_data(hwnd: HWND, icon: HICON, tooltip: &str) -> NOTIFYICONDATAW {
     let mut nid = NOTIFYICONDATAW {
         cbSize: size_of::<NOTIFYICONDATAW>() as u32,
@@ -321,15 +370,7 @@ fn build_notify_icon_data(hwnd: HWND, icon: HICON, tooltip: &str) -> NOTIFYICOND
         ..Default::default()
     };
 
-    let mut idx = 0usize;
-    for unit in tooltip.encode_utf16() {
-        if idx + 1 >= nid.szTip.len() {
-            break;
-        }
-        nid.szTip[idx] = unit;
-        idx += 1;
-    }
-    nid.szTip[idx] = 0;
+    copy_utf16_into(tooltip, &mut nid.szTip);
     nid
 }
 
