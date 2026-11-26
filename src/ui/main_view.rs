@@ -1214,9 +1214,9 @@ impl Render for MainView {
         let focus_active = self.snapshot.speed_limit_bps == FOCUS_MODE_BPS;
         let has_completed = self.snapshot.items.iter().any(|i| i.status.is_terminal());
         let speed_label = if self.snapshot.speed_limit_bps == 0 {
-            "Limit: ∞".to_string()
+            "Unlimited".to_string()
         } else {
-            format!("Limit: {}", format_speed(self.snapshot.speed_limit_bps))
+            format_speed(self.snapshot.speed_limit_bps)
         };
 
         div()
@@ -1611,6 +1611,8 @@ impl Render for MainView {
                         div()
                             .flex()
                             .items_center()
+                            .min_w_0()
+                            .overflow_hidden()
                             .gap_2()
                             .text_color(theme.text_muted)
                             .child(format!("{} active", self.snapshot.active_count))
@@ -1635,6 +1637,7 @@ impl Render for MainView {
                     .child(
                         div()
                             .flex()
+                            .flex_none()
                             .items_center()
                             .gap_2()
                             .child({
