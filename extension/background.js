@@ -136,7 +136,7 @@ chrome.downloads.onCreated.addListener(async (item) => {
     } catch {
       // Download may already have finished before cancel.
     }
-    await flashBadge("OK", "#059669");
+    await flashBadge("↓", "#0284c7");
   } else if (pausedByUs) {
     // Native host unavailable: resume Chrome's download cleanly as fallback.
     try {
@@ -161,7 +161,7 @@ chrome.contextMenus.onClicked.addListener(async (info) => {
   });
 
   if (resp && resp.ok === true) {
-    await flashBadge("OK", "#059669");
+    await flashBadge("↓", "#0284c7");
   } else {
     await flashBadge("ERR", "#dc2626");
   }

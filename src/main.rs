@@ -14,6 +14,7 @@ use leanget::config::{
     BrowserDownloadBehavior, Config, LastVisibleMode, PersistedState, config_path, state_path,
 };
 use leanget::core::engine::{DownloadEngine, build_engine_runtime};
+use leanget::core::filename::resolve_filename;
 use leanget::core::model::{AddDownloadRequest, DownloadId, DownloadStatus};
 use leanget::io::ipc::{DEFAULT_PIPE_NAME, IpcCommand, IpcResponse, IpcServer, send_ipc_command};
 use leanget::io::win32_tray::{TrayController, TrayEvent};
@@ -123,43 +124,8 @@ fn main() {
         config: Mutex::new(config),
         config_path: cfg_path,
         mode_tx,
+        intake_notice: Mutex::new(None),
     });
-
-    // Named Pipe IPC server (handles Chrome extension native host + secondary instances).
-    let _ipc_server = if cli.smoke_exit_ms.is_none() {
-        let shared_ipc = Arc::clone(&shared);
-        IpcServer::start(DEFAULT_PIPE_NAME, move |cmd| match cmd {
-            IpcCommand::Ping => IpcResponse::ok(),
-            IpcCommand::ShowMain => {
-                shared_ipc.request_mode(AppMode::Full);
-                IpcResponse::ok()
-            }
-            IpcCommand::ShowMini => {
-                shared_ipc.request_mode(AppMode::Mini);
-                IpcResponse::ok()
-            }
-            IpcCommand::AddDownload(req) => match shared_ipc.engine.add_download(req) {
-                Ok(_) => {
-                    match shared_ipc.config_snapshot().on_browser_download {
-                        BrowserDownloadBehavior::StayInTray => {}
-                        BrowserDownloadBehavior::ShowMini => {
-                            if shared_ipc.current_mode() == AppMode::Tray {
-                                shared_ipc.request_mode(AppMode::Mini);
-                            }
-                        }
-                        BrowserDownloadBehavior::ShowFull => {
-                            shared_ipc.request_mode(AppMode::Full);
-                        }
-                    }
-                    IpcResponse::ok()
-                }
-                Err(err) => IpcResponse::err(err.to_string()),
-            },
-        })
-        .ok()
-    } else {
-        None
-    };
 
     // Dedicated Win32 Tray thread (stays alive across Zero-VRAM Tray transitions).
     let shared_tray = Arc::clone(&shared);
@@ -184,6 +150,54 @@ fn main() {
     })
     .ok()
     .map(Arc::new);
+
+    // Named Pipe IPC server (handles Chrome extension native host + secondary instances).
+    let _ipc_server = if cli.smoke_exit_ms.is_none() {
+        let shared_ipc = Arc::clone(&shared);
+        let tray_ipc = tray.clone();
+        IpcServer::start(DEFAULT_PIPE_NAME, move |cmd| match cmd {
+            IpcCommand::Ping => IpcResponse::ok(),
+            IpcCommand::ShowMain => {
+                shared_ipc.request_mode(AppMode::Full);
+                IpcResponse::ok()
+            }
+            IpcCommand::ShowMini => {
+                shared_ipc.request_mode(AppMode::Mini);
+                IpcResponse::ok()
+            }
+            IpcCommand::AddDownload(req) => {
+                let display_name = resolve_filename(None, &req.url, req.filename.as_deref());
+                match shared_ipc.engine.add_download(req) {
+                    Ok(_) => {
+                        shared_ipc.notify_browser_intake(display_name.clone());
+                        let behavior = shared_ipc.config_snapshot().on_browser_download;
+                        match behavior {
+                            BrowserDownloadBehavior::StayInTray => {
+                                if shared_ipc.current_mode() == AppMode::Tray
+                                    && let Some(ref t) = tray_ipc
+                                {
+                                    t.show_balloon("LeanGet · Download started", &display_name);
+                                }
+                            }
+                            BrowserDownloadBehavior::ShowMini => {
+                                if shared_ipc.current_mode() == AppMode::Tray {
+                                    shared_ipc.request_mode(AppMode::Mini);
+                                }
+                            }
+                            BrowserDownloadBehavior::ShowFull => {
+                                shared_ipc.request_mode(AppMode::Full);
+                            }
+                        }
+                        IpcResponse::ok()
+                    }
+                    Err(err) => IpcResponse::err(err.to_string()),
+                }
+            }
+        })
+        .ok()
+    } else {
+        None
+    };
 
     // Background monitor for ~1 Hz tray tooltip updates, completion balloons, and pinned-thread SleepInhibitor.
     {

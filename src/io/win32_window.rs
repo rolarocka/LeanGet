@@ -1,6 +1,6 @@
 use std::mem::size_of;
 
-use windows::Win32::Foundation::{HWND, LPARAM, RECT, S_FALSE, S_OK, WPARAM};
+use windows::Win32::Foundation::{HWND, POINT, RECT, S_FALSE, S_OK};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect,
 };
@@ -11,14 +11,14 @@ use windows::Win32::System::Com::{
 use windows::Win32::System::Power::{
     ES_CONTINUOUS, ES_SYSTEM_REQUIRED, SetThreadExecutionState,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
+use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows::Win32::UI::Shell::{
     ITaskbarList3, TBPF_ERROR, TBPF_NOPROGRESS, TBPF_NORMAL, TBPF_PAUSED, TaskbarList,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GWL_EXSTYLE, GetWindowLongW, GetWindowRect, HTCAPTION, HWND_TOPMOST, SWP_FRAMECHANGED,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SendMessageW, SetWindowLongW, SetWindowPos,
-    WM_NCLBUTTONDOWN, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+    GWL_EXSTYLE, GetCursorPos, GetWindowLongW, GetWindowRect, HWND_TOPMOST, SWP_FRAMECHANGED,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowLongW, SetWindowPos, WS_EX_APPWINDOW,
+    WS_EX_TOOLWINDOW,
 };
 
 /// Strong newtype for physical device pixel coordinates.
@@ -144,22 +144,29 @@ pub fn configure_mini_window(hwnd_raw: isize) -> Result<(), Win32WindowError> {
     Ok(())
 }
 
-/// Initiates a native Win32 window drag on a frameless window (GPUI 0.2.2's `start_window_move`
-/// is a no-op on Windows). Blocks until the drag ends so callers can persist the new position.
-pub fn begin_window_drag(hwnd_raw: isize) {
+/// Returns the current physical screen cursor position.
+pub fn get_cursor_pos() -> Option<PhysicalPoint> {
+    let mut pt = POINT::default();
+    // SAFETY: `pt` is a valid stack `POINT`.
+    let ok = unsafe { GetCursorPos(&mut pt).is_ok() };
+    ok.then_some(PhysicalPoint { x: pt.x, y: pt.y })
+}
+
+pub fn set_capture(hwnd_raw: isize) {
     if hwnd_raw == 0 {
         return;
     }
     let hwnd = HWND(hwnd_raw as *mut _);
-    // SAFETY: Releases any active mouse capture and delegates move to Windows' native `HTCAPTION` loop.
+    // SAFETY: `hwnd` is a valid window handle owned by this thread.
+    unsafe {
+        let _ = SetCapture(hwnd);
+    }
+}
+
+pub fn release_capture() {
+    // SAFETY: Releases mouse capture held by the current thread.
     unsafe {
         let _ = ReleaseCapture();
-        let _ = SendMessageW(
-            hwnd,
-            WM_NCLBUTTONDOWN,
-            Some(WPARAM(HTCAPTION as usize)),
-            Some(LPARAM(0)),
-        );
     }
 }
 

@@ -6,6 +6,7 @@ pub mod theme;
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use tokio::sync::watch;
@@ -23,14 +24,40 @@ pub enum AppMode {
     Quit,
 }
 
+#[derive(Debug, Clone)]
+pub struct BrowserIntakeNotice {
+    pub filename: String,
+    pub at: Instant,
+}
+
 pub struct SharedAppContext {
     pub engine: Arc<DownloadEngine>,
     pub config: Mutex<Config>,
     pub config_path: PathBuf,
     pub mode_tx: watch::Sender<AppMode>,
+    pub intake_notice: Mutex<Option<BrowserIntakeNotice>>,
 }
 
 impl SharedAppContext {
+    pub fn notify_browser_intake(&self, filename: String) {
+        if let Ok(mut guard) = self.intake_notice.lock() {
+            *guard = Some(BrowserIntakeNotice {
+                filename,
+                at: Instant::now(),
+            });
+        }
+    }
+
+    pub fn active_browser_intake(&self) -> Option<String> {
+        let mut guard = self.intake_notice.lock().ok()?;
+        let notice = guard.as_ref()?;
+        if notice.at.elapsed() < Duration::from_secs(3) {
+            Some(notice.filename.clone())
+        } else {
+            *guard = None;
+            None
+        }
+    }
     pub fn request_mode(&self, mode: AppMode) {
         if matches!(mode, AppMode::Full | AppMode::Mini) {
             let last = match mode {

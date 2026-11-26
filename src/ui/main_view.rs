@@ -477,6 +477,23 @@ impl Render for MainView {
                     )
                     .when_some(self.status_error.as_ref(), |el, err| {
                         el.child(div().text_xs().text_color(theme.danger).child(err.clone()))
+                    })
+                    .when_some(self.shared.active_browser_intake(), |el, name| {
+                        el.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .px_2p5()
+                                .py_1()
+                                .rounded_md()
+                                .bg(theme.surface)
+                                .border_1()
+                                .border_color(theme.accent)
+                                .text_xs()
+                                .text_color(theme.accent)
+                                .child(format!("↓ Caught from browser · {name}")),
+                        )
                     }),
             )
             .child(

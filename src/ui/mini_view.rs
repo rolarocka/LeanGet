@@ -5,8 +5,8 @@ use gpui::{Context, CursorStyle, MouseButton, Window, div, prelude::*, px};
 use crate::config::MiniWindowPos;
 use crate::core::model::EngineSnapshot;
 use crate::io::win32_window::{
-    PhysicalPoint, PhysicalRect, begin_window_drag, clamp_to_nearest_monitor,
-    configure_mini_window, get_window_rect, set_window_position,
+    PhysicalPoint, PhysicalRect, clamp_to_nearest_monitor, configure_mini_window, get_cursor_pos,
+    get_window_rect, release_capture, set_capture, set_window_position,
 };
 use crate::ui::theme::ThemeTokens;
 use crate::ui::{
@@ -20,6 +20,7 @@ pub struct MiniView {
     shared: Arc<SharedAppContext>,
     snapshot: EngineSnapshot,
     configured: bool,
+    drag_origin: Option<(PhysicalPoint, PhysicalPoint)>,
 }
 
 impl MiniView {
@@ -77,6 +78,7 @@ impl MiniView {
             shared,
             snapshot,
             configured: false,
+            drag_origin: None,
         }
     }
 
@@ -170,20 +172,63 @@ impl Render for MiniView {
                 .into_any_element()
         };
 
+        let has_intake_pulse = self.shared.active_browser_intake().is_some();
+
         div()
             .flex()
             .flex_col()
             .justify_between()
             .size_full()
             .bg(theme.bg)
+            .when(has_intake_pulse, |el| el.border_1().border_color(theme.accent))
             .px_2p5()
             .py_1p5()
             .cursor(CursorStyle::OpenHand)
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, window, _| {
-                    if let Some(hwnd) = hwnd_from_window(window) {
-                        begin_window_drag(hwnd);
+                    if let Some(hwnd) = hwnd_from_window(window)
+                        && let (Some(cursor), Some(rect)) = (get_cursor_pos(), get_window_rect(hwnd))
+                    {
+                        set_capture(hwnd);
+                        this.drag_origin = Some((
+                            cursor,
+                            PhysicalPoint {
+                                x: rect.left,
+                                y: rect.top,
+                            },
+                        ));
+                    }
+                }),
+            )
+            .on_mouse_move(cx.listener(|this, _, window, _| {
+                if let Some((start_cursor, start_win)) = this.drag_origin
+                    && let Some(hwnd) = hwnd_from_window(window)
+                    && let Some(cur) = get_cursor_pos()
+                {
+                    set_window_position(
+                        hwnd,
+                        PhysicalPoint {
+                            x: start_win.x + (cur.x - start_cursor.x),
+                            y: start_win.y + (cur.y - start_cursor.y),
+                        },
+                    );
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, window, _| {
+                    if this.drag_origin.take().is_some() {
+                        release_capture();
+                        save_mini_position(&this.shared, window);
+                    }
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _, window, _| {
+                    if this.drag_origin.take().is_some() {
+                        release_capture();
                         save_mini_position(&this.shared, window);
                     }
                 }),
