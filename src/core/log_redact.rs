@@ -1,8 +1,11 @@
 /// Masks sensitive query parameter values (signed URLs, SAS tokens, auth keys) and
 /// inline credential headers before text is written to stderr or logs.
 pub fn redact_log_text(input: &str) -> String {
-    const SENSITIVE_PARAMS: [&str; 16] = [
+    const SENSITIVE_PARAMS: [&str; 24] = [
         "token",
+        "access_token",
+        "refresh_token",
+        "id_token",
         "sig",
         "signature",
         "x-amz-signature",
@@ -10,6 +13,9 @@ pub fn redact_log_text(input: &str) -> String {
         "x-amz-security-token",
         "x-goog-signature",
         "x-goog-credential",
+        "client_secret",
+        "password",
+        "code",
         "sv",
         "se",
         "sp",
@@ -18,6 +24,8 @@ pub fn redact_log_text(input: &str) -> String {
         "auth",
         "key",
         "hdnea",
+        "session",
+        "ticket",
     ];
 
     let mut out = String::with_capacity(input.len());
@@ -25,7 +33,7 @@ pub fn redact_log_text(input: &str) -> String {
     while !rest.is_empty() {
         let mut matched_prefix: Option<&str> = None;
         for param in SENSITIVE_PARAMS {
-            for sep in ['?', '&'] {
+            for sep in ['?', '&', '#'] {
                 let needle_len = 1 + param.len() + 1;
                 if rest.len() >= needle_len {
                     let bytes = rest.as_bytes();
@@ -48,7 +56,7 @@ pub fn redact_log_text(input: &str) -> String {
             out.push_str("***");
             rest = &rest[prefix.len()..];
             let end = rest
-                .find(['&', ' ', '\t', '\r', '\n', '"', '\'', ')'])
+                .find(['&', '#', ' ', '\t', '\r', '\n', '"', '\'', ')'])
                 .unwrap_or(rest.len());
             rest = &rest[end..];
             continue;
@@ -78,5 +86,16 @@ mod tests {
         assert!(redacted.contains("foo=bar"));
         assert!(redacted.contains("X-Amz-Signature=***"));
         assert!(redacted.contains("token=***"));
+    }
+
+    #[test]
+    fn masks_oauth_parameters_and_fragments() {
+        let raw = "https://example.com/cb?access_token=A&refresh_token=R&client_secret=S&password=P&code=C#token=F";
+        let redacted = redact_log_text(raw);
+        for secret in ["A", "R", "S", "P", "C", "F"] {
+            assert!(!redacted.contains(&format!("={secret}")), "{redacted}");
+        }
+        assert!(redacted.contains("access_token=***"));
+        assert!(redacted.contains("#token=***"));
     }
 }

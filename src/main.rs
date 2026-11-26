@@ -286,7 +286,7 @@ fn main() -> ExitCode {
 
     // Dedicated Win32 Tray thread (stays alive across Zero-VRAM Tray transitions).
     let shared_tray = Arc::clone(&shared);
-    let tray = TrayController::start("LeanGet · Idle", move |event| match event {
+    let tray_result = TrayController::start("LeanGet · Idle", move |event| match event {
         TrayEvent::LeftClick => {
             let mode = match shared_tray.config_snapshot().last_visible_mode {
                 LastVisibleMode::Mini => AppMode::Mini,
@@ -307,12 +307,22 @@ fn main() -> ExitCode {
             shared_tray.toggle_focus_mode();
         }
         TrayEvent::Quit => shared_tray.request_mode(AppMode::Quit),
-    })
-    .ok()
-    .map(Arc::new);
+    });
+    let tray = match tray_result {
+        Ok(tray) => Some(Arc::new(tray)),
+        Err(err) => {
+            eprintln!("[leanget] tray unavailable: {err}");
+            None
+        }
+    };
 
     if let Some(ref t) = tray {
         let _ = tray_cell.set(Arc::clone(t));
+    }
+    if tray.is_none() && shared.current_mode() == AppMode::Tray {
+        // Never enter the invisible Tray wait loop without a tray icon. Fall back to a visible
+        // window so the user has a normal quit path.
+        shared.request_mode(AppMode::Full);
     }
 
     if let (Some(t), Some(reason)) = (tray.as_ref(), ipc_unavailable.as_deref()) {
@@ -488,6 +498,11 @@ fn main() -> ExitCode {
                 }
             }
             AppMode::Tray => {
+                if tray.is_none() {
+                    // Closing to tray without a tray controller would leave a headless,
+                    // unquittable process; exit instead.
+                    break;
+                }
                 let mut mode_rx = shared.subscribe_mode();
                 let next = runtime.block_on(async move {
                     let _ = mode_rx.wait_for(|&m| m != AppMode::Tray).await;

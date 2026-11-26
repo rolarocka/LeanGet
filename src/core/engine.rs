@@ -45,6 +45,9 @@ const MAX_COOPERATIVE_RETRIES: u32 = 12;
 const MIN_EOF_RETRY_BYTES: u64 = 64 * 1024;
 /// Maximum time a body read may stall before the transfer is failed (resets on every read).
 const READ_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Maximum time to wait for response headers before failing the attempt. Body reads keep using
+/// [`READ_IDLE_TIMEOUT`]; this bound deliberately does not apply to the whole transfer.
+const REQUEST_HEADER_TIMEOUT: Duration = Duration::from_secs(20);
 
 #[derive(Debug, thiserror::Error)]
 pub enum EngineError {
@@ -121,10 +124,13 @@ pub struct DownloadEngine {
     runtime: tokio::runtime::Handle,
     client: RwLock<Client>,
     read_idle_timeout: Duration,
+    header_timeout: Duration,
     throttle: Arc<GlobalThrottle>,
     host_caps: Arc<Mutex<HashMap<String, (u8, Instant)>>>,
     state_path: PathBuf,
     state: Mutex<EngineState>,
+    /// Serializes state-file writes so an older snapshot can never land after a newer one.
+    state_save_lock: Mutex<()>,
     snapshot_tx: watch::Sender<EngineSnapshot>,
     ticker_running: AtomicBool,
 }
@@ -163,6 +169,24 @@ impl DownloadEngine {
         state_path: PathBuf,
         read_idle_timeout: Duration,
     ) -> Result<Arc<Self>, EngineError> {
+        Self::new_with_timeouts(
+            runtime,
+            config,
+            persisted,
+            state_path,
+            read_idle_timeout,
+            REQUEST_HEADER_TIMEOUT,
+        )
+    }
+
+    fn new_with_timeouts(
+        runtime: tokio::runtime::Handle,
+        config: &Config,
+        persisted: PersistedState,
+        state_path: PathBuf,
+        read_idle_timeout: Duration,
+        header_timeout: Duration,
+    ) -> Result<Arc<Self>, EngineError> {
         let client = build_http_client(config.proxy_url.as_deref())?;
 
         let max_id = persisted.items.iter().map(|i| i.id.0).max().unwrap_or(0);
@@ -192,10 +216,12 @@ impl DownloadEngine {
             runtime,
             client: RwLock::new(client),
             read_idle_timeout,
+            header_timeout,
             throttle,
             host_caps: Arc::new(Mutex::new(HashMap::new())),
             state_path,
             state: Mutex::new(initial_state),
+            state_save_lock: Mutex::new(()),
             snapshot_tx,
             ticker_running: AtomicBool::new(false),
         }))
@@ -556,6 +582,7 @@ impl DownloadEngine {
             return Err(EngineError::UnsupportedScheme);
         }
         let next_url = parsed.to_string();
+        let next_origin = parsed.origin();
 
         let meta_path = {
             let mut guard = self.state.lock().map_err(|_| EngineError::NotFound(id))?;
@@ -572,7 +599,15 @@ impl DownloadEngine {
                     "completed downloads cannot change URL".to_string(),
                 ));
             }
+            let origin_changed = Url::parse(&item.url)
+                .map(|old| old.origin() != next_origin)
+                .unwrap_or(true);
             item.url = next_url.clone();
+            // Cookies were collected for the old origin. Never carry them across an origin
+            // change; a caller that has fresh cookies for the new origin may supply them below.
+            if origin_changed {
+                item.cookies = None;
+            }
             if let Some(c) = new_cookies.filter(|s| !s.trim().is_empty()) {
                 item.cookies = Some(c);
             }
@@ -988,7 +1023,11 @@ impl DownloadEngine {
                     }
                     Err(TaskAbort::Removed) => {}
                     Err(TaskAbort::Failed(msg)) => {
-                        entry.status = DownloadStatus::Failed { error: msg };
+                        // reqwest errors can contain the full signed URL; never persist or show it
+                        // unredacted.
+                        entry.status = DownloadStatus::Failed {
+                            error: redact_log_text(&msg),
+                        };
                         entry.speed_bps = 0;
                         entry.eta_secs = None;
                     }
@@ -1037,7 +1076,7 @@ impl DownloadEngine {
             ));
         }
 
-        let probe = self.probe_url(item).await.map_err(TaskAbort::Failed)?;
+        let probe = self.probe_url(item, cancel_rx).await?;
         match *cancel_rx.borrow() {
             StopReason::Pause => return Err(TaskAbort::Paused),
             StopReason::CancelRemove => return Err(TaskAbort::Removed),
@@ -1173,9 +1212,12 @@ impl DownloadEngine {
                     item,
                     &probe,
                     &mut meta,
-                    shared_file.clone(),
-                    cancel_rx,
-                    live_bytes,
+                    RangedContext {
+                        max_segments,
+                        shared_file: Arc::clone(&shared_file),
+                        cancel_rx: cancel_rx.clone(),
+                        live_bytes: Arc::clone(live_bytes),
+                    },
                 )
                 .await;
             drop(shared_file);
@@ -1223,12 +1265,10 @@ impl DownloadEngine {
             let _ = fs::remove_file(&item.meta_path);
             item.downloaded_bytes = 0;
             live_bytes.store(0, Ordering::Relaxed);
-            let resp = self
+            let request = self
                 .build_get_request_url(&probe.final_url, item)
-                .header(ACCEPT_ENCODING, "identity")
-                .send()
-                .await
-                .map_err(|e| TaskAbort::Failed(e.to_string()))?;
+                .header(ACCEPT_ENCODING, "identity");
+            let resp = self.send_with_cancel(request, cancel_rx).await?;
             if !resp.status().is_success() {
                 return Err(TaskAbort::Failed(format!("HTTP {}", resp.status())));
             }
@@ -1254,14 +1294,23 @@ impl DownloadEngine {
         if let Err(e) = atomic_fs::rename_with_retry(&item.part_path, &item.target_path) {
             // The placeholder is the empty file `claim_final_target` just created.
             let _ = fs::remove_file(&item.target_path);
+            let _ = fs::remove_file(Self::claim_marker_for(&item.target_path));
             return Err(TaskAbort::Failed(e.to_string()));
         }
         let _ = fs::remove_file(&item.meta_path);
+        let _ = fs::remove_file(Self::claim_marker_for(&item.target_path));
 
         item.downloaded_bytes = live_bytes.load(Ordering::Relaxed);
         if item.total_bytes.is_none() {
             item.total_bytes = Some(item.downloaded_bytes);
         }
+
+        // The target is already atomically in place. Persist completion before SHA-256/extraction
+        // so a quit or crash during post-processing cannot make the next session re-download it.
+        // `run_download_task` still increments the completion stats once when it observes `Ok(())`.
+        item.status = DownloadStatus::Completed;
+        self.sync_item_metadata(item);
+        self.persist_state();
 
         let (write_motw, should_extract, recycle_archive) = self
             .state
@@ -1331,6 +1380,16 @@ impl DownloadEngine {
             .unwrap_or_default()
     }
 
+    /// Sidecar proving that a 0-byte target is LeanGet's own claim placeholder, not a foreign
+    /// file that happened to be empty. Removed after a successful rename.
+    fn claim_marker_for(target: &Path) -> PathBuf {
+        let name = target
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "download".to_string());
+        target.with_file_name(format!("{name}.leanget.claim"))
+    }
+
     /// Atomically claims a free final path by creating an empty placeholder with `create_new`.
     /// If the planned target already exists (a foreign file appeared), a deduplicated name is
     /// claimed instead and `item` is updated. The caller renames the `.part` over the placeholder.
@@ -1350,12 +1409,20 @@ impl DownloadEngine {
                             .unwrap_or_else(|| item.filename.clone());
                         item.target_path = candidate;
                     }
+                    let marker = Self::claim_marker_for(&item.target_path);
+                    if let Err(err) = fs::write(&marker, b"") {
+                        let _ = fs::remove_file(&item.target_path);
+                        return Err(TaskAbort::Failed(format!(
+                            "failed to create finalization marker: {err}"
+                        )));
+                    }
                     return Ok(());
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    // A crash between `claim_final_target` and `rename_with_retry` leaves a 0-byte
-                    // placeholder at our own target path; reuse it instead of deduplicating.
+                    // Only reuse a 0-byte target when our own marker proves it is a crash
+                    // placeholder; a foreign empty file must be deduplicated instead.
                     if candidate == item.target_path
+                        && Self::claim_marker_for(&candidate).is_file()
                         && fs::metadata(&candidate).is_ok_and(|m| m.is_file() && m.len() == 0)
                     {
                         return Ok(());
@@ -1384,10 +1451,14 @@ impl DownloadEngine {
         item: &DownloadItem,
         probe: &ProbeResult,
         meta: &mut PartMeta,
-        shared_file: Arc<File>,
-        cancel_rx: &watch::Receiver<StopReason>,
-        live_bytes: &Arc<AtomicU64>,
+        context: RangedContext,
     ) -> Result<(), RangedOutcome> {
+        let RangedContext {
+            max_segments,
+            shared_file,
+            cancel_rx,
+            live_bytes,
+        } = context;
         let work_segments: Vec<Arc<ActiveSegment>> = meta
             .segments
             .iter()
@@ -1427,14 +1498,14 @@ impl DownloadEngine {
 
         let (restart_tx, mut restart_rx) = watch::channel(false);
         let validator = if_range_validator(meta, probe.date.as_deref());
+        let expected_total = meta.total_bytes;
         let healthy_workers = Arc::new(AtomicUsize::new(0));
         let allow_retries = self.read_idle_timeout >= Duration::from_secs(5);
         let worker_count = {
-            let max_workers = self
-                .state
-                .lock()
-                .map(|g| usize::from(g.segments_per_download.max(1)))
-                .unwrap_or(4);
+            // Respect the cap computed by activate_item (site rule / host backoff). Existing
+            // segment metadata may contain more segments; fewer workers simply process them
+            // sequentially, so the server never sees more concurrent connections than allowed.
+            let max_workers = usize::from(max_segments.max(1));
             let unfinished = meta.segments.iter().filter(|s| !s.is_complete()).count();
             unfinished.min(max_workers)
         };
@@ -1452,7 +1523,8 @@ impl DownloadEngine {
             let throttle = Arc::clone(&self.throttle);
             let host_caps_ref = Arc::clone(&self.host_caps);
             let read_idle_timeout = self.read_idle_timeout;
-            let total_live = Arc::clone(live_bytes);
+            let header_timeout = self.header_timeout;
+            let total_live = Arc::clone(&live_bytes);
             let table = Arc::clone(&work_table);
             let counters = ctrl_counters.clone();
             let healthy = Arc::clone(&healthy_workers);
@@ -1479,14 +1551,32 @@ impl DownloadEngine {
                             &redirect_url
                         };
 
+                        match *seg_cancel.borrow() {
+                            StopReason::Pause => {
+                                return Err(SegmentErr::Paused);
+                            }
+                            StopReason::CancelRemove => {
+                                return Err(SegmentErr::Removed);
+                            }
+                            StopReason::Running => {}
+                        }
+
                         let mut req = client.get(active_url);
                         if let Some(ref ua) = user_agent {
                             req = req.header(USER_AGENT, ua);
                         }
-                        if let Some(ref referer) = referrer {
+                        // Cookies belong to the original download URL. Referrers are reduced to
+                        // their origin when the redirect target differs, so page tokens do not
+                        // follow the request to another host.
+                        let send_referer = referrer
+                            .as_deref()
+                            .and_then(|value| referer_for_request(value, active_url));
+                        if let Some(ref referer) = send_referer {
                             req = req.header(REFERER, referer);
                         }
-                        if let Some(ref c) = cookies {
+                        if same_origin(&original_url, active_url)
+                            && let Some(ref c) = cookies
+                        {
                             req = req.header(COOKIE, c);
                         }
                         req = req
@@ -1505,10 +1595,53 @@ impl DownloadEngine {
                         }
 
                         let attempt_outcome: Result<(), AttemptFailure> = async {
-                            let resp = req.send().await.map_err(|e| AttemptFailure::Retry {
-                                msg: e.to_string(),
-                                delay: None,
-                            })?;
+                            enum HeaderOutcome {
+                                Stopped(StopReason),
+                                TimedOut,
+                                Response(Result<Response, reqwest::Error>),
+                            }
+
+                            let header_outcome = tokio::select! {
+                                biased;
+                                _ = seg_cancel.changed() => {
+                                    HeaderOutcome::Stopped(*seg_cancel.borrow())
+                                }
+                                result = tokio::time::timeout(header_timeout, req.send()) => {
+                                    match result {
+                                        Ok(response) => HeaderOutcome::Response(response),
+                                        Err(_) => HeaderOutcome::TimedOut,
+                                    }
+                                }
+                            };
+                            let resp = match header_outcome {
+                                HeaderOutcome::Stopped(StopReason::Pause) => {
+                                    return Err(AttemptFailure::Fatal(SegmentErr::Paused));
+                                }
+                                HeaderOutcome::Stopped(StopReason::CancelRemove) => {
+                                    return Err(AttemptFailure::Fatal(SegmentErr::Removed));
+                                }
+                                HeaderOutcome::Stopped(StopReason::Running) => {
+                                    return Err(AttemptFailure::Fatal(SegmentErr::Failed(
+                                        "download stop state changed unexpectedly".to_string(),
+                                    )));
+                                }
+                                HeaderOutcome::TimedOut => {
+                                    return Err(AttemptFailure::Retry {
+                                        msg: format!(
+                                            "request header timeout after {}s",
+                                            header_timeout.as_secs()
+                                        ),
+                                        delay: None,
+                                    });
+                                }
+                                HeaderOutcome::Response(Ok(response)) => response,
+                                HeaderOutcome::Response(Err(err)) => {
+                                    return Err(AttemptFailure::Retry {
+                                        msg: err.to_string(),
+                                        delay: None,
+                                    });
+                                }
+                            };
 
                             let status = resp.status();
                             if status == StatusCode::OK {
@@ -1576,6 +1709,18 @@ impl DownloadEngine {
                                     "server returned bytes starting at {start}, expected {request_offset}"
                                 ))));
                             }
+                            if let (Some(expected), Some(actual)) = (
+                                expected_total,
+                                resp.headers()
+                                    .get(CONTENT_RANGE)
+                                    .and_then(|v| v.to_str().ok())
+                                    .and_then(parse_content_range_total),
+                            ) && expected != actual
+                            {
+                                return Err(AttemptFailure::Fatal(SegmentErr::Failed(format!(
+                                    "server total changed while resuming: expected {expected}, got {actual}"
+                                ))));
+                            }
 
                             let mut stream = resp.bytes_stream();
                             let mut write_buf = Vec::with_capacity(WRITE_BUF_BYTES);
@@ -1607,15 +1752,28 @@ impl DownloadEngine {
                                         }
                                     }
                                     chunk_res = tokio::time::timeout(read_idle_timeout, stream.next()) => {
-                                        let Some(chunk_res) = chunk_res.map_err(|_| AttemptFailure::Retry {
-                                            msg: "read idle timeout".to_string(),
-                                            delay: None,
-                                        })? else {
+                                        let chunk_res = match chunk_res {
+                                            Ok(value) => value,
+                                            Err(_) => {
+                                                // Commit the bytes received so far before retrying;
+                                                // otherwise a trickling server makes no progress and
+                                                // the same bytes are downloaded forever.
+                                                flush_segment_buf(&file, &seg, &mut write_buf, &total_live)
+                                                    .map_err(AttemptFailure::Fatal)?;
+                                                return Err(AttemptFailure::Retry {
+                                                    msg: "read idle timeout".to_string(),
+                                                    delay: None,
+                                                });
+                                            }
+                                        };
+                                        let Some(chunk_res) = chunk_res else {
                                             break;
                                         };
                                         let chunk = match chunk_res {
                                             Ok(c) => c,
                                             Err(e) => {
+                                                flush_segment_buf(&file, &seg, &mut write_buf, &total_live)
+                                                    .map_err(AttemptFailure::Fatal)?;
                                                 if bytes_this_attempt >= MIN_EOF_RETRY_BYTES {
                                                     return Err(AttemptFailure::Retry {
                                                         msg: e.to_string(),
@@ -1634,7 +1792,6 @@ impl DownloadEngine {
                                             healthy_guard = Some(HealthyGuard::enter(&healthy));
                                         }
                                         consecutive_failures = 0;
-                                        own_retries = 0;
 
                                         let _ = throttle
                                             .acquire_unless(chunk.len(), stop_requested(&mut seg_cancel))
@@ -1917,12 +2074,52 @@ impl DownloadEngine {
         Ok(())
     }
 
-    async fn probe_url(&self, item: &DownloadItem) -> Result<ProbeResult, String> {
+    /// Sends a request while enforcing the header timeout and reacting to pause/removal. The
+    /// body read timeout is applied later, per chunk, so slow but progressing downloads survive.
+    async fn send_with_cancel(
+        &self,
+        request: reqwest::RequestBuilder,
+        cancel_rx: &watch::Receiver<StopReason>,
+    ) -> Result<Response, TaskAbort> {
+        match *cancel_rx.borrow() {
+            StopReason::Pause => return Err(TaskAbort::Paused),
+            StopReason::CancelRemove => return Err(TaskAbort::Removed),
+            StopReason::Running => {}
+        }
+
+        let mut cancel = cancel_rx.clone();
+        tokio::select! {
+            biased;
+            _ = cancel.changed() => match *cancel.borrow() {
+                StopReason::Pause => Err(TaskAbort::Paused),
+                StopReason::CancelRemove => Err(TaskAbort::Removed),
+                StopReason::Running => Err(TaskAbort::Failed(
+                    "download stop state changed unexpectedly".to_string(),
+                )),
+            },
+            result = tokio::time::timeout(self.header_timeout, request.send()) => {
+                match result {
+                    Ok(Ok(response)) => Ok(response),
+                    Ok(Err(err)) => Err(TaskAbort::Failed(err.to_string())),
+                    Err(_) => Err(TaskAbort::Failed(format!(
+                        "request header timeout after {}s",
+                        self.header_timeout.as_secs()
+                    ))),
+                }
+            }
+        }
+    }
+
+    async fn probe_url(
+        &self,
+        item: &DownloadItem,
+        cancel_rx: &watch::Receiver<StopReason>,
+    ) -> Result<ProbeResult, TaskAbort> {
         let client = self.http_client();
         let head_req = self
-            .attach_headers(client.head(&item.url), item)
+            .attach_headers(client.head(&item.url), item, &item.url)
             .header(ACCEPT_ENCODING, "identity");
-        let head_resp = head_req.send().await.map_err(|e| e.to_string())?;
+        let head_resp = self.send_with_cancel(head_req, cancel_rx).await?;
 
         if head_resp.status().is_success() {
             let final_url = head_resp.url().to_string();
@@ -1934,10 +2131,10 @@ impl DownloadEngine {
                 .as_deref()
                 .is_some_and(|d| d.to_ascii_lowercase().contains("attachment"));
             if !has_attachment && is_html_interstitial(ct.as_deref(), &effective_name) {
-                return Err(
+                return Err(TaskAbort::Failed(
                     "Server returned a web page instead of a file (login or confirmation may be required)"
                         .to_string(),
-                );
+                ));
             }
             let total_bytes = headers
                 .get(CONTENT_LENGTH)
@@ -1965,13 +2162,11 @@ impl DownloadEngine {
         // servers answer HEAD with 403/404/400 while serving GET); a failing GET reports its own
         // status as the final error.
         {
-            let get_resp = self
+            let get_req = self
                 .build_get_request(item)
                 .header(RANGE, "bytes=0-0")
-                .header(ACCEPT_ENCODING, "identity")
-                .send()
-                .await
-                .map_err(|e| e.to_string())?;
+                .header(ACCEPT_ENCODING, "identity");
+            let get_resp = self.send_with_cancel(get_req, cancel_rx).await?;
             let final_url = get_resp.url().to_string();
             let status = get_resp.status();
             let headers = get_resp.headers();
@@ -1992,7 +2187,7 @@ impl DownloadEngine {
                         content_type: header_str(headers, CONTENT_TYPE),
                     });
                 }
-                return Err(format!("HTTP {status}"));
+                return Err(TaskAbort::Failed(format!("HTTP {status}")));
             }
             if !status.is_success() {
                 if matches!(
@@ -2001,7 +2196,7 @@ impl DownloadEngine {
                 ) {
                     self.record_host_throttle(&final_url, 1);
                 }
-                return Err(format!("HTTP {status}"));
+                return Err(TaskAbort::Failed(format!("HTTP {status}")));
             }
             let cd = header_str(headers, CONTENT_DISPOSITION);
             let ct = header_str(headers, CONTENT_TYPE);
@@ -2010,10 +2205,10 @@ impl DownloadEngine {
                 .as_deref()
                 .is_some_and(|d| d.to_ascii_lowercase().contains("attachment"));
             if !has_attachment && is_html_interstitial(ct.as_deref(), &effective_name) {
-                return Err(
+                return Err(TaskAbort::Failed(
                     "Server returned a web page instead of a file (login or confirmation may be required)"
                         .to_string(),
-                );
+                ));
             }
             let total_from_range = headers
                 .get(CONTENT_RANGE)
@@ -2051,21 +2246,30 @@ impl DownloadEngine {
 
     fn build_get_request_url(&self, url: &str, item: &DownloadItem) -> reqwest::RequestBuilder {
         let client = self.http_client();
-        self.attach_headers(client.get(url), item)
+        self.attach_headers(client.get(url), item, url)
     }
 
     fn attach_headers(
         &self,
         mut req: reqwest::RequestBuilder,
         item: &DownloadItem,
+        request_url: &str,
     ) -> reqwest::RequestBuilder {
         if let Some(ref ua) = item.user_agent {
             req = req.header(USER_AGENT, ua);
         }
-        if let Some(ref referer) = item.referrer {
+        if let Some(referer) = item
+            .referrer
+            .as_deref()
+            .and_then(|value| referer_for_request(value, request_url))
+        {
             req = req.header(REFERER, referer);
         }
-        if let Some(ref cookies) = item.cookies {
+        // The browser collected these cookies for the original download URL. A redirect to a
+        // different origin must not receive them.
+        if same_origin(&item.url, request_url)
+            && let Some(ref cookies) = item.cookies
+        {
             req = req.header(COOKIE, cookies);
         }
         req
@@ -2098,6 +2302,13 @@ impl DownloadEngine {
     }
 
     fn persist_state(&self) {
+        // Hold the save lock across the clone and the write: a slower, older snapshot must never
+        // be renamed over a newer one. The state mutex is only held for the clone, so other
+        // engine operations are not blocked by the fsync/rename.
+        let _save = self
+            .state_save_lock
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
         let persisted = {
             let Ok(guard) = self.state.lock() else {
                 return;
@@ -2116,6 +2327,7 @@ impl DownloadEngine {
     }
 }
 
+#[derive(Debug, Clone)]
 struct ProbeResult {
     final_url: String,
     total_bytes: Option<u64>,
@@ -2158,6 +2370,15 @@ enum RangedOutcome {
         abort: TaskAbort,
         part_synced: bool,
     },
+}
+
+/// Execution state for one ranged download. Grouped to keep the worker signature readable and
+/// avoid passing the file/cancel/total bundle individually.
+struct RangedContext {
+    max_segments: u8,
+    shared_file: Arc<File>,
+    cancel_rx: watch::Receiver<StopReason>,
+    live_bytes: Arc<AtomicU64>,
 }
 
 enum SegmentErr {
@@ -2336,13 +2557,43 @@ fn if_range_validator(meta: &PartMeta, response_date: Option<&str>) -> Option<St
 }
 
 fn validators_match(meta: &PartMeta, probe: &ProbeResult) -> bool {
-    if let (Some(a), Some(b)) = (&meta.etag, &probe.etag) {
-        return a == b;
+    // Only a validator that can actually be used for If-Range may authorize a resume. A weak
+    // ETag is not a strong validator; if there is no strong ETag we fall back to Last-Modified.
+    if meta.etag.as_deref().is_some_and(is_strong_etag) {
+        return matches!(
+            (&meta.etag, &probe.etag),
+            (Some(a), Some(b)) if a == b && is_strong_etag(b)
+        );
     }
     if let (Some(a), Some(b)) = (&meta.last_modified, &probe.last_modified) {
         return a == b;
     }
-    meta.etag.is_none() && meta.last_modified.is_none()
+    false
+}
+
+/// True when both URLs share scheme, host and effective port. Used to keep browser cookies
+/// scoped to the origin for which the extension collected them.
+fn same_origin(a: &str, b: &str) -> bool {
+    let (Ok(a), Ok(b)) = (Url::parse(a), Url::parse(b)) else {
+        return false;
+    };
+    a.origin() == b.origin()
+}
+
+/// Keeps the full referrer for same-origin requests. For cross-origin redirects only the origin
+/// is forwarded, so a page URL containing tokens is not leaked to another host.
+fn referer_for_request(referrer: &str, request_url: &str) -> Option<String> {
+    let mut parsed = Url::parse(referrer).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
+    let _ = parsed.set_username("");
+    let _ = parsed.set_password(None);
+    if same_origin(parsed.as_str(), request_url) {
+        Some(parsed.to_string())
+    } else {
+        Some(parsed.origin().ascii_serialization())
+    }
 }
 
 fn header_str(headers: &reqwest::header::HeaderMap, name: reqwest::header::HeaderName) -> Option<String> {
@@ -3471,6 +3722,305 @@ mod tests {
             .expect("add")
     }
 
+    fn engine_with_header_timeout(
+        dir: &Path,
+        header_timeout: Duration,
+    ) -> Arc<DownloadEngine> {
+        let cfg = test_config(dir);
+        DownloadEngine::new_with_timeouts(
+            tokio::runtime::Handle::current(),
+            &cfg,
+            PersistedState::default(),
+            dir.join("state.toml"),
+            READ_IDLE_TIMEOUT,
+            header_timeout,
+        )
+        .expect("engine")
+    }
+
+    #[test]
+    fn origin_policy_helpers_are_strict_and_origin_only_for_cross_origin_referrers() {
+        assert!(same_origin("http://example.com/a", "http://example.com:80/b"));
+        assert!(same_origin("https://example.com/a", "https://example.com/b"));
+        assert!(!same_origin("http://example.com/a", "https://example.com/a"));
+        assert!(!same_origin("http://example.com/a", "http://example.com:8080/a"));
+        assert!(!same_origin("not a url", "http://example.com/a"));
+
+        assert_eq!(
+            referer_for_request(
+                "https://example.com/page?token=SECRET",
+                "https://example.com/file"
+            ),
+            Some("https://example.com/page?token=SECRET".to_string())
+        );
+        assert_eq!(
+            referer_for_request(
+                "https://example.com/page?token=SECRET",
+                "https://cdn.example.net/file"
+            ),
+            Some("https://example.com".to_string())
+        );
+    }
+
+    #[test]
+    fn resume_requires_a_strong_validator() {
+        let base_meta = PartMeta {
+            url: "https://example.com/file.bin".to_string(),
+            etag: None,
+            last_modified: None,
+            total_bytes: Some(1024),
+            supports_ranges: true,
+            segments: Vec::new(),
+        };
+        let probe = ProbeResult {
+            final_url: "https://example.com/file.bin".to_string(),
+            total_bytes: Some(1024),
+            supports_ranges: true,
+            etag: None,
+            last_modified: None,
+            date: None,
+            content_disposition: None,
+            content_type: None,
+        };
+
+        assert!(!validators_match(&base_meta, &probe));
+        assert!(!validators_match(
+            &PartMeta { etag: Some("W/\"v1\"".to_string()), ..base_meta.clone() },
+            &ProbeResult { etag: Some("W/\"v1\"".to_string()), ..probe.clone() },
+        ));
+        assert!(validators_match(
+            &PartMeta { etag: Some("\"v1\"".to_string()), ..base_meta.clone() },
+            &ProbeResult { etag: Some("\"v1\"".to_string()), ..probe.clone() },
+        ));
+        assert!(validators_match(
+            &PartMeta {
+                etag: Some("W/\"v1\"".to_string()),
+                last_modified: Some("Wed, 21 Oct 2015 07:28:00 GMT".to_string()),
+                ..base_meta.clone()
+            },
+            &ProbeResult {
+                etag: Some("W/\"v1\"".to_string()),
+                last_modified: Some("Wed, 21 Oct 2015 07:28:00 GMT".to_string()),
+                ..probe
+            },
+        ));
+    }
+
+    // LG-01: a redirect to another origin must not receive the original origin's cookies or a
+    // full referrer containing page tokens.
+    #[tokio::test]
+    async fn cross_origin_redirect_does_not_forward_cookies_or_full_referrer() {
+        let dir = fresh_dir("cookie_origin_cross");
+        let body = payload(2048);
+        let body_for_handler = body.clone();
+        let (target_url, target_log, target_server) = spawn_script_server(Arc::new(move |req| {
+            if req.method.eq_ignore_ascii_case("HEAD") {
+                vec![Step::Write(head_ok(body_for_handler.len(), ""))]
+            } else {
+                vec![
+                    Step::Write(head_ok(body_for_handler.len(), "")),
+                    Step::Write(body_for_handler.clone()),
+                ]
+            }
+        }))
+        .await;
+
+        let location = target_url.clone();
+        let (source_url, _source_log, source_server) =
+            spawn_script_server(Arc::new(move |_req| {
+                vec![Step::Write(
+                    format!(
+                        "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    )
+                    .into_bytes(),
+                )]
+            }))
+            .await;
+
+        let engine = engine_for(&dir, |_| {});
+        let mut rx = engine.subscribe();
+        let id = engine
+            .add_download(AddDownloadRequest {
+                url: source_url,
+                cookies: Some("sid=SECRET".to_string()),
+                referrer: Some("https://source.example/page?token=SECRET".to_string()),
+                ..Default::default()
+            })
+            .expect("add");
+
+        let done = wait_within(&mut rx, id, is_final, 10)
+            .await
+            .expect("redirect download final");
+        assert!(matches!(done.status, DownloadStatus::Completed), "{:?}", done.status);
+        assert_eq!(fs::read(&done.target_path).expect("read target"), body);
+
+        let get = target_log
+            .lock()
+            .expect("target log")
+            .iter()
+            .find(|r| r.method.eq_ignore_ascii_case("GET"))
+            .cloned()
+            .expect("GET reached redirect target");
+        assert_eq!(get.header("cookie"), None, "cookie leaked to redirect target");
+        assert_eq!(
+            get.header("referer"),
+            Some("https://source.example"),
+            "cross-origin referrer must be origin-only"
+        );
+
+        source_server.abort();
+        target_server.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // Control for LG-01: same-origin downloads still receive cookies and the full referrer.
+    #[tokio::test]
+    async fn same_origin_download_still_sends_cookies_and_referrer() {
+        let dir = fresh_dir("cookie_origin_same");
+        let body = payload(2048);
+        let body_for_handler = body.clone();
+        let (url, log, server) = spawn_script_server(Arc::new(move |req| {
+            if req.method.eq_ignore_ascii_case("HEAD") {
+                vec![Step::Write(head_ok(body_for_handler.len(), ""))]
+            } else {
+                vec![
+                    Step::Write(head_ok(body_for_handler.len(), "")),
+                    Step::Write(body_for_handler.clone()),
+                ]
+            }
+        }))
+        .await;
+        let referrer = format!("{url}?page=source&token=KEEP");
+        let engine = engine_for(&dir, |_| {});
+        let mut rx = engine.subscribe();
+        let id = engine
+            .add_download(AddDownloadRequest {
+                url: url.clone(),
+                cookies: Some("sid=SECRET".to_string()),
+                referrer: Some(referrer.clone()),
+                ..Default::default()
+            })
+            .expect("add");
+
+        let done = wait_within(&mut rx, id, is_final, 10)
+            .await
+            .expect("same-origin download final");
+        assert!(matches!(done.status, DownloadStatus::Completed), "{:?}", done.status);
+        let get = log
+            .lock()
+            .expect("log")
+            .iter()
+            .find(|r| r.method.eq_ignore_ascii_case("GET"))
+            .cloned()
+            .expect("GET");
+        assert_eq!(get.header("cookie"), Some("sid=SECRET"));
+        assert_eq!(get.header("referer"), Some(referrer.as_str()));
+
+        server.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // LG-02: a server that never sends headers must fail and release the active slot.
+    #[tokio::test]
+    async fn request_header_timeout_fails_and_releases_slot() {
+        let dir = fresh_dir("header_timeout");
+        let (url, _log, server) =
+            spawn_script_server(Arc::new(|_req| vec![Step::Hang])).await;
+        let engine = engine_with_header_timeout(&dir, Duration::from_millis(150));
+        let mut rx = engine.subscribe();
+        let id = add_url(&engine, &url);
+
+        let failed = wait_within(&mut rx, id, is_failed, 5)
+            .await
+            .expect("header timeout must fail the download");
+        match failed.status {
+            DownloadStatus::Failed { error } => {
+                assert!(error.contains("header timeout"), "{error}");
+            }
+            other => panic!("unexpected status: {other:?}"),
+        }
+        assert_eq!(engine.snapshot().active_count, 0);
+        assert!(
+            engine.state.lock().expect("state").active.is_empty(),
+            "timed-out task must release its active slot"
+        );
+
+        server.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // LG-02: pause/cancel must interrupt the header wait, not wait for the header timeout.
+    #[tokio::test]
+    async fn cancel_during_request_header_wait_releases_slot() {
+        let dir = fresh_dir("header_cancel");
+        let (url, _log, server) =
+            spawn_script_server(Arc::new(|_req| vec![Step::Hang])).await;
+        let engine = engine_with_header_timeout(&dir, Duration::from_secs(10));
+        let mut rx = engine.subscribe();
+        let id = add_url(&engine, &url);
+
+        wait_within(&mut rx, id, |s| matches!(s, DownloadStatus::Probing), 5)
+            .await
+            .expect("download probes");
+        engine.cancel_remove(id, false);
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let removed = !engine
+                .state
+                .lock()
+                .expect("state")
+                .active
+                .contains_key(&id);
+            if removed {
+                break;
+            }
+            assert!(Instant::now() < deadline, "cancel did not release the header wait");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(engine.snapshot().items.iter().all(|item| item.id != id));
+
+        server.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn state_save_lock_prevents_older_snapshot_from_winning() {
+        let dir = fresh_dir("state_save_lock");
+        let engine = engine_for(&dir, |_| {});
+        let path = dir.join("state.toml");
+        let guard = engine.state_save_lock.lock().expect("hold save lock");
+
+        let worker = Arc::clone(&engine);
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            worker
+                .state
+                .lock()
+                .expect("state")
+                .stats
+                .total_completed_count = 1;
+            ready_tx.send(()).expect("signal");
+            worker.persist_state();
+        });
+
+        ready_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("worker reached persist");
+        engine
+            .state
+            .lock()
+            .expect("state")
+            .stats
+            .total_completed_count = 2;
+        drop(guard);
+        handle.join().expect("worker");
+
+        let loaded = PersistedState::load_from(&path);
+        assert_eq!(loaded.stats.total_completed_count, 2);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     // E1: finalization must never silently replace a file that appeared at the target.
     #[tokio::test]
     async fn finalize_never_replaces_existing_target() {
@@ -3504,6 +4054,43 @@ mod tests {
         assert_ne!(done.target_path, target);
         assert_eq!(fs::read(&done.target_path).expect("download"), body);
         assert!(!done.part_path.exists());
+
+        server.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn finalize_does_not_replace_an_empty_foreign_target() {
+        let dir = fresh_dir("e1_empty");
+        let body = payload(64 * 1024);
+        let (url, server) = spawn_mock_server(MockServerConfig {
+            body: Arc::new(Mutex::new(body.clone())),
+            etag: Arc::new(Mutex::new("\"v1\"".to_string())),
+            accept_ranges: true,
+            chunk_delay: Duration::from_millis(100),
+            range_requests: Arc::new(AtomicUsize::new(0)),
+        })
+        .await;
+        let engine = engine_for(&dir, |_| {});
+        let mut rx = engine.subscribe();
+        let id = add_url(&engine, &url);
+        let target = engine
+            .snapshot()
+            .items
+            .iter()
+            .find(|i| i.id == id)
+            .expect("item")
+            .target_path
+            .clone();
+        // A foreign empty file must not be mistaken for LeanGet's crash placeholder.
+        fs::write(&target, b"").expect("empty sentinel");
+
+        let done = wait_within(&mut rx, id, is_final, 10).await.expect("final");
+        assert!(matches!(done.status, DownloadStatus::Completed), "{:?}", done.status);
+        assert_eq!(fs::metadata(&target).expect("sentinel exists").len(), 0);
+        assert_ne!(done.target_path, target);
+        assert_eq!(fs::read(&done.target_path).expect("download"), body);
+        assert!(!DownloadEngine::claim_marker_for(&done.target_path).exists());
 
         server.abort();
         let _ = fs::remove_dir_all(&dir);
