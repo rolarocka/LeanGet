@@ -1,0 +1,171 @@
+use std::fs::OpenOptions;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+const PIPE_NAME: &str = r"\\.\pipe\LeanGet.IPC";
+const MAX_MESSAGE_BYTES: usize = 256 * 1024;
+
+fn main() {
+    if let Err(err) = run() {
+        let escaped = escape_json_str(&err);
+        let payload = format!(r#"{{"ok":false,"error":"{escaped}"}}"#);
+        let _ = write_native_message(payload.as_bytes());
+        std::process::exit(1);
+    }
+}
+
+fn run() -> Result<(), String> {
+    let mut stdin = std::io::stdin().lock();
+    let payload = read_native_message(&mut stdin)?;
+    let response = forward_to_pipe(PIPE_NAME, &payload)?;
+    write_native_message(response.as_bytes())
+}
+
+fn read_native_message(reader: &mut impl Read) -> Result<Vec<u8>, String> {
+    let mut len_buf = [0u8; 4];
+    reader
+        .read_exact(&mut len_buf)
+        .map_err(|e| format!("failed to read stdin length prefix: {e}"))?;
+    let len = u32::from_le_bytes(len_buf) as usize;
+    if len == 0 || len > MAX_MESSAGE_BYTES {
+        return Err(format!("invalid native message length: {len}"));
+    }
+
+    let mut payload = vec![0u8; len];
+    reader
+        .read_exact(&mut payload)
+        .map_err(|e| format!("failed to read stdin payload: {e}"))?;
+    Ok(payload)
+}
+
+fn write_native_message(payload: &[u8]) -> Result<(), String> {
+    let len = u32::try_from(payload.len()).map_err(|_| "response too large".to_string())?;
+    let mut stdout = std::io::stdout().lock();
+    stdout
+        .write_all(&len.to_le_bytes())
+        .map_err(|e| format!("failed to write stdout length: {e}"))?;
+    stdout
+        .write_all(payload)
+        .map_err(|e| format!("failed to write stdout payload: {e}"))?;
+    stdout
+        .flush()
+        .map_err(|e| format!("failed to flush stdout: {e}"))?;
+    Ok(())
+}
+
+fn forward_to_pipe(pipe_name: &str, payload: &[u8]) -> Result<String, String> {
+    let mut pipe = match open_pipe_with_retry(pipe_name, Duration::from_millis(400)) {
+        Ok(file) => file,
+        Err(_) => {
+            launch_leanget_if_needed()?;
+            open_pipe_with_retry(pipe_name, Duration::from_secs(3))?
+        }
+    };
+
+    pipe.write_all(payload)
+        .map_err(|e| format!("pipe write failed: {e}"))?;
+    pipe.write_all(b"\n")
+        .map_err(|e| format!("pipe newline write failed: {e}"))?;
+    pipe.flush()
+        .map_err(|e| format!("pipe flush failed: {e}"))?;
+
+    let mut reader = BufReader::new(pipe);
+    let mut line = String::new();
+    reader
+        .read_line(&mut line)
+        .map_err(|e| format!("pipe read failed: {e}"))?;
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return Err("empty response from LeanGet".to_string());
+    }
+    Ok(trimmed.to_string())
+}
+
+fn open_pipe_with_retry(pipe_name: &str, timeout: Duration) -> Result<std::fs::File, String> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match OpenOptions::new().read(true).write(true).open(pipe_name) {
+            Ok(file) => return Ok(file),
+            Err(err) => {
+                if Instant::now() >= deadline {
+                    return Err(format!("could not connect to {pipe_name}: {err}"));
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+    }
+}
+
+fn launch_leanget_if_needed() -> Result<(), String> {
+    let exe = sibling_leanget_exe().ok_or_else(|| "could not locate leanget.exe".to_string())?;
+    if !exe.exists() {
+        return Err(format!("leanget.exe not found at {}", exe.display()));
+    }
+
+    Command::new(exe)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("failed to launch leanget.exe: {e}"))?;
+    Ok(())
+}
+
+fn sibling_leanget_exe() -> Option<PathBuf> {
+    let current = std::env::current_exe().ok()?;
+    let dir = current.parent()?;
+    Some(dir.join("leanget.exe"))
+}
+
+fn escape_json_str(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '"' => out.push_str(r#"\""#),
+            '\\' => out.push_str(r#"\\"#),
+            '\n' => out.push_str(r#"\n"#),
+            '\r' => out.push_str(r#"\r"#),
+            '\t' => out.push_str(r#"\t"#),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn native_message_framing_round_trip() {
+        let body = br#"{"cmd":"ping"}"#;
+        let mut framed = Vec::new();
+        framed.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        framed.extend_from_slice(body);
+
+        let mut cursor = Cursor::new(framed);
+        let parsed = read_native_message(&mut cursor).expect("read framed");
+        assert_eq!(parsed, body);
+    }
+
+    #[test]
+    fn rejects_oversized_or_zero_length_messages() {
+        let mut zero = Cursor::new(0u32.to_le_bytes());
+        assert!(read_native_message(&mut zero).is_err());
+
+        let mut huge = Cursor::new((MAX_MESSAGE_BYTES as u32 + 1).to_le_bytes());
+        assert!(read_native_message(&mut huge).is_err());
+    }
+
+    #[test]
+    fn escapes_json_error_safely() {
+        assert_eq!(
+            escape_json_str("bad \"path\" C:\\temp\nline"),
+            r#"bad \"path\" C:\\temp\nline"#
+        );
+    }
+}

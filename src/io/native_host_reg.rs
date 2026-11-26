@@ -1,0 +1,231 @@
+use std::path::{Path, PathBuf};
+
+use serde::Serialize;
+use windows::Win32::Foundation::ERROR_SUCCESS;
+use windows::Win32::System::Registry::{
+    HKEY_CURRENT_USER, KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ, RRF_RT_REG_SZ,
+    RegCloseKey, RegCreateKeyExW, RegGetValueW, RegSetValueExW,
+};
+use windows::core::{HSTRING, PCWSTR};
+
+use crate::config::app_data_dir;
+use crate::io::atomic_fs::{self, FsError};
+
+pub const NATIVE_HOST_NAME: &str = "dev.rolarocka.leanget";
+
+const BROWSER_KEY_PATHS: [&str; 3] = [
+    r"Software\Google\Chrome\NativeMessagingHosts\dev.rolarocka.leanget",
+    r"Software\BraveSoftware\Brave-Browser\NativeMessagingHosts\dev.rolarocka.leanget",
+    r"Software\Microsoft\Edge\NativeMessagingHosts\dev.rolarocka.leanget",
+];
+
+#[derive(Debug, thiserror::Error)]
+pub enum RegError {
+    #[error("invalid Chromium extension ID (expected 32 lowercase letters a-p)")]
+    InvalidExtensionId,
+    #[error("filesystem error: {0}")]
+    Fs(#[from] FsError),
+    #[error("JSON serialization error: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("registry error (Win32 code {0})")]
+    Registry(u32),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RegistrationStatus {
+    pub manifest_path: PathBuf,
+    pub manifest_exists: bool,
+    pub host_exe_exists: bool,
+    pub chrome_registered: bool,
+    pub brave_registered: bool,
+    pub edge_registered: bool,
+}
+
+impl RegistrationStatus {
+    pub fn any_registered(&self) -> bool {
+        self.manifest_exists
+            && self.host_exe_exists
+            && (self.chrome_registered || self.brave_registered || self.edge_registered)
+    }
+}
+
+#[derive(Serialize)]
+struct NativeHostManifest<'a> {
+    name: &'a str,
+    description: &'a str,
+    path: String,
+    #[serde(rename = "type")]
+    host_type: &'a str,
+    allowed_origins: [String; 1],
+}
+
+/// Validates a Chromium unpacked/store extension ID (32 characters in `a..=p`).
+pub fn validate_extension_id(id: &str) -> bool {
+    let trimmed = id.trim();
+    trimmed.len() == 32 && trimmed.bytes().all(|b| matches!(b, b'a'..=b'p'))
+}
+
+pub fn host_manifest_path() -> PathBuf {
+    app_data_dir().join("leanget-host.json")
+}
+
+pub fn build_manifest_json(extension_id: &str, host_exe_path: &Path) -> Result<Vec<u8>, RegError> {
+    let trimmed = extension_id.trim();
+    if !validate_extension_id(trimmed) {
+        return Err(RegError::InvalidExtensionId);
+    }
+
+    let manifest = NativeHostManifest {
+        name: NATIVE_HOST_NAME,
+        description: "LeanGet Native Messaging Host",
+        path: host_exe_path.to_string_lossy().into_owned(),
+        host_type: "stdio",
+        allowed_origins: [format!("chrome-extension://{trimmed}/")],
+    };
+    Ok(serde_json::to_vec_pretty(&manifest)?)
+}
+
+/// Writes `%APPDATA%\LeanGet\leanget-host.json` and registers it under `HKCU`
+/// for Chrome, Brave, and Edge without requiring admin/UAC.
+pub fn register_native_host(extension_id: &str, host_exe_path: &Path) -> Result<PathBuf, RegError> {
+    let json_bytes = build_manifest_json(extension_id, host_exe_path)?;
+    let manifest_path = host_manifest_path();
+    atomic_fs::write_atomic(&manifest_path, &json_bytes)?;
+
+    let manifest_str = manifest_path.to_string_lossy().into_owned();
+    for subkey in BROWSER_KEY_PATHS {
+        write_hkcu_default_sz(subkey, &manifest_str)?;
+    }
+
+    Ok(manifest_path)
+}
+
+pub fn registration_status(host_exe_path: &Path) -> RegistrationStatus {
+    let manifest_path = host_manifest_path();
+    let expected = manifest_path.to_string_lossy();
+    RegistrationStatus {
+        manifest_exists: manifest_path.exists(),
+        host_exe_exists: host_exe_path.exists(),
+        chrome_registered: read_hkcu_default_sz(BROWSER_KEY_PATHS[0])
+            .is_some_and(|v| v.eq_ignore_ascii_case(&expected)),
+        brave_registered: read_hkcu_default_sz(BROWSER_KEY_PATHS[1])
+            .is_some_and(|v| v.eq_ignore_ascii_case(&expected)),
+        edge_registered: read_hkcu_default_sz(BROWSER_KEY_PATHS[2])
+            .is_some_and(|v| v.eq_ignore_ascii_case(&expected)),
+        manifest_path,
+    }
+}
+
+fn write_hkcu_default_sz(subkey: &str, value: &str) -> Result<(), RegError> {
+    let wide_subkey = HSTRING::from(subkey);
+    let mut hkey = Default::default();
+
+    // SAFETY: `wide_subkey` is null-terminated UTF-16 and `hkey` is a valid stack out-pointer.
+    let create_status = unsafe {
+        RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            &wide_subkey,
+            None,
+            None,
+            REG_OPTION_NON_VOLATILE,
+            KEY_WRITE,
+            None,
+            &mut hkey,
+            None,
+        )
+    };
+    if create_status != ERROR_SUCCESS {
+        return Err(RegError::Registry(create_status.0));
+    }
+
+    let mut utf16: Vec<u16> = value.encode_utf16().collect();
+    utf16.push(0);
+    // SAFETY: `utf16` is a valid null-terminated UTF-16 slice; byte length is `utf16.len() * 2`.
+    let bytes: &[u8] =
+        unsafe { std::slice::from_raw_parts(utf16.as_ptr().cast::<u8>(), utf16.len() * 2) };
+
+    // SAFETY: `hkey` is an open registry key from `RegCreateKeyExW`; `PCWSTR::null()` writes `(Default)`.
+    let set_status = unsafe { RegSetValueExW(hkey, PCWSTR::null(), None, REG_SZ, Some(bytes)) };
+    // SAFETY: `hkey` must be closed regardless of `RegSetValueExW` outcome.
+    unsafe {
+        let _ = RegCloseKey(hkey);
+    }
+
+    if set_status != ERROR_SUCCESS {
+        return Err(RegError::Registry(set_status.0));
+    }
+    Ok(())
+}
+
+fn read_hkcu_default_sz(subkey: &str) -> Option<String> {
+    let wide_subkey = HSTRING::from(subkey);
+    let mut bytes_len: u32 = 0;
+
+    // SAFETY: Query required buffer size in bytes for the `(Default)` `REG_SZ` value.
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            &wide_subkey,
+            PCWSTR::null(),
+            RRF_RT_REG_SZ,
+            None,
+            None,
+            Some(&mut bytes_len),
+        )
+    };
+    if status != ERROR_SUCCESS || bytes_len < 2 {
+        return None;
+    }
+
+    let mut buf = vec![0u16; (bytes_len as usize).div_ceil(2)];
+    let mut actual_bytes = bytes_len;
+    // SAFETY: `buf` is sized to hold at least `bytes_len` bytes of UTF-16 data.
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            &wide_subkey,
+            PCWSTR::null(),
+            RRF_RT_REG_SZ,
+            None,
+            Some(buf.as_mut_ptr().cast()),
+            Some(&mut actual_bytes),
+        )
+    };
+    if status != ERROR_SUCCESS {
+        return None;
+    }
+
+    let len_u16 = (actual_bytes as usize / 2).min(buf.len());
+    let slice = &buf[..len_u16];
+    let trimmed = slice.strip_suffix(&[0]).unwrap_or(slice);
+    Some(String::from_utf16_lossy(trimmed))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_chromium_extension_ids() {
+        assert!(validate_extension_id("abcdefghijklmnopabcdefghijklmnop"));
+        assert!(!validate_extension_id("short"));
+        assert!(!validate_extension_id("ABCDEFGHIJKLMNOPABCDEFGHIJKLMNOP"));
+        assert!(!validate_extension_id("abcdefghijklmnopabcdefghijklmnoq"));
+    }
+
+    #[test]
+    fn builds_valid_native_host_manifest_json() {
+        let json = build_manifest_json(
+            "abcdefghijklmnopabcdefghijklmnop",
+            Path::new(r"C:\Apps\LeanGet\leanget-host.exe"),
+        )
+        .expect("build manifest");
+        let parsed: serde_json::Value = serde_json::from_slice(&json).expect("parse json");
+        assert_eq!(parsed["name"], NATIVE_HOST_NAME);
+        assert_eq!(parsed["type"], "stdio");
+        assert_eq!(
+            parsed["allowed_origins"][0],
+            "chrome-extension://abcdefghijklmnopabcdefghijklmnop/"
+        );
+    }
+}

@@ -1,0 +1,121 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>LeanGet</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #000000;
+      --surface: #0d0d0f;
+      --border: #26262c;
+      --text: #f5f5f7;
+      --muted: #8e8e98;
+      --accent: #38bdf8;
+      --ok: #34d399;
+      --err: #f87171;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 12px;
+      width: 280px;
+      font-family: "Segoe UI", system-ui, sans-serif;
+      font-size: 12px;
+      background: var(--bg);
+      color: var(--text);
+    }
+    .header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 10px;
+    }
+    .title {
+      font-size: 14px;
+      font-weight: 600;
+      color: var(--accent);
+    }
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px;
+      margin-bottom: 8px;
+    }
+    .row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .row + .row {
+      margin-top: 8px;
+    }
+    label {
+      color: var(--text);
+    }
+    input[type="number"] {
+      width: 64px;
+      padding: 4px 6px;
+      border-radius: 5px;
+      border: 1px solid var(--border);
+      background: var(--bg);
+      color: var(--text);
+      font-size: 12px;
+    }
+    .status {
+      font-size: 11px;
+      color: var(--muted);
+      word-break: break-word;
+    }
+    .status.ok { color: var(--ok); }
+    .status.err { color: var(--err); }
+    button {
+      padding: 4px 8px;
+      border-radius: 5px;
+      border: 1px solid var(--border);
+      background: #141418;
+      color: var(--text);
+      font-size: 11px;
+      cursor: pointer;
+    }
+    button:hover {
+      border-color: var(--accent);
+    }
+    .ext-id {
+      font-family: Consolas, monospace;
+      font-size: 10px;
+      color: var(--muted);
+      word-break: break-all;
+    }
+  </style>
+</head>
+<body>
+  <div class="header">
+    <span class="title">LeanGet</span>
+    <span id="host-status" class="status">Checking…</span>
+  </div>
+
+  <div class="card">
+    <div class="row">
+      <label for="enabled">Intercept downloads</label>
+      <input id="enabled" type="checkbox" />
+    </div>
+    <div class="row">
+      <label for="min-size">Min size (MB)</label>
+      <input id="min-size" type="number" min="0" step="1" />
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="row">
+      <span class="status">Extension ID</span>
+      <button id="copy-id" type="button">Copy ID</button>
+    </div>
+    <div id="ext-id" class="ext-id" style="margin-top:4px;"></div>
+  </div>
+
+  <script src="popup.js"></script>
+</body>
+</html>
