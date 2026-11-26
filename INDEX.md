@@ -21,7 +21,7 @@ LeanGet is a native Windows 11 HTTP/HTTPS download manager built with Rust, GPUI
 | Native `IFileOpenDialog` folder picker, `open_file`, `open_url_in_browser`, Recycle Bin (`SHFileOperationW`), and Explorer reveal | [win32_shell.rs](src/io/win32_shell.rs) |
 | HKCU Native Messaging registration for Chrome, Brave, and Edge | [native_host_reg.rs](src/io/native_host_reg.rs) |
 | GPUI Full Window (filters, search, duplicate guard, countdown power hooks, Re-auth, stats), Mini-View (edge snap, Dynamic Pill auto-collapse, `.url` dropzone), Settings (`SiteRule`, Schedule, Backdrop, Portable badge, Updates), `TextInput`, and Theme | [ui/mod.rs](src/ui/mod.rs), [main_view.rs](src/ui/main_view.rs), [mini_view.rs](src/ui/mini_view.rs), [settings_view.rs](src/ui/settings_view.rs), [text_input.rs](src/ui/text_input.rs), [theme.rs](src/ui/theme.rs) |
-| Manifest V3 Chromium extension (download interception, `Alt+Click` bypass, popup Batch Link Grabber, cookies) | [manifest.json](extension/manifest.json), [background.js](extension/background.js), [content.js](extension/content.js), [popup.html](extension/popup.html), [popup.js](extension/popup.js) |
+| Manifest V3 Chromium extension (download interception, `Alt+Click` bypass, popup Batch Link Grabber, cookies) | [manifest.json](extension/manifest.json), [background.js](extension/background.js), [batch.js](extension/batch.js), [content.js](extension/content.js), [popup.html](extension/popup.html), [popup.js](extension/popup.js) |
 | Windows `PerMonitorV2` manifest, icon resources, Inno Setup & GitHub Release workflow | [build.rs](build.rs), [leanget.rc](resources/leanget.rc), [leanget.iss](packaging/leanget.iss), [release.yml](.github/workflows/release.yml) |
 | License (GNU GPL v3.0), Privacy Policy, Third-Party Notices & Handoff | [LICENSE](LICENSE), [PRIVACY.md](PRIVACY.md), [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md), [HANDOFF.md](HANDOFF.md) |
 
@@ -38,5 +38,5 @@ LeanGet is a native Windows 11 HTTP/HTTPS download manager built with Rust, GPUI
 
 - [src/main.rs](src/main.rs) — Single-instance IPC check, 2-worker Tokio runtime (`DownloadEngine`), `IpcServer`, `TrayController`, and main-thread `AppMode` loop (`Full` / `Mini` / Zero-VRAM `Tray` / `Quit`).
 - [src/bin/leanget_host.rs](src/bin/leanget_host.rs) — Invoked by Chromium browsers; forwards 4-byte LE framed JSON over `\\.\pipe\LeanGet.IPC` and launches `leanget.exe` if needed.
-- [extension/background.js](extension/background.js) — Intercepts `chrome.downloads.onCreated` (pauses before async handoff, resumes on fallback) and context-menu clicks, forwarding URL, referrer, user-agent, and cookies to `dev.rolarocka.leanget`.
+- [extension/background.js](extension/background.js) — Intercepts `chrome.downloads.onCreated` (pauses before async handoff, resumes on fallback) and context-menu clicks, forwarding URL, referrer, user-agent, and cookies to `dev.rolarocka.leanget`; splits oversized Batch Grabber messages via [batch.js](extension/batch.js) (`node extension/batch.test.js`).
 - Dependency flow: `extension/` -> `leanget-host.exe` -> `io::ipc` -> `core::engine` -> `tokio::sync::watch` -> `ui/` & `io::win32_tray`.

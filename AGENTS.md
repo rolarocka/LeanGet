@@ -17,7 +17,7 @@ LeanGet is a minimalist, native Windows 11 HTTP/HTTPS download manager built wit
   - Pure-`std` Chromium Native Messaging host (<250 KB) with `#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]`.
   - Reads 4-byte little-endian length-prefixed JSON from `stdin`, forwards it over `\\.\pipe\LeanGet.IPC` (auto-launching `leanget.exe` if not running), and writes the length-prefixed JSON response to `stdout`.
 - **Browser Extension (`extension/`)**:
-  - MV3 extension (`manifest.json`, `background.js`, `content.js`, `popup.html`, `popup.js`) that intercepts downloads above `minSizeMB` (default 1 MB) or via context menu (*"Download with LeanGet"*), supports `Alt+Click` bypass (`content.js`), forwards URLs + cookies/headers to `dev.rolarocka.leanget`, and flashes a cyan `↓` badge.
+  - MV3 extension (`manifest.json`, `background.js`, `batch.js`, `content.js`, `popup.html`, `popup.js`) that intercepts downloads above `minSizeMB` (default 1 MB) or via context menu (*"Download with LeanGet"*), supports `Alt+Click` bypass (`content.js`), forwards URLs + cookies/headers to `dev.rolarocka.leanget`, splits oversized Batch Grabber messages under the 256 KiB native cap (`batch.js`, tested by `node extension/batch.test.js`), and flashes a cyan `↓` badge.
 
 ## 3. Module Map
 - `src/main.rs` — Entry point, CLI flags (`--tray`, `--smoke-exit-ms`, URL forwarding), early single-instance IPC claim (`start_early`/`HandlerSlot`), tray/IPC wiring (`AddDownload` / `AddBatch`), `OpenFolder` & schedule tick monitor, `AppMode` UI loop.
