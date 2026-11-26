@@ -5,6 +5,8 @@ pub mod text_input;
 pub mod theme;
 
 use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -13,7 +15,7 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use tokio::sync::watch;
 use url::Url;
 
-use crate::config::{Config, LastVisibleMode};
+use crate::config::{AfterCompletionAction, Config, LastVisibleMode};
 use crate::core::engine::DownloadEngine;
 use crate::core::model::{DownloadId, EngineSnapshot};
 
@@ -37,9 +39,18 @@ pub struct SharedAppContext {
     pub config_path: PathBuf,
     pub mode_tx: watch::Sender<AppMode>,
     pub intake_notice: Mutex<Option<BrowserIntakeNotice>>,
+    pub after_completion: Mutex<AfterCompletionAction>,
 }
 
 impl SharedAppContext {
+    pub fn after_completion_action(&self) -> AfterCompletionAction {
+        *lock_recover(&self.after_completion)
+    }
+
+    pub fn set_after_completion_action(&self, action: AfterCompletionAction) {
+        *lock_recover(&self.after_completion) = action;
+    }
+
     pub fn notify_browser_intake(&self, filename: String) {
         if let Ok(mut guard) = self.intake_notice.lock() {
             *guard = Some(BrowserIntakeNotice {
@@ -192,6 +203,40 @@ pub fn hwnd_from_window(window: &gpui::Window) -> Option<isize> {
         RawWindowHandle::Win32(win32) => Some(win32.hwnd.get()),
         _ => None,
     }
+}
+
+const MAX_SHORTCUT_BYTES: u64 = 64 * 1024;
+
+/// Reads up to 64 KiB of a Windows `.url` Internet Shortcut file and extracts an `http`/`https` URL.
+pub fn parse_internet_shortcut(path: &Path) -> Option<String> {
+    let mut buf = Vec::new();
+    fs::File::open(path)
+        .ok()?
+        .take(MAX_SHORTCUT_BYTES)
+        .read_to_end(&mut buf)
+        .ok()?;
+    parse_internet_shortcut_text(&String::from_utf8_lossy(&buf))
+}
+
+pub fn parse_internet_shortcut_text(raw: &str) -> Option<String> {
+    for line in raw.trim_start_matches('\u{feff}').lines() {
+        if let Some(val) = line.strip_prefix("URL=") {
+            let trimmed = val.trim();
+            if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Extracts `http`/`https` URLs from dropped external `.url` files.
+pub fn extract_urls_from_external_paths(paths: &[PathBuf]) -> Vec<String> {
+    paths
+        .iter()
+        .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("url")))
+        .filter_map(|p| parse_internet_shortcut(p))
+        .collect()
 }
 
 pub fn format_bytes(bytes: u64) -> String {
@@ -696,6 +741,8 @@ mod tests {
             had_cookies: false,
             created_at_unix: 0,
             segment_progress: Vec::new(),
+            expected_sha256: None,
+            sha256_verified: None,
         }
     }
 

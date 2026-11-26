@@ -1,41 +1,43 @@
-# Handoff: LeanGet Post-Feature & Release State
+# Handoff: LeanGet Feature Expansion & Release State
 
 _Date: 2026-11-26_
 
 ## 1. Current Verified State
-- **Checks (prior to `Cargo.toml` license metadata addition; re-running right after doc writes)**:
-  - `cargo clippy --all-targets -- -D warnings`: 0 warnings.
-  - `cargo test`: 118 lib tests + 5 `leanget-host` tests passed, 0 failed.
-  - `cargo build --release`: succeeded cleanly (`target\release\leanget.exe`, `target\release\leanget-host.exe`).
-  - `.\target\release\leanget.exe --smoke-exit-ms 1200`: exit code 0.
-- **Repository Docs & Governance Added**:
-  - `LICENSE` (GNU GPL v3.0 verbatim text, `Cargo.toml` `license = "GPL-3.0-only"`).
-  - `PRIVACY.md` (zero-telemetry, local-only storage, extension permissions, in-memory cookie & log-redaction policy).
-  - `THIRD_PARTY_NOTICES.md` (Cargo.lock license breakdown + direct dependency table).
-  - `README.md`, `INDEX.md`, `AGENTS.md` updated to match current implementation.
+- `cargo clippy --all-targets -- -D warnings`: **0 warnings**.
+- `cargo test`: **126 lib tests + 5 `leanget-host` tests passed, 0 failed**.
+- `node --check`: `extension/background.js`, `extension/content.js`, `extension/popup.js` passed.
+- `cargo build --release` & `.\target\release\leanget.exe --smoke-exit-ms 1200`: updated right after final code changes.
+- Repo docs updated: `README.md`, `LICENSE` (GNU GPL v3.0 verbatim), `PRIVACY.md`, `THIRD_PARTY_NOTICES.md` (617 Cargo.lock packages), `INDEX.md`, `AGENTS.md`, `HANDOFF.md`.
 
-## 2. Completed Since `b6e78be`
-- **Previous Handoff P2/P3 Items Resolved**:
-  - Cookie-gated restart protection (`had_cookies` in `src/core/model.rs` & `src/core/engine.rs`).
-  - Forwarded IPC URL retry on `"still starting"` and clean teardown ordering in `src/main.rs` (`IpcServer` dropped after engine/runtime teardown).
-  - Early single-instance claim (`start_early` / `HandlerSlot`) and per-connection IPC workers (`src/io/ipc.rs`).
-- **Engine & Reliability (`src/core/engine.rs`, `src/core/log_redact.rs`, `src/config.rs`)**:
-  - Cooperative per-segment retries honoring `Retry-After` + redirect-expiry fallback to the original URL on `401`/`403`/`404`/`410`.
-  - Strict RFC 9110 `If-Range` strong-validator checks (strong `ETag`, `Last-Modified` only when at least 1 s older than `Date`).
-  - Signed URL/token log redaction (`redact_log_text`).
-  - Live HTTP proxy configuration (`DownloadEngine::set_proxy`, `Config::proxy_url`).
-  - Optional post-completion safe `.zip` auto-extraction (`Config::auto_extract_zip`, sanitized via `enclosed_name()`).
-- **UI & Mini-View (`src/ui/main_view.rs`, `src/ui/mini_view.rs`, `src/ui/settings_view.rs`, `src/io/win32_window.rs`, `src/io/win32_shell.rs`)**:
-  - `MainView`: status filter pills (`All`, `Active`, `Paused`, `Completed`, `Failed`), live filename search input, `Retry failed` batch action, and `Open` file button (`win32_shell::open_file`).
-  - `SettingsView`: Appearance 10 accent presets + custom `#RRGGBB` accent & background hex inputs, live HTTP proxy input, and auto-extract `.zip` toggle.
-  - `MiniView`: Windows 11 `DWMWCP_ROUND` rounded corners (`src/io/win32_window.rs`), adjustable transparency (`mini_opacity_enabled` / `mini_opacity_pct`), scrollable per-download detail mode (`>= 120` px tall), and fixed resize tracking (paint-phase `canvas` `window.on_mouse_event` capture listeners + direct `◢` grip & `24x24` corner / `8px` edge hit zones using `MouseDownEvent`/`MouseMoveEvent` logical coordinates).
+## 2. Implemented Across All 5 Pillars
+1. **Windows 11 HUD & Completion Hooks**
+   - `MiniView` magnetic screen-edge snap (`18 px`, `snap_rect_to_work_area_edges` in `src/io/win32_window.rs`).
+   - Optional idle Dynamic Pill auto-collapse (`mini_auto_collapse`, `168×34` px after 5 s idle) with automatic restore on hover, intake pulse, or active download.
+   - `MiniView` `.url` drag-and-drop zone (`on_drop::<ExternalPaths>` using shared `ui::extract_urls_from_external_paths`).
+   - Windows 11 DWM backdrop options (`MiniBackdrop::{None, Acrylic, Mica}` via `DWMWA_SYSTEMBACKDROP_TYPE`).
+   - Session-scoped `AfterCompletionAction` (`OpenFolder`, `Sleep`, `Shutdown`) in `MainView` with a 15 s cancelable countdown before calling `sleep_system()` / `shutdown_system()`.
+2. **Chromium Extension 2.0 & Site Automation**
+   - Popup Batch Link Grabber (`extension/popup.html`, `extension/popup.js`, `extension/content.js`, `extension/background.js`) + bounded `IpcCommand::AddBatch` (`src/io/ipc.rs`, `src/main.rs`).
+   - Per-domain `SiteRule`s (`subfolder`, `max_connections`, `show_mini`) in `Config`, `DownloadEngine`, and `SettingsView`.
+   - Failed auth/cookie **Re-auth** action in `MainView` opening the item's referrer/source URL in the browser via `win32_shell::open_url_in_browser` while preserving `.part`/`.meta`, paired with `replace_url_and_cookies`.
+3. **Engine Intelligence & Speed**
+   - Dynamic work-stealing verified with disjoint split test (`claim_or_steal_segment_splits_tail_without_overlap`).
+   - Per-host temporary `429`/`503` concurrency backoff (`host_caps` in `DownloadEngine`).
+   - Night Mode / Download Schedule (`ScheduleConfig` + Win32 `GetLocalTime` check in `schedule_queue` and 30 s monitor tick).
+   - Automatic post-download SHA-256 verification (`expected_sha256` / `sha256_verified`) surfaced in `MainView`.
+4. **Post-Processing & Power-User Extras**
+   - Universal archive extraction (`.zip`, `.tar.gz`, `.tgz`, `.tar`) using `zip`, `flate2`, `tar` with traversal/symlink guards + optional Win32 Recycle Bin cleanup (`recycle_file` via `SHFileOperationW`).
+   - NTFS Mark-of-the-Web (`:Zone.Identifier` ADS via `atomic_fs::write_zone_identifier`) with token redaction.
+   - Inline Duplicate Download Guard (`find_existing_completed` + *Open existing* / *Download again* banner).
+   - Local cumulative stats (`PersistedStats`: completed count, total bytes, peak speed) saved in `state.toml`.
+5. **Distribution, Portable Mode & Opt-In Updates**
+   - Portable Mode (`portable.flag` or `leanget.portable` beside `leanget.exe` -> `<exe_dir>\data\`, badge in Settings).
+   - Opt-in manual **Check for updates** in Settings (`src/core/update.rs`, zero automatic startup traffic).
+   - Release workflow (`.github/workflows/release.yml`) and Inno Setup script (`packaging/leanget.iss`).
 
-## 3. Requires Manual Desktop Verification (Interactive Session Only)
-Automated headless tests in this session ran in a locked Windows session (`GetCursorPos()` returns `(0, 0)`), so interactive mouse hit-testing on a real desktop could not move the OS cursor. Verify manually in the running release binary (`target\release\leanget.exe`):
-1. Drag the Mini-View `◢` grip to the right and downward (`> 120` px tall) -> verify smooth resizing without dropping capture and automatic transition to the per-download detail list.
-2. Verify Mini-View background transparency toggle & opacity slider with and without active downloads, plus rounded corners (`DWMWCP_ROUND`) and browser-intake accent border glow.
-3. Verify `Open` on a completed download, HTTP proxy toggle, auto-extract `.zip`, Appearance custom hex colors, and Chrome/Edge/Brave extension `Alt+Click` bypass (`extension/content.js`).
-
-## 4. Remaining Low-Priority Polish (Optional)
-- In-flight `swept_targets` cache eviction/capping in `src/io/atomic_fs.rs` if long-running sessions touch thousands of distinct folders.
-- `node --check` on `extension/*.js` if Node.js is installed in the verification environment.
+## 3. Manual Desktop Verification Checklist (Interactive Session)
+Automated checks in this session ran in a locked headless Windows session (`GetCursorPos()` returns `(0, 0)`), so desktop visuals & interactive pointer flows should be spot-checked by the user:
+1. Mini-View drag snap at screen edges, `◢` corner resize to expanded detail list, Dynamic Pill auto-collapse/expand, and Acrylic/Mica backdrop look.
+2. Extension Batch Link Grabber in Chrome/Edge (`Grab Links` on a downloads page → filter → send batch).
+3. After-Completion Hook countdown (`After: Folder` / `Sleep` / `Shutdown` + Cancel) and archive extract + Recycle Bin flow.
+4. `portable.flag` next to `leanget.exe` routing config/state into `.\data\`.

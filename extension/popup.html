@@ -89,6 +89,46 @@
       color: var(--muted);
       word-break: break-all;
     }
+    .grab-controls {
+      display: flex;
+      gap: 4px;
+      flex-wrap: wrap;
+      margin-top: 6px;
+    }
+    .chip.active {
+      border-color: var(--accent);
+      color: var(--accent);
+    }
+    input[type="text"] {
+      width: 100%;
+      margin-top: 6px;
+      padding: 4px 6px;
+      border-radius: 5px;
+      border: 1px solid var(--border);
+      background: var(--bg);
+      color: var(--text);
+      font-size: 11px;
+    }
+    .grab-list {
+      max-height: 150px;
+      overflow-y: auto;
+      margin-top: 6px;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+    .grab-item {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 11px;
+    }
+    .grab-item span {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      flex: 1;
+    }
   </style>
 </head>
 <body>
@@ -110,6 +150,32 @@
       <label id="site-label" for="site-disabled">Pause on this site</label>
       <input id="site-disabled" type="checkbox" />
     </div>
+  </div>
+
+  <div class="card">
+    <div class="row">
+      <span class="status">Page Links</span>
+      <button id="scan-links" type="button">Grab Links</button>
+    </div>
+    <div id="grab-panel" style="display:none;">
+      <div id="grab-chips" class="grab-controls">
+        <button class="chip active" data-cat="all" type="button">All</button>
+        <button class="chip" data-cat="archives" type="button">Archives</button>
+        <button class="chip" data-cat="installers" type="button">Setup</button>
+        <button class="chip" data-cat="media" type="button">Media</button>
+        <button class="chip" data-cat="docs" type="button">Docs</button>
+      </div>
+      <input id="grab-filter" type="text" placeholder="Filter links (*.zip, release…)" />
+      <div id="grab-list" class="grab-list"></div>
+      <div class="row" style="margin-top:6px;">
+        <div style="display:flex;gap:4px;">
+          <button id="grab-all" type="button">All</button>
+          <button id="grab-none" type="button">None</button>
+        </div>
+        <button id="grab-send" type="button">Send Selected</button>
+      </div>
+    </div>
+    <div id="grab-status" class="status" style="margin-top:4px;"></div>
   </div>
 
   <div class="card">

@@ -1,15 +1,17 @@
 use std::ffi::c_void;
+use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 use windows::Win32::Foundation::{ERROR_CANCELLED, ERROR_FILE_NOT_FOUND, HWND};
 use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance, CoTaskMemFree};
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
-    FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog, SHGetDesktopFolder,
-    SHOpenFolderAndSelectItems, SIGDN_FILESYSPATH, ShellExecuteW,
+    FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FOS_FORCEFILESYSTEM,
+    FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog, SHFILEOPSTRUCTW, SHFileOperationW,
+    SHGetDesktopFolder, SHOpenFolderAndSelectItems, SIGDN_FILESYSPATH, ShellExecuteW,
 };
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWDEFAULT;
-use windows::core::{HSTRING, PWSTR, w};
+use windows::core::{HSTRING, PCWSTR, PWSTR, w};
 
 use crate::io::win32_window::ComStaGuard;
 
@@ -144,6 +146,57 @@ pub fn open_file(target: &Path) -> Result<(), ShellError> {
     open_with_shell(target)
 }
 
+/// Opens an `http://` or `https://` URL in the user's default browser.
+pub fn open_url_in_browser(url: &str) -> Result<(), ShellError> {
+    let trimmed = url.trim();
+    if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
+        return Err(ShellError::OpenFolder(
+            "only http:// and https:// URLs can be opened".to_string(),
+        ));
+    }
+    let _com = ComStaGuard::init();
+    let wide = HSTRING::from(trimmed);
+    // SAFETY: `wide` is an initialized null-terminated HTTP(S) URL string passed to `ShellExecuteW`.
+    let ret = unsafe { ShellExecuteW(None, w!("open"), &wide, None, None, SW_SHOWDEFAULT) };
+    let code = ret.0 as isize;
+    if code <= 32 {
+        Err(ShellError::OpenFolder(shell_execute_failure(code)))
+    } else {
+        Ok(())
+    }
+}
+
+fn encode_double_nul_utf16(path: &Path) -> Vec<u16> {
+    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    wide.push(0);
+    wide.push(0);
+    wide
+}
+
+/// Moves `target` to the Windows Recycle Bin (`FO_DELETE` + `FOF_ALLOWUNDO`).
+pub fn recycle_file(target: &Path) -> Result<(), ShellError> {
+    if !target.exists() {
+        return Ok(());
+    }
+    let _com = ComStaGuard::init();
+    let wide = encode_double_nul_utf16(target);
+    let mut op = SHFILEOPSTRUCTW {
+        wFunc: FO_DELETE,
+        pFrom: PCWSTR(wide.as_ptr()),
+        fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT).0 as u16,
+        ..Default::default()
+    };
+    // SAFETY: `wide` stays pinned on stack and ends with two NUL UTF-16 code units as required by `SHFileOperationW`.
+    let rc = unsafe { SHFileOperationW(&mut op) };
+    if rc == 0 && !op.fAnyOperationsAborted.as_bool() {
+        Ok(())
+    } else {
+        Err(ShellError::OpenFolder(format!(
+            "SHFileOperationW failed with code {rc}"
+        )))
+    }
+}
+
 fn open_with_shell(path: &Path) -> Result<(), ShellError> {
     // WHY: `ShellExecuteW` requires COM to be initialized on the calling thread (MSDN); the guard
     // is a no-op refcount bump when the caller already initialized it.
@@ -170,5 +223,15 @@ mod tests {
         let msg = shell_execute_failure(31);
         assert!(msg.contains("no application associated"), "{msg}");
         assert!(shell_execute_failure(999).contains("unknown error"));
+    }
+
+    #[test]
+    fn open_url_in_browser_rejects_non_http_schemes_and_double_nul_encodes() {
+        assert!(open_url_in_browser("file:///C:/Windows/win.ini").is_err());
+        assert!(open_url_in_browser("javascript:alert(1)").is_err());
+
+        let encoded = encode_double_nul_utf16(Path::new(r"C:\Temp\a.zip"));
+        assert!(encoded.ends_with(&[0, 0]));
+        assert!(encoded.len() > 2);
     }
 }

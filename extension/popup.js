@@ -88,4 +88,153 @@ async function initPopup() {
   }
 }
 
-document.addEventListener("DOMContentLoaded", initPopup);
+const EXT_CATS = {
+  archives: new Set(["zip", "7z", "rar", "tar", "gz", "tgz", "xz", "bz2", "zst"]),
+  installers: new Set(["exe", "msi", "msix", "iso", "img", "dmg", "deb", "rpm", "appimage"]),
+  media: new Set(["mp4", "mkv", "webm", "mov", "mp3", "flac", "wav", "ogg", "m4a", "png", "jpg", "webp"]),
+  docs: new Set(["pdf", "epub", "docx", "xlsx", "pptx", "csv", "txt", "md"]),
+};
+
+function matchesCategory(ext, cat) {
+  if (cat === "all") return true;
+  const set = EXT_CATS[cat];
+  return Boolean(set && set.has(ext));
+}
+
+function matchesPattern(entry, rawFilter) {
+  const q = rawFilter.trim().toLowerCase();
+  if (!q) return true;
+  const hay = `${entry.label} ${entry.url}`.toLowerCase();
+  if (q.startsWith("*.")) {
+    return entry.ext === q.slice(2) || entry.url.toLowerCase().includes(q.slice(1));
+  }
+  return hay.includes(q);
+}
+
+async function initBatchGrabber(activeTab) {
+  const scanBtn = document.getElementById("scan-links");
+  const panelEl = document.getElementById("grab-panel");
+  const chipsEl = document.getElementById("grab-chips");
+  const filterEl = document.getElementById("grab-filter");
+  const listEl = document.getElementById("grab-list");
+  const statusEl = document.getElementById("grab-status");
+  const allBtn = document.getElementById("grab-all");
+  const noneBtn = document.getElementById("grab-none");
+  const sendBtn = document.getElementById("grab-send");
+
+  let collected = [];
+  let selected = new Set();
+  let activeCat = "all";
+
+  function visibleLinks() {
+    const q = filterEl.value || "";
+    return collected.filter((l) => matchesCategory(l.ext, activeCat) && matchesPattern(l, q));
+  }
+
+  function updateSendLabel() {
+    sendBtn.textContent = `Send (${selected.size})`;
+  }
+
+  function renderLinks() {
+    listEl.textContent = "";
+    const items = visibleLinks();
+    for (const item of items) {
+      const row = document.createElement("label");
+      row.className = "grab-item";
+      const cb = document.createElement("input");
+      cb.type = "checkbox";
+      cb.checked = selected.has(item.url);
+      cb.addEventListener("change", () => {
+        if (cb.checked) selected.add(item.url);
+        else selected.delete(item.url);
+        updateSendLabel();
+      });
+      const text = document.createElement("span");
+      text.title = item.url;
+      text.textContent = item.label || item.url;
+      row.appendChild(cb);
+      row.appendChild(text);
+      listEl.appendChild(row);
+    }
+    updateSendLabel();
+  }
+
+  chipsEl.addEventListener("click", (e) => {
+    const btn = e.target.closest("button[data-cat]");
+    if (!btn) return;
+    activeCat = btn.getAttribute("data-cat") || "all";
+    for (const chip of chipsEl.querySelectorAll("button[data-cat]")) {
+      chip.classList.toggle("active", chip === btn);
+    }
+    renderLinks();
+  });
+
+  filterEl.addEventListener("input", renderLinks);
+
+  allBtn.addEventListener("click", () => {
+    for (const item of visibleLinks()) selected.add(item.url);
+    renderLinks();
+  });
+
+  noneBtn.addEventListener("click", () => {
+    for (const item of visibleLinks()) selected.delete(item.url);
+    renderLinks();
+  });
+
+  scanBtn.addEventListener("click", async () => {
+    if (!activeTab || typeof activeTab.id !== "number") {
+      statusEl.textContent = "Open an HTTP/HTTPS page to scan.";
+      return;
+    }
+    statusEl.textContent = "Scanning page…";
+    try {
+      const resp = await chrome.tabs.sendMessage(activeTab.id, { type: "collect_links" });
+      collected = Array.isArray(resp?.links) ? resp.links : [];
+      if (collected.length === 0) {
+        panelEl.style.display = "none";
+        statusEl.textContent = "No downloadable HTTP/HTTPS links found.";
+        return;
+      }
+      selected = new Set(
+        collected.filter((l) => EXT_CATS.archives.has(l.ext) || EXT_CATS.installers.has(l.ext)).map((l) => l.url)
+      );
+      panelEl.style.display = "block";
+      statusEl.textContent = `Found ${collected.length} unique links.`;
+      renderLinks();
+    } catch {
+      statusEl.textContent = "Reload the tab or check site access to scan links.";
+    }
+  });
+
+  sendBtn.addEventListener("click", async () => {
+    if (selected.size === 0) return;
+    const chosen = collected
+      .filter((l) => selected.has(l.url))
+      .map((l) => ({ url: l.url, filename: l.name || null }));
+    statusEl.textContent = `Queueing ${chosen.length} downloads…`;
+    const resp = await chrome.runtime.sendMessage({
+      type: "add_batch",
+      items: chosen,
+      tabId: activeTab?.id,
+      incognito: activeTab?.incognito,
+      referrer: activeTab?.url || null,
+    });
+    if (resp && resp.ok === true) {
+      statusEl.className = "status ok";
+      statusEl.textContent = `Queued ${resp.count ?? chosen.length} downloads in LeanGet.`;
+    } else {
+      statusEl.className = "status err";
+      statusEl.textContent = resp?.error || "Batch send failed.";
+    }
+  });
+}
+
+document.addEventListener("DOMContentLoaded", async () => {
+  await initPopup();
+  try {
+    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+    await initBatchGrabber(tab);
+  } catch {
+    await initBatchGrabber(null);
+  }
+});

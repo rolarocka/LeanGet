@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -175,6 +176,28 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), FsError> {
     Ok(())
 }
 
+/// Best-effort NTFS Alternate Data Stream writer for Windows Mark-of-the-Web (`:Zone.Identifier`).
+/// Secret/signed query tokens in `host_url` and `referrer` are redacted before writing.
+pub fn write_zone_identifier(path: &Path, referrer: Option<&str>, host_url: Option<&str>) {
+    let mut ads_name = OsString::from(path.as_os_str());
+    ads_name.push(":Zone.Identifier");
+    let ads_path = PathBuf::from(ads_name);
+
+    let mut content = String::from("[ZoneTransfer]\r\nZoneId=3\r\n");
+    if let Some(ref_url) = referrer.map(str::trim).filter(|s| !s.is_empty()) {
+        let safe_ref = crate::core::log_redact::redact_log_text(ref_url);
+        content.push_str(&format!("ReferrerUrl={safe_ref}\r\n"));
+    }
+    if let Some(host) = host_url.map(str::trim).filter(|s| !s.is_empty()) {
+        let safe_host = crate::core::log_redact::redact_log_text(host);
+        content.push_str(&format!("HostUrl={safe_host}\r\n"));
+    }
+
+    if let Ok(mut f) = File::create(&ads_path) {
+        let _ = f.write_all(content.as_bytes());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -223,6 +246,31 @@ mod tests {
         assert!(fresh.exists(), "a recent tmp may belong to a live writer");
         assert!(unrelated.exists(), "tmp of another target must be untouched");
         assert_eq!(fs::read(&target).expect("read"), b"x = 1\n");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_zone_identifier_redacts_tokens_on_ntfs() {
+        let dir = std::env::temp_dir().join(format!("leanget_motw_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        let file = dir.join("sample.bin");
+        fs::write(&file, b"hello").expect("write");
+
+        write_zone_identifier(
+            &file,
+            Some("https://example.com/page?token=SECRET123"),
+            Some("https://cdn.example.com/file.bin?sig=XYZ999"),
+        );
+
+        let mut ads = OsString::from(file.as_os_str());
+        ads.push(":Zone.Identifier");
+        if let Ok(text) = fs::read_to_string(PathBuf::from(ads)) {
+            assert!(text.contains("ZoneId=3"), "{text}");
+            assert!(!text.contains("SECRET123"), "{text}");
+            assert!(!text.contains("XYZ999"), "{text}");
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

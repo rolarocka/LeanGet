@@ -1,19 +1,29 @@
 use std::mem::size_of;
 
-use windows::Win32::Foundation::{HWND, POINT, RECT, S_FALSE, S_OK};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LUID, POINT, RECT, S_FALSE, S_OK};
 use windows::Win32::Graphics::Dwm::{
+    DWMSBT_MAINWINDOW, DWMSBT_NONE, DWMSBT_TRANSIENTWINDOW, DWMWA_SYSTEMBACKDROP_TYPE,
     DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect,
+};
+use windows::Win32::Security::{
+    AdjustTokenPrivileges, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW, SE_PRIVILEGE_ENABLED,
+    SE_SHUTDOWN_NAME, TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY,
 };
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
     CoUninitialize,
 };
 use windows::Win32::System::Power::{
-    ES_CONTINUOUS, ES_SYSTEM_REQUIRED, SetThreadExecutionState,
+    ES_CONTINUOUS, ES_SYSTEM_REQUIRED, SetSuspendState, SetThreadExecutionState,
 };
+use windows::Win32::System::Shutdown::{
+    EWX_POWEROFF, EWX_SHUTDOWN, ExitWindowsEx, SHTDN_REASON_MAJOR_APPLICATION,
+};
+use windows::Win32::System::SystemInformation::GetLocalTime;
+use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows::Win32::UI::Shell::{
     ITaskbarList3, TBPF_ERROR, TBPF_NOPROGRESS, TBPF_NORMAL, TBPF_PAUSED, TaskbarList,
@@ -23,6 +33,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowRect, HWND_TOPMOST, IsIconic, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
     SWP_NOSIZE, SWP_NOZORDER, SetWindowLongW, SetWindowPos, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
 };
+
+use crate::config::MiniBackdrop;
 
 /// Strong newtype for physical device pixel coordinates.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -92,6 +104,65 @@ pub fn clamp_rect_to_work_area(rect: PhysicalRect, work: PhysicalRect) -> Physic
     }
 }
 
+/// Snaps `rect` to nearby work-area edges within `threshold_px`, then clamps to work area.
+pub fn snap_rect_to_work_area_edges(
+    rect: PhysicalRect,
+    work: PhysicalRect,
+    threshold_px: i32,
+) -> PhysicalRect {
+    let mut clamped = clamp_rect_to_work_area(rect, work);
+    let w = clamped.width();
+    let h = clamped.height();
+    let t = threshold_px.max(0);
+
+    if (clamped.left - work.left).abs() <= t {
+        clamped.left = work.left;
+        clamped.right = clamped.left + w;
+    } else if (work.right - clamped.right).abs() <= t {
+        clamped.right = work.right;
+        clamped.left = (clamped.right - w).max(work.left);
+    }
+
+    if (clamped.top - work.top).abs() <= t {
+        clamped.top = work.top;
+        clamped.bottom = clamped.top + h;
+    } else if (work.bottom - clamped.bottom).abs() <= t {
+        clamped.bottom = work.bottom;
+        clamped.top = (clamped.bottom - h).max(work.top);
+    }
+
+    clamped
+}
+
+/// Clamps and magnetically snaps `rect` to the nearest monitor work area edges.
+pub fn snap_to_nearest_monitor_edges(rect: PhysicalRect, threshold_px: i32) -> PhysicalRect {
+    let win_rect = RECT {
+        left: rect.left,
+        top: rect.top,
+        right: rect.right,
+        bottom: rect.bottom,
+    };
+
+    // SAFETY: `win_rect` is a valid stack `RECT` and `MONITORINFO` has `cbSize` initialized.
+    unsafe {
+        let monitor = MonitorFromRect(&win_rect, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetMonitorInfoW(monitor, &mut info).as_bool() {
+            let work = PhysicalRect {
+                left: info.rcWork.left,
+                top: info.rcWork.top,
+                right: info.rcWork.right,
+                bottom: info.rcWork.bottom,
+            };
+            return snap_rect_to_work_area_edges(rect, work, threshold_px);
+        }
+    }
+    rect
+}
+
 /// Clamps `rect` to the work area of the nearest active monitor (`MONITOR_DEFAULTTONEAREST`).
 pub fn clamp_to_nearest_monitor(rect: PhysicalRect) -> PhysicalRect {
     let win_rect = RECT {
@@ -153,6 +224,86 @@ pub fn configure_mini_window(hwnd_raw: isize) -> Result<(), Win32WindowError> {
         )?;
     }
     Ok(())
+}
+
+/// Applies Windows 11 DWM backdrop material (`None`, `Acrylic`, `Mica`) on supported builds.
+pub fn apply_mini_backdrop(hwnd_raw: isize, backdrop: MiniBackdrop) {
+    if hwnd_raw == 0 {
+        return;
+    }
+    let hwnd = HWND(hwnd_raw as *mut _);
+    let material = match backdrop {
+        MiniBackdrop::None => DWMSBT_NONE,
+        MiniBackdrop::Mica => DWMSBT_MAINWINDOW,
+        MiniBackdrop::Acrylic => DWMSBT_TRANSIENTWINDOW,
+    };
+    // SAFETY: `hwnd` is a valid top-level window handle and `material` is a stack `DWM_SYSTEMBACKDROP_TYPE`.
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_SYSTEMBACKDROP_TYPE,
+            (&raw const material).cast(),
+            size_of::<u32>() as u32,
+        );
+    }
+}
+
+/// Returns current local wall-clock hour (`0..=23`) using Windows `GetLocalTime`.
+pub fn current_local_hour() -> u8 {
+    // SAFETY: `GetLocalTime` returns a populated `SYSTEMTIME` value.
+    let st = unsafe { GetLocalTime() };
+    (st.wHour % 24) as u8
+}
+
+/// Requests Windows system sleep (`SetSuspendState`).
+pub fn sleep_system() -> Result<(), Win32WindowError> {
+    // SAFETY: Suspends the system to sleep when user-triggered power action fires.
+    let ok = unsafe { SetSuspendState(false, false, false) };
+    if ok {
+        Ok(())
+    } else {
+        Err(Win32WindowError::Win32(windows::core::Error::from_win32()))
+    }
+}
+
+struct OwnedTokenHandle(HANDLE);
+
+impl Drop for OwnedTokenHandle {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            // SAFETY: `self.0` was opened by `OpenProcessToken`.
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+/// Enables `SeShutdownPrivilege` on the current process and requests system power-off.
+pub fn shutdown_system() -> Result<(), Win32WindowError> {
+    // SAFETY: Opens current process token, enables `SeShutdownPrivilege`, and calls `ExitWindowsEx`.
+    unsafe {
+        let mut raw_token = HANDLE::default();
+        OpenProcessToken(
+            GetCurrentProcess(),
+            TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
+            &mut raw_token,
+        )?;
+        let token = OwnedTokenHandle(raw_token);
+
+        let mut luid = LUID::default();
+        LookupPrivilegeValueW(None, SE_SHUTDOWN_NAME, &mut luid)?;
+        let tp = TOKEN_PRIVILEGES {
+            PrivilegeCount: 1,
+            Privileges: [LUID_AND_ATTRIBUTES {
+                Luid: luid,
+                Attributes: SE_PRIVILEGE_ENABLED,
+            }],
+        };
+        AdjustTokenPrivileges(token.0, false, Some(&tp), 0, None, None)?;
+        ExitWindowsEx(EWX_SHUTDOWN | EWX_POWEROFF, SHTDN_REASON_MAJOR_APPLICATION)?;
+        Ok(())
+    }
 }
 
 /// Moves and resizes `hwnd_raw` to `rect` in physical pixels without changing Z-order or focus.
@@ -398,6 +549,18 @@ mod tests {
         assert_eq!(clamped.right, 1920);
         assert_eq!(clamped.top, 0);
         assert_eq!(clamped.bottom, 64);
+
+        let near_edge = PhysicalRect {
+            left: 11,
+            top: 966,
+            right: 311,
+            bottom: 1030,
+        };
+        let snapped = snap_rect_to_work_area_edges(near_edge, work, 18);
+        assert_eq!(snapped.left, 0);
+        assert_eq!(snapped.right, 300);
+        assert_eq!(snapped.bottom, 1040);
+        assert_eq!(snapped.top, 976);
     }
 
     #[test]

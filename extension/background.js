@@ -268,5 +268,37 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     })();
     return true;
   }
+  if (message && message.type === "add_batch") {
+    (async () => {
+      const rawItems = Array.isArray(message.items) ? message.items.slice(0, 200) : [];
+      const payloadItems = [];
+      for (const entry of rawItems) {
+        if (!entry || !isHttpUrl(entry.url)) continue;
+        const cookies = await gatherCookies(entry.url, {
+          tabId: message.tabId,
+          incognito: message.incognito,
+        });
+        payloadItems.push({
+          url: entry.url,
+          filename: entry.filename || null,
+          referrer: message.referrer || null,
+          user_agent: navigator.userAgent || null,
+          cookies,
+        });
+      }
+      if (payloadItems.length === 0) {
+        sendResponse({ ok: false, error: "No valid HTTP/HTTPS URLs selected" });
+        return;
+      }
+      const resp = await sendNative({ cmd: "add_batch", items: payloadItems });
+      if (resp && resp.ok === true) {
+        await flashBadge("↓", "#0284c7");
+      } else {
+        await flashBadge("ERR", "#dc2626");
+      }
+      sendResponse({ ...resp, count: payloadItems.length });
+    })();
+    return true;
+  }
   return false;
 });

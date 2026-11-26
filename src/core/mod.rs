@@ -4,3 +4,4 @@ pub mod hash;
 pub mod log_redact;
 pub mod model;
 pub mod throttle;
+pub mod update;

@@ -56,10 +56,13 @@ pub enum IpcError {
     AlreadyRunning,
 }
 
+const MAX_BATCH_IPC_ITEMS: usize = 200;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum IpcCommand {
     AddDownload(AddDownloadRequest),
+    AddBatch { items: Vec<AddDownloadRequest> },
     ShowMain,
     ShowMini,
     Ping,
@@ -322,6 +325,17 @@ fn sanitize_remote_command(cmd: IpcCommand) -> IpcCommand {
         IpcCommand::AddDownload(mut req) => {
             req.target_dir = None;
             IpcCommand::AddDownload(req)
+        }
+        IpcCommand::AddBatch { items } => {
+            let clean = items
+                .into_iter()
+                .take(MAX_BATCH_IPC_ITEMS)
+                .map(|mut req| {
+                    req.target_dir = None;
+                    req
+                })
+                .collect();
+            IpcCommand::AddBatch { items: clean }
         }
         other => other,
     }

@@ -12,7 +12,8 @@ use gpui::{
 use tokio::sync::watch;
 
 use leanget::config::{
-    BrowserDownloadBehavior, Config, LastVisibleMode, PersistedState, config_path, state_path,
+    AfterCompletionAction, BrowserDownloadBehavior, Config, LastVisibleMode, PersistedState,
+    config_path, state_path,
 };
 use leanget::core::engine::{DownloadEngine, build_engine_runtime};
 use leanget::core::filename::resolve_filename;
@@ -20,6 +21,7 @@ use leanget::core::model::{AddDownloadRequest, DownloadId, DownloadStatus};
 use leanget::io::ipc::{
     DEFAULT_PIPE_NAME, HandlerSlot, IpcCommand, IpcError, IpcResponse, IpcServer, send_ipc_command,
 };
+use leanget::io::win32_shell;
 use leanget::io::win32_tray::{TrayController, TrayEvent};
 use leanget::ui::main_view::{MainView, bind_main_keys};
 use leanget::ui::mini_view::{MINI_HEIGHT_PX, MINI_WIDTH_PX, MiniView};
@@ -194,9 +196,40 @@ fn main() -> ExitCode {
         config_path: cfg_path,
         mode_tx,
         intake_notice: Mutex::new(None),
+        after_completion: Mutex::new(AfterCompletionAction::None),
     });
 
     let tray_cell: Arc<OnceLock<Arc<TrayController>>> = Arc::new(OnceLock::new());
+
+    let notify_intake_mode = |shared_ipc: &SharedAppContext,
+                              tray_ipc: &OnceLock<Arc<TrayController>>,
+                              url: &str,
+                              display_name: &str| {
+        shared_ipc.notify_browser_intake(display_name.to_string());
+        if shared_ipc.engine.matching_rule_shows_mini(url)
+            && shared_ipc.current_mode() == AppMode::Tray
+        {
+            shared_ipc.request_mode(AppMode::Mini);
+            return;
+        }
+        match shared_ipc.config_snapshot().on_browser_download {
+            BrowserDownloadBehavior::StayInTray => {
+                if shared_ipc.current_mode() == AppMode::Tray
+                    && let Some(t) = tray_ipc.get()
+                {
+                    t.show_balloon("LeanGet · Download started", display_name);
+                }
+            }
+            BrowserDownloadBehavior::ShowMini => {
+                if shared_ipc.current_mode() == AppMode::Tray {
+                    shared_ipc.request_mode(AppMode::Mini);
+                }
+            }
+            BrowserDownloadBehavior::ShowFull => {
+                shared_ipc.request_mode(AppMode::Full);
+            }
+        }
+    };
 
     // Named Pipe IPC handler (Chrome extension native host + secondary instances). Installed before
     // `TrayController::start` so early-held requests are dispatched as soon as the engine is ready.
@@ -214,31 +247,38 @@ fn main() -> ExitCode {
                 IpcResponse::ok()
             }
             IpcCommand::AddDownload(req) => {
-                let display_name = resolve_filename(None, &req.url, req.filename.as_deref());
+                let url = req.url.clone();
+                let display_name = resolve_filename(None, &url, req.filename.as_deref());
                 match shared_ipc.engine.add_download(req) {
                     Ok(_) => {
-                        shared_ipc.notify_browser_intake(display_name.clone());
-                        let behavior = shared_ipc.config_snapshot().on_browser_download;
-                        match behavior {
-                            BrowserDownloadBehavior::StayInTray => {
-                                if shared_ipc.current_mode() == AppMode::Tray
-                                    && let Some(t) = tray_ipc.get()
-                                {
-                                    t.show_balloon("LeanGet · Download started", &display_name);
-                                }
-                            }
-                            BrowserDownloadBehavior::ShowMini => {
-                                if shared_ipc.current_mode() == AppMode::Tray {
-                                    shared_ipc.request_mode(AppMode::Mini);
-                                }
-                            }
-                            BrowserDownloadBehavior::ShowFull => {
-                                shared_ipc.request_mode(AppMode::Full);
-                            }
-                        }
+                        notify_intake_mode(&shared_ipc, &tray_ipc, &url, &display_name);
                         IpcResponse::ok()
                     }
                     Err(err) => IpcResponse::err(err.to_string()),
+                }
+            }
+            IpcCommand::AddBatch { items } => {
+                let mut added = 0usize;
+                let mut first_url = String::new();
+                let mut last_err = None;
+                for req in items {
+                    let url = req.url.clone();
+                    match shared_ipc.engine.add_download(req) {
+                        Ok(_) => {
+                            if first_url.is_empty() {
+                                first_url = url;
+                            }
+                            added += 1;
+                        }
+                        Err(err) => last_err = Some(err.to_string()),
+                    }
+                }
+                if added > 0 {
+                    let label = format!("{added} downloads queued");
+                    notify_intake_mode(&shared_ipc, &tray_ipc, &first_url, &label);
+                    IpcResponse::ok()
+                } else {
+                    IpcResponse::err(last_err.unwrap_or_else(|| "no valid URLs in batch".to_string()))
                 }
             }
         });
@@ -289,6 +329,7 @@ fn main() -> ExitCode {
         let shared_monitor = Arc::clone(&shared);
         runtime.spawn(async move {
             let mut last_tip_update = std::time::Instant::now() - Duration::from_secs(2);
+            let mut last_schedule_tick = std::time::Instant::now();
             let mut prev_inhibit = false;
             let mut prev_focus = false;
             let mut seen_completed: HashSet<DownloadId> = rx
@@ -303,35 +344,52 @@ fn main() -> ExitCode {
                 let snap = rx.borrow().clone();
                 let inhibit = snap.active_count > 0;
                 let focus_mode = snap.speed_limit_bps == 2 * 1024 * 1024;
-                if let Some(ref t) = tray_monitor {
-                    if inhibit != prev_inhibit
+                if let Some(ref t) = tray_monitor
+                    && (inhibit != prev_inhibit
                         || focus_mode != prev_focus
                         || snap.active_count == 0
-                        || last_tip_update.elapsed() >= Duration::from_secs(1)
+                        || last_tip_update.elapsed() >= Duration::from_secs(1))
+                {
+                    t.update_status(
+                        &format_tray_tooltip(&snap),
+                        snap.all_paused,
+                        inhibit,
+                        focus_mode,
+                    );
+                    prev_inhibit = inhibit;
+                    prev_focus = focus_mode;
+                    last_tip_update = std::time::Instant::now();
+                }
+                let notify_enabled = shared_monitor.config_snapshot().notify_on_complete;
+                let mut completed_now = 0usize;
+                for item in &snap.items {
+                    if matches!(item.status, DownloadStatus::Completed)
+                        && seen_completed.insert(item.id)
                     {
-                        t.update_status(
-                            &format_tray_tooltip(&snap),
-                            snap.all_paused,
-                            inhibit,
-                            focus_mode,
-                        );
-                        prev_inhibit = inhibit;
-                        prev_focus = focus_mode;
-                        last_tip_update = std::time::Instant::now();
-                    }
-                    let notify_enabled = shared_monitor.config_snapshot().notify_on_complete;
-                    for item in &snap.items {
-                        if matches!(item.status, DownloadStatus::Completed)
-                            && seen_completed.insert(item.id)
-                            && notify_enabled
-                        {
+                        completed_now += 1;
+                        if notify_enabled && let Some(ref t) = tray_monitor {
                             t.show_balloon("Download completed", &item.filename);
                         }
                     }
                 }
-                if rx.changed().await.is_err() {
-                    break;
+                let has_queued = snap
+                    .items
+                    .iter()
+                    .any(|i| matches!(i.status, DownloadStatus::Queued));
+                if completed_now > 0
+                    && snap.active_count == 0
+                    && !has_queued
+                    && shared_monitor.after_completion_action() == AfterCompletionAction::OpenFolder
+                {
+                    shared_monitor.set_after_completion_action(AfterCompletionAction::None);
+                    let dir = shared_monitor.config_snapshot().download_dir;
+                    let _ = win32_shell::open_folder_in_explorer(&dir);
                 }
+                if last_schedule_tick.elapsed() >= Duration::from_secs(30) {
+                    last_schedule_tick = std::time::Instant::now();
+                    shared_monitor.engine.tick_schedule();
+                }
+                let _ = tokio::time::timeout(Duration::from_secs(30), rx.changed()).await;
             }
         });
     }

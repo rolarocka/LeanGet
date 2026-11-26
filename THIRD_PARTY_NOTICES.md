@@ -2,13 +2,14 @@
 
 LeanGet (`leanget` and `leanget-host`) is licensed under the **GNU General Public License v3.0** (`GPL-3.0-only`). See [LICENSE](LICENSE) for the full license text.
 
-This document lists the third-party software components resolved in `Cargo.lock` (`cargo metadata`, 616 packages total across all targets and build dependencies) together with their declared SPDX license expressions and upstream repositories.
+This document lists the third-party software components resolved in `Cargo.lock` (`cargo metadata`, 617 packages total across all targets and build dependencies) together with their declared SPDX license expressions and upstream repositories.
 
 ## 1. Direct Rust Dependencies (`Cargo.toml`)
 
 | Crate | Version | License | Repository |
 |---|---|---|---|
 | `embed-resource` *(build)* | `3.0.12` | `MIT` | <https://github.com/nabijaczleweli/rust-embed-resource> |
+| `flate2` | `1.1.11` | `MIT OR Apache-2.0` | <https://github.com/rust-lang/flate2-rs> |
 | `futures-util` | `0.3.34` | `MIT OR Apache-2.0` | <https://github.com/rust-lang/futures-rs> |
 | `gpui` | `0.2.2` | `Apache-2.0` | <https://github.com/zed-industries/zed> |
 | `raw-window-handle` | `0.6.2` | `MIT OR Apache-2.0 OR Zlib` | <https://github.com/rust-windowing/raw-window-handle> |
@@ -16,6 +17,7 @@ This document lists the third-party software components resolved in `Cargo.lock`
 | `serde` | `1.0.229` | `MIT OR Apache-2.0` | <https://github.com/serde-rs/serde> |
 | `serde_json` | `1.0.154` | `MIT OR Apache-2.0` | <https://github.com/serde-rs/json> |
 | `sha2` | `0.10.9` | `MIT OR Apache-2.0` | <https://github.com/RustCrypto/hashes> |
+| `tar` | `0.4.46` | `MIT OR Apache-2.0` | <https://github.com/composefs/tar-rs> |
 | `thiserror` | `2.0.21` | `MIT OR Apache-2.0` | <https://github.com/dtolnay/thiserror> |
 | `tokio` | `1.54.1` | `MIT` | <https://github.com/tokio-rs/tokio> |
 | `toml` | `0.8.23` | `MIT OR Apache-2.0` | <https://github.com/toml-rs/toml> |
@@ -23,15 +25,15 @@ This document lists the third-party software components resolved in `Cargo.lock`
 | `windows` | `0.61.3` | `MIT OR Apache-2.0` | <https://github.com/microsoft/windows-rs> |
 | `zip` | `2.6.1` | `MIT` | <https://github.com/zip-rs/zip2.git> |
 
-Note: `leanget-host` (`src/bin/leanget_host.rs`) compiles with zero third-party crate dependencies at runtime logic level beyond workspace linkage rules cleanly (`std` Win32/JSON framing).
+Note: `leanget-host` (`src/bin/leanget_host.rs`) compiles with zero third-party crate dependencies at runtime logic level beyond workspace linkage (`std` Win32/JSON framing).
 
-## 2. Transitive Rust Crate License Summary (`Cargo.lock`, 616 Packages)
+## 2. Transitive Rust Crate License Summary (`Cargo.lock`, 617 Packages)
 
 All resolved crates in the dependency graph carry GPLv3-compatible licenses:
 
 | License Expression | Package Count |
 |---|---:|
-| `MIT OR Apache-2.0` / `Apache-2.0 OR MIT` / slash variants | 398 |
+| `MIT OR Apache-2.0` / `Apache-2.0 OR MIT` / slash variants | 399 |
 | `MIT` | 112 |
 | `Apache-2.0` *(including `gpui 0.2.2`)* | 19 |
 | `Unicode-3.0` *(ICU4X crates)* | 18 |
@@ -60,4 +62,4 @@ cargo metadata --format-version 1 | ConvertFrom-Json | Select-Object -ExpandProp
 ## 3. Chromium Extension (`extension/`) & Windows Platform Components
 
 - **Browser Extension (`extension/`)**: Written with zero external JavaScript or CSS libraries; relies strictly on standard Chromium Manifest V3 WebExtension APIs.
-- **Windows Runtime & SDK**: Dynamically links against standard Windows 11 system libraries (Win32 User/Shell/COM/Registry/DWM, Direct3D 11 / DirectWrite) provided by Microsoft Windows.
+- **Windows Runtime & SDK**: Dynamically links against standard Windows 11 system libraries (Win32 User/Shell/COM/Registry/Power/Shutdown/DWM, Direct3D 11 / DirectWrite) provided by Microsoft Windows.

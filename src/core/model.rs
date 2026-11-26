@@ -92,6 +92,12 @@ pub struct DownloadItem {
     pub created_at_unix: u64,
     #[serde(default)]
     pub segment_progress: Vec<f32>,
+    /// Optional expected SHA-256 hex digest (auto-verified upon completion when present).
+    #[serde(default)]
+    pub expected_sha256: Option<String>,
+    /// Outcome of post-download automatic SHA-256 check (`Some(true)` = match, `Some(false)` = mismatch).
+    #[serde(default)]
+    pub sha256_verified: Option<bool>,
 }
 
 impl DownloadItem {
@@ -116,6 +122,10 @@ pub struct AddDownloadRequest {
     pub user_agent: Option<String>,
     pub cookies: Option<String>,
     pub target_dir: Option<PathBuf>,
+    #[serde(default)]
+    pub expected_sha256: Option<String>,
+    #[serde(default)]
+    pub force_duplicate: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -127,6 +137,15 @@ pub struct EngineSnapshot {
     pub speed_limit_bps: u64,
     pub all_paused: bool,
     pub has_error: bool,
+    pub stats: PersistedStats,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PersistedStats {
+    pub total_bytes_downloaded: u64,
+    pub total_completed_count: u64,
+    pub peak_speed_bps: u64,
 }
 
 #[cfg(test)]
@@ -155,6 +174,8 @@ mod tests {
             had_cookies: cookies.is_some(),
             created_at_unix: 0,
             segment_progress: Vec::new(),
+            expected_sha256: None,
+            sha256_verified: None,
         }
     }
 

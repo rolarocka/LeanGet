@@ -6,9 +6,10 @@ use std::time::{Duration, Instant};
 use gpui::{Context, Entity, SharedString, Window, div, prelude::*, px};
 
 use crate::config::{
-    AccentColor, BrowserDownloadBehavior, CloseBehavior, ContrastMode, ThemeMode, format_hex_rgb,
-    parse_hex_rgb,
+    AccentColor, BrowserDownloadBehavior, CloseBehavior, ContrastMode, MiniBackdrop, SiteRule,
+    ThemeMode, format_hex_rgb, is_portable_mode, parse_hex_rgb,
 };
+use crate::core::update::UpdateInfo;
 use crate::io::native_host_reg::RegistrationStatus;
 use crate::io::{native_host_reg, win32_shell};
 use crate::ui::text_input::TextInput;
@@ -24,9 +25,18 @@ pub struct SettingsView {
     custom_accent_input: Entity<TextInput>,
     custom_bg_input: Entity<TextInput>,
     proxy_input: Entity<TextInput>,
+    rule_domain_input: Entity<TextInput>,
+    rule_subfolder_input: Entity<TextInput>,
+    rule_conns_input: Entity<TextInput>,
+    schedule_start_input: Entity<TextInput>,
+    schedule_end_input: Entity<TextInput>,
     appearance_hex_error: Option<String>,
     proxy_error: Option<String>,
+    rule_error: Option<String>,
+    schedule_error: Option<String>,
     bridge_feedback: Option<(bool, String)>,
+    update_checking: bool,
+    update_result: Option<Result<UpdateInfo, String>>,
     registration_cache: TtlCache<RegistrationStatus>,
     autostart_error: Option<String>,
 }
@@ -99,15 +109,50 @@ impl SettingsView {
             input
         });
 
+        let rule_domain_input = cx.new(|cx| TextInput::new(cx, "Domain (e.g. github.com)", theme));
+        let rule_subfolder_input =
+            cx.new(|cx| TextInput::new(cx, "Subfolder (optional)", theme));
+        let rule_conns_input = cx.new(|cx| TextInput::new(cx, "Max segs (1-8)", theme));
+
+        let start_h = cfg.schedule.start_hour.to_string();
+        let end_h = cfg.schedule.end_hour.to_string();
+        let weak_sched_a = cx.entity().downgrade();
+        let schedule_start_input = cx.new(|cx| {
+            let mut input = TextInput::new(cx, "Start (0-23)", theme);
+            input.set_text(start_h, cx);
+            input.on_submit(move |_, _, app| {
+                let _ = weak_sched_a.update(app, |view, cx| view.apply_schedule_hours(cx));
+            });
+            input
+        });
+        let weak_sched_b = cx.entity().downgrade();
+        let schedule_end_input = cx.new(|cx| {
+            let mut input = TextInput::new(cx, "End (0-23)", theme);
+            input.set_text(end_h, cx);
+            input.on_submit(move |_, _, app| {
+                let _ = weak_sched_b.update(app, |view, cx| view.apply_schedule_hours(cx));
+            });
+            input
+        });
+
         Self {
             shared,
             ext_id_input,
             custom_accent_input,
             custom_bg_input,
             proxy_input,
+            rule_domain_input,
+            rule_subfolder_input,
+            rule_conns_input,
+            schedule_start_input,
+            schedule_end_input,
             appearance_hex_error: None,
             proxy_error: None,
+            rule_error: None,
+            schedule_error: None,
             bridge_feedback: None,
+            update_checking: false,
+            update_result: None,
             registration_cache: TtlCache::new(REGISTRATION_STATUS_TTL),
             autostart_error: None,
         }
@@ -121,6 +166,115 @@ impl SettingsView {
             .update(cx, |input, cx| input.set_theme(theme, cx));
         self.proxy_input
             .update(cx, |input, cx| input.set_theme(theme, cx));
+        self.rule_domain_input
+            .update(cx, |input, cx| input.set_theme(theme, cx));
+        self.rule_subfolder_input
+            .update(cx, |input, cx| input.set_theme(theme, cx));
+        self.rule_conns_input
+            .update(cx, |input, cx| input.set_theme(theme, cx));
+        self.schedule_start_input
+            .update(cx, |input, cx| input.set_theme(theme, cx));
+        self.schedule_end_input
+            .update(cx, |input, cx| input.set_theme(theme, cx));
+    }
+
+    fn apply_schedule_hours(&mut self, cx: &mut Context<Self>) {
+        let Ok(start_h) = self.schedule_start_input.read(cx).text().trim().parse::<u8>() else {
+            self.schedule_error = Some("Enter start/end hours as 0..23".to_string());
+            cx.notify();
+            return;
+        };
+        let Ok(end_h) = self.schedule_end_input.read(cx).text().trim().parse::<u8>() else {
+            self.schedule_error = Some("Enter start/end hours as 0..23".to_string());
+            cx.notify();
+            return;
+        };
+        if start_h > 23 || end_h > 23 {
+            self.schedule_error = Some("Hours must be between 0 and 23".to_string());
+            cx.notify();
+            return;
+        }
+        self.schedule_error = None;
+        self.shared.update_config(|c| {
+            c.schedule.start_hour = start_h;
+            c.schedule.end_hour = end_h;
+        });
+        let sched = self.shared.config_snapshot().schedule;
+        self.shared.engine.set_schedule(sched);
+        cx.notify();
+    }
+
+    fn add_site_rule(&mut self, cx: &mut Context<Self>) {
+        let domain = self
+            .rule_domain_input
+            .read(cx)
+            .text()
+            .trim()
+            .trim_start_matches("www.")
+            .to_ascii_lowercase();
+        if domain.is_empty() || !domain.contains('.') {
+            self.rule_error = Some("Enter a valid domain (e.g. github.com)".to_string());
+            cx.notify();
+            return;
+        }
+        let subfolder_raw = self.rule_subfolder_input.read(cx).text().trim().to_string();
+        let subfolder = (!subfolder_raw.is_empty()).then_some(subfolder_raw);
+        let conns_raw = self.rule_conns_input.read(cx).text().trim().to_string();
+        let max_connections = if conns_raw.is_empty() {
+            None
+        } else {
+            match conns_raw.parse::<u8>() {
+                Ok(n) if (1..=8).contains(&n) => Some(n),
+                _ => {
+                    self.rule_error = Some("Max connections must be 1..8".to_string());
+                    cx.notify();
+                    return;
+                }
+            }
+        };
+
+        self.rule_error = None;
+        self.shared.update_config(|c| {
+            c.site_rules.retain(|r| !r.domain.eq_ignore_ascii_case(&domain));
+            c.site_rules.push(SiteRule {
+                domain,
+                subfolder,
+                max_connections,
+                show_mini: false,
+            });
+        });
+        let rules = self.shared.config_snapshot().site_rules;
+        self.shared.engine.set_site_rules(rules);
+        self.rule_domain_input.update(cx, |i, cx| i.clear(cx));
+        self.rule_subfolder_input.update(cx, |i, cx| i.clear(cx));
+        self.rule_conns_input.update(cx, |i, cx| i.clear(cx));
+        cx.notify();
+    }
+
+    fn check_updates(&mut self, cx: &mut Context<Self>) {
+        if self.update_checking {
+            return;
+        }
+        self.update_checking = true;
+        self.update_result = None;
+        cx.notify();
+
+        let engine = Arc::clone(&self.shared.engine);
+        cx.spawn(async move |weak_self, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let rt = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
+                    rt.block_on(engine.check_for_updates())
+                })
+                .await;
+            let _ = weak_self.update(cx, |this, cx| {
+                this.update_checking = false;
+                this.update_result = Some(res);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn apply_proxy_input(&mut self, cx: &mut Context<Self>) {
@@ -328,9 +482,29 @@ impl SettingsView {
                     .border_color(theme.border)
                     .child(
                         div()
-                            .text_base()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .child("Settings"),
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_base()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .child("Settings"),
+                            )
+                            .when(is_portable_mode(), |el| {
+                                el.child(
+                                    div()
+                                        .px_2()
+                                        .py_0p5()
+                                        .rounded_sm()
+                                        .bg(theme.surface)
+                                        .border_1()
+                                        .border_color(theme.accent)
+                                        .text_xs()
+                                        .text_color(theme.accent)
+                                        .child("Portable Mode"),
+                                )
+                            }),
                     )
                     .child(
                         div()
@@ -743,6 +917,50 @@ impl SettingsView {
                                 ))
                                 .child(appearance_row(
                                     theme,
+                                    "Mini Backdrop",
+                                    div().flex().flex_wrap().justify_end().gap_1p5().children(
+                                        [
+                                            ("Standard", MiniBackdrop::None),
+                                            ("Acrylic", MiniBackdrop::Acrylic),
+                                            ("Mica", MiniBackdrop::Mica),
+                                        ]
+                                        .into_iter()
+                                        .map(|(label, mat)| {
+                                            action_chip(
+                                                theme,
+                                                SharedString::from(format!("mini-bd-{label}")),
+                                                label,
+                                                cfg.mini_backdrop == mat,
+                                            )
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.shared
+                                                    .update_config(|c| c.mini_backdrop = mat);
+                                                cx.notify();
+                                            }))
+                                        }),
+                                    ),
+                                ))
+                                .child(appearance_row(
+                                    theme,
+                                    "Mini Auto-Collapse (Pill)",
+                                    div().flex().justify_end().child(
+                                        action_chip(
+                                            theme,
+                                            "toggle-mini-pill",
+                                            if cfg.mini_auto_collapse { "On" } else { "Off" },
+                                            cfg.mini_auto_collapse,
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            let next =
+                                                !this.shared.config_snapshot().mini_auto_collapse;
+                                            this.shared
+                                                .update_config(|c| c.mini_auto_collapse = next);
+                                            cx.notify();
+                                        })),
+                                    ),
+                                ))
+                                .child(appearance_row(
+                                    theme,
                                     "Segment progress",
                                     div().flex().justify_end().child(
                                         action_chip(
@@ -891,13 +1109,52 @@ impl SettingsView {
                                             action_chip(
                                                 theme,
                                                 "toggle-auto-extract-zip",
-                                                "Auto-extract .zip",
+                                                "Auto-extract archives",
                                                 cfg.auto_extract_zip,
                                             )
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 let next = !this.shared.config_snapshot().auto_extract_zip;
                                                 this.shared.update_config(|c| c.auto_extract_zip = next);
                                                 this.shared.engine.set_auto_extract_zip(next);
+                                                cx.notify();
+                                            })),
+                                        )
+                                        .child(
+                                            action_chip(
+                                                theme,
+                                                "toggle-recycle-archive",
+                                                "Recycle archive after extract",
+                                                cfg.recycle_archive_after_extract,
+                                            )
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                let next = !this
+                                                    .shared
+                                                    .config_snapshot()
+                                                    .recycle_archive_after_extract;
+                                                this.shared.update_config(|c| {
+                                                    c.recycle_archive_after_extract = next;
+                                                });
+                                                this.shared
+                                                    .engine
+                                                    .set_recycle_archive_after_extract(next);
+                                                cx.notify();
+                                            })),
+                                        )
+                                        .child(
+                                            action_chip(
+                                                theme,
+                                                "toggle-zone-id",
+                                                "Mark of the Web (Zone.Identifier)",
+                                                cfg.write_zone_identifier,
+                                            )
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                let next = !this
+                                                    .shared
+                                                    .config_snapshot()
+                                                    .write_zone_identifier;
+                                                this.shared
+                                                    .update_config(|c| c.write_zone_identifier = next);
+                                                this.shared.engine.set_write_zone_identifier(next);
                                                 cx.notify();
                                             })),
                                         )
@@ -1022,6 +1279,221 @@ impl SettingsView {
                                             .child(msg.clone()),
                                     )
                                 }),
+                        ),
+                    )
+                    .child(
+                        section_card(theme, "Night Mode / Download Schedule").child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .flex_wrap()
+                                        .gap_2()
+                                        .child(
+                                            action_chip(
+                                                theme,
+                                                "toggle-sched-enabled",
+                                                if cfg.schedule.enabled {
+                                                    "Schedule: On"
+                                                } else {
+                                                    "Schedule: Off"
+                                                },
+                                                cfg.schedule.enabled,
+                                            )
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                let mut sched = this.shared.config_snapshot().schedule;
+                                                sched.enabled = !sched.enabled;
+                                                this.shared.update_config(|c| c.schedule = sched);
+                                                this.shared.engine.set_schedule(sched);
+                                                cx.notify();
+                                            })),
+                                        )
+                                        .child(
+                                            div().w(px(84.0)).child(self.schedule_start_input.clone()),
+                                        )
+                                        .child(div().text_xs().text_color(theme.text_muted).child("to"))
+                                        .child(
+                                            div().w(px(84.0)).child(self.schedule_end_input.clone()),
+                                        )
+                                        .child(
+                                            action_chip(theme, "apply-sched", "Set Hours", false)
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.apply_schedule_hours(cx);
+                                                })),
+                                        ),
+                                )
+                                .when_some(self.schedule_error.clone(), |el, err| {
+                                    el.child(div().text_xs().text_color(theme.danger).child(err))
+                                }),
+                        ),
+                    )
+                    .child(
+                        section_card(theme, "Per-Domain Site Rules").child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .flex_wrap()
+                                        .gap_1p5()
+                                        .child(div().w(px(170.0)).child(self.rule_domain_input.clone()))
+                                        .child(
+                                            div().w(px(130.0)).child(self.rule_subfolder_input.clone()),
+                                        )
+                                        .child(div().w(px(105.0)).child(self.rule_conns_input.clone()))
+                                        .child(
+                                            action_chip(theme, "add-site-rule", "Add Rule", true)
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.add_site_rule(cx);
+                                                })),
+                                        ),
+                                )
+                                .when_some(self.rule_error.clone(), |el, err| {
+                                    el.child(div().text_xs().text_color(theme.danger).child(err))
+                                })
+                                .children(cfg.site_rules.iter().enumerate().map(|(idx, rule)| {
+                                    let dom = rule.domain.clone();
+                                    let summary = format!(
+                                        "{} → {} ({} segs){}",
+                                        rule.domain,
+                                        rule.subfolder.as_deref().unwrap_or("default"),
+                                        rule.max_connections
+                                            .map(|n| n.to_string())
+                                            .unwrap_or_else(|| "auto".to_string()),
+                                        if rule.show_mini { " · Mini" } else { "" }
+                                    );
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_2()
+                                        .px_2()
+                                        .py_1()
+                                        .rounded_md()
+                                        .bg(theme.surface)
+                                        .border_1()
+                                        .border_color(theme.border)
+                                        .text_xs()
+                                        .child(div().truncate().child(summary))
+                                        .child(
+                                            div().flex().items_center().gap_1().child(
+                                                action_chip(
+                                                    theme,
+                                                    SharedString::from(format!("rule-mini-{idx}")),
+                                                    "Mini",
+                                                    rule.show_mini,
+                                                )
+                                                .on_click(cx.listener({
+                                                    let d = dom.clone();
+                                                    move |this, _, _, cx| {
+                                                        this.shared.update_config(|c| {
+                                                            if let Some(r) = c
+                                                                .site_rules
+                                                                .iter_mut()
+                                                                .find(|r| r.domain == d)
+                                                            {
+                                                                r.show_mini = !r.show_mini;
+                                                            }
+                                                        });
+                                                        let rules =
+                                                            this.shared.config_snapshot().site_rules;
+                                                        this.shared.engine.set_site_rules(rules);
+                                                        cx.notify();
+                                                    }
+                                                })),
+                                            )
+                                            .child(
+                                                action_chip(
+                                                    theme,
+                                                    SharedString::from(format!("rule-del-{idx}")),
+                                                    "×",
+                                                    false,
+                                                )
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.shared.update_config(|c| {
+                                                        c.site_rules.retain(|r| r.domain != dom);
+                                                    });
+                                                    let rules =
+                                                        this.shared.config_snapshot().site_rules;
+                                                    this.shared.engine.set_site_rules(rules);
+                                                    cx.notify();
+                                                })),
+                                            ),
+                                        )
+                                })),
+                        ),
+                    )
+                    .child(
+                        section_card(theme, "Updates (Opt-In)").child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .flex_wrap()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.text_muted)
+                                        .child(format!("Installed: v{}", env!("CARGO_PKG_VERSION"))),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .when_some(self.update_result.as_ref(), |el, res| match res {
+                                            Ok(info) if info.is_newer => {
+                                                let rel_url = info.html_url.clone();
+                                                el.child(
+                                                    action_chip(
+                                                        theme,
+                                                        "open-update-url",
+                                                        &format!("New: {} (Open)", info.latest_tag),
+                                                        true,
+                                                    )
+                                                    .on_click(move |_, _, _| {
+                                                        let _ =
+                                                            win32_shell::open_url_in_browser(&rel_url);
+                                                    }),
+                                                )
+                                            }
+                                            Ok(info) => el.child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(theme.success)
+                                                    .child(format!("Up to date ({})", info.latest_tag)),
+                                            ),
+                                            Err(err) => el.child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(theme.danger)
+                                                    .child(err.clone()),
+                                            ),
+                                        })
+                                        .child(
+                                            action_chip(
+                                                theme,
+                                                "check-updates",
+                                                if self.update_checking {
+                                                    "Checking…"
+                                                } else {
+                                                    "Check for updates"
+                                                },
+                                                false,
+                                            )
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.check_updates(cx);
+                                            })),
+                                        ),
+                                ),
                         ),
                     ),
             )

@@ -5,35 +5,34 @@ Minimalist, native Windows 11 HTTP/HTTPS download manager written in **Rust** wi
 ## Features
 
 - **Resilient Multi-Segment HTTP/HTTPS Engine (`reqwest` + `rustls-tls`)**
-  - Probes `HEAD` (with `Range: bytes=0-0` fallback) and splits supported downloads into `1–8` concurrent range segments (default `4`) writing through 256 KiB buffers into `<filename>.leanget.part` with an atomic `<filename>.leanget.meta` sidecar.
-  - True crash-safe resume with strict RFC 9110 `If-Range` strong-validator checks (strong `ETag`, plus `Last-Modified` only when at least 1 s older than `Date`), automatically restarting cleanly if the upstream resource changed.
-  - Cooperative per-segment retries honoring HTTP `Retry-After` delays plus automatic redirect-expiry fallback to the original URL on `401`/`403`/`404`/`410`.
-  - Cookie-authenticated restart protection (`had_cookies` guard preserves `.part`/`.meta` instead of clobbering partial transfers with expired HTML login pages).
-  - Atomic finalization with retry backoff for transient Windows Defender / indexer locks (`ERROR_ACCESS_DENIED` / `ERROR_SHARING_VIOLATION`).
-  - Strict Windows filename resolution (`Content-Disposition` RFC 5987 `filename*=` -> `filename=` -> URL path -> `download.bin`), reserved device-name blocking (`CON`, `NUL`, `COM1..9`, `LPT1..9`), path-traversal defense, category subfolders, and in-memory + disk collision deduplication.
-- **Proxy Support & Safe Archive Auto-Extraction**
-  - Configure an optional **HTTP proxy** live in Settings (`engine.set_proxy(...)`) without restarting active transfers.
-  - Optional **Auto-extract `.zip`** post-download step using sanitized `enclosed_name()` extraction paths (prevents Zip Slip traversal).
-- **Privacy & Credential Hygiene**
-  - Signed URL query tokens (`token`, `sig`, `signature`, `x-amz-*`, `x-goog-*`, Azure SAS parameters, `auth`, `key`, `hdnea`) are automatically redacted before storing or displaying errors (`src/core/log_redact.rs`).
-  - Session cookies passed from the extension remain strictly in memory (`skip_serializing`), never written to disk.
+  - Probes `HEAD` (with `Range: bytes=0-0` fallback) and splits supported downloads into `1–8` concurrent range segments (default `4`) with **dynamic work-stealing** (fast workers split lagging tail segments in half lock-safely), writing through 256 KiB buffers into `<filename>.leanget.part` + atomic `<filename>.leanget.meta`.
+  - True crash-safe resume with strict RFC 9110 `If-Range` strong-validator checks, cooperative segment retries honoring `Retry-After`, redirect-expiry fallback on `401`/`403`/`404`/`410`, per-host adaptive `429`/`503` concurrency backoff, and cookie-authenticated restart protection (`had_cookies`).
+  - **Night Mode / Bandwidth Schedule**: Optional time window (supports overnight spans such as `23:00–07:00`) governing automatic queued starts.
+  - **Per-Domain Site Rules**: Custom destination subfolder, connection cap (`1–8`), and automatic Mini-View surfacing per domain.
+  - Atomic finalization with retry backoff for Windows Defender / indexer locks, plus strict Windows filename resolution and collision deduplication.
+- **Universal Archives, Security & Privacy**
+  - **Proxy & Auto-Extraction**: Live HTTP proxy setting plus optional safe extraction of `.zip`, `.tar.gz`, `.tgz`, and `.tar` archives (path-traversal & symlink sanitized), with optional **Recycle Bin** cleanup of the source archive (`SHFileOperationW`).
+  - **Mark of the Web (`Zone.Identifier`)**: Optional NTFS `:Zone.Identifier` stream (`ZoneId=3`) written with redacted referrer/host URLs.
+  - **Automatic SHA-256 Verification**: Captures SHA-256 digests pasted with links and automatically displays `✓ Verified` / `✗ Mismatch` on completion.
+  - **Credential Hygiene**: Signed query parameters (`token`, `sig`, `x-amz-*`, `x-goog-*`, Azure SAS, `auth`, `key`, `hdnea`) are redacted in stored/UI logs; browser cookies stay strictly in memory (`skip_serializing`).
 - **Live Global Speed Limiter & Focus Mode**
-  - Shared `AtomicU64` token bucket (`Unlimited`, `2 MB/s`, `5 MB/s`, `10 MB/s`, custom MB/s) plus a 1-click **Focus** throttle toggle in the Full Window and Tray menu that remembers and restores your prior speed limit.
+  - Shared `AtomicU64` token bucket (`Unlimited`, `2 MB/s`, `5 MB/s`, `10 MB/s`, custom MB/s) plus a 1-click **Focus 2M** toggle in Full Window & Tray that restores your prior speed limit.
 - **Three Window Modes**
-  - **Full Window**: URL intake bar (`Enter`, `Ctrl+V`, `.url` drag-and-drop), clipboard URL sniffer, status filter pills (`All`, `Active`, `Paused`, `Completed`, `Failed`), live filename search filter, **Retry failed** batch action, **Open** file & **Reveal in Explorer** (`SHOpenFolderAndSelectItems`) on completed downloads, `Shift+Click` delete confirmation with file, **Clear completed**, segment progress bars, SHA-256 verification, and 12 s smoothed speed sparkline.
-  - **Floating Mini-View**: Always-on-top rounded HUD (`HWND_TOPMOST` + `WS_EX_TOOLWINDOW` + Windows 11 `DWMWCP_ROUND`), draggable and resizable from the right/bottom edges and `◢` corner grip (`280–760 × 64–520` px, persisted per monitor work area), auto-expanding into a scrollable per-download detail list above `120` px height, optional adjustable background opacity (`35%–100%`), and accent border glow on incoming browser downloads.
-  - **Zero-VRAM Tray**: Minimizing or closing to tray destroys GPUI windows and drops DirectX surfaces (`~0 VRAM`) while the 2-thread Tokio engine and dedicated Win32 tray thread (`Shell_NotifyIconW`, `SleepInhibitor`) stay running.
-- **Appearance Customization**
-  - **System / Light / OLED Dark (`#000000`)** theme modes with **Default** and **Strong** contrast levels, **10 accent presets**, and custom `#RRGGBB` hex inputs for both accent and background colors.
-- **Windows 11 Native Integration**: `ITaskbarList3` progress & `FlashWindowEx`, pinned-thread `SetThreadExecutionState` sleep prevention while transferring, `IFileOpenDialog` folder picker, and 1-click HKCU Windows autostart.
-- **Chromium Extension Bridge (`extension/`)**: Manifest V3 extension supporting Chrome, Brave, and Edge via `leanget-host.exe` (`<250 KB`), size-threshold interception, `Alt+Click` single-download bypass (`extension/content.js`), per-site pause list, incognito-safe cookie forwarding, and 1-click `HKCU` registration (no admin/UAC required).
+  - **Full Window**: URL intake bar (`Enter`, `Ctrl+V`, `.url` drag-and-drop), duplicate-download guard (*Open existing* / *Download again*), clipboard URL sniffer, status filter pills (`All`, `Active`, `Paused`, `Done`, `Failed`), live filename search, **Retry failed**, **Re-auth** button for expired browser auth, **Open** & **Reveal in Explorer**, `Shift+Click` delete with file, **Clear completed**, local lifetime stats, and session **After-Completion Hooks** (*Open Folder*, *Sleep*, or *Shutdown* with a 15 s cancelable countdown).
+  - **Floating Mini-View**: Rounded Windows 11 HUD (`HWND_TOPMOST`, `WS_EX_TOOLWINDOW`, `DWMWCP_ROUND`, optional **Acrylic / Mica** backdrop), magnetic screen-edge snapping (`18 px`), draggable and resizable (`280–760 × 64–520` px) with `◢` corner grip, optional **Dynamic Pill** idle auto-collapse (`168×34`), adjustable transparency (`35%–100%`), scrollable per-download detail mode (`>= 120 px` tall), and `.url` drag-and-drop dropzone.
+  - **Zero-VRAM Tray**: Minimizing or closing to tray drops DirectX surfaces (`~0 VRAM`) while the 2-thread Tokio engine and native Win32 tray thread (`Shell_NotifyIconW`, `SleepInhibitor`) stay running.
+- **Appearance, Portable Mode & Opt-In Updates**
+  - **System / Light / OLED Dark** themes, **Default / Strong** contrast, **10 accent presets**, and custom `#RRGGBB` hex colors for accent and background.
+  - **Portable Mode**: Place `portable.flag` (or `leanget.portable`) beside `leanget.exe` to store `config.toml` and `state.toml` inside `<exe_dir>\data\`.
+  - **Opt-In Update Check**: Manual **Check for updates** button in Settings (no startup network pings).
+- **Chromium Extension 2.0 (`extension/`)**: MV3 extension for Chrome, Brave, and Edge featuring size-threshold interception, `Alt+Click` bypass (`content.js`), per-site pause toggle, incognito-isolated cookies, and a **Batch Page-Link Grabber** (`AddBatch`, up to 200 links filtered by Archives/Setup/Media/Docs or pattern).
 
 ## Architecture
 
 ```mermaid
 flowchart LR
-    EXT["Chromium Extension (MV3)\nextension/background.js"] -->|"Native Messaging\n(4-byte LE JSON)"| HOST["leanget-host.exe\nsrc/bin/leanget_host.rs"]
-    HOST -->|"Named Pipe\n\\\\.\\pipe\\LeanGet.IPC"| IPC["IpcServer\nsrc/io/ipc.rs"]
+    EXT["Chromium Extension 2.0 (MV3)\nextension/background.js + content.js + popup.js"] -->|"Native Messaging\n(4-byte LE JSON)"| HOST["leanget-host.exe\nsrc/bin/leanget_host.rs"]
+    HOST -->|"Named Pipe\n\\\\.\\pipe\\LeanGet.IPC"| IPC["IpcServer (Single + AddBatch)\nsrc/io/ipc.rs"]
     IPC --> ENG["DownloadEngine (Tokio 2 threads)\nsrc/core/engine.rs"]
     ENG -->|"20 Hz watch::Receiver"| UI["GPUI Full / Mini / Dropped (0 VRAM)\nsrc/ui/"]
     ENG -->|"~1 Hz Tooltip + SleepInhibitor"| TRAY["Win32 Tray Thread\nsrc/io/win32_tray.rs"]
@@ -62,6 +61,8 @@ cargo build --release
 .\target\release\leanget.exe --smoke-exit-ms 1200
 ```
 
+Packaging & Releases: see [packaging/leanget.iss](packaging/leanget.iss) (Inno Setup) and [.github/workflows/release.yml](.github/workflows/release.yml) (automated portable `.zip` + binaries + `SHA256SUMS.txt`).
+
 ## Chromium Extension Setup (Chrome / Brave / Edge)
 
 1. Open `chrome://extensions` (or `brave://extensions` / `edge://extensions`) and enable **Developer mode**.
@@ -71,9 +72,8 @@ cargo build --release
 
 ## Configuration & Data Paths
 
-- Config: `%APPDATA%\LeanGet\config.toml`
-- Download state: `%APPDATA%\LeanGet\state.toml`
-- Native Messaging host manifest: `%APPDATA%\LeanGet\leanget-host.json`
+- Standard mode: `%APPDATA%\LeanGet\{config.toml,state.toml,leanget-host.json}`
+- Portable mode (when `portable.flag` exists next to `leanget.exe`): `<exe_dir>\data\`
 - Single-instance & bridge IPC pipe: `\\.\pipe\LeanGet.IPC`
 
 ## License, Privacy & Third Parties

@@ -1,11 +1,12 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::os::windows::fs::FileExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use flate2::read::GzDecoder;
 use futures_util::StreamExt;
 use reqwest::header::{
     ACCEPT_ENCODING, ACCEPT_RANGES, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE,
@@ -13,22 +14,25 @@ use reqwest::header::{
     USER_AGENT,
 };
 use reqwest::{Client, Proxy, Response, StatusCode};
+use tar::Archive;
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 use url::Url;
 
-use crate::config::{Config, PersistedState};
+use crate::config::{Config, PersistedState, ScheduleConfig, SiteRule};
 use crate::core::filename::{
     category_subfolder_for, deduplicate_path_avoiding, meta_path_for, part_path_for,
     resolve_filename, sanitize_windows_filename,
 };
+use crate::core::hash::{compute_sha256_hex, extract_sha256_from_text};
 use crate::core::log_redact::redact_log_text;
 use crate::core::model::{
     AddDownloadRequest, DownloadId, DownloadItem, DownloadStatus, EngineSnapshot, PartMeta,
-    SegmentState,
+    PersistedStats, SegmentState,
 };
 use crate::core::throttle::GlobalThrottle;
-use crate::io::atomic_fs;
+use crate::core::update::{UpdateInfo, check_latest_release};
+use crate::io::{atomic_fs, win32_shell, win32_window};
 
 const MULTI_SEGMENT_MIN_BYTES: u64 = 64 * 1024;
 const SNAPSHOT_INTERVAL_MS: u64 = 50; // 20 Hz max UI update rate
@@ -92,6 +96,9 @@ struct ActiveControl {
     segment_counters: SegmentCounterList,
 }
 
+const HOST_BACKOFF_SECS: u64 = 120;
+const HOST_CAP_LIMIT: usize = 64;
+
 struct EngineState {
     items: Vec<DownloadItem>,
     next_id: u64,
@@ -100,6 +107,11 @@ struct EngineState {
     download_dir: PathBuf,
     organize_by_file_type: bool,
     auto_extract_zip: bool,
+    recycle_archive_after_extract: bool,
+    write_zone_identifier: bool,
+    site_rules: Vec<SiteRule>,
+    schedule: ScheduleConfig,
+    stats: PersistedStats,
     active: HashMap<DownloadId, ActiveControl>,
     /// Queue-ordered priority IDs requested via `download_next` (started ahead of regular FIFO).
     priority_ids: Vec<DownloadId>,
@@ -110,6 +122,7 @@ pub struct DownloadEngine {
     client: RwLock<Client>,
     read_idle_timeout: Duration,
     throttle: Arc<GlobalThrottle>,
+    host_caps: Arc<Mutex<HashMap<String, (u8, Instant)>>>,
     state_path: PathBuf,
     state: Mutex<EngineState>,
     snapshot_tx: watch::Sender<EngineSnapshot>,
@@ -163,6 +176,11 @@ impl DownloadEngine {
             download_dir: config.download_dir.clone(),
             organize_by_file_type: config.organize_by_file_type,
             auto_extract_zip: config.auto_extract_zip,
+            recycle_archive_after_extract: config.recycle_archive_after_extract,
+            write_zone_identifier: config.write_zone_identifier,
+            site_rules: config.site_rules.clone(),
+            schedule: config.schedule,
+            stats: persisted.stats,
             active: HashMap::new(),
             priority_ids: Vec::new(),
         };
@@ -175,6 +193,7 @@ impl DownloadEngine {
             client: RwLock::new(client),
             read_idle_timeout,
             throttle,
+            host_caps: Arc::new(Mutex::new(HashMap::new())),
             state_path,
             state: Mutex::new(initial_state),
             snapshot_tx,
@@ -201,6 +220,89 @@ impl DownloadEngine {
     pub fn set_auto_extract_zip(&self, enabled: bool) {
         if let Ok(mut guard) = self.state.lock() {
             guard.auto_extract_zip = enabled;
+        }
+    }
+
+    pub fn set_recycle_archive_after_extract(&self, enabled: bool) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.recycle_archive_after_extract = enabled;
+        }
+    }
+
+    pub fn set_write_zone_identifier(&self, enabled: bool) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.write_zone_identifier = enabled;
+        }
+    }
+
+    pub fn set_site_rules(&self, rules: Vec<SiteRule>) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.site_rules = rules;
+        }
+    }
+
+    pub fn set_schedule(self: &Arc<Self>, schedule: ScheduleConfig) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.schedule = schedule;
+        }
+        self.schedule_queue();
+    }
+
+    pub fn tick_schedule(self: &Arc<Self>) {
+        self.schedule_queue();
+    }
+
+    pub async fn check_for_updates(&self) -> Result<UpdateInfo, String> {
+        let client = self.http_client();
+        check_latest_release(&client, env!("CARGO_PKG_VERSION")).await
+    }
+
+    /// Returns a completed item matching `url` whose destination file still exists on disk.
+    pub fn find_existing_completed(&self, url: &str) -> Option<DownloadItem> {
+        let normalized = Url::parse(url.trim()).ok()?.to_string();
+        let guard = self.state.lock().ok()?;
+        guard
+            .items
+            .iter()
+            .find(|item| {
+                matches!(item.status, DownloadStatus::Completed)
+                    && item.url == normalized
+                    && item.target_path.is_file()
+            })
+            .cloned()
+    }
+
+    /// Returns true when an active site rule asks to surface Mini-View for `url`.
+    pub fn matching_rule_shows_mini(&self, url: &str) -> bool {
+        let Ok(parsed) = Url::parse(url.trim()) else {
+            return false;
+        };
+        let Ok(guard) = self.state.lock() else {
+            return false;
+        };
+        matching_site_rule(&guard.site_rules, &parsed).is_some_and(|r| r.show_mini)
+    }
+
+    fn record_host_throttle(&self, url: &str, cap_segments: u8) {
+        let Ok(parsed) = Url::parse(url) else {
+            return;
+        };
+        let Some(host) = normalized_host(&parsed) else {
+            return;
+        };
+        if let Ok(mut caps) = self.host_caps.lock() {
+            let now = Instant::now();
+            caps.retain(|_, (_, exp)| *exp > now);
+            if caps.len() >= HOST_CAP_LIMIT {
+                caps.clear();
+            }
+            caps.insert(
+                host,
+                (
+                    cap_segments.clamp(1, 8),
+                    now + Duration::from_secs(HOST_BACKOFF_SECS),
+                ),
+            );
         }
     }
 
@@ -261,7 +363,17 @@ impl DownloadEngine {
                 .clone()
                 .unwrap_or_else(|| guard.download_dir.clone());
             let initial_name = resolve_filename(None, parsed.as_str(), req.filename.as_deref());
-            let dir = if guard.organize_by_file_type
+            let matched_sub = if req.target_dir.is_none() {
+                matching_site_rule(&guard.site_rules, &parsed)
+                    .and_then(|r| r.subfolder.as_deref())
+                    .map(sanitize_windows_filename)
+                    .filter(|s| !s.is_empty())
+            } else {
+                None
+            };
+            let dir = if let Some(sub) = matched_sub {
+                base_dir.join(sub)
+            } else if guard.organize_by_file_type
                 && let Some(sub) = category_subfolder_for(&initial_name)
             {
                 base_dir.join(sub)
@@ -283,6 +395,10 @@ impl DownloadEngine {
 
             let cookies = req.cookies.filter(|s| !s.trim().is_empty());
             let had_cookies = cookies.is_some();
+            let expected_sha256 = req
+                .expected_sha256
+                .as_deref()
+                .and_then(extract_sha256_from_text);
 
             let item = DownloadItem {
                 id,
@@ -305,6 +421,8 @@ impl DownloadEngine {
                 had_cookies,
                 created_at_unix: unix_now(),
                 segment_progress: Vec::new(),
+                expected_sha256,
+                sha256_verified: None,
             };
 
             guard.items.insert(0, item);
@@ -381,7 +499,7 @@ impl DownloadEngine {
             {
                 guard.items[idx].speed_bps = 0;
                 guard.items[idx].eta_secs = None;
-                spawned = Some(Self::activate_item(&mut guard, idx));
+                spawned = Some(Self::activate_item(&mut guard, &self.host_caps, idx));
             }
         }
 
@@ -424,9 +542,14 @@ impl DownloadEngine {
         changed
     }
 
-    /// Replaces the URL on an inactive, non-completed download (e.g. an expired signed link) and
-    /// queues it to resume against any existing `.part`/`.meta` data.
-    pub fn update_url(self: &Arc<Self>, id: DownloadId, new_url: String) -> Result<(), EngineError> {
+    /// Replaces the URL (and optionally cookies) on an inactive, non-completed download and
+    /// re-queues it to resume against existing `.part`/`.meta` data.
+    pub fn replace_url_and_cookies(
+        self: &Arc<Self>,
+        id: DownloadId,
+        new_url: String,
+        new_cookies: Option<String>,
+    ) -> Result<(), EngineError> {
         let parsed =
             Url::parse(new_url.trim()).map_err(|e| EngineError::InvalidUrl(e.to_string()))?;
         if !matches!(parsed.scheme(), "http" | "https") {
@@ -450,6 +573,9 @@ impl DownloadEngine {
                 ));
             }
             item.url = next_url.clone();
+            if let Some(c) = new_cookies.filter(|s| !s.trim().is_empty()) {
+                item.cookies = Some(c);
+            }
             item.status = DownloadStatus::Queued;
             item.speed_bps = 0;
             item.eta_secs = None;
@@ -466,6 +592,12 @@ impl DownloadEngine {
         self.publish_snapshot();
         self.schedule_queue();
         Ok(())
+    }
+
+    /// Replaces the URL on an inactive, non-completed download (e.g. an expired signed link) and
+    /// queues it to resume against any existing `.part`/`.meta` data.
+    pub fn update_url(self: &Arc<Self>, id: DownloadId, new_url: String) -> Result<(), EngineError> {
+        self.replace_url_and_cookies(id, new_url, None)
     }
 
     pub fn pause_all(self: &Arc<Self>) {
@@ -586,9 +718,24 @@ impl DownloadEngine {
 
     fn activate_item(
         guard: &mut EngineState,
+        host_caps: &Mutex<HashMap<String, (u8, Instant)>>,
         idx: usize,
     ) -> (DownloadItem, u8, watch::Receiver<StopReason>, Arc<AtomicU64>) {
-        let segments = guard.segments_per_download;
+        let mut segments = guard.segments_per_download;
+        if let Ok(parsed) = Url::parse(&guard.items[idx].url) {
+            if let Some(rule_cap) =
+                matching_site_rule(&guard.site_rules, &parsed).and_then(|r| r.max_connections)
+            {
+                segments = segments.min(rule_cap.clamp(1, 8));
+            }
+            if let Some(host) = normalized_host(&parsed)
+                && let Ok(caps) = host_caps.lock()
+                && let Some(&(host_cap, exp)) = caps.get(&host)
+                && exp > Instant::now()
+            {
+                segments = segments.min(host_cap.clamp(1, 8));
+            }
+        }
         let id = guard.items[idx].id;
         let initial_bytes = guard.items[idx].downloaded_bytes;
         let (cancel_tx, cancel_rx) = watch::channel(StopReason::Running);
@@ -616,6 +763,14 @@ impl DownloadEngine {
             let Ok(mut guard) = self.state.lock() else {
                 return;
             };
+            if guard.schedule.enabled
+                && guard.schedule.queue_only_in_window
+                && !guard
+                    .schedule
+                    .is_active_at_hour(win32_window::current_local_hour())
+            {
+                return;
+            }
             let max_concurrent = guard.max_concurrent;
             let mut started = Vec::new();
             let mut selected_indices: Vec<usize> = Vec::new();
@@ -653,7 +808,7 @@ impl DownloadEngine {
                 if guard.active.len() >= max_concurrent {
                     break;
                 }
-                started.push(Self::activate_item(&mut guard, idx));
+                started.push(Self::activate_item(&mut guard, &self.host_caps, idx));
             }
             started
         };
@@ -757,7 +912,9 @@ impl DownloadEngine {
             updates.push((*id, current, ctrl.smoothed_speed.max(0.0) as u64, seg_fracs));
         }
 
+        let mut total_sample_speed = 0u64;
         for (id, downloaded, speed_bps, seg_fracs) in updates {
+            total_sample_speed = total_sample_speed.saturating_add(speed_bps);
             if let Some(item) = guard.items.iter_mut().find(|i| i.id == id) {
                 item.downloaded_bytes = downloaded;
                 item.speed_bps = speed_bps;
@@ -773,6 +930,7 @@ impl DownloadEngine {
                 });
             }
         }
+        guard.stats.peak_speed_bps = guard.stats.peak_speed_bps.max(total_sample_speed);
         true
     }
 
@@ -811,6 +969,12 @@ impl DownloadEngine {
                         entry.status = DownloadStatus::Completed;
                         entry.speed_bps = 0;
                         entry.eta_secs = Some(0);
+                        guard.stats.total_completed_count =
+                            guard.stats.total_completed_count.saturating_add(1);
+                        guard.stats.total_bytes_downloaded = guard
+                            .stats
+                            .total_bytes_downloaded
+                            .saturating_add(item.downloaded_bytes);
                     }
                     Err(TaskAbort::Paused) if resume_after_stop => {
                         entry.status = DownloadStatus::Queued;
@@ -1099,23 +1263,52 @@ impl DownloadEngine {
             item.total_bytes = Some(item.downloaded_bytes);
         }
 
-        let should_extract = self
+        let (write_motw, should_extract, recycle_archive) = self
             .state
             .lock()
-            .map(|g| g.auto_extract_zip)
-            .unwrap_or(false);
-        if should_extract
-            && item
-                .target_path
-                .extension()
-                .is_some_and(|e| e.eq_ignore_ascii_case("zip"))
-        {
-            let zip_path = item.target_path.clone();
-            let _ = tokio::task::spawn_blocking(move || {
-                if let Err(err) = extract_zip_safely(&zip_path) {
+            .map(|g| {
+                (
+                    g.write_zone_identifier,
+                    g.auto_extract_zip,
+                    g.recycle_archive_after_extract,
+                )
+            })
+            .unwrap_or((true, false, false));
+
+        if write_motw {
+            atomic_fs::write_zone_identifier(
+                &item.target_path,
+                item.referrer.as_deref(),
+                Some(&item.url),
+            );
+        }
+
+        if let Some(expected) = item.expected_sha256.clone() {
+            let verify_path = item.target_path.clone();
+            if let Ok(Ok(actual)) =
+                tokio::task::spawn_blocking(move || compute_sha256_hex(&verify_path)).await
+            {
+                item.sha256_verified = Some(actual.eq_ignore_ascii_case(&expected));
+            }
+        }
+
+        if should_extract && is_supported_archive(&item.target_path) {
+            let archive_path = item.target_path.clone();
+            let _ = tokio::task::spawn_blocking(move || match extract_archive_safely(&archive_path) {
+                Ok(true) if recycle_archive => {
+                    if let Err(err) = win32_shell::recycle_file(&archive_path) {
+                        eprintln!(
+                            "[leanget] recycle after extract failed for {}: {}",
+                            archive_path.display(),
+                            redact_log_text(&err.to_string())
+                        );
+                    }
+                }
+                Ok(_) => {}
+                Err(err) => {
                     eprintln!(
                         "[leanget] auto-extract skipped for {}: {}",
-                        zip_path.display(),
+                        archive_path.display(),
                         redact_log_text(&err)
                     );
                 }
@@ -1257,6 +1450,7 @@ impl DownloadEngine {
             let validator = validator.clone();
             let file = Arc::clone(&shared_file);
             let throttle = Arc::clone(&self.throttle);
+            let host_caps_ref = Arc::clone(&self.host_caps);
             let read_idle_timeout = self.read_idle_timeout;
             let total_live = Arc::clone(live_bytes);
             let table = Arc::clone(&work_table);
@@ -1342,6 +1536,25 @@ impl DownloadEngine {
                             }
                             if status != StatusCode::PARTIAL_CONTENT {
                                 if is_retryable_status(status) {
+                                    if matches!(
+                                        status,
+                                        StatusCode::TOO_MANY_REQUESTS
+                                            | StatusCode::SERVICE_UNAVAILABLE
+                                    ) && let Ok(parsed_host) = Url::parse(active_url)
+                                        && let Some(h) = parsed_host.host_str()
+                                    {
+                                        let key = h.trim_start_matches("www.").to_ascii_lowercase();
+                                        if let Ok(mut g) = host_caps_ref.lock() {
+                                            let now = Instant::now();
+                                            g.retain(|_, (_, exp)| *exp > now);
+                                            if g.len() < HOST_CAP_LIMIT {
+                                                g.insert(
+                                                    key,
+                                                    (1, now + Duration::from_secs(HOST_BACKOFF_SECS)),
+                                                );
+                                            }
+                                        }
+                                    }
                                     return Err(AttemptFailure::Retry {
                                         msg: format!("HTTP {status}"),
                                         delay: parse_retry_after(resp.headers()),
@@ -1782,6 +1995,12 @@ impl DownloadEngine {
                 return Err(format!("HTTP {status}"));
             }
             if !status.is_success() {
+                if matches!(
+                    status,
+                    StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE
+                ) {
+                    self.record_host_throttle(&final_url, 1);
+                }
                 return Err(format!("HTTP {status}"));
             }
             let cd = header_str(headers, CONTENT_DISPOSITION);
@@ -1885,6 +2104,7 @@ impl DownloadEngine {
             };
             PersistedState {
                 items: guard.items.clone(),
+                stats: guard.stats,
             }
         };
         if let Err(err) = persisted.save_to(&self.state_path) {
@@ -2009,6 +2229,7 @@ fn build_snapshot(state: &EngineState, speed_limit_bps: u64) -> EngineSnapshot {
         speed_limit_bps,
         all_paused: !any_running && any_paused,
         has_error,
+        stats: state.stats,
     }
 }
 
@@ -2203,39 +2424,147 @@ fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
     Some(Duration::from_secs(secs.clamp(1, 15)))
 }
 
-/// Extracts `zip_path` into a sibling folder (`<stem>/`), enforcing ZipSlip-safe relative paths
-/// via `ZipFile::enclosed_name()`.
-fn extract_zip_safely(zip_path: &Path) -> Result<(), String> {
-    let file = File::open(zip_path).map_err(|e| e.to_string())?;
-    let mut archive = zip::ZipArchive::new(file).map_err(|e| e.to_string())?;
-    let stem = zip_path
-        .file_stem()
+fn normalized_host(url: &Url) -> Option<String> {
+    url.host_str()
+        .map(|h| h.trim().trim_start_matches("www.").to_ascii_lowercase())
+        .filter(|h| !h.is_empty())
+}
+
+fn matching_site_rule<'a>(rules: &'a [SiteRule], url: &Url) -> Option<&'a SiteRule> {
+    let host = normalized_host(url)?;
+    rules.iter().find(|r| {
+        let pat = r.domain.trim().trim_start_matches("www.");
+        !pat.is_empty()
+            && (host.eq_ignore_ascii_case(pat)
+                || (host.len() > pat.len()
+                    && host.ends_with(pat)
+                    && host.as_bytes()[host.len() - pat.len() - 1] == b'.'))
+    })
+}
+
+fn is_supported_archive(path: &Path) -> bool {
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    name.ends_with(".zip")
+        || name.ends_with(".tar.gz")
+        || name.ends_with(".tgz")
+        || name.ends_with(".tar")
+}
+
+fn archive_dest_root(archive_path: &Path) -> PathBuf {
+    let lower = archive_path
+        .file_name()
         .map(|s| s.to_string_lossy().into_owned())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "extracted".to_string());
-    let dest_root = zip_path
+        .unwrap_or_default();
+    let stem = if let Some(stripped) = lower
+        .strip_suffix(".tar.gz")
+        .or_else(|| lower.strip_suffix(".TAR.GZ"))
+    {
+        stripped.to_string()
+    } else {
+        archive_path
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "extracted".to_string())
+    };
+    archive_path
         .parent()
         .unwrap_or_else(|| Path::new("."))
-        .join(stem);
-    fs::create_dir_all(&dest_root).map_err(|e| e.to_string())?;
+        .join(stem)
+}
 
-    for idx in 0..archive.len() {
-        let mut entry = archive.by_index(idx).map_err(|e| e.to_string())?;
-        let Some(rel) = entry.enclosed_name() else {
+fn safe_relative_archive_path(rel: &Path) -> Option<PathBuf> {
+    let mut clean = PathBuf::new();
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(part) => clean.push(part),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    (!clean.as_os_str().is_empty()).then_some(clean)
+}
+
+fn extract_tar_reader<R: std::io::Read>(reader: R, dest_root: &Path) -> Result<(), String> {
+    let mut archive = Archive::new(reader);
+    let entries = archive.entries().map_err(|e| e.to_string())?;
+    for entry_res in entries {
+        let mut entry = entry_res.map_err(|e| e.to_string())?;
+        let etype = entry.header().entry_type();
+        if etype.is_symlink() || etype.is_hard_link() {
+            continue;
+        }
+        let rel = entry
+            .path()
+            .map_err(|e| e.to_string())?
+            .into_owned();
+        let Some(safe_rel) = safe_relative_archive_path(&rel) else {
             continue;
         };
-        let out_path = dest_root.join(rel);
-        if entry.is_dir() {
+        let out_path = dest_root.join(safe_rel);
+        if etype.is_dir() {
             fs::create_dir_all(&out_path).map_err(|e| e.to_string())?;
-            continue;
+        } else if etype.is_file() {
+            if let Some(parent) = out_path.parent() {
+                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+            let mut out_file = File::create(&out_path).map_err(|e| e.to_string())?;
+            std::io::copy(&mut entry, &mut out_file).map_err(|e| e.to_string())?;
         }
-        if let Some(parent) = out_path.parent() {
-            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        }
-        let mut out_file = File::create(&out_path).map_err(|e| e.to_string())?;
-        std::io::copy(&mut entry, &mut out_file).map_err(|e| e.to_string())?;
     }
     Ok(())
+}
+
+/// Extracts `.zip`, `.tar.gz`, `.tgz`, or `.tar` into `<stem>/`, rejecting traversal or link entries.
+fn extract_archive_safely(archive_path: &Path) -> Result<bool, String> {
+    let lower = archive_path
+        .file_name()
+        .map(|s| s.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    let dest_root = archive_dest_root(archive_path);
+
+    if lower.ends_with(".zip") {
+        let file = File::open(archive_path).map_err(|e| e.to_string())?;
+        let mut archive = zip::ZipArchive::new(file).map_err(|e| e.to_string())?;
+        fs::create_dir_all(&dest_root).map_err(|e| e.to_string())?;
+
+        for idx in 0..archive.len() {
+            let mut entry = archive.by_index(idx).map_err(|e| e.to_string())?;
+            let Some(rel) = entry.enclosed_name() else {
+                continue;
+            };
+            let out_path = dest_root.join(rel);
+            if entry.is_dir() {
+                fs::create_dir_all(&out_path).map_err(|e| e.to_string())?;
+                continue;
+            }
+            if let Some(parent) = out_path.parent() {
+                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+            let mut out_file = File::create(&out_path).map_err(|e| e.to_string())?;
+            std::io::copy(&mut entry, &mut out_file).map_err(|e| e.to_string())?;
+        }
+        return Ok(true);
+    }
+
+    if lower.ends_with(".tar.gz") || lower.ends_with(".tgz") {
+        let file = File::open(archive_path).map_err(|e| e.to_string())?;
+        fs::create_dir_all(&dest_root).map_err(|e| e.to_string())?;
+        extract_tar_reader(GzDecoder::new(file), &dest_root)?;
+        return Ok(true);
+    }
+
+    if lower.ends_with(".tar") {
+        let file = File::open(archive_path).map_err(|e| e.to_string())?;
+        fs::create_dir_all(&dest_root).map_err(|e| e.to_string())?;
+        extract_tar_reader(file, &dest_root)?;
+        return Ok(true);
+    }
+
+    Ok(false)
 }
 
 impl ActiveSegment {
@@ -3581,5 +3910,96 @@ mod tests {
             map_segment_err(SegmentErr::Paused, StopReason::Running),
             TaskAbort::Paused
         ));
+    }
+
+    #[test]
+    fn claim_or_steal_segment_splits_tail_without_overlap() {
+        let seg0 = Arc::new(ActiveSegment {
+            bounds: Mutex::new(SegmentBounds {
+                start: 0,
+                pos: 100,
+                end: (4 * 1024 * 1024) - 1,
+            }),
+            downloaded: Arc::new(AtomicU64::new(100)),
+            len: Arc::new(AtomicU64::new(4 * 1024 * 1024)),
+        });
+        let table = Mutex::new(WorkTable {
+            segments: vec![Arc::clone(&seg0)],
+            next_unclaimed: 1,
+        });
+        let counters: SegmentCounterList = Arc::new(Mutex::new(vec![(
+            Arc::clone(&seg0.downloaded),
+            Arc::clone(&seg0.len),
+        )]));
+
+        let stolen = claim_or_steal_segment(&table, Some(&counters)).expect("steal");
+        let b0 = seg0.bounds.lock().expect("b0");
+        assert_eq!(b0.end + 1, stolen.1, "disjoint boundary");
+        assert_eq!(stolen.2, (4 * 1024 * 1024) - 1);
+        assert_eq!(counters.lock().expect("counters").len(), 2);
+    }
+
+    #[test]
+    fn safe_tar_gz_extraction_rejects_traversal_and_extracts_valid_files() {
+        let dir = fresh_dir("tar_extract");
+        let archive_path = dir.join("bundle.tar.gz");
+        {
+            let file = File::create(&archive_path).expect("create");
+            let enc = flate2::write::GzEncoder::new(file, flate2::Compression::default());
+            let mut builder = tar::Builder::new(enc);
+            let data = b"hello tar";
+            let mut header = tar::Header::new_gnu();
+            header.set_size(data.len() as u64);
+            header.set_cksum();
+            builder
+                .append_data(&mut header, "sub/hello.txt", &data[..])
+                .expect("append valid");
+            builder.finish().expect("finish");
+        }
+
+        assert!(extract_archive_safely(&archive_path).expect("extract"));
+        assert_eq!(
+            fs::read_to_string(dir.join("bundle").join("sub").join("hello.txt")).expect("read"),
+            "hello tar"
+        );
+        assert!(safe_relative_archive_path(Path::new("../escape.txt")).is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn auto_sha256_site_rule_and_duplicate_guard_work() {
+        let dir = fresh_dir("site_rule_sha");
+        let body = payload(2048);
+        let tmp_hash_file = dir.join("hashref.bin");
+        fs::write(&tmp_hash_file, &body).expect("seed");
+        let want_sha = compute_sha256_hex(&tmp_hash_file).expect("hash");
+
+        let (url, _log, server) = spawn_script_server(chunked_get_handler(body.len(), body)).await;
+        let engine = engine_for(&dir, |cfg| {
+            cfg.site_rules.push(SiteRule {
+                domain: "127.0.0.1".into(),
+                subfolder: Some("LocalHost".into()),
+                max_connections: Some(2),
+                show_mini: true,
+            });
+        });
+        assert!(engine.matching_rule_shows_mini(&url));
+        let mut rx = engine.subscribe();
+        let id = engine
+            .add_download(AddDownloadRequest {
+                url: url.clone(),
+                expected_sha256: Some(want_sha.clone()),
+                ..Default::default()
+            })
+            .expect("add");
+        let done = wait_within(&mut rx, id, is_final, 10).await.expect("final");
+        assert!(matches!(done.status, DownloadStatus::Completed), "{:?}", done.status);
+        assert_eq!(done.sha256_verified, Some(true));
+        assert!(done.target_path.to_string_lossy().contains("LocalHost"));
+        assert!(engine.find_existing_completed(&url).is_some());
+        assert!(engine.snapshot().stats.total_completed_count >= 1);
+
+        server.abort();
+        let _ = fs::remove_dir_all(&dir);
     }
 }

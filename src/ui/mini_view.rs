@@ -2,20 +2,21 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    Context, CursorStyle, MouseButton, Pixels, Point, ScrollDelta, SharedString, Window, canvas,
-    div, prelude::*, px, size,
+    Context, CursorStyle, ExternalPaths, MouseButton, Pixels, Point, ScrollDelta, SharedString,
+    Window, canvas, div, prelude::*, px, size,
 };
 
-use crate::config::MiniWindowPos;
-use crate::core::model::{DownloadItem, DownloadStatus, EngineSnapshot};
+use crate::config::{MiniBackdrop, MiniWindowPos};
+use crate::core::model::{AddDownloadRequest, DownloadItem, DownloadStatus, EngineSnapshot};
 use crate::io::win32_window::{
-    PhysicalPoint, PhysicalRect, clamp_to_nearest_monitor, configure_mini_window, get_cursor_pos,
-    get_window_rect, release_capture, set_capture, set_window_bounds, set_window_position,
+    PhysicalPoint, PhysicalRect, apply_mini_backdrop, clamp_to_nearest_monitor,
+    configure_mini_window, get_cursor_pos, get_window_rect, release_capture, set_capture,
+    set_window_bounds, set_window_position, snap_to_nearest_monitor_edges,
 };
 use crate::ui::theme::ThemeTokens;
 use crate::ui::{
-    AppMode, SharedAppContext, SpeedDisplay, format_bytes, format_eta, format_speed,
-    hwnd_from_window,
+    AppMode, SharedAppContext, SpeedDisplay, extract_urls_from_external_paths, format_bytes,
+    format_eta, format_speed, hwnd_from_window,
 };
 
 pub const MINI_WIDTH_PX: f32 = 300.0;
@@ -24,6 +25,10 @@ const MINI_MIN_WIDTH: f32 = 280.0;
 const MINI_MAX_WIDTH: f32 = 760.0;
 const MINI_MIN_HEIGHT: f32 = 64.0;
 const MINI_MAX_HEIGHT: f32 = 520.0;
+const MINI_PILL_WIDTH_PX: f32 = 168.0;
+const MINI_PILL_HEIGHT_PX: f32 = 34.0;
+const SNAP_EDGE_THRESHOLD_PX: i32 = 18;
+const AUTO_COLLAPSE_IDLE_SECS: u64 = 5;
 /// Above this height, MiniView switches from the 1-line compact bar to the per-download detail list.
 const MINI_DETAIL_THRESHOLD_PX: f32 = 120.0;
 const DETAIL_NOTIFY_MIN_INTERVAL: Duration = Duration::from_millis(200);
@@ -60,7 +65,11 @@ pub struct MiniView {
     /// Smoothed total and per-item speeds (the raw engine snapshot jumps at 20 Hz).
     speed_display: SpeedDisplay,
     configured: bool,
+    last_backdrop: MiniBackdrop,
     last_detail_notify: Instant,
+    last_active_at: Instant,
+    pill_collapsed: bool,
+    hovered: bool,
     drag_origin: Option<(PhysicalPoint, PhysicalPoint)>,
     resize_origin: Option<(Point<Pixels>, (f32, f32), ResizeEdges)>,
     last_requested_size: Option<(f32, f32)>,
@@ -77,8 +86,14 @@ impl MiniView {
         speed_display.ingest(Instant::now(), &snapshot);
 
         let shared_close = Arc::clone(&shared);
-        window.on_window_should_close(cx, move |window, _| {
-            save_mini_position(&shared_close, window);
+        let weak_close = cx.entity().downgrade();
+        window.on_window_should_close(cx, move |window, cx| {
+            let collapsed = weak_close
+                .update(cx, |this, _| this.pill_collapsed)
+                .unwrap_or(false);
+            if !collapsed {
+                save_mini_position(&shared_close, window);
+            }
             if shared_close.current_mode() == AppMode::Mini {
                 shared_close.request_mode(AppMode::Tray);
             }
@@ -98,6 +113,9 @@ impl MiniView {
                         || (now.duration_since(this.last_detail_notify) >= DETAIL_NOTIFY_MIN_INTERVAL
                             && this.snapshot.active_count > 0);
                     this.snapshot = next_snap;
+                    if this.snapshot.active_count > 0 {
+                        this.last_active_at = now;
+                    }
                     if visible_changed {
                         this.last_detail_notify = now;
                         cx.notify();
@@ -110,13 +128,35 @@ impl MiniView {
         })
         .detach();
 
+        // Low-frequency idle check for optional Dynamic Pill auto-collapse.
+        cx.spawn(async move |weak_self, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                let keep_going = weak_self.update(cx, |this, cx| {
+                    let cfg = this.shared.config_snapshot();
+                    let should_collapse = cfg.mini_auto_collapse
+                        && this.snapshot.active_count == 0
+                        && !this.hovered
+                        && this.drag_origin.is_none()
+                        && this.resize_origin.is_none()
+                        && this.shared.active_browser_intake().is_none()
+                        && this.last_active_at.elapsed() >= Duration::from_secs(AUTO_COLLAPSE_IDLE_SECS);
+                    if should_collapse != this.pill_collapsed {
+                        cx.notify();
+                    }
+                });
+                if keep_going.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+
         let mut mode_rx = shared.subscribe_mode();
-        let shared_cmd = Arc::clone(&shared);
         cx.spawn_in(window, async move |_, window_cx| {
             loop {
                 if *mode_rx.borrow() != AppMode::Mini {
                     let _ = window_cx.update(|window, _| {
-                        save_mini_position(&shared_cmd, window);
                         window.remove_window();
                     });
                     break;
@@ -128,15 +168,49 @@ impl MiniView {
         })
         .detach();
 
+        let initial_backdrop = shared.config_snapshot().mini_backdrop;
         Self {
             shared,
             snapshot,
             speed_display,
             configured: false,
+            last_backdrop: initial_backdrop,
             last_detail_notify: Instant::now(),
+            last_active_at: Instant::now(),
+            pill_collapsed: false,
+            hovered: false,
             drag_origin: None,
             resize_origin: None,
             last_requested_size: None,
+        }
+    }
+
+    fn on_drop_paths(&mut self, paths: &ExternalPaths, _: &mut Window, cx: &mut Context<Self>) {
+        let urls = extract_urls_from_external_paths(paths.paths());
+        for url in urls {
+            let _ = self.shared.engine.add_download(AddDownloadRequest {
+                url,
+                ..Default::default()
+            });
+        }
+        self.last_active_at = Instant::now();
+        cx.notify();
+    }
+
+    fn restored_mini_size(&self) -> (f32, f32) {
+        let cfg = self.shared.config_snapshot();
+        if let Some(pos) = cfg.mini_window_pos {
+            let w = pos
+                .width
+                .map(|v| (v as f32).clamp(MINI_MIN_WIDTH, MINI_MAX_WIDTH))
+                .unwrap_or(MINI_WIDTH_PX);
+            let h = pos
+                .height
+                .map(|v| (v as f32).clamp(MINI_MIN_HEIGHT, MINI_MAX_HEIGHT))
+                .unwrap_or(MINI_HEIGHT_PX);
+            (w, h)
+        } else {
+            (MINI_WIDTH_PX, MINI_HEIGHT_PX)
         }
     }
 
@@ -149,9 +223,10 @@ impl MiniView {
         let Some(hwnd) = hwnd_from_window(window) else {
             return;
         };
-        let _ = configure_mini_window(hwnd);
-
         let cfg = self.shared.config_snapshot();
+        let _ = configure_mini_window(hwnd);
+        apply_mini_backdrop(hwnd, cfg.mini_backdrop);
+        self.last_backdrop = cfg.mini_backdrop;
         let scale = window.scale_factor().max(1.0);
         if let Some(current_rect) = get_window_rect(hwnd) {
             let desired_rect = match cfg.mini_window_pos {
@@ -205,17 +280,86 @@ impl Render for MiniView {
         let weak_up = cx.entity().downgrade();
 
         let cfg = self.shared.config_snapshot();
+        if cfg.mini_backdrop != self.last_backdrop
+            && let Some(hwnd) = hwnd_from_window(window)
+        {
+            self.last_backdrop = cfg.mini_backdrop;
+            apply_mini_backdrop(hwnd, cfg.mini_backdrop);
+        }
         let theme = ThemeTokens::from_config(&cfg);
         let bg_alpha = if cfg.mini_opacity_enabled {
             f32::from(cfg.mini_opacity_pct.clamp(35, 100)) / 100.0
+        } else if cfg.mini_backdrop != MiniBackdrop::None {
+            0.78
         } else {
             1.0
         };
-        let surface_alpha = if cfg.mini_opacity_enabled {
+        let surface_alpha = if cfg.mini_opacity_enabled || cfg.mini_backdrop != MiniBackdrop::None {
             (bg_alpha + 0.14).min(0.95)
         } else {
             1.0
         };
+
+        let has_intake_pulse = self.shared.active_browser_intake().is_some();
+        if self.snapshot.active_count > 0 || has_intake_pulse {
+            self.last_active_at = Instant::now();
+        }
+        let want_pill = cfg.mini_auto_collapse
+            && self.snapshot.active_count == 0
+            && !self.hovered
+            && self.drag_origin.is_none()
+            && self.resize_origin.is_none()
+            && !has_intake_pulse
+            && self.last_active_at.elapsed() >= Duration::from_secs(AUTO_COLLAPSE_IDLE_SECS);
+        if want_pill && !self.pill_collapsed {
+            save_mini_position(&self.shared, window);
+            self.pill_collapsed = true;
+            window.resize(size(px(MINI_PILL_WIDTH_PX), px(MINI_PILL_HEIGHT_PX)));
+        } else if !want_pill && self.pill_collapsed {
+            self.pill_collapsed = false;
+            let (rw, rh) = self.restored_mini_size();
+            window.resize(size(px(rw), px(rh)));
+        }
+
+        if self.pill_collapsed {
+            return div()
+                .id("mini-pill-root")
+                .flex()
+                .items_center()
+                .justify_between()
+                .size_full()
+                .rounded_full()
+                .bg(theme.bg.opacity(bg_alpha))
+                .border_1()
+                .border_color(theme.border)
+                .px_3()
+                .text_xs()
+                .text_color(theme.text_primary)
+                .cursor(CursorStyle::PointingHand)
+                .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                    this.hovered = *hovered;
+                    if *hovered {
+                        this.last_active_at = Instant::now();
+                        cx.notify();
+                    }
+                }))
+                .on_drop::<ExternalPaths>(cx.listener(Self::on_drop_paths))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.last_active_at = Instant::now();
+                    this.hovered = true;
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(theme.accent))
+                        .child("LeanGet"),
+                )
+                .child(div().text_color(theme.text_muted).child("Drop / Open"))
+                .into_any_element();
+        }
 
         let detail_mode = f32::from(window.bounds().size.height) >= MINI_DETAIL_THRESHOLD_PX;
 
@@ -318,6 +462,13 @@ impl Render for MiniView {
             .py_1p5()
             .gap_1()
             .cursor(CursorStyle::OpenHand)
+            .on_hover(cx.listener(|this, hovered: &bool, _, _| {
+                this.hovered = *hovered;
+                if *hovered {
+                    this.last_active_at = Instant::now();
+                }
+            }))
+            .on_drop::<ExternalPaths>(cx.listener(Self::on_drop_paths))
             .child(
                 canvas(
                     |_, _, _| {},
@@ -379,12 +530,30 @@ impl Render for MiniView {
                                 return;
                             }
                             let _ = weak_up.update(cx, |this, _| {
-                                if this.drag_origin.take().is_some()
-                                    || this.resize_origin.take().is_some()
-                                {
+                                let was_dragging = this.drag_origin.take().is_some();
+                                let was_resizing = this.resize_origin.take().is_some();
+                                if was_dragging || was_resizing {
                                     this.last_requested_size = None;
                                     release_capture();
-                                    save_mini_position(&this.shared, window);
+                                    if was_dragging
+                                        && let Some(hwnd) = hwnd_from_window(window)
+                                        && let Some(rect) = get_window_rect(hwnd)
+                                    {
+                                        let snapped =
+                                            snap_to_nearest_monitor_edges(rect, SNAP_EDGE_THRESHOLD_PX);
+                                        if snapped != rect {
+                                            set_window_position(
+                                                hwnd,
+                                                PhysicalPoint {
+                                                    x: snapped.left,
+                                                    y: snapped.top,
+                                                },
+                                            );
+                                        }
+                                    }
+                                    if !this.pill_collapsed {
+                                        save_mini_position(&this.shared, window);
+                                    }
                                 }
                             });
                         });
@@ -678,6 +847,7 @@ impl Render for MiniView {
                         }),
                     ),
             )
+            .into_any_element()
     }
 }
 

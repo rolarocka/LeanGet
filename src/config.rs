@@ -1,9 +1,10 @@
+use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::core::model::{DownloadItem, DownloadStatus};
+use crate::core::model::{DownloadItem, DownloadStatus, PersistedStats};
 use crate::io::atomic_fs::{self, FsError};
 
 #[derive(Debug, thiserror::Error)]
@@ -74,6 +75,77 @@ pub enum BrowserDownloadBehavior {
     ShowFull,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum MiniBackdrop {
+    #[default]
+    None,
+    Acrylic,
+    Mica,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AfterCompletionAction {
+    #[default]
+    None,
+    OpenFolder,
+    Sleep,
+    Shutdown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct SiteRule {
+    pub domain: String,
+    pub subfolder: Option<String>,
+    pub max_connections: Option<u8>,
+    pub show_mini: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ScheduleConfig {
+    pub enabled: bool,
+    pub start_hour: u8,
+    pub end_hour: u8,
+    pub queue_only_in_window: bool,
+}
+
+impl Default for ScheduleConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            start_hour: 0,
+            end_hour: 7,
+            queue_only_in_window: true,
+        }
+    }
+}
+
+impl ScheduleConfig {
+    pub fn normalize(&mut self) {
+        self.start_hour %= 24;
+        self.end_hour %= 24;
+    }
+
+    /// Returns true if `hour` (`0..=23`) falls inside `[start_hour, end_hour)`.
+    /// Supports both daytime windows (e.g. `9..17`) and overnight windows (e.g. `23..7`).
+    pub fn is_active_at_hour(&self, hour: u8) -> bool {
+        let h = hour % 24;
+        if !self.enabled {
+            return true;
+        }
+        if self.start_hour == self.end_hour {
+            return true;
+        }
+        if self.start_hour < self.end_hour {
+            h >= self.start_hour && h < self.end_hour
+        } else {
+            h >= self.start_hour || h < self.end_hour
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MiniWindowPos {
     pub x: i32,
@@ -129,8 +201,21 @@ pub struct Config {
     pub mini_opacity_enabled: bool,
     /// Optional HTTP/HTTPS proxy URL (`http://host:port`) for downloads.
     pub proxy_url: Option<String>,
-    /// Automatically extract `.zip` archives into a sibling folder on completion.
+    /// Automatically extract supported archives (`.zip`, `.tar.gz`, `.tgz`, `.tar`) on completion.
+    #[serde(alias = "auto_extract_archives")]
     pub auto_extract_zip: bool,
+    /// Move the archive file to the Windows Recycle Bin after a successful auto-extraction.
+    pub recycle_archive_after_extract: bool,
+    /// Write Windows Mark-of-the-Web (`:Zone.Identifier`) NTFS stream on downloaded files.
+    pub write_zone_identifier: bool,
+    /// Windows 11 backdrop material for Mini-View (`none`, `acrylic`, `mica`).
+    pub mini_backdrop: MiniBackdrop,
+    /// Collapse Mini-View to a compact Dynamic Pill when idle.
+    pub mini_auto_collapse: bool,
+    /// Domain automation rules overriding subfolder, concurrency, or HUD focus.
+    pub site_rules: Vec<SiteRule>,
+    /// Optional time window for queued downloads.
+    pub schedule: ScheduleConfig,
     /// Speed limit that was active before Focus mode switched it on; restored when Focus ends.
     pub pre_focus_limit_bps: Option<u64>,
 }
@@ -162,6 +247,12 @@ impl Default for Config {
             mini_opacity_enabled: false,
             proxy_url: None,
             auto_extract_zip: false,
+            recycle_archive_after_extract: false,
+            write_zone_identifier: true,
+            mini_backdrop: MiniBackdrop::None,
+            mini_auto_collapse: false,
+            site_rules: Vec::new(),
+            schedule: ScheduleConfig::default(),
             pre_focus_limit_bps: None,
         }
     }
@@ -188,6 +279,31 @@ impl Config {
             .as_deref()
             .and_then(parse_hex_rgb)
             .map(format_hex_rgb);
+        self.schedule.normalize();
+        let mut seen_domains = std::collections::HashSet::new();
+        self.site_rules = self
+            .site_rules
+            .drain(..)
+            .filter_map(|mut rule| {
+                let dom = rule
+                    .domain
+                    .trim()
+                    .trim_start_matches("www.")
+                    .to_ascii_lowercase();
+                if dom.is_empty() || !seen_domains.insert(dom.clone()) {
+                    return None;
+                }
+                rule.domain = dom;
+                rule.subfolder = rule
+                    .subfolder
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                rule.max_connections = rule.max_connections.map(|c| c.clamp(1, 8));
+                Some(rule)
+            })
+            .collect();
         if self.download_dir.as_os_str().is_empty() {
             self.download_dir = default_download_dir();
         }
@@ -223,6 +339,7 @@ impl Config {
 #[serde(default)]
 pub struct PersistedState {
     pub items: Vec<DownloadItem>,
+    pub stats: PersistedStats,
 }
 
 impl PersistedState {
@@ -323,14 +440,44 @@ fn backup_corrupt_file(path: &Path) {
     }
 }
 
-pub fn app_data_dir() -> PathBuf {
-    if let Some(appdata) = std::env::var_os("APPDATA") {
+/// Returns true when Portable Mode is activated (`portable.flag` or `leanget.portable` beside exe).
+pub fn is_portable_mode() -> bool {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+    exe_dir.as_deref().is_some_and(|dir| {
+        dir.join("portable.flag").is_file() || dir.join("leanget.portable").is_file()
+    })
+}
+
+pub fn resolve_app_data_dir(
+    exe_dir: Option<&Path>,
+    appdata: Option<&OsStr>,
+    userprofile: Option<&OsStr>,
+) -> PathBuf {
+    if let Some(dir) = exe_dir
+        && (dir.join("portable.flag").is_file() || dir.join("leanget.portable").is_file())
+    {
+        return dir.join("data");
+    }
+    if let Some(appdata) = appdata {
         return PathBuf::from(appdata).join("LeanGet");
     }
-    if let Some(profile) = std::env::var_os("USERPROFILE") {
+    if let Some(profile) = userprofile {
         return PathBuf::from(profile).join(".leanget");
     }
     PathBuf::from(".leanget")
+}
+
+pub fn app_data_dir() -> PathBuf {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+    resolve_app_data_dir(
+        exe_dir.as_deref(),
+        std::env::var_os("APPDATA").as_deref(),
+        std::env::var_os("USERPROFILE").as_deref(),
+    )
 }
 
 pub fn config_path() -> PathBuf {
@@ -537,7 +684,10 @@ mod tests {
                 had_cookies: false,
                 created_at_unix: 1,
                 segment_progress: Vec::new(),
+                expected_sha256: None,
+                sha256_verified: None,
             }],
+            stats: PersistedStats::default(),
         };
         state.save_to(&path).expect("save state");
 
@@ -602,8 +752,88 @@ mod tests {
         assert_eq!(loaded.contrast, ContrastMode::Default);
         assert!(loaded.show_segment_progress);
         assert_eq!(loaded.pre_focus_limit_bps, None);
+        assert!(loaded.write_zone_identifier);
+        assert_eq!(loaded.mini_backdrop, MiniBackdrop::None);
         assert_eq!(count_backups(&dir, "config.toml.corrupt"), 0);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn portable_mode_prefers_exe_data_directory() {
+        let exe_dir = fresh_dir("cfg_portable");
+        let appdata = exe_dir.join("appdata");
+        fs::create_dir_all(&appdata).expect("mkdir");
+
+        let standard = resolve_app_data_dir(
+            Some(&exe_dir),
+            Some(appdata.as_os_str()),
+            None,
+        );
+        assert_eq!(standard, appdata.join("LeanGet"));
+
+        fs::write(exe_dir.join("portable.flag"), b"").expect("flag");
+        let portable = resolve_app_data_dir(
+            Some(&exe_dir),
+            Some(appdata.as_os_str()),
+            None,
+        );
+        assert_eq!(portable, exe_dir.join("data"));
+
+        let _ = fs::remove_dir_all(&exe_dir);
+    }
+
+    #[test]
+    fn schedule_and_site_rules_normalize_and_match_hours() {
+        let overnight = ScheduleConfig {
+            enabled: true,
+            start_hour: 23,
+            end_hour: 7,
+            queue_only_in_window: true,
+        };
+        assert!(overnight.is_active_at_hour(23));
+        assert!(overnight.is_active_at_hour(3));
+        assert!(!overnight.is_active_at_hour(7));
+        assert!(!overnight.is_active_at_hour(15));
+
+        let daytime = ScheduleConfig {
+            enabled: true,
+            start_hour: 9,
+            end_hour: 17,
+            queue_only_in_window: true,
+        };
+        assert!(daytime.is_active_at_hour(9));
+        assert!(daytime.is_active_at_hour(16));
+        assert!(!daytime.is_active_at_hour(17));
+        assert!(!daytime.is_active_at_hour(2));
+
+        let mut cfg = Config {
+            site_rules: vec![
+                SiteRule {
+                    domain: "  www.GitHub.COM ".into(),
+                    subfolder: Some(" Dev ".into()),
+                    max_connections: Some(12),
+                    show_mini: true,
+                },
+                SiteRule {
+                    domain: "github.com".into(),
+                    subfolder: Some("Dup".into()),
+                    max_connections: Some(2),
+                    show_mini: false,
+                },
+                SiteRule {
+                    domain: "   ".into(),
+                    subfolder: None,
+                    max_connections: None,
+                    show_mini: false,
+                },
+            ],
+            ..Config::default()
+        };
+        cfg.normalize();
+        assert_eq!(cfg.site_rules.len(), 1);
+        assert_eq!(cfg.site_rules[0].domain, "github.com");
+        assert_eq!(cfg.site_rules[0].subfolder.as_deref(), Some("Dev"));
+        assert_eq!(cfg.site_rules[0].max_connections, Some(8));
     }
 }

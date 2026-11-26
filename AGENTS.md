@@ -20,21 +20,23 @@ LeanGet is a minimalist, native Windows 11 HTTP/HTTPS download manager built wit
   - MV3 extension (`manifest.json`, `background.js`, `content.js`, `popup.html`, `popup.js`) that intercepts downloads above `minSizeMB` (default 1 MB) or via context menu (*"Download with LeanGet"*), supports `Alt+Click` bypass (`content.js`), forwards URLs + cookies/headers to `dev.rolarocka.leanget`, and flashes a cyan `↓` badge.
 
 ## 3. Module Map
-- `src/main.rs` — Entry point, CLI flags (`--tray`, `--smoke-exit-ms`, URL forwarding), early single-instance IPC claim (`start_early`/`HandlerSlot`), tray/IPC wiring, `AppMode` UI loop.
-- `src/config.rs` — `Config` and `PersistedState` (`%APPDATA%\LeanGet\{config,state}.toml`), normalization, `.corrupt` backup recovery, custom Appearance hex/presets, proxy & `.zip` auto-extract settings.
-- `src/core/model.rs` — `DownloadItem`, `DownloadStatus`, `EngineSnapshot`, `AddDownloadRequest`.
-- `src/core/engine.rs` — `DownloadEngine`, queue scheduler (`schedule_queue`, `start_now`, `retry_failed`), HTTP probing, cooperative segment retries, strict `If-Range` validators, runtime HTTP proxy swapping, `.zip` auto-extraction, multi-segment & single-stream runners.
-- `src/core/log_redact.rs` — Signed query token & credential redaction for stored/UI failure text.
+- `src/main.rs` — Entry point, CLI flags (`--tray`, `--smoke-exit-ms`, URL forwarding), early single-instance IPC claim (`start_early`/`HandlerSlot`), tray/IPC wiring (`AddDownload` / `AddBatch`), `OpenFolder` & schedule tick monitor, `AppMode` UI loop.
+- `src/config.rs` — `Config` and `PersistedState` (`%APPDATA%\LeanGet\` or `<exe_dir>\data\` in Portable Mode), normalization, `.corrupt` backup recovery, custom Appearance hex/presets, proxy, archive/MOTW flags, `MiniBackdrop`, `SiteRule`, `ScheduleConfig`.
+- `src/core/model.rs` — `DownloadItem` (`expected_sha256`, `sha256_verified`), `DownloadStatus`, `EngineSnapshot`, `PersistedStats`, `AddDownloadRequest`.
+- `src/core/engine.rs` — `DownloadEngine`, queue scheduler (`schedule_queue`, `start_now`, `retry_failed`, `ScheduleConfig`), HTTP probing, dynamic work-stealing, cooperative retries, per-host `429`/`503` cap, strict `If-Range`, runtime HTTP proxy, `.zip`/`.tar.gz`/`.tar` auto-extract + Recycle Bin, auto-SHA-256, duplicate lookup, site rules.
+- `src/core/update.rs` — Opt-in manual GitHub Releases update checker & semver comparison.
+- `src/core/log_redact.rs` — Signed query token & credential redaction for stored/UI failure text and `:Zone.Identifier`.
 - `src/core/filename.rs` — RFC 5987 / `Content-Disposition` / URL filename resolution, path traversal & Windows reserved-name sanitization, file-type subfolder categorization, in-memory & disk deduplication.
 - `src/core/throttle.rs` — Global token-bucket rate limiter (`GlobalThrottle`).
 - `src/core/hash.rs` — Streaming SHA-256 computation and clipboard hash extraction.
-- `src/io/atomic_fs.rs` — Atomic temp-file write + replace (`write_atomic`).
-- `src/io/ipc.rs` — Named Pipe server & client (`IpcCommand`, `IpcResponse`, `start_early`/`HandlerSlot`, per-connection workers).
-- `src/io/win32_window.rs` — HWND extraction, `DWMWCP_ROUND` mini-window styling, `TaskbarProgress` (`ITaskbarList3`), `flash_taskbar_icon`, `is_window_minimized`, `SleepInhibitor`, screen work-area clamping.
+- `src/io/atomic_fs.rs` — Atomic temp-file write + replace (`write_atomic`) and NTFS `:Zone.Identifier` writer.
+- `src/io/ipc.rs` — Named Pipe server & client (`IpcCommand`, `IpcResponse`, `start_early`/`HandlerSlot`, `AddBatch` cap).
+- `src/io/win32_window.rs` — HWND extraction, `DWMWCP_ROUND` + Acrylic/Mica backdrop (`DWMWA_SYSTEMBACKDROP_TYPE`), edge snap, `TaskbarProgress` (`ITaskbarList3`), `flash_taskbar_icon`, `is_window_minimized`, `SleepInhibitor`, local clock & sleep/shutdown hooks.
 - `src/io/win32_tray.rs` — Win32 notification icon, context menu, balloon notifications.
-- `src/io/win32_shell.rs` — `open_file`, `open_folder_in_explorer`, and `SHOpenFolderAndSelectItems` Explorer reveal.
+- `src/io/win32_shell.rs` — `open_file`, `open_url_in_browser`, `open_folder_in_explorer`, `recycle_file` (`SHFileOperationW`), and `SHOpenFolderAndSelectItems` Explorer reveal.
 - `src/io/native_host_reg.rs` — HKCU Native Messaging & Run-key autostart registration.
-- `src/ui/` — `mod.rs` (`SharedAppContext`, clipboard URL sniffer, formatters), `theme.rs`, `text_input.rs`, `main_view.rs` (filters, search, `Open`, `Retry failed`), `mini_view.rs` (resizable/translucent HUD + detail mode), `settings_view.rs` (Appearance hex/presets, Proxy, Auto-extract).
+- `src/ui/` — `mod.rs` (`SharedAppContext`, shortcut parsing, formatters), `theme.rs`, `text_input.rs`, `main_view.rs`, `mini_view.rs` (snap, Dynamic Pill auto-collapse, `.url` dropzone, resize/drag), `settings_view.rs`.
+- `extension/`, `packaging/leanget.iss`, `.github/workflows/release.yml` — MV3 extension (Batch Grabber + `Alt+Click`), Inno Setup & GitHub release packaging.
 
 ## 4. Build & Verification Commands (`pwsh`)
 Run all checks from `C:\Users\Admin\Documents\GitHub\LeanGet`:

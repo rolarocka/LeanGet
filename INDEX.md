@@ -6,22 +6,23 @@ LeanGet is a native Windows 11 HTTP/HTTPS download manager built with Rust, GPUI
 
 | Intent / Task | Location |
 |---|---|
-| Multi-segment HTTP/HTTPS engine, `If-Range` validators, retries, proxy, `.zip` auto-extract, 20 Hz snapshots | [engine.rs](src/core/engine.rs) |
-| Domain types (`DownloadItem`, `DownloadStatus`, `EngineSnapshot`, `PartMeta`) | [model.rs](src/core/model.rs) |
-| Signed query token & credential redaction for persisted/UI logs | [log_redact.rs](src/core/log_redact.rs) |
+| Multi-segment HTTP/HTTPS engine, `If-Range` validators, work-stealing, `429`/`503` host backoff, site rules, schedule, proxy, archive auto-extract (`.zip`/`.tar.gz`/`.tar`), auto-SHA-256, 20 Hz snapshots | [engine.rs](src/core/engine.rs) |
+| Domain types (`DownloadItem`, `DownloadStatus`, `EngineSnapshot`, `PartMeta`, `PersistedStats`) | [model.rs](src/core/model.rs) |
+| Signed query token & credential redaction for persisted/UI logs & MOTW | [log_redact.rs](src/core/log_redact.rs) |
+| Opt-in GitHub Releases manual update check & semver comparison | [update.rs](src/core/update.rs) |
 | RFC 5987 `Content-Disposition`, Windows filename sanitizer, deduplication | [filename.rs](src/core/filename.rs) |
 | Live global speed limiter (`GlobalThrottle`, `AtomicU64` token bucket) | [throttle.rs](src/core/throttle.rs) |
-| Typed `Config` (`config.toml`), `PersistedState` (`state.toml`), `.corrupt` backups | [config.rs](src/config.rs) |
-| Atomic `.tmp` writes and Windows Defender retry rename | [atomic_fs.rs](src/io/atomic_fs.rs) |
-| Named Pipe IPC server/client (`\\.\pipe\LeanGet.IPC`, `start_early`/`HandlerSlot`, per-connection workers) | [ipc.rs](src/io/ipc.rs) |
+| Typed `Config` (`config.toml`), `PersistedState` (`state.toml`), Portable Mode (`portable.flag`), `SiteRule`, `ScheduleConfig`, `.corrupt` backups | [config.rs](src/config.rs) |
+| Atomic `.tmp` writes, Windows Defender retry rename & NTFS `:Zone.Identifier` | [atomic_fs.rs](src/io/atomic_fs.rs) |
+| Named Pipe IPC server/client (`\\.\pipe\LeanGet.IPC`, `AddDownload`, `AddBatch`, `start_early`/`HandlerSlot`) | [ipc.rs](src/io/ipc.rs) |
 | Pure-`std` Chrome Native Messaging bridge (`leanget-host.exe`) | [leanget_host.rs](src/bin/leanget_host.rs) |
 | Win32 Tray icon, context menu, and pinned-thread `SleepInhibitor` | [win32_tray.rs](src/io/win32_tray.rs) |
-| Mini-View `HWND_TOPMOST`/`WS_EX_TOOLWINDOW`/`DWMWCP_ROUND`, drag, bounds clamping, `ITaskbarList3`, `ComStaGuard` | [win32_window.rs](src/io/win32_window.rs) |
-| Native `IFileOpenDialog` folder picker, file `open_file`, and `SHOpenFolderAndSelectItems` reveal | [win32_shell.rs](src/io/win32_shell.rs) |
+| Mini-View `HWND_TOPMOST`/`WS_EX_TOOLWINDOW`/`DWMWCP_ROUND`/Acrylic/Mica, edge snap, bounds clamping, `ITaskbarList3`, local clock & sleep/shutdown hooks | [win32_window.rs](src/io/win32_window.rs) |
+| Native `IFileOpenDialog` folder picker, `open_file`, `open_url_in_browser`, Recycle Bin (`SHFileOperationW`), and Explorer reveal | [win32_shell.rs](src/io/win32_shell.rs) |
 | HKCU Native Messaging registration for Chrome, Brave, and Edge | [native_host_reg.rs](src/io/native_host_reg.rs) |
-| GPUI Full Window (filters, search, Focus, SHA-256), resizable/translucent Mini-View, Settings (Appearance hex/presets, Proxy, Auto-extract), `TextInput`, and Theme | [ui/mod.rs](src/ui/mod.rs), [main_view.rs](src/ui/main_view.rs), [mini_view.rs](src/ui/mini_view.rs), [settings_view.rs](src/ui/settings_view.rs), [text_input.rs](src/ui/text_input.rs), [theme.rs](src/ui/theme.rs) |
-| Manifest V3 Chromium extension (download interception, `Alt+Click` bypass, cookies, popup) | [manifest.json](extension/manifest.json), [background.js](extension/background.js), [content.js](extension/content.js), [popup.html](extension/popup.html), [popup.js](extension/popup.js) |
-| Windows `PerMonitorV2` manifest and icon resource embedding | [build.rs](build.rs), [leanget.rc](resources/leanget.rc), [leanget.manifest.xml](resources/leanget.manifest.xml) |
+| GPUI Full Window (filters, search, duplicate guard, countdown power hooks, Re-auth, stats), Mini-View (edge snap, Dynamic Pill auto-collapse, `.url` dropzone), Settings (`SiteRule`, Schedule, Backdrop, Portable badge, Updates), `TextInput`, and Theme | [ui/mod.rs](src/ui/mod.rs), [main_view.rs](src/ui/main_view.rs), [mini_view.rs](src/ui/mini_view.rs), [settings_view.rs](src/ui/settings_view.rs), [text_input.rs](src/ui/text_input.rs), [theme.rs](src/ui/theme.rs) |
+| Manifest V3 Chromium extension (download interception, `Alt+Click` bypass, popup Batch Link Grabber, cookies) | [manifest.json](extension/manifest.json), [background.js](extension/background.js), [content.js](extension/content.js), [popup.html](extension/popup.html), [popup.js](extension/popup.js) |
+| Windows `PerMonitorV2` manifest, icon resources, Inno Setup & GitHub Release workflow | [build.rs](build.rs), [leanget.rc](resources/leanget.rc), [leanget.iss](packaging/leanget.iss), [release.yml](.github/workflows/release.yml) |
 | License (GNU GPL v3.0), Privacy Policy, Third-Party Notices & Handoff | [LICENSE](LICENSE), [PRIVACY.md](PRIVACY.md), [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md), [HANDOFF.md](HANDOFF.md) |
 
 ## Module & Directory Map

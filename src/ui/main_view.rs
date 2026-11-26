@@ -1,7 +1,5 @@
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::fs;
-use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -10,7 +8,7 @@ use gpui::{
     SharedString, Window, actions, div, prelude::*, px,
 };
 
-use crate::config::CloseBehavior;
+use crate::config::{AfterCompletionAction, CloseBehavior};
 use crate::core::hash::{compute_sha256_hex, extract_sha256_from_text};
 use crate::core::model::{
     AddDownloadRequest, DownloadId, DownloadItem, DownloadStatus, EngineSnapshot,
@@ -18,13 +16,15 @@ use crate::core::model::{
 use crate::io::win32_shell;
 use crate::io::win32_window::{
     TaskbarProgress, TaskbarProgressState, flash_taskbar_icon, is_window_minimized,
+    shutdown_system, sleep_system,
 };
 use crate::ui::settings_view::SettingsView;
 use crate::ui::text_input::TextInput;
 use crate::ui::theme::ThemeTokens;
 use crate::ui::{
     AppMode, FOCUS_MODE_BPS, SharedAppContext, SpeedDisplay, detect_direct_download_url,
-    extract_http_urls, format_bytes, format_eta, format_speed, hwnd_from_window,
+    extract_http_urls, extract_urls_from_external_paths, format_bytes, format_eta, format_speed,
+    hwnd_from_window,
 };
 
 actions!(leanget_main, [MainPaste]);
@@ -40,8 +40,7 @@ const DELETE_ARM_TIMEOUT: Duration = Duration::from_secs(3);
 const MIN_CUSTOM_LIMIT_BPS: u64 = 10 * 1024;
 /// Largest custom limit accepted (MB/s); anything above is certainly a typo.
 const MAX_CUSTOM_LIMIT_MB_S: f64 = 1_000_000.0;
-/// Upper bound for the bytes read from a dropped `.url` file on the UI thread.
-const MAX_SHORTCUT_BYTES: u64 = 64 * 1024;
+const POWER_COUNTDOWN_SECS: u8 = 15;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum HashVerifyState {
@@ -232,6 +231,9 @@ pub struct MainView {
     /// Row whose delete button is armed ("Confirm delete") and the arming generation.
     armed_delete: Option<DownloadId>,
     armed_epoch: u64,
+    duplicate_prompt: Option<(DownloadItem, String)>,
+    seen_completed: HashSet<DownloadId>,
+    power_countdown: Option<(AfterCompletionAction, u8)>,
 }
 
 impl MainView {
@@ -301,6 +303,29 @@ impl MainView {
                         let shown = this.speed_display.total();
                         this.push_speed_sample(shown);
                     }
+                    let mut newly_completed = false;
+                    for item in &next_snap.items {
+                        if matches!(item.status, DownloadStatus::Completed)
+                            && this.seen_completed.insert(item.id)
+                        {
+                            newly_completed = true;
+                        }
+                    }
+                    let has_queued = next_snap
+                        .items
+                        .iter()
+                        .any(|i| matches!(i.status, DownloadStatus::Queued));
+                    if newly_completed && next_snap.active_count == 0 && !has_queued {
+                        let act = this.shared.after_completion_action();
+                        if matches!(
+                            act,
+                            AfterCompletionAction::Sleep | AfterCompletionAction::Shutdown
+                        ) && this.power_countdown.is_none()
+                        {
+                            this.shared.set_after_completion_action(AfterCompletionAction::None);
+                            this.start_power_countdown(act, cx);
+                        }
+                    }
                     this.snapshot = next_snap;
                     cx.notify();
                 });
@@ -369,6 +394,12 @@ impl MainView {
 
         let taskbar = TaskbarProgress::new().ok();
         let seen_ids = snapshot.items.iter().map(|i| i.id).collect();
+        let seen_completed = snapshot
+            .items
+            .iter()
+            .filter(|i| matches!(i.status, DownloadStatus::Completed))
+            .map(|i| i.id)
+            .collect();
 
         Self {
             shared,
@@ -395,7 +426,57 @@ impl MainView {
             speed_input_error: None,
             armed_delete: None,
             armed_epoch: 0,
+            duplicate_prompt: None,
+            seen_completed,
+            power_countdown: None,
         }
+    }
+
+    fn start_power_countdown(&mut self, action: AfterCompletionAction, cx: &mut Context<Self>) {
+        self.power_countdown = Some((action, POWER_COUNTDOWN_SECS));
+        cx.notify();
+        cx.spawn(async move |weak_self, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                let mut execute: Option<AfterCompletionAction> = None;
+                let res = weak_self.update(cx, |this, cx| {
+                    let Some((act, secs)) = this.power_countdown.as_mut() else {
+                        return;
+                    };
+                    if *secs <= 1 {
+                        execute = Some(*act);
+                        this.power_countdown = None;
+                    } else {
+                        *secs -= 1;
+                    }
+                    cx.notify();
+                });
+                if res.is_err() {
+                    break;
+                }
+                if let Some(act) = execute {
+                    let outcome = match act {
+                        AfterCompletionAction::Sleep => sleep_system(),
+                        AfterCompletionAction::Shutdown => shutdown_system(),
+                        _ => Ok(()),
+                    };
+                    if let Err(err) = outcome {
+                        let _ = weak_self.update(cx, |this, cx| {
+                            this.status_error = Some(err.to_string());
+                            cx.notify();
+                        });
+                    }
+                    break;
+                }
+                let still_counting = weak_self
+                    .update(cx, |this, _| this.power_countdown.is_some())
+                    .unwrap_or(false);
+                if !still_counting {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 
     fn push_speed_sample(&mut self, bps: u64) {
@@ -537,6 +618,15 @@ impl MainView {
     }
 
     fn add_urls_from_text(&mut self, text: &str, cx: &mut Context<Self>) -> AddOutcome {
+        self.add_urls_from_text_inner(text, false, cx)
+    }
+
+    fn add_urls_from_text_inner(
+        &mut self,
+        text: &str,
+        force_duplicate: bool,
+        cx: &mut Context<Self>,
+    ) -> AddOutcome {
         let urls = extract_http_urls(text);
         if urls.is_empty() {
             if !text.trim().is_empty() {
@@ -545,11 +635,27 @@ impl MainView {
             }
             return AddOutcome::NothingToAdd;
         }
+        if !force_duplicate
+            && urls.len() == 1
+            && let Some(existing) = self.shared.engine.find_existing_completed(&urls[0])
+        {
+            self.duplicate_prompt = Some((existing, urls[0].clone()));
+            self.status_error = None;
+            cx.notify();
+            return AddOutcome::Done { failed: Vec::new() };
+        }
+        self.duplicate_prompt = None;
+        let expected_sha = usable_clipboard_hash(
+            self.last_clipboard_text.as_deref(),
+            self.last_copied_hash.as_deref(),
+        );
         let engine = Arc::clone(&self.shared.engine);
         let failed = add_each(urls, |url| {
             engine
                 .add_download(AddDownloadRequest {
                     url: url.to_string(),
+                    expected_sha256: expected_sha.clone(),
+                    force_duplicate,
                     ..Default::default()
                 })
                 .map(|_| ())
@@ -595,12 +701,8 @@ impl MainView {
     }
 
     fn on_drop_paths(&mut self, paths: &ExternalPaths, _: &mut Window, cx: &mut Context<Self>) {
-        for path in paths.paths() {
-            if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("url"))
-                && let Some(url) = parse_internet_shortcut(path)
-            {
-                let _ = self.add_urls_from_text(&url, cx);
-            }
+        for url in extract_urls_from_external_paths(paths.paths()) {
+            let _ = self.add_urls_from_text(&url, cx);
         }
     }
 
@@ -678,8 +780,26 @@ impl MainView {
                 (format!("SHA: {short}…"), theme.accent)
             }
             Some(HashVerifyState::Error) => ("Hash Err".to_string(), theme.danger),
-            None => ("SHA256".to_string(), theme.text_primary),
+            None => match item.sha256_verified {
+                Some(true) => ("✓ Verified".to_string(), theme.success),
+                Some(false) => ("✗ Mismatch".to_string(), theme.danger),
+                None => ("SHA256".to_string(), theme.text_primary),
+            },
         };
+        let is_auth_failure = matches!(
+            &item.status,
+            DownloadStatus::Failed { error }
+                if item.had_cookies
+                    || error.contains("401")
+                    || error.contains("403")
+                    || error.contains("410")
+                    || error.to_ascii_lowercase().contains("cookie")
+                    || error.to_ascii_lowercase().contains("web page")
+        );
+        let reauth_target = item
+            .referrer
+            .clone()
+            .unwrap_or_else(|| item.url.clone());
 
         let progress_bar = if show_segments && !is_completed && item.segment_progress.len() > 1 {
             div()
@@ -823,6 +943,20 @@ impl MainView {
                                         .text_color(theme.accent)
                                         .on_click(move |_, _, _| {
                                             shared_now.engine.start_now(id);
+                                        }),
+                                    )
+                                })
+                                .when(is_auth_failure, |el| {
+                                    let browser_url = reauth_target.clone();
+                                    el.child(
+                                        row_button(
+                                            theme,
+                                            SharedString::from(format!("reauth-{}", id.0)),
+                                            "Re-auth",
+                                        )
+                                        .text_color(theme.warning)
+                                        .on_click(move |_, _, _| {
+                                            let _ = win32_shell::open_url_in_browser(&browser_url);
                                         }),
                                     )
                                 })
@@ -1165,6 +1299,97 @@ impl Render for MainView {
                                 .child(format!("↓ Caught from browser · {name}")),
                         )
                     })
+                    .when_some(self.duplicate_prompt.clone(), |el, (existing, pending_url)| {
+                        let open_existing = existing.target_path.clone();
+                        el.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .px_2p5()
+                                .py_1()
+                                .rounded_md()
+                                .bg(theme.surface)
+                                .border_1()
+                                .border_color(theme.warning)
+                                .text_xs()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_color(theme.warning)
+                                        .child(format!("Already downloaded: {}", existing.filename)),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .child(
+                                            row_button(theme, "dup-open", "Open existing")
+                                                .text_color(theme.accent)
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    let _ = win32_shell::open_file(&open_existing);
+                                                    this.duplicate_prompt = None;
+                                                    cx.notify();
+                                                })),
+                                        )
+                                        .child(
+                                            row_button(theme, "dup-again", "Download again").on_click(
+                                                cx.listener(move |this, _, _, cx| {
+                                                    let _ = this.add_urls_from_text_inner(
+                                                        &pending_url,
+                                                        true,
+                                                        cx,
+                                                    );
+                                                }),
+                                            ),
+                                        )
+                                        .child(
+                                            row_button(theme, "dup-dismiss", "×").on_click(
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.duplicate_prompt = None;
+                                                    cx.notify();
+                                                }),
+                                            ),
+                                        ),
+                                ),
+                        )
+                    })
+                    .when_some(self.power_countdown, |el, (act, secs)| {
+                        let label = match act {
+                            AfterCompletionAction::Sleep => format!("Queue finished · Sleeping PC in {secs}s"),
+                            AfterCompletionAction::Shutdown => {
+                                format!("Queue finished · Shutting down PC in {secs}s")
+                            }
+                            _ => format!("Action in {secs}s"),
+                        };
+                        el.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .px_2p5()
+                                .py_1()
+                                .rounded_md()
+                                .bg(theme.surface)
+                                .border_1()
+                                .border_color(theme.danger)
+                                .text_xs()
+                                .child(div().text_color(theme.danger).child(label))
+                                .child(
+                                    row_button(theme, "cancel-power-countdown", "Cancel")
+                                        .text_color(theme.danger)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.power_countdown = None;
+                                            cx.notify();
+                                        })),
+                                ),
+                        )
+                    })
                     .when_some(clipboard_suggestion, |el, (clip_url, clip_name)| {
                         let url_add = clip_url.clone();
                         let url_dismiss = clip_url;
@@ -1281,10 +1506,19 @@ impl Render for MainView {
                         div()
                             .flex()
                             .items_center()
-                            .gap_3()
+                            .gap_2p5()
                             .text_color(theme.text_muted)
                             .child(format!("{} active", self.snapshot.active_count))
                             .child(format_speed(self.speed_display.total()))
+                            .when(self.snapshot.stats.total_completed_count > 0, |el| {
+                                let st = self.snapshot.stats;
+                                el.child(format!(
+                                    "{} done · {} · Peak {}",
+                                    st.total_completed_count,
+                                    format_bytes(st.total_bytes_downloaded),
+                                    format_speed(st.peak_speed_bps)
+                                ))
+                            })
                             .child(
                                 div()
                                     .flex()
@@ -1299,6 +1533,29 @@ impl Render for MainView {
                             .flex()
                             .items_center()
                             .gap_2()
+                            .child({
+                                let after = self.shared.after_completion_action();
+                                let after_label = match after {
+                                    AfterCompletionAction::None => "After: Off",
+                                    AfterCompletionAction::OpenFolder => "After: Folder",
+                                    AfterCompletionAction::Sleep => "After: Sleep",
+                                    AfterCompletionAction::Shutdown => "After: Shutdown",
+                                };
+                                row_button(theme, "after-hook-btn", after_label)
+                                    .when(after != AfterCompletionAction::None, |el| {
+                                        el.text_color(theme.accent).border_color(theme.accent)
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        let next = match this.shared.after_completion_action() {
+                                            AfterCompletionAction::None => AfterCompletionAction::OpenFolder,
+                                            AfterCompletionAction::OpenFolder => AfterCompletionAction::Sleep,
+                                            AfterCompletionAction::Sleep => AfterCompletionAction::Shutdown,
+                                            AfterCompletionAction::Shutdown => AfterCompletionAction::None,
+                                        };
+                                        this.shared.set_after_completion_action(next);
+                                        cx.notify();
+                                    }))
+                            })
                             .child(
                                 row_button(theme, "focus-mode-btn", "Focus 2M")
                                     .when(focus_active, |el| {
@@ -1362,33 +1619,11 @@ fn row_button(
         .child(label.into())
 }
 
-/// Reads at most [`MAX_SHORTCUT_BYTES`] of an Internet Shortcut (`.url`) and extracts its URL.
-/// The read is bounded because it runs on the UI thread for user-dropped files.
-fn parse_internet_shortcut(path: &Path) -> Option<String> {
-    let mut buf = Vec::new();
-    fs::File::open(path)
-        .ok()?
-        .take(MAX_SHORTCUT_BYTES)
-        .read_to_end(&mut buf)
-        .ok()?;
-    parse_internet_shortcut_text(&String::from_utf8_lossy(&buf))
-}
-
-fn parse_internet_shortcut_text(raw: &str) -> Option<String> {
-    for line in raw.trim_start_matches('\u{feff}').lines() {
-        if let Some(val) = line.strip_prefix("URL=") {
-            let trimmed = val.trim();
-            if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-                return Some(trimmed.to_string());
-            }
-        }
-    }
-    None
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::{parse_internet_shortcut, parse_internet_shortcut_text};
+    use std::fs;
 
     const HASH_A: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
     const HASH_B: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
@@ -1521,7 +1756,7 @@ mod tests {
 
         // URL line only after the cap: must not be read (file would otherwise be slurped whole).
         let big = dir.join("big.url");
-        let mut body = "#".repeat(MAX_SHORTCUT_BYTES as usize + 16);
+        let mut body = "#".repeat(65 * 1024 + 16);
         body.push_str("\nURL=https://example.com/late.iso\n");
         fs::write(&big, body).expect("write");
         assert_eq!(parse_internet_shortcut(&big), None);
