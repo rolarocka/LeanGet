@@ -40,6 +40,7 @@ node --check extension\background.js|content.js|popup.js     PASS
 node extension\batch.test.js                                 PASS (200 items -> 3 messages <= 256 KiB)
 git diff --check                                             PASS
 leanget-host.exe ping over the real pipe (new DACL)          PASS ({"ok":true,"error":null})
+portable.flag runtime (IPC add -> <exe>\data\state.toml)     PASS
 ```
 
 `auto_sha256_site_rule_and_duplicate_guard_work` initially failed on Windows because the
