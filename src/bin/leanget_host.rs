@@ -105,12 +105,97 @@ fn forward_with_discovery(payload: &[u8]) -> Result<String, String> {
     }
 }
 
+/// Rejects a pipe served by another user's process before any payload bytes are written.
+fn verify_pipe_server(pipe: &std::fs::File) -> Result<(), String> {
+    use std::os::windows::io::AsRawHandle;
+
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::Security::{
+        EqualSid, GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser,
+    };
+    use windows::Win32::System::Pipes::GetNamedPipeServerProcessId;
+    use windows::Win32::System::Threading::{
+        GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    struct Owned(HANDLE);
+    impl Drop for Owned {
+        fn drop(&mut self) {
+            // SAFETY: the handle was opened by this function and is owned by the guard.
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+
+    fn token_user_sid(token: HANDLE) -> Result<Vec<u8>, String> {
+        // SAFETY: the buffer is sized from the API's own length query and outlives the SID read.
+        unsafe {
+            let mut needed = 0u32;
+            let _ = GetTokenInformation(token, TokenUser, None, 0, &mut needed);
+            if needed == 0 {
+                return Err("cannot size the token user SID".to_string());
+            }
+            let mut buffer = vec![0u8; needed as usize];
+            GetTokenInformation(
+                token,
+                TokenUser,
+                Some(buffer.as_mut_ptr().cast()),
+                needed,
+                &mut needed,
+            )
+            .map_err(|e| format!("cannot read the token user SID: {e}"))?;
+            Ok(buffer)
+        }
+    }
+
+    // SAFETY: every HANDLE is owned by an `Owned` guard; the SID buffers outlive the comparison.
+    unsafe {
+        let mut server_pid = 0u32;
+        GetNamedPipeServerProcessId(HANDLE(pipe.as_raw_handle() as *mut _), &mut server_pid)
+            .map_err(|e| format!("cannot identify the pipe server process: {e}"))?;
+        let process = Owned(
+            OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, server_pid)
+                .map_err(|e| format!("cannot open the pipe server process: {e}"))?,
+        );
+
+        let mut raw_token = HANDLE::default();
+        OpenProcessToken(process.0, TOKEN_QUERY, &mut raw_token)
+            .map_err(|e| format!("cannot open the pipe server token: {e}"))?;
+        let server_token = Owned(raw_token);
+        let server_sid_buffer = token_user_sid(server_token.0)?;
+
+        let mut own_raw_token = HANDLE::default();
+        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut own_raw_token)
+            .map_err(|e| format!("cannot open our own token: {e}"))?;
+        let own_token = Owned(own_raw_token);
+        let own_sid_buffer = token_user_sid(own_token.0)?;
+
+        let server_sid = server_sid_buffer
+            .as_ptr()
+            .cast::<TOKEN_USER>()
+            .read_unaligned()
+            .User
+            .Sid;
+        let own_sid = own_sid_buffer
+            .as_ptr()
+            .cast::<TOKEN_USER>()
+            .read_unaligned()
+            .User
+            .Sid;
+        EqualSid(server_sid, own_sid)
+            .map_err(|_| "the IPC pipe is served by a different user".to_string())?;
+    }
+    Ok(())
+}
+
 fn forward_to_pipe(
     pipe_name: &str,
     payload: &[u8],
     open_timeout: Duration,
 ) -> Result<String, String> {
     let mut pipe = open_pipe_with_retry(pipe_name, open_timeout)?;
+    verify_pipe_server(&pipe)?;
 
     // Blocking pipe I/O has no timeout in std: bound the whole exchange so a wedged LeanGet can
     // never leave the browser extension waiting forever (the process exits right after).

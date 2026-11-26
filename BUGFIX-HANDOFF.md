@@ -33,13 +33,15 @@ Not verified: interactive GUI/Win32 flows (drag snap, tray-close, re-auth/cookie
 
 ```text
 cargo clippy --all-targets -- -D warnings                    PASS
-cargo test                                                   PASS (147 lib + 6 host)
+cargo test                                                   PASS (148 lib + 6 host)
 cargo build --release                                        PASS
 .\target\release\leanget.exe --smoke-exit-ms 1200            PASS (process exits)
 node --check extension\background.js|content.js|popup.js     PASS
 node extension\batch.test.js                                 PASS (200 items -> 3 messages <= 256 KiB)
 git diff --check                                             PASS
 per-user pipe discovery + host ping                          PASS ({"ok":true,"error":null})
+live pipe DACL ACE set (GetSecurityInfo/GetAclInformation)   PASS (user + SYSTEM + Administrators, no Everyone)
+server-SID check in client + native host                     PASS (host ping with verification enabled)
 second instance forwards and exits (one process)             PASS (exit 0)
 stale claim recovery after force kill                        PASS (new name, host ping ok)
 portable.flag runtime (IPC add -> <exe>\data\state.toml)     PASS
@@ -89,13 +91,19 @@ single-instance gate race-free. `leanget-host.exe` reads and validates that file
 `leanget.exe` forwards to the published owner or recovers a stale claim after a crash.
 
 Tests: `current_user_sid_is_resolvable`, `pipe_security_descriptor_is_created`,
+`live_pipe_dacl_is_current_user_system_administrators_only` (opens the live pipe with
+`READ_CONTROL`, calls `GetSecurityInfo`/`GetAclInformation`/`GetAce` and asserts exactly three
+`FILE_ALL_ACCESS` ACEs for the current user, SYSTEM and Administrators, with no Everyone ACE),
 `generated_pipe_names_are_unique_and_valid`,
 `discovery_claim_is_atomic_and_only_removes_its_own_name`,
 `pipe_clients_cannot_choose_internal_fields` plus the existing IPC round-trip/exclusivity tests
-(12/12 pass). The host validates the discovery name (`rejects_foreign_or_malformed_pipe_names`,
-6/6 host tests). An independent `sentinel` review confirmed the DACL construction/lifetime and
-the `TOKEN_USER` handling, and flagged the fixed global name as the remaining P2; the per-user
-name/discovery above closes it.
+(13/13 pass). Before writing any payload, `send_ipc_command` and `leanget-host.exe` verify that
+the serving process's token user SID matches the caller's (`GetNamedPipeServerProcessId` +
+`OpenProcess`/`OpenProcessToken`), so a redirected discovery target is rejected as
+`IpcError::ForeignServer`. The host validates the discovery name
+(`rejects_foreign_or_malformed_pipe_names`, 6/6 host tests). An independent `sentinel` review
+confirmed the DACL construction/lifetime and the `TOKEN_USER` handling; the fixed global name was
+its remaining P2, now closed by the per-user name/discovery above.
 
 Runtime: host ping over discovery PASS; second instance forwards and exits (one process); a
 force-killed owner's stale claim is replaced with a new name and the host reconnects.

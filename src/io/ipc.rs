@@ -66,6 +66,8 @@ pub enum IpcError {
     EmptyResponse,
     #[error("another LeanGet instance already owns the IPC pipe")]
     AlreadyRunning,
+    #[error("the IPC pipe is served by a different user")]
+    ForeignServer,
 }
 
 const MAX_BATCH_IPC_ITEMS: usize = 200;
@@ -260,21 +262,29 @@ impl Drop for PipeSecurity {
 
 /// Returns the current process user's SID in string form (`S-1-5-...`) for the pipe DACL.
 fn current_user_sid_string() -> Result<String, windows::core::Error> {
-    // SAFETY: the token handle is owned by `OwnedTokenHandle`; the token-user buffer is sized
-    // from the API's own length query; the returned SID string is freed with `LocalFree`.
+    // SAFETY: the token handle is owned by `OwnedTokenHandle`.
     unsafe {
         let mut raw_token = HANDLE::default();
         OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw_token)?;
         let token = OwnedTokenHandle(raw_token);
+        token_user_sid_string(token.0)
+    }
+}
 
+/// Returns a token's user SID as a string. The SID buffer and its OS allocation are owned by
+/// this function; only the copied string escapes.
+fn token_user_sid_string(token: HANDLE) -> Result<String, windows::core::Error> {
+    // SAFETY: the token-user buffer is sized from the API's own length query; the returned SID
+    // string is freed with `LocalFree` after copying it.
+    unsafe {
         let mut needed = 0u32;
-        let _ = GetTokenInformation(token.0, TokenUser, None, 0, &mut needed);
+        let _ = GetTokenInformation(token, TokenUser, None, 0, &mut needed);
         if needed == 0 {
             return Err(windows::core::Error::from_win32());
         }
         let mut buffer = vec![0u8; needed as usize];
         GetTokenInformation(
-            token.0,
+            token,
             TokenUser,
             Some(buffer.as_mut_ptr().cast()),
             needed,
@@ -287,6 +297,49 @@ fn current_user_sid_string() -> Result<String, windows::core::Error> {
         let result = sid_string.to_string();
         let _ = LocalFree(Some(HLOCAL(sid_string.0.cast())));
         result.map_err(|_| windows::core::Error::from_win32())
+    }
+}
+
+/// Rejects a pipe served by another user's process. The DACL already prevents other users from
+/// creating the pipe, but this catches a squatted/redirected discovery target before any cookie
+/// or command bytes are written.
+fn verify_pipe_server(pipe: &std::fs::File) -> Result<(), IpcError> {
+    use std::os::windows::io::AsRawHandle;
+
+    use windows::Win32::System::Pipes::GetNamedPipeServerProcessId;
+    use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+
+    // SAFETY: `pipe` owns a connected pipe handle; every opened HANDLE is closed by a guard.
+    unsafe {
+        let mut server_pid = 0u32;
+        GetNamedPipeServerProcessId(HANDLE(pipe.as_raw_handle() as *mut _), &mut server_pid)?;
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, server_pid)?;
+        let process = OwnedProcessHandle(process);
+
+        let mut raw_token = HANDLE::default();
+        OpenProcessToken(process.0, TOKEN_QUERY, &mut raw_token)?;
+        let token = OwnedTokenHandle(raw_token);
+
+        let server_sid = token_user_sid_string(token.0)?;
+        let own_sid = current_user_sid_string()?;
+        if server_sid == own_sid {
+            Ok(())
+        } else {
+            Err(IpcError::ForeignServer)
+        }
+    }
+}
+
+struct OwnedProcessHandle(HANDLE);
+
+impl Drop for OwnedProcessHandle {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            // SAFETY: `self.0` was opened by `OpenProcess` and is owned by this wrapper.
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
     }
 }
 
@@ -761,6 +814,10 @@ pub fn send_ipc_command(pipe_name: &str, cmd: &IpcCommand) -> Result<IpcResponse
         }
     };
 
+    // Never send cookies/commands to a pipe served by another user, even if a tampered
+    // discovery file pointed us at it.
+    verify_pipe_server(&pipe)?;
+
     let mut payload = serde_json::to_vec(cmd)?;
     payload.push(b'\n');
 
@@ -800,6 +857,19 @@ mod tests {
     use std::sync::Mutex;
     use std::sync::atomic::AtomicUsize;
 
+    use windows::Win32::Foundation::ERROR_SUCCESS;
+    use windows::Win32::Security::Authorization::{
+        ConvertStringSidToSidW, GetSecurityInfo, SE_KERNEL_OBJECT,
+    };
+    use windows::Win32::Security::{
+        ACCESS_ALLOWED_ACE, ACL, ACL_SIZE_INFORMATION, AclSizeInformation, DACL_SECURITY_INFORMATION,
+        EqualSid, GetAclInformation, GetAce, PSID,
+    };
+    use windows::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_ALL_ACCESS, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        OPEN_EXISTING, READ_CONTROL,
+    };
+
     /// Unique per-test pipe name so tests never touch the real `LeanGet.IPC` pipe.
     fn test_pipe_name(tag: &str) -> String {
         static SEQ: AtomicUsize = AtomicUsize::new(0);
@@ -828,6 +898,127 @@ mod tests {
             !security.descriptor.is_invalid(),
             "the pipe DACL must be a valid security descriptor"
         );
+    }
+
+    fn sid_from_string(text: &str) -> PSID {
+        let mut sid = PSID::default();
+        // SAFETY: the SID string is valid UTF-16; the allocation is freed by the caller.
+        unsafe {
+            ConvertStringSidToSidW(&HSTRING::from(text), &mut sid).expect("convert SID");
+        }
+        sid
+    }
+
+    /// Asserts the DACL grants GENERIC_ALL to exactly the current user, SYSTEM and
+    /// Administrators, and that Everyone has no ACE.
+    fn assert_pipe_dacl_aces(dacl: *mut ACL) {
+        let mut info = ACL_SIZE_INFORMATION::default();
+        // SAFETY: `dacl` comes from GetSecurityInfo and outlives this call.
+        unsafe {
+            GetAclInformation(
+                dacl,
+                (&raw mut info).cast(),
+                std::mem::size_of::<ACL_SIZE_INFORMATION>() as u32,
+                AclSizeInformation,
+            )
+            .expect("ACL size information");
+        }
+        assert_eq!(info.AceCount, 3, "expected exactly three ACEs");
+
+        let current = current_user_sid_string().expect("current SID");
+        let expected = [
+            sid_from_string(&current),
+            sid_from_string("S-1-5-18"),       // NT AUTHORITY\SYSTEM
+            sid_from_string("S-1-5-32-544"),   // BUILTIN\Administrators
+        ];
+        let everyone = sid_from_string("S-1-1-0");
+        let mut seen = [false; 3];
+
+        for index in 0..info.AceCount {
+            let mut ace_ptr: *mut core::ffi::c_void = std::ptr::null_mut();
+            // SAFETY: the index is below the ACE count reported for this ACL.
+            unsafe {
+                GetAce(dacl, index, &mut ace_ptr).expect("ACE");
+            }
+            let ace = unsafe { &*(ace_ptr as *const ACCESS_ALLOWED_ACE) };
+            assert_eq!(ace.Header.AceType, 0, "only ACCESS_ALLOWED ACEs expected");
+            // The SDDL's GENERIC_ALL is mapped to the pipe's FILE_ALL_ACCESS when the
+            // descriptor is attached to the object (0x001F_01FF).
+            assert_eq!(
+                ace.Mask, FILE_ALL_ACCESS.0,
+                "each ACE must grant full pipe access"
+            );
+
+            let sid = PSID((&raw const ace.SidStart).cast_mut().cast());
+            assert!(
+                unsafe { EqualSid(sid, everyone) }.is_err(),
+                "Everyone must not have an ACE on the pipe"
+            );
+            let mut matched = false;
+            for (slot, wanted) in expected.iter().enumerate() {
+                if unsafe { EqualSid(sid, *wanted) }.is_ok() {
+                    seen[slot] = true;
+                    matched = true;
+                }
+            }
+            assert!(matched, "unexpected SID in the pipe DACL");
+        }
+        assert!(
+            seen.iter().all(|matched| *matched),
+            "missing current-user/SYSTEM/Administrators ACE"
+        );
+
+        for sid in expected.into_iter().chain([everyone]) {
+            // SAFETY: these SIDs were allocated by ConvertStringSidToSidW above.
+            unsafe {
+                let _ = LocalFree(Some(HLOCAL(sid.0)));
+            }
+        }
+    }
+
+    #[test]
+    fn live_pipe_dacl_is_current_user_system_administrators_only() {
+        let pipe = test_pipe_name("dacl");
+        let _server = IpcServer::start(pipe.clone(), ok_handler).expect("server");
+
+        // READ_CONTROL is part of the GENERIC_ALL the DACL grants the current user.
+        let handle = unsafe {
+            CreateFileW(
+                &HSTRING::from(pipe.as_str()),
+                READ_CONTROL.0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                None,
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL,
+                None,
+            )
+        }
+        .expect("open pipe for READ_CONTROL");
+
+        let mut dacl: *mut ACL = std::ptr::null_mut();
+        let mut descriptor = PSECURITY_DESCRIPTOR::default();
+        let code = unsafe {
+            GetSecurityInfo(
+                handle,
+                SE_KERNEL_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                None,
+                None,
+                Some(&mut dacl),
+                None,
+                Some(&mut descriptor),
+            )
+        };
+        assert_eq!(code, ERROR_SUCCESS, "GetSecurityInfo failed");
+        assert!(!dacl.is_null(), "the live pipe has no DACL");
+
+        assert_pipe_dacl_aces(dacl);
+
+        // SAFETY: both handles/allocations are owned by this test.
+        unsafe {
+            let _ = LocalFree(Some(HLOCAL(descriptor.0)));
+            let _ = CloseHandle(handle);
+        }
     }
 
     #[test]
