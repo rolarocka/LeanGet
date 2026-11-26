@@ -874,7 +874,7 @@ impl MainView {
             .gap_1()
             .p_2()
             .rounded_lg()
-            .bg(theme.surface_alt)
+            .bg(theme.surface)
             .border_1()
             .border_color(theme.border)
             .child(
@@ -1244,6 +1244,8 @@ impl Render for MainView {
                     .child(
                         div()
                             .flex()
+                            .w_full()
+                            .min_w_0()
                             .items_center()
                             .gap_2()
                             .child(div().flex_1().min_w_0().child(self.url_input.clone()))
@@ -1264,25 +1266,7 @@ impl Render for MainView {
                                     .active(|s| s.bg(theme.accent_hover))
                                     .on_click(cx.listener(|this, _, _, cx| this.submit_url_bar(cx)))
                                     .child("Download"),
-                            )
-                            .when(has_failed, |el| {
-                                el.child(
-                                    row_button(theme, "retry-failed", "Retry failed")
-                                        .text_color(theme.warning)
-                                        .on_click(cx.listener(|this, _, _, _| {
-                                            this.shared.engine.retry_failed();
-                                        })),
-                                )
-                            })
-                            .when(has_completed, |el| {
-                                el.child(
-                                    row_button(theme, "clear-completed", "Clear completed").on_click(
-                                        cx.listener(|this, _, _, _| {
-                                            this.shared.engine.clear_completed();
-                                        }),
-                                    ),
-                                )
-                            }),
+                            ),
                     )
                     .when(!self.snapshot.items.is_empty(), |el| {
                         let filter_chips = [
@@ -1337,7 +1321,50 @@ impl Render for MainView {
                                         }),
                                     ),
                                 )
-                                .child(div().w(px(180.0)).child(self.search_input.clone())),
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap_1()
+                                                .when(has_failed, |el| {
+                                                    el.child(
+                                                        row_button(
+                                                            theme,
+                                                            "retry-failed",
+                                                            "Retry failed",
+                                                        )
+                                                        .bg(theme.surface)
+                                                        .border_color(theme.control_border)
+                                                        .text_color(theme.warning)
+                                                        .on_click(cx.listener(|this, _, _, _| {
+                                                            this.shared.engine.retry_failed();
+                                                        })),
+                                                    )
+                                                })
+                                                .when(has_completed, |el| {
+                                                    el.child(
+                                                        row_button(
+                                                            theme,
+                                                            "clear-completed",
+                                                            "Clear completed",
+                                                        )
+                                                        .bg(theme.surface)
+                                                        .border_color(theme.control_border)
+                                                        .on_click(cx.listener(|this, _, _, _| {
+                                                            this.shared.engine.clear_completed();
+                                                        })),
+                                                    )
+                                                }),
+                                        )
+                                        .child(
+                                            div().w(px(180.0)).child(self.search_input.clone()),
+                                        ),
+                                )
                         )
                     })
                     .when_some(self.status_error.as_ref(), |el, err| {
