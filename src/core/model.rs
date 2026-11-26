@@ -60,7 +60,7 @@ pub struct PartMeta {
     pub segments: Vec<SegmentState>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DownloadItem {
     pub id: DownloadId,
     pub url: String,
@@ -80,6 +80,8 @@ pub struct DownloadItem {
     pub user_agent: Option<String>,
     pub cookies: Option<String>,
     pub created_at_unix: u64,
+    #[serde(default)]
+    pub segment_progress: Vec<f32>,
 }
 
 impl DownloadItem {

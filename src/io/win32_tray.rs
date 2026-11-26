@@ -30,6 +30,7 @@ const WM_TRAY_BALLOON: u32 = WM_APP + 4;
 const MENU_OPEN_MAIN: usize = 1001;
 const MENU_OPEN_MINI: usize = 1002;
 const MENU_TOGGLE_PAUSE: usize = 1003;
+const MENU_TOGGLE_FOCUS: usize = 1005;
 const MENU_QUIT: usize = 1004;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -38,6 +39,7 @@ pub enum TrayEvent {
     OpenMain,
     OpenMini,
     TogglePauseAll,
+    ToggleFocusMode,
     Quit,
 }
 
@@ -54,6 +56,7 @@ struct TrayShared {
     pending_balloon: Mutex<Option<(String, String)>>,
     all_paused: AtomicBool,
     inhibit_sleep: AtomicBool,
+    focus_mode: AtomicBool,
     on_event: Box<dyn Fn(TrayEvent) + Send + Sync>,
 }
 
@@ -73,6 +76,7 @@ impl TrayController {
             pending_balloon: Mutex::new(None),
             all_paused: AtomicBool::new(false),
             inhibit_sleep: AtomicBool::new(false),
+            focus_mode: AtomicBool::new(false),
             on_event: Box::new(on_event),
         });
 
@@ -95,8 +99,9 @@ impl TrayController {
         })
     }
 
-    pub fn update_status(&self, tooltip: &str, all_paused: bool, inhibit_sleep: bool) {
+    pub fn update_status(&self, tooltip: &str, all_paused: bool, inhibit_sleep: bool, focus_mode: bool) {
         self.shared.all_paused.store(all_paused, Ordering::Release);
+        self.shared.focus_mode.store(focus_mode, Ordering::Release);
         let prev_inhibit = self.shared.inhibit_sleep.swap(inhibit_sleep, Ordering::AcqRel);
         let tip_changed = if let Ok(mut guard) = self.shared.tooltip.lock() {
             if *guard == tooltip {
@@ -300,10 +305,16 @@ fn show_context_menu(hwnd: HWND, shared: &TrayShared) {
         } else {
             w!("Pause All")
         };
+        let focus_label = if shared.focus_mode.load(Ordering::Acquire) {
+            w!("✓ Focus Mode (2 MB/s)")
+        } else {
+            w!("Focus Mode (2 MB/s)")
+        };
 
         let _ = AppendMenuW(menu, MF_STRING, MENU_OPEN_MAIN, w!("Open LeanGet"));
         let _ = AppendMenuW(menu, MF_STRING, MENU_OPEN_MINI, w!("Mini View"));
         let _ = AppendMenuW(menu, MF_STRING, MENU_TOGGLE_PAUSE, pause_label);
+        let _ = AppendMenuW(menu, MF_STRING, MENU_TOGGLE_FOCUS, focus_label);
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         let _ = AppendMenuW(menu, MF_STRING, MENU_QUIT, w!("Quit"));
 
@@ -328,6 +339,7 @@ fn show_context_menu(hwnd: HWND, shared: &TrayShared) {
             MENU_OPEN_MAIN => (shared.on_event)(TrayEvent::OpenMain),
             MENU_OPEN_MINI => (shared.on_event)(TrayEvent::OpenMini),
             MENU_TOGGLE_PAUSE => (shared.on_event)(TrayEvent::TogglePauseAll),
+            MENU_TOGGLE_FOCUS => (shared.on_event)(TrayEvent::ToggleFocusMode),
             MENU_QUIT => (shared.on_event)(TrayEvent::Quit),
             _ => {}
         }
@@ -381,8 +393,8 @@ mod tests {
     #[test]
     fn tray_create_update_and_drop_cleanly() {
         let tray = TrayController::start("LeanGet · Idle", |_| {}).expect("start tray");
-        tray.update_status("LeanGet · 2 active · 14.2 MB/s · 64%", false, true);
-        tray.update_status("LeanGet · Paused", true, false);
+        tray.update_status("LeanGet · 2 active · 14.2 MB/s · 64%", false, true, false);
+        tray.update_status("LeanGet · Paused", true, false, true);
         drop(tray);
     }
 }

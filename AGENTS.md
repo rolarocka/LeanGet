@@ -1,5 +1,67 @@
-# Agent Navigation & Verification
+# AGENTS.md — LeanGet Developer & Agent Guide
 
-- **Read `./INDEX.md` first** before running broad searches across the repository.
-- **Environment**: Windows 11 (PowerShell 7 / `pwsh`).
-- **Verification**: Run `cargo clippy --all-targets -- -D warnings` and `cargo test` after code changes.
+## 1. Quick Start & Navigation
+- **Read [`./INDEX.md`](./INDEX.md) first** before running broad searches across the repository.
+- **Environment:** Windows 11 with PowerShell 7 (`pwsh`). Use native Windows paths and PowerShell-safe commands.
+- **Language Policy:** All code, identifiers, comments, and commit messages are in English.
+
+## 2. Architecture Overview
+LeanGet is a minimalist, native Windows 11 HTTP/HTTPS download manager built with **Rust**, **GPUI `0.2.2`**, **Tokio**, and a **Manifest V3 Chromium extension**:
+
+- **`leanget.exe` (`src/main.rs`)**:
+  - **UI (`src/ui/`)**: GPUI `0.2.2` desktop application with `MainView` (full list, live speed sparkline, segment progress bars, SHA-256 verification, clipboard sniffer), `MiniView` (always-on-top compact floating bar), and `SettingsView`.
+  - **Zero-VRAM Tray Mode**: Closing or minimizing the main window (when configured) destroys all GPUI windows, dropping `WindowsPlatform` and `DirectXDevices` to achieve ~0 VRAM while `AppMode::Tray` waits on `tokio::sync::watch<AppMode>`.
+  - **Download Engine (`src/core/engine.rs`)**: Multi-threaded Tokio runtime (`leanget-net`) supporting multi-segment HTTP `Range` downloads (`1–8` segments), `If-Range` ETag/Last-Modified validation, 256 KiB write buffering, global token-bucket throttling (`src/core/throttle.rs`), and `.leanget.part` / `.leanget.meta` crash-safe resume.
+  - **Win32 & IPC (`src/io/`)**: Dedicated Win32 Tray thread (`Shell_NotifyIconW` with tooltip/balloon updates), Named Pipe IPC server (`\\.\pipe\LeanGet.IPC`), `ITaskbarList3` progress & `FlashWindowEx`, `SetThreadExecutionState` sleep inhibitor, and Explorer reveal.
+- **`leanget-host.exe` (`src/bin/leanget_host.rs`)**:
+  - Pure-`std` Chromium Native Messaging host (<250 KB) with `#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]`.
+  - Reads 4-byte little-endian length-prefixed JSON from `stdin`, forwards it over `\\.\pipe\LeanGet.IPC` (auto-launching `leanget.exe` if not running), and writes the length-prefixed JSON response to `stdout`.
+- **Browser Extension (`extension/`)**:
+  - MV3 extension (`manifest.json`, `background.js`, `popup.html`, `popup.js`) that intercepts downloads above `minSizeMB` (default 1 MB) or via context menu (*"Download with LeanGet"*), forwards URLs + cookies/headers to `dev.rolarocka.leanget`, and flashes a cyan `↓` badge.
+
+## 3. Module Map
+- `src/main.rs` — Entry point, CLI flags (`--tray`, `--smoke-exit-ms`, URL forwarding), single-instance IPC check, tray/IPC wiring, `AppMode` UI loop.
+- `src/config.rs` — `Config` and `PersistedState` (`%APPDATA%\LeanGet\{config,state}.toml`), normalization, corrupt-file backup recovery.
+- `src/core/model.rs` — `DownloadItem`, `DownloadStatus`, `EngineSnapshot`, `AddDownloadRequest`.
+- `src/core/engine.rs` — `DownloadEngine`, queue scheduler (`schedule_queue`, `start_now`), HTTP probing, multi-segment & single-stream runners.
+- `src/core/filename.rs` — RFC 5987 / `Content-Disposition` / URL filename resolution, path traversal & Windows reserved-name sanitization, file-type subfolder categorization, in-memory & disk deduplication.
+- `src/core/throttle.rs` — Global token-bucket rate limiter (`GlobalThrottle`).
+- `src/core/hash.rs` — Streaming SHA-256 computation and clipboard hash extraction.
+- `src/io/atomic_fs.rs` — Atomic temp-file write + replace (`write_atomic`).
+- `src/io/ipc.rs` — Named Pipe server & client (`IpcCommand`, `IpcResponse`).
+- `src/io/win32_window.rs` — HWND extraction, `TaskbarProgress` (`ITaskbarList3`), `flash_taskbar_icon`, `is_window_minimized`, `SleepInhibitor`, screen work-area clamping.
+- `src/io/win32_tray.rs` — Win32 notification icon, context menu, balloon notifications.
+- `src/io/win32_shell.rs` — `SHOpenFolderAndSelectItems` Explorer reveal.
+- `src/io/native_host_reg.rs` — HKCU Native Messaging & Run-key autostart registration.
+- `src/ui/` — `mod.rs` (`SharedAppContext`, clipboard URL sniffer, formatters), `theme.rs`, `text_input.rs`, `main_view.rs`, `mini_view.rs`, `settings_view.rs`.
+
+## 4. Build & Verification Commands (`pwsh`)
+Run all checks from `C:\Users\Admin\Documents\GitHub\LeanGet`:
+```pwsh
+cargo clippy --all-targets -- -D warnings
+cargo test
+cargo build --release
+.\target\release\leanget.exe --smoke-exit-ms 1200
+```
+- `cargo clippy --all-targets -- -D warnings` must pass with **0 warnings**.
+- If `leanget.exe` is currently running in the system tray, `cargo build --release` will fail with `os error 5` when overwriting `target\release\leanget.exe`; ask the user to close the running instance before rebuilding release.
+
+## 5. Critical GPUI `0.2.2` & Win32 Invariants
+Do **not** violate these constraints:
+1. **`gpui` Cargo Features**: Keep `gpui = { version = "0.2.2", default-features = false, features = ["font-kit"] }`. Enabling default `windows-manifest` causes an `RT_MANIFEST` linker collision with `build.rs`.
+2. **`reqwest` TLS**: Keep `reqwest = "0.12"` with `default-features = false, features = ["rustls-tls", "stream", "gzip"]`. Do not upgrade to `0.13` (pulls `aws-lc-rs`, requiring CMake/NASM).
+3. **Mini-View Dragging**: `window.start_window_move()` is a no-op on Windows in GPUI `0.2.2`, and calling `SendMessageW(WM_NCLBUTTONDOWN, HTCAPTION)` inside a GPUI `on_mouse_down` handler causes a `RefCell` re-entrancy panic (`abort`). Keep the `SetCapture` + `GetCursorPos` + `SetWindowPos` + `ReleaseCapture` pattern in `src/ui/mini_view.rs`.
+4. **Scrollable Containers**: GPUI `overflow_y_scroll()` requires `.id(...)` (`Stateful<Div>`).
+5. **Async & Channel Primitives**:
+   - Use `tokio::task::JoinSet::join_next()` in `select!` loops (cancel-safe; never `Vec::remove(0)`).
+   - Use `watch::Sender::send_replace()` (not `.send()`, which is a no-op when 0 receivers are attached).
+   - Named Pipe JSON messages must use UTF-8 **without BOM** (`[System.Text.UTF8Encoding]::new($false)` in PowerShell).
+6. **Win32 Threading**:
+   - `TaskbarProgress` uses `ComStaGuard` (`CoInitializeEx(COINIT_APARTMENTTHREADED)`).
+   - `SleepInhibitor` runs on a dedicated pinned OS thread calling `SetThreadExecutionState`.
+
+## 6. Coding & Safety Rules
+- **No `unwrap()` / `expect()`** on OS, filesystem, network, parsing, or UI code paths (tests excluded).
+- **`unsafe` Containment**: Keep all `unsafe` Win32/COM calls inside `src/io/` with an explicit `// SAFETY:` comment explaining the upheld invariants.
+- **Sanitization & Atomicity**: Always route filenames through `src/core/filename.rs` and config/state/meta writes through `src/io/atomic_fs::write_atomic`.
+- **Git Gate**: Stage explicit file paths only (`git add <paths>`); never `git add .`, `git add -A`, `--no-verify`, or `--force`.

@@ -16,9 +16,9 @@ use windows::Win32::UI::Shell::{
     ITaskbarList3, TBPF_ERROR, TBPF_NOPROGRESS, TBPF_NORMAL, TBPF_PAUSED, TaskbarList,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GWL_EXSTYLE, GetCursorPos, GetWindowLongW, GetWindowRect, HWND_TOPMOST, SWP_FRAMECHANGED,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowLongW, SetWindowPos, WS_EX_APPWINDOW,
-    WS_EX_TOOLWINDOW,
+    FLASHW_TRAY, FLASHWINFO, FlashWindowEx, GWL_EXSTYLE, GetCursorPos, GetWindowLongW,
+    GetWindowRect, HWND_TOPMOST, IsIconic, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SetWindowLongW, SetWindowPos, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
 };
 
 /// Strong newtype for physical device pixel coordinates.
@@ -167,6 +167,32 @@ pub fn release_capture() {
     // SAFETY: Releases mouse capture held by the current thread.
     unsafe {
         let _ = ReleaseCapture();
+    }
+}
+
+pub fn is_window_minimized(hwnd_raw: isize) -> bool {
+    if hwnd_raw == 0 {
+        return false;
+    }
+    let hwnd = HWND(hwnd_raw as *mut _);
+    // SAFETY: `hwnd` is checked non-null and owned by this process.
+    unsafe { IsIconic(hwnd).as_bool() }
+}
+
+pub fn flash_taskbar_icon(hwnd_raw: isize) {
+    if hwnd_raw == 0 {
+        return;
+    }
+    let info = FLASHWINFO {
+        cbSize: size_of::<FLASHWINFO>() as u32,
+        hwnd: HWND(hwnd_raw as *mut _),
+        dwFlags: FLASHW_TRAY,
+        uCount: 3,
+        dwTimeout: 0,
+    };
+    // SAFETY: `info` is initialized on the stack with `cbSize`.
+    unsafe {
+        let _ = FlashWindowEx(&info);
     }
 }
 

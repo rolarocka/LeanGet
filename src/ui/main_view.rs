@@ -1,25 +1,44 @@
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use gpui::{
-    App, Context, Entity, ExternalPaths, FocusHandle, Focusable, KeyBinding, SharedString, Window,
-    actions, div, prelude::*, px,
+    App, ClipboardItem, Context, Entity, ExternalPaths, FocusHandle, Focusable, KeyBinding,
+    SharedString, Window, actions, div, prelude::*, px,
 };
 
 use crate::config::CloseBehavior;
-use crate::core::model::{AddDownloadRequest, DownloadItem, DownloadStatus, EngineSnapshot};
+use crate::core::hash::{compute_sha256_hex, extract_sha256_from_text};
+use crate::core::model::{
+    AddDownloadRequest, DownloadId, DownloadItem, DownloadStatus, EngineSnapshot,
+};
 use crate::io::win32_shell;
-use crate::io::win32_window::{TaskbarProgress, TaskbarProgressState};
+use crate::io::win32_window::{
+    TaskbarProgress, TaskbarProgressState, flash_taskbar_icon, is_window_minimized,
+};
 use crate::ui::settings_view::SettingsView;
 use crate::ui::text_input::TextInput;
 use crate::ui::theme::ThemeTokens;
 use crate::ui::{
-    AppMode, SharedAppContext, extract_http_urls, format_bytes, format_eta, format_speed,
-    hwnd_from_window,
+    AppMode, SharedAppContext, detect_direct_download_url, extract_http_urls, format_bytes,
+    format_eta, format_speed, hwnd_from_window,
 };
 
 actions!(leanget_main, [MainPaste]);
+
+const SPARKLINE_SAMPLES: usize = 24;
+const FOCUS_MODE_BPS: u64 = 2 * 1024 * 1024;
+
+#[derive(Debug, Clone)]
+enum HashVerifyState {
+    Computing,
+    Verified,
+    Mismatch,
+    Computed(String),
+    Error,
+}
 
 pub fn bind_main_keys(cx: &mut App) {
     cx.bind_keys([KeyBinding::new("ctrl-v", MainPaste, Some("LeanGetMain"))]);
@@ -37,6 +56,10 @@ pub struct MainView {
     status_error: Option<String>,
     taskbar: Option<TaskbarProgress>,
     last_dark: bool,
+    seen_ids: HashSet<DownloadId>,
+    hash_states: HashMap<DownloadId, HashVerifyState>,
+    speed_history: VecDeque<u64>,
+    dismissed_clipboard_url: Option<String>,
 }
 
 impl MainView {
@@ -103,6 +126,7 @@ impl MainView {
             while rx.changed().await.is_ok() {
                 let next_snap = rx.borrow().clone();
                 let updated = weak_self.update(cx, |this, cx| {
+                    this.push_speed_sample(next_snap.total_speed_bps);
                     this.snapshot = next_snap;
                     cx.notify();
                 });
@@ -130,7 +154,30 @@ impl MainView {
         })
         .detach();
 
+        // Watch for native titlebar Minimize (`_`) -> Zero-VRAM Tray.
+        let shared_min = Arc::clone(&shared);
+        cx.spawn_in(window, async move |_, window_cx| {
+            loop {
+                window_cx
+                    .background_executor()
+                    .timer(Duration::from_millis(150))
+                    .await;
+                let minimized = window_cx
+                    .update(|window, _| hwnd_from_window(window).is_some_and(is_window_minimized));
+                match minimized {
+                    Ok(true) => {
+                        shared_min.request_mode(AppMode::Tray);
+                        break;
+                    }
+                    Ok(false) => {}
+                    Err(_) => break,
+                }
+            }
+        })
+        .detach();
+
         let taskbar = TaskbarProgress::new().ok();
+        let seen_ids = snapshot.items.iter().map(|i| i.id).collect();
 
         Self {
             shared,
@@ -144,14 +191,74 @@ impl MainView {
             status_error: None,
             taskbar,
             last_dark: theme.is_dark,
+            seen_ids,
+            hash_states: HashMap::new(),
+            speed_history: VecDeque::from(vec![0; SPARKLINE_SAMPLES]),
+            dismissed_clipboard_url: None,
         }
     }
 
-    fn sync_taskbar_progress(&self, window: &Window) {
-        let Some(ref taskbar) = self.taskbar else {
+    fn push_speed_sample(&mut self, bps: u64) {
+        if self.speed_history.len() >= SPARKLINE_SAMPLES {
+            self.speed_history.pop_front();
+        }
+        self.speed_history.push_back(bps);
+    }
+
+    fn verify_sha256(&mut self, id: DownloadId, path: PathBuf, cx: &mut Context<Self>) {
+        self.hash_states.insert(id, HashVerifyState::Computing);
+        cx.notify();
+
+        let clip_hash = cx
+            .read_from_clipboard()
+            .and_then(|item| item.text())
+            .and_then(|t| extract_sha256_from_text(&t));
+
+        cx.spawn(async move |weak_self, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { compute_sha256_hex(&path) })
+                .await;
+
+            let _ = weak_self.update(cx, |this, cx| {
+                let state = match result {
+                    Ok(hex) => {
+                        if let Some(expected) = clip_hash {
+                            if hex == expected {
+                                HashVerifyState::Verified
+                            } else {
+                                HashVerifyState::Mismatch
+                            }
+                        } else {
+                            cx.write_to_clipboard(ClipboardItem::new_string(hex.clone()));
+                            HashVerifyState::Computed(hex)
+                        }
+                    }
+                    Err(_) => HashVerifyState::Error,
+                };
+                this.hash_states.insert(id, state);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn sync_taskbar_progress(&mut self, window: &Window) {
+        let Some(hwnd) = hwnd_from_window(window) else {
             return;
         };
-        let Some(hwnd) = hwnd_from_window(window) else {
+
+        let mut added_new = false;
+        for item in &self.snapshot.items {
+            if self.seen_ids.insert(item.id) {
+                added_new = true;
+            }
+        }
+        if added_new {
+            flash_taskbar_icon(hwnd);
+        }
+
+        let Some(ref taskbar) = self.taskbar else {
             return;
         };
 
@@ -232,7 +339,9 @@ impl MainView {
     fn render_download_row(
         shared: &Arc<SharedAppContext>,
         item: &DownloadItem,
+        hash_state: Option<&HashVerifyState>,
         theme: ThemeTokens,
+        cx: &mut Context<Self>,
     ) -> gpui::Div {
         let id = item.id;
         let progress = item.progress_fraction().unwrap_or(0.0);
@@ -274,8 +383,59 @@ impl MainView {
         };
 
         let is_completed = item.status.is_terminal();
-        let is_active = item.status.is_active() || matches!(item.status, DownloadStatus::Queued);
+        let is_running = item.status.is_active();
+        let is_queued = matches!(item.status, DownloadStatus::Queued);
         let target_path = item.target_path.clone();
+
+        let (sha_label, sha_color) = match hash_state {
+            Some(HashVerifyState::Computing) => ("Hashing…".to_string(), theme.text_muted),
+            Some(HashVerifyState::Verified) => ("✓ Verified".to_string(), theme.success),
+            Some(HashVerifyState::Mismatch) => ("✗ Mismatch".to_string(), theme.danger),
+            Some(HashVerifyState::Computed(h)) => {
+                let short: String = h.chars().take(8).collect();
+                (format!("SHA: {short}…"), theme.accent)
+            }
+            Some(HashVerifyState::Error) => ("Hash Err".to_string(), theme.danger),
+            None => ("SHA256".to_string(), theme.text_primary),
+        };
+
+        let progress_bar = if !is_completed && item.segment_progress.len() > 1 {
+            div()
+                .flex()
+                .w_full()
+                .h(px(4.0))
+                .gap(px(2.0))
+                .children(item.segment_progress.iter().map(|frac| {
+                    let seg_pct = (frac * 100.0).clamp(0.0, 100.0);
+                    div()
+                        .flex_1()
+                        .h_full()
+                        .rounded_sm()
+                        .bg(theme.progress_track)
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .h_full()
+                                .w(gpui::relative(seg_pct / 100.0))
+                                .bg(accent_color),
+                        )
+                }))
+                .into_any_element()
+        } else {
+            div()
+                .w_full()
+                .h(px(4.0))
+                .rounded_sm()
+                .bg(theme.progress_track)
+                .overflow_hidden()
+                .child(
+                    div()
+                        .h_full()
+                        .w(gpui::relative(pct_width / 100.0))
+                        .bg(accent_color),
+                )
+                .into_any_element()
+        };
 
         div()
             .flex()
@@ -309,26 +469,65 @@ impl MainView {
                             .gap_1p5()
                             .when(is_completed, |el| {
                                 let reveal_path = target_path.clone();
+                                let hash_path = target_path.clone();
                                 el.child(
-                                    row_button(theme, SharedString::from(format!("rev-{}", id.0)), "Reveal")
-                                        .on_click(move |_, _, _| {
-                                            let _ = win32_shell::reveal_in_explorer(&reveal_path);
-                                        }),
+                                    row_button(
+                                        theme,
+                                        SharedString::from(format!("sha-{}", id.0)),
+                                        SharedString::from(sha_label),
+                                    )
+                                    .text_color(sha_color)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.verify_sha256(id, hash_path.clone(), cx);
+                                    })),
+                                )
+                                .child(
+                                    row_button(
+                                        theme,
+                                        SharedString::from(format!("rev-{}", id.0)),
+                                        "Reveal",
+                                    )
+                                    .on_click(move |_, _, _| {
+                                        let _ = win32_shell::reveal_in_explorer(&reveal_path);
+                                    }),
                                 )
                             })
                             .when(!is_completed, |el| {
-                                let label = if is_active { "Pause" } else { "Resume" };
-                                let shared_tog = Arc::clone(shared);
-                                el.child(
-                                    row_button(theme, SharedString::from(format!("tog-{}", id.0)), label)
+                                let shared_start = Arc::clone(shared);
+                                let shared_pause = Arc::clone(shared);
+                                el.when(is_queued, |el| {
+                                    let shared_now = Arc::clone(&shared_start);
+                                    el.child(
+                                        row_button(
+                                            theme,
+                                            SharedString::from(format!("now-{}", id.0)),
+                                            "Start now",
+                                        )
+                                        .text_color(theme.accent)
                                         .on_click(move |_, _, _| {
-                                            if is_active {
-                                                shared_tog.engine.pause(id);
-                                            } else {
-                                                shared_tog.engine.resume(id);
-                                            }
+                                            shared_now.engine.start_now(id);
                                         }),
-                                )
+                                    )
+                                })
+                                .child({
+                                    let label = if is_running || is_queued {
+                                        "Pause"
+                                    } else {
+                                        "Resume"
+                                    };
+                                    row_button(
+                                        theme,
+                                        SharedString::from(format!("tog-{}", id.0)),
+                                        label,
+                                    )
+                                    .on_click(move |_, _, _| {
+                                        if is_running || is_queued {
+                                            shared_pause.engine.pause(id);
+                                        } else {
+                                            shared_pause.engine.start_now(id);
+                                        }
+                                    })
+                                })
                             })
                             .child({
                                 let shared_del = Arc::clone(shared);
@@ -340,20 +539,7 @@ impl MainView {
                             }),
                     ),
             )
-            .child(
-                div()
-                    .w_full()
-                    .h(px(4.0))
-                    .rounded_sm()
-                    .bg(theme.progress_track)
-                    .overflow_hidden()
-                    .child(
-                        div()
-                            .h_full()
-                            .w(gpui::relative(pct_width / 100.0))
-                            .bg(accent_color),
-                    ),
-            )
+            .child(progress_bar)
             .child(
                 div()
                     .text_xs()
@@ -408,13 +594,53 @@ impl Render for MainView {
                 .into_any_element();
         }
 
-        let rows: Vec<_> = self
-            .snapshot
-            .items
+        let items = self.snapshot.items.clone();
+        let rows: Vec<_> = items
             .iter()
-            .map(|item| Self::render_download_row(&self.shared, item, theme))
+            .map(|item| {
+                let hash_state = self.hash_states.get(&item.id).cloned();
+                Self::render_download_row(&self.shared, item, hash_state.as_ref(), theme, cx)
+            })
             .collect();
 
+        let clipboard_suggestion = cx
+            .read_from_clipboard()
+            .and_then(|c| c.text())
+            .and_then(|t| detect_direct_download_url(&t))
+            .filter(|(url, _)| {
+                self.dismissed_clipboard_url.as_deref() != Some(url.as_str())
+                    && !self.snapshot.items.iter().any(|i| i.url == *url)
+            });
+
+        let max_speed = self
+            .speed_history
+            .iter()
+            .copied()
+            .max()
+            .unwrap_or(1)
+            .max(1024);
+        let sparkline_bars: Vec<_> = self
+            .speed_history
+            .iter()
+            .map(|&bps| {
+                let h_px = if bps == 0 {
+                    2.0
+                } else {
+                    ((bps as f32 / max_speed as f32) * 14.0).clamp(2.0, 14.0)
+                };
+                div()
+                    .w(px(2.0))
+                    .h(px(h_px))
+                    .rounded_sm()
+                    .bg(if bps > 0 {
+                        theme.accent
+                    } else {
+                        theme.border
+                    })
+            })
+            .collect();
+
+        let focus_active = self.snapshot.speed_limit_bps == FOCUS_MODE_BPS;
         let has_completed = self.snapshot.items.iter().any(|i| i.status.is_terminal());
         let speed_label = if self.snapshot.speed_limit_bps == 0 {
             "Limit: ∞".to_string()
@@ -494,6 +720,51 @@ impl Render for MainView {
                                 .text_color(theme.accent)
                                 .child(format!("↓ Caught from browser · {name}")),
                         )
+                    })
+                    .when_some(clipboard_suggestion, |el, (clip_url, clip_name)| {
+                        let url_add = clip_url.clone();
+                        let url_dismiss = clip_url;
+                        el.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .px_2p5()
+                                .py_1()
+                                .rounded_md()
+                                .bg(theme.surface)
+                                .border_1()
+                                .border_color(theme.border)
+                                .text_xs()
+                                .child(
+                                    div()
+                                        .id("clip-sniffer-add")
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_color(theme.accent)
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.add_urls_from_text(&url_add, cx);
+                                            this.dismissed_clipboard_url = Some(url_add.clone());
+                                        }))
+                                        .child(format!("↓ Download {clip_name}")),
+                                )
+                                .child(
+                                    div()
+                                        .id("clip-sniffer-dismiss")
+                                        .px_1()
+                                        .text_color(theme.text_muted)
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.dismissed_clipboard_url =
+                                                Some(url_dismiss.clone());
+                                            cx.notify();
+                                        }))
+                                        .child("×"),
+                                ),
+                        )
                     }),
             )
             .child(
@@ -563,13 +834,33 @@ impl Render for MainView {
                             .gap_3()
                             .text_color(theme.text_muted)
                             .child(format!("{} active", self.snapshot.active_count))
-                            .child(format_speed(self.snapshot.total_speed_bps)),
+                            .child(format_speed(self.snapshot.total_speed_bps))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_end()
+                                    .h(px(14.0))
+                                    .gap(px(1.0))
+                                    .children(sparkline_bars),
+                            ),
                     )
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .gap_2()
+                            .child(
+                                row_button(theme, "focus-mode-btn", "Focus 2M")
+                                    .when(focus_active, |el| {
+                                        el.bg(theme.accent)
+                                            .border_color(theme.accent)
+                                            .text_color(gpui::rgb(0x000000))
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let next = if focus_active { 0 } else { FOCUS_MODE_BPS };
+                                        this.apply_speed_limit(next, cx);
+                                    })),
+                            )
                             .child(
                                 row_button(theme, "speed-pill", SharedString::from(speed_label))
                                     .on_click(cx.listener(|this, _, _, cx| {

@@ -18,8 +18,8 @@ use url::Url;
 
 use crate::config::{Config, PersistedState};
 use crate::core::filename::{
-    deduplicate_path_avoiding, meta_path_for, part_path_for, resolve_filename,
-    sanitize_windows_filename,
+    category_subfolder_for, deduplicate_path_avoiding, meta_path_for, part_path_for,
+    resolve_filename, sanitize_windows_filename,
 };
 use crate::core::model::{
     AddDownloadRequest, DownloadId, DownloadItem, DownloadStatus, EngineSnapshot, PartMeta,
@@ -30,6 +30,7 @@ use crate::io::atomic_fs;
 
 const MULTI_SEGMENT_MIN_BYTES: u64 = 64 * 1024;
 const SNAPSHOT_INTERVAL_MS: u64 = 50; // 20 Hz max UI update rate
+const WRITE_BUF_BYTES: usize = 256 * 1024; // 256 KiB write coalescing buffer
 
 #[derive(Debug, thiserror::Error)]
 pub enum EngineError {
@@ -66,6 +67,8 @@ enum StopReason {
     CancelRemove,
 }
 
+type SegmentCounterList = Arc<Mutex<Vec<(Arc<AtomicU64>, u64)>>>;
+
 struct ActiveControl {
     cancel_tx: watch::Sender<StopReason>,
     live_bytes: Arc<AtomicU64>,
@@ -73,6 +76,7 @@ struct ActiveControl {
     last_sample_at: Instant,
     smoothed_speed: f64,
     resume_after_stop: bool,
+    segment_counters: SegmentCounterList,
 }
 
 struct EngineState {
@@ -81,6 +85,7 @@ struct EngineState {
     max_concurrent: usize,
     segments_per_download: u8,
     download_dir: PathBuf,
+    organize_by_file_type: bool,
     active: HashMap<DownloadId, ActiveControl>,
 }
 
@@ -103,6 +108,9 @@ impl DownloadEngine {
     ) -> Result<Arc<Self>, EngineError> {
         let client = Client::builder()
             .connect_timeout(Duration::from_secs(15))
+            .tcp_nodelay(true)
+            .pool_max_idle_per_host(16)
+            .pool_idle_timeout(Duration::from_secs(60))
             .redirect(reqwest::redirect::Policy::limited(10))
             .build()
             .map_err(EngineError::ClientInit)?;
@@ -116,6 +124,7 @@ impl DownloadEngine {
             max_concurrent: config.max_concurrent_downloads.clamp(1, 6),
             segments_per_download: config.segments_per_download.clamp(1, 8),
             download_dir: config.download_dir.clone(),
+            organize_by_file_type: config.organize_by_file_type,
             active: HashMap::new(),
         };
 
@@ -144,6 +153,12 @@ impl DownloadEngine {
     pub fn set_speed_limit(&self, bytes_per_sec: u64) {
         self.throttle.set_limit_bps(bytes_per_sec);
         self.publish_snapshot();
+    }
+
+    pub fn set_organize_by_file_type(&self, enabled: bool) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.organize_by_file_type = enabled;
+        }
     }
 
     pub fn update_settings(
@@ -179,11 +194,18 @@ impl DownloadEngine {
             let id = DownloadId(guard.next_id);
             guard.next_id = guard.next_id.saturating_add(1);
 
-            let dir = req
+            let base_dir = req
                 .target_dir
                 .clone()
                 .unwrap_or_else(|| guard.download_dir.clone());
             let initial_name = resolve_filename(None, parsed.as_str(), req.filename.as_deref());
+            let dir = if guard.organize_by_file_type
+                && let Some(sub) = category_subfolder_for(&initial_name)
+            {
+                base_dir.join(sub)
+            } else {
+                base_dir
+            };
             let reserved: HashSet<String> = guard
                 .items
                 .iter()
@@ -216,6 +238,7 @@ impl DownloadEngine {
                 user_agent: req.user_agent.filter(|s| !s.trim().is_empty()),
                 cookies: req.cookies.filter(|s| !s.trim().is_empty()),
                 created_at_unix: unix_now(),
+                segment_progress: Vec::new(),
             };
 
             guard.items.insert(0, item);
@@ -273,6 +296,39 @@ impl DownloadEngine {
             self.persist_state();
             self.publish_snapshot();
             self.schedule_queue();
+        }
+    }
+
+    /// Immediately starts a queued, paused, or failed download, bypassing `max_concurrent`.
+    pub fn start_now(self: &Arc<Self>, id: DownloadId) {
+        let mut spawned = None;
+        if let Ok(mut guard) = self.state.lock() {
+            if let Some(ctrl) = guard.active.get_mut(&id) {
+                if *ctrl.cancel_tx.borrow() == StopReason::Pause {
+                    ctrl.resume_after_stop = true;
+                }
+            } else if let Some(idx) = guard.items.iter().position(|i| i.id == id)
+                && matches!(
+                    guard.items[idx].status,
+                    DownloadStatus::Queued | DownloadStatus::Paused | DownloadStatus::Failed { .. }
+                )
+            {
+                guard.items[idx].speed_bps = 0;
+                guard.items[idx].eta_secs = None;
+                spawned = Some(Self::activate_item(&mut guard, idx));
+            }
+        }
+
+        if let Some((item, segments, cancel_rx, live_bytes)) = spawned {
+            self.persist_state();
+            self.publish_snapshot();
+            self.ensure_ticker();
+            let engine = Arc::clone(self);
+            self.runtime.spawn(async move {
+                engine
+                    .run_download_task(item, segments, cancel_rx, live_bytes)
+                    .await;
+            });
         }
     }
 
@@ -370,6 +426,31 @@ impl DownloadEngine {
         }
     }
 
+    fn activate_item(
+        guard: &mut EngineState,
+        idx: usize,
+    ) -> (DownloadItem, u8, watch::Receiver<StopReason>, Arc<AtomicU64>) {
+        let segments = guard.segments_per_download;
+        let id = guard.items[idx].id;
+        let initial_bytes = guard.items[idx].downloaded_bytes;
+        let (cancel_tx, cancel_rx) = watch::channel(StopReason::Running);
+        let live_bytes = Arc::new(AtomicU64::new(initial_bytes));
+        guard.items[idx].status = DownloadStatus::Probing;
+        guard.active.insert(
+            id,
+            ActiveControl {
+                cancel_tx,
+                live_bytes: Arc::clone(&live_bytes),
+                last_sample_bytes: initial_bytes,
+                last_sample_at: Instant::now(),
+                smoothed_speed: 0.0,
+                resume_after_stop: false,
+                segment_counters: Arc::new(Mutex::new(Vec::new())),
+            },
+        );
+        (guard.items[idx].clone(), segments, cancel_rx, live_bytes)
+    }
+
     /// Schedules queued downloads up to `max_concurrent` and ensures the 20 Hz snapshot ticker runs.
     fn schedule_queue(self: &Arc<Self>) {
         let to_start: Vec<(DownloadItem, u8, watch::Receiver<StopReason>, Arc<AtomicU64>)> = {
@@ -377,7 +458,6 @@ impl DownloadEngine {
                 return;
             };
             let max_concurrent = guard.max_concurrent;
-            let segments = guard.segments_per_download;
             let mut started = Vec::new();
 
             // Start oldest queued items first (items are inserted at index 0 for newest-first UI).
@@ -395,23 +475,7 @@ impl DownloadEngine {
                 if guard.active.len() >= max_concurrent {
                     break;
                 }
-                let id = guard.items[idx].id;
-                let initial_bytes = guard.items[idx].downloaded_bytes;
-                let (cancel_tx, cancel_rx) = watch::channel(StopReason::Running);
-                let live_bytes = Arc::new(AtomicU64::new(initial_bytes));
-                guard.items[idx].status = DownloadStatus::Probing;
-                guard.active.insert(
-                    id,
-                    ActiveControl {
-                        cancel_tx,
-                        live_bytes: Arc::clone(&live_bytes),
-                        last_sample_bytes: initial_bytes,
-                        last_sample_at: Instant::now(),
-                        smoothed_speed: 0.0,
-                        resume_after_stop: false,
-                    },
-                );
-                started.push((guard.items[idx].clone(), segments, cancel_rx, live_bytes));
+                started.push(Self::activate_item(&mut guard, idx));
             }
             started
         };
@@ -478,7 +542,7 @@ impl DownloadEngine {
             return false;
         }
         let now = Instant::now();
-        let mut updates: Vec<(DownloadId, u64, u64, Option<u64>)> = Vec::new();
+        let mut updates: Vec<(DownloadId, u64, u64, Vec<f32>)> = Vec::new();
         for (id, ctrl) in &mut guard.active {
             let current = ctrl.live_bytes.load(Ordering::Relaxed);
             let elapsed = now
@@ -495,13 +559,30 @@ impl DownloadEngine {
                 ctrl.last_sample_bytes = current;
                 ctrl.last_sample_at = now;
             }
-            updates.push((*id, current, ctrl.smoothed_speed.max(0.0) as u64, None));
+            let seg_fracs = ctrl
+                .segment_counters
+                .lock()
+                .map(|segs| {
+                    segs.iter()
+                        .map(|(c, len)| {
+                            if *len == 0 {
+                                1.0
+                            } else {
+                                (c.load(Ordering::Relaxed) as f64 / *len as f64).clamp(0.0, 1.0)
+                                    as f32
+                            }
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            updates.push((*id, current, ctrl.smoothed_speed.max(0.0) as u64, seg_fracs));
         }
 
-        for (id, downloaded, speed_bps, _) in updates {
+        for (id, downloaded, speed_bps, seg_fracs) in updates {
             if let Some(item) = guard.items.iter_mut().find(|i| i.id == id) {
                 item.downloaded_bytes = downloaded;
                 item.speed_bps = speed_bps;
+                item.segment_progress = seg_fracs;
                 item.eta_secs = item.total_bytes.and_then(|total| {
                     if speed_bps > 0 && total > downloaded {
                         Some((total - downloaded) / speed_bps)
@@ -777,6 +858,18 @@ impl DownloadEngine {
             .map(|s| Arc::new(AtomicU64::new(s.downloaded)))
             .collect();
 
+        if let Ok(guard) = self.state.lock()
+            && let Some(ctrl) = guard.active.get(&item.id)
+            && let Ok(mut seg_list) = ctrl.segment_counters.lock()
+        {
+            *seg_list = meta
+                .segments
+                .iter()
+                .zip(segment_counters.iter())
+                .map(|(s, c)| (Arc::clone(c), s.total_len()))
+                .collect();
+        }
+
         let (restart_tx, mut restart_rx) = watch::channel(false);
         let validator = meta
             .etag
@@ -825,12 +918,37 @@ impl DownloadEngine {
                 }
 
                 let mut stream = resp.bytes_stream();
+                let mut write_buf = Vec::with_capacity(WRITE_BUF_BYTES);
+                let mut written = seg_counter.load(Ordering::Relaxed);
+                let mut buf_offset = start_offset.saturating_add(written);
+
+                let flush_buf = |buf: &mut Vec<u8>,
+                                 offset: &mut u64,
+                                 written_bytes: &mut u64|
+                 -> Result<(), SegmentErr> {
+                    if buf.is_empty() {
+                        return Ok(());
+                    }
+                    write_all_at(&file, buf, *offset)
+                        .map_err(|e| SegmentErr::Failed(e.to_string()))?;
+                    let n = buf.len() as u64;
+                    *offset = offset.saturating_add(n);
+                    *written_bytes = written_bytes.saturating_add(n);
+                    seg_counter.fetch_add(n, Ordering::Relaxed);
+                    total_live.fetch_add(n, Ordering::Relaxed);
+                    buf.clear();
+                    Ok(())
+                };
+
                 loop {
                     tokio::select! {
                         biased;
                         _ = seg_cancel.changed() => {
                             match *seg_cancel.borrow() {
-                                StopReason::Pause => return Err(SegmentErr::Paused),
+                                StopReason::Pause => {
+                                    flush_buf(&mut write_buf, &mut buf_offset, &mut written)?;
+                                    return Err(SegmentErr::Paused);
+                                }
                                 StopReason::CancelRemove => return Err(SegmentErr::Removed),
                                 StopReason::Running => {}
                             }
@@ -850,28 +968,34 @@ impl DownloadEngine {
                             }
                             throttle.acquire(chunk.len()).await;
                             match *seg_cancel.borrow() {
-                                StopReason::Pause => return Err(SegmentErr::Paused),
+                                StopReason::Pause => {
+                                    flush_buf(&mut write_buf, &mut buf_offset, &mut written)?;
+                                    return Err(SegmentErr::Paused);
+                                }
                                 StopReason::CancelRemove => return Err(SegmentErr::Removed),
                                 StopReason::Running => {}
                             }
 
-                            let prev = seg_counter.load(Ordering::Relaxed);
-                            let remaining_in_seg = expected_len.saturating_sub(prev) as usize;
-                            let to_write = chunk.len().min(remaining_in_seg);
-                            if to_write > 0 {
-                                let offset = start_offset.saturating_add(prev);
-                                write_all_at(&file, &chunk[..to_write], offset)
-                                    .map_err(|e| SegmentErr::Failed(e.to_string()))?;
-                                seg_counter.fetch_add(to_write as u64, Ordering::Relaxed);
-                                total_live.fetch_add(to_write as u64, Ordering::Relaxed);
+                            let remaining_in_seg = expected_len
+                                .saturating_sub(written.saturating_add(write_buf.len() as u64))
+                                as usize;
+                            let to_copy = chunk.len().min(remaining_in_seg);
+                            if to_copy > 0 {
+                                write_buf.extend_from_slice(&chunk[..to_copy]);
                             }
-                            if seg_counter.load(Ordering::Relaxed) >= expected_len {
+                            if write_buf.len() >= WRITE_BUF_BYTES
+                                || written.saturating_add(write_buf.len() as u64) >= expected_len
+                            {
+                                flush_buf(&mut write_buf, &mut buf_offset, &mut written)?;
+                            }
+                            if written >= expected_len {
                                 break;
                             }
                         }
                     }
                 }
 
+                flush_buf(&mut write_buf, &mut buf_offset, &mut written)?;
                 if seg_counter.load(Ordering::Relaxed) < expected_len {
                     return Err(SegmentErr::Failed("unexpected EOF in segment".to_string()));
                 }
@@ -879,8 +1003,10 @@ impl DownloadEngine {
             });
         }
 
-        // Periodically flush `.leanget.meta` while segments are running.
+        // Periodically flush `.leanget.meta` while segments are running (skip immediate t=0 tick).
         let mut meta_interval = tokio::time::interval(Duration::from_secs(1));
+        meta_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        meta_interval.tick().await;
         let mut first_error: Option<SegmentErr> = None;
         let mut restart_resp: Option<Response> = None;
 
@@ -963,13 +1089,28 @@ impl DownloadEngine {
         let mut offset = 0u64;
         let mut stream = resp.bytes_stream();
         let mut cancel_watch = cancel_rx.clone();
+        let mut write_buf = Vec::with_capacity(WRITE_BUF_BYTES);
+
+        let flush_buf = |buf: &mut Vec<u8>, off: &mut u64| -> Result<(), TaskAbort> {
+            if buf.is_empty() {
+                return Ok(());
+            }
+            write_all_at(&file, buf, *off).map_err(|e| TaskAbort::Failed(e.to_string()))?;
+            *off = off.saturating_add(buf.len() as u64);
+            live_bytes.store(*off, Ordering::Relaxed);
+            buf.clear();
+            Ok(())
+        };
 
         loop {
             tokio::select! {
                 biased;
                 _ = cancel_watch.changed() => {
                     match *cancel_watch.borrow() {
-                        StopReason::Pause => return Err(TaskAbort::Paused),
+                        StopReason::Pause => {
+                            flush_buf(&mut write_buf, &mut offset)?;
+                            return Err(TaskAbort::Paused);
+                        }
                         StopReason::CancelRemove => {
                             drop(file);
                             let _ = fs::remove_file(&item.part_path);
@@ -988,7 +1129,10 @@ impl DownloadEngine {
                     }
                     self.throttle.acquire(chunk.len()).await;
                     match *cancel_watch.borrow() {
-                        StopReason::Pause => return Err(TaskAbort::Paused),
+                        StopReason::Pause => {
+                            flush_buf(&mut write_buf, &mut offset)?;
+                            return Err(TaskAbort::Paused);
+                        }
                         StopReason::CancelRemove => {
                             drop(file);
                             let _ = fs::remove_file(&item.part_path);
@@ -996,14 +1140,15 @@ impl DownloadEngine {
                         }
                         StopReason::Running => {}
                     }
-                    write_all_at(&file, &chunk, offset)
-                        .map_err(|e| TaskAbort::Failed(e.to_string()))?;
-                    offset = offset.saturating_add(chunk.len() as u64);
-                    live_bytes.store(offset, Ordering::Relaxed);
+                    write_buf.extend_from_slice(&chunk);
+                    if write_buf.len() >= WRITE_BUF_BYTES {
+                        flush_buf(&mut write_buf, &mut offset)?;
+                    }
                 }
             }
         }
 
+        flush_buf(&mut write_buf, &mut offset)?;
         item.downloaded_bytes = offset;
         Ok(())
     }
@@ -1792,6 +1937,82 @@ mod tests {
 
         engine.cancel_remove(id1, false);
         engine.cancel_remove(id2, false);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn start_now_bypasses_max_concurrent_limit() {
+        let dir = std::env::temp_dir().join(format!("leanget_eng_startnow_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+
+        let payload = vec![0x5Au8; 64 * 1024];
+        let (url, server) = spawn_mock_server(MockServerConfig {
+            body: Arc::new(Mutex::new(payload)),
+            etag: Arc::new(Mutex::new("\"v1\"".to_string())),
+            accept_ranges: true,
+            chunk_delay: Duration::from_millis(60),
+            range_requests: Arc::new(AtomicUsize::new(0)),
+        })
+        .await;
+
+        let mut cfg = test_config(&dir);
+        cfg.max_concurrent_downloads = 1;
+        let engine = DownloadEngine::new(
+            tokio::runtime::Handle::current(),
+            &cfg,
+            PersistedState::default(),
+            dir.join("state.toml"),
+        )
+        .expect("engine");
+        let mut rx = engine.subscribe();
+
+        let id1 = engine
+            .add_download(AddDownloadRequest {
+                url: url.clone(),
+                filename: Some("first.bin".to_string()),
+                ..Default::default()
+            })
+            .expect("add 1");
+        let id2 = engine
+            .add_download(AddDownloadRequest {
+                url,
+                filename: Some("second.bin".to_string()),
+                ..Default::default()
+            })
+            .expect("add 2");
+
+        let _ = wait_for_status(&mut rx, id1, |s| {
+            matches!(s, DownloadStatus::Probing | DownloadStatus::Downloading)
+        })
+        .await;
+        let snap_before = engine.snapshot();
+        let item2_before = snap_before
+            .items
+            .iter()
+            .find(|i| i.id == id2)
+            .expect("item 2");
+        assert!(matches!(item2_before.status, DownloadStatus::Queued));
+        assert_eq!(snap_before.active_count, 1);
+
+        engine.start_now(id2);
+
+        let _ = wait_for_status(&mut rx, id2, |s| {
+            matches!(
+                s,
+                DownloadStatus::Probing | DownloadStatus::Downloading | DownloadStatus::Completed
+            )
+        })
+        .await;
+        let snap_after = engine.snapshot();
+        assert!(snap_after.active_count >= 2 || matches!(
+            snap_after.items.iter().find(|i| i.id == id2).expect("item 2").status,
+            DownloadStatus::Downloading | DownloadStatus::Completed
+        ));
+
+        engine.cancel_remove(id1, false);
+        engine.cancel_remove(id2, false);
+        server.abort();
         let _ = fs::remove_dir_all(&dir);
     }
 }

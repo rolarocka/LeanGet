@@ -146,6 +146,16 @@ fn main() {
                 shared_tray.engine.pause_all();
             }
         }
+        TrayEvent::ToggleFocusMode => {
+            const FOCUS_BPS: u64 = 2 * 1024 * 1024;
+            let next = if shared_tray.engine.snapshot().speed_limit_bps == FOCUS_BPS {
+                0
+            } else {
+                FOCUS_BPS
+            };
+            shared_tray.update_config(|c| c.global_speed_limit_bps = next);
+            shared_tray.engine.set_speed_limit(next);
+        }
         TrayEvent::Quit => shared_tray.request_mode(AppMode::Quit),
     })
     .ok()
@@ -207,6 +217,7 @@ fn main() {
         runtime.spawn(async move {
             let mut last_tip_update = std::time::Instant::now() - Duration::from_secs(2);
             let mut prev_inhibit = false;
+            let mut prev_focus = false;
             let mut seen_completed: HashSet<DownloadId> = rx
                 .borrow()
                 .items
@@ -218,13 +229,21 @@ fn main() {
             loop {
                 let snap = rx.borrow().clone();
                 let inhibit = snap.active_count > 0;
+                let focus_mode = snap.speed_limit_bps == 2 * 1024 * 1024;
                 if let Some(ref t) = tray_monitor {
                     if inhibit != prev_inhibit
+                        || focus_mode != prev_focus
                         || snap.active_count == 0
                         || last_tip_update.elapsed() >= Duration::from_secs(1)
                     {
-                        t.update_status(&format_tray_tooltip(&snap), snap.all_paused, inhibit);
+                        t.update_status(
+                            &format_tray_tooltip(&snap),
+                            snap.all_paused,
+                            inhibit,
+                            focus_mode,
+                        );
                         prev_inhibit = inhibit;
+                        prev_focus = focus_mode;
                         last_tip_update = std::time::Instant::now();
                     }
                     let notify_enabled = shared_monitor.config_snapshot().notify_on_complete;

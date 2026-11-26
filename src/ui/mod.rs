@@ -177,6 +177,30 @@ pub fn extract_http_urls(text: &str) -> Vec<String> {
     urls
 }
 
+/// Detects a single direct downloadable file URL (e.g., `.zip`, `.iso`, `.exe`, `.7z`) for the
+/// subtle clipboard-sniffer chip without popping up intrusive dialogs.
+pub fn detect_direct_download_url(text: &str) -> Option<(String, String)> {
+    const EXTENSIONS: [&str; 18] = [
+        "zip", "7z", "rar", "tar", "gz", "xz", "zst", "exe", "msi", "msix", "iso", "img", "pdf",
+        "mp4", "mkv", "dmg", "deb", "appimage",
+    ];
+    let trimmed = text.trim();
+    if trimmed.contains(char::is_whitespace) {
+        return None;
+    }
+    let parsed = Url::parse(trimmed).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
+    let last_seg = parsed.path_segments()?.rfind(|s| !s.is_empty())?;
+    let (_, ext) = last_seg.rsplit_once('.')?;
+    if EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str()) {
+        Some((parsed.to_string(), last_seg.to_string()))
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -217,5 +241,18 @@ mod tests {
             format_tray_tooltip(&active),
             "LeanGet · 2 active · 14.0 MB/s · 64%"
         );
+    }
+
+    #[test]
+    fn detects_direct_download_urls_only() {
+        assert_eq!(
+            detect_direct_download_url("https://example.com/releases/app-1.2.zip"),
+            Some((
+                "https://example.com/releases/app-1.2.zip".to_string(),
+                "app-1.2.zip".to_string()
+            ))
+        );
+        assert_eq!(detect_direct_download_url("https://example.com/blog/post"), None);
+        assert_eq!(detect_direct_download_url("not a url"), None);
     }
 }

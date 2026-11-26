@@ -225,6 +225,21 @@ fn path_or_part_exists(target: &Path) -> bool {
     target.exists() || part_path_for(target).exists()
 }
 
+/// Maps common file extensions to clean category subfolders for optional auto-sorting.
+pub fn category_subfolder_for(filename: &str) -> Option<&'static str> {
+    let (_, ext) = filename.rsplit_once('.')?;
+    match ext.to_ascii_lowercase().as_str() {
+        "exe" | "msi" | "msix" | "appx" => Some("Installers"),
+        "zip" | "7z" | "rar" | "tar" | "gz" | "xz" | "zst" => Some("Archives"),
+        "iso" | "img" | "vhd" | "vhdx" => Some("ISOs"),
+        "pdf" | "docx" | "xlsx" | "pptx" | "txt" | "md" | "csv" => Some("Documents"),
+        "mp4" | "mkv" | "webm" | "mp3" | "flac" | "wav" | "png" | "jpg" | "jpeg" | "webp" => {
+            Some("Media")
+        }
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -291,5 +306,15 @@ mod tests {
         assert_eq!(third, dir.join("test (2).zip"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn categorizes_common_file_extensions() {
+        assert_eq!(category_subfolder_for("setup.exe"), Some("Installers"));
+        assert_eq!(category_subfolder_for("archive.tar.gz"), Some("Archives"));
+        assert_eq!(category_subfolder_for("ubuntu.ISO"), Some("ISOs"));
+        assert_eq!(category_subfolder_for("manual.pdf"), Some("Documents"));
+        assert_eq!(category_subfolder_for("clip.mp4"), Some("Media"));
+        assert_eq!(category_subfolder_for("data.bin"), None);
     }
 }

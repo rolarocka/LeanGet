@@ -71,6 +71,7 @@ pub struct Config {
     pub on_browser_download: BrowserDownloadBehavior,
     pub notify_on_complete: bool,
     pub auto_clear_completed_on_exit: bool,
+    pub organize_by_file_type: bool,
 }
 
 impl Default for Config {
@@ -90,6 +91,7 @@ impl Default for Config {
             on_browser_download: BrowserDownloadBehavior::StayInTray,
             notify_on_complete: true,
             auto_clear_completed_on_exit: false,
+            organize_by_file_type: false,
         }
     }
 }
@@ -129,7 +131,7 @@ impl Config {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PersistedState {
     pub items: Vec<DownloadItem>,
@@ -280,6 +282,7 @@ mod tests {
                 user_agent: None,
                 cookies: None,
                 created_at_unix: 1,
+                segment_progress: Vec::new(),
             }],
         };
         state.save_to(&path).expect("save state");

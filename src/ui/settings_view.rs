@@ -404,6 +404,20 @@ impl SettingsView {
                                                 this.shared.update_config(|c| c.auto_clear_completed_on_exit = next);
                                                 cx.notify();
                                             })),
+                                        )
+                                        .child(
+                                            action_chip(
+                                                theme,
+                                                "toggle-organize-type",
+                                                "Organize by file type",
+                                                cfg.organize_by_file_type,
+                                            )
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                let next = !this.shared.config_snapshot().organize_by_file_type;
+                                                this.shared.update_config(|c| c.organize_by_file_type = next);
+                                                this.shared.engine.set_organize_by_file_type(next);
+                                                cx.notify();
+                                            })),
                                         ),
                                 )
                                 .child(
