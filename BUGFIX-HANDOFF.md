@@ -37,6 +37,7 @@ cargo test                                                   PASS (145 lib + 5 h
 cargo build --release                                        PASS
 .\target\release\leanget.exe --smoke-exit-ms 1200            PASS (process exits)
 node --check extension\background.js|content.js|popup.js     PASS
+node extension\batch.test.js                                 PASS (200 items -> 3 messages <= 256 KiB)
 git diff --check                                             PASS
 leanget-host.exe ping over the real pipe (new DACL)          PASS ({"ok":true,"error":null})
 ```
@@ -103,7 +104,9 @@ countdown. `PowerCountdown::remaining_secs` is unit-tested.
   `pausing_a_single_stream_keeps_received_progress_visible`.
 - **Batch Grabber size cap:** the extension splits `add_batch` into sequential native messages
   under a 160 KiB budget (host and pipe cap at 256 KiB), instead of failing a whole grab whose
-  repeated cookie headers exceeded the limit.
+  repeated cookie headers exceeded the limit. The splitter lives in `extension/batch.js`; the
+  Node test `extension/batch.test.js` proves 200 items with 2 KiB cookies become 3 messages that
+  each stay under 256 KiB.
 - **Config/state read failures:** sharing/lock/permission errors are retried for ~5 s before the
   file is preserved as `.corrupt`; structural failures (directory at the path) skip the retry.
   Test: `read_error_classification_retries_only_transient_errors`.

@@ -1,3 +1,5 @@
+importScripts("batch.js");
+
 const NATIVE_HOST_NAME = "dev.rolarocka.leanget";
 const CONTEXT_MENU_ID = "leanget-download-link";
 const CLEAR_BADGE_ALARM = "leanget-clear-badge";
@@ -6,11 +8,6 @@ const CLEAR_BADGE_DELAY_MINUTES = 0.5;
 // Must exceed the native host's own pipe timeout (15 s) so the host reports its error first.
 const NATIVE_TIMEOUT_MS = 20000;
 const PING_TIMEOUT_MS = 10000;
-// Native messages and the LeanGet pipe both cap at 256 KiB. Cookie headers repeat per item, so
-// split large grabs into sequential add_batch messages well below that cap.
-const MAX_BATCH_ITEMS = 200;
-const BATCH_BUDGET_BYTES = 160 * 1024;
-const messageEncoder = new TextEncoder();
 
 const DEFAULT_SETTINGS = {
   enabled: true,
@@ -43,25 +40,6 @@ async function getSettings() {
 function isHttpUrl(rawUrl) {
   if (!rawUrl || typeof rawUrl !== "string") return false;
   return rawUrl.startsWith("http://") || rawUrl.startsWith("https://");
-}
-
-// Splits items so each serialized add_batch message stays under the native/pipe size cap.
-function splitBatchBySize(items, budgetBytes) {
-  const batches = [];
-  let batch = [];
-  let batchBytes = 0;
-  for (const item of items) {
-    const itemBytes = messageEncoder.encode(JSON.stringify(item)).length + 1;
-    if (batch.length > 0 && batchBytes + itemBytes > budgetBytes) {
-      batches.push(batch);
-      batch = [];
-      batchBytes = 0;
-    }
-    batch.push(item);
-    batchBytes += itemBytes;
-  }
-  if (batch.length > 0) batches.push(batch);
-  return batches;
 }
 
 // Finds the cookie store a download/click belongs to (incognito and container windows have
@@ -295,7 +273,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   if (message && message.type === "add_batch") {
     (async () => {
       const rawItems = Array.isArray(message.items)
-        ? message.items.slice(0, MAX_BATCH_ITEMS)
+        ? message.items.slice(0, LeanGetBatch.MAX_BATCH_ITEMS)
         : [];
       const payloadItems = [];
       for (const entry of rawItems) {
@@ -318,7 +296,10 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       }
       let accepted = 0;
       let firstError = null;
-      for (const items of splitBatchBySize(payloadItems, BATCH_BUDGET_BYTES)) {
+      for (const items of LeanGetBatch.splitBatchBySize(
+        payloadItems,
+        LeanGetBatch.BATCH_BUDGET_BYTES
+      )) {
         const resp = await sendNative({ cmd: "add_batch", items });
         if (resp && resp.ok === true) {
           accepted += items.length;
