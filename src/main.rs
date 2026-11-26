@@ -24,11 +24,13 @@ use leanget::io::ipc::{
 };
 use leanget::io::win32_shell;
 use leanget::io::win32_tray::{TrayController, TrayEvent};
-use leanget::io::win32_window::{shutdown_system, sleep_system};
+use leanget::io::win32_window::{
+    clamp_to_nearest_monitor, get_window_rect, set_window_bounds, shutdown_system, sleep_system,
+};
 use leanget::ui::main_view::{MainView, bind_main_keys};
 use leanget::ui::mini_view::{MINI_HEIGHT_PX, MINI_WIDTH_PX, MiniView};
 use leanget::ui::text_input::bind_text_input_keys;
-use leanget::ui::{AppMode, SharedAppContext, format_tray_tooltip};
+use leanget::ui::{AppMode, SharedAppContext, format_tray_tooltip, hwnd_from_window};
 
 struct CliArgs {
     smoke_exit_ms: Option<u64>,
@@ -521,7 +523,18 @@ fn main() -> ExitCode {
                     let shared_view = Arc::clone(&shared_ui);
                     if cx
                         .open_window(options, |window, cx| {
-                            cx.new(|cx| MainView::new(shared_view, window, cx))
+                            let view = cx.new(|cx| MainView::new(shared_view, window, cx));
+                            // A 760x520 window at 200% DPI is taller than a 1080p work area;
+                            // clamp before the first paint so the footer stays reachable.
+                            if let Some(hwnd) = hwnd_from_window(window)
+                                && let Some(rect) = get_window_rect(hwnd)
+                            {
+                                let clamped = clamp_to_nearest_monitor(rect);
+                                if clamped != rect {
+                                    set_window_bounds(hwnd, clamped);
+                                }
+                            }
+                            view
                         })
                         .is_err()
                     {

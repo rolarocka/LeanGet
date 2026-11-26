@@ -21,6 +21,10 @@ pub struct ThemeTokens {
     pub text_muted: Hsla,
     pub accent: Hsla,
     pub accent_hover: Hsla,
+    /// Accent step that stays readable as small text on `bg`/`surface` (WCAG AA).
+    pub accent_text: Hsla,
+    /// Border for interactive controls (inputs/chips); stronger than the decorative hairline.
+    pub control_border: Hsla,
     /// Text/icon colour that stays readable on a solid `accent` or `accent_hover` fill.
     pub on_accent: Hsla,
     pub success: Hsla,
@@ -113,7 +117,7 @@ fn neutrals(is_dark: bool, contrast: ContrastMode) -> Neutrals {
         (true, ContrastMode::Default) => Neutrals {
             border: 0x26262c,
             text_primary: 0xf5f5f7,
-            text_muted: 0x8e8e98,
+            text_muted: 0x9aa3b2,
             progress_track: 0x1f242c,
         },
         (true, ContrastMode::Strong) => Neutrals {
@@ -125,7 +129,7 @@ fn neutrals(is_dark: bool, contrast: ContrastMode) -> Neutrals {
         (false, ContrastMode::Default) => Neutrals {
             border: 0xd4d4d8,
             text_primary: 0x0f172a,
-            text_muted: 0x64748b,
+            text_muted: 0x5b6574,
             progress_track: 0xe2e8f0,
         },
         (false, ContrastMode::Strong) => Neutrals {
@@ -135,6 +139,27 @@ fn neutrals(is_dark: bool, contrast: ContrastMode) -> Neutrals {
             progress_track: 0xc3cdda,
         },
     }
+}
+
+/// Nudges `fg` towards white (dark themes) or black (light themes) until it reaches `min` contrast
+/// against every colour in `bgs`. Custom backgrounds can otherwise make fixed text tokens fail AA.
+fn ensure_contrast_hex(mut fg: u32, bgs: &[u32], min: f64, toward_white: bool) -> u32 {
+    let worst = |color: u32| {
+        bgs.iter()
+            .map(|&bg| hex_contrast(color, bg))
+            .fold(f64::INFINITY, f64::min)
+    };
+    for _ in 0..60 {
+        if worst(fg) >= min {
+            break;
+        }
+        let next = shift_hex(fg, toward_white, 0.06);
+        if next == fg {
+            break;
+        }
+        fg = next;
+    }
+    fg
 }
 
 impl ThemeTokens {
@@ -211,6 +236,16 @@ impl ThemeTokens {
             None => (0xffffff, 0xf8fafc, 0xf1f5f9, 0xe2e8f0),
         };
 
+        // Custom backgrounds bypass the fixed neutral table, so re-derive the tokens whose
+        // contrast would otherwise silently drop below the baseline (e.g. #151515).
+        let canvas = [bg_hex, surface_hex, surface_alt_hex];
+        let text_primary_hex = ensure_contrast_hex(n.text_primary, &canvas, 4.5, is_dark);
+        let text_muted_hex = ensure_contrast_hex(n.text_muted, &canvas, 4.5, is_dark);
+        let progress_track_hex = ensure_contrast_hex(n.progress_track, &[surface_hex], 1.2, is_dark);
+        let control_border_hex =
+            ensure_contrast_hex(n.border, &[surface_hex, surface_alt_hex], 2.0, is_dark);
+        let accent_text_hex = ensure_contrast_hex(accent_hex, &canvas, 4.5, is_dark);
+
         Self {
             is_dark,
             bg: rgb(bg_hex).into(),
@@ -218,15 +253,17 @@ impl ThemeTokens {
             surface_alt: rgb(surface_alt_hex).into(),
             surface_hover: rgb(surface_hover_hex).into(),
             border: rgb(n.border).into(),
-            text_primary: rgb(n.text_primary).into(),
-            text_muted: rgb(n.text_muted).into(),
+            text_primary: rgb(text_primary_hex).into(),
+            text_muted: rgb(text_muted_hex).into(),
             accent: rgb(accent_hex).into(),
             accent_hover: rgb(hover_hex).into(),
+            accent_text: rgb(accent_text_hex).into(),
+            control_border: rgb(control_border_hex).into(),
             on_accent: rgb(on_accent_hex(accent_hex)).into(),
-            success: rgb(if is_dark { 0x34d399 } else { 0x059669 }).into(),
-            warning: rgb(if is_dark { 0xfbbf24 } else { 0xd97706 }).into(),
-            danger: rgb(if is_dark { 0xf87171 } else { 0xdc2626 }).into(),
-            progress_track: rgb(n.progress_track).into(),
+            success: rgb(if is_dark { 0x34d399 } else { 0x1a7f37 }).into(),
+            warning: rgb(if is_dark { 0xfbbf24 } else { 0x8a5a00 }).into(),
+            danger: rgb(if is_dark { 0xf87171 } else { 0xcf222e }).into(),
+            progress_track: rgb(progress_track_hex).into(),
             selection_bg,
         }
     }
@@ -410,9 +447,73 @@ mod tests {
         let dark = ThemeTokens::resolve_for(true, AccentColor::Sky, ContrastMode::Default);
         assert_eq!(dark.accent, Hsla::from(rgb(0x38bdf8)));
         assert_eq!(dark.border, Hsla::from(rgb(0x26262c)));
-        assert_eq!(dark.text_muted, Hsla::from(rgb(0x8e8e98)));
+        assert_eq!(dark.text_muted, Hsla::from(rgb(0x9aa3b2)));
         let light = ThemeTokens::resolve_for(false, AccentColor::Sky, ContrastMode::Default);
         assert_eq!(light.accent, Hsla::from(rgb(0x0284c7)));
         assert_eq!(light.on_accent, Hsla::from(rgb(0x000000)));
+    }
+
+    #[test]
+    fn text_tokens_meet_aa_on_every_surface() {
+        for is_dark in [false, true] {
+            for contrast in CONTRASTS {
+                for accent in ACCENTS {
+                    let t = ThemeTokens::resolve_for(is_dark, accent, contrast);
+                    let label = format!("{accent:?} dark={is_dark} {contrast:?}");
+                    for (name, fg) in [
+                        ("primary", t.text_primary),
+                        ("muted", t.text_muted),
+                        ("accent_text", t.accent_text),
+                    ] {
+                        for (surface, bg) in [
+                            ("bg", t.bg),
+                            ("surface", t.surface),
+                            ("surface_alt", t.surface_alt),
+                        ] {
+                            assert!(
+                                ratio(fg, bg) >= 4.5,
+                                "{name} on {surface}: {:.2} ({label})",
+                                ratio(fg, bg)
+                            );
+                        }
+                    }
+                    assert!(
+                        ratio(t.control_border, t.surface) >= 2.0,
+                        "control border on surface: {:.2} ({label})",
+                        ratio(t.control_border, t.surface)
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn custom_backgrounds_keep_text_and_progress_visible() {
+        for bg in ["#151515", "#0B0B14", "#0F172A", "#1B1B1F", "#F6F7F9", "#FFFFFF"] {
+            for is_dark_mode in [true, false] {
+                let t = ThemeTokens::resolve_with_custom(
+                    if is_dark_mode { ThemeMode::OledDark } else { ThemeMode::Light },
+                    AccentColor::Sky,
+                    ContrastMode::Default,
+                    None,
+                    Some(bg),
+                );
+                assert!(
+                    ratio(t.text_muted, t.surface_alt) >= 4.5,
+                    "muted on alt for {bg}: {:.2}",
+                    ratio(t.text_muted, t.surface_alt)
+                );
+                assert!(
+                    ratio(t.progress_track, t.surface) >= 1.18,
+                    "track on surface for {bg}: {:.2}",
+                    ratio(t.progress_track, t.surface)
+                );
+                assert!(
+                    ratio(t.control_border, t.surface_alt) >= 2.0,
+                    "control border on alt for {bg}: {:.2}",
+                    ratio(t.control_border, t.surface_alt)
+                );
+            }
+        }
     }
 }

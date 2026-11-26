@@ -3,7 +3,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use gpui::{Context, Entity, SharedString, Window, div, prelude::*, px};
+use gpui::{Context, Entity, SharedString, Window, actions, div, prelude::*, px};
+
+actions!(leanget_settings, [SettingsBack]);
+
+/// Shared Back callback for the panel's button and the Escape action.
+type BackHandler = std::rc::Rc<dyn Fn(&mut Window, &mut gpui::App)>;
 
 use crate::config::{
     AccentColor, BrowserDownloadBehavior, CloseBehavior, ContrastMode, MiniBackdrop, SiteRule,
@@ -21,6 +26,7 @@ const REGISTRATION_STATUS_TTL: Duration = Duration::from_secs(2);
 
 pub struct SettingsView {
     shared: Arc<SharedAppContext>,
+    focus_handle: gpui::FocusHandle,
     ext_id_input: Entity<TextInput>,
     custom_accent_input: Entity<TextInput>,
     custom_bg_input: Entity<TextInput>,
@@ -73,7 +79,7 @@ impl SettingsView {
         let weak_accent = cx.entity().downgrade();
         let initial_accent_hex = cfg.custom_accent_hex.clone().unwrap_or_default();
         let custom_accent_input = cx.new(|cx| {
-            let mut input = TextInput::new(cx, "#RRGGBB (e.g. #00E5FF)", theme);
+            let mut input = TextInput::new(cx, "#RRGGBB", theme);
             if !initial_accent_hex.is_empty() {
                 input.set_text(initial_accent_hex, cx);
             }
@@ -86,7 +92,7 @@ impl SettingsView {
         let weak_bg = cx.entity().downgrade();
         let initial_bg_hex = cfg.custom_bg_hex.clone().unwrap_or_default();
         let custom_bg_input = cx.new(|cx| {
-            let mut input = TextInput::new(cx, "#RRGGBB (e.g. #0F172A)", theme);
+            let mut input = TextInput::new(cx, "#RRGGBB", theme);
             if !initial_bg_hex.is_empty() {
                 input.set_text(initial_bg_hex, cx);
             }
@@ -99,7 +105,7 @@ impl SettingsView {
         let weak_proxy = cx.entity().downgrade();
         let initial_proxy = cfg.proxy_url.clone().unwrap_or_default();
         let proxy_input = cx.new(|cx| {
-            let mut input = TextInput::new(cx, "http://127.0.0.1:8080 (empty = direct)", theme);
+            let mut input = TextInput::new(cx, "Proxy URL (optional)", theme);
             if !initial_proxy.is_empty() {
                 input.set_text(initial_proxy, cx);
             }
@@ -109,10 +115,10 @@ impl SettingsView {
             input
         });
 
-        let rule_domain_input = cx.new(|cx| TextInput::new(cx, "Domain (e.g. github.com)", theme));
+        let rule_domain_input = cx.new(|cx| TextInput::new(cx, "Domain", theme));
         let rule_subfolder_input =
             cx.new(|cx| TextInput::new(cx, "Subfolder (optional)", theme));
-        let rule_conns_input = cx.new(|cx| TextInput::new(cx, "Max segs (1-8)", theme));
+        let rule_conns_input = cx.new(|cx| TextInput::new(cx, "Max 1-8", theme));
 
         let start_h = cfg.schedule.start_hour.to_string();
         let end_h = cfg.schedule.end_hour.to_string();
@@ -137,6 +143,7 @@ impl SettingsView {
 
         Self {
             shared,
+            focus_handle: cx.focus_handle(),
             ext_id_input,
             custom_accent_input,
             custom_bg_input,
@@ -158,8 +165,12 @@ impl SettingsView {
         }
     }
 
-    pub fn sync_theme(&mut self, theme: ThemeTokens, cx: &mut Context<Self>) {
-        self.ext_id_input.update(cx, |input, cx| input.set_theme(theme, cx));
+    /// Focus target for the panel root, used to open Settings from the main view.
+    pub fn panel_focus(&self) -> gpui::FocusHandle {
+        self.focus_handle.clone()
+    }
+
+    pub fn sync_theme(&mut self, theme: ThemeTokens, cx: &mut Context<Self>) {        self.ext_id_input.update(cx, |input, cx| input.set_theme(theme, cx));
         self.custom_accent_input
             .update(cx, |input, cx| input.set_theme(theme, cx));
         self.custom_bg_input
@@ -456,6 +467,7 @@ impl SettingsView {
             .registration_cache
             .get_or_refresh(Instant::now(), || native_host_reg::registration_status(&host_exe));
         let save_error = SharedAppContext::last_config_error();
+        let on_back: BackHandler = std::rc::Rc::new(on_back);
 
         let speed_presets: [(&str, u64); 4] = [
             ("Unlimited", 0),
@@ -470,6 +482,15 @@ impl SettingsView {
             .size_full()
             .bg(theme.bg)
             .text_color(theme.text_primary)
+            .key_context("LeanGetSettings")
+            .track_focus(&self.focus_handle)
+            .tab_stop(true)
+            .on_action({
+                let on_back = std::rc::Rc::clone(&on_back);
+                move |_: &SettingsBack, window: &mut Window, cx: &mut gpui::App| {
+                    on_back(window, cx);
+                }
+            })
             .p_4()
             .gap_3()
             .child(
@@ -500,8 +521,8 @@ impl SettingsView {
                                         .bg(theme.surface)
                                         .border_1()
                                         .border_color(theme.accent)
-                                        .text_xs()
-                                        .text_color(theme.accent)
+                                        .text_size(px(13.0))
+                                        .text_color(theme.accent_text)
                                         .child("Portable Mode"),
                                 )
                             }),
@@ -511,14 +532,18 @@ impl SettingsView {
                             .id("settings-back")
                             .px_3()
                             .py_1()
-                            .rounded_md()
+                            .rounded_sm()
                             .bg(theme.surface_alt)
                             .border_1()
-                            .border_color(theme.border)
-                            .text_xs()
+                            .border_color(theme.control_border)
+                            .text_size(px(13.0))
                             .cursor_pointer()
                             .hover(|s| s.bg(theme.surface_hover))
-                            .on_click(cx.listener(move |_, _, window, cx| on_back(window, cx)))
+                            .active(|s| s.bg(theme.surface_hover).border_color(theme.accent))
+                            .on_click({
+                                let on_back = std::rc::Rc::clone(&on_back);
+                                cx.listener(move |_, _, window, cx| on_back(window, cx))
+                            })
                             .child("Back"),
                     ),
             )
@@ -534,7 +559,7 @@ impl SettingsView {
                     .when_some(save_error, |el, err| {
                         el.child(
                             div()
-                                .text_xs()
+                                .text_size(px(13.0))
                                 .text_color(theme.danger)
                                 .child(format!("Could not save settings: {err}")),
                         )
@@ -550,7 +575,7 @@ impl SettingsView {
                                     div()
                                         .flex_1()
                                         .min_w_0()
-                                        .text_xs()
+                                        .text_size(px(13.0))
                                         .text_color(theme.text_muted)
                                         .truncate()
                                         .child(cfg.download_dir.to_string_lossy().into_owned()),
@@ -728,7 +753,7 @@ impl SettingsView {
                                                 theme,
                                                 SharedString::from(format!("theme-{label}")),
                                                 label,
-                                                cfg.theme == mode && cfg.custom_bg_hex.is_none(),
+                                                cfg.theme == mode,
                                             )
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.custom_bg_input.update(cx, |input, cx| {
@@ -784,7 +809,7 @@ impl SettingsView {
                                             div()
                                                 .w(px(58.0))
                                                 .pl_1()
-                                                .text_xs()
+                                                .text_size(px(13.0))
                                                 .text_color(theme.text_muted)
                                                 .child(
                                                     cfg.custom_accent_hex
@@ -839,6 +864,10 @@ impl SettingsView {
                                                     this.apply_appearance(cx);
                                                 })),
                                             )
+                                        })
+                                        // Reserve the Reset slot so both hex rows align.
+                                        .when(cfg.custom_accent_hex.is_none(), |el| {
+                                            el.child(div().w(px(48.0)))
                                         }),
                                 ))
                                 .child(appearance_row(
@@ -882,12 +911,15 @@ impl SettingsView {
                                                         this.apply_appearance(cx);
                                                     })),
                                             )
+                                        })
+                                        .when(cfg.custom_bg_hex.is_none(), |el| {
+                                            el.child(div().w(px(48.0)))
                                         }),
                                 ))
                                 .when_some(self.appearance_hex_error.clone(), |el, err| {
                                     el.child(
                                         div()
-                                            .text_xs()
+                                            .text_size(px(13.0))
                                             .text_color(theme.danger)
                                             .child(err),
                                     )
@@ -1008,7 +1040,7 @@ impl SettingsView {
                                 .when_some(self.proxy_error.clone(), |el, err| {
                                     el.child(
                                         div()
-                                            .text_xs()
+                                            .text_size(px(13.0))
                                             .text_color(theme.danger)
                                             .child(err),
                                     )
@@ -1181,7 +1213,7 @@ impl SettingsView {
                                         .gap_2()
                                         .child(
                                             div()
-                                                .text_xs()
+                                                .text_size(px(13.0))
                                                 .text_color(theme.text_muted)
                                                 .child("On browser download:"),
                                         )
@@ -1207,7 +1239,7 @@ impl SettingsView {
                                 )
                                 .when_some(self.autostart_error.as_ref(), |el, err| {
                                     el.child(
-                                        div().text_xs().text_color(theme.danger).child(err.clone()),
+                                        div().text_size(px(13.0)).text_color(theme.danger).child(err.clone()),
                                     )
                                 }),
                         ),
@@ -1220,7 +1252,7 @@ impl SettingsView {
                                 .gap_2()
                                 .child(
                                     div()
-                                        .text_xs()
+                                        .text_size(px(13.0))
                                         .text_color(if reg_status.any_registered() {
                                             theme.success
                                         } else {
@@ -1270,7 +1302,7 @@ impl SettingsView {
                                 .when_some(self.bridge_feedback.as_ref(), |el, (ok, msg)| {
                                     el.child(
                                         div()
-                                            .text_xs()
+                                            .text_size(px(13.0))
                                             .text_color(if *ok {
                                                 theme.success
                                             } else {
@@ -1315,7 +1347,7 @@ impl SettingsView {
                                         .child(
                                             div().w(px(84.0)).child(self.schedule_start_input.clone()),
                                         )
-                                        .child(div().text_xs().text_color(theme.text_muted).child("to"))
+                                        .child(div().text_size(px(13.0)).text_color(theme.text_muted).child("to"))
                                         .child(
                                             div().w(px(84.0)).child(self.schedule_end_input.clone()),
                                         )
@@ -1327,7 +1359,7 @@ impl SettingsView {
                                         ),
                                 )
                                 .when_some(self.schedule_error.clone(), |el, err| {
-                                    el.child(div().text_xs().text_color(theme.danger).child(err))
+                                    el.child(div().text_size(px(13.0)).text_color(theme.danger).child(err))
                                 }),
                         ),
                     )
@@ -1345,7 +1377,7 @@ impl SettingsView {
                                         .gap_1p5()
                                         .child(div().w(px(170.0)).child(self.rule_domain_input.clone()))
                                         .child(
-                                            div().w(px(130.0)).child(self.rule_subfolder_input.clone()),
+                                            div().w(px(160.0)).child(self.rule_subfolder_input.clone()),
                                         )
                                         .child(div().w(px(105.0)).child(self.rule_conns_input.clone()))
                                         .child(
@@ -1356,7 +1388,7 @@ impl SettingsView {
                                         ),
                                 )
                                 .when_some(self.rule_error.clone(), |el, err| {
-                                    el.child(div().text_xs().text_color(theme.danger).child(err))
+                                    el.child(div().text_size(px(13.0)).text_color(theme.danger).child(err))
                                 })
                                 .children(cfg.site_rules.iter().enumerate().map(|(idx, rule)| {
                                     let dom = rule.domain.clone();
@@ -1374,13 +1406,11 @@ impl SettingsView {
                                         .items_center()
                                         .justify_between()
                                         .gap_2()
-                                        .px_2()
+                                        .px_1()
                                         .py_1()
-                                        .rounded_md()
-                                        .bg(theme.surface)
-                                        .border_1()
+                                        .border_t_1()
                                         .border_color(theme.border)
-                                        .text_xs()
+                                        .text_size(px(13.0))
                                         .child(div().truncate().child(summary))
                                         .child(
                                             div().flex().items_center().gap_1().child(
@@ -1440,7 +1470,7 @@ impl SettingsView {
                                 .gap_2()
                                 .child(
                                     div()
-                                        .text_xs()
+                                        .text_size(px(13.0))
                                         .text_color(theme.text_muted)
                                         .child(format!("Installed: v{}", env!("CARGO_PKG_VERSION"))),
                                 )
@@ -1467,13 +1497,13 @@ impl SettingsView {
                                             }
                                             Ok(info) => el.child(
                                                 div()
-                                                    .text_xs()
+                                                    .text_size(px(13.0))
                                                     .text_color(theme.success)
                                                     .child(format!("Up to date ({})", info.latest_tag)),
                                             ),
                                             Err(err) => el.child(
                                                 div()
-                                                    .text_xs()
+                                                    .text_size(px(13.0))
                                                     .text_color(theme.danger)
                                                     .child(err.clone()),
                                             ),
@@ -1512,7 +1542,7 @@ fn section_card(theme: ThemeTokens, title: &str) -> gpui::Div {
         .border_color(theme.border)
         .child(
             div()
-                .text_xs()
+                .text_size(px(13.0))
                 .font_weight(gpui::FontWeight::SEMIBOLD)
                 .text_color(theme.text_primary)
                 .child(title.to_string()),
@@ -1529,15 +1559,15 @@ fn action_chip(
         .id(id)
         .px_2p5()
         .py_1()
-        .rounded_md()
+        .rounded_sm()
         .border_1()
-        .border_color(if active { theme.accent } else { theme.border })
+        .border_color(if active { theme.accent } else { theme.control_border })
         .bg(if active {
             theme.accent
         } else {
             theme.surface
         })
-        .text_xs()
+        .text_size(px(13.0))
         .text_color(if active {
             theme.on_accent
         } else {
@@ -1551,6 +1581,7 @@ fn action_chip(
                 theme.surface_hover
             })
         })
+        .active(|s| s.bg(theme.accent_hover).border_color(theme.accent))
         .child(label.to_string())
 }
 
@@ -1636,9 +1667,9 @@ fn appearance_row(
         .gap_y_1()
         .child(
             div()
-                .w(px(112.0))
+                .w(px(132.0))
                 .flex_none()
-                .text_xs()
+                .text_size(px(13.0))
                 .text_color(theme.text_muted)
                 .child(label.to_string()),
         )
@@ -1681,7 +1712,7 @@ fn accent_swatch(
                 .rounded_full()
                 .bg(preview.accent)
                 .text_color(preview.on_accent)
-                .text_xs()
+                .text_size(px(13.0))
                 .font_weight(gpui::FontWeight::BOLD)
                 .when(selected, |el| el.child("✓")),
         )
@@ -1700,7 +1731,7 @@ fn stepper_row(
         .flex()
         .items_center()
         .justify_between()
-        .child(div().text_xs().text_color(theme.text_muted).child(label.to_string()))
+        .child(div().text_size(px(13.0)).text_color(theme.text_muted).child(label.to_string()))
         .child(
             div()
                 .flex()
@@ -1710,7 +1741,7 @@ fn stepper_row(
                 .child(
                     div()
                         .w(px(24.0))
-                        .text_xs()
+                        .text_size(px(13.0))
                         .text_center()
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .child(value),

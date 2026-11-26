@@ -16,7 +16,7 @@ use crate::io::win32_window::{
 use crate::ui::theme::ThemeTokens;
 use crate::ui::{
     AppMode, SharedAppContext, SpeedDisplay, extract_urls_from_external_paths, format_bytes,
-    format_eta, format_speed, hwnd_from_window,
+    format_eta, format_speed, hwnd_from_window, tnum,
 };
 
 pub const MINI_WIDTH_PX: f32 = 300.0;
@@ -333,7 +333,7 @@ impl Render for MiniView {
                 .border_1()
                 .border_color(theme.border)
                 .px_3()
-                .text_xs()
+                .text_size(px(13.0))
                 .text_color(theme.text_primary)
                 .cursor(CursorStyle::PointingHand)
                 .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
@@ -399,7 +399,7 @@ impl Render for MiniView {
         let progress = self.snapshot.aggregate_progress.unwrap_or(0.0).clamp(0.0, 1.0);
         let pause_icon = if self.snapshot.all_paused {
             div()
-                .text_xs()
+                .text_size(px(13.0))
                 .text_color(theme.text_primary)
                 .child("▶\u{FE0E}")
                 .into_any_element()
@@ -611,18 +611,18 @@ impl Render for MiniView {
                             .min_w_0()
                             .child(
                                 div()
-                                    .text_xs()
+                                    .text_size(px(13.0))
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(theme.text_primary)
                                     .truncate()
                                     .child(title),
                             )
                             .child(
-                                div()
-                                    .text_xs()
+                                tnum(div()
+                                    .text_size(px(13.0))
                                     .text_color(theme.text_muted)
                                     .truncate()
-                                    .child(subtitle),
+                                    .child(subtitle)),
                             ),
                     )
                     .child(
@@ -633,7 +633,7 @@ impl Render for MiniView {
                             .child(
                                 mini_btn(theme, surface_alpha, "mini-opacity", opacity_label)
                                     .when(cfg.mini_opacity_enabled, |el| {
-                                        el.border_color(theme.accent).text_color(theme.accent)
+                                        el.border_color(theme.accent).text_color(theme.accent_text)
                                     })
                                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                         cx.stop_propagation();
@@ -714,7 +714,7 @@ impl Render for MiniView {
                         .when(detail_items.is_empty(), |list| {
                             list.child(
                                 div()
-                                    .text_xs()
+                                    .text_size(px(13.0))
                                     .text_color(theme.text_muted)
                                     .child("No active downloads"),
                             )
@@ -754,7 +754,7 @@ impl Render for MiniView {
                         div()
                             .id("mini-resize-grip")
                             .px_0p5()
-                            .text_xs()
+                            .text_size(px(13.0))
                             .text_color(theme.text_muted)
                             .cursor(CursorStyle::ResizeUpLeftDownRight)
                             .on_mouse_down(
@@ -932,24 +932,24 @@ fn render_mini_detail_row(
                     div()
                         .flex_1()
                         .min_w_0()
-                        .text_xs()
+                        .text_size(px(13.0))
                         .text_color(theme.text_primary)
                         .truncate()
                         .child(item.filename.clone()),
                 )
                 .child(
-                    div()
-                        .text_xs()
+                    tnum(div()
+                        .text_size(px(13.0))
                         .text_color(theme.text_muted)
-                        .child(format!("{:.0}%", frac * 100.0)),
+                        .child(format!("{:.0}%", frac * 100.0))),
                 ),
         )
         .child(
-            div()
-                .text_xs()
+            tnum(div()
+                .text_size(px(13.0))
                 .text_color(theme.text_muted)
                 .truncate()
-                .child(status_text),
+                .child(status_text)),
         )
         .child(bar)
 }
@@ -971,20 +971,21 @@ fn mini_btn_el(
 ) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
-        .min_w(px(24.0))
-        .h(px(24.0))
+        .min_w(px(28.0))
+        .h(px(28.0))
         .px_1()
         .flex()
         .items_center()
         .justify_center()
-        .rounded_md()
+        .rounded_sm()
         .bg(theme.surface_alt.opacity(surface_alpha))
         .border_1()
         .border_color(theme.border)
-        .text_xs()
+        .text_size(px(13.0))
         .text_color(theme.text_primary)
         .cursor_pointer()
         .hover(|s| s.bg(theme.surface_hover))
+        .active(|s| s.bg(theme.surface_hover).border_color(theme.accent))
         .child(child)
 }
 

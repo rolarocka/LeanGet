@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     App, ClipboardItem, Context, Entity, ExternalPaths, FocusHandle, Focusable, KeyBinding,
-    SharedString, Window, actions, div, prelude::*, px,
+    SharedString, Window, actions, div, prelude::*, px, uniform_list,
 };
 
 use crate::config::{AfterCompletionAction, CloseBehavior};
@@ -17,16 +17,16 @@ use crate::io::win32_shell;
 use crate::io::win32_window::{
     TaskbarProgress, TaskbarProgressState, flash_taskbar_icon, is_window_minimized,
 };
-use crate::ui::settings_view::SettingsView;
+use crate::ui::settings_view::{SettingsBack, SettingsView};
 use crate::ui::text_input::TextInput;
 use crate::ui::theme::ThemeTokens;
 use crate::ui::{
     AppMode, FOCUS_MODE_BPS, SharedAppContext, SpeedDisplay, detect_direct_download_url,
     extract_http_urls, extract_urls_from_external_paths, format_bytes, format_eta, format_speed,
-    hwnd_from_window,
+    hwnd_from_window, tnum,
 };
 
-actions!(leanget_main, [MainPaste]);
+actions!(leanget_main, [MainPaste, FocusSearch, CloseOverlay]);
 
 const SPARKLINE_SAMPLES: usize = 24;
 /// Clipboard is polled on a timer instead of on every render (~20 Hz).
@@ -120,20 +120,20 @@ impl RecentSet {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DeleteClick {
-    /// First shift-click on a completed row: show "Confirm delete" and wait.
-    Arm,
+    /// First click on a row: show "Confirm delete" and wait.
+    Arm { delete_disk: bool },
     /// Remove the row, also deleting the file from disk when `delete_disk` is set.
     Remove { delete_disk: bool },
 }
 
-/// Shift-click deletes the file from disk, so it needs an explicit second click on the armed button.
-fn delete_click_action(is_completed: bool, shift: bool, armed: bool) -> DeleteClick {
-    if is_completed && armed {
-        DeleteClick::Remove { delete_disk: true }
-    } else if is_completed && shift {
-        DeleteClick::Arm
-    } else {
-        DeleteClick::Remove { delete_disk: false }
+/// Every delete needs an explicit second click. Shift-click on a completed row additionally
+/// arms removal of the file from disk; active/queued rows never touch the disk.
+fn delete_click_action(is_completed: bool, shift: bool, armed: Option<bool>) -> DeleteClick {
+    match armed {
+        Some(delete_disk) => DeleteClick::Remove { delete_disk },
+        None => DeleteClick::Arm {
+            delete_disk: is_completed && shift,
+        },
     }
 }
 
@@ -160,7 +160,12 @@ enum AddOutcome {
 }
 
 pub fn bind_main_keys(cx: &mut App) {
-    cx.bind_keys([KeyBinding::new("ctrl-v", MainPaste, Some("LeanGetMain"))]);
+    cx.bind_keys([
+        KeyBinding::new("ctrl-v", MainPaste, Some("LeanGetMain")),
+        KeyBinding::new("ctrl-f", FocusSearch, Some("LeanGetMain")),
+        KeyBinding::new("escape", CloseOverlay, Some("LeanGetMain")),
+        KeyBinding::new("escape", SettingsBack, Some("LeanGetSettings")),
+    ]);
 }
 
 /// Per-row display inputs that are not part of the engine's `DownloadItem`.
@@ -227,7 +232,7 @@ pub struct MainView {
     last_copied_hash: Option<String>,
     speed_input_error: Option<String>,
     /// Row whose delete button is armed ("Confirm delete") and the arming generation.
-    armed_delete: Option<DownloadId>,
+    armed_delete: Option<(DownloadId, bool)>,
     armed_epoch: u64,
     duplicate_prompt: Option<(DownloadItem, String)>,
     seen_completed: HashSet<DownloadId>,
@@ -439,6 +444,8 @@ impl MainView {
         if this.shared.power_countdown().is_some() {
             this.start_power_display(cx);
         }
+        // Put the caret in the intake field so Ctrl+V/Ctrl+F work without a first click.
+        window.focus(&this.url_input.read(cx).focus_handle(cx));
         this
     }
 
@@ -557,11 +564,14 @@ impl MainView {
         shift: bool,
         cx: &mut Context<Self>,
     ) {
-        match delete_click_action(is_completed, shift, self.armed_delete == Some(id)) {
-            DeleteClick::Arm => {
+        let armed = self
+            .armed_delete
+            .and_then(|(armed_id, disk)| (armed_id == id).then_some(disk));
+        match delete_click_action(is_completed, shift, armed) {
+            DeleteClick::Arm { delete_disk } => {
                 self.armed_epoch = self.armed_epoch.wrapping_add(1);
                 let epoch = self.armed_epoch;
-                self.armed_delete = Some(id);
+                self.armed_delete = Some((id, delete_disk));
                 cx.notify();
                 cx.spawn(async move |weak_self, cx| {
                     cx.background_executor().timer(DELETE_ARM_TIMEOUT).await;
@@ -697,6 +707,26 @@ impl MainView {
         if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
             let _ = self.add_urls_from_text(&text, cx);
         }
+    }
+
+    fn on_focus_search(&mut self, _: &FocusSearch, window: &mut Window, cx: &mut Context<Self>) {
+        if self.show_settings {
+            self.show_settings = false;
+            cx.notify();
+        }
+        cx.focus_view(&self.search_input, window);
+    }
+
+    fn on_close_overlay(&mut self, _: &CloseOverlay, _: &mut Window, cx: &mut Context<Self>) {
+        if self.show_speed_menu {
+            self.show_speed_menu = false;
+            self.speed_input_error = None;
+        } else if self.duplicate_prompt.is_some() {
+            self.duplicate_prompt = None;
+        } else {
+            return;
+        }
+        cx.notify();
     }
 
     fn on_drop_paths(&mut self, paths: &ExternalPaths, _: &mut Window, cx: &mut Context<Self>) {
@@ -841,10 +871,10 @@ impl MainView {
         div()
             .flex()
             .flex_col()
-            .gap_1p5()
-            .p_3()
+            .gap_1()
+            .p_2()
             .rounded_lg()
-            .bg(theme.surface)
+            .bg(theme.surface_alt)
             .border_1()
             .border_color(theme.border)
             .child(
@@ -878,7 +908,7 @@ impl MainView {
                                         SharedString::from(format!("open-{}", id.0)),
                                         "Open",
                                     )
-                                    .text_color(theme.accent)
+                                    .text_color(theme.accent_text)
                                     .on_click(move |_, _, _| {
                                         let _ = win32_shell::open_file(&open_path);
                                     }),
@@ -939,7 +969,7 @@ impl MainView {
                                             SharedString::from(format!("now-{}", id.0)),
                                             "Start now",
                                         )
-                                        .text_color(theme.accent)
+                                        .text_color(theme.accent_text)
                                         .on_click(move |_, _, _| {
                                             shared_now.engine.start_now(id);
                                         }),
@@ -1026,7 +1056,7 @@ impl MainView {
                                     ))
                                     .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
                                         // Leaving the armed button disarms it.
-                                        if !*hovered && this.armed_delete == Some(id) {
+                                        if !*hovered && this.armed_delete.is_some_and(|(armed_id, _)| armed_id == id) {
                                             this.armed_delete = None;
                                             cx.notify();
                                         }
@@ -1035,9 +1065,9 @@ impl MainView {
                     ),
             )
             .child(progress_bar)
-            .child(
+            .child(tnum(
                 div()
-                    .text_xs()
+                    .text_size(px(13.0))
                     .text_color(if matches!(item.status, DownloadStatus::Failed { .. }) {
                         theme.danger
                     } else {
@@ -1045,7 +1075,7 @@ impl MainView {
                     })
                     .truncate()
                     .child(status_text),
-            )
+            ))
     }
 }
 
@@ -1096,31 +1126,56 @@ impl Render for MainView {
             .items
             .iter()
             .any(|i| matches!(i.status, DownloadStatus::Failed { .. }));
-        let items = self.snapshot.items.clone();
-        let rows: Vec<_> = items
+        let list_items: Vec<DownloadItem> = self
+            .snapshot
+            .items
             .iter()
             .filter(|item| {
                 self.status_filter.matches(&item.status)
                     && (search_query.is_empty()
                         || item.filename.to_ascii_lowercase().contains(&search_query))
             })
-            .map(|item| {
-                let hash_state = self.hash_states.get(&item.id).cloned();
-                let delete_armed = self.armed_delete == Some(item.id);
-                Self::render_download_row(
-                    &self.shared,
-                    item,
-                    RowView {
-                        shown_speed_bps: self.speed_display.row(item.id),
-                        show_segments: cfg.show_segment_progress,
-                        hash_state: hash_state.as_ref(),
-                        delete_armed,
-                    },
-                    theme,
-                    cx,
-                )
-            })
+            .cloned()
             .collect();
+        let has_rows = !list_items.is_empty();
+        let download_list = uniform_list(
+            "download-rows",
+            list_items.len(),
+            cx.processor(
+                move |this, range: std::ops::Range<usize>, _window, cx| {
+                    let this_cfg = this.shared.config_snapshot();
+                    let row_theme = ThemeTokens::from_config(&this_cfg);
+                    range
+                        .filter_map(|ix| {
+                            let item = list_items.get(ix)?;
+                            let hash_state = this.hash_states.get(&item.id).cloned();
+                            let delete_armed = this
+                                .armed_delete
+                                .is_some_and(|(armed_id, _)| armed_id == item.id);
+                            Some(
+                                div()
+                                    .w_full()
+                                    .pb_2()
+                                    .child(Self::render_download_row(
+                                        &this.shared,
+                                        item,
+                                        RowView {
+                                            shown_speed_bps: this.speed_display.row(item.id),
+                                            show_segments: this_cfg.show_segment_progress,
+                                            hash_state: hash_state.as_ref(),
+                                            delete_armed,
+                                        },
+                                        row_theme,
+                                        cx,
+                                    ))
+                                    .into_any_element(),
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                },
+            ),
+        )
+        .size_full();
 
         // Detection result is cached by the poller; render only applies the cheap filters.
         let clipboard_suggestion = self.clipboard_candidate.clone().filter(|(url, _)| {
@@ -1173,6 +1228,8 @@ impl Render for MainView {
             .key_context("LeanGetMain")
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::on_main_paste))
+            .on_action(cx.listener(Self::on_focus_search))
+            .on_action(cx.listener(Self::on_close_overlay))
             .on_drop::<ExternalPaths>(cx.listener(Self::on_drop_paths))
             .child(
                 // Top intake bar
@@ -1197,13 +1254,14 @@ impl Render for MainView {
                                     .h(px(32.0))
                                     .flex()
                                     .items_center()
-                                    .rounded_md()
+                                    .rounded_sm()
                                     .bg(theme.accent)
-                                    .text_xs()
+                                    .text_size(px(13.0))
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(theme.on_accent)
                                     .cursor_pointer()
                                     .hover(|s| s.bg(theme.accent_hover))
+                                    .active(|s| s.bg(theme.accent_hover))
                                     .on_click(cx.listener(|this, _, _, cx| this.submit_url_bar(cx)))
                                     .child("Download"),
                             )
@@ -1247,9 +1305,9 @@ impl Render for MainView {
                                             div()
                                                 .id(SharedString::from(format!("flt-{label}")))
                                                 .px_2()
-                                                .py_0p5()
-                                                .rounded_md()
-                                                .text_xs()
+                                                .py_1()
+                                                .rounded_sm()
+                                                .text_size(px(13.0))
                                                 .cursor_pointer()
                                                 .bg(if active {
                                                     theme.accent
@@ -1265,8 +1323,12 @@ impl Render for MainView {
                                                 .border_color(if active {
                                                     theme.accent
                                                 } else {
-                                                    theme.border
+                                                    theme.control_border
                                                 })
+                                                .when(!active, |el| {
+                                                    el.hover(|s| s.bg(theme.surface_hover))
+                                                })
+                                                .active(|s| s.border_color(theme.accent))
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     this.status_filter = filter;
                                                     cx.notify();
@@ -1279,7 +1341,7 @@ impl Render for MainView {
                         )
                     })
                     .when_some(self.status_error.as_ref(), |el, err| {
-                        el.child(div().text_xs().text_color(theme.danger).child(err.clone()))
+                        el.child(div().text_size(px(13.0)).text_color(theme.danger).child(err.clone()))
                     })
                     .when_some(self.shared.active_browser_intake(), |el, name| {
                         el.child(
@@ -1289,12 +1351,12 @@ impl Render for MainView {
                                 .gap_2()
                                 .px_2p5()
                                 .py_1()
-                                .rounded_md()
+                                .rounded_sm()
                                 .bg(theme.surface)
                                 .border_1()
                                 .border_color(theme.accent)
-                                .text_xs()
-                                .text_color(theme.accent)
+                                .text_size(px(13.0))
+                                .text_color(theme.accent_text)
                                 .child(format!("↓ Caught from browser · {name}")),
                         )
                     })
@@ -1308,11 +1370,11 @@ impl Render for MainView {
                                 .gap_2()
                                 .px_2p5()
                                 .py_1()
-                                .rounded_md()
+                                .rounded_sm()
                                 .bg(theme.surface)
                                 .border_1()
                                 .border_color(theme.warning)
-                                .text_xs()
+                                .text_size(px(13.0))
                                 .child(
                                     div()
                                         .flex_1()
@@ -1328,7 +1390,7 @@ impl Render for MainView {
                                         .gap_1()
                                         .child(
                                             row_button(theme, "dup-open", "Open existing")
-                                                .text_color(theme.accent)
+                                                .text_color(theme.accent_text)
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     let _ = win32_shell::open_file(&open_existing);
                                                     this.duplicate_prompt = None;
@@ -1373,11 +1435,11 @@ impl Render for MainView {
                                 .gap_2()
                                 .px_2p5()
                                 .py_1()
-                                .rounded_md()
+                                .rounded_sm()
                                 .bg(theme.surface)
                                 .border_1()
                                 .border_color(theme.danger)
-                                .text_xs()
+                                .text_size(px(13.0))
                                 .child(div().text_color(theme.danger).child(label))
                                 .child(
                                     row_button(theme, "cancel-power-countdown", "Cancel")
@@ -1404,18 +1466,18 @@ impl Render for MainView {
                                 .gap_2()
                                 .px_2p5()
                                 .py_1()
-                                .rounded_md()
+                                .rounded_sm()
                                 .bg(theme.surface)
                                 .border_1()
                                 .border_color(theme.border)
-                                .text_xs()
+                                .text_size(px(13.0))
                                 .child(
                                     div()
                                         .id("clip-sniffer-add")
                                         .flex_1()
                                         .min_w_0()
                                         .truncate()
-                                        .text_color(theme.accent)
+                                        .text_color(theme.accent_text)
                                         .cursor_pointer()
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             let _ = this.add_urls_from_text(&url_add, cx);
@@ -1426,9 +1488,15 @@ impl Render for MainView {
                                 .child(
                                     div()
                                         .id("clip-sniffer-dismiss")
-                                        .px_1()
+                                        .w(px(24.0))
+                                        .h(px(24.0))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .rounded_sm()
                                         .text_color(theme.text_muted)
                                         .cursor_pointer()
+                                        .hover(|s| s.bg(theme.surface_hover))
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.dismiss_clipboard_url(url_dismiss.clone(), cx);
                                         }))
@@ -1445,23 +1513,57 @@ impl Render for MainView {
                     .flex_col()
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scroll()
                     .p_3()
-                    .gap_2()
-                    .when(rows.is_empty(), |el| {
-                        let empty_msg = if self.snapshot.items.is_empty() {
+                    .when(!has_rows, |el| {
+                        let list_empty = self.snapshot.items.is_empty();
+                        let empty_msg = if list_empty {
                             "Paste a URL (Ctrl+V), drop a link, or start a download in Chrome."
                         } else {
                             "No downloads match the current filter."
                         };
-                        el.justify_center().items_center().child(
-                            div()
-                                .text_sm()
-                                .text_color(theme.text_muted)
-                                .child(empty_msg),
-                        )
+                        let (action_label, action_id) = if list_empty {
+                            ("Paste from clipboard", "empty-paste")
+                        } else {
+                            ("Clear filters", "empty-clear")
+                        };
+                        el.justify_center()
+                            .items_center()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .items_center()
+                                    .gap_3()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .text_color(theme.text_muted)
+                                            .child(empty_msg),
+                                    )
+                                    .child(
+                                        row_button(theme, action_id, action_label).on_click(
+                                            cx.listener(move |this, _, _, cx| {
+                                                if this.snapshot.items.is_empty() {
+                                                    if let Some(text) = cx
+                                                        .read_from_clipboard()
+                                                        .and_then(|i| i.text())
+                                                    {
+                                                        let _ =
+                                                            this.add_urls_from_text(&text, cx);
+                                                    }
+                                                } else {
+                                                    this.status_filter = StatusFilter::All;
+                                                    this.search_input.update(cx, |input, cx| {
+                                                        input.set_text(String::new(), cx);
+                                                    });
+                                                    cx.notify();
+                                                }
+                                            }),
+                                        ),
+                                    ),
+                            )
                     })
-                    .children(rows),
+                    .when(has_rows, |el| el.child(download_list)),
             )
             .when(self.show_speed_menu, |el| {
                 el.child(
@@ -1489,7 +1591,7 @@ impl Render for MainView {
                         }))
                         .child(div().w(px(120.0)).child(self.custom_speed_input.clone()))
                         .when_some(self.speed_input_error.as_ref(), |el, err| {
-                            el.child(div().text_xs().text_color(theme.danger).child(err.clone()))
+                            el.child(div().text_size(px(13.0)).text_color(theme.danger).child(err.clone()))
                         }),
                 )
             })
@@ -1504,22 +1606,21 @@ impl Render for MainView {
                     .border_t_1()
                     .border_color(theme.border)
                     .bg(theme.surface_alt)
-                    .text_xs()
-                    .child(
+                    .text_size(px(13.0))
+                    .child(tnum(
                         div()
                             .flex()
                             .items_center()
-                            .gap_2p5()
+                            .gap_2()
                             .text_color(theme.text_muted)
                             .child(format!("{} active", self.snapshot.active_count))
                             .child(format_speed(self.speed_display.total()))
                             .when(self.snapshot.stats.total_completed_count > 0, |el| {
                                 let st = self.snapshot.stats;
                                 el.child(format!(
-                                    "{} done · {} · Peak {}",
+                                    "{} done · {}",
                                     st.total_completed_count,
-                                    format_bytes(st.total_bytes_downloaded),
-                                    format_speed(st.peak_speed_bps)
+                                    format_bytes(st.total_bytes_downloaded)
                                 ))
                             })
                             .child(
@@ -1530,7 +1631,7 @@ impl Render for MainView {
                                     .gap(px(1.0))
                                     .children(sparkline_bars),
                             ),
-                    )
+                    ))
                     .child(
                         div()
                             .flex()
@@ -1546,7 +1647,7 @@ impl Render for MainView {
                                 };
                                 row_button(theme, "after-hook-btn", after_label)
                                     .when(after != AfterCompletionAction::None, |el| {
-                                        el.text_color(theme.accent).border_color(theme.accent)
+                                        el.text_color(theme.accent_text).border_color(theme.accent)
                                     })
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         let next = match this.shared.after_completion_action() {
@@ -1577,12 +1678,14 @@ impl Render for MainView {
                                     })),
                             )
                             .child(
-                                row_button(theme, "speed-pill", SharedString::from(speed_label))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.show_speed_menu = !this.show_speed_menu;
-                                        this.speed_input_error = None;
-                                        cx.notify();
-                                    })),
+                                tnum(
+                                    row_button(theme, "speed-pill", SharedString::from(speed_label))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.show_speed_menu = !this.show_speed_menu;
+                                            this.speed_input_error = None;
+                                            cx.notify();
+                                        })),
+                                ),
                             )
                             .child(
                                 row_button(theme, "mini-btn", "Mini View").on_click(cx.listener(
@@ -1593,8 +1696,10 @@ impl Render for MainView {
                             )
                             .child(
                                 row_button(theme, "settings-btn", "Settings").on_click(cx.listener(
-                                    |this, _, _, cx| {
+                                    |this, _, window, cx| {
                                         this.show_settings = true;
+                                        let handle = this.settings_view.read(cx).panel_focus();
+                                        window.focus(&handle);
                                         cx.notify();
                                     },
                                 )),
@@ -1614,14 +1719,15 @@ fn row_button(
         .id(id)
         .px_2()
         .py_1()
-        .rounded_md()
+        .rounded_sm()
         .bg(theme.surface_alt)
         .border_1()
         .border_color(theme.border)
-        .text_xs()
+        .text_size(px(13.0))
         .text_color(theme.text_primary)
         .cursor_pointer()
         .hover(|s| s.bg(theme.surface_hover))
+        .active(|s| s.bg(theme.surface_hover).border_color(theme.accent))
         .child(label.into())
 }
 
@@ -1710,17 +1816,35 @@ mod tests {
     }
 
     #[test]
-    fn shift_delete_requires_armed_confirmation() {
-        // Plain click: remove from list only.
-        assert_eq!(delete_click_action(true, false, false), DeleteClick::Remove { delete_disk: false });
-        // First shift-click on a completed row only arms; nothing is deleted yet.
-        assert_eq!(delete_click_action(true, true, false), DeleteClick::Arm);
-        // Second click on the armed button (shift or not) deletes the file.
-        assert_eq!(delete_click_action(true, true, true), DeleteClick::Remove { delete_disk: true });
-        assert_eq!(delete_click_action(true, false, true), DeleteClick::Remove { delete_disk: true });
-        // Running/queued rows never touch the disk, shift or not.
-        assert_eq!(delete_click_action(false, true, false), DeleteClick::Remove { delete_disk: false });
-        assert_eq!(delete_click_action(false, true, true), DeleteClick::Remove { delete_disk: false });
+    fn delete_requires_armed_confirmation() {
+        // First click only arms; nothing is removed yet.
+        assert_eq!(
+            delete_click_action(false, false, None),
+            DeleteClick::Arm { delete_disk: false }
+        );
+        assert_eq!(
+            delete_click_action(true, false, None),
+            DeleteClick::Arm { delete_disk: false }
+        );
+        // Shift on a completed row arms disk deletion.
+        assert_eq!(
+            delete_click_action(true, true, None),
+            DeleteClick::Arm { delete_disk: true }
+        );
+        // Shift on a running/queued row never touches the disk.
+        assert_eq!(
+            delete_click_action(false, true, None),
+            DeleteClick::Arm { delete_disk: false }
+        );
+        // Second click removes with the armed intent.
+        assert_eq!(
+            delete_click_action(true, false, Some(true)),
+            DeleteClick::Remove { delete_disk: true }
+        );
+        assert_eq!(
+            delete_click_action(false, true, Some(false)),
+            DeleteClick::Remove { delete_disk: false }
+        );
     }
 
     #[test]

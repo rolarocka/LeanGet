@@ -30,6 +30,13 @@ pub enum AppMode {
 /// Seconds between "queue finished" and an automatic sleep/shutdown.
 pub const POWER_COUNTDOWN_SECS: u8 = 15;
 
+/// Enables tabular numerals so dynamic numbers (speed, sizes, timers) keep a stable width.
+pub fn tnum<E: gpui::Styled>(mut el: E) -> E {
+    let style = el.text_style().get_or_insert_with(Default::default);
+    style.font_features = Some(gpui::FontFeatures(Arc::new(vec![("tnum".to_string(), 1)])));
+    el
+}
+
 /// Shared countdown for an after-completion sleep/shutdown. Living in `SharedAppContext` keeps
 /// the action alive while the main window is closed to Tray/Mini, and the single slot guarantees
 /// only one executor even when several monitors observe the same completion.

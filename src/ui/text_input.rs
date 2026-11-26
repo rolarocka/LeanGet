@@ -739,7 +739,7 @@ impl Render for TextInput {
         let border = if focused {
             self.theme.accent
         } else {
-            self.theme.border
+            self.theme.control_border
         };
 
         div()
@@ -748,7 +748,7 @@ impl Render for TextInput {
             .w_full()
             .h(px(32.0))
             .px_2p5()
-            .rounded_md()
+            .rounded_sm()
             .bg(self.theme.surface)
             .border_1()
             .border_color(border)
@@ -756,6 +756,7 @@ impl Render for TextInput {
             .line_height(px(20.0))
             .key_context("LeanGetInput")
             .track_focus(&self.focus_handle)
+            .tab_stop(true)
             .cursor(CursorStyle::IBeam)
             .on_action(cx.listener(Self::backspace))
             .on_action(cx.listener(Self::delete))
