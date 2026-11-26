@@ -255,17 +255,6 @@ pub fn current_local_hour() -> u8 {
     (st.wHour % 24) as u8
 }
 
-/// Requests Windows system sleep (`SetSuspendState`).
-pub fn sleep_system() -> Result<(), Win32WindowError> {
-    // SAFETY: Suspends the system to sleep when user-triggered power action fires.
-    let ok = unsafe { SetSuspendState(false, false, false) };
-    if ok {
-        Ok(())
-    } else {
-        Err(Win32WindowError::Win32(windows::core::Error::from_win32()))
-    }
-}
-
 struct OwnedTokenHandle(HANDLE);
 
 impl Drop for OwnedTokenHandle {
@@ -279,9 +268,11 @@ impl Drop for OwnedTokenHandle {
     }
 }
 
-/// Enables `SeShutdownPrivilege` on the current process and requests system power-off.
-pub fn shutdown_system() -> Result<(), Win32WindowError> {
-    // SAFETY: Opens current process token, enables `SeShutdownPrivilege`, and calls `ExitWindowsEx`.
+/// Enables `SeShutdownPrivilege` on the current process token. Windows requires it for
+/// `ExitWindowsEx`, and some configurations also require it for `SetSuspendState`.
+fn enable_shutdown_privilege() -> Result<(), Win32WindowError> {
+    // SAFETY: Opens the current process token, looks up `SeShutdownPrivilege`, and enables it.
+    // The owned token handle closes on drop.
     unsafe {
         let mut raw_token = HANDLE::default();
         OpenProcessToken(
@@ -301,9 +292,31 @@ pub fn shutdown_system() -> Result<(), Win32WindowError> {
             }],
         };
         AdjustTokenPrivileges(token.0, false, Some(&tp), 0, None, None)?;
-        ExitWindowsEx(EWX_SHUTDOWN | EWX_POWEROFF, SHTDN_REASON_MAJOR_APPLICATION)?;
         Ok(())
     }
+}
+
+/// Requests Windows system sleep (`SetSuspendState`). Enables `SeShutdownPrivilege` first so
+/// sleep/hibernate follows the same token rules as shutdown.
+pub fn sleep_system() -> Result<(), Win32WindowError> {
+    enable_shutdown_privilege()?;
+    // SAFETY: Suspends the system to sleep when user-triggered power action fires.
+    let ok = unsafe { SetSuspendState(false, false, false) };
+    if ok {
+        Ok(())
+    } else {
+        Err(Win32WindowError::Win32(windows::core::Error::from_win32()))
+    }
+}
+
+/// Enables `SeShutdownPrivilege` and requests system power-off.
+pub fn shutdown_system() -> Result<(), Win32WindowError> {
+    enable_shutdown_privilege()?;
+    // SAFETY: The privilege required by `ExitWindowsEx` is enabled above.
+    unsafe {
+        ExitWindowsEx(EWX_SHUTDOWN | EWX_POWEROFF, SHTDN_REASON_MAJOR_APPLICATION)?;
+    }
+    Ok(())
 }
 
 /// Moves and resizes `hwnd_raw` to `rect` in physical pixels without changing Z-order or focus.
@@ -561,6 +574,13 @@ mod tests {
         assert_eq!(snapped.right, 300);
         assert_eq!(snapped.bottom, 1040);
         assert_eq!(snapped.top, 976);
+    }
+
+    #[test]
+    fn shutdown_privilege_can_be_enabled() {
+        // Only enables the privilege (no sleep/shutdown is requested); proves the power hook
+        // can acquire `SeShutdownPrivilege` under the current token.
+        enable_shutdown_privilege().expect("enable SeShutdownPrivilege");
     }
 
     #[test]

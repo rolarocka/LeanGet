@@ -377,10 +377,16 @@ impl PersistedState {
 }
 
 /// Reads a config/state file as UTF-8 text. `None` means "use defaults": either the file does
-/// not exist (first run) or it could not be read, in which case the original is moved aside as a
-/// backup first so the next save cannot silently overwrite the user's data.
+/// not exist (first run) or it could not be read. Transient sharing/permission errors are
+/// retried for several seconds before the original is moved aside as a backup, so an antivirus
+/// or indexer holding the file for a moment cannot reset the user's settings.
 fn read_text_or_preserve(path: &Path) -> Option<String> {
-    const ATTEMPTS: u32 = 5;
+    // A directory can never be a config/state file; preserve it without retry storms.
+    if path.is_dir() {
+        backup_corrupt_file(path);
+        return None;
+    }
+    const ATTEMPTS: u32 = 10;
     for attempt in 1..=ATTEMPTS {
         match fs::read(path) {
             Ok(bytes) => match String::from_utf8(bytes) {
@@ -393,9 +399,9 @@ fn read_text_or_preserve(path: &Path) -> Option<String> {
             },
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return None,
             Err(err) => {
-                if attempt < ATTEMPTS {
+                if attempt < ATTEMPTS && is_retryable_read_error(&err) {
                     // Possibly transient (antivirus / indexer holding the file).
-                    std::thread::sleep(std::time::Duration::from_millis(200));
+                    std::thread::sleep(std::time::Duration::from_millis(500));
                     continue;
                 }
                 eprintln!("[leanget] cannot read {}: {err}; preserving it", path.display());
@@ -405,6 +411,22 @@ fn read_text_or_preserve(path: &Path) -> Option<String> {
         }
     }
     None
+}
+
+/// Sharing/lock/permission failures are commonly transient on Windows (AV scanners, indexers,
+/// backup agents). Structural errors such as "is a directory" are not worth retrying.
+fn is_retryable_read_error(err: &std::io::Error) -> bool {
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    const ERROR_LOCK_VIOLATION: i32 = 33;
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::PermissionDenied
+            | std::io::ErrorKind::WouldBlock
+            | std::io::ErrorKind::Interrupted
+    ) || matches!(
+        err.raw_os_error(),
+        Some(ERROR_SHARING_VIOLATION) | Some(ERROR_LOCK_VIOLATION)
+    )
 }
 
 /// Moves `path` aside as `<name>.corrupt`, `<name>.corrupt.1`, ... without ever replacing an
@@ -597,6 +619,18 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_error_classification_retries_only_transient_errors() {
+        use std::io::{Error, ErrorKind};
+        assert!(is_retryable_read_error(&Error::from(
+            ErrorKind::PermissionDenied
+        )));
+        assert!(is_retryable_read_error(&Error::from_raw_os_error(32)));
+        assert!(is_retryable_read_error(&Error::from_raw_os_error(33)));
+        assert!(!is_retryable_read_error(&Error::from(ErrorKind::NotFound)));
+        assert!(!is_retryable_read_error(&Error::from(ErrorKind::InvalidData)));
     }
 
     #[test]

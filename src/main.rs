@@ -23,6 +23,7 @@ use leanget::io::ipc::{
 };
 use leanget::io::win32_shell;
 use leanget::io::win32_tray::{TrayController, TrayEvent};
+use leanget::io::win32_window::{shutdown_system, sleep_system};
 use leanget::ui::main_view::{MainView, bind_main_keys};
 use leanget::ui::mini_view::{MINI_HEIGHT_PX, MINI_WIDTH_PX, MiniView};
 use leanget::ui::text_input::bind_text_input_keys;
@@ -197,6 +198,7 @@ fn main() -> ExitCode {
         mode_tx,
         intake_notice: Mutex::new(None),
         after_completion: Mutex::new(AfterCompletionAction::None),
+        power_countdown: Mutex::new(None),
     });
 
     let tray_cell: Arc<OnceLock<Arc<TrayController>>> = Arc::new(OnceLock::new());
@@ -386,20 +388,55 @@ fn main() -> ExitCode {
                     .items
                     .iter()
                     .any(|i| matches!(i.status, DownloadStatus::Queued));
-                if completed_now > 0
-                    && snap.active_count == 0
-                    && !has_queued
-                    && shared_monitor.after_completion_action() == AfterCompletionAction::OpenFolder
-                {
+                if completed_now > 0 && snap.active_count == 0 && !has_queued {
+                    match shared_monitor.after_completion_action() {
+                        AfterCompletionAction::OpenFolder => {
+                            shared_monitor
+                                .set_after_completion_action(AfterCompletionAction::None);
+                            let dir = shared_monitor.config_snapshot().download_dir;
+                            let _ = win32_shell::open_folder_in_explorer(&dir);
+                        }
+                        action @ (AfterCompletionAction::Sleep
+                        | AfterCompletionAction::Shutdown) => {
+                            // Keep the action set until it fires: the countdown must survive
+                            // closing the main window and can still be canceled from the UI.
+                            shared_monitor.arm_power_countdown(action);
+                        }
+                        AfterCompletionAction::None => {}
+                    }
+                }
+                if let Some(action) = shared_monitor.take_due_power_action() {
                     shared_monitor.set_after_completion_action(AfterCompletionAction::None);
-                    let dir = shared_monitor.config_snapshot().download_dir;
-                    let _ = win32_shell::open_folder_in_explorer(&dir);
+                    // Re-validate against the live snapshot: work queued during the countdown
+                    // must not be interrupted by sleep/shutdown.
+                    let live = shared_monitor.engine.snapshot();
+                    let busy = live.active_count > 0
+                        || live
+                            .items
+                            .iter()
+                            .any(|i| matches!(i.status, DownloadStatus::Queued));
+                    if !busy {
+                        let outcome = match action {
+                            AfterCompletionAction::Sleep => sleep_system(),
+                            AfterCompletionAction::Shutdown => shutdown_system(),
+                            _ => Ok(()),
+                        };
+                        if let Err(err) = outcome {
+                            eprintln!("[leanget] power action failed: {err}");
+                        }
+                    }
                 }
                 if last_schedule_tick.elapsed() >= Duration::from_secs(30) {
                     last_schedule_tick = std::time::Instant::now();
                     shared_monitor.engine.tick_schedule();
                 }
-                let _ = tokio::time::timeout(Duration::from_secs(30), rx.changed()).await;
+                // Wake promptly while a power countdown is running, otherwise idle cheaply.
+                let wait = if shared_monitor.power_countdown().is_some() {
+                    Duration::from_millis(500)
+                } else {
+                    Duration::from_secs(30)
+                };
+                let _ = tokio::time::timeout(wait, rx.changed()).await;
             }
         });
     }

@@ -9,7 +9,14 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_NO_DATA, ERROR_PIPE_CONNECTED,
-    HANDLE, INVALID_HANDLE_VALUE,
+    FALSE, HANDLE, HLOCAL, INVALID_HANDLE_VALUE, LocalFree,
+};
+use windows::Win32::Security::{
+    GetTokenInformation, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER,
+    TokenUser,
+};
+use windows::Win32::Security::Authorization::{
+    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
 };
 use windows::Win32::Storage::FileSystem::{
     FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX, ReadFile, WriteFile,
@@ -18,7 +25,8 @@ use windows::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
     PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT, PeekNamedPipe, WaitNamedPipeW,
 };
-use windows::core::HSTRING;
+use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+use windows::core::{HSTRING, PWSTR};
 
 use crate::core::model::AddDownloadRequest;
 
@@ -93,6 +101,107 @@ impl IpcResponse {
 fn log_ipc(msg: &str) {
     // Release builds have no console (`windows_subsystem = "windows"`); std ignores the missing handle.
     eprintln!("[leanget] ipc: {msg}");
+}
+
+struct OwnedTokenHandle(HANDLE);
+
+// SAFETY: A Windows token `HANDLE` is a kernel object handle that can be transferred between
+// threads when ownership is moved exclusively; this wrapper only closes it once on drop.
+unsafe impl Send for OwnedTokenHandle {}
+
+impl Drop for OwnedTokenHandle {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            // SAFETY: `self.0` was opened by `OpenProcessToken` and is owned by this wrapper.
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+/// Security descriptor that lets only the current user (plus SYSTEM and Administrators) open
+/// the pipe. The process default DACL can be broader (for example for elevated accounts), so
+/// an explicit DACL keeps other local users off the IPC endpoint regardless of token policy.
+struct PipeSecurity {
+    descriptor: PSECURITY_DESCRIPTOR,
+}
+
+// SAFETY: the descriptor points to an immutable OS allocation owned by `PipeSecurity`. Sharing
+// it across threads only reads the pointer while `CreateNamedPipeW` copies the DACL, and the
+// allocation is freed exactly once on drop.
+unsafe impl Send for PipeSecurity {}
+unsafe impl Sync for PipeSecurity {}
+
+impl PipeSecurity {
+    fn current_user_only() -> Result<Self, windows::core::Error> {
+        // SAFETY: both OS allocations are owned by this scope; the SDDL descriptor is stored in
+        // `self` and freed on drop, the SID string is freed immediately after copying.
+        unsafe {
+            let sid = current_user_sid_string()?;
+            let sddl = HSTRING::from(format!("D:P(A;;GA;;;{sid})(A;;GA;;;SY)(A;;GA;;;BA)"));
+            let mut descriptor = PSECURITY_DESCRIPTOR::default();
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                &sddl,
+                SDDL_REVISION_1,
+                &mut descriptor,
+                None,
+            )?;
+            Ok(Self { descriptor })
+        }
+    }
+
+    fn attributes(&self) -> SECURITY_ATTRIBUTES {
+        SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: self.descriptor.0,
+            bInheritHandle: FALSE,
+        }
+    }
+}
+
+impl Drop for PipeSecurity {
+    fn drop(&mut self) {
+        if !self.descriptor.is_invalid() {
+            // SAFETY: `descriptor` was allocated by
+            // `ConvertStringSecurityDescriptorToSecurityDescriptorW` and is owned by `self`.
+            unsafe {
+                let _ = LocalFree(Some(HLOCAL(self.descriptor.0)));
+            }
+        }
+    }
+}
+
+/// Returns the current process user's SID in string form (`S-1-5-...`) for the pipe DACL.
+fn current_user_sid_string() -> Result<String, windows::core::Error> {
+    // SAFETY: the token handle is owned by `OwnedTokenHandle`; the token-user buffer is sized
+    // from the API's own length query; the returned SID string is freed with `LocalFree`.
+    unsafe {
+        let mut raw_token = HANDLE::default();
+        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw_token)?;
+        let token = OwnedTokenHandle(raw_token);
+
+        let mut needed = 0u32;
+        let _ = GetTokenInformation(token.0, TokenUser, None, 0, &mut needed);
+        if needed == 0 {
+            return Err(windows::core::Error::from_win32());
+        }
+        let mut buffer = vec![0u8; needed as usize];
+        GetTokenInformation(
+            token.0,
+            TokenUser,
+            Some(buffer.as_mut_ptr().cast()),
+            needed,
+            &mut needed,
+        )?;
+
+        let user = buffer.as_ptr().cast::<TOKEN_USER>().read_unaligned();
+        let mut sid_string = PWSTR::null();
+        ConvertSidToStringSidW(user.User.Sid, &mut sid_string)?;
+        let result = sid_string.to_string();
+        let _ = LocalFree(Some(HLOCAL(sid_string.0.cast())));
+        result.map_err(|_| windows::core::Error::from_win32())
+    }
 }
 
 struct OwnedPipeHandle(HANDLE);
@@ -201,14 +310,33 @@ impl IpcServer {
         let shutdown = Arc::new(AtomicBool::new(false));
 
         // Create the first pipe instance synchronously (with FILE_FLAG_FIRST_PIPE_INSTANCE) so the
-        // claim is atomic and callers can connect immediately.
-        let first_pipe = create_pipe_instance(&pipe_name, true)?;
+        // claim is atomic and callers can connect immediately. The explicit DACL is built once
+        // and reused for every instance; if it cannot be built we fall back to the process
+        // default DACL rather than disabling IPC entirely.
+        let security = match PipeSecurity::current_user_only() {
+            Ok(security) => Some(security),
+            Err(err) => {
+                log_ipc(&format!(
+                    "cannot build current-user pipe DACL ({err}); using process default"
+                ));
+                None
+            }
+        };
+        let first_pipe = create_pipe_instance(&pipe_name, true, security.as_ref())?;
 
         let server_pipe_name = pipe_name.clone();
         let server_shutdown = Arc::clone(&shutdown);
         let thread = thread::Builder::new()
             .name("leanget-ipc".to_string())
-            .spawn(move || accept_loop(server_pipe_name, first_pipe, dispatch, server_shutdown))?;
+            .spawn(move || {
+                accept_loop(
+                    server_pipe_name,
+                    first_pipe,
+                    dispatch,
+                    server_shutdown,
+                    security,
+                )
+            })?;
 
         Ok(Self {
             pipe_name,
@@ -249,6 +377,7 @@ fn accept_loop(
     first_pipe: OwnedPipeHandle,
     dispatch: Arc<IpcDispatch>,
     shutdown: Arc<AtomicBool>,
+    security: Option<PipeSecurity>,
 ) {
     let mut listener = Some(first_pipe);
     let mut backoff = ACCEPT_BACKOFF_MIN;
@@ -256,7 +385,7 @@ fn accept_loop(
     while !shutdown.load(Ordering::Acquire) {
         let pipe = match listener.take() {
             Some(p) => p,
-            None => match create_pipe_instance(&pipe_name, false) {
+            None => match create_pipe_instance(&pipe_name, false, security.as_ref()) {
                 Ok(p) => p,
                 Err(err) => {
                     log_ipc(&format!("cannot create pipe instance: {err}; retrying"));
@@ -291,7 +420,7 @@ fn accept_loop(
 
         // Re-arm a listening instance BEFORE serving, so there is never a zero-instance gap
         // (clients would see ERROR_FILE_NOT_FOUND and a second process could claim the name).
-        listener = match create_pipe_instance(&pipe_name, false) {
+        listener = match create_pipe_instance(&pipe_name, false, security.as_ref()) {
             Ok(next) => Some(next),
             Err(err) => {
                 log_ipc(&format!("cannot re-arm pipe listener: {err}"));
@@ -376,20 +505,23 @@ fn disconnect(pipe: &OwnedPipeHandle) {
 /// Creates one server-side pipe instance. `first` claims the name exclusively
 /// (`FILE_FLAG_FIRST_PIPE_INSTANCE`): it fails with [`IpcError::AlreadyRunning`] if any
 /// instance of the pipe already exists.
-fn create_pipe_instance(pipe_name: &str, first: bool) -> Result<OwnedPipeHandle, IpcError> {
+fn create_pipe_instance(
+    pipe_name: &str,
+    first: bool,
+    security: Option<&PipeSecurity>,
+) -> Result<OwnedPipeHandle, IpcError> {
     let wide = HSTRING::from(pipe_name);
     let open_mode = if first {
         PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE
     } else {
         PIPE_ACCESS_DUPLEX
     };
-    // SAFETY: `wide` is a valid null-terminated UTF-16 pipe name that outlives the call, and the
-    // security attributes pointer is `None` (default descriptor). Per Microsoft's documentation
-    // the default DACL grants full control to SYSTEM, Administrators and the creator, but only
-    // READ access to Everyone, so other local users cannot open the pipe for writing. It is NOT
-    // an explicit "current user only" ACL (that would need token/SID plumbing outside the
-    // enabled `windows` features). `PIPE_REJECT_REMOTE_CLIENTS` blocks network clients and
-    // `FILE_FLAG_FIRST_PIPE_INSTANCE` on the first instance prevents name squatting/duplicates.
+    let attributes = security.map(PipeSecurity::attributes);
+    // SAFETY: `wide` is a valid null-terminated UTF-16 pipe name that outlives the call.
+    // `attributes` (when present) is a stack SECURITY_ATTRIBUTES whose descriptor outlives the
+    // call through `security`. The DACL grants full control only to the current user, SYSTEM and
+    // Administrators, so other local users cannot open the pipe for writing. `PIPE_REJECT_REMOTE_CLIENTS`
+    // blocks network clients and `FILE_FLAG_FIRST_PIPE_INSTANCE` prevents name squatting/duplicates.
     let handle = unsafe {
         CreateNamedPipeW(
             &wide,
@@ -399,7 +531,9 @@ fn create_pipe_instance(pipe_name: &str, first: bool) -> Result<OwnedPipeHandle,
             64 * 1024,
             64 * 1024,
             0,
-            None,
+            attributes
+                .as_ref()
+                .map(|attributes| attributes as *const SECURITY_ATTRIBUTES),
         )
     };
     if handle == INVALID_HANDLE_VALUE || handle.is_invalid() {
@@ -599,6 +733,21 @@ mod tests {
 
     fn ok_handler(_cmd: IpcCommand) -> IpcResponse {
         IpcResponse::ok()
+    }
+
+    #[test]
+    fn current_user_sid_is_resolvable() {
+        let sid = current_user_sid_string().expect("current user SID");
+        assert!(sid.starts_with("S-1-"), "unexpected SID {sid}");
+    }
+
+    #[test]
+    fn pipe_security_descriptor_is_created() {
+        let security = PipeSecurity::current_user_only().expect("security descriptor");
+        assert!(
+            !security.descriptor.is_invalid(),
+            "the pipe DACL must be a valid security descriptor"
+        );
     }
 
     fn connect_raw(pipe: &str) -> std::fs::File {

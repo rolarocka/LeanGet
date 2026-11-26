@@ -27,6 +27,29 @@ pub enum AppMode {
     Quit,
 }
 
+/// Seconds between "queue finished" and an automatic sleep/shutdown.
+pub const POWER_COUNTDOWN_SECS: u8 = 15;
+
+/// Shared countdown for an after-completion sleep/shutdown. Living in `SharedAppContext` keeps
+/// the action alive while the main window is closed to Tray/Mini, and the single slot guarantees
+/// only one executor even when several monitors observe the same completion.
+#[derive(Debug, Clone, Copy)]
+pub struct PowerCountdown {
+    pub action: AfterCompletionAction,
+    deadline: Instant,
+}
+
+impl PowerCountdown {
+    /// Whole seconds left, rounded up, for the cancelable UI banner.
+    pub fn remaining_secs(self) -> u8 {
+        let millis = self
+            .deadline
+            .saturating_duration_since(Instant::now())
+            .as_millis();
+        millis.div_ceil(1000).min(u128::from(u8::MAX)) as u8
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct BrowserIntakeNotice {
     pub filename: String,
@@ -40,6 +63,9 @@ pub struct SharedAppContext {
     pub mode_tx: watch::Sender<AppMode>,
     pub intake_notice: Mutex<Option<BrowserIntakeNotice>>,
     pub after_completion: Mutex<AfterCompletionAction>,
+    /// Armed by a completion monitor; executed by the tray monitor. Access only through the
+    /// methods below so the single-slot invariant holds.
+    pub power_countdown: Mutex<Option<PowerCountdown>>,
 }
 
 impl SharedAppContext {
@@ -49,6 +75,47 @@ impl SharedAppContext {
 
     pub fn set_after_completion_action(&self, action: AfterCompletionAction) {
         *lock_recover(&self.after_completion) = action;
+    }
+
+    /// Arms the countdown once. Returns `false` when an action is already pending or `action`
+    /// is not a power action.
+    pub fn arm_power_countdown(&self, action: AfterCompletionAction) -> bool {
+        if !matches!(
+            action,
+            AfterCompletionAction::Sleep | AfterCompletionAction::Shutdown
+        ) {
+            return false;
+        }
+        let mut slot = lock_recover(&self.power_countdown);
+        if slot.is_some() {
+            return false;
+        }
+        *slot = Some(PowerCountdown {
+            action,
+            deadline: Instant::now() + Duration::from_secs(u64::from(POWER_COUNTDOWN_SECS)),
+        });
+        true
+    }
+
+    pub fn power_countdown(&self) -> Option<PowerCountdown> {
+        *lock_recover(&self.power_countdown)
+    }
+
+    pub fn cancel_power_countdown(&self) -> bool {
+        lock_recover(&self.power_countdown).take().is_some()
+    }
+
+    /// Returns the action once its deadline passed; the first caller wins and clears the slot.
+    pub fn take_due_power_action(&self) -> Option<AfterCompletionAction> {
+        let mut slot = lock_recover(&self.power_countdown);
+        if slot
+            .as_ref()
+            .is_some_and(|countdown| Instant::now() >= countdown.deadline)
+        {
+            slot.take().map(|countdown| countdown.action)
+        } else {
+            None
+        }
     }
 
     pub fn notify_browser_intake(&self, filename: String) {
@@ -465,6 +532,17 @@ pub fn detect_direct_download_url(text: &str) -> Option<(String, String)> {
 mod tests {
     use super::*;
     use crate::core::model::{DownloadItem, DownloadStatus};
+
+    #[test]
+    fn power_countdown_rounds_up_and_reports_expiry() {
+        let mut countdown = PowerCountdown {
+            action: AfterCompletionAction::Shutdown,
+            deadline: Instant::now() + Duration::from_millis(1500),
+        };
+        assert_eq!(countdown.remaining_secs(), 2);
+        countdown.deadline = Instant::now();
+        assert_eq!(countdown.remaining_secs(), 0);
+    }
 
     #[test]
     fn formats_bytes_speed_and_eta() {

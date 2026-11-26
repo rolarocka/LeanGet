@@ -16,7 +16,6 @@ use crate::core::model::{
 use crate::io::win32_shell;
 use crate::io::win32_window::{
     TaskbarProgress, TaskbarProgressState, flash_taskbar_icon, is_window_minimized,
-    shutdown_system, sleep_system,
 };
 use crate::ui::settings_view::SettingsView;
 use crate::ui::text_input::TextInput;
@@ -40,7 +39,6 @@ const DELETE_ARM_TIMEOUT: Duration = Duration::from_secs(3);
 const MIN_CUSTOM_LIMIT_BPS: u64 = 10 * 1024;
 /// Largest custom limit accepted (MB/s); anything above is certainly a typo.
 const MAX_CUSTOM_LIMIT_MB_S: f64 = 1_000_000.0;
-const POWER_COUNTDOWN_SECS: u8 = 15;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum HashVerifyState {
@@ -320,11 +318,14 @@ impl MainView {
                         if matches!(
                             act,
                             AfterCompletionAction::Sleep | AfterCompletionAction::Shutdown
-                        ) && this.power_countdown.is_none()
+                        ) && this.shared.arm_power_countdown(act)
                         {
-                            this.shared.set_after_completion_action(AfterCompletionAction::None);
-                            this.start_power_countdown(act, cx);
+                            this.start_power_display(cx);
                         }
+                    }
+                    if let Some(countdown) = this.shared.power_countdown() {
+                        this.power_countdown =
+                            Some((countdown.action, countdown.remaining_secs()));
                     }
                     this.snapshot = next_snap;
                     cx.notify();
@@ -401,7 +402,7 @@ impl MainView {
             .map(|i| i.id)
             .collect();
 
-        Self {
+        let mut this = Self {
             shared,
             focus_handle: cx.focus_handle(),
             url_input,
@@ -429,49 +430,42 @@ impl MainView {
             duplicate_prompt: None,
             seen_completed,
             power_countdown: None,
+        };
+        if this.shared.power_countdown().is_some() {
+            this.start_power_display(cx);
         }
+        this
     }
 
-    fn start_power_countdown(&mut self, action: AfterCompletionAction, cx: &mut Context<Self>) {
-        self.power_countdown = Some((action, POWER_COUNTDOWN_SECS));
+    /// Mirrors the shared power countdown into the banner once per half second. Execution is
+    /// owned by the tray monitor, so closing to Tray keeps the countdown alive.
+    fn start_power_display(&mut self, cx: &mut Context<Self>) {
+        self.power_countdown = self
+            .shared
+            .power_countdown()
+            .map(|countdown| (countdown.action, countdown.remaining_secs()));
         cx.notify();
         cx.spawn(async move |weak_self, cx| {
             loop {
-                cx.background_executor().timer(Duration::from_secs(1)).await;
-                let mut execute: Option<AfterCompletionAction> = None;
-                let res = weak_self.update(cx, |this, cx| {
-                    let Some((act, secs)) = this.power_countdown.as_mut() else {
-                        return;
-                    };
-                    if *secs <= 1 {
-                        execute = Some(*act);
-                        this.power_countdown = None;
-                    } else {
-                        *secs -= 1;
-                    }
-                    cx.notify();
-                });
-                if res.is_err() {
-                    break;
-                }
-                if let Some(act) = execute {
-                    let outcome = match act {
-                        AfterCompletionAction::Sleep => sleep_system(),
-                        AfterCompletionAction::Shutdown => shutdown_system(),
-                        _ => Ok(()),
-                    };
-                    if let Err(err) = outcome {
-                        let _ = weak_self.update(cx, |this, cx| {
-                            this.status_error = Some(err.to_string());
+                cx.background_executor()
+                    .timer(Duration::from_millis(500))
+                    .await;
+                let still_armed = weak_self.update(cx, |this, cx| {
+                    match this.shared.power_countdown() {
+                        Some(countdown) => {
+                            this.power_countdown =
+                                Some((countdown.action, countdown.remaining_secs()));
                             cx.notify();
-                        });
+                            true
+                        }
+                        None => {
+                            this.power_countdown = None;
+                            cx.notify();
+                            false
+                        }
                     }
-                    break;
-                }
-                let still_counting = weak_self
-                    .update(cx, |this, _| this.power_countdown.is_some())
-                    .unwrap_or(false);
-                if !still_counting {
+                });
+                if !matches!(still_armed, Ok(true)) {
                     break;
                 }
             }
@@ -1384,6 +1378,10 @@ impl Render for MainView {
                                     row_button(theme, "cancel-power-countdown", "Cancel")
                                         .text_color(theme.danger)
                                         .on_click(cx.listener(|this, _, _, cx| {
+                                            this.shared.cancel_power_countdown();
+                                            this.shared.set_after_completion_action(
+                                                AfterCompletionAction::None,
+                                            );
                                             this.power_countdown = None;
                                             cx.notify();
                                         })),
@@ -1552,6 +1550,9 @@ impl Render for MainView {
                                             AfterCompletionAction::Sleep => AfterCompletionAction::Shutdown,
                                             AfterCompletionAction::Shutdown => AfterCompletionAction::None,
                                         };
+                                        // Changing the hook cancels any countdown armed for the old one.
+                                        this.shared.cancel_power_countdown();
+                                        this.power_countdown = None;
                                         this.shared.set_after_completion_action(next);
                                         cx.notify();
                                     }))

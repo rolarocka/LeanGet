@@ -1087,6 +1087,8 @@ impl DownloadEngine {
         if existing_meta.is_none()
             && let Some(cd) = probe.content_disposition.as_deref()
         {
+            let previous_part_path = item.part_path.clone();
+            let previous_meta_path = item.meta_path.clone();
             let resolved = resolve_filename(Some(cd), &item.url, None);
             let sanitized = sanitize_windows_filename(&resolved);
             if sanitized != item.filename
@@ -1139,6 +1141,15 @@ impl DownloadEngine {
                     item.part_path = part_path_for(&new_target);
                     item.meta_path = meta_path_for(&new_target);
                     item.target_path = new_target;
+                    // A resolved name starts fresh (`existing_meta` is None), so any part/meta
+                    // under the previous name is unrecoverable and must not linger on disk or
+                    // inflate the deduplication reservation set.
+                    if item.part_path != previous_part_path {
+                        let _ = fs::remove_file(&previous_part_path);
+                    }
+                    if item.meta_path != previous_meta_path {
+                        let _ = fs::remove_file(&previous_meta_path);
+                    }
                 }
             }
         }
@@ -2018,6 +2029,7 @@ impl DownloadEngine {
                     match *cancel_watch.borrow() {
                         StopReason::Pause => {
                             flush_buf(&mut write_buf, &mut offset)?;
+                            item.downloaded_bytes = offset;
                             return Err(TaskAbort::Paused);
                         }
                         StopReason::CancelRemove => {
@@ -2045,6 +2057,7 @@ impl DownloadEngine {
                     match *cancel_watch.borrow() {
                         StopReason::Pause => {
                             flush_buf(&mut write_buf, &mut offset)?;
+                            item.downloaded_bytes = offset;
                             return Err(TaskAbort::Paused);
                         }
                         StopReason::CancelRemove => {
@@ -2070,6 +2083,21 @@ impl DownloadEngine {
             return Err(TaskAbort::Failed(format!(
                 "incomplete download: received {offset} of {total} bytes"
             )));
+        }
+        // The final rename does not flush file contents. Sync the data first so a crash right
+        // after completion cannot publish a truncated target (the ranged path does the same).
+        match tokio::task::spawn_blocking(move || file.sync_data()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                return Err(TaskAbort::Failed(format!(
+                    "failed to flush download file: {err}"
+                )));
+            }
+            Err(err) => {
+                return Err(TaskAbort::Failed(format!(
+                    "failed to flush download file: {err}"
+                )));
+            }
         }
         Ok(())
     }
@@ -3401,6 +3429,100 @@ mod tests {
         let done = wait_for_status(&mut rx, id, |s| matches!(s, DownloadStatus::Completed)).await;
         assert_eq!(fs::read(&done.target_path).expect("read target"), payload);
         assert!(!done.supports_ranges);
+
+        server.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn content_disposition_rename_removes_stale_part_file() {
+        let dir = fresh_dir("cd_cleanup");
+        let body = payload(4096);
+        let handler_body = body.clone();
+        let handler: Handler = Arc::new(move |req: &ParsedReq| {
+            let extra = "Content-Disposition: attachment; filename=\"after.bin\"\r\n";
+            if req.method.eq_ignore_ascii_case("HEAD") {
+                return vec![Step::Write(head_ok(handler_body.len(), extra))];
+            }
+            vec![
+                Step::Write(head_ok(handler_body.len(), extra)),
+                Step::Write(handler_body.clone()),
+            ]
+        });
+        let (url, _log, server) = spawn_script_server(handler).await;
+        let engine = engine_for(&dir, |_| {});
+        let mut rx = engine.subscribe();
+        let id = engine
+            .add_download(AddDownloadRequest {
+                url,
+                filename: Some("before.bin".to_string()),
+                ..Default::default()
+            })
+            .expect("add");
+
+        let old_part = part_path_for(&dir.join("before.bin"));
+        fs::write(&old_part, b"stale partial bytes").expect("stale part");
+
+        let done = wait_for_status(&mut rx, id, |s| matches!(s, DownloadStatus::Completed)).await;
+        assert_eq!(done.filename, "after.bin");
+        assert!(
+            !old_part.exists(),
+            "the stale .part under the pre-rename name must be removed"
+        );
+        assert_eq!(fs::read(&done.target_path).expect("target"), body);
+
+        server.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn pausing_a_single_stream_keeps_received_progress_visible() {
+        let dir = fresh_dir("single_pause");
+        let body = payload(1024 * 1024);
+        let handler: Handler = Arc::new(move |req: &ParsedReq| {
+            if req.method.eq_ignore_ascii_case("HEAD") {
+                // No Accept-Ranges: the engine must take the single-stream path.
+                return vec![Step::Write(head_ok(body.len(), ""))];
+            }
+            let mut steps = vec![Step::Write(head_ok(body.len(), ""))];
+            for chunk in body.chunks(32 * 1024) {
+                steps.push(Step::Write(chunk.to_vec()));
+                steps.push(Step::Sleep(Duration::from_millis(40)));
+            }
+            steps
+        });
+        let (url, _log, server) = spawn_script_server(handler).await;
+        let engine = engine_for(&dir, |_| {});
+        let mut rx = engine.subscribe();
+        let id = add_url(&engine, &url);
+
+        // Wait until bytes are flowing, then pause mid-transfer.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let progressed = rx
+                .borrow()
+                .items
+                .iter()
+                .find(|i| i.id == id)
+                .is_some_and(|i| i.downloaded_bytes > 0 && i.status.is_active());
+            if progressed {
+                break;
+            }
+            assert!(Instant::now() < deadline, "single-stream download never started");
+            let _ = tokio::time::timeout(Duration::from_millis(50), rx.changed()).await;
+        }
+        engine.pause(id);
+        let paused = wait_for_status(&mut rx, id, |s| matches!(s, DownloadStatus::Paused)).await;
+        assert!(
+            paused.downloaded_bytes > 0,
+            "paused single-stream must keep its received bytes, got {}",
+            paused.downloaded_bytes
+        );
+        assert_eq!(
+            paused.downloaded_bytes,
+            fs::metadata(&paused.part_path).expect("part file").len(),
+            "reported progress must match the bytes written to .part"
+        );
 
         server.abort();
         let _ = fs::remove_dir_all(&dir);
