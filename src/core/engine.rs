@@ -2704,6 +2704,20 @@ fn is_supported_archive(path: &Path) -> bool {
         || name.ends_with(".tar")
 }
 
+/// Limits for automatic archive extraction. Downloaded archives are untrusted input, so the
+/// extractor refuses decompression bombs instead of filling the disk: at most `max_entries`
+/// entries and `max_total_bytes` of written file data per archive.
+#[derive(Clone, Copy, Debug)]
+struct ExtractLimits {
+    max_entries: usize,
+    max_total_bytes: u64,
+}
+
+const DEFAULT_EXTRACT_LIMITS: ExtractLimits = ExtractLimits {
+    max_entries: 50_000,
+    max_total_bytes: 16 * 1024 * 1024 * 1024,
+};
+
 fn archive_dest_root(archive_path: &Path) -> PathBuf {
     let lower = archive_path
         .file_name()
@@ -2739,11 +2753,60 @@ fn safe_relative_archive_path(rel: &Path) -> Option<PathBuf> {
     (!clean.as_os_str().is_empty()).then_some(clean)
 }
 
-fn extract_tar_reader<R: std::io::Read>(reader: R, dest_root: &Path) -> Result<(), String> {
+/// Maps a validated relative archive path below `dest_root`, sanitizing every component for
+/// Windows. Traversal is already blocked, but entry names can still be device names (`CON`,
+/// `NUL`) or alternate-data-stream syntax (`name:stream`); passing those to `File::create`
+/// would open a device or an NTFS stream instead of a file below the destination.
+fn safe_archive_target(dest_root: &Path, rel: &Path) -> Option<PathBuf> {
+    let clean = safe_relative_archive_path(rel)?;
+    let mut out = dest_root.to_path_buf();
+    let mut pushed = false;
+    for comp in clean.components() {
+        if let Component::Normal(part) = comp {
+            out.push(sanitize_windows_filename(&part.to_string_lossy()));
+            pushed = true;
+        }
+    }
+    pushed.then_some(out)
+}
+
+/// Copies one archive entry into `writer`, aborting once the remaining extraction budget is
+/// exhausted. Accounting uses bytes actually written, so a lying entry header cannot bypass it.
+fn copy_entry_bounded<R: std::io::Read, W: std::io::Write>(
+    reader: R,
+    writer: &mut W,
+    remaining: &mut u64,
+    entry_name: &str,
+) -> Result<(), String> {
+    let mut limited = reader.take(remaining.saturating_add(1));
+    let written = std::io::copy(&mut limited, writer).map_err(|e| e.to_string())?;
+    if written > *remaining {
+        return Err(format!(
+            "archive entry '{entry_name}' exceeds the extraction size limit"
+        ));
+    }
+    *remaining -= written;
+    Ok(())
+}
+
+fn extract_tar_reader<R: std::io::Read>(
+    reader: R,
+    dest_root: &Path,
+    limits: ExtractLimits,
+) -> Result<(), String> {
     let mut archive = Archive::new(reader);
     let entries = archive.entries().map_err(|e| e.to_string())?;
+    let mut entry_count = 0usize;
+    let mut remaining = limits.max_total_bytes;
     for entry_res in entries {
         let mut entry = entry_res.map_err(|e| e.to_string())?;
+        entry_count = entry_count.saturating_add(1);
+        if entry_count > limits.max_entries {
+            return Err(format!(
+                "archive has more than {} entries",
+                limits.max_entries
+            ));
+        }
         let etype = entry.header().entry_type();
         if etype.is_symlink() || etype.is_hard_link() {
             continue;
@@ -2752,10 +2815,9 @@ fn extract_tar_reader<R: std::io::Read>(reader: R, dest_root: &Path) -> Result<(
             .path()
             .map_err(|e| e.to_string())?
             .into_owned();
-        let Some(safe_rel) = safe_relative_archive_path(&rel) else {
+        let Some(out_path) = safe_archive_target(dest_root, &rel) else {
             continue;
         };
-        let out_path = dest_root.join(safe_rel);
         if etype.is_dir() {
             fs::create_dir_all(&out_path).map_err(|e| e.to_string())?;
         } else if etype.is_file() {
@@ -2763,14 +2825,27 @@ fn extract_tar_reader<R: std::io::Read>(reader: R, dest_root: &Path) -> Result<(
                 fs::create_dir_all(parent).map_err(|e| e.to_string())?;
             }
             let mut out_file = File::create(&out_path).map_err(|e| e.to_string())?;
-            std::io::copy(&mut entry, &mut out_file).map_err(|e| e.to_string())?;
+            copy_entry_bounded(
+                &mut entry,
+                &mut out_file,
+                &mut remaining,
+                &rel.to_string_lossy(),
+            )?;
         }
     }
     Ok(())
 }
 
-/// Extracts `.zip`, `.tar.gz`, `.tgz`, or `.tar` into `<stem>/`, rejecting traversal or link entries.
+/// Extracts `.zip`, `.tar.gz`, `.tgz`, or `.tar` into `<stem>/`, rejecting traversal or link
+/// entries and enforcing [`DEFAULT_EXTRACT_LIMITS`].
 fn extract_archive_safely(archive_path: &Path) -> Result<bool, String> {
+    extract_archive_with_limits(archive_path, DEFAULT_EXTRACT_LIMITS)
+}
+
+fn extract_archive_with_limits(
+    archive_path: &Path,
+    limits: ExtractLimits,
+) -> Result<bool, String> {
     let lower = archive_path
         .file_name()
         .map(|s| s.to_string_lossy().to_ascii_lowercase())
@@ -2780,14 +2855,27 @@ fn extract_archive_safely(archive_path: &Path) -> Result<bool, String> {
     if lower.ends_with(".zip") {
         let file = File::open(archive_path).map_err(|e| e.to_string())?;
         let mut archive = zip::ZipArchive::new(file).map_err(|e| e.to_string())?;
+        if archive.len() > limits.max_entries {
+            return Err(format!(
+                "archive has {} entries; limit is {}",
+                archive.len(),
+                limits.max_entries
+            ));
+        }
         fs::create_dir_all(&dest_root).map_err(|e| e.to_string())?;
+        let mut remaining = limits.max_total_bytes;
 
         for idx in 0..archive.len() {
             let mut entry = archive.by_index(idx).map_err(|e| e.to_string())?;
+            if entry.is_symlink() {
+                continue;
+            }
             let Some(rel) = entry.enclosed_name() else {
                 continue;
             };
-            let out_path = dest_root.join(rel);
+            let Some(out_path) = safe_archive_target(&dest_root, &rel) else {
+                continue;
+            };
             if entry.is_dir() {
                 fs::create_dir_all(&out_path).map_err(|e| e.to_string())?;
                 continue;
@@ -2796,7 +2884,12 @@ fn extract_archive_safely(archive_path: &Path) -> Result<bool, String> {
                 fs::create_dir_all(parent).map_err(|e| e.to_string())?;
             }
             let mut out_file = File::create(&out_path).map_err(|e| e.to_string())?;
-            std::io::copy(&mut entry, &mut out_file).map_err(|e| e.to_string())?;
+            copy_entry_bounded(
+                &mut entry,
+                &mut out_file,
+                &mut remaining,
+                &rel.to_string_lossy(),
+            )?;
         }
         return Ok(true);
     }
@@ -2804,14 +2897,14 @@ fn extract_archive_safely(archive_path: &Path) -> Result<bool, String> {
     if lower.ends_with(".tar.gz") || lower.ends_with(".tgz") {
         let file = File::open(archive_path).map_err(|e| e.to_string())?;
         fs::create_dir_all(&dest_root).map_err(|e| e.to_string())?;
-        extract_tar_reader(GzDecoder::new(file), &dest_root)?;
+        extract_tar_reader(GzDecoder::new(file), &dest_root, limits)?;
         return Ok(true);
     }
 
     if lower.ends_with(".tar") {
         let file = File::open(archive_path).map_err(|e| e.to_string())?;
         fs::create_dir_all(&dest_root).map_err(|e| e.to_string())?;
-        extract_tar_reader(file, &dest_root)?;
+        extract_tar_reader(file, &dest_root, limits)?;
         return Ok(true);
     }
 
@@ -4562,6 +4655,142 @@ mod tests {
             "hello tar"
         );
         assert!(safe_relative_archive_path(Path::new("../escape.txt")).is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn archive_entry_names_are_sanitized_below_the_destination() {
+        let dest = Path::new(r"C:\downloads\bundle");
+        for (raw, expected) in [
+            ("CON", "_CON"),
+            ("sub/NUL.txt", r"sub\_NUL.txt"),
+            ("name:ads", "name_ads"),
+            ("trailing. ", "trailing"),
+            ("ok.txt", "ok.txt"),
+        ] {
+            let target = safe_archive_target(dest, Path::new(raw)).expect("safe target");
+            let rel = target.strip_prefix(dest).expect("below destination");
+            assert_eq!(rel.to_string_lossy(), expected, "entry {raw:?}");
+        }
+        assert!(safe_archive_target(dest, Path::new("../escape")).is_none());
+        assert!(safe_archive_target(dest, Path::new(r"..\escape")).is_none());
+    }
+
+    fn write_test_zip(path: &Path, files: &[(&str, &[u8])], links: &[(&str, &str)]) {
+        use std::io::Write as _;
+        let file = File::create(path).expect("zip create");
+        let mut writer = zip::ZipWriter::new(file);
+        let options = zip::write::SimpleFileOptions::default();
+        for (name, data) in files {
+            writer.start_file(*name, options).expect("zip entry");
+            writer.write_all(data).expect("zip write");
+        }
+        for (name, target) in links {
+            writer
+                .add_symlink(*name, *target, options)
+                .expect("zip symlink");
+        }
+        writer.finish().expect("zip finish");
+    }
+
+    #[test]
+    fn zip_extraction_skips_links_sanitizes_names_and_enforces_limits() {
+        let dir = fresh_dir("archive_limits");
+        let zip_path = dir.join("bundle.zip");
+        write_test_zip(
+            &zip_path,
+            &[("a.txt", b"aaaa"), ("CON", b"device"), ("sub/NUL.txt", b"nul")],
+            &[("link.txt", "a.txt")],
+        );
+
+        assert!(extract_archive_with_limits(
+            &zip_path,
+            ExtractLimits {
+                max_entries: 10,
+                max_total_bytes: 1024,
+            }
+        )
+        .expect("control extraction"));
+        let root = dir.join("bundle");
+        assert_eq!(fs::read(root.join("a.txt")).expect("a.txt"), b"aaaa");
+        assert_eq!(
+            fs::read(root.join("_CON")).expect("sanitized device"),
+            b"device"
+        );
+        assert_eq!(
+            fs::read(root.join("sub").join("_NUL.txt")).expect("sanitized nul"),
+            b"nul"
+        );
+        assert!(
+            !root.join("link.txt").exists(),
+            "zip symlink entries must be skipped"
+        );
+
+        let entry_limited = extract_archive_with_limits(
+            &zip_path,
+            ExtractLimits {
+                max_entries: 1,
+                max_total_bytes: 1024,
+            },
+        );
+        assert!(entry_limited.is_err(), "entry cap must reject the archive");
+
+        let _ = fs::remove_dir_all(&root);
+        let size_limited = extract_archive_with_limits(
+            &zip_path,
+            ExtractLimits {
+                max_entries: 10,
+                max_total_bytes: 5,
+            },
+        );
+        assert!(size_limited.is_err(), "size cap must reject the archive");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tar_extraction_enforces_the_size_limit() {
+        let dir = fresh_dir("tar_limits");
+        let mut builder = tar::Builder::new(Vec::new());
+        let data = b"0123456789";
+        let mut header = tar::Header::new_gnu();
+        header.set_size(data.len() as u64);
+        header.set_cksum();
+        builder
+            .append_data(&mut header, "big.txt", &data[..])
+            .expect("append");
+        let bytes = builder.into_inner().expect("finish tar");
+
+        let dest = dir.join("out");
+        fs::create_dir_all(&dest).expect("mkdir");
+        assert!(
+            extract_tar_reader(
+                &bytes[..],
+                &dest,
+                ExtractLimits {
+                    max_entries: 10,
+                    max_total_bytes: 5,
+                }
+            )
+            .is_err(),
+            "size cap must reject the oversized tar entry"
+        );
+
+        let _ = fs::remove_dir_all(&dest);
+        fs::create_dir_all(&dest).expect("mkdir");
+        assert!(
+            extract_tar_reader(
+                &bytes[..],
+                &dest,
+                ExtractLimits {
+                    max_entries: 10,
+                    max_total_bytes: 1024,
+                }
+            )
+            .is_ok(),
+            "control extraction succeeds"
+        );
+        assert_eq!(fs::read(dest.join("big.txt")).expect("read"), data.to_vec());
         let _ = fs::remove_dir_all(&dir);
     }
 

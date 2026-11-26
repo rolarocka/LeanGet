@@ -8,8 +8,8 @@ Fix commit: `01f2079` — `fix: harden redirect auth, timeouts, state persistenc
 
 Cross-compile and **Windows runtime gates pass** (verified 2026-11-26 on Windows 11). PR review/merge pending.
 
-Implemented: LG-01, LG-02, LG-04, LG-05, LG-06, LG-07, LG-09, LG-10, LG-12, LG-13.
-Open: LG-03 (named-pipe auth), LG-08 (archive hardening), LG-11 (power hook), LG-14–LG-17.
+Implemented: LG-01, LG-02, LG-04, LG-05, LG-06, LG-07, LG-08, LG-09, LG-10, LG-12, LG-13.
+Open: LG-03 (named-pipe auth), LG-11 (power hook), LG-14–LG-17.
 
 Changed files:
 - `src/core/engine.rs`
@@ -45,6 +45,23 @@ test's wait helper returned the first `Completed` snapshot. Completion is intent
 published before SHA-256/extraction for crash safety, so that snapshot still had
 `sha256_verified: None`. The test now waits for the snapshot carrying the post-processing
 result; the assertion is unchanged and engine behavior was not modified.
+
+## LG-08: Archive extraction hardening
+
+`extract_archive_safely` now treats archive contents as untrusted:
+
+- `ExtractLimits` caps entries (`50_000`) and extracted bytes (`16 GiB`) per archive, so a
+  decompression bomb errors out instead of filling the disk. Byte accounting uses data
+  actually written, not the entry header.
+- Every archive path component is passed through `sanitize_windows_filename`, blocking
+  device names (`CON`, `NUL`), alternate-data-stream syntax (`name:stream`), invalid
+  characters and trailing dots/spaces.
+- Zip entries flagged as symlinks are skipped (tar already skipped symlinks/hard links).
+- Traversal (`..`, absolute paths) remains rejected by `enclosed_name`/`safe_relative_archive_path`.
+
+Tests: `archive_entry_names_are_sanitized_below_the_destination`,
+`zip_extraction_skips_links_sanitizes_names_and_enforces_limits`,
+`tar_extraction_enforces_the_size_limit`.
 
 ## Next steps on Windows
 
