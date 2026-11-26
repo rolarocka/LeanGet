@@ -8,15 +8,15 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_ACCESS_DENIED, ERROR_NO_DATA, ERROR_PIPE_CONNECTED, HANDLE,
-    INVALID_HANDLE_VALUE,
+    CloseHandle, ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_NO_DATA, ERROR_PIPE_CONNECTED,
+    HANDLE, INVALID_HANDLE_VALUE,
 };
 use windows::Win32::Storage::FileSystem::{
     FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX, ReadFile, WriteFile,
 };
 use windows::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
-    PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT, PeekNamedPipe,
+    PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT, PeekNamedPipe, WaitNamedPipeW,
 };
 use windows::core::HSTRING;
 
@@ -391,7 +391,15 @@ fn create_pipe_instance(pipe_name: &str, first: bool) -> Result<OwnedPipeHandle,
     if handle == INVALID_HANDLE_VALUE || handle.is_invalid() {
         let err = windows::core::Error::from_win32();
         if first && err.code() == ERROR_ACCESS_DENIED.to_hresult() {
-            return Err(IpcError::AlreadyRunning);
+            // `FILE_FLAG_FIRST_PIPE_INSTANCE` yields `ERROR_ACCESS_DENIED` both when another
+            // instance owns the pipe and when the user lacks permission to create it. Probe
+            // whether the pipe actually exists before reporting `AlreadyRunning`.
+            // SAFETY: `wide` is a valid null-terminated UTF-16 pipe name.
+            let pipe_exists = unsafe { WaitNamedPipeW(&wide, 0).as_bool() }
+                || windows::core::Error::from_win32().code() != ERROR_FILE_NOT_FOUND.to_hresult();
+            if pipe_exists {
+                return Err(IpcError::AlreadyRunning);
+            }
         }
         return Err(IpcError::Win32(err));
     }

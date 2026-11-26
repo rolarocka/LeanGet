@@ -693,6 +693,7 @@ mod tests {
             referrer: None,
             user_agent: None,
             cookies: None,
+            had_cookies: false,
             created_at_unix: 0,
             segment_progress: Vec::new(),
         }

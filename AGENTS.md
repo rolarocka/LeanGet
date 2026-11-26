@@ -17,23 +17,24 @@ LeanGet is a minimalist, native Windows 11 HTTP/HTTPS download manager built wit
   - Pure-`std` Chromium Native Messaging host (<250 KB) with `#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]`.
   - Reads 4-byte little-endian length-prefixed JSON from `stdin`, forwards it over `\\.\pipe\LeanGet.IPC` (auto-launching `leanget.exe` if not running), and writes the length-prefixed JSON response to `stdout`.
 - **Browser Extension (`extension/`)**:
-  - MV3 extension (`manifest.json`, `background.js`, `popup.html`, `popup.js`) that intercepts downloads above `minSizeMB` (default 1 MB) or via context menu (*"Download with LeanGet"*), forwards URLs + cookies/headers to `dev.rolarocka.leanget`, and flashes a cyan `↓` badge.
+  - MV3 extension (`manifest.json`, `background.js`, `content.js`, `popup.html`, `popup.js`) that intercepts downloads above `minSizeMB` (default 1 MB) or via context menu (*"Download with LeanGet"*), supports `Alt+Click` bypass (`content.js`), forwards URLs + cookies/headers to `dev.rolarocka.leanget`, and flashes a cyan `↓` badge.
 
 ## 3. Module Map
-- `src/main.rs` — Entry point, CLI flags (`--tray`, `--smoke-exit-ms`, URL forwarding), single-instance IPC check, tray/IPC wiring, `AppMode` UI loop.
-- `src/config.rs` — `Config` and `PersistedState` (`%APPDATA%\LeanGet\{config,state}.toml`), normalization, corrupt-file backup recovery.
+- `src/main.rs` — Entry point, CLI flags (`--tray`, `--smoke-exit-ms`, URL forwarding), early single-instance IPC claim (`start_early`/`HandlerSlot`), tray/IPC wiring, `AppMode` UI loop.
+- `src/config.rs` — `Config` and `PersistedState` (`%APPDATA%\LeanGet\{config,state}.toml`), normalization, `.corrupt` backup recovery, custom Appearance hex/presets, proxy & `.zip` auto-extract settings.
 - `src/core/model.rs` — `DownloadItem`, `DownloadStatus`, `EngineSnapshot`, `AddDownloadRequest`.
-- `src/core/engine.rs` — `DownloadEngine`, queue scheduler (`schedule_queue`, `start_now`), HTTP probing, multi-segment & single-stream runners.
+- `src/core/engine.rs` — `DownloadEngine`, queue scheduler (`schedule_queue`, `start_now`, `retry_failed`), HTTP probing, cooperative segment retries, strict `If-Range` validators, runtime HTTP proxy swapping, `.zip` auto-extraction, multi-segment & single-stream runners.
+- `src/core/log_redact.rs` — Signed query token & credential redaction for stored/UI failure text.
 - `src/core/filename.rs` — RFC 5987 / `Content-Disposition` / URL filename resolution, path traversal & Windows reserved-name sanitization, file-type subfolder categorization, in-memory & disk deduplication.
 - `src/core/throttle.rs` — Global token-bucket rate limiter (`GlobalThrottle`).
 - `src/core/hash.rs` — Streaming SHA-256 computation and clipboard hash extraction.
 - `src/io/atomic_fs.rs` — Atomic temp-file write + replace (`write_atomic`).
-- `src/io/ipc.rs` — Named Pipe server & client (`IpcCommand`, `IpcResponse`).
-- `src/io/win32_window.rs` — HWND extraction, `TaskbarProgress` (`ITaskbarList3`), `flash_taskbar_icon`, `is_window_minimized`, `SleepInhibitor`, screen work-area clamping.
+- `src/io/ipc.rs` — Named Pipe server & client (`IpcCommand`, `IpcResponse`, `start_early`/`HandlerSlot`, per-connection workers).
+- `src/io/win32_window.rs` — HWND extraction, `DWMWCP_ROUND` mini-window styling, `TaskbarProgress` (`ITaskbarList3`), `flash_taskbar_icon`, `is_window_minimized`, `SleepInhibitor`, screen work-area clamping.
 - `src/io/win32_tray.rs` — Win32 notification icon, context menu, balloon notifications.
-- `src/io/win32_shell.rs` — `SHOpenFolderAndSelectItems` Explorer reveal.
+- `src/io/win32_shell.rs` — `open_file`, `open_folder_in_explorer`, and `SHOpenFolderAndSelectItems` Explorer reveal.
 - `src/io/native_host_reg.rs` — HKCU Native Messaging & Run-key autostart registration.
-- `src/ui/` — `mod.rs` (`SharedAppContext`, clipboard URL sniffer, formatters), `theme.rs`, `text_input.rs`, `main_view.rs`, `mini_view.rs`, `settings_view.rs`.
+- `src/ui/` — `mod.rs` (`SharedAppContext`, clipboard URL sniffer, formatters), `theme.rs`, `text_input.rs`, `main_view.rs` (filters, search, `Open`, `Retry failed`), `mini_view.rs` (resizable/translucent HUD + detail mode), `settings_view.rs` (Appearance hex/presets, Proxy, Auto-extract).
 
 ## 4. Build & Verification Commands (`pwsh`)
 Run all checks from `C:\Users\Admin\Documents\GitHub\LeanGet`:
@@ -50,7 +51,7 @@ cargo build --release
 Do **not** violate these constraints:
 1. **`gpui` Cargo Features**: Keep `gpui = { version = "0.2.2", default-features = false, features = ["font-kit"] }`. Enabling default `windows-manifest` causes an `RT_MANIFEST` linker collision with `build.rs`.
 2. **`reqwest` TLS**: Keep `reqwest = "0.12"` with `default-features = false, features = ["rustls-tls", "stream", "gzip"]`. Do not upgrade to `0.13` (pulls `aws-lc-rs`, requiring CMake/NASM).
-3. **Mini-View Dragging**: `window.start_window_move()` is a no-op on Windows in GPUI `0.2.2`, and calling `SendMessageW(WM_NCLBUTTONDOWN, HTCAPTION)` inside a GPUI `on_mouse_down` handler causes a `RefCell` re-entrancy panic (`abort`). Keep the `SetCapture` + `GetCursorPos` + `SetWindowPos` + `ReleaseCapture` pattern in `src/ui/mini_view.rs`.
+3. **Mini-View Dragging & Resizing**: `window.start_window_move()` is a no-op on Windows in GPUI `0.2.2`, and calling `SendMessageW(WM_NCLBUTTONDOWN, HTCAPTION)` inside a GPUI `on_mouse_down` handler causes a `RefCell` re-entrancy panic (`abort`). Keep the `SetCapture` + `GetCursorPos` + `SetWindowPos` + `ReleaseCapture` move pattern and register window-wide capture-phase `MouseMoveEvent`/`MouseUpEvent` resize listeners inside `canvas` (`DrawPhase::Paint`) driving `window.resize()` in `src/ui/mini_view.rs`.
 4. **Scrollable Containers**: GPUI `overflow_y_scroll()` requires `.id(...)` (`Stateful<Div>`).
 5. **Async & Channel Primitives**:
    - Use `tokio::task::JoinSet::join_next()` in `select!` loops (cancel-safe; never `Vec::remove(0)`).

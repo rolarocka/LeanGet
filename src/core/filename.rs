@@ -115,14 +115,32 @@ fn parse_content_disposition(header: &str) -> Option<String> {
 }
 
 /// Splits a header on `;` outside double-quoted strings, so `filename="a;b.zip"` stays whole.
+/// Handles `\"` escapes inside quotes and ignores an unbalanced opening quote.
 fn split_header_params(header: &str) -> Vec<&str> {
     let mut parts = Vec::new();
     let mut start = 0usize;
     let mut in_quotes = false;
+    let mut escaped = false;
     for (idx, ch) in header.char_indices() {
+        if in_quotes {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_quotes = false;
+            }
+            continue;
+        }
         match ch {
-            '"' => in_quotes = !in_quotes,
-            ';' if !in_quotes => {
+            '"' => {
+                // Only enter quoted mode if a matching unescaped closing quote exists ahead.
+                let rest = &header[idx + 1..];
+                if has_unescaped_quote(rest) {
+                    in_quotes = true;
+                }
+            }
+            ';' => {
                 parts.push(&header[start..idx]);
                 start = idx + 1;
             }
@@ -131,6 +149,20 @@ fn split_header_params(header: &str) -> Vec<&str> {
     }
     parts.push(&header[start..]);
     parts
+}
+
+fn has_unescaped_quote(s: &str) -> bool {
+    let mut escaped = false;
+    for ch in s.chars() {
+        if escaped {
+            escaped = false;
+        } else if ch == '\\' {
+            escaped = true;
+        } else if ch == '"' {
+            return true;
+        }
+    }
+    false
 }
 
 fn strip_matching_quotes(s: &str) -> &str {

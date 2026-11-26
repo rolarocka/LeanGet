@@ -77,18 +77,24 @@ pub fn rename_with_retry(from: &Path, to: &Path) -> Result<(), FsError> {
 /// Temp files older than this are leftovers of a crashed write, never of a live writer.
 const STALE_TMP_AGE: Duration = Duration::from_secs(60 * 60);
 
+const MAX_SWEPT_TARGETS: usize = 256;
+const MAX_SWEEP_DIR_ENTRIES: usize = 2048;
 static SWEPT_TARGETS: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
 
-/// Best-effort, once per target and process: removes `<file_name>.tmp.*` siblings that a crashed
+/// Best-effort, once per target (bounded): removes `<file_name>.tmp.*` siblings that a crashed
 /// earlier run left behind. Only files older than [`STALE_TMP_AGE`] are touched.
 fn sweep_stale_tmp_files(path: &Path, file_name: &str) {
     let swept = SWEPT_TARGETS.get_or_init(|| Mutex::new(HashSet::new()));
     let Ok(mut swept) = swept.lock() else {
         return;
     };
-    if !swept.insert(path.to_path_buf()) {
+    if swept.contains(path) {
         return;
     }
+    if swept.len() >= MAX_SWEPT_TARGETS {
+        swept.clear();
+    }
+    swept.insert(path.to_path_buf());
     drop(swept);
 
     let dir = match path.parent() {
@@ -100,7 +106,7 @@ fn sweep_stale_tmp_files(path: &Path, file_name: &str) {
     };
     let prefix = format!("{file_name}.tmp.");
     let now = SystemTime::now();
-    for entry in entries.flatten() {
+    for entry in entries.flatten().take(MAX_SWEEP_DIR_ENTRIES) {
         if !entry.file_name().to_string_lossy().starts_with(&prefix) {
             continue;
         }

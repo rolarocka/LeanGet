@@ -10,13 +10,28 @@ const PING_TIMEOUT_MS = 10000;
 const DEFAULT_SETTINGS = {
   enabled: true,
   minSizeMB: 1,
+  disabledSites: [],
 };
+
+let altBypassUntil = 0;
+
+function normalizeHost(rawUrl) {
+  try {
+    return new URL(rawUrl).hostname.replace(/^www\./i, "").toLowerCase();
+  } catch {
+    return "";
+  }
+}
 
 async function getSettings() {
   const stored = await chrome.storage.local.get(DEFAULT_SETTINGS);
+  const disabledSites = Array.isArray(stored.disabledSites)
+    ? stored.disabledSites.filter((s) => typeof s === "string" && s.length > 0)
+    : [];
   return {
     enabled: Boolean(stored.enabled),
     minSizeMB: Number.isFinite(Number(stored.minSizeMB)) ? Math.max(0, Number(stored.minSizeMB)) : 1,
+    disabledSites,
   };
 }
 
@@ -57,6 +72,10 @@ async function gatherCookies(url, storeContext = {}) {
   try {
     const query = { url };
     const storeId = await resolveCookieStoreId(storeContext);
+    // Never fall back to the default (non-incognito) store for an incognito download.
+    if (storeContext.incognito === true && storeId === undefined) {
+      return null;
+    }
     if (storeId !== undefined) query.storeId = storeId;
     const cookies = await chrome.cookies.getAll(query);
     if (!Array.isArray(cookies) || cookies.length === 0) {
@@ -127,21 +146,13 @@ chrome.runtime.onInstalled.addListener(async () => {
   }
 });
 
-// LeanGet now owns the transfer: remove Chrome's copy. Each step is independent so a failed
-// cancel (download already finished) cannot leave a duplicate file or a stale list entry.
+// LeanGet now owns the transfer: cancel Chrome's in-progress download and erase its list entry.
+// Never delete already-completed files on disk in case cancel raced with completion.
 async function dropBrowserDownload(id) {
   try {
     await chrome.downloads.cancel(id);
   } catch {
-    // Chrome may have completed the download before we cancelled it: delete that duplicate.
-    try {
-      const [done] = await chrome.downloads.search({ id });
-      if (done && done.state === "complete" && done.exists !== false) {
-        await chrome.downloads.removeFile(id);
-      }
-    } catch {
-      // Nothing more we can do; leave Chrome's copy alone.
-    }
+    // Download already completed or vanished; leave any finished file untouched.
   }
   try {
     await chrome.downloads.erase({ id });
@@ -167,47 +178,56 @@ chrome.downloads.onCreated.addListener(async (item) => {
     }
   }
 
-  const settings = await getSettings();
-  if (!settings.enabled) {
-    if (pausedByUs) {
-      try { await chrome.downloads.resume(item.id); } catch {}
+  let handedOff = false;
+  try {
+    if (Date.now() < altBypassUntil) {
+      return;
     }
-    return;
-  }
 
-  // Unknown size (totalBytes <= 0, e.g. chunked responses) is deliberately intercepted: the size
-  // threshold can only exclude downloads that are known to be small.
-  const minBytes = settings.minSizeMB * 1024 * 1024;
-  if (item.totalBytes > 0 && item.totalBytes < minBytes) {
-    if (pausedByUs) {
-      try { await chrome.downloads.resume(item.id); } catch {}
+    const settings = await getSettings();
+    if (!settings.enabled) {
+      return;
     }
-    return;
-  }
 
-  const cookies = await gatherCookies(targetUrl, { incognito: item.incognito });
-  const filename = item.filename
-    ? item.filename.split(/[/\\]/).pop() || null
-    : null;
+    const siteHost = normalizeHost(item.referrer || targetUrl);
+    if (siteHost && settings.disabledSites.includes(siteHost)) {
+      return;
+    }
 
-  const payload = {
-    cmd: "add_download",
-    url: targetUrl,
-    filename,
-    referrer: item.referrer || null,
-    user_agent: navigator.userAgent || null,
-    cookies,
-  };
+    // Unknown size (totalBytes <= 0, e.g. chunked responses) is deliberately intercepted: the size
+    // threshold can only exclude downloads that are known to be small.
+    const minBytes = settings.minSizeMB * 1024 * 1024;
+    if (item.totalBytes > 0 && item.totalBytes < minBytes) {
+      return;
+    }
 
-  const resp = await sendNative(payload);
-  if (resp && resp.ok === true) {
-    await dropBrowserDownload(item.id);
-    await flashBadge("↓", "#0284c7");
-  } else if (pausedByUs) {
-    // Native host unavailable: resume Chrome's download cleanly as fallback.
-    try {
-      await chrome.downloads.resume(item.id);
-    } catch {}
+    const cookies = await gatherCookies(targetUrl, { incognito: item.incognito });
+    const filename = item.filename
+      ? item.filename.split(/[/\\]/).pop() || null
+      : null;
+
+    const payload = {
+      cmd: "add_download",
+      url: targetUrl,
+      filename,
+      referrer: item.referrer || null,
+      user_agent: navigator.userAgent || null,
+      cookies,
+    };
+
+    const resp = await sendNative(payload);
+    if (resp && resp.ok === true) {
+      handedOff = true;
+      await dropBrowserDownload(item.id);
+      await flashBadge("↓", "#0284c7");
+    }
+  } finally {
+    if (pausedByUs && !handedOff) {
+      // Native host unavailable, disabled, below threshold, or settings read failed: resume Chrome.
+      try {
+        await chrome.downloads.resume(item.id);
+      } catch {}
+    }
   }
 });
 
@@ -237,6 +257,10 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
 });
 
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+  if (message && message.type === "alt_bypass") {
+    altBypassUntil = Date.now() + 3000;
+    return false;
+  }
   if (message && message.type === "ping") {
     (async () => {
       const resp = await sendNative({ cmd: "ping" }, PING_TIMEOUT_MS);

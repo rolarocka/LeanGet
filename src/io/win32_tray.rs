@@ -16,8 +16,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     IDI_APPLICATION, KillTimer, LoadIconW, MF_SEPARATOR, MF_STRING, MSG, PostMessageW,
     PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, SetTimer,
     SetWindowLongPtrW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TrackPopupMenu,
-    WINDOW_STYLE, WM_APP, WM_DESTROY, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WM_TIMER,
-    WNDCLASSW, WS_EX_TOOLWINDOW,
+    WINDOW_STYLE, WM_APP, WM_CLOSE, WM_DESTROY, WM_ENDSESSION, WM_LBUTTONUP, WM_NULL,
+    WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_EX_TOOLWINDOW,
 };
 use windows::core::{PCWSTR, w};
 
@@ -144,7 +144,15 @@ impl TrayController {
             false
         };
         if !tip_changed && prev_inhibit == inhibit_sleep {
-            return;
+            let inhibitor_matches = self
+                .shared
+                .inhibitor
+                .lock()
+                .map(|g| g.is_active() == inhibit_sleep)
+                .unwrap_or(true);
+            if inhibitor_matches {
+                return;
+            }
         }
         let raw = self.hwnd_raw.load(Ordering::Acquire);
         if raw != 0 {
@@ -224,6 +232,20 @@ fn ensure_tray_icon(hwnd: HWND, shared: &TrayShared) -> bool {
     };
     shared.icon_visible.store(ok, Ordering::Release);
     ok
+}
+
+/// Posts `WM_TRAY_BALLOON` if any balloons were queued before the icon was accepted.
+fn flush_pending_balloons(hwnd: HWND, shared: &TrayShared) {
+    let has_pending = shared
+        .pending_balloons
+        .lock()
+        .is_ok_and(|q| !q.is_empty());
+    if has_pending {
+        // SAFETY: `hwnd` is the tray thread's own live window.
+        unsafe {
+            let _ = PostMessageW(Some(hwnd), WM_TRAY_BALLOON, WPARAM(0), LPARAM(0));
+        }
+    }
 }
 
 /// Starts (or restarts) the retry timer that re-attempts `ensure_tray_icon`.
@@ -334,6 +356,7 @@ unsafe extern "system" fn tray_wnd_proc(
         if taskbar_created != 0 && msg == taskbar_created {
             if ensure_tray_icon(hwnd, shared) {
                 cancel_icon_retry(hwnd);
+                flush_pending_balloons(hwnd, shared);
             } else {
                 schedule_icon_retry(hwnd);
             }
@@ -379,11 +402,14 @@ unsafe extern "system" fn tray_wnd_proc(
                 && ensure_tray_icon(hwnd, shared)
             {
                 cancel_icon_retry(hwnd);
+                flush_pending_balloons(hwnd, shared);
             }
             LRESULT(0)
         }
         WM_TRAY_BALLOON => {
-            if let Some(shared) = shared_opt {
+            if let Some(shared) = shared_opt
+                && shared.icon_visible.load(Ordering::Acquire)
+            {
                 let drained: Vec<(String, String)> = shared
                     .pending_balloons
                     .lock()
@@ -400,6 +426,20 @@ unsafe extern "system" fn tray_wnd_proc(
                         let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
                     }
                 }
+            }
+            LRESULT(0)
+        }
+        WM_CLOSE => {
+            if let Some(shared) = shared_opt {
+                (shared.on_event)(TrayEvent::Quit);
+            }
+            LRESULT(0)
+        }
+        WM_ENDSESSION => {
+            if wparam.0 != 0
+                && let Some(shared) = shared_opt
+            {
+                (shared.on_event)(TrayEvent::Quit);
             }
             LRESULT(0)
         }

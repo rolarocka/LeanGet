@@ -176,13 +176,39 @@ struct RowView<'a> {
     delete_armed: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StatusFilter {
+    All,
+    Active,
+    Paused,
+    Completed,
+    Failed,
+}
+
+impl StatusFilter {
+    fn matches(self, status: &DownloadStatus) -> bool {
+        match self {
+            Self::All => true,
+            Self::Active => matches!(
+                status,
+                DownloadStatus::Queued | DownloadStatus::Probing | DownloadStatus::Downloading
+            ),
+            Self::Paused => matches!(status, DownloadStatus::Paused),
+            Self::Completed => matches!(status, DownloadStatus::Completed),
+            Self::Failed => matches!(status, DownloadStatus::Failed { .. }),
+        }
+    }
+}
+
 pub struct MainView {
     shared: Arc<SharedAppContext>,
     focus_handle: FocusHandle,
     url_input: Entity<TextInput>,
+    search_input: Entity<TextInput>,
     custom_speed_input: Entity<TextInput>,
     settings_view: Entity<SettingsView>,
     snapshot: EngineSnapshot,
+    status_filter: StatusFilter,
     show_settings: bool,
     show_speed_menu: bool,
     status_error: Option<String>,
@@ -215,7 +241,7 @@ impl MainView {
         cx: &mut Context<Self>,
     ) -> Self {
         let cfg = shared.config_snapshot();
-        let theme = ThemeTokens::resolve(cfg.theme, cfg.accent, cfg.contrast);
+        let theme = ThemeTokens::from_config(&cfg);
         let snapshot = shared.engine.snapshot();
         let mut speed_display = SpeedDisplay::default();
         speed_display.ingest(Instant::now(), &snapshot);
@@ -231,6 +257,9 @@ impl MainView {
             });
             input
         });
+
+        let search_input = cx.new(|cx| TextInput::new(cx, "Filter by filename…", theme));
+        cx.observe(&search_input, |_, _, cx| cx.notify()).detach();
 
         let weak_for_speed = cx.entity().downgrade();
         let custom_speed_input = cx.new(|cx| {
@@ -345,9 +374,11 @@ impl MainView {
             shared,
             focus_handle: cx.focus_handle(),
             url_input,
+            search_input,
             custom_speed_input,
             settings_view,
             snapshot,
+            status_filter: StatusFilter::All,
             show_settings: false,
             show_speed_menu: false,
             status_error: None,
@@ -719,9 +750,21 @@ impl MainView {
                             .items_center()
                             .gap_1p5()
                             .when(is_completed, |el| {
+                                let open_path = target_path.clone();
                                 let reveal_path = target_path.clone();
                                 let hash_path = target_path.clone();
                                 el.child(
+                                    row_button(
+                                        theme,
+                                        SharedString::from(format!("open-{}", id.0)),
+                                        "Open",
+                                    )
+                                    .text_color(theme.accent)
+                                    .on_click(move |_, _, _| {
+                                        let _ = win32_shell::open_file(&open_path);
+                                    }),
+                                )
+                                .child(
                                     row_button(
                                         theme,
                                         SharedString::from(format!("sha-{}", id.0)),
@@ -759,8 +802,19 @@ impl MainView {
                                 let shared_start = Arc::clone(shared);
                                 let shared_pause = Arc::clone(shared);
                                 el.when(is_queued, |el| {
+                                    let shared_next = Arc::clone(&shared_start);
                                     let shared_now = Arc::clone(&shared_start);
                                     el.child(
+                                        row_button(
+                                            theme,
+                                            SharedString::from(format!("next-{}", id.0)),
+                                            "Next",
+                                        )
+                                        .on_click(move |_, _, _| {
+                                            shared_next.engine.download_next(id);
+                                        }),
+                                    )
+                                    .child(
                                         row_button(
                                             theme,
                                             SharedString::from(format!("now-{}", id.0)),
@@ -770,6 +824,39 @@ impl MainView {
                                         .on_click(move |_, _, _| {
                                             shared_now.engine.start_now(id);
                                         }),
+                                    )
+                                })
+                                .when(!is_running && !is_queued, |el| {
+                                    el.child(
+                                        row_button(
+                                            theme,
+                                            SharedString::from(format!("url-{}", id.0)),
+                                            "Update URL",
+                                        )
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            let raw =
+                                                this.url_input.read(cx).text().trim().to_string();
+                                            if raw.is_empty() {
+                                                this.status_error = Some(
+                                                    "Paste the new URL in the bar above, then click Update URL."
+                                                        .to_string(),
+                                                );
+                                                cx.notify();
+                                                return;
+                                            }
+                                            match this.shared.engine.update_url(id, raw) {
+                                                Ok(()) => {
+                                                    this.url_input.update(cx, |input, cx| {
+                                                        input.set_text(String::new(), cx);
+                                                    });
+                                                    this.status_error = None;
+                                                }
+                                                Err(err) => {
+                                                    this.status_error = Some(err.to_string());
+                                                }
+                                            }
+                                            cx.notify();
+                                        })),
                                     )
                                 })
                                 .child({
@@ -840,10 +927,11 @@ impl Render for MainView {
         self.sync_taskbar_progress(window);
 
         let cfg = self.shared.config_snapshot();
-        let theme = ThemeTokens::resolve(cfg.theme, cfg.accent, cfg.contrast);
+        let theme = ThemeTokens::from_config(&cfg);
         if self.last_theme != theme {
             self.last_theme = theme;
             self.url_input.update(cx, |i, cx| i.set_theme(theme, cx));
+            self.search_input.update(cx, |i, cx| i.set_theme(theme, cx));
             self.custom_speed_input
                 .update(cx, |i, cx| i.set_theme(theme, cx));
         }
@@ -869,9 +957,20 @@ impl Render for MainView {
                 .into_any_element();
         }
 
+        let search_query = self.search_input.read(cx).text().trim().to_ascii_lowercase();
+        let has_failed = self
+            .snapshot
+            .items
+            .iter()
+            .any(|i| matches!(i.status, DownloadStatus::Failed { .. }));
         let items = self.snapshot.items.clone();
         let rows: Vec<_> = items
             .iter()
+            .filter(|item| {
+                self.status_filter.matches(&item.status)
+                    && (search_query.is_empty()
+                        || item.filename.to_ascii_lowercase().contains(&search_query))
+            })
             .map(|item| {
                 let hash_state = self.hash_states.get(&item.id).cloned();
                 let delete_armed = self.armed_delete == Some(item.id);
@@ -975,6 +1074,15 @@ impl Render for MainView {
                                     .on_click(cx.listener(|this, _, _, cx| this.submit_url_bar(cx)))
                                     .child("Download"),
                             )
+                            .when(has_failed, |el| {
+                                el.child(
+                                    row_button(theme, "retry-failed", "Retry failed")
+                                        .text_color(theme.warning)
+                                        .on_click(cx.listener(|this, _, _, _| {
+                                            this.shared.engine.retry_failed();
+                                        })),
+                                )
+                            })
                             .when(has_completed, |el| {
                                 el.child(
                                     row_button(theme, "clear-completed", "Clear completed").on_click(
@@ -985,6 +1093,58 @@ impl Render for MainView {
                                 )
                             }),
                     )
+                    .when(!self.snapshot.items.is_empty(), |el| {
+                        let filter_chips = [
+                            ("All", StatusFilter::All),
+                            ("Active", StatusFilter::Active),
+                            ("Paused", StatusFilter::Paused),
+                            ("Done", StatusFilter::Completed),
+                            ("Failed", StatusFilter::Failed),
+                        ];
+                        el.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div().flex().items_center().gap_1().children(
+                                        filter_chips.into_iter().map(|(label, filter)| {
+                                            let active = self.status_filter == filter;
+                                            div()
+                                                .id(SharedString::from(format!("flt-{label}")))
+                                                .px_2()
+                                                .py_0p5()
+                                                .rounded_md()
+                                                .text_xs()
+                                                .cursor_pointer()
+                                                .bg(if active {
+                                                    theme.accent
+                                                } else {
+                                                    theme.surface
+                                                })
+                                                .text_color(if active {
+                                                    theme.on_accent
+                                                } else {
+                                                    theme.text_muted
+                                                })
+                                                .border_1()
+                                                .border_color(if active {
+                                                    theme.accent
+                                                } else {
+                                                    theme.border
+                                                })
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.status_filter = filter;
+                                                    cx.notify();
+                                                }))
+                                                .child(label)
+                                        }),
+                                    ),
+                                )
+                                .child(div().w(px(180.0)).child(self.search_input.clone())),
+                        )
+                    })
                     .when_some(self.status_error.as_ref(), |el, err| {
                         el.child(div().text_xs().text_color(theme.danger).child(err.clone()))
                     })
@@ -1060,12 +1220,17 @@ impl Render for MainView {
                     .overflow_y_scroll()
                     .p_3()
                     .gap_2()
-                    .when(self.snapshot.items.is_empty(), |el| {
+                    .when(rows.is_empty(), |el| {
+                        let empty_msg = if self.snapshot.items.is_empty() {
+                            "Paste a URL (Ctrl+V), drop a link, or start a download in Chrome."
+                        } else {
+                            "No downloads match the current filter."
+                        };
                         el.justify_center().items_center().child(
                             div()
                                 .text_sm()
                                 .text_color(theme.text_muted)
-                                .child("Paste a URL (Ctrl+V), drop a link, or start a download in Chrome."),
+                                .child(empty_msg),
                         )
                     })
                     .children(rows),

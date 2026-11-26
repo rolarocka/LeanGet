@@ -6,7 +6,7 @@ use windows::Win32::Foundation::ERROR_SUCCESS;
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
 use windows::core::w;
 
-use crate::config::{AccentColor, ContrastMode, ThemeMode};
+use crate::config::{AccentColor, Config, ContrastMode, ThemeMode, parse_hex_rgb};
 use crate::ui::TtlCache;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -38,15 +38,38 @@ fn accent_hexes(accent: AccentColor, is_dark: bool) -> (u32, u32) {
     match (accent, is_dark) {
         (AccentColor::Sky, true) => (0x38bdf8, 0x7dd3fc),
         (AccentColor::Sky, false) => (0x0284c7, 0x0369a1),
+        (AccentColor::Cyan, true) => (0x22d3ee, 0x67e8f9),
+        (AccentColor::Cyan, false) => (0x0891b2, 0x0e7490),
+        (AccentColor::Indigo, true) => (0x818cf8, 0xa5b4fc),
+        (AccentColor::Indigo, false) => (0x4f46e5, 0x4338ca),
         (AccentColor::Emerald, true) => (0x10b981, 0x34d399),
         (AccentColor::Emerald, false) => (0x047857, 0x065f46),
         (AccentColor::Violet, true) => (0xa78bfa, 0xc4b5fd),
         (AccentColor::Violet, false) => (0x7c3aed, 0x6d28d9),
         (AccentColor::Rose, true) => (0xf472b6, 0xf9a8d4),
         (AccentColor::Rose, false) => (0xdb2777, 0xbe185d),
+        (AccentColor::Crimson, true) => (0xfb7185, 0xfda4af),
+        (AccentColor::Crimson, false) => (0xe11d48, 0xbe123c),
         (AccentColor::Amber, true) => (0xf59e0b, 0xfbbf24),
         (AccentColor::Amber, false) => (0xb45309, 0x92400e),
+        (AccentColor::Orange, true) => (0xfb923c, 0xfdba74),
+        (AccentColor::Orange, false) => (0xea580c, 0xc2410c),
+        (AccentColor::Mono, true) => (0xe4e4e7, 0xffffff),
+        (AccentColor::Mono, false) => (0x27272a, 0x18181b),
     }
+}
+
+/// Adjusts `hex` brightness towards white (if `target_white`) or black by `amount` (`0..=1`).
+fn shift_hex(hex: u32, target_white: bool, amount: f64) -> u32 {
+    let mix = |c: u32| -> u32 {
+        let cf = f64::from(c);
+        let dst = if target_white { 255.0 } else { 0.0 };
+        (cf + (dst - cf) * amount).round().clamp(0.0, 255.0) as u32
+    };
+    let r = mix((hex >> 16) & 0xff);
+    let g = mix((hex >> 8) & 0xff);
+    let b = mix(hex & 0xff);
+    (r << 16) | (g << 8) | b
 }
 
 /// WCAG relative luminance of an `0xRRGGBB` colour.
@@ -115,61 +138,96 @@ fn neutrals(is_dark: bool, contrast: ContrastMode) -> Neutrals {
 }
 
 impl ThemeTokens {
+    /// Resolves all theme tokens from `Config`, including optional custom `#RRGGBB` overrides.
+    pub fn from_config(cfg: &Config) -> Self {
+        Self::resolve_with_custom(
+            cfg.theme,
+            cfg.accent,
+            cfg.contrast,
+            cfg.custom_accent_hex.as_deref(),
+            cfg.custom_bg_hex.as_deref(),
+        )
+    }
+
     /// Resolves the tokens for the configured mode. `System` follows Windows (cached registry read).
     pub fn resolve(mode: ThemeMode, accent: AccentColor, contrast: ContrastMode) -> Self {
-        let is_dark = match mode {
-            ThemeMode::System => detect_system_dark_mode(),
-            ThemeMode::Light => false,
-            ThemeMode::OledDark => true,
+        Self::resolve_with_custom(mode, accent, contrast, None, None)
+    }
+
+    pub fn resolve_with_custom(
+        mode: ThemeMode,
+        accent: AccentColor,
+        contrast: ContrastMode,
+        custom_accent_hex: Option<&str>,
+        custom_bg_hex: Option<&str>,
+    ) -> Self {
+        let custom_bg = custom_bg_hex.and_then(parse_hex_rgb);
+        let is_dark = if let Some(bg_hex) = custom_bg {
+            hex_luminance(bg_hex) < 0.18
+        } else {
+            match mode {
+                ThemeMode::System => detect_system_dark_mode(),
+                ThemeMode::Light => false,
+                ThemeMode::OledDark => true,
+            }
         };
-        Self::resolve_for(is_dark, accent, contrast)
+        Self::resolve_for_with_custom(
+            is_dark,
+            accent,
+            contrast,
+            custom_accent_hex.and_then(parse_hex_rgb),
+            custom_bg,
+        )
     }
 
     /// Pure token table for an already-decided brightness.
     pub fn resolve_for(is_dark: bool, accent: AccentColor, contrast: ContrastMode) -> Self {
-        let (accent_hex, hover_hex) = accent_hexes(accent, is_dark);
+        Self::resolve_for_with_custom(is_dark, accent, contrast, None, None)
+    }
+
+    fn resolve_for_with_custom(
+        is_dark: bool,
+        accent: AccentColor,
+        contrast: ContrastMode,
+        custom_accent: Option<u32>,
+        custom_bg: Option<u32>,
+    ) -> Self {
+        let (accent_hex, hover_hex) = match custom_accent {
+            Some(hex) => (hex, shift_hex(hex, is_dark, 0.22)),
+            None => accent_hexes(accent, is_dark),
+        };
         let n = neutrals(is_dark, contrast);
         let selection: Hsla = rgb(accent_hex).into();
         let selection_bg = selection.opacity(if is_dark { 0.25 } else { 0.20 });
 
-        if is_dark {
-            Self {
-                is_dark: true,
-                bg: rgb(0x000000).into(),
-                surface: rgb(0x0d0d0f).into(),
-                surface_alt: rgb(0x141418).into(),
-                surface_hover: rgb(0x1c1c22).into(),
-                border: rgb(n.border).into(),
-                text_primary: rgb(n.text_primary).into(),
-                text_muted: rgb(n.text_muted).into(),
-                accent: rgb(accent_hex).into(),
-                accent_hover: rgb(hover_hex).into(),
-                on_accent: rgb(on_accent_hex(accent_hex)).into(),
-                success: rgb(0x34d399).into(),
-                warning: rgb(0xfbbf24).into(),
-                danger: rgb(0xf87171).into(),
-                progress_track: rgb(n.progress_track).into(),
-                selection_bg,
-            }
-        } else {
-            Self {
-                is_dark: false,
-                bg: rgb(0xffffff).into(),
-                surface: rgb(0xf8fafc).into(),
-                surface_alt: rgb(0xf1f5f9).into(),
-                surface_hover: rgb(0xe2e8f0).into(),
-                border: rgb(n.border).into(),
-                text_primary: rgb(n.text_primary).into(),
-                text_muted: rgb(n.text_muted).into(),
-                accent: rgb(accent_hex).into(),
-                accent_hover: rgb(hover_hex).into(),
-                on_accent: rgb(on_accent_hex(accent_hex)).into(),
-                success: rgb(0x059669).into(),
-                warning: rgb(0xd97706).into(),
-                danger: rgb(0xdc2626).into(),
-                progress_track: rgb(n.progress_track).into(),
-                selection_bg,
-            }
+        let (bg_hex, surface_hex, surface_alt_hex, surface_hover_hex) = match custom_bg {
+            Some(bg) => (
+                bg,
+                shift_hex(bg, is_dark, 0.05),
+                shift_hex(bg, is_dark, 0.09),
+                shift_hex(bg, is_dark, 0.14),
+            ),
+            None if is_dark => (0x000000, 0x0d0d0f, 0x141418, 0x1c1c22),
+            None => (0xffffff, 0xf8fafc, 0xf1f5f9, 0xe2e8f0),
+        };
+
+        Self {
+            is_dark,
+            bg: rgb(bg_hex).into(),
+            surface: rgb(surface_hex).into(),
+            surface_alt: rgb(surface_alt_hex).into(),
+            surface_hover: rgb(surface_hover_hex).into(),
+            border: rgb(n.border).into(),
+            text_primary: rgb(n.text_primary).into(),
+            text_muted: rgb(n.text_muted).into(),
+            accent: rgb(accent_hex).into(),
+            accent_hover: rgb(hover_hex).into(),
+            on_accent: rgb(on_accent_hex(accent_hex)).into(),
+            success: rgb(if is_dark { 0x34d399 } else { 0x059669 }).into(),
+            warning: rgb(if is_dark { 0xfbbf24 } else { 0xd97706 }).into(),
+            danger: rgb(if is_dark { 0xf87171 } else { 0xdc2626 }).into(),
+            progress_track: rgb(n.progress_track).into(),
+            selection_bg,
         }
     }
 }
@@ -220,12 +278,17 @@ fn read_system_dark_mode() -> bool {
 mod tests {
     use super::*;
 
-    const ACCENTS: [AccentColor; 5] = [
+    const ACCENTS: [AccentColor; 10] = [
         AccentColor::Sky,
+        AccentColor::Cyan,
+        AccentColor::Indigo,
         AccentColor::Emerald,
         AccentColor::Violet,
         AccentColor::Rose,
+        AccentColor::Crimson,
         AccentColor::Amber,
+        AccentColor::Orange,
+        AccentColor::Mono,
     ];
     const CONTRASTS: [ContrastMode; 2] = [ContrastMode::Default, ContrastMode::Strong];
 

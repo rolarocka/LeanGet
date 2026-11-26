@@ -84,6 +84,11 @@ pub struct DownloadItem {
     /// files that still contain the key loadable.
     #[serde(default, skip_serializing)]
     pub cookies: Option<String>,
+    /// True when the download was created with browser cookies, so after an app restart (when
+    /// `cookies` is `None`) resume fails cleanly instead of probing unauthenticated and wiping
+    /// `.part`/`.meta`.
+    #[serde(default)]
+    pub had_cookies: bool,
     pub created_at_unix: u64,
     #[serde(default)]
     pub segment_progress: Vec<f32>,
@@ -147,6 +152,7 @@ mod tests {
             referrer: None,
             user_agent: None,
             cookies: cookies.map(str::to_string),
+            had_cookies: cookies.is_some(),
             created_at_unix: 0,
             segment_progress: Vec::new(),
         }
@@ -158,7 +164,10 @@ mod tests {
         let encoded = toml::to_string(&sample_item(Some("sid=SECRET-COOKIE-VALUE")))
             .expect("serialize");
         assert!(!encoded.contains("SECRET-COOKIE-VALUE"), "{encoded}");
-        assert!(!encoded.contains("cookies"), "{encoded}");
+        assert!(
+            !encoded.lines().any(|l| l.trim_start().starts_with("cookies =")),
+            "{encoded}"
+        );
     }
 
     // E12 control: non-secret fields still round-trip, and old state files that still carry a

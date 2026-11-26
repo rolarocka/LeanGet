@@ -5,7 +5,10 @@ use std::time::{Duration, Instant};
 
 use gpui::{Context, Entity, SharedString, Window, div, prelude::*, px};
 
-use crate::config::{AccentColor, BrowserDownloadBehavior, CloseBehavior, ContrastMode, ThemeMode};
+use crate::config::{
+    AccentColor, BrowserDownloadBehavior, CloseBehavior, ContrastMode, ThemeMode, format_hex_rgb,
+    parse_hex_rgb,
+};
 use crate::io::native_host_reg::RegistrationStatus;
 use crate::io::{native_host_reg, win32_shell};
 use crate::ui::text_input::TextInput;
@@ -18,6 +21,11 @@ const REGISTRATION_STATUS_TTL: Duration = Duration::from_secs(2);
 pub struct SettingsView {
     shared: Arc<SharedAppContext>,
     ext_id_input: Entity<TextInput>,
+    custom_accent_input: Entity<TextInput>,
+    custom_bg_input: Entity<TextInput>,
+    proxy_input: Entity<TextInput>,
+    appearance_hex_error: Option<String>,
+    proxy_error: Option<String>,
     bridge_feedback: Option<(bool, String)>,
     registration_cache: TtlCache<RegistrationStatus>,
     autostart_error: Option<String>,
@@ -42,7 +50,8 @@ impl SettingsView {
         theme: ThemeTokens,
         cx: &mut Context<Self>,
     ) -> Self {
-        let initial_ext_id = shared.config_snapshot().extension_id;
+        let cfg = shared.config_snapshot();
+        let initial_ext_id = cfg.extension_id.clone();
         let ext_id_input = cx.new(|cx| {
             let mut input = TextInput::new(cx, "32-char Chromium Extension ID (a-p)", theme);
             if !initial_ext_id.is_empty() {
@@ -51,9 +60,53 @@ impl SettingsView {
             input
         });
 
+        let weak_accent = cx.entity().downgrade();
+        let initial_accent_hex = cfg.custom_accent_hex.clone().unwrap_or_default();
+        let custom_accent_input = cx.new(|cx| {
+            let mut input = TextInput::new(cx, "#RRGGBB (e.g. #00E5FF)", theme);
+            if !initial_accent_hex.is_empty() {
+                input.set_text(initial_accent_hex, cx);
+            }
+            input.on_submit(move |_, _, app| {
+                let _ = weak_accent.update(app, |view, cx| view.apply_custom_hex_inputs(cx));
+            });
+            input
+        });
+
+        let weak_bg = cx.entity().downgrade();
+        let initial_bg_hex = cfg.custom_bg_hex.clone().unwrap_or_default();
+        let custom_bg_input = cx.new(|cx| {
+            let mut input = TextInput::new(cx, "#RRGGBB (e.g. #0F172A)", theme);
+            if !initial_bg_hex.is_empty() {
+                input.set_text(initial_bg_hex, cx);
+            }
+            input.on_submit(move |_, _, app| {
+                let _ = weak_bg.update(app, |view, cx| view.apply_custom_hex_inputs(cx));
+            });
+            input
+        });
+
+        let weak_proxy = cx.entity().downgrade();
+        let initial_proxy = cfg.proxy_url.clone().unwrap_or_default();
+        let proxy_input = cx.new(|cx| {
+            let mut input = TextInput::new(cx, "http://127.0.0.1:8080 (empty = direct)", theme);
+            if !initial_proxy.is_empty() {
+                input.set_text(initial_proxy, cx);
+            }
+            input.on_submit(move |_, _, app| {
+                let _ = weak_proxy.update(app, |view, cx| view.apply_proxy_input(cx));
+            });
+            input
+        });
+
         Self {
             shared,
             ext_id_input,
+            custom_accent_input,
+            custom_bg_input,
+            proxy_input,
+            appearance_hex_error: None,
+            proxy_error: None,
             bridge_feedback: None,
             registration_cache: TtlCache::new(REGISTRATION_STATUS_TTL),
             autostart_error: None,
@@ -62,14 +115,77 @@ impl SettingsView {
 
     pub fn sync_theme(&mut self, theme: ThemeTokens, cx: &mut Context<Self>) {
         self.ext_id_input.update(cx, |input, cx| input.set_theme(theme, cx));
+        self.custom_accent_input
+            .update(cx, |input, cx| input.set_theme(theme, cx));
+        self.custom_bg_input
+            .update(cx, |input, cx| input.set_theme(theme, cx));
+        self.proxy_input
+            .update(cx, |input, cx| input.set_theme(theme, cx));
     }
 
-    /// Re-resolves the tokens from the saved config so the extension-ID input follows an
-    /// appearance change in the same frame; the main view re-renders through its observer.
+    fn apply_proxy_input(&mut self, cx: &mut Context<Self>) {
+        let raw = self.proxy_input.read(cx).text().trim().to_string();
+        let next = if raw.is_empty() { None } else { Some(raw) };
+        match self.shared.engine.set_proxy(next.as_deref()) {
+            Ok(()) => {
+                self.proxy_error = None;
+                self.shared.update_config(|c| c.proxy_url = next);
+            }
+            Err(err) => {
+                self.proxy_error = Some(err.to_string());
+            }
+        }
+        cx.notify();
+    }
+
+    /// Re-resolves the tokens from the saved config so the inputs follow an appearance change in
+    /// the same frame; the main view re-renders through its observer.
     fn apply_appearance(&mut self, cx: &mut Context<Self>) {
         let cfg = self.shared.config_snapshot();
-        self.sync_theme(ThemeTokens::resolve(cfg.theme, cfg.accent, cfg.contrast), cx);
+        self.sync_theme(ThemeTokens::from_config(&cfg), cx);
         cx.notify();
+    }
+
+    fn apply_custom_hex_inputs(&mut self, cx: &mut Context<Self>) {
+        let raw_accent = self.custom_accent_input.read(cx).text().trim().to_string();
+        let raw_bg = self.custom_bg_input.read(cx).text().trim().to_string();
+
+        let next_accent = if raw_accent.is_empty() {
+            None
+        } else if let Some(hex) = parse_hex_rgb(&raw_accent) {
+            Some(format_hex_rgb(hex))
+        } else {
+            self.appearance_hex_error =
+                Some("Invalid accent hex — use #RRGGBB (e.g. #00E5FF)".to_string());
+            cx.notify();
+            return;
+        };
+
+        let next_bg = if raw_bg.is_empty() {
+            None
+        } else if let Some(hex) = parse_hex_rgb(&raw_bg) {
+            Some(format_hex_rgb(hex))
+        } else {
+            self.appearance_hex_error =
+                Some("Invalid background hex — use #RRGGBB (e.g. #0F172A)".to_string());
+            cx.notify();
+            return;
+        };
+
+        self.appearance_hex_error = None;
+        if let Some(ref formatted) = next_accent {
+            self.custom_accent_input
+                .update(cx, |input, cx| input.set_text(formatted.clone(), cx));
+        }
+        if let Some(ref formatted) = next_bg {
+            self.custom_bg_input
+                .update(cx, |input, cx| input.set_text(formatted.clone(), cx));
+        }
+        self.shared.update_config(|c| {
+            c.custom_accent_hex = next_accent;
+            c.custom_bg_hex = next_bg;
+        });
+        self.apply_appearance(cx);
     }
 
     fn host_exe_path() -> PathBuf {
@@ -374,6 +490,57 @@ impl SettingsView {
                                 .gap_2p5()
                                 .child(appearance_row(
                                     theme,
+                                    "Presets",
+                                    div().flex().flex_wrap().justify_end().gap_1p5().children(
+                                        APPEARANCE_PRESETS.iter().map(|preset| {
+                                            let active = cfg.theme == preset.theme
+                                                && cfg.accent == preset.accent
+                                                && cfg.contrast == preset.contrast
+                                                && cfg.custom_accent_hex.is_none()
+                                                && cfg.custom_bg_hex.as_deref()
+                                                    == preset.custom_bg_hex;
+                                            let p_theme = preset.theme;
+                                            let p_accent = preset.accent;
+                                            let p_contrast = preset.contrast;
+                                            let p_bg = preset.custom_bg_hex.map(str::to_string);
+                                            action_chip(
+                                                theme,
+                                                SharedString::from(format!(
+                                                    "preset-{}",
+                                                    preset.label
+                                                )),
+                                                preset.label,
+                                                active,
+                                            )
+                                            .on_click(cx.listener(
+                                                move |this, _, _, cx| {
+                                                    let bg_val = p_bg.clone();
+                                                    this.custom_accent_input.update(
+                                                        cx,
+                                                        |input, cx| input.set_text(String::new(), cx),
+                                                    );
+                                                    this.custom_bg_input.update(cx, |input, cx| {
+                                                        input.set_text(
+                                                            bg_val.clone().unwrap_or_default(),
+                                                            cx,
+                                                        );
+                                                    });
+                                                    this.appearance_hex_error = None;
+                                                    this.shared.update_config(|c| {
+                                                        c.theme = p_theme;
+                                                        c.accent = p_accent;
+                                                        c.contrast = p_contrast;
+                                                        c.custom_accent_hex = None;
+                                                        c.custom_bg_hex = bg_val;
+                                                    });
+                                                    this.apply_appearance(cx);
+                                                },
+                                            ))
+                                        }),
+                                    ),
+                                ))
+                                .child(appearance_row(
+                                    theme,
                                     "Theme",
                                     div().flex().flex_wrap().justify_end().gap_2().children(
                                         [
@@ -387,10 +554,16 @@ impl SettingsView {
                                                 theme,
                                                 SharedString::from(format!("theme-{label}")),
                                                 label,
-                                                cfg.theme == mode,
+                                                cfg.theme == mode && cfg.custom_bg_hex.is_none(),
                                             )
                                             .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.shared.update_config(|c| c.theme = mode);
+                                                this.custom_bg_input.update(cx, |input, cx| {
+                                                    input.set_text(String::new(), cx);
+                                                });
+                                                this.shared.update_config(|c| {
+                                                    c.theme = mode;
+                                                    c.custom_bg_hex = None;
+                                                });
                                                 this.apply_appearance(cx);
                                             }))
                                         }),
@@ -401,6 +574,7 @@ impl SettingsView {
                                     "Accent",
                                     div()
                                         .flex()
+                                        .flex_wrap()
                                         .items_center()
                                         .justify_end()
                                         .gap_1p5()
@@ -411,12 +585,22 @@ impl SettingsView {
                                                     label,
                                                     accent,
                                                     cfg.contrast,
-                                                    cfg.accent == accent,
+                                                    cfg.custom_accent_hex.is_none()
+                                                        && cfg.accent == accent,
                                                 )
                                                 .on_click(cx.listener(
                                                     move |this, _, _, cx| {
-                                                        this.shared
-                                                            .update_config(|c| c.accent = accent);
+                                                        this.custom_accent_input.update(
+                                                            cx,
+                                                            |input, cx| {
+                                                                input.set_text(String::new(), cx);
+                                                            },
+                                                        );
+                                                        this.appearance_hex_error = None;
+                                                        this.shared.update_config(|c| {
+                                                            c.accent = accent;
+                                                            c.custom_accent_hex = None;
+                                                        });
                                                         this.apply_appearance(cx);
                                                     },
                                                 ))
@@ -424,13 +608,116 @@ impl SettingsView {
                                         ))
                                         .child(
                                             div()
-                                                .w(px(52.0))
+                                                .w(px(58.0))
                                                 .pl_1()
                                                 .text_xs()
                                                 .text_color(theme.text_muted)
-                                                .child(accent_label(cfg.accent)),
+                                                .child(
+                                                    cfg.custom_accent_hex
+                                                        .clone()
+                                                        .unwrap_or_else(|| {
+                                                            accent_label(cfg.accent).to_string()
+                                                        }),
+                                                ),
                                         ),
                                 ))
+                                .child(appearance_row(
+                                    theme,
+                                    "Custom Accent #",
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_end()
+                                        .gap_1p5()
+                                        .child(
+                                            div()
+                                                .w(px(20.0))
+                                                .h(px(20.0))
+                                                .rounded_sm()
+                                                .border_1()
+                                                .border_color(theme.border)
+                                                .bg(theme.accent),
+                                        )
+                                        .child(div().w(px(150.0)).child(self.custom_accent_input.clone()))
+                                        .child(
+                                            action_chip(theme, "apply-hex-accent", "Apply", false)
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.apply_custom_hex_inputs(cx);
+                                                })),
+                                        )
+                                        .when(cfg.custom_accent_hex.is_some(), |el| {
+                                            el.child(
+                                                action_chip(
+                                                    theme,
+                                                    "clear-hex-accent",
+                                                    "Reset",
+                                                    false,
+                                                )
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.custom_accent_input.update(
+                                                        cx,
+                                                        |input, cx| input.set_text(String::new(), cx),
+                                                    );
+                                                    this.appearance_hex_error = None;
+                                                    this.shared.update_config(|c| {
+                                                        c.custom_accent_hex = None;
+                                                    });
+                                                    this.apply_appearance(cx);
+                                                })),
+                                            )
+                                        }),
+                                ))
+                                .child(appearance_row(
+                                    theme,
+                                    "Custom BG #",
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_end()
+                                        .gap_1p5()
+                                        .child(
+                                            div()
+                                                .w(px(20.0))
+                                                .h(px(20.0))
+                                                .rounded_sm()
+                                                .border_1()
+                                                .border_color(theme.border)
+                                                .bg(theme.bg),
+                                        )
+                                        .child(div().w(px(150.0)).child(self.custom_bg_input.clone()))
+                                        .child(
+                                            action_chip(theme, "apply-hex-bg", "Apply", false)
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.apply_custom_hex_inputs(cx);
+                                                })),
+                                        )
+                                        .when(cfg.custom_bg_hex.is_some(), |el| {
+                                            el.child(
+                                                action_chip(theme, "clear-hex-bg", "Reset", false)
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.custom_bg_input.update(
+                                                            cx,
+                                                            |input, cx| {
+                                                                input.set_text(String::new(), cx);
+                                                            },
+                                                        );
+                                                        this.appearance_hex_error = None;
+                                                        this.shared.update_config(|c| {
+                                                            c.custom_bg_hex = None;
+                                                        });
+                                                        this.apply_appearance(cx);
+                                                    })),
+                                            )
+                                        }),
+                                ))
+                                .when_some(self.appearance_hex_error.clone(), |el, err| {
+                                    el.child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.danger)
+                                            .child(err),
+                                    )
+                                })
                                 .child(appearance_row(
                                     theme,
                                     "Contrast",
@@ -472,7 +759,42 @@ impl SettingsView {
                                             cx.notify();
                                         })),
                                     ),
-                                )),
+                                ))
+                                .child(appearance_row(
+                                    theme,
+                                    "HTTP Proxy",
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_end()
+                                        .gap_1p5()
+                                        .child(div().w(px(210.0)).child(self.proxy_input.clone()))
+                                        .child(
+                                            action_chip(theme, "apply-proxy", "Apply", false)
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.apply_proxy_input(cx);
+                                                })),
+                                        )
+                                        .when(cfg.proxy_url.is_some(), |el| {
+                                            el.child(
+                                                action_chip(theme, "clear-proxy", "Clear", false)
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.proxy_input.update(cx, |i, cx| {
+                                                            i.set_text(String::new(), cx);
+                                                        });
+                                                        this.apply_proxy_input(cx);
+                                                    })),
+                                            )
+                                        }),
+                                ))
+                                .when_some(self.proxy_error.clone(), |el, err| {
+                                    el.child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.danger)
+                                            .child(err),
+                                    )
+                                }),
                         ),
                     )
                     .child(
@@ -562,6 +884,20 @@ impl SettingsView {
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 let next = !this.shared.config_snapshot().auto_clear_completed_on_exit;
                                                 this.shared.update_config(|c| c.auto_clear_completed_on_exit = next);
+                                                cx.notify();
+                                            })),
+                                        )
+                                        .child(
+                                            action_chip(
+                                                theme,
+                                                "toggle-auto-extract-zip",
+                                                "Auto-extract .zip",
+                                                cfg.auto_extract_zip,
+                                            )
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                let next = !this.shared.config_snapshot().auto_extract_zip;
+                                                this.shared.update_config(|c| c.auto_extract_zip = next);
+                                                this.shared.engine.set_auto_extract_zip(next);
                                                 cx.notify();
                                             })),
                                         )
@@ -746,12 +1082,63 @@ fn action_chip(
         .child(label.to_string())
 }
 
-const ACCENT_CHOICES: [(&str, AccentColor); 5] = [
+const ACCENT_CHOICES: [(&str, AccentColor); 10] = [
     ("Sky", AccentColor::Sky),
+    ("Cyan", AccentColor::Cyan),
+    ("Indigo", AccentColor::Indigo),
     ("Emerald", AccentColor::Emerald),
     ("Violet", AccentColor::Violet),
     ("Rose", AccentColor::Rose),
+    ("Crimson", AccentColor::Crimson),
     ("Amber", AccentColor::Amber),
+    ("Orange", AccentColor::Orange),
+    ("Mono", AccentColor::Mono),
+];
+
+struct AppearancePreset {
+    label: &'static str,
+    theme: ThemeMode,
+    accent: AccentColor,
+    contrast: ContrastMode,
+    custom_bg_hex: Option<&'static str>,
+}
+
+const APPEARANCE_PRESETS: [AppearancePreset; 5] = [
+    AppearancePreset {
+        label: "OLED Cyan",
+        theme: ThemeMode::OledDark,
+        accent: AccentColor::Cyan,
+        contrast: ContrastMode::Default,
+        custom_bg_hex: None,
+    },
+    AppearancePreset {
+        label: "Midnight Violet",
+        theme: ThemeMode::OledDark,
+        accent: AccentColor::Violet,
+        contrast: ContrastMode::Default,
+        custom_bg_hex: Some("#0B0B14"),
+    },
+    AppearancePreset {
+        label: "Nordic Slate",
+        theme: ThemeMode::OledDark,
+        accent: AccentColor::Sky,
+        contrast: ContrastMode::Default,
+        custom_bg_hex: Some("#0F172A"),
+    },
+    AppearancePreset {
+        label: "Daylight Sky",
+        theme: ThemeMode::Light,
+        accent: AccentColor::Sky,
+        contrast: ContrastMode::Default,
+        custom_bg_hex: None,
+    },
+    AppearancePreset {
+        label: "High-Contrast Amber",
+        theme: ThemeMode::OledDark,
+        accent: AccentColor::Amber,
+        contrast: ContrastMode::Strong,
+        custom_bg_hex: None,
+    },
 ];
 
 fn accent_label(accent: AccentColor) -> &'static str {

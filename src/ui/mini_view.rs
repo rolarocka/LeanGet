@@ -1,29 +1,69 @@
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use gpui::{Context, CursorStyle, MouseButton, Window, div, prelude::*, px};
+use gpui::{
+    Context, CursorStyle, MouseButton, Pixels, Point, ScrollDelta, SharedString, Window, canvas,
+    div, prelude::*, px, size,
+};
 
 use crate::config::MiniWindowPos;
-use crate::core::model::EngineSnapshot;
+use crate::core::model::{DownloadItem, DownloadStatus, EngineSnapshot};
 use crate::io::win32_window::{
     PhysicalPoint, PhysicalRect, clamp_to_nearest_monitor, configure_mini_window, get_cursor_pos,
-    get_window_rect, release_capture, set_capture, set_window_position,
+    get_window_rect, release_capture, set_capture, set_window_bounds, set_window_position,
 };
 use crate::ui::theme::ThemeTokens;
 use crate::ui::{
-    AppMode, SharedAppContext, SpeedDisplay, format_eta, format_speed, hwnd_from_window,
+    AppMode, SharedAppContext, SpeedDisplay, format_bytes, format_eta, format_speed,
+    hwnd_from_window,
 };
 
 pub const MINI_WIDTH_PX: f32 = 300.0;
 pub const MINI_HEIGHT_PX: f32 = 64.0;
+const MINI_MIN_WIDTH: f32 = 280.0;
+const MINI_MAX_WIDTH: f32 = 760.0;
+const MINI_MIN_HEIGHT: f32 = 64.0;
+const MINI_MAX_HEIGHT: f32 = 520.0;
+/// Above this height, MiniView switches from the 1-line compact bar to the per-download detail list.
+const MINI_DETAIL_THRESHOLD_PX: f32 = 120.0;
+const DETAIL_NOTIFY_MIN_INTERVAL: Duration = Duration::from_millis(200);
+
+#[derive(Clone, Copy)]
+struct ResizeEdges {
+    right: bool,
+    bottom: bool,
+}
+
+fn compute_resized_dimensions(
+    start_w: f32,
+    start_h: f32,
+    dx: f32,
+    dy: f32,
+    edges: ResizeEdges,
+) -> (f32, f32) {
+    let new_w = if edges.right {
+        (start_w + dx).clamp(MINI_MIN_WIDTH, MINI_MAX_WIDTH).round()
+    } else {
+        start_w
+    };
+    let new_h = if edges.bottom {
+        (start_h + dy).clamp(MINI_MIN_HEIGHT, MINI_MAX_HEIGHT).round()
+    } else {
+        start_h
+    };
+    (new_w, new_h)
+}
 
 pub struct MiniView {
     shared: Arc<SharedAppContext>,
     snapshot: EngineSnapshot,
-    /// Smoothed total speed (the raw engine snapshot jumps at 20 Hz).
+    /// Smoothed total and per-item speeds (the raw engine snapshot jumps at 20 Hz).
     speed_display: SpeedDisplay,
     configured: bool,
+    last_detail_notify: Instant,
     drag_origin: Option<(PhysicalPoint, PhysicalPoint)>,
+    resize_origin: Option<(Point<Pixels>, (f32, f32), ResizeEdges)>,
+    last_requested_size: Option<(f32, f32)>,
 }
 
 impl MiniView {
@@ -51,9 +91,17 @@ impl MiniView {
             while rx.changed().await.is_ok() {
                 let next_snap = rx.borrow().clone();
                 let updated = weak_self.update(cx, |this, cx| {
-                    this.speed_display.ingest(Instant::now(), &next_snap);
+                    let now = Instant::now();
+                    let speed_changed = this.speed_display.ingest(now, &next_snap);
+                    let visible_changed = speed_changed
+                        || mini_visible_changed(&this.snapshot, &next_snap)
+                        || (now.duration_since(this.last_detail_notify) >= DETAIL_NOTIFY_MIN_INTERVAL
+                            && this.snapshot.active_count > 0);
                     this.snapshot = next_snap;
-                    cx.notify();
+                    if visible_changed {
+                        this.last_detail_notify = now;
+                        cx.notify();
+                    }
                 });
                 if updated.is_err() {
                     break;
@@ -85,11 +133,14 @@ impl MiniView {
             snapshot,
             speed_display,
             configured: false,
+            last_detail_notify: Instant::now(),
             drag_origin: None,
+            resize_origin: None,
+            last_requested_size: None,
         }
     }
 
-    fn ensure_native_topmost_and_clamped(&mut self, window: &Window) {
+    fn ensure_native_topmost_and_clamped(&mut self, window: &mut Window) {
         if self.configured {
             return;
         }
@@ -100,24 +151,48 @@ impl MiniView {
         };
         let _ = configure_mini_window(hwnd);
 
+        let cfg = self.shared.config_snapshot();
+        let scale = window.scale_factor().max(1.0);
         if let Some(current_rect) = get_window_rect(hwnd) {
-            let desired_rect = match self.shared.config_snapshot().mini_window_pos {
-                Some(pos) => PhysicalRect {
-                    left: pos.x,
-                    top: pos.y,
-                    right: pos.x + current_rect.width(),
-                    bottom: pos.y + current_rect.height(),
-                },
+            let desired_rect = match cfg.mini_window_pos {
+                Some(pos) => {
+                    let w = pos
+                        .width
+                        .map(|v| {
+                            ((v as f32).clamp(MINI_MIN_WIDTH, MINI_MAX_WIDTH) * scale).round()
+                                as i32
+                        })
+                        .unwrap_or_else(|| current_rect.width());
+                    let h = pos
+                        .height
+                        .map(|v| {
+                            ((v as f32).clamp(MINI_MIN_HEIGHT, MINI_MAX_HEIGHT) * scale).round()
+                                as i32
+                        })
+                        .unwrap_or_else(|| current_rect.height());
+                    PhysicalRect {
+                        left: pos.x,
+                        top: pos.y,
+                        right: pos.x + w,
+                        bottom: pos.y + h,
+                    }
+                }
                 None => current_rect,
             };
             let clamped = clamp_to_nearest_monitor(desired_rect);
-            set_window_position(
-                hwnd,
-                PhysicalPoint {
-                    x: clamped.left,
-                    y: clamped.top,
-                },
-            );
+            set_window_bounds(hwnd, clamped);
+        }
+    }
+
+    fn start_resize(&mut self, edges: ResizeEdges, start_pos: Point<Pixels>, window: &Window) {
+        if let Some(hwnd) = hwnd_from_window(window) {
+            let bounds_size = window.bounds().size;
+            let w = f32::from(bounds_size.width);
+            let h = f32::from(bounds_size.height);
+            set_capture(hwnd);
+            self.drag_origin = None;
+            self.resize_origin = Some((start_pos, (w, h), edges));
+            self.last_requested_size = Some((w, h));
         }
     }
 }
@@ -126,8 +201,23 @@ impl Render for MiniView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.ensure_native_topmost_and_clamped(window);
 
+        let weak_move = cx.entity().downgrade();
+        let weak_up = cx.entity().downgrade();
+
         let cfg = self.shared.config_snapshot();
-        let theme = ThemeTokens::resolve(cfg.theme, cfg.accent, cfg.contrast);
+        let theme = ThemeTokens::from_config(&cfg);
+        let bg_alpha = if cfg.mini_opacity_enabled {
+            f32::from(cfg.mini_opacity_pct.clamp(35, 100)) / 100.0
+        } else {
+            1.0
+        };
+        let surface_alpha = if cfg.mini_opacity_enabled {
+            (bg_alpha + 0.14).min(0.95)
+        } else {
+            1.0
+        };
+
+        let detail_mode = f32::from(window.bounds().size.height) >= MINI_DETAIL_THRESHOLD_PX;
 
         let title = if self.snapshot.active_count == 1 {
             self.snapshot
@@ -179,21 +269,151 @@ impl Render for MiniView {
                 .into_any_element()
         };
 
+        let opacity_label = if cfg.mini_opacity_enabled {
+            format!("{}%", cfg.mini_opacity_pct)
+        } else {
+            "◐".to_string()
+        };
+
         let has_intake_pulse = self.shared.active_browser_intake().is_some();
 
+        let detail_items: Vec<DownloadItem> = if detail_mode {
+            let mut list: Vec<DownloadItem> = self
+                .snapshot
+                .items
+                .iter()
+                .filter(|i| {
+                    matches!(
+                        i.status,
+                        DownloadStatus::Downloading
+                            | DownloadStatus::Probing
+                            | DownloadStatus::Queued
+                            | DownloadStatus::Paused
+                    )
+                })
+                .take(10)
+                .cloned()
+                .collect();
+            if list.is_empty() {
+                list = self.snapshot.items.iter().take(5).cloned().collect();
+            }
+            list
+        } else {
+            Vec::new()
+        };
+
         div()
+            .id("mini-root")
+            .relative()
             .flex()
             .flex_col()
             .justify_between()
             .size_full()
-            .bg(theme.bg)
-            .when(has_intake_pulse, |el| el.border_1().border_color(theme.accent))
+            .rounded(px(8.0))
+            .overflow_hidden()
+            .bg(theme.bg.opacity(bg_alpha))
+            .when(has_intake_pulse, |el| el.border_2().border_color(theme.accent))
+            .when(!has_intake_pulse, |el| el.border_1().border_color(theme.border))
             .px_2p5()
             .py_1p5()
+            .gap_1()
             .cursor(CursorStyle::OpenHand)
+            .child(
+                canvas(
+                    |_, _, _| {},
+                    move |_, (), window, _| {
+                        window.on_mouse_event(
+                            move |ev: &gpui::MouseMoveEvent, phase, window, cx| {
+                                if phase != gpui::DispatchPhase::Capture {
+                                    return;
+                                }
+                                let _ = weak_move.update(cx, |this, cx| {
+                                    if (this.drag_origin.is_some() || this.resize_origin.is_some())
+                                        && ev.pressed_button != Some(MouseButton::Left)
+                                    {
+                                        this.drag_origin = None;
+                                        this.resize_origin = None;
+                                        this.last_requested_size = None;
+                                        release_capture();
+                                        save_mini_position(&this.shared, window);
+                                        return;
+                                    }
+                                    if let Some((start_pos, (start_w, start_h), edges)) =
+                                        this.resize_origin
+                                    {
+                                        let dx = f32::from(ev.position.x - start_pos.x);
+                                        let dy = f32::from(ev.position.y - start_pos.y);
+                                        let (new_w, new_h) = compute_resized_dimensions(
+                                            start_w, start_h, dx, dy, edges,
+                                        );
+                                        let changed =
+                                            this.last_requested_size.is_none_or(|(lw, lh)| {
+                                                (lw - new_w).abs() >= 1.0
+                                                    || (lh - new_h).abs() >= 1.0
+                                            });
+                                        if changed {
+                                            this.last_requested_size = Some((new_w, new_h));
+                                            window.resize(size(px(new_w), px(new_h)));
+                                            cx.notify();
+                                        }
+                                    } else if let Some((start_cursor, start_win)) = this.drag_origin
+                                        && let Some(hwnd) = hwnd_from_window(window)
+                                        && let Some(cur) = get_cursor_pos()
+                                    {
+                                        set_window_position(
+                                            hwnd,
+                                            PhysicalPoint {
+                                                x: start_win.x + (cur.x - start_cursor.x),
+                                                y: start_win.y + (cur.y - start_cursor.y),
+                                            },
+                                        );
+                                    }
+                                });
+                            },
+                        );
+
+                        window.on_mouse_event(move |ev: &gpui::MouseUpEvent, phase, window, cx| {
+                            if phase != gpui::DispatchPhase::Capture
+                                || ev.button != MouseButton::Left
+                            {
+                                return;
+                            }
+                            let _ = weak_up.update(cx, |this, _| {
+                                if this.drag_origin.take().is_some()
+                                    || this.resize_origin.take().is_some()
+                                {
+                                    this.last_requested_size = None;
+                                    release_capture();
+                                    save_mini_position(&this.shared, window);
+                                }
+                            });
+                        });
+                    },
+                )
+                .absolute()
+                .size_0(),
+            )
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, _, window, _| {
+                cx.listener(|this, ev: &gpui::MouseDownEvent, window, _| {
+                    if this.resize_origin.is_some() {
+                        return;
+                    }
+                    // Fallback edge/corner hit check in case the pointer sits right on the outer border.
+                    let win_size = window.bounds().size;
+                    let near_right = f32::from(ev.position.x) >= f32::from(win_size.width) - 8.0;
+                    let near_bottom = f32::from(ev.position.y) >= f32::from(win_size.height) - 8.0;
+                    if near_right || near_bottom {
+                        this.start_resize(
+                            ResizeEdges {
+                                right: near_right,
+                                bottom: near_bottom,
+                            },
+                            ev.position,
+                            window,
+                        );
+                        return;
+                    }
                     if let Some(hwnd) = hwnd_from_window(window)
                         && let (Some(cursor), Some(rect)) = (get_cursor_pos(), get_window_rect(hwnd))
                     {
@@ -205,38 +425,6 @@ impl Render for MiniView {
                                 y: rect.top,
                             },
                         ));
-                    }
-                }),
-            )
-            .on_mouse_move(cx.listener(|this, _, window, _| {
-                if let Some((start_cursor, start_win)) = this.drag_origin
-                    && let Some(hwnd) = hwnd_from_window(window)
-                    && let Some(cur) = get_cursor_pos()
-                {
-                    set_window_position(
-                        hwnd,
-                        PhysicalPoint {
-                            x: start_win.x + (cur.x - start_cursor.x),
-                            y: start_win.y + (cur.y - start_cursor.y),
-                        },
-                    );
-                }
-            }))
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|this, _, window, _| {
-                    if this.drag_origin.take().is_some() {
-                        release_capture();
-                        save_mini_position(&this.shared, window);
-                    }
-                }),
-            )
-            .on_mouse_up_out(
-                MouseButton::Left,
-                cx.listener(|this, _, window, _| {
-                    if this.drag_origin.take().is_some() {
-                        release_capture();
-                        save_mini_position(&this.shared, window);
                     }
                 }),
             )
@@ -274,7 +462,42 @@ impl Render for MiniView {
                             .items_center()
                             .gap_1()
                             .child(
-                                mini_btn_el(theme, "mini-pause", pause_icon)
+                                mini_btn(theme, surface_alpha, "mini-opacity", opacity_label)
+                                    .when(cfg.mini_opacity_enabled, |el| {
+                                        el.border_color(theme.accent).text_color(theme.accent)
+                                    })
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.shared.update_config(|c| {
+                                            c.mini_opacity_enabled = !c.mini_opacity_enabled;
+                                        });
+                                        cx.notify();
+                                    }))
+                                    .on_scroll_wheel(cx.listener(
+                                        |this, ev: &gpui::ScrollWheelEvent, _, cx| {
+                                            let dy = match ev.delta {
+                                                ScrollDelta::Lines(pt) => pt.y,
+                                                ScrollDelta::Pixels(pt) => f32::from(pt.y) / 20.0,
+                                            };
+                                            if dy.abs() < 0.01 {
+                                                return;
+                                            }
+                                            let step: i32 = if dy > 0.0 { 5 } else { -5 };
+                                            this.shared.update_config(|c| {
+                                                let next = (i32::from(c.mini_opacity_pct) + step)
+                                                    .clamp(35, 100)
+                                                    as u8;
+                                                c.mini_opacity_pct = next;
+                                                c.mini_opacity_enabled = next < 100;
+                                            });
+                                            cx.notify();
+                                        },
+                                    )),
+                            )
+                            .child(
+                                mini_btn_el(theme, surface_alpha, "mini-pause", pause_icon)
                                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                         cx.stop_propagation();
                                     })
@@ -287,7 +510,7 @@ impl Render for MiniView {
                                     })),
                             )
                             .child(
-                                mini_btn(theme, "mini-expand", "↗")
+                                mini_btn(theme, surface_alpha, "mini-expand", "↗")
                                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                         cx.stop_propagation();
                                     })
@@ -297,7 +520,7 @@ impl Render for MiniView {
                                     })),
                             )
                             .child(
-                                mini_btn(theme, "mini-hide", "×")
+                                mini_btn(theme, surface_alpha, "mini-hide", "×")
                                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                         cx.stop_propagation();
                                     })
@@ -308,45 +531,284 @@ impl Render for MiniView {
                             ),
                     ),
             )
+            .when(detail_mode, |el| {
+                el.child(
+                    div()
+                        .id("mini-detail-list")
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .gap_1()
+                        .py_1()
+                        .when(detail_items.is_empty(), |list| {
+                            list.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.text_muted)
+                                    .child("No active downloads"),
+                            )
+                        })
+                        .children(detail_items.into_iter().map(|item| {
+                            let shown_speed = self.speed_display.row(item.id);
+                            render_mini_detail_row(
+                                theme,
+                                surface_alpha,
+                                &item,
+                                shown_speed,
+                                cfg.show_segment_progress,
+                            )
+                        })),
+                )
+            })
             .child(
                 div()
-                    .w_full()
-                    .h(px(4.0))
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .flex_1()
+                            .h(px(4.0))
+                            .rounded_sm()
+                            .bg(theme.progress_track)
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .h_full()
+                                    .w(gpui::relative(progress))
+                                    .bg(theme.accent),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("mini-resize-grip")
+                            .px_0p5()
+                            .text_xs()
+                            .text_color(theme.text_muted)
+                            .cursor(CursorStyle::ResizeUpLeftDownRight)
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, ev: &gpui::MouseDownEvent, window, cx| {
+                                    cx.stop_propagation();
+                                    this.start_resize(
+                                        ResizeEdges {
+                                            right: true,
+                                            bottom: true,
+                                        },
+                                        ev.position,
+                                        window,
+                                    );
+                                }),
+                            )
+                            .child("◢"),
+                    ),
+            )
+            // Flush edge & corner resize zones so grabbing any right/bottom edge resizes reliably.
+            .child(
+                div()
+                    .id("mini-resize-right")
+                    .absolute()
+                    .top_0()
+                    .bottom_6()
+                    .right_0()
+                    .w(px(8.0))
+                    .cursor(CursorStyle::ResizeLeftRight)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, ev: &gpui::MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
+                            this.start_resize(
+                                ResizeEdges {
+                                    right: true,
+                                    bottom: false,
+                                },
+                                ev.position,
+                                window,
+                            );
+                        }),
+                    ),
+            )
+            .child(
+                div()
+                    .id("mini-resize-bottom")
+                    .absolute()
+                    .left_0()
+                    .right_6()
+                    .bottom_0()
+                    .h(px(8.0))
+                    .cursor(CursorStyle::ResizeUpDown)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, ev: &gpui::MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
+                            this.start_resize(
+                                ResizeEdges {
+                                    right: false,
+                                    bottom: true,
+                                },
+                                ev.position,
+                                window,
+                            );
+                        }),
+                    ),
+            )
+            .child(
+                div()
+                    .id("mini-resize-corner")
+                    .absolute()
+                    .right_0()
+                    .bottom_0()
+                    .w(px(24.0))
+                    .h(px(24.0))
+                    .cursor(CursorStyle::ResizeUpLeftDownRight)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, ev: &gpui::MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
+                            this.start_resize(
+                                ResizeEdges {
+                                    right: true,
+                                    bottom: true,
+                                },
+                                ev.position,
+                                window,
+                            );
+                        }),
+                    ),
+            )
+    }
+}
+
+fn render_mini_detail_row(
+    theme: ThemeTokens,
+    surface_alpha: f32,
+    item: &DownloadItem,
+    shown_speed_bps: u64,
+    show_segments: bool,
+) -> impl IntoElement + use<> {
+    let frac = item.progress_fraction().unwrap_or(0.0).clamp(0.0, 1.0);
+    let size_text = match item.total_bytes {
+        Some(total) => format!(
+            "{} / {}",
+            format_bytes(item.downloaded_bytes),
+            format_bytes(total)
+        ),
+        None => format_bytes(item.downloaded_bytes),
+    };
+    let status_text = match &item.status {
+        DownloadStatus::Downloading => format!(
+            "{size_text} · {} · {}",
+            format_speed(shown_speed_bps),
+            format_eta(item.eta_secs)
+        ),
+        DownloadStatus::Probing => "Probing…".to_string(),
+        DownloadStatus::Queued => "Queued".to_string(),
+        DownloadStatus::Paused => format!("Paused · {size_text}"),
+        DownloadStatus::Completed => format!("Done · {size_text}"),
+        DownloadStatus::Failed { error } => format!("Failed: {error}"),
+    };
+
+    let bar = if show_segments && !item.segment_progress.is_empty() {
+        div()
+            .flex()
+            .w_full()
+            .h(px(3.0))
+            .gap(px(1.5))
+            .children(item.segment_progress.iter().map(|&p| {
+                div()
+                    .flex_1()
+                    .h_full()
                     .rounded_sm()
                     .bg(theme.progress_track)
                     .overflow_hidden()
                     .child(
                         div()
                             .h_full()
-                            .w(gpui::relative(progress))
+                            .w(gpui::relative(p.clamp(0.0, 1.0)))
                             .bg(theme.accent),
-                    ),
-            )
-    }
+                    )
+            }))
+            .into_any_element()
+    } else {
+        div()
+            .w_full()
+            .h(px(3.0))
+            .rounded_sm()
+            .bg(theme.progress_track)
+            .overflow_hidden()
+            .child(div().h_full().w(gpui::relative(frac)).bg(theme.accent))
+            .into_any_element()
+    };
+
+    div()
+        .flex()
+        .flex_col()
+        .gap_0p5()
+        .px_1p5()
+        .py_1()
+        .rounded_sm()
+        .bg(theme.surface.opacity(surface_alpha))
+        .border_1()
+        .border_color(theme.border)
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_xs()
+                        .text_color(theme.text_primary)
+                        .truncate()
+                        .child(item.filename.clone()),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.text_muted)
+                        .child(format!("{:.0}%", frac * 100.0)),
+                ),
+        )
+        .child(
+            div()
+                .text_xs()
+                .text_color(theme.text_muted)
+                .truncate()
+                .child(status_text),
+        )
+        .child(bar)
 }
 
 fn mini_btn(
     theme: ThemeTokens,
+    surface_alpha: f32,
     id: &'static str,
-    label: &'static str,
+    label: impl Into<SharedString>,
 ) -> gpui::Stateful<gpui::Div> {
-    mini_btn_el(theme, id, label.into_any_element())
+    mini_btn_el(theme, surface_alpha, id, label.into().into_any_element())
 }
 
 fn mini_btn_el(
     theme: ThemeTokens,
+    surface_alpha: f32,
     id: &'static str,
     child: gpui::AnyElement,
 ) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
-        .w(px(24.0))
+        .min_w(px(24.0))
         .h(px(24.0))
+        .px_1()
         .flex()
         .items_center()
         .justify_center()
         .rounded_md()
-        .bg(theme.surface_alt)
+        .bg(theme.surface_alt.opacity(surface_alpha))
         .border_1()
         .border_color(theme.border)
         .text_xs()
@@ -356,15 +818,132 @@ fn mini_btn_el(
         .child(child)
 }
 
+fn mini_visible_changed(prev: &EngineSnapshot, next: &EngineSnapshot) -> bool {
+    if prev.active_count != next.active_count || prev.all_paused != next.all_paused {
+        return true;
+    }
+    let prev_p = prev.aggregate_progress.unwrap_or(0.0).clamp(0.0, 1.0);
+    let next_p = next.aggregate_progress.unwrap_or(0.0).clamp(0.0, 1.0);
+    // 300 px bar: ignore sub-pixel (< 1 px) progress changes between 500 ms speed ticks.
+    if (next_p - prev_p).abs() >= (1.0 / MINI_WIDTH_PX)
+        || (prev.aggregate_progress.is_some() != next.aggregate_progress.is_some())
+    {
+        return true;
+    }
+    let prev_eta = prev
+        .items
+        .iter()
+        .filter(|i| i.status.is_active())
+        .filter_map(|i| i.eta_secs)
+        .max();
+    let next_eta = next
+        .items
+        .iter()
+        .filter(|i| i.status.is_active())
+        .filter_map(|i| i.eta_secs)
+        .max();
+    if prev_eta != next_eta {
+        return true;
+    }
+    if next.active_count == 1 {
+        let prev_name = prev
+            .items
+            .iter()
+            .find(|i| i.status.is_active())
+            .map(|i| i.filename.as_str());
+        let next_name = next
+            .items
+            .iter()
+            .find(|i| i.status.is_active())
+            .map(|i| i.filename.as_str());
+        if prev_name != next_name {
+            return true;
+        }
+    }
+    false
+}
+
 fn save_mini_position(shared: &SharedAppContext, window: &Window) {
     if let Some(hwnd) = hwnd_from_window(window)
         && let Some(rect) = get_window_rect(hwnd)
     {
+        let logical_size = window.bounds().size;
         shared.update_config(|cfg| {
             cfg.mini_window_pos = Some(MiniWindowPos {
                 x: rect.left,
                 y: rect.top,
+                width: Some(
+                    f32::from(logical_size.width)
+                        .round()
+                        .clamp(MINI_MIN_WIDTH, MINI_MAX_WIDTH) as u32,
+                ),
+                height: Some(
+                    f32::from(logical_size.height)
+                        .round()
+                        .clamp(MINI_MIN_HEIGHT, MINI_MAX_HEIGHT) as u32,
+                ),
             });
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compute_resized_dimensions_respects_active_edges_and_bounds() {
+        assert_eq!(
+            compute_resized_dimensions(
+                300.0,
+                64.0,
+                140.4,
+                95.6,
+                ResizeEdges {
+                    right: true,
+                    bottom: false,
+                },
+            ),
+            (440.0, 64.0)
+        );
+        assert_eq!(
+            compute_resized_dimensions(
+                300.0,
+                64.0,
+                140.4,
+                95.6,
+                ResizeEdges {
+                    right: false,
+                    bottom: true,
+                },
+            ),
+            (300.0, 160.0)
+        );
+        assert_eq!(
+            compute_resized_dimensions(
+                300.0,
+                64.0,
+                900.0,
+                900.0,
+                ResizeEdges {
+                    right: true,
+                    bottom: true,
+                },
+            ),
+            (MINI_MAX_WIDTH, MINI_MAX_HEIGHT)
+        );
+        assert_eq!(
+            compute_resized_dimensions(
+                300.0,
+                64.0,
+                -500.0,
+                -200.0,
+                ResizeEdges {
+                    right: true,
+                    bottom: true,
+                },
+            ),
+            (MINI_MIN_WIDTH, MINI_MIN_HEIGHT)
+        );
     }
 }

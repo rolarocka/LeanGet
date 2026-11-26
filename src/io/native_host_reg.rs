@@ -108,10 +108,11 @@ pub fn register_native_host(extension_id: &str, host_exe_path: &Path) -> Result<
         read_hkcu_default_sz,
         |subkey| write_hkcu_default_sz(subkey, &manifest_str),
         |subkey, previous| match previous {
-            Some(value) => {
+            PreviousKeyState::Value(value) => {
                 let _ = write_hkcu_default_sz(subkey, &value);
             }
-            None => delete_hkcu_key(subkey),
+            PreviousKeyState::NotFound => delete_hkcu_key(subkey),
+            PreviousKeyState::Unreadable => {}
         },
     );
 
@@ -166,12 +167,18 @@ pub fn registration_status(host_exe_path: &Path) -> RegistrationStatus {
     RegistrationStatus {
         manifest_exists: manifest_path.exists(),
         host_exe_exists: host_exe_path.exists(),
-        chrome_registered: read_hkcu_default_sz(BROWSER_KEY_PATHS[0])
-            .is_some_and(|v| v.eq_ignore_ascii_case(&expected)),
-        brave_registered: read_hkcu_default_sz(BROWSER_KEY_PATHS[1])
-            .is_some_and(|v| v.eq_ignore_ascii_case(&expected)),
-        edge_registered: read_hkcu_default_sz(BROWSER_KEY_PATHS[2])
-            .is_some_and(|v| v.eq_ignore_ascii_case(&expected)),
+        chrome_registered: matches!(
+            read_hkcu_default_sz(BROWSER_KEY_PATHS[0]),
+            PreviousKeyState::Value(v) if v.eq_ignore_ascii_case(&expected)
+        ),
+        brave_registered: matches!(
+            read_hkcu_default_sz(BROWSER_KEY_PATHS[1]),
+            PreviousKeyState::Value(v) if v.eq_ignore_ascii_case(&expected)
+        ),
+        edge_registered: matches!(
+            read_hkcu_default_sz(BROWSER_KEY_PATHS[2]),
+            PreviousKeyState::Value(v) if v.eq_ignore_ascii_case(&expected)
+        ),
         manifest_path,
     }
 }
@@ -295,7 +302,13 @@ fn delete_hkcu_value(subkey: &str, value_name: &str) -> Result<(), RegError> {
     }
 }
 
-fn read_hkcu_default_sz(subkey: &str) -> Option<String> {
+enum PreviousKeyState {
+    NotFound,
+    Value(String),
+    Unreadable,
+}
+
+fn read_hkcu_default_sz(subkey: &str) -> PreviousKeyState {
     let wide_subkey = HSTRING::from(subkey);
     let mut bytes_len: u32 = 0;
 
@@ -311,8 +324,14 @@ fn read_hkcu_default_sz(subkey: &str) -> Option<String> {
             Some(&mut bytes_len),
         )
     };
-    if status != ERROR_SUCCESS || bytes_len < 2 {
-        return None;
+    if status == ERROR_FILE_NOT_FOUND {
+        return PreviousKeyState::NotFound;
+    }
+    if status != ERROR_SUCCESS {
+        return PreviousKeyState::Unreadable;
+    }
+    if bytes_len < 2 {
+        return PreviousKeyState::Value(String::new());
     }
 
     let mut buf = vec![0u16; (bytes_len as usize).div_ceil(2)];
@@ -329,14 +348,17 @@ fn read_hkcu_default_sz(subkey: &str) -> Option<String> {
             Some(&mut actual_bytes),
         )
     };
+    if status == ERROR_FILE_NOT_FOUND {
+        return PreviousKeyState::NotFound;
+    }
     if status != ERROR_SUCCESS {
-        return None;
+        return PreviousKeyState::Unreadable;
     }
 
     let len_u16 = (actual_bytes as usize / 2).min(buf.len());
     let slice = &buf[..len_u16];
     let trimmed = slice.strip_suffix(&[0]).unwrap_or(slice);
-    Some(String::from_utf16_lossy(trimmed))
+    PreviousKeyState::Value(String::from_utf16_lossy(trimmed))
 }
 
 #[cfg(test)]

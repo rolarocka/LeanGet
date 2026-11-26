@@ -1,12 +1,13 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use std::collections::HashSet;
-use std::sync::{Arc, Mutex};
+use std::process::ExitCode;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use gpui::{
-    App, Application, Bounds, TitlebarOptions, WindowBounds, WindowKind, WindowOptions, prelude::*,
-    px, size,
+    App, Application, Bounds, TitlebarOptions, WindowBackgroundAppearance, WindowBounds,
+    WindowKind, WindowOptions, prelude::*, px, size,
 };
 use tokio::sync::watch;
 
@@ -64,8 +65,10 @@ fn parse_cli_args() -> CliArgs {
 enum InstanceRole {
     /// This process owns the IPC pipe and must run the application.
     Primary(IpcServer, HandlerSlot),
-    /// Another instance owns the pipe (and received our URL / show request, or did not answer).
+    /// Another instance owns the pipe and accepted our forwarded command.
     AlreadyRunning,
+    /// Another instance owns the pipe, but forwarding failed or was rejected.
+    ForwardFailed(String),
     /// The pipe could not be bound for another reason: run without browser integration.
     NoIpc(String),
 }
@@ -79,6 +82,7 @@ fn claim_single_instance(cli: &CliArgs) -> InstanceRole {
             url: url.clone(),
             ..Default::default()
         }),
+        None if cli.start_in_tray => IpcCommand::Ping,
         None => IpcCommand::ShowMain,
     };
 
@@ -89,13 +93,25 @@ fn claim_single_instance(cli: &CliArgs) -> InstanceRole {
         match IpcServer::start_early(DEFAULT_PIPE_NAME) {
             Ok((server, slot)) => return InstanceRole::Primary(server, slot),
             Err(IpcError::AlreadyRunning) => {
-                if send_ipc_command(DEFAULT_PIPE_NAME, &forward_cmd).is_ok() {
-                    return InstanceRole::AlreadyRunning;
+                match send_ipc_command(DEFAULT_PIPE_NAME, &forward_cmd) {
+                    Ok(resp) if resp.ok => return InstanceRole::AlreadyRunning,
+                    Ok(resp) => {
+                        let msg = resp
+                            .error
+                            .unwrap_or_else(|| "running instance rejected command".to_string());
+                        if msg.contains("still starting") && Instant::now() < deadline {
+                            std::thread::sleep(Duration::from_millis(100));
+                            continue;
+                        }
+                        return InstanceRole::ForwardFailed(msg);
+                    }
+                    Err(err) => {
+                        if Instant::now() >= deadline {
+                            return InstanceRole::ForwardFailed(err.to_string());
+                        }
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
                 }
-                if Instant::now() >= deadline {
-                    return InstanceRole::AlreadyRunning;
-                }
-                std::thread::sleep(Duration::from_millis(100));
             }
             Err(err) => return InstanceRole::NoIpc(err.to_string()),
         }
@@ -111,7 +127,7 @@ fn install_panic_hook() {
     }));
 }
 
-fn main() {
+fn main() -> ExitCode {
     install_panic_hook();
     let cli = parse_cli_args();
 
@@ -125,7 +141,11 @@ fn main() {
                 ipc_server = Some(server);
                 ipc_slot = Some(slot);
             }
-            InstanceRole::AlreadyRunning => return,
+            InstanceRole::AlreadyRunning => return ExitCode::SUCCESS,
+            InstanceRole::ForwardFailed(reason) => {
+                eprintln!("[leanget] failed to forward command to running instance: {reason}");
+                return ExitCode::from(1);
+            }
             InstanceRole::NoIpc(reason) => {
                 #[cfg(debug_assertions)]
                 eprintln!("[leanget] IPC unavailable: {reason}");
@@ -142,14 +162,14 @@ fn main() {
     let Ok(runtime) = build_engine_runtime() else {
         #[cfg(debug_assertions)]
         eprintln!("[leanget] failed to create Tokio runtime");
-        return;
+        return ExitCode::from(1);
     };
 
     let Ok(engine) = DownloadEngine::new(runtime.handle().clone(), &config, persisted, st_path)
     else {
         #[cfg(debug_assertions)]
         eprintln!("[leanget] failed to initialize DownloadEngine");
-        return;
+        return ExitCode::from(1);
     };
 
     if let Some(url) = cli.initial_url {
@@ -175,6 +195,54 @@ fn main() {
         mode_tx,
         intake_notice: Mutex::new(None),
     });
+
+    let tray_cell: Arc<OnceLock<Arc<TrayController>>> = Arc::new(OnceLock::new());
+
+    // Named Pipe IPC handler (Chrome extension native host + secondary instances). Installed before
+    // `TrayController::start` so early-held requests are dispatched as soon as the engine is ready.
+    if let Some(slot) = ipc_slot.as_ref() {
+        let shared_ipc = Arc::clone(&shared);
+        let tray_ipc = Arc::clone(&tray_cell);
+        slot.install(move |cmd| match cmd {
+            IpcCommand::Ping => IpcResponse::ok(),
+            IpcCommand::ShowMain => {
+                shared_ipc.request_mode(AppMode::Full);
+                IpcResponse::ok()
+            }
+            IpcCommand::ShowMini => {
+                shared_ipc.request_mode(AppMode::Mini);
+                IpcResponse::ok()
+            }
+            IpcCommand::AddDownload(req) => {
+                let display_name = resolve_filename(None, &req.url, req.filename.as_deref());
+                match shared_ipc.engine.add_download(req) {
+                    Ok(_) => {
+                        shared_ipc.notify_browser_intake(display_name.clone());
+                        let behavior = shared_ipc.config_snapshot().on_browser_download;
+                        match behavior {
+                            BrowserDownloadBehavior::StayInTray => {
+                                if shared_ipc.current_mode() == AppMode::Tray
+                                    && let Some(t) = tray_ipc.get()
+                                {
+                                    t.show_balloon("LeanGet · Download started", &display_name);
+                                }
+                            }
+                            BrowserDownloadBehavior::ShowMini => {
+                                if shared_ipc.current_mode() == AppMode::Tray {
+                                    shared_ipc.request_mode(AppMode::Mini);
+                                }
+                            }
+                            BrowserDownloadBehavior::ShowFull => {
+                                shared_ipc.request_mode(AppMode::Full);
+                            }
+                        }
+                        IpcResponse::ok()
+                    }
+                    Err(err) => IpcResponse::err(err.to_string()),
+                }
+            }
+        });
+    }
 
     // Dedicated Win32 Tray thread (stays alive across Zero-VRAM Tray transitions).
     let shared_tray = Arc::clone(&shared);
@@ -203,57 +271,15 @@ fn main() {
     .ok()
     .map(Arc::new);
 
+    if let Some(ref t) = tray {
+        let _ = tray_cell.set(Arc::clone(t));
+    }
+
     if let (Some(t), Some(reason)) = (tray.as_ref(), ipc_unavailable.as_deref()) {
         t.show_balloon(
             "LeanGet · Browser integration unavailable",
             &format!("Could not open the IPC pipe: {reason}"),
         );
-    }
-
-    // Named Pipe IPC handler (Chrome extension native host + secondary instances). The pipe itself
-    // was claimed at the top of `main`; requests that arrived during init were held until now.
-    if let Some(slot) = ipc_slot.as_ref() {
-        let shared_ipc = Arc::clone(&shared);
-        let tray_ipc = tray.clone();
-        slot.install(move |cmd| match cmd {
-            IpcCommand::Ping => IpcResponse::ok(),
-            IpcCommand::ShowMain => {
-                shared_ipc.request_mode(AppMode::Full);
-                IpcResponse::ok()
-            }
-            IpcCommand::ShowMini => {
-                shared_ipc.request_mode(AppMode::Mini);
-                IpcResponse::ok()
-            }
-            IpcCommand::AddDownload(req) => {
-                let display_name = resolve_filename(None, &req.url, req.filename.as_deref());
-                match shared_ipc.engine.add_download(req) {
-                    Ok(_) => {
-                        shared_ipc.notify_browser_intake(display_name.clone());
-                        let behavior = shared_ipc.config_snapshot().on_browser_download;
-                        match behavior {
-                            BrowserDownloadBehavior::StayInTray => {
-                                if shared_ipc.current_mode() == AppMode::Tray
-                                    && let Some(ref t) = tray_ipc
-                                {
-                                    t.show_balloon("LeanGet · Download started", &display_name);
-                                }
-                            }
-                            BrowserDownloadBehavior::ShowMini => {
-                                if shared_ipc.current_mode() == AppMode::Tray {
-                                    shared_ipc.request_mode(AppMode::Mini);
-                                }
-                            }
-                            BrowserDownloadBehavior::ShowFull => {
-                                shared_ipc.request_mode(AppMode::Full);
-                            }
-                        }
-                        IpcResponse::ok()
-                    }
-                    Err(err) => IpcResponse::err(err.to_string()),
-                }
-            }
-        });
     }
 
     // Background monitor for ~1 Hz tray tooltip updates, completion balloons, and pinned-thread SleepInhibitor.
@@ -379,6 +405,7 @@ fn main() {
                         window_bounds: Some(WindowBounds::Windowed(bounds)),
                         titlebar: None,
                         kind: WindowKind::PopUp,
+                        window_background: WindowBackgroundAppearance::Transparent,
                         is_movable: true,
                         ..Default::default()
                     };
@@ -416,10 +443,18 @@ fn main() {
         }
     }
 
-    // Stop serving IPC before the final cleanup (bounded; never hangs on a stalled client).
-    drop(ipc_server);
-
     if shared.config_snapshot().auto_clear_completed_on_exit {
         engine.clear_completed();
     }
+
+    // Tear down tray, UI context, engine, and Tokio runtime BEFORE releasing the IPC pipe so a
+    // newly spawned instance cannot load state.toml while this process is still writing it.
+    drop(tray);
+    drop(tray_cell);
+    drop(shared);
+    drop(engine);
+    runtime.shutdown_timeout(Duration::from_secs(2));
+    drop(ipc_server);
+
+    ExitCode::SUCCESS
 }

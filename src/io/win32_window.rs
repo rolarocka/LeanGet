@@ -1,6 +1,9 @@
 use std::mem::size_of;
 
 use windows::Win32::Foundation::{HWND, POINT, RECT, S_FALSE, S_OK};
+use windows::Win32::Graphics::Dwm::{
+    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute,
+};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect,
 };
@@ -18,7 +21,7 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     FLASHW_TRAY, FLASHWINFO, FlashWindowEx, GWL_EXSTYLE, GetCursorPos, GetWindowLongW,
     GetWindowRect, HWND_TOPMOST, IsIconic, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SetWindowLongW, SetWindowPos, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+    SWP_NOSIZE, SWP_NOZORDER, SetWindowLongW, SetWindowPos, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
 };
 
 /// Strong newtype for physical device pixel coordinates.
@@ -131,6 +134,14 @@ pub fn configure_mini_window(hwnd_raw: isize) -> Result<(), Win32WindowError> {
         let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE);
         let next_style = (ex_style | WS_EX_TOOLWINDOW.0 as i32) & !(WS_EX_APPWINDOW.0 as i32);
         SetWindowLongW(hwnd, GWL_EXSTYLE, next_style);
+        // Match Windows 11 rounded corners (`DWMWCP_ROUND`) with MiniView's `.rounded(px(8.0))`.
+        let corner_pref = DWMWCP_ROUND;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            (&raw const corner_pref).cast(),
+            size_of::<u32>() as u32,
+        );
         SetWindowPos(
             hwnd,
             Some(HWND_TOPMOST),
@@ -142,6 +153,26 @@ pub fn configure_mini_window(hwnd_raw: isize) -> Result<(), Win32WindowError> {
         )?;
     }
     Ok(())
+}
+
+/// Moves and resizes `hwnd_raw` to `rect` in physical pixels without changing Z-order or focus.
+pub fn set_window_bounds(hwnd_raw: isize, rect: PhysicalRect) {
+    if hwnd_raw == 0 {
+        return;
+    }
+    let hwnd = HWND(hwnd_raw as *mut _);
+    // SAFETY: `hwnd` is a valid window handle owned by this process.
+    unsafe {
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            rect.left,
+            rect.top,
+            rect.width().max(1),
+            rect.height().max(1),
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+    }
 }
 
 /// Returns the current physical screen cursor position.

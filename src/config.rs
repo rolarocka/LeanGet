@@ -29,10 +29,15 @@ pub enum ThemeMode {
 pub enum AccentColor {
     #[default]
     Sky,
+    Cyan,
+    Indigo,
     Emerald,
     Violet,
     Rose,
+    Crimson,
     Amber,
+    Orange,
+    Mono,
 }
 
 /// Strength of borders and secondary text.
@@ -73,6 +78,24 @@ pub enum BrowserDownloadBehavior {
 pub struct MiniWindowPos {
     pub x: i32,
     pub y: i32,
+    #[serde(default)]
+    pub width: Option<u32>,
+    #[serde(default)]
+    pub height: Option<u32>,
+}
+
+/// Parses `#RRGGBB` or `RRGGBB` into a 24-bit `0xRRGGBB` value.
+pub fn parse_hex_rgb(raw: &str) -> Option<u32> {
+    let s = raw.trim().strip_prefix('#').unwrap_or(raw.trim());
+    if s.len() != 6 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    u32::from_str_radix(s, 16).ok()
+}
+
+/// Formats `0xRRGGBB` as uppercase `#RRGGBB`.
+pub fn format_hex_rgb(hex: u32) -> String {
+    format!("#{:06X}", hex & 0x00ff_ffff)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -96,6 +119,18 @@ pub struct Config {
     pub accent: AccentColor,
     pub contrast: ContrastMode,
     pub show_segment_progress: bool,
+    /// Optional custom `#RRGGBB` accent colour overriding `accent` when valid.
+    pub custom_accent_hex: Option<String>,
+    /// Optional custom `#RRGGBB` background colour overriding the theme's base background.
+    pub custom_bg_hex: Option<String>,
+    /// Opacity percentage (`35..=100`) used when Mini-View transparency is enabled.
+    pub mini_opacity_pct: u8,
+    /// Whether Mini-View transparency is currently active.
+    pub mini_opacity_enabled: bool,
+    /// Optional HTTP/HTTPS proxy URL (`http://host:port`) for downloads.
+    pub proxy_url: Option<String>,
+    /// Automatically extract `.zip` archives into a sibling folder on completion.
+    pub auto_extract_zip: bool,
     /// Speed limit that was active before Focus mode switched it on; restored when Focus ends.
     pub pre_focus_limit_bps: Option<u64>,
 }
@@ -121,6 +156,12 @@ impl Default for Config {
             accent: AccentColor::Sky,
             contrast: ContrastMode::Default,
             show_segment_progress: true,
+            custom_accent_hex: None,
+            custom_bg_hex: None,
+            mini_opacity_pct: 75,
+            mini_opacity_enabled: false,
+            proxy_url: None,
+            auto_extract_zip: false,
             pre_focus_limit_bps: None,
         }
     }
@@ -130,6 +171,23 @@ impl Config {
     pub fn normalize(&mut self) {
         self.max_concurrent_downloads = self.max_concurrent_downloads.clamp(1, 6);
         self.segments_per_download = self.segments_per_download.clamp(1, 8);
+        self.mini_opacity_pct = self.mini_opacity_pct.clamp(35, 100);
+        self.proxy_url = self
+            .proxy_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        self.custom_accent_hex = self
+            .custom_accent_hex
+            .as_deref()
+            .and_then(parse_hex_rgb)
+            .map(format_hex_rgb);
+        self.custom_bg_hex = self
+            .custom_bg_hex
+            .as_deref()
+            .and_then(parse_hex_rgb)
+            .map(format_hex_rgb);
         if self.download_dir.as_os_str().is_empty() {
             self.download_dir = default_download_dir();
         }
@@ -314,7 +372,12 @@ mod tests {
             theme: ThemeMode::OledDark,
             close_behavior: CloseBehavior::Quit,
             extension_id: "abcdefghijklmnop".to_string(),
-            mini_window_pos: Some(MiniWindowPos { x: 100, y: 200 }),
+            mini_window_pos: Some(MiniWindowPos {
+                x: 100,
+                y: 200,
+                width: None,
+                height: None,
+            }),
             last_visible_mode: LastVisibleMode::Mini,
             ..Config::default()
         };
@@ -325,7 +388,15 @@ mod tests {
         assert_eq!(loaded.segments_per_download, 1);
         assert_eq!(loaded.global_speed_limit_bps, 5_000_000);
         assert_eq!(loaded.theme, ThemeMode::OledDark);
-        assert_eq!(loaded.mini_window_pos, Some(MiniWindowPos { x: 100, y: 200 }));
+        assert_eq!(
+            loaded.mini_window_pos,
+            Some(MiniWindowPos {
+                x: 100,
+                y: 200,
+                width: None,
+                height: None,
+            })
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -463,6 +534,7 @@ mod tests {
                 referrer: None,
                 user_agent: None,
                 cookies: None,
+                had_cookies: false,
                 created_at_unix: 1,
                 segment_progress: Vec::new(),
             }],

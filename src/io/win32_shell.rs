@@ -136,10 +136,19 @@ fn shell_execute_failure(code: isize) -> String {
 }
 
 pub fn open_folder_in_explorer(dir: &Path) -> Result<(), ShellError> {
+    open_with_shell(dir)
+}
+
+/// Opens `target` with its associated Windows default application (`ShellExecuteW("open")`).
+pub fn open_file(target: &Path) -> Result<(), ShellError> {
+    open_with_shell(target)
+}
+
+fn open_with_shell(path: &Path) -> Result<(), ShellError> {
     // WHY: `ShellExecuteW` requires COM to be initialized on the calling thread (MSDN); the guard
     // is a no-op refcount bump when the caller already initialized it.
     let _com = ComStaGuard::init();
-    let target = HSTRING::from(dir.as_os_str());
+    let target = HSTRING::from(path.as_os_str());
     // SAFETY: `ShellExecuteW` with `"open"` and null-terminated `HSTRING` path.
     let ret = unsafe { ShellExecuteW(None, w!("open"), &target, None, None, SW_SHOWDEFAULT) };
     let code = ret.0 as isize;
