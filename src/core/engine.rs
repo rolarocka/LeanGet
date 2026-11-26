@@ -3691,10 +3691,22 @@ mod tests {
         pred: impl Fn(&DownloadStatus) -> bool,
         secs: u64,
     ) -> Option<DownloadItem> {
+        wait_for_item_within(rx, id, |item| pred(&item.status), secs).await
+    }
+
+    /// Waits for a snapshot whose item matches `pred`, not just its status. Completion is
+    /// published before post-processing (SHA-256/extraction) for crash safety, so tests that
+    /// assert on post-processing results must wait for the later snapshot that carries them.
+    async fn wait_for_item_within(
+        rx: &mut watch::Receiver<EngineSnapshot>,
+        id: DownloadId,
+        pred: impl Fn(&DownloadItem) -> bool,
+        secs: u64,
+    ) -> Option<DownloadItem> {
         let deadline = Instant::now() + Duration::from_secs(secs);
         loop {
             if let Some(item) = rx.borrow().items.iter().find(|i| i.id == id).cloned()
-                && pred(&item.status)
+                && pred(&item)
             {
                 return Some(item);
             }
@@ -4579,7 +4591,14 @@ mod tests {
                 ..Default::default()
             })
             .expect("add");
-        let done = wait_within(&mut rx, id, is_final, 10).await.expect("final");
+        let done = wait_for_item_within(
+            &mut rx,
+            id,
+            |item| is_final(&item.status) && item.sha256_verified.is_some(),
+            10,
+        )
+        .await
+        .expect("final with sha result");
         assert!(matches!(done.status, DownloadStatus::Completed), "{:?}", done.status);
         assert_eq!(done.sha256_verified, Some(true));
         assert!(done.target_path.to_string_lossy().contains("LocalHost"));
