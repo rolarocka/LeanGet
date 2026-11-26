@@ -114,15 +114,52 @@ pub fn reveal_in_explorer(target: &Path) -> Result<(), ShellError> {
     }
 }
 
+/// Describes a failing `ShellExecuteW` return value (`<= 32` is an `SE_ERR_*` / Win32 error code;
+/// it does not set `GetLastError`).
+fn shell_execute_failure(code: isize) -> String {
+    let reason = match code {
+        0 => "out of memory or resources",
+        2 => "file not found",
+        3 => "path not found",
+        5 => "access denied",
+        8 => "out of memory",
+        26 => "sharing violation",
+        27 => "incomplete or invalid file association",
+        28 => "DDE timeout",
+        29 => "DDE failed",
+        30 => "DDE busy",
+        31 => "no application associated",
+        32 => "DLL not found",
+        _ => "unknown error",
+    };
+    format!("ShellExecuteW failed with code {code}: {reason}")
+}
+
 pub fn open_folder_in_explorer(dir: &Path) -> Result<(), ShellError> {
+    // WHY: `ShellExecuteW` requires COM to be initialized on the calling thread (MSDN); the guard
+    // is a no-op refcount bump when the caller already initialized it.
+    let _com = ComStaGuard::init();
     let target = HSTRING::from(dir.as_os_str());
     // SAFETY: `ShellExecuteW` with `"open"` and null-terminated `HSTRING` path.
     let ret = unsafe { ShellExecuteW(None, w!("open"), &target, None, None, SW_SHOWDEFAULT) };
-    if (ret.0 as isize) <= 32 {
-        Err(ShellError::OpenFolder(
-            std::io::Error::last_os_error().to_string(),
-        ))
+    let code = ret.0 as isize;
+    if code <= 32 {
+        Err(ShellError::OpenFolder(shell_execute_failure(code)))
     } else {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shell_execute_failure_reports_the_return_code_not_last_error() {
+        let msg = shell_execute_failure(2);
+        assert!(msg.contains("code 2") && msg.contains("file not found"), "{msg}");
+        let msg = shell_execute_failure(31);
+        assert!(msg.contains("no application associated"), "{msg}");
+        assert!(shell_execute_failure(999).contains("unknown error"));
     }
 }

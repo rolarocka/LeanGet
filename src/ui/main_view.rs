@@ -1,8 +1,9 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui::{
     App, ClipboardItem, Context, Entity, ExternalPaths, FocusHandle, Focusable, KeyBinding,
@@ -22,16 +23,27 @@ use crate::ui::settings_view::SettingsView;
 use crate::ui::text_input::TextInput;
 use crate::ui::theme::ThemeTokens;
 use crate::ui::{
-    AppMode, SharedAppContext, detect_direct_download_url, extract_http_urls, format_bytes,
-    format_eta, format_speed, hwnd_from_window,
+    AppMode, FOCUS_MODE_BPS, SharedAppContext, SpeedDisplay, detect_direct_download_url,
+    extract_http_urls, format_bytes, format_eta, format_speed, hwnd_from_window,
 };
 
 actions!(leanget_main, [MainPaste]);
 
 const SPARKLINE_SAMPLES: usize = 24;
-const FOCUS_MODE_BPS: u64 = 2 * 1024 * 1024;
+/// Clipboard is polled on a timer instead of on every render (~20 Hz).
+const CLIPBOARD_POLL_INTERVAL: Duration = Duration::from_millis(500);
+/// How many dismissed/added clipboard URLs are remembered before the oldest is forgotten.
+const DISMISSED_CLIPBOARD_CAP: usize = 64;
+/// An armed shift-click delete disarms itself after this long.
+const DELETE_ARM_TIMEOUT: Duration = Duration::from_secs(3);
+/// Lowest non-zero custom speed limit; smaller values would effectively stall every download.
+const MIN_CUSTOM_LIMIT_BPS: u64 = 10 * 1024;
+/// Largest custom limit accepted (MB/s); anything above is certainly a typo.
+const MAX_CUSTOM_LIMIT_MB_S: f64 = 1_000_000.0;
+/// Upper bound for the bytes read from a dropped `.url` file on the UI thread.
+const MAX_SHORTCUT_BYTES: u64 = 64 * 1024;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum HashVerifyState {
     Computing,
     Verified,
@@ -40,8 +52,128 @@ enum HashVerifyState {
     Error,
 }
 
+/// Decides the SHA-256 row state from the computed digest and an optional expected digest.
+/// `computed` is `None` when hashing failed. Never touches the clipboard.
+fn decide_hash_state(computed: Option<&str>, expected: Option<&str>) -> HashVerifyState {
+    match (computed, expected) {
+        (None, _) => HashVerifyState::Error,
+        (Some(hex), Some(want)) if hex.eq_ignore_ascii_case(want) => HashVerifyState::Verified,
+        (Some(_), Some(_)) => HashVerifyState::Mismatch,
+        (Some(hex), None) => HashVerifyState::Computed(hex.to_string()),
+    }
+}
+
+/// Extracts the expected digest from clipboard text, ignoring a digest that LeanGet itself placed
+/// on the clipboard (explicit "Copy" action), which would otherwise compare a file against itself
+/// or against a previous file.
+fn usable_clipboard_hash(clipboard_text: Option<&str>, last_copied: Option<&str>) -> Option<String> {
+    let found = extract_sha256_from_text(clipboard_text?)?;
+    if last_copied.is_some_and(|own| own.eq_ignore_ascii_case(&found)) {
+        None
+    } else {
+        Some(found)
+    }
+}
+
+/// Parses the custom speed box (MB/s, `,` or `.` decimal). `0` means unlimited; tiny positive
+/// values are raised to [`MIN_CUSTOM_LIMIT_BPS`].
+fn parse_speed_limit_mb(raw: &str) -> Result<u64, String> {
+    const HINT: &str = "Enter MB/s as a number >= 0 (0 = unlimited).";
+    let mb_s: f64 = raw.trim().replace(',', ".").parse().map_err(|_| HINT.to_string())?;
+    if !mb_s.is_finite() || mb_s < 0.0 {
+        return Err(HINT.to_string());
+    }
+    if mb_s > MAX_CUSTOM_LIMIT_MB_S {
+        return Err(format!("Limit too large (max {MAX_CUSTOM_LIMIT_MB_S:.0} MB/s)."));
+    }
+    if mb_s == 0.0 {
+        return Ok(0);
+    }
+    Ok(((mb_s * 1024.0 * 1024.0).round() as u64).max(MIN_CUSTOM_LIMIT_BPS))
+}
+
+/// Bounded, insertion-ordered set of recently handled strings (oldest evicted first).
+struct RecentSet {
+    cap: usize,
+    order: VecDeque<String>,
+}
+
+impl RecentSet {
+    fn new(cap: usize) -> Self {
+        Self {
+            cap: cap.max(1),
+            order: VecDeque::new(),
+        }
+    }
+
+    fn contains(&self, value: &str) -> bool {
+        self.order.iter().any(|v| v == value)
+    }
+
+    fn insert(&mut self, value: String) {
+        if self.contains(&value) {
+            return;
+        }
+        if self.order.len() >= self.cap {
+            self.order.pop_front();
+        }
+        self.order.push_back(value);
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DeleteClick {
+    /// First shift-click on a completed row: show "Confirm delete" and wait.
+    Arm,
+    /// Remove the row, also deleting the file from disk when `delete_disk` is set.
+    Remove { delete_disk: bool },
+}
+
+/// Shift-click deletes the file from disk, so it needs an explicit second click on the armed button.
+fn delete_click_action(is_completed: bool, shift: bool, armed: bool) -> DeleteClick {
+    if is_completed && armed {
+        DeleteClick::Remove { delete_disk: true }
+    } else if is_completed && shift {
+        DeleteClick::Arm
+    } else {
+        DeleteClick::Remove { delete_disk: false }
+    }
+}
+
+/// Adds every URL via `add`, returning the URLs that failed together with their error text so the
+/// caller can keep only those in the input box (resubmitting must not re-add the successes).
+fn add_each(
+    urls: Vec<String>,
+    mut add: impl FnMut(&str) -> Result<(), String>,
+) -> Vec<(String, String)> {
+    let mut failed = Vec::new();
+    for url in urls {
+        if let Err(err) = add(&url) {
+            failed.push((url, err));
+        }
+    }
+    failed
+}
+
+enum AddOutcome {
+    /// Blank text or no http(s) URL found (an error is shown for non-blank text).
+    NothingToAdd,
+    /// URLs that could not be queued; empty when everything was added.
+    Done { failed: Vec<String> },
+}
+
 pub fn bind_main_keys(cx: &mut App) {
     cx.bind_keys([KeyBinding::new("ctrl-v", MainPaste, Some("LeanGetMain"))]);
+}
+
+/// Per-row display inputs that are not part of the engine's `DownloadItem`.
+struct RowView<'a> {
+    /// Smoothed speed shown instead of the raw 20 Hz value.
+    shown_speed_bps: u64,
+    /// Draw one bar per segment (otherwise a single overall bar).
+    show_segments: bool,
+    hash_state: Option<&'a HashVerifyState>,
+    delete_armed: bool,
 }
 
 pub struct MainView {
@@ -55,11 +187,25 @@ pub struct MainView {
     show_speed_menu: bool,
     status_error: Option<String>,
     taskbar: Option<TaskbarProgress>,
-    last_dark: bool,
+    /// Tokens used for the previous frame; child inputs are re-themed when they change.
+    last_theme: ThemeTokens,
     seen_ids: HashSet<DownloadId>,
     hash_states: HashMap<DownloadId, HashVerifyState>,
     speed_history: VecDeque<u64>,
-    dismissed_clipboard_url: Option<String>,
+    /// Smoothed header/row speeds (the raw engine snapshot jumps at 20 Hz).
+    speed_display: SpeedDisplay,
+    /// URLs the user dismissed or already added from the clipboard chip (bounded).
+    dismissed_clipboard: RecentSet,
+    /// Last clipboard text seen by the poller; detection reruns only when it changes.
+    last_clipboard_text: Option<String>,
+    /// Direct-download URL (url, file name) detected in `last_clipboard_text`.
+    clipboard_candidate: Option<(String, String)>,
+    /// Digest LeanGet last put on the clipboard via the explicit Copy action.
+    last_copied_hash: Option<String>,
+    speed_input_error: Option<String>,
+    /// Row whose delete button is armed ("Confirm delete") and the arming generation.
+    armed_delete: Option<DownloadId>,
+    armed_epoch: u64,
 }
 
 impl MainView {
@@ -69,8 +215,10 @@ impl MainView {
         cx: &mut Context<Self>,
     ) -> Self {
         let cfg = shared.config_snapshot();
-        let theme = ThemeTokens::resolve(cfg.theme);
+        let theme = ThemeTokens::resolve(cfg.theme, cfg.accent, cfg.contrast);
         let snapshot = shared.engine.snapshot();
+        let mut speed_display = SpeedDisplay::default();
+        speed_display.ingest(Instant::now(), &snapshot);
 
         let weak_for_url = cx.entity().downgrade();
         let url_input = cx.new(|cx| {
@@ -89,15 +237,9 @@ impl MainView {
             let mut input = TextInput::new(cx, "MB/s (0 = ∞)", theme);
             let weak_submit = weak_for_speed.clone();
             input.on_submit(move |val, _window, app| {
-                if let Ok(mb_s) = val.trim().replace(',', ".").parse::<f64>()
-                    && mb_s.is_finite()
-                    && mb_s >= 0.0
-                {
-                    let bps = (mb_s * 1024.0 * 1024.0).round() as u64;
-                    let _ = weak_submit.update(app, |main, cx| {
-                        main.apply_speed_limit(bps, cx);
-                    });
-                }
+                let _ = weak_submit.update(app, |main, cx| {
+                    main.submit_custom_speed(&val, cx);
+                });
             });
             input
         });
@@ -126,7 +268,10 @@ impl MainView {
             while rx.changed().await.is_ok() {
                 let next_snap = rx.borrow().clone();
                 let updated = weak_self.update(cx, |this, cx| {
-                    this.push_speed_sample(next_snap.total_speed_bps);
+                    if this.speed_display.ingest(Instant::now(), &next_snap) {
+                        let shown = this.speed_display.total();
+                        this.push_speed_sample(shown);
+                    }
                     this.snapshot = next_snap;
                     cx.notify();
                 });
@@ -176,6 +321,23 @@ impl MainView {
         })
         .detach();
 
+        // Clipboard sniffer: poll a few times per second instead of reading the clipboard on every
+        // render. The loop ends when the view is dropped (window closed / Tray mode).
+        cx.spawn(async move |weak_self, cx| {
+            loop {
+                if weak_self
+                    .update(cx, |this, cx| this.poll_clipboard(cx))
+                    .is_err()
+                {
+                    break;
+                }
+                cx.background_executor()
+                    .timer(CLIPBOARD_POLL_INTERVAL)
+                    .await;
+            }
+        })
+        .detach();
+
         let taskbar = TaskbarProgress::new().ok();
         let seen_ids = snapshot.items.iter().map(|i| i.id).collect();
 
@@ -190,11 +352,18 @@ impl MainView {
             show_speed_menu: false,
             status_error: None,
             taskbar,
-            last_dark: theme.is_dark,
+            last_theme: theme,
             seen_ids,
             hash_states: HashMap::new(),
             speed_history: VecDeque::from(vec![0; SPARKLINE_SAMPLES]),
-            dismissed_clipboard_url: None,
+            speed_display,
+            dismissed_clipboard: RecentSet::new(DISMISSED_CLIPBOARD_CAP),
+            last_clipboard_text: None,
+            clipboard_candidate: None,
+            last_copied_hash: None,
+            speed_input_error: None,
+            armed_delete: None,
+            armed_epoch: 0,
         }
     }
 
@@ -209,10 +378,10 @@ impl MainView {
         self.hash_states.insert(id, HashVerifyState::Computing);
         cx.notify();
 
-        let clip_hash = cx
-            .read_from_clipboard()
-            .and_then(|item| item.text())
-            .and_then(|t| extract_sha256_from_text(&t));
+        // The clipboard is only ever read here (as the user-supplied expected digest); the computed
+        // digest is shown in the row and copied only through the explicit Copy button.
+        let clip_text = cx.read_from_clipboard().and_then(|item| item.text());
+        let clip_hash = usable_clipboard_hash(clip_text.as_deref(), self.last_copied_hash.as_deref());
 
         cx.spawn(async move |weak_self, cx| {
             let result = cx
@@ -221,26 +390,84 @@ impl MainView {
                 .await;
 
             let _ = weak_self.update(cx, |this, cx| {
-                let state = match result {
-                    Ok(hex) => {
-                        if let Some(expected) = clip_hash {
-                            if hex == expected {
-                                HashVerifyState::Verified
-                            } else {
-                                HashVerifyState::Mismatch
-                            }
-                        } else {
-                            cx.write_to_clipboard(ClipboardItem::new_string(hex.clone()));
-                            HashVerifyState::Computed(hex)
-                        }
-                    }
-                    Err(_) => HashVerifyState::Error,
-                };
+                let computed = result.ok();
+                let state = decide_hash_state(computed.as_deref(), clip_hash.as_deref());
                 this.hash_states.insert(id, state);
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    /// Explicit user action: copy the full computed digest of row `id` to the clipboard.
+    fn copy_hash(&mut self, id: DownloadId, cx: &mut Context<Self>) {
+        if let Some(HashVerifyState::Computed(hex)) = self.hash_states.get(&id) {
+            let hex = hex.clone();
+            cx.write_to_clipboard(ClipboardItem::new_string(hex.clone()));
+            self.last_copied_hash = Some(hex);
+            cx.notify();
+        }
+    }
+
+    fn poll_clipboard(&mut self, cx: &mut Context<Self>) {
+        let text = cx.read_from_clipboard().and_then(|item| item.text());
+        if text == self.last_clipboard_text {
+            return;
+        }
+        self.clipboard_candidate = text.as_deref().and_then(detect_direct_download_url);
+        self.last_clipboard_text = text;
+        cx.notify();
+    }
+
+    fn dismiss_clipboard_url(&mut self, url: String, cx: &mut Context<Self>) {
+        self.dismissed_clipboard.insert(url);
+        cx.notify();
+    }
+
+    fn submit_custom_speed(&mut self, raw: &str, cx: &mut Context<Self>) {
+        if raw.trim().is_empty() {
+            self.speed_input_error = None;
+            cx.notify();
+            return;
+        }
+        match parse_speed_limit_mb(raw) {
+            Ok(bps) => self.apply_speed_limit(bps, cx),
+            Err(msg) => {
+                self.speed_input_error = Some(msg);
+                cx.notify();
+            }
+        }
+    }
+
+    fn on_delete_click(
+        &mut self,
+        id: DownloadId,
+        is_completed: bool,
+        shift: bool,
+        cx: &mut Context<Self>,
+    ) {
+        match delete_click_action(is_completed, shift, self.armed_delete == Some(id)) {
+            DeleteClick::Arm => {
+                self.armed_epoch = self.armed_epoch.wrapping_add(1);
+                let epoch = self.armed_epoch;
+                self.armed_delete = Some(id);
+                cx.notify();
+                cx.spawn(async move |weak_self, cx| {
+                    cx.background_executor().timer(DELETE_ARM_TIMEOUT).await;
+                    let _ = weak_self.update(cx, |this, cx| {
+                        if this.armed_epoch == epoch && this.armed_delete.take().is_some() {
+                            cx.notify();
+                        }
+                    });
+                })
+                .detach();
+            }
+            DeleteClick::Remove { delete_disk } => {
+                self.armed_delete = None;
+                self.shared.engine.cancel_remove(id, delete_disk);
+                cx.notify();
+            }
+        }
     }
 
     fn sync_taskbar_progress(&mut self, window: &Window) {
@@ -278,25 +505,34 @@ impl MainView {
         }
     }
 
-    fn add_urls_from_text(&mut self, text: &str, cx: &mut Context<Self>) {
+    fn add_urls_from_text(&mut self, text: &str, cx: &mut Context<Self>) -> AddOutcome {
         let urls = extract_http_urls(text);
         if urls.is_empty() {
             if !text.trim().is_empty() {
                 self.status_error = Some("Enter a valid http:// or https:// URL.".to_string());
                 cx.notify();
             }
-            return;
+            return AddOutcome::NothingToAdd;
         }
-        self.status_error = None;
-        for url in urls {
-            if let Err(err) = self.shared.engine.add_download(AddDownloadRequest {
-                url,
-                ..Default::default()
-            }) {
-                self.status_error = Some(err.to_string());
-            }
-        }
+        let engine = Arc::clone(&self.shared.engine);
+        let failed = add_each(urls, |url| {
+            engine
+                .add_download(AddDownloadRequest {
+                    url: url.to_string(),
+                    ..Default::default()
+                })
+                .map(|_| ())
+                .map_err(|err| err.to_string())
+        });
+        self.status_error = match failed.as_slice() {
+            [] => None,
+            [(_, err)] => Some(err.clone()),
+            [(_, err), rest @ ..] => Some(format!("{err} (+{} more failed)", rest.len())),
+        };
         cx.notify();
+        AddOutcome::Done {
+            failed: failed.into_iter().map(|(url, _)| url).collect(),
+        }
     }
 
     fn submit_url_bar(&mut self, cx: &mut Context<Self>) {
@@ -304,9 +540,17 @@ impl MainView {
         if text.trim().is_empty() {
             return;
         }
-        self.add_urls_from_text(&text, cx);
-        if self.status_error.is_none() {
-            self.url_input.update(cx, |input, cx| input.clear(cx));
+        match self.add_urls_from_text(&text, cx) {
+            AddOutcome::NothingToAdd => {}
+            AddOutcome::Done { failed } if failed.is_empty() => {
+                self.url_input.update(cx, |input, cx| input.clear(cx));
+            }
+            AddOutcome::Done { failed } => {
+                // Keep only the URLs that were not queued so a resubmit cannot re-add the others.
+                let remaining = failed.join(" ");
+                self.url_input
+                    .update(cx, |input, cx| input.set_text(remaining, cx));
+            }
         }
     }
 
@@ -315,7 +559,7 @@ impl MainView {
             return;
         }
         if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-            self.add_urls_from_text(&text, cx);
+            let _ = self.add_urls_from_text(&text, cx);
         }
     }
 
@@ -324,25 +568,31 @@ impl MainView {
             if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("url"))
                 && let Some(url) = parse_internet_shortcut(path)
             {
-                self.add_urls_from_text(&url, cx);
+                let _ = self.add_urls_from_text(&url, cx);
             }
         }
     }
 
     fn apply_speed_limit(&mut self, bps: u64, cx: &mut Context<Self>) {
-        self.shared.update_config(|c| c.global_speed_limit_bps = bps);
-        self.shared.engine.set_speed_limit(bps);
+        self.shared.set_manual_speed_limit(bps);
         self.show_speed_menu = false;
+        self.speed_input_error = None;
         cx.notify();
     }
 
     fn render_download_row(
         shared: &Arc<SharedAppContext>,
         item: &DownloadItem,
-        hash_state: Option<&HashVerifyState>,
+        view: RowView<'_>,
         theme: ThemeTokens,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
+        let RowView {
+            shown_speed_bps,
+            show_segments,
+            hash_state,
+            delete_armed,
+        } = view;
         let id = item.id;
         let progress = item.progress_fraction().unwrap_or(0.0);
         let pct_width = (progress * 100.0).clamp(0.0, 100.0);
@@ -353,7 +603,7 @@ impl MainView {
             DownloadStatus::Downloading => (
                 format!(
                     "{} · {} of {} · ETA {}",
-                    format_speed(item.speed_bps),
+                    format_speed(shown_speed_bps),
                     format_bytes(item.downloaded_bytes),
                     item.total_bytes
                         .map(format_bytes)
@@ -387,6 +637,7 @@ impl MainView {
         let is_queued = matches!(item.status, DownloadStatus::Queued);
         let target_path = item.target_path.clone();
 
+        let show_copy_hash = matches!(hash_state, Some(HashVerifyState::Computed(_)));
         let (sha_label, sha_color) = match hash_state {
             Some(HashVerifyState::Computing) => ("Hashing…".to_string(), theme.text_muted),
             Some(HashVerifyState::Verified) => ("✓ Verified".to_string(), theme.success),
@@ -399,7 +650,7 @@ impl MainView {
             None => ("SHA256".to_string(), theme.text_primary),
         };
 
-        let progress_bar = if !is_completed && item.segment_progress.len() > 1 {
+        let progress_bar = if show_segments && !is_completed && item.segment_progress.len() > 1 {
             div()
                 .flex()
                 .w_full()
@@ -481,6 +732,18 @@ impl MainView {
                                         this.verify_sha256(id, hash_path.clone(), cx);
                                     })),
                                 )
+                                .when(show_copy_hash, |el| {
+                                    el.child(
+                                        row_button(
+                                            theme,
+                                            SharedString::from(format!("cpy-{}", id.0)),
+                                            "Copy hash",
+                                        )
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.copy_hash(id, cx);
+                                        })),
+                                    )
+                                })
                                 .child(
                                     row_button(
                                         theme,
@@ -530,12 +793,24 @@ impl MainView {
                                 })
                             })
                             .child({
-                                let shared_del = Arc::clone(shared);
-                                row_button(theme, SharedString::from(format!("del-{}", id.0)), "×")
-                                    .on_click(move |event: &gpui::ClickEvent, _, _| {
-                                        let delete_disk = is_completed && event.modifiers().shift;
-                                        shared_del.engine.cancel_remove(id, delete_disk);
+                                let label = if delete_armed { "Confirm delete" } else { "×" };
+                                row_button(theme, SharedString::from(format!("del-{}", id.0)), label)
+                                    .when(delete_armed, |el| {
+                                        el.text_color(theme.danger).border_color(theme.danger)
                                     })
+                                    .on_click(cx.listener(
+                                        move |this, event: &gpui::ClickEvent, _, cx| {
+                                            let shift = event.modifiers().shift;
+                                            this.on_delete_click(id, is_completed, shift, cx);
+                                        },
+                                    ))
+                                    .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                                        // Leaving the armed button disarms it.
+                                        if !*hovered && this.armed_delete == Some(id) {
+                                            this.armed_delete = None;
+                                            cx.notify();
+                                        }
+                                    }))
                             }),
                     ),
             )
@@ -565,9 +840,9 @@ impl Render for MainView {
         self.sync_taskbar_progress(window);
 
         let cfg = self.shared.config_snapshot();
-        let theme = ThemeTokens::resolve(cfg.theme);
-        if self.last_dark != theme.is_dark {
-            self.last_dark = theme.is_dark;
+        let theme = ThemeTokens::resolve(cfg.theme, cfg.accent, cfg.contrast);
+        if self.last_theme != theme {
+            self.last_theme = theme;
             self.url_input.update(cx, |i, cx| i.set_theme(theme, cx));
             self.custom_speed_input
                 .update(cx, |i, cx| i.set_theme(theme, cx));
@@ -599,18 +874,27 @@ impl Render for MainView {
             .iter()
             .map(|item| {
                 let hash_state = self.hash_states.get(&item.id).cloned();
-                Self::render_download_row(&self.shared, item, hash_state.as_ref(), theme, cx)
+                let delete_armed = self.armed_delete == Some(item.id);
+                Self::render_download_row(
+                    &self.shared,
+                    item,
+                    RowView {
+                        shown_speed_bps: self.speed_display.row(item.id),
+                        show_segments: cfg.show_segment_progress,
+                        hash_state: hash_state.as_ref(),
+                        delete_armed,
+                    },
+                    theme,
+                    cx,
+                )
             })
             .collect();
 
-        let clipboard_suggestion = cx
-            .read_from_clipboard()
-            .and_then(|c| c.text())
-            .and_then(|t| detect_direct_download_url(&t))
-            .filter(|(url, _)| {
-                self.dismissed_clipboard_url.as_deref() != Some(url.as_str())
-                    && !self.snapshot.items.iter().any(|i| i.url == *url)
-            });
+        // Detection result is cached by the poller; render only applies the cheap filters.
+        let clipboard_suggestion = self.clipboard_candidate.clone().filter(|(url, _)| {
+            !self.dismissed_clipboard.contains(url)
+                && !self.snapshot.items.iter().any(|i| i.url == *url)
+        });
 
         let max_speed = self
             .speed_history
@@ -685,7 +969,7 @@ impl Render for MainView {
                                     .bg(theme.accent)
                                     .text_xs()
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(gpui::rgb(0x000000))
+                                    .text_color(theme.on_accent)
                                     .cursor_pointer()
                                     .hover(|s| s.bg(theme.accent_hover))
                                     .on_click(cx.listener(|this, _, _, cx| this.submit_url_bar(cx)))
@@ -746,8 +1030,8 @@ impl Render for MainView {
                                         .text_color(theme.accent)
                                         .cursor_pointer()
                                         .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.add_urls_from_text(&url_add, cx);
-                                            this.dismissed_clipboard_url = Some(url_add.clone());
+                                            let _ = this.add_urls_from_text(&url_add, cx);
+                                            this.dismiss_clipboard_url(url_add.clone(), cx);
                                         }))
                                         .child(format!("↓ Download {clip_name}")),
                                 )
@@ -758,9 +1042,7 @@ impl Render for MainView {
                                         .text_color(theme.text_muted)
                                         .cursor_pointer()
                                         .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.dismissed_clipboard_url =
-                                                Some(url_dismiss.clone());
-                                            cx.notify();
+                                            this.dismiss_clipboard_url(url_dismiss.clone(), cx);
                                         }))
                                         .child("×"),
                                 ),
@@ -812,7 +1094,10 @@ impl Render for MainView {
                                     this.apply_speed_limit(bps, cx);
                                 }))
                         }))
-                        .child(div().w(px(120.0)).child(self.custom_speed_input.clone())),
+                        .child(div().w(px(120.0)).child(self.custom_speed_input.clone()))
+                        .when_some(self.speed_input_error.as_ref(), |el, err| {
+                            el.child(div().text_xs().text_color(theme.danger).child(err.clone()))
+                        }),
                 )
             })
             .child(
@@ -834,7 +1119,7 @@ impl Render for MainView {
                             .gap_3()
                             .text_color(theme.text_muted)
                             .child(format!("{} active", self.snapshot.active_count))
-                            .child(format_speed(self.snapshot.total_speed_bps))
+                            .child(format_speed(self.speed_display.total()))
                             .child(
                                 div()
                                     .flex()
@@ -854,17 +1139,20 @@ impl Render for MainView {
                                     .when(focus_active, |el| {
                                         el.bg(theme.accent)
                                             .border_color(theme.accent)
-                                            .text_color(gpui::rgb(0x000000))
+                                            .text_color(theme.on_accent)
                                     })
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        let next = if focus_active { 0 } else { FOCUS_MODE_BPS };
-                                        this.apply_speed_limit(next, cx);
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.shared.toggle_focus_mode();
+                                        this.show_speed_menu = false;
+                                        this.speed_input_error = None;
+                                        cx.notify();
                                     })),
                             )
                             .child(
                                 row_button(theme, "speed-pill", SharedString::from(speed_label))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.show_speed_menu = !this.show_speed_menu;
+                                        this.speed_input_error = None;
                                         cx.notify();
                                     })),
                             )
@@ -909,9 +1197,20 @@ fn row_button(
         .child(label.into())
 }
 
+/// Reads at most [`MAX_SHORTCUT_BYTES`] of an Internet Shortcut (`.url`) and extracts its URL.
+/// The read is bounded because it runs on the UI thread for user-dropped files.
 fn parse_internet_shortcut(path: &Path) -> Option<String> {
-    let raw = fs::read_to_string(path).ok()?;
-    for line in raw.lines() {
+    let mut buf = Vec::new();
+    fs::File::open(path)
+        .ok()?
+        .take(MAX_SHORTCUT_BYTES)
+        .read_to_end(&mut buf)
+        .ok()?;
+    parse_internet_shortcut_text(&String::from_utf8_lossy(&buf))
+}
+
+fn parse_internet_shortcut_text(raw: &str) -> Option<String> {
+    for line in raw.trim_start_matches('\u{feff}').lines() {
         if let Some(val) = line.strip_prefix("URL=") {
             let trimmed = val.trim();
             if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
@@ -920,4 +1219,149 @@ fn parse_internet_shortcut(path: &Path) -> Option<String> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const HASH_A: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+    const HASH_B: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+
+    #[test]
+    fn hash_state_is_computed_without_expected_digest() {
+        assert_eq!(
+            decide_hash_state(Some(HASH_A), None),
+            HashVerifyState::Computed(HASH_A.to_string())
+        );
+    }
+
+    #[test]
+    fn hash_state_compares_against_expected_digest() {
+        assert_eq!(decide_hash_state(Some(HASH_A), Some(HASH_A)), HashVerifyState::Verified);
+        assert_eq!(
+            decide_hash_state(Some(HASH_A), Some(&HASH_A.to_ascii_uppercase())),
+            HashVerifyState::Verified
+        );
+        assert_eq!(decide_hash_state(Some(HASH_A), Some(HASH_B)), HashVerifyState::Mismatch);
+        assert_eq!(decide_hash_state(None, Some(HASH_A)), HashVerifyState::Error);
+        assert_eq!(decide_hash_state(None, None), HashVerifyState::Error);
+    }
+
+    /// Regression for the false Mismatch/Verified loop: after verifying file A without an expected
+    /// digest, the clipboard still holds whatever the user copied (never A's digest), so verifying
+    /// file B must not compare B against A.
+    #[test]
+    fn verifying_two_files_without_clipboard_hash_never_cross_compares() {
+        let clipboard: Option<&str> = Some("https://example.com/file.zip");
+        let expected = usable_clipboard_hash(clipboard, None);
+        assert_eq!(expected, None);
+        assert_eq!(
+            decide_hash_state(Some(HASH_A), expected.as_deref()),
+            HashVerifyState::Computed(HASH_A.to_string())
+        );
+        assert_eq!(
+            decide_hash_state(Some(HASH_B), expected.as_deref()),
+            HashVerifyState::Computed(HASH_B.to_string())
+        );
+    }
+
+    #[test]
+    fn clipboard_hash_from_user_is_used_but_our_own_copy_is_ignored() {
+        let text = format!("sha256: {}", HASH_A.to_ascii_uppercase());
+        // A digest copied from a download page is the expected value (lower-cased by the extractor).
+        assert_eq!(usable_clipboard_hash(Some(&text), None), Some(HASH_A.to_string()));
+        assert_eq!(usable_clipboard_hash(Some(&text), Some(HASH_B)), Some(HASH_A.to_string()));
+        // The digest we put there via "Copy hash" must not be taken as the next file's expectation.
+        assert_eq!(usable_clipboard_hash(Some(HASH_A), Some(HASH_A)), None);
+        assert_eq!(usable_clipboard_hash(None, None), None);
+        assert_eq!(usable_clipboard_hash(Some("no hash here"), None), None);
+    }
+
+    #[test]
+    fn speed_limit_input_is_validated_and_floored() {
+        assert_eq!(parse_speed_limit_mb("0"), Ok(0));
+        assert_eq!(parse_speed_limit_mb(" 2 "), Ok(2 * 1024 * 1024));
+        assert_eq!(parse_speed_limit_mb("1,5"), Ok(1_572_864));
+        assert_eq!(parse_speed_limit_mb("0.5"), Ok(524_288));
+        // Tiny positive values would stall downloads: raised to the floor.
+        assert_eq!(parse_speed_limit_mb("0.00001"), Ok(MIN_CUSTOM_LIMIT_BPS));
+        for bad in ["", "abc", "-1", "-0.5", "NaN", "inf", "1e400", "2000000"] {
+            assert!(parse_speed_limit_mb(bad).is_err(), "{bad:?} must be rejected");
+        }
+    }
+
+    #[test]
+    fn recent_set_is_bounded_and_deduplicated() {
+        let mut set = RecentSet::new(3);
+        for v in ["a", "b", "a", "c", "d"] {
+            set.insert(v.to_string());
+        }
+        // "a" was inserted first and evicted when "d" arrived; the duplicate "a" did not refresh it.
+        assert!(!set.contains("a"));
+        assert!(set.contains("b") && set.contains("c") && set.contains("d"));
+        assert_eq!(set.order.len(), 3);
+    }
+
+    #[test]
+    fn shift_delete_requires_armed_confirmation() {
+        // Plain click: remove from list only.
+        assert_eq!(delete_click_action(true, false, false), DeleteClick::Remove { delete_disk: false });
+        // First shift-click on a completed row only arms; nothing is deleted yet.
+        assert_eq!(delete_click_action(true, true, false), DeleteClick::Arm);
+        // Second click on the armed button (shift or not) deletes the file.
+        assert_eq!(delete_click_action(true, true, true), DeleteClick::Remove { delete_disk: true });
+        assert_eq!(delete_click_action(true, false, true), DeleteClick::Remove { delete_disk: true });
+        // Running/queued rows never touch the disk, shift or not.
+        assert_eq!(delete_click_action(false, true, false), DeleteClick::Remove { delete_disk: false });
+        assert_eq!(delete_click_action(false, true, true), DeleteClick::Remove { delete_disk: false });
+    }
+
+    #[test]
+    fn add_each_reports_only_failed_urls() {
+        let urls = vec!["http://a/".to_string(), "http://bad/".to_string(), "http://c/".to_string()];
+        let mut seen = Vec::new();
+        let failed = add_each(urls, |u| {
+            seen.push(u.to_string());
+            if u.contains("bad") { Err("boom".to_string()) } else { Ok(()) }
+        });
+        assert_eq!(seen.len(), 3, "a failure must not stop later URLs");
+        assert_eq!(failed, vec![("http://bad/".to_string(), "boom".to_string())]);
+        assert!(add_each(vec!["http://a/".to_string()], |_| Ok(())).is_empty());
+    }
+
+    #[test]
+    fn shortcut_text_yields_only_http_urls() {
+        assert_eq!(
+            parse_internet_shortcut_text("[InternetShortcut]\r\nURL=https://example.com/a.zip\r\n"),
+            Some("https://example.com/a.zip".to_string())
+        );
+        assert_eq!(
+            parse_internet_shortcut_text("\u{feff}URL= http://example.com/x \n"),
+            Some("http://example.com/x".to_string())
+        );
+        assert_eq!(parse_internet_shortcut_text("URL=file:///c:/secret\nURL=ftp://h/x"), None);
+        assert_eq!(parse_internet_shortcut_text("[InternetShortcut]"), None);
+    }
+
+    #[test]
+    fn shortcut_file_read_is_size_capped() {
+        let dir = std::env::temp_dir().join(format!("leanget_url_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+
+        let small = dir.join("small.url");
+        fs::write(&small, "[InternetShortcut]\nURL=https://example.com/f.iso\n").expect("write");
+        assert_eq!(parse_internet_shortcut(&small), Some("https://example.com/f.iso".to_string()));
+
+        // URL line only after the cap: must not be read (file would otherwise be slurped whole).
+        let big = dir.join("big.url");
+        let mut body = "#".repeat(MAX_SHORTCUT_BYTES as usize + 16);
+        body.push_str("\nURL=https://example.com/late.iso\n");
+        fs::write(&big, body).expect("write");
+        assert_eq!(parse_internet_shortcut(&big), None);
+
+        // Missing file is a clean None, not a panic.
+        assert_eq!(parse_internet_shortcut(&dir.join("missing.url")), None);
+    }
 }

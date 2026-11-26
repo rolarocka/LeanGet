@@ -49,6 +49,20 @@ impl GlobalThrottle {
         self.notify.notify_waiters();
     }
 
+    /// Like [`acquire`](Self::acquire) but gives up as soon as `cancelled` resolves, so a pause or
+    /// removal is never delayed by a long throttle wait. Returns `true` when the permission was
+    /// granted and `false` when `cancelled` won (no tokens are guaranteed to have been taken).
+    pub async fn acquire_unless<F>(&self, bytes: usize, cancelled: F) -> bool
+    where
+        F: std::future::Future<Output = ()>,
+    {
+        tokio::select! {
+            biased;
+            () = cancelled => false,
+            () = self.acquire(bytes) => true,
+        }
+    }
+
     /// Acquires permission to transfer `bytes`, sleeping only when throttled.
     pub async fn acquire(&self, bytes: usize) {
         if bytes == 0 {
@@ -108,6 +122,26 @@ mod tests {
         let start = Instant::now();
         throttle.acquire(10_000_000).await;
         assert!(start.elapsed() < Duration::from_millis(50));
+    }
+
+    #[tokio::test]
+    async fn acquire_unless_returns_promptly_when_cancelled() {
+        let throttle = GlobalThrottle::new(100); // 100 B/s: a 50 KB acquire would take minutes
+        let start = Instant::now();
+        let granted = throttle
+            .acquire_unless(50_000, tokio::time::sleep(Duration::from_millis(50)))
+            .await;
+        assert!(!granted);
+        assert!(start.elapsed() < Duration::from_secs(2));
+    }
+
+    #[tokio::test]
+    async fn acquire_unless_grants_when_not_cancelled() {
+        let throttle = GlobalThrottle::new(0);
+        let granted = throttle
+            .acquire_unless(1_000, std::future::pending::<()>())
+            .await;
+        assert!(granted);
     }
 
     #[tokio::test]

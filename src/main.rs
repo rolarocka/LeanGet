@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui::{
     App, Application, Bounds, TitlebarOptions, WindowBounds, WindowKind, WindowOptions, prelude::*,
@@ -16,7 +16,9 @@ use leanget::config::{
 use leanget::core::engine::{DownloadEngine, build_engine_runtime};
 use leanget::core::filename::resolve_filename;
 use leanget::core::model::{AddDownloadRequest, DownloadId, DownloadStatus};
-use leanget::io::ipc::{DEFAULT_PIPE_NAME, IpcCommand, IpcResponse, IpcServer, send_ipc_command};
+use leanget::io::ipc::{
+    DEFAULT_PIPE_NAME, HandlerSlot, IpcCommand, IpcError, IpcResponse, IpcServer, send_ipc_command,
+};
 use leanget::io::win32_tray::{TrayController, TrayEvent};
 use leanget::ui::main_view::{MainView, bind_main_keys};
 use leanget::ui::mini_view::{MINI_HEIGHT_PX, MINI_WIDTH_PX, MiniView};
@@ -58,6 +60,48 @@ fn parse_cli_args() -> CliArgs {
     }
 }
 
+/// Outcome of the single-instance gate.
+enum InstanceRole {
+    /// This process owns the IPC pipe and must run the application.
+    Primary(IpcServer, HandlerSlot),
+    /// Another instance owns the pipe (and received our URL / show request, or did not answer).
+    AlreadyRunning,
+    /// The pipe could not be bound for another reason: run without browser integration.
+    NoIpc(String),
+}
+
+/// Claims the `LeanGet.IPC` named pipe exclusively BEFORE any heavy initialization, so two processes
+/// started together (or a native host spawning a second `leanget.exe`) cannot both become
+/// primary. A losing process forwards its URL / "show" request to the owner and exits.
+fn claim_single_instance(cli: &CliArgs) -> InstanceRole {
+    let forward_cmd = match cli.initial_url {
+        Some(ref url) => IpcCommand::AddDownload(AddDownloadRequest {
+            url: url.clone(),
+            ..Default::default()
+        }),
+        None => IpcCommand::ShowMain,
+    };
+
+    // The owner may be mid-startup (requests are held until its handler is installed) or
+    // mid-shutdown (the pipe disappears and the next bind succeeds), so retry briefly.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match IpcServer::start_early(DEFAULT_PIPE_NAME) {
+            Ok((server, slot)) => return InstanceRole::Primary(server, slot),
+            Err(IpcError::AlreadyRunning) => {
+                if send_ipc_command(DEFAULT_PIPE_NAME, &forward_cmd).is_ok() {
+                    return InstanceRole::AlreadyRunning;
+                }
+                if Instant::now() >= deadline {
+                    return InstanceRole::AlreadyRunning;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Err(err) => return InstanceRole::NoIpc(err.to_string()),
+        }
+    }
+}
+
 fn install_panic_hook() {
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -71,17 +115,22 @@ fn main() {
     install_panic_hook();
     let cli = parse_cli_args();
 
-    // Single-instance check: forward URL or ShowMain to an existing LeanGet instance.
+    // Single-instance gate (skipped for smoke runs, which never touch the real pipe).
+    let mut ipc_server = None;
+    let mut ipc_slot = None;
+    let mut ipc_unavailable = None;
     if cli.smoke_exit_ms.is_none() {
-        let forward_cmd = match cli.initial_url {
-            Some(ref url) => IpcCommand::AddDownload(AddDownloadRequest {
-                url: url.clone(),
-                ..Default::default()
-            }),
-            None => IpcCommand::ShowMain,
-        };
-        if send_ipc_command(DEFAULT_PIPE_NAME, &forward_cmd).is_ok() {
-            return;
+        match claim_single_instance(&cli) {
+            InstanceRole::Primary(server, slot) => {
+                ipc_server = Some(server);
+                ipc_slot = Some(slot);
+            }
+            InstanceRole::AlreadyRunning => return,
+            InstanceRole::NoIpc(reason) => {
+                #[cfg(debug_assertions)]
+                eprintln!("[leanget] IPC unavailable: {reason}");
+                ipc_unavailable = Some(reason);
+            }
         }
     }
 
@@ -147,25 +196,26 @@ fn main() {
             }
         }
         TrayEvent::ToggleFocusMode => {
-            const FOCUS_BPS: u64 = 2 * 1024 * 1024;
-            let next = if shared_tray.engine.snapshot().speed_limit_bps == FOCUS_BPS {
-                0
-            } else {
-                FOCUS_BPS
-            };
-            shared_tray.update_config(|c| c.global_speed_limit_bps = next);
-            shared_tray.engine.set_speed_limit(next);
+            shared_tray.toggle_focus_mode();
         }
         TrayEvent::Quit => shared_tray.request_mode(AppMode::Quit),
     })
     .ok()
     .map(Arc::new);
 
-    // Named Pipe IPC server (handles Chrome extension native host + secondary instances).
-    let _ipc_server = if cli.smoke_exit_ms.is_none() {
+    if let (Some(t), Some(reason)) = (tray.as_ref(), ipc_unavailable.as_deref()) {
+        t.show_balloon(
+            "LeanGet · Browser integration unavailable",
+            &format!("Could not open the IPC pipe: {reason}"),
+        );
+    }
+
+    // Named Pipe IPC handler (Chrome extension native host + secondary instances). The pipe itself
+    // was claimed at the top of `main`; requests that arrived during init were held until now.
+    if let Some(slot) = ipc_slot.as_ref() {
         let shared_ipc = Arc::clone(&shared);
         let tray_ipc = tray.clone();
-        IpcServer::start(DEFAULT_PIPE_NAME, move |cmd| match cmd {
+        slot.install(move |cmd| match cmd {
             IpcCommand::Ping => IpcResponse::ok(),
             IpcCommand::ShowMain => {
                 shared_ipc.request_mode(AppMode::Full);
@@ -203,11 +253,8 @@ fn main() {
                     Err(err) => IpcResponse::err(err.to_string()),
                 }
             }
-        })
-        .ok()
-    } else {
-        None
-    };
+        });
+    }
 
     // Background monitor for ~1 Hz tray tooltip updates, completion balloons, and pinned-thread SleepInhibitor.
     {
@@ -368,6 +415,9 @@ fn main() {
             AppMode::Quit => break,
         }
     }
+
+    // Stop serving IPC before the final cleanup (bounded; never hangs on a stalled client).
+    drop(ipc_server);
 
     if shared.config_snapshot().auto_clear_completed_on_exit {
         engine.clear_completed();

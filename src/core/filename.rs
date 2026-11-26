@@ -5,10 +5,44 @@ use url::Url;
 
 const DEFAULT_FILENAME: &str = "download.bin";
 
-const RESERVED_WINDOWS_NAMES: [&str; 22] = [
-    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
-    "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+/// Legacy DOS device names that Windows resolves regardless of extension. Includes the console
+/// handles (`CONIN$`, `CONOUT$`) and the superscript ports (`COM¹`..`COM³`, `LPT¹`..`LPT³`).
+const RESERVED_WINDOWS_NAMES: &[&str] = &[
+    "CON",
+    "PRN",
+    "AUX",
+    "NUL",
+    "CONIN$",
+    "CONOUT$",
+    "COM1",
+    "COM2",
+    "COM3",
+    "COM4",
+    "COM5",
+    "COM6",
+    "COM7",
+    "COM8",
+    "COM9",
+    "COM\u{b9}",
+    "COM\u{b2}",
+    "COM\u{b3}",
+    "LPT1",
+    "LPT2",
+    "LPT3",
+    "LPT4",
+    "LPT5",
+    "LPT6",
+    "LPT7",
+    "LPT8",
+    "LPT9",
+    "LPT\u{b9}",
+    "LPT\u{b2}",
+    "LPT\u{b3}",
 ];
+
+/// Maximum filename length in UTF-16 code units before sanitizing adds a `_` prefix. NTFS allows
+/// 255 units per component; the headroom covers ` (9999)` and `.leanget.part` suffixes.
+const MAX_FILENAME_UNITS: usize = 200;
 
 /// Resolves the best candidate filename from `Content-Disposition` (RFC 5987 `filename*=`
 /// then `filename=`), an optional caller hint, or the URL path, then sanitizes it for Windows.
@@ -45,7 +79,7 @@ fn parse_content_disposition(header: &str) -> Option<String> {
     let mut filename_star: Option<String> = None;
     let mut filename_plain: Option<String> = None;
 
-    for part in header.split(';') {
+    for part in split_header_params(header) {
         let trimmed = part.trim();
         let Some((key, val)) = trimmed.split_once('=') else {
             continue;
@@ -78,6 +112,25 @@ fn parse_content_disposition(header: &str) -> Option<String> {
     }
 
     filename_star.or(filename_plain)
+}
+
+/// Splits a header on `;` outside double-quoted strings, so `filename="a;b.zip"` stays whole.
+fn split_header_params(header: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut in_quotes = false;
+    for (idx, ch) in header.char_indices() {
+        match ch {
+            '"' => in_quotes = !in_quotes,
+            ';' if !in_quotes => {
+                parts.push(&header[start..idx]);
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&header[start..]);
+    parts
 }
 
 fn strip_matching_quotes(s: &str) -> &str {
@@ -133,15 +186,19 @@ pub fn sanitize_windows_filename(raw: &str) -> String {
         }
     }
 
-    let trimmed = cleaned.trim_end_matches([' ', '.']).trim();
-    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+    let trimmed = trim_name_end(&cleaned);
+    if trimmed.is_empty() {
         return DEFAULT_FILENAME.to_string();
     }
 
     // Cap overly long filenames while preserving extension.
-    let capped = cap_filename_len(trimmed, 200);
+    let capped = cap_filename_len(trimmed, MAX_FILENAME_UNITS);
+    if capped.is_empty() {
+        return DEFAULT_FILENAME.to_string();
+    }
 
-    let stem = capped.split('.').next().unwrap_or(&capped);
+    // Windows ignores trailing spaces/dots on the stem, so `CON .txt` still hits the device.
+    let stem = trim_name_end(capped.split('.').next().unwrap_or(&capped));
     let upper_stem = stem.to_ascii_uppercase();
     if RESERVED_WINDOWS_NAMES.contains(&upper_stem.as_str()) {
         format!("_{capped}")
@@ -150,19 +207,44 @@ pub fn sanitize_windows_filename(raw: &str) -> String {
     }
 }
 
-fn cap_filename_len(name: &str, max_chars: usize) -> String {
-    if name.chars().count() <= max_chars {
+/// Trims trailing dots and Unicode whitespace (NBSP, U+3000, ...), which Windows strips or rejects.
+fn trim_name_end(name: &str) -> &str {
+    name.trim_end_matches(|c: char| c == '.' || c.is_whitespace())
+}
+
+fn utf16_len(s: &str) -> usize {
+    s.encode_utf16().count()
+}
+
+/// Longest prefix of `s` that fits in `max_units` UTF-16 code units without splitting a char.
+fn truncate_utf16(s: &str, max_units: usize) -> &str {
+    let mut units = 0usize;
+    for (idx, ch) in s.char_indices() {
+        units += ch.len_utf16();
+        if units > max_units {
+            return &s[..idx];
+        }
+    }
+    s
+}
+
+/// Caps `name` to `max_units` UTF-16 code units (the NTFS limit unit), keeping a short extension
+/// and re-trimming so the cut never leaves a trailing space or dot. May return an empty string.
+fn cap_filename_len(name: &str, max_units: usize) -> String {
+    if utf16_len(name) <= max_units {
         return name.to_string();
     }
     if let Some((stem, ext)) = name.rsplit_once('.')
         && !stem.is_empty()
-        && ext.chars().count() < 16
+        && utf16_len(ext) < 16
     {
-        let keep = max_chars.saturating_sub(ext.chars().count() + 1);
-        let prefix: String = stem.chars().take(keep).collect();
-        return format!("{prefix}.{ext}");
+        let keep = max_units.saturating_sub(utf16_len(ext) + 1);
+        let prefix = trim_name_end(truncate_utf16(stem, keep));
+        if !prefix.is_empty() {
+            return format!("{prefix}.{ext}");
+        }
     }
-    name.chars().take(max_chars).collect()
+    trim_name_end(truncate_utf16(name, max_units)).to_string()
 }
 
 /// Returns a collision-free target path in `dir`, checking disk files, `.leanget.part` siblings,
@@ -177,18 +259,20 @@ pub fn deduplicate_path_avoiding(
     reserved_lower: &HashSet<String>,
 ) -> PathBuf {
     let safe_name = sanitize_windows_filename(filename);
-    let is_taken = |p: &Path| {
-        path_or_part_exists(p) || reserved_lower.contains(&p.to_string_lossy().to_ascii_lowercase())
-    };
+    dedup_with(dir, &safe_name, |p| {
+        path_or_part_exists(p) || reserved_lower.contains(&p.to_string_lossy().to_lowercase())
+    })
+}
 
-    let candidate = dir.join(&safe_name);
+fn dedup_with(dir: &Path, safe_name: &str, is_taken: impl Fn(&Path) -> bool) -> PathBuf {
+    let candidate = dir.join(safe_name);
     if !is_taken(&candidate) {
         return candidate;
     }
 
     let (stem, ext) = match safe_name.rsplit_once('.') {
         Some((s, e)) if !s.is_empty() => (s, Some(e)),
-        _ => (safe_name.as_str(), None),
+        _ => (safe_name, None),
     };
 
     for idx in 1..10_000u32 {
@@ -202,7 +286,20 @@ pub fn deduplicate_path_avoiding(
         }
     }
 
-    dir.join(format!("{safe_name}.{}", std::process::id()))
+    // Last resort: pid-suffixed names, each still checked against disk and in-memory reservations.
+    let base = format!("{safe_name}.{}", std::process::id());
+    let first = dir.join(&base);
+    if !is_taken(&first) {
+        return first;
+    }
+    for n in 1..10_000u32 {
+        let next = dir.join(format!("{base}.{n}"));
+        if !is_taken(&next) {
+            return next;
+        }
+    }
+    // WHY: Unreachable in practice (>10k collisions per pid); the caller still gets a valid path.
+    first
 }
 
 pub fn part_path_for(target: &Path) -> PathBuf {
@@ -306,6 +403,128 @@ mod tests {
         assert_eq!(third, dir.join("test (2).zip"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reserved_names_match_after_trailing_space_or_dot_in_stem() {
+        // Windows strips trailing spaces/dots from the stem, so "CON .txt" still opens the device.
+        assert_eq!(sanitize_windows_filename("CON .txt"), "_CON .txt");
+        assert_eq!(sanitize_windows_filename("nul  .tar.gz"), "_nul  .tar.gz");
+        assert_eq!(sanitize_windows_filename("Aux. .log"), "_Aux. .log");
+        // Valid use: a similar but non-reserved stem is untouched.
+        assert_eq!(sanitize_windows_filename("CONSOLE .txt"), "CONSOLE .txt");
+        assert_eq!(sanitize_windows_filename("CON1.txt"), "CON1.txt");
+    }
+
+    #[test]
+    fn reserved_names_cover_console_handles_and_superscript_ports() {
+        assert_eq!(sanitize_windows_filename("CONIN$"), "_CONIN$");
+        assert_eq!(sanitize_windows_filename("conout$.txt"), "_conout$.txt");
+        assert_eq!(sanitize_windows_filename("COM\u{b9}.txt"), "_COM\u{b9}.txt");
+        assert_eq!(sanitize_windows_filename("COM\u{b2}"), "_COM\u{b2}");
+        assert_eq!(sanitize_windows_filename("LPT\u{b3}.bin"), "_LPT\u{b3}.bin");
+        // Valid use: other superscripts and ordinary names are untouched.
+        assert_eq!(sanitize_windows_filename("COM\u{2074}.txt"), "COM\u{2074}.txt");
+        assert_eq!(sanitize_windows_filename("CONIN.txt"), "CONIN.txt");
+    }
+
+    #[test]
+    fn length_cap_counts_utf16_units_and_keeps_extension() {
+        // 150 astral chars = 300 UTF-16 units; a char-count cap would let this through.
+        let long = format!("{}.zip", "\u{1F600}".repeat(150));
+        let out = sanitize_windows_filename(&long);
+        assert!(out.encode_utf16().count() <= 201, "units = {}", out.encode_utf16().count());
+        assert!(out.ends_with(".zip"));
+        // The cut must not split a surrogate pair: the stem is whole emoji only.
+        assert!(out.trim_end_matches(".zip").chars().all(|c| c == '\u{1F600}'));
+
+        // No-extension branch.
+        let long_noext = "\u{1F600}".repeat(200);
+        let out = sanitize_windows_filename(&long_noext);
+        assert!(out.encode_utf16().count() <= 201);
+        assert!(out.chars().all(|c| c == '\u{1F600}'));
+
+        // Valid use: a short BMP name is untouched; a 200-unit name is not cut.
+        let exact = "a".repeat(200);
+        assert_eq!(sanitize_windows_filename(&exact), exact);
+    }
+
+    #[test]
+    fn length_cap_never_leaves_trailing_space_or_dot() {
+        let no_ext = format!("{} {}", "a".repeat(199), "b".repeat(50));
+        let out = sanitize_windows_filename(&no_ext);
+        assert_eq!(out, "a".repeat(199));
+
+        let with_ext = format!("{} {}.zip", "a".repeat(195), "b".repeat(60));
+        let out = sanitize_windows_filename(&with_ext);
+        assert_eq!(out, format!("{}.zip", "a".repeat(195)));
+    }
+
+    #[test]
+    fn unicode_whitespace_cannot_shield_trailing_dot() {
+        assert_eq!(sanitize_windows_filename("a.\u{a0}"), "a");
+        assert_eq!(sanitize_windows_filename("a.\u{3000}"), "a");
+        assert_eq!(sanitize_windows_filename("a. \u{3000}. "), "a");
+        // Valid use: interior dots and non-trailing NBSP survive.
+        assert_eq!(sanitize_windows_filename("a.b\u{a0}c"), "a.b\u{a0}c");
+    }
+
+    #[test]
+    fn in_memory_dedup_folds_non_ascii_case() {
+        let dir = std::env::temp_dir().join(format!("leanget_fold_{}", std::process::id()));
+        let reserved: HashSet<String> = [dir
+            .join("\u{dc}ber.zip")
+            .to_string_lossy()
+            .to_lowercase()]
+        .into_iter()
+        .collect();
+        // Reserved set holds the lowercase key of "Über.zip"; "ÜBER.zip" must collide with it.
+        assert_eq!(
+            deduplicate_path_avoiding(&dir, "\u{dc}BER.zip", &reserved),
+            dir.join("\u{dc}BER (1).zip")
+        );
+        // Valid use: an unrelated name is returned as is.
+        assert_eq!(
+            deduplicate_path_avoiding(&dir, "other.zip", &reserved),
+            dir.join("other.zip")
+        );
+    }
+
+    #[test]
+    fn dedup_fallback_is_checked_for_existence() {
+        let pid = std::process::id();
+        let dir = Path::new("C:\\leanget_nonexistent_dir");
+        // Everything except names carrying the `.<pid>.<n>` counter is taken.
+        let found = dedup_with(dir, "x.zip", |p| {
+            !p.to_string_lossy().contains(&format!(".{pid}."))
+        });
+        assert_eq!(found, dir.join(format!("x.zip.{pid}.1")));
+        // The plain `.<pid>` fallback is used when it is free.
+        let found = dedup_with(dir, "x.zip", |p| {
+            let s = p.to_string_lossy();
+            s.contains(" (") || s.ends_with("x.zip")
+        });
+        assert_eq!(found, dir.join(format!("x.zip.{pid}")));
+    }
+
+    #[test]
+    fn content_disposition_keeps_semicolon_inside_quoted_name() {
+        let cd = r#"attachment; filename="a;b.zip""#;
+        assert_eq!(
+            resolve_filename(Some(cd), "https://example.com/x", None),
+            "a;b.zip"
+        );
+        let cd = r#"attachment; filename="rep;ort; v2.pdf"; size=10"#;
+        assert_eq!(
+            resolve_filename(Some(cd), "https://example.com/x", None),
+            "rep;ort; v2.pdf"
+        );
+        // Valid use: unquoted parameters still split on ';'.
+        let cd = "attachment; filename=plain.bin; size=10";
+        assert_eq!(
+            resolve_filename(Some(cd), "https://example.com/x", None),
+            "plain.bin"
+        );
     }
 
     #[test]

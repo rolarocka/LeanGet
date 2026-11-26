@@ -85,6 +85,11 @@ impl TextInput {
     }
 
     pub fn set_theme(&mut self, theme: ThemeTokens, cx: &mut Context<Self>) {
+        // Safe to call from a parent's render: an unchanged theme must not re-notify, otherwise the
+        // window would redraw forever.
+        if self.theme == theme {
+            return;
+        }
         self.theme = theme;
         cx.notify();
     }
@@ -301,19 +306,105 @@ impl TextInput {
     }
 
     fn previous_boundary(&self, offset: usize) -> usize {
-        self.content
-            .char_indices()
-            .rev()
-            .find_map(|(idx, _)| (idx < offset).then_some(idx))
-            .unwrap_or(0)
+        previous_cluster_boundary(&self.content, offset)
     }
 
     fn next_boundary(&self, offset: usize) -> usize {
-        self.content
-            .char_indices()
-            .find_map(|(idx, _)| (idx > offset).then_some(idx))
-            .unwrap_or(self.content.len())
+        next_cluster_boundary(&self.content, offset)
     }
+}
+
+/// Characters that attach to the preceding character instead of starting a new cluster:
+/// common combining-mark blocks, variation selectors, ZWNJ/ZWJ, emoji skin-tone modifiers and tags.
+fn is_cluster_extender(c: char) -> bool {
+    matches!(
+        u32::from(c),
+        0x0300..=0x036F      // combining diacritical marks
+        | 0x0483..=0x0489    // Cyrillic combining marks
+        | 0x0591..=0x05BD    // Hebrew points
+        | 0x064B..=0x065F    // Arabic marks
+        | 0x0E31 | 0x0E34..=0x0E3A | 0x0E47..=0x0E4E // Thai marks
+        | 0x1AB0..=0x1AFF    // combining diacritical marks extended
+        | 0x1DC0..=0x1DFF    // combining diacritical marks supplement
+        | 0x200C             // ZWNJ
+        | 0x200D             // ZWJ
+        | 0x20D0..=0x20FF    // combining marks for symbols (incl. keycap)
+        | 0x3099..=0x309A    // kana voiced marks
+        | 0xFE00..=0xFE0F    // variation selectors
+        | 0xFE20..=0xFE2F    // combining half marks
+        | 0x1F3FB..=0x1F3FF  // emoji modifiers
+        | 0xE0020..=0xE007F  // tag characters
+        | 0xE0100..=0xE01EF  // variation selectors supplement
+    )
+}
+
+fn is_regional_indicator(c: char) -> bool {
+    matches!(u32::from(c), 0x1F1E6..=0x1F1FF)
+}
+
+/// Byte offset just past the extended cluster that starts at byte `start` of `s`.
+///
+/// Approximation of Unicode grapheme clusters using only `std`: CRLF, base + combining marks,
+/// ZWJ sequences (emoji families) and regional-indicator flag pairs. It does not implement the full
+/// UAX #29 tables (Hangul jamo, Indic conjuncts).
+fn cluster_end(s: &str, start: usize) -> usize {
+    let mut chars = s[start..].char_indices().peekable();
+    let Some((_, first)) = chars.next() else {
+        return start;
+    };
+    let mut end = start + first.len_utf8();
+    if first == '\r' {
+        if let Some(&(i, '\n')) = chars.peek() {
+            end = start + i + 1;
+        }
+        return end;
+    }
+    let mut regional_pair_open = is_regional_indicator(first);
+    let mut after_zwj = false;
+    while let Some(&(i, c)) = chars.peek() {
+        let joins = if after_zwj {
+            // A ZWJ glues the next character on, whatever it is (except line breaks).
+            !matches!(c, '\r' | '\n')
+        } else if is_cluster_extender(c) {
+            true
+        } else if regional_pair_open && is_regional_indicator(c) {
+            regional_pair_open = false;
+            true
+        } else {
+            false
+        };
+        if !joins {
+            break;
+        }
+        after_zwj = c == '\u{200D}';
+        end = start + i + c.len_utf8();
+        chars.next();
+    }
+    end
+}
+
+/// Smallest cluster boundary strictly greater than `offset` (or `s.len()`).
+fn next_cluster_boundary(s: &str, offset: usize) -> usize {
+    let mut start = 0;
+    while start < s.len() {
+        let end = cluster_end(s, start);
+        if end > offset {
+            return end;
+        }
+        start = end;
+    }
+    s.len()
+}
+
+/// Largest cluster boundary strictly smaller than `offset` (or `0`).
+fn previous_cluster_boundary(s: &str, offset: usize) -> usize {
+    let mut start = 0;
+    let mut previous = 0;
+    while start < s.len() && start < offset {
+        previous = start;
+        start = cluster_end(s, start);
+    }
+    previous
 }
 
 impl EntityInputHandler for TextInput {
@@ -710,5 +801,60 @@ mod tests {
         assert_eq!(utf16_offset_to_utf8_in_str(s, 1), 2);
         assert_eq!(utf16_offset_to_utf8_in_str(s, 7), s.len());
         assert!(s.is_char_boundary(utf16_offset_to_utf8_in_str(s, 6)));
+    }
+
+    /// Splits `s` into clusters by walking `next_cluster_boundary` from 0.
+    fn clusters(s: &str) -> Vec<&str> {
+        let mut out = Vec::new();
+        let mut at = 0;
+        while at < s.len() {
+            let next = next_cluster_boundary(s, at);
+            assert!(next > at, "boundary must advance");
+            out.push(&s[at..next]);
+            at = next;
+        }
+        out
+    }
+
+    #[test]
+    fn cursor_moves_over_whole_clusters_not_code_points() {
+        // Literals use escapes so the expected clusters are visible and encoding-independent.
+        assert_eq!(clusters("ab"), vec!["a", "b"]);
+        // 'e' + COMBINING ACUTE stays one cluster.
+        assert_eq!(clusters("e\u{301}x"), vec!["e\u{301}", "x"]);
+        // Family emoji: man ZWJ woman ZWJ girl is one cluster.
+        let family = "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}";
+        assert_eq!(clusters(&format!("a{family}b")), vec!["a", family, "b"]);
+        // Emoji + skin tone modifier; heart + VS16.
+        assert_eq!(clusters("\u{1F44D}\u{1F3FD}"), vec!["\u{1F44D}\u{1F3FD}"]);
+        assert_eq!(clusters("\u{2764}\u{FE0F}!"), vec!["\u{2764}\u{FE0F}", "!"]);
+        // Two flags = two clusters of two regional indicators each (not one, not four).
+        assert_eq!(
+            clusters("\u{1F1FA}\u{1F1F8}\u{1F1E9}\u{1F1EA}"),
+            vec!["\u{1F1FA}\u{1F1F8}", "\u{1F1E9}\u{1F1EA}"]
+        );
+        // CRLF is a single cluster; a lone CR is not glued to the next char.
+        assert_eq!(clusters("a\r\nb"), vec!["a", "\r\n", "b"]);
+        assert_eq!(clusters("\rb"), vec!["\r", "b"]);
+        // Combining mark at the very start has nothing to attach to but must not loop or panic.
+        assert_eq!(clusters("\u{301}a"), vec!["\u{301}", "a"]);
+    }
+
+    #[test]
+    fn backspace_boundary_removes_whole_cluster() {
+        let family = "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}";
+        let s = format!("x{family}");
+        assert_eq!(previous_cluster_boundary(&s, s.len()), 1);
+        assert_eq!(previous_cluster_boundary(&s, 1), 0);
+        assert_eq!(previous_cluster_boundary(&s, 0), 0);
+        let accent = "ae\u{301}";
+        assert_eq!(previous_cluster_boundary(accent, accent.len()), 1);
+        // An offset in the middle of a cluster snaps to that cluster's start / end.
+        assert_eq!(previous_cluster_boundary(accent, 2), 1);
+        assert_eq!(next_cluster_boundary(accent, 1), accent.len());
+        // Plain ASCII behaves exactly like the old per-char logic.
+        assert_eq!(next_cluster_boundary("abc", 0), 1);
+        assert_eq!(next_cluster_boundary("abc", 3), 3);
+        assert_eq!(previous_cluster_boundary("abc", 3), 2);
     }
 }

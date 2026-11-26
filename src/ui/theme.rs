@@ -1,11 +1,15 @@
+use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
 use gpui::{Hsla, rgb};
 use windows::Win32::Foundation::ERROR_SUCCESS;
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
 use windows::core::w;
 
-use crate::config::ThemeMode;
+use crate::config::{AccentColor, ContrastMode, ThemeMode};
+use crate::ui::TtlCache;
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ThemeTokens {
     pub is_dark: bool,
     pub bg: Hsla,
@@ -17,6 +21,8 @@ pub struct ThemeTokens {
     pub text_muted: Hsla,
     pub accent: Hsla,
     pub accent_hover: Hsla,
+    /// Text/icon colour that stays readable on a solid `accent` or `accent_hover` fill.
+    pub on_accent: Hsla,
     pub success: Hsla,
     pub warning: Hsla,
     pub danger: Hsla,
@@ -24,13 +30,107 @@ pub struct ThemeTokens {
     pub selection_bg: Hsla,
 }
 
+/// Base `(accent, accent_hover)` colours per accent family. Light values are the darker 600/700
+/// steps so accent text and borders stay legible on white; dark values are the lighter 400/500
+/// steps. Emerald, Rose and Amber are shifted away from the fixed success, danger and warning
+/// colours so a "downloading" accent is never the same hue as "completed", "failed" or "paused".
+fn accent_hexes(accent: AccentColor, is_dark: bool) -> (u32, u32) {
+    match (accent, is_dark) {
+        (AccentColor::Sky, true) => (0x38bdf8, 0x7dd3fc),
+        (AccentColor::Sky, false) => (0x0284c7, 0x0369a1),
+        (AccentColor::Emerald, true) => (0x10b981, 0x34d399),
+        (AccentColor::Emerald, false) => (0x047857, 0x065f46),
+        (AccentColor::Violet, true) => (0xa78bfa, 0xc4b5fd),
+        (AccentColor::Violet, false) => (0x7c3aed, 0x6d28d9),
+        (AccentColor::Rose, true) => (0xf472b6, 0xf9a8d4),
+        (AccentColor::Rose, false) => (0xdb2777, 0xbe185d),
+        (AccentColor::Amber, true) => (0xf59e0b, 0xfbbf24),
+        (AccentColor::Amber, false) => (0xb45309, 0x92400e),
+    }
+}
+
+/// WCAG relative luminance of an `0xRRGGBB` colour.
+fn hex_luminance(hex: u32) -> f64 {
+    let channel = |shift: u32| {
+        let c = f64::from((hex >> shift) & 0xff) / 255.0;
+        if c <= 0.03928 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * channel(16) + 0.7152 * channel(8) + 0.0722 * channel(0)
+}
+
+/// WCAG contrast ratio between two `0xRRGGBB` colours (1.0 ..= 21.0).
+fn hex_contrast(a: u32, b: u32) -> f64 {
+    let (la, lb) = (hex_luminance(a), hex_luminance(b));
+    (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+}
+
+/// Black or white, whichever reads better on `fill`.
+fn on_accent_hex(fill: u32) -> u32 {
+    if hex_contrast(fill, 0x000000) >= hex_contrast(fill, 0xffffff) {
+        0x000000
+    } else {
+        0xffffff
+    }
+}
+
+/// Neutral colours that depend on theme brightness and the contrast setting.
+struct Neutrals {
+    border: u32,
+    text_primary: u32,
+    text_muted: u32,
+    progress_track: u32,
+}
+
+fn neutrals(is_dark: bool, contrast: ContrastMode) -> Neutrals {
+    match (is_dark, contrast) {
+        (true, ContrastMode::Default) => Neutrals {
+            border: 0x26262c,
+            text_primary: 0xf5f5f7,
+            text_muted: 0x8e8e98,
+            progress_track: 0x1f242c,
+        },
+        (true, ContrastMode::Strong) => Neutrals {
+            border: 0x5c5c68,
+            text_primary: 0xffffff,
+            text_muted: 0xc4c4ce,
+            progress_track: 0x38404c,
+        },
+        (false, ContrastMode::Default) => Neutrals {
+            border: 0xd4d4d8,
+            text_primary: 0x0f172a,
+            text_muted: 0x64748b,
+            progress_track: 0xe2e8f0,
+        },
+        (false, ContrastMode::Strong) => Neutrals {
+            border: 0x85858f,
+            text_primary: 0x020617,
+            text_muted: 0x334155,
+            progress_track: 0xc3cdda,
+        },
+    }
+}
+
 impl ThemeTokens {
-    pub fn resolve(mode: ThemeMode) -> Self {
+    /// Resolves the tokens for the configured mode. `System` follows Windows (cached registry read).
+    pub fn resolve(mode: ThemeMode, accent: AccentColor, contrast: ContrastMode) -> Self {
         let is_dark = match mode {
             ThemeMode::System => detect_system_dark_mode(),
             ThemeMode::Light => false,
             ThemeMode::OledDark => true,
         };
+        Self::resolve_for(is_dark, accent, contrast)
+    }
+
+    /// Pure token table for an already-decided brightness.
+    pub fn resolve_for(is_dark: bool, accent: AccentColor, contrast: ContrastMode) -> Self {
+        let (accent_hex, hover_hex) = accent_hexes(accent, is_dark);
+        let n = neutrals(is_dark, contrast);
+        let selection: Hsla = rgb(accent_hex).into();
+        let selection_bg = selection.opacity(if is_dark { 0.25 } else { 0.20 });
 
         if is_dark {
             Self {
@@ -39,16 +139,17 @@ impl ThemeTokens {
                 surface: rgb(0x0d0d0f).into(),
                 surface_alt: rgb(0x141418).into(),
                 surface_hover: rgb(0x1c1c22).into(),
-                border: rgb(0x26262c).into(),
-                text_primary: rgb(0xf5f5f7).into(),
-                text_muted: rgb(0x8e8e98).into(),
-                accent: rgb(0x38bdf8).into(),
-                accent_hover: rgb(0x7dd3fc).into(),
+                border: rgb(n.border).into(),
+                text_primary: rgb(n.text_primary).into(),
+                text_muted: rgb(n.text_muted).into(),
+                accent: rgb(accent_hex).into(),
+                accent_hover: rgb(hover_hex).into(),
+                on_accent: rgb(on_accent_hex(accent_hex)).into(),
                 success: rgb(0x34d399).into(),
                 warning: rgb(0xfbbf24).into(),
                 danger: rgb(0xf87171).into(),
-                progress_track: rgb(0x1f242c).into(),
-                selection_bg: gpui::rgba(0x38bdf840).into(),
+                progress_track: rgb(n.progress_track).into(),
+                selection_bg,
             }
         } else {
             Self {
@@ -57,23 +158,41 @@ impl ThemeTokens {
                 surface: rgb(0xf8fafc).into(),
                 surface_alt: rgb(0xf1f5f9).into(),
                 surface_hover: rgb(0xe2e8f0).into(),
-                border: rgb(0xd4d4d8).into(),
-                text_primary: rgb(0x0f172a).into(),
-                text_muted: rgb(0x64748b).into(),
-                accent: rgb(0x0284c7).into(),
-                accent_hover: rgb(0x0369a1).into(),
+                border: rgb(n.border).into(),
+                text_primary: rgb(n.text_primary).into(),
+                text_muted: rgb(n.text_muted).into(),
+                accent: rgb(accent_hex).into(),
+                accent_hover: rgb(hover_hex).into(),
+                on_accent: rgb(on_accent_hex(accent_hex)).into(),
                 success: rgb(0x059669).into(),
                 warning: rgb(0xd97706).into(),
                 danger: rgb(0xdc2626).into(),
-                progress_track: rgb(0xe2e8f0).into(),
-                selection_bg: gpui::rgba(0x0284c733).into(),
+                progress_track: rgb(n.progress_track).into(),
+                selection_bg,
             }
         }
     }
 }
 
-/// Reads Windows `AppsUseLightTheme` from `HKCU` and returns `true` when Dark Mode is active.
+/// How long a registry read of the system theme stays valid. Renders run at up to ~20 Hz, so this
+/// bounds registry traffic to about one read per second while still following OS theme flips.
+const SYSTEM_DARK_MODE_TTL: Duration = Duration::from_secs(1);
+
+static SYSTEM_DARK_MODE_CACHE: Mutex<TtlCache<bool>> =
+    Mutex::new(TtlCache::new(SYSTEM_DARK_MODE_TTL));
+
+/// Returns `true` when Windows Dark Mode is active (cached for [`SYSTEM_DARK_MODE_TTL`]).
 pub fn detect_system_dark_mode() -> bool {
+    let mut cache = SYSTEM_DARK_MODE_CACHE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    cache.get_or_refresh(Instant::now(), read_system_dark_mode)
+}
+
+/// Reads Windows `AppsUseLightTheme` from `HKCU` and returns `true` when Dark Mode is active.
+// NOTE: this unsafe registry read predates the `src/io/` containment rule (AGENTS.md section 6);
+// moving it requires editing `src/io/*`, which is outside the UI owner's scope.
+fn read_system_dark_mode() -> bool {
     let mut value: u32 = 0;
     let mut size_bytes: u32 = std::mem::size_of::<u32>() as u32;
 
@@ -94,5 +213,143 @@ pub fn detect_system_dark_mode() -> bool {
         value == 0
     } else {
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ACCENTS: [AccentColor; 5] = [
+        AccentColor::Sky,
+        AccentColor::Emerald,
+        AccentColor::Violet,
+        AccentColor::Rose,
+        AccentColor::Amber,
+    ];
+    const CONTRASTS: [ContrastMode; 2] = [ContrastMode::Default, ContrastMode::Strong];
+
+    /// Independent WCAG luminance computed from the resolved `Hsla` (not from the hex tables).
+    fn luminance(color: Hsla) -> f64 {
+        let rgba = color.to_rgb();
+        let lin = |c: f32| {
+            let c = f64::from(c);
+            if c <= 0.03928 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * lin(rgba.r) + 0.7152 * lin(rgba.g) + 0.0722 * lin(rgba.b)
+    }
+
+    fn ratio(a: Hsla, b: Hsla) -> f64 {
+        let (la, lb) = (luminance(a), luminance(b));
+        (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+    }
+
+    #[test]
+    fn luminance_helper_matches_known_values() {
+        let black: Hsla = rgb(0x000000).into();
+        let white: Hsla = rgb(0xffffff).into();
+        assert!((ratio(black, white) - 21.0).abs() < 0.05);
+        assert!((ratio(white, white) - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn every_accent_and_contrast_resolves_in_both_brightnesses() {
+        for is_dark in [false, true] {
+            for contrast in CONTRASTS {
+                let tokens: Vec<_> = ACCENTS
+                    .iter()
+                    .map(|&a| ThemeTokens::resolve_for(is_dark, a, contrast))
+                    .collect();
+                for (i, t) in tokens.iter().enumerate() {
+                    assert_eq!(t.is_dark, is_dark);
+                    assert!(t.selection_bg.a > 0.0 && t.selection_bg.a < 0.5);
+                    for other in &tokens[i + 1..] {
+                        assert_ne!(t.accent, other.accent, "accents must differ");
+                        assert_ne!(t.accent_hover, other.accent_hover);
+                        assert_ne!(t.selection_bg, other.selection_bg);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mode_resolution_matches_pure_table_for_fixed_modes() {
+        for accent in ACCENTS {
+            for contrast in CONTRASTS {
+                assert_eq!(
+                    ThemeTokens::resolve(ThemeMode::Light, accent, contrast),
+                    ThemeTokens::resolve_for(false, accent, contrast)
+                );
+                assert_eq!(
+                    ThemeTokens::resolve(ThemeMode::OledDark, accent, contrast),
+                    ThemeTokens::resolve_for(true, accent, contrast)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn accent_keeps_its_role_colours_readable() {
+        for is_dark in [false, true] {
+            for contrast in CONTRASTS {
+                for accent in ACCENTS {
+                    let t = ThemeTokens::resolve_for(is_dark, accent, contrast);
+                    let label = format!("{accent:?} dark={is_dark} {contrast:?}");
+                    assert!(ratio(t.accent, t.bg) >= 3.0, "accent vs bg: {label}");
+                    assert!(ratio(t.on_accent, t.accent) >= 4.5, "label on accent: {label}");
+                    assert!(ratio(t.on_accent, t.accent_hover) >= 3.0, "label on hover: {label}");
+                    assert!(ratio(t.progress_track, t.surface) >= 1.15, "track visible: {label}");
+                    assert!(ratio(t.accent, t.progress_track) >= 2.0, "fill vs track: {label}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn strong_contrast_beats_default_for_text_and_borders() {
+        for is_dark in [false, true] {
+            for accent in ACCENTS {
+                let d = ThemeTokens::resolve_for(is_dark, accent, ContrastMode::Default);
+                let s = ThemeTokens::resolve_for(is_dark, accent, ContrastMode::Strong);
+                let label = format!("{accent:?} dark={is_dark}");
+
+                assert!(ratio(s.border, s.bg) > ratio(d.border, d.bg) + 1.0, "border: {label}");
+                assert!(ratio(s.border, s.bg) >= 3.0, "strong border >= 3:1: {label}");
+                assert!(
+                    ratio(s.border, s.surface_alt) > ratio(d.border, d.surface_alt),
+                    "border on card: {label}"
+                );
+                assert!(
+                    ratio(s.text_muted, s.surface_alt) > ratio(d.text_muted, d.surface_alt),
+                    "muted text on card: {label}"
+                );
+                assert!(ratio(s.text_muted, s.surface_alt) >= 7.0, "strong muted AAA: {label}");
+                assert!(ratio(s.text_muted, s.bg) >= 7.0, "strong muted on bg: {label}");
+                assert!(
+                    ratio(s.text_primary, s.bg) >= ratio(d.text_primary, d.bg),
+                    "primary text: {label}"
+                );
+                // Neutral surfaces are shared; only borders/text/track change.
+                assert_eq!(s.bg, d.bg);
+                assert_eq!(s.surface, d.surface);
+                assert_eq!(s.accent, d.accent);
+            }
+        }
+    }
+
+    #[test]
+    fn default_contrast_keeps_original_sky_palette() {
+        let dark = ThemeTokens::resolve_for(true, AccentColor::Sky, ContrastMode::Default);
+        assert_eq!(dark.accent, Hsla::from(rgb(0x38bdf8)));
+        assert_eq!(dark.border, Hsla::from(rgb(0x26262c)));
+        assert_eq!(dark.text_muted, Hsla::from(rgb(0x8e8e98)));
+        let light = ThemeTokens::resolve_for(false, AccentColor::Sky, ContrastMode::Default);
+        assert_eq!(light.accent, Hsla::from(rgb(0x0284c7)));
+        assert_eq!(light.on_accent, Hsla::from(rgb(0x000000)));
     }
 }

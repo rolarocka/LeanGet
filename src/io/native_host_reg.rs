@@ -4,7 +4,7 @@ use serde::Serialize;
 use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
 use windows::Win32::System::Registry::{
     HKEY_CURRENT_USER, KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ, RRF_RT_REG_SZ,
-    RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegGetValueW, RegOpenKeyExW, RegSetValueExW,
+    RegCloseKey, RegCreateKeyExW, RegDeleteKeyW, RegDeleteValueW, RegGetValueW, RegOpenKeyExW, RegSetValueExW,
 };
 use windows::core::{HSTRING, PCWSTR};
 
@@ -31,6 +31,8 @@ pub enum RegError {
     Json(#[from] serde_json::Error),
     #[error("registry error (Win32 code {0})")]
     Registry(u32),
+    #[error("native host executable not found: {}", .0.display())]
+    HostExeMissing(PathBuf),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -89,17 +91,73 @@ pub fn build_manifest_json(extension_id: &str, host_exe_path: &Path) -> Result<V
 
 /// Writes `%APPDATA%\LeanGet\leanget-host.json` and registers it under `HKCU`
 /// for Chrome, Brave, and Edge without requiring admin/UAC.
+///
+/// All-or-nothing: the host executable must exist, and if any registry key fails to write, the
+/// keys written so far and the manifest file are restored to their previous state.
 pub fn register_native_host(extension_id: &str, host_exe_path: &Path) -> Result<PathBuf, RegError> {
     let json_bytes = build_manifest_json(extension_id, host_exe_path)?;
+    ensure_host_exe_exists(host_exe_path)?;
+
     let manifest_path = host_manifest_path();
+    let previous_manifest = std::fs::read(&manifest_path).ok();
     atomic_fs::write_atomic(&manifest_path, &json_bytes)?;
 
     let manifest_str = manifest_path.to_string_lossy().into_owned();
-    for subkey in BROWSER_KEY_PATHS {
-        write_hkcu_default_sz(subkey, &manifest_str)?;
+    let registered = apply_all_or_rollback(
+        &BROWSER_KEY_PATHS,
+        read_hkcu_default_sz,
+        |subkey| write_hkcu_default_sz(subkey, &manifest_str),
+        |subkey, previous| match previous {
+            Some(value) => {
+                let _ = write_hkcu_default_sz(subkey, &value);
+            }
+            None => delete_hkcu_key(subkey),
+        },
+    );
+
+    if let Err(err) = registered {
+        match previous_manifest {
+            Some(bytes) => {
+                let _ = atomic_fs::write_atomic(&manifest_path, &bytes);
+            }
+            None => {
+                let _ = std::fs::remove_file(&manifest_path);
+            }
+        }
+        return Err(err);
     }
 
     Ok(manifest_path)
+}
+
+fn ensure_host_exe_exists(host_exe_path: &Path) -> Result<(), RegError> {
+    if host_exe_path.is_file() {
+        Ok(())
+    } else {
+        Err(RegError::HostExeMissing(host_exe_path.to_path_buf()))
+    }
+}
+
+/// Applies `apply` to every key in order. On the first failure, every key attempted so far
+/// (including the failing one, which may be half-written) is handed to `restore` in reverse
+/// order together with the value `snapshot` captured before it was touched.
+fn apply_all_or_rollback<K: Copy, P>(
+    keys: &[K],
+    snapshot: impl Fn(K) -> P,
+    apply: impl Fn(K) -> Result<(), RegError>,
+    restore: impl Fn(K, P),
+) -> Result<(), RegError> {
+    let mut attempted: Vec<(K, P)> = Vec::with_capacity(keys.len());
+    for &key in keys {
+        attempted.push((key, snapshot(key)));
+        if let Err(err) = apply(key) {
+            for (key, previous) in attempted.into_iter().rev() {
+                restore(key, previous);
+            }
+            return Err(err);
+        }
+    }
+    Ok(())
 }
 
 pub fn registration_status(host_exe_path: &Path) -> RegistrationStatus {
@@ -190,6 +248,15 @@ fn write_hkcu_named_sz(
         return Err(RegError::Registry(set_status.0));
     }
     Ok(())
+}
+
+/// Best-effort removal of a key this module created (used only for rollback).
+fn delete_hkcu_key(subkey: &str) {
+    let wide_subkey = HSTRING::from(subkey);
+    // SAFETY: `wide_subkey` is a null-terminated UTF-16 key path; the key has no subkeys.
+    unsafe {
+        let _ = RegDeleteKeyW(HKEY_CURRENT_USER, &wide_subkey);
+    }
 }
 
 fn delete_hkcu_value(subkey: &str, value_name: &str) -> Result<(), RegError> {
@@ -298,6 +365,62 @@ mod tests {
             parsed["allowed_origins"][0],
             "chrome-extension://abcdefghijklmnopabcdefghijklmnop/"
         );
+    }
+
+    #[test]
+    fn rejects_missing_host_exe_and_accepts_existing_file() {
+        let missing = Path::new(r"C:\definitely\not\here\leanget-host.exe");
+        assert!(matches!(
+            ensure_host_exe_exists(missing),
+            Err(RegError::HostExeMissing(_))
+        ));
+        let existing = std::env::current_exe().expect("current exe");
+        assert!(ensure_host_exe_exists(&existing).is_ok());
+    }
+
+    #[test]
+    fn partial_registration_is_rolled_back_in_reverse_order() {
+        use std::cell::RefCell;
+        let restored: RefCell<Vec<(&str, Option<String>)>> = RefCell::new(Vec::new());
+        let applied: RefCell<Vec<&str>> = RefCell::new(Vec::new());
+
+        let result = apply_all_or_rollback(
+            &["chrome", "brave", "edge"],
+            |k| (k == "brave").then(|| "old-brave".to_string()),
+            |k| {
+                if k == "edge" {
+                    return Err(RegError::Registry(5));
+                }
+                applied.borrow_mut().push(k);
+                Ok(())
+            },
+            |k, prev| restored.borrow_mut().push((k, prev)),
+        );
+
+        assert!(matches!(result, Err(RegError::Registry(5))));
+        assert_eq!(*applied.borrow(), vec!["chrome", "brave"]);
+        assert_eq!(
+            *restored.borrow(),
+            vec![
+                ("edge", None),
+                ("brave", Some("old-brave".to_string())),
+                ("chrome", None),
+            ]
+        );
+    }
+
+    #[test]
+    fn complete_registration_is_not_rolled_back() {
+        use std::cell::RefCell;
+        let restored: RefCell<usize> = RefCell::new(0);
+        let result = apply_all_or_rollback(
+            &["a", "b"],
+            |_| None::<String>,
+            |_| Ok(()),
+            |_, _| *restored.borrow_mut() += 1,
+        );
+        assert!(result.is_ok());
+        assert_eq!(*restored.borrow(), 0);
     }
 
     #[test]

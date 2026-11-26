@@ -329,10 +329,12 @@ impl SleepInhibitor {
             ES_CONTINUOUS
         };
         // SAFETY: `SetThreadExecutionState` updates only the calling thread's power-request flags.
-        unsafe {
-            let _ = SetThreadExecutionState(flags);
+        let previous = unsafe { SetThreadExecutionState(flags) };
+        // WHY: A zero return means the call failed; keep `active` unchanged so `is_active` stays
+        // truthful and the next `set_active` call retries instead of early-returning.
+        if previous.0 != 0 {
+            self.active = should_inhibit;
         }
-        self.active = should_inhibit;
     }
 }
 

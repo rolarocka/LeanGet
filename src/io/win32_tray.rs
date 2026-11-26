@@ -1,6 +1,7 @@
+use std::collections::VecDeque;
 use std::mem::size_of;
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
@@ -12,10 +13,11 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
     DispatchMessageW, GetCursorPos, GetMessageW, GetWindowLongPtrW, GWLP_USERDATA, HICON,
-    HWND_MESSAGE, IDI_APPLICATION, LoadIconW, MF_SEPARATOR, MF_STRING, MSG, PostMessageW,
-    PostQuitMessage, RegisterClassW, SetForegroundWindow, SetWindowLongPtrW, TPM_BOTTOMALIGN,
-    TPM_LEFTALIGN, TPM_RETURNCMD, TrackPopupMenu, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP,
-    WM_DESTROY, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSW,
+    IDI_APPLICATION, KillTimer, LoadIconW, MF_SEPARATOR, MF_STRING, MSG, PostMessageW,
+    PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, SetTimer,
+    SetWindowLongPtrW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TrackPopupMenu,
+    WINDOW_STYLE, WM_APP, WM_DESTROY, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WM_TIMER,
+    WNDCLASSW, WS_EX_TOOLWINDOW,
 };
 use windows::core::{PCWSTR, w};
 
@@ -26,6 +28,13 @@ const WM_TRAY_CALLBACK: u32 = WM_APP + 1;
 const WM_TRAY_UPDATE: u32 = WM_APP + 2;
 const WM_TRAY_SHUTDOWN: u32 = WM_APP + 3;
 const WM_TRAY_BALLOON: u32 = WM_APP + 4;
+
+/// Timer id used to retry adding the notification icon until the shell accepts it.
+const TIMER_ICON_RETRY: usize = 1;
+const ICON_RETRY_INTERVAL_MS: u32 = 3_000;
+
+/// Balloons queued while the tray thread is busy (e.g. in the popup menu loop); oldest dropped first.
+const MAX_PENDING_BALLOONS: usize = 4;
 
 const MENU_OPEN_MAIN: usize = 1001;
 const MENU_OPEN_MINI: usize = 1002;
@@ -53,10 +62,20 @@ pub enum TrayError {
 
 struct TrayShared {
     tooltip: Mutex<String>,
-    pending_balloon: Mutex<Option<(String, String)>>,
+    pending_balloons: Mutex<VecDeque<(String, String)>>,
     all_paused: AtomicBool,
     inhibit_sleep: AtomicBool,
     focus_mode: AtomicBool,
+    /// Raw `HICON` loaded once on the tray thread, reused to re-add the icon.
+    icon: AtomicIsize,
+    /// Message id from `RegisterWindowMessageW("TaskbarCreated")`; `0` until registered.
+    taskbar_created_msg: AtomicU32,
+    /// Whether the shell last accepted our notification icon.
+    icon_visible: AtomicBool,
+    /// Owned by the tray thread: `SetThreadExecutionState` is per-thread, so it is only ever
+    /// driven from `tray_wnd_proc` (also reached from `TrackPopupMenu`'s modal loop) and cleared
+    /// on that thread before it exits.
+    inhibitor: Mutex<SleepInhibitor>,
     on_event: Box<dyn Fn(TrayEvent) + Send + Sync>,
 }
 
@@ -73,10 +92,14 @@ impl TrayController {
     {
         let shared = Arc::new(TrayShared {
             tooltip: Mutex::new(initial_tooltip.to_string()),
-            pending_balloon: Mutex::new(None),
+            pending_balloons: Mutex::new(VecDeque::new()),
             all_paused: AtomicBool::new(false),
             inhibit_sleep: AtomicBool::new(false),
             focus_mode: AtomicBool::new(false),
+            icon: AtomicIsize::new(0),
+            taskbar_created_msg: AtomicU32::new(0),
+            icon_visible: AtomicBool::new(false),
+            inhibitor: Mutex::new(SleepInhibitor::new()),
             on_event: Box::new(on_event),
         });
 
@@ -99,6 +122,13 @@ impl TrayController {
         })
     }
 
+    /// Whether the shell currently shows our notification icon. `start` succeeds even when the
+    /// shell is not ready yet (Explorer still starting at logon); the icon is then added by the
+    /// retry timer or the `TaskbarCreated` broadcast, and this reports `false` until it is.
+    pub fn icon_visible(&self) -> bool {
+        self.shared.icon_visible.load(Ordering::Acquire)
+    }
+
     pub fn update_status(&self, tooltip: &str, all_paused: bool, inhibit_sleep: bool, focus_mode: bool) {
         self.shared.all_paused.store(all_paused, Ordering::Release);
         self.shared.focus_mode.store(focus_mode, Ordering::Release);
@@ -119,7 +149,7 @@ impl TrayController {
         let raw = self.hwnd_raw.load(Ordering::Acquire);
         if raw != 0 {
             let hwnd = HWND(raw as *mut _);
-            // SAFETY: `hwnd` is the tray thread's live message-only window.
+            // SAFETY: `hwnd` is the tray thread's live hidden tray window.
             unsafe {
                 let _ = PostMessageW(Some(hwnd), WM_TRAY_UPDATE, WPARAM(0), LPARAM(0));
             }
@@ -127,13 +157,13 @@ impl TrayController {
     }
 
     pub fn show_balloon(&self, title: &str, body: &str) {
-        if let Ok(mut guard) = self.shared.pending_balloon.lock() {
-            *guard = Some((title.to_string(), body.to_string()));
+        if let Ok(mut guard) = self.shared.pending_balloons.lock() {
+            enqueue_balloon(&mut guard, (title.to_string(), body.to_string()));
         }
         let raw = self.hwnd_raw.load(Ordering::Acquire);
         if raw != 0 {
             let hwnd = HWND(raw as *mut _);
-            // SAFETY: `hwnd` is the tray thread's live message-only window.
+            // SAFETY: `hwnd` is the tray thread's live hidden tray window.
             unsafe {
                 let _ = PostMessageW(Some(hwnd), WM_TRAY_BALLOON, WPARAM(0), LPARAM(0));
             }
@@ -157,8 +187,62 @@ impl Drop for TrayController {
     }
 }
 
+/// Appends `item`, dropping the oldest entries beyond `MAX_PENDING_BALLOONS`.
+fn enqueue_balloon(queue: &mut VecDeque<(String, String)>, item: (String, String)) {
+    queue.push_back(item);
+    while queue.len() > MAX_PENDING_BALLOONS {
+        queue.pop_front();
+    }
+}
+
+fn current_tooltip(shared: &TrayShared) -> String {
+    shared
+        .tooltip
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_else(|_| "LeanGet".to_string())
+}
+
+/// Applies the requested sleep-inhibit state on the calling (tray) thread.
+fn apply_sleep_inhibit(shared: &TrayShared) {
+    let want = shared.inhibit_sleep.load(Ordering::Acquire);
+    shared
+        .inhibitor
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .set_active(want);
+}
+
+/// Makes the shell show our icon: refreshes it if it exists, otherwise adds it. Returns whether
+/// the shell accepted the call and records the result in `icon_visible`.
+fn ensure_tray_icon(hwnd: HWND, shared: &TrayShared) -> bool {
+    let icon = HICON(shared.icon.load(Ordering::Acquire) as *mut _);
+    let nid = build_notify_icon_data(hwnd, icon, &current_tooltip(shared));
+    // SAFETY: `nid` is fully initialized on the stack with `cbSize` and a live `hwnd`.
+    let ok = unsafe {
+        Shell_NotifyIconW(NIM_MODIFY, &nid).as_bool() || Shell_NotifyIconW(NIM_ADD, &nid).as_bool()
+    };
+    shared.icon_visible.store(ok, Ordering::Release);
+    ok
+}
+
+/// Starts (or restarts) the retry timer that re-attempts `ensure_tray_icon`.
+fn schedule_icon_retry(hwnd: HWND) {
+    // SAFETY: `hwnd` is the tray thread's own window; a null `TIMERPROC` posts `WM_TIMER` to it.
+    unsafe {
+        let _ = SetTimer(Some(hwnd), TIMER_ICON_RETRY, ICON_RETRY_INTERVAL_MS, None);
+    }
+}
+
+fn cancel_icon_retry(hwnd: HWND) {
+    // SAFETY: Kills a timer owned by `hwnd` on this thread; failure (no such timer) is harmless.
+    unsafe {
+        let _ = KillTimer(Some(hwnd), TIMER_ICON_RETRY);
+    }
+}
+
 fn run_tray_loop(shared: Arc<TrayShared>, ready_tx: std::sync::mpsc::SyncSender<Result<isize, ()>>) {
-    // SAFETY: Registers a message-only Win32 window class and runs a standard `GetMessageW` loop.
+    // SAFETY: Registers a hidden window class and runs a standard `GetMessageW` loop.
     unsafe {
         let hmodule = GetModuleHandleW(None).unwrap_or_default();
         let class_name = w!("LeanGetTrayMessageWindow");
@@ -171,8 +255,11 @@ fn run_tray_loop(shared: Arc<TrayShared>, ready_tx: std::sync::mpsc::SyncSender<
         };
         let _ = RegisterClassW(&wc);
 
+        // WHY: A hidden top-level tool window (not `HWND_MESSAGE`): message-only windows never
+        // receive the `TaskbarCreated` broadcast, which is how we learn Explorer restarted.
+        // `WS_EX_TOOLWINDOW` + no `WS_VISIBLE` keeps it out of the taskbar and Alt+Tab.
         let Ok(hwnd) = CreateWindowExW(
-            WINDOW_EX_STYLE(0),
+            WS_EX_TOOLWINDOW,
             class_name,
             w!("LeanGetTray"),
             WINDOW_STYLE(0),
@@ -180,7 +267,7 @@ fn run_tray_loop(shared: Arc<TrayShared>, ready_tx: std::sync::mpsc::SyncSender<
             0,
             0,
             0,
-            Some(HWND_MESSAGE),
+            None,
             None,
             Some(hmodule.into()),
             None,
@@ -193,26 +280,34 @@ fn run_tray_loop(shared: Arc<TrayShared>, ready_tx: std::sync::mpsc::SyncSender<
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, shared_ptr as isize);
 
         let icon = load_tray_icon(hmodule.into());
-        let tip = shared
-            .tooltip
-            .lock()
-            .map(|g| g.clone())
-            .unwrap_or_else(|_| "LeanGet".to_string());
-        let mut nid = build_notify_icon_data(hwnd, icon, &tip);
-        let _ = Shell_NotifyIconW(NIM_ADD, &nid);
+        shared.icon.store(icon.0 as isize, Ordering::Release);
+        shared
+            .taskbar_created_msg
+            .store(RegisterWindowMessageW(w!("TaskbarCreated")), Ordering::Release);
+
+        if !ensure_tray_icon(hwnd, &shared) {
+            // WHY: The shell may not be ready yet (Explorer starting at logon); keep trying.
+            eprintln!("[leanget] tray icon not accepted by the shell yet; retrying");
+            schedule_icon_retry(hwnd);
+        }
 
         let _ = ready_tx.send(Ok(hwnd.0 as isize));
 
-        let mut sleep_inhibitor = SleepInhibitor::new();
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
-            if msg.message == WM_TRAY_UPDATE {
-                sleep_inhibitor.set_active(shared.inhibit_sleep.load(Ordering::Acquire));
-            }
             DispatchMessageW(&msg);
         }
-        drop(sleep_inhibitor);
 
+        // WHY: `SetThreadExecutionState` is per-thread; clear it here on the tray thread rather
+        // than relying on `TrayShared` being dropped on whichever thread holds the last `Arc`.
+        shared
+            .inhibitor
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .set_active(false);
+
+        // Fallback only: the icon is normally deleted in `WM_DESTROY` while the window is alive.
+        let mut nid = build_notify_icon_data(hwnd, HICON::default(), "");
         nid.uFlags = NIF_MESSAGE;
         let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
 
@@ -233,6 +328,19 @@ unsafe extern "system" fn tray_wnd_proc(
         (!ptr.is_null()).then(|| &*ptr)
     };
 
+    // Explorer restarted (or the taskbar was recreated): all notification icons are gone.
+    if let Some(shared) = shared_opt {
+        let taskbar_created = shared.taskbar_created_msg.load(Ordering::Acquire);
+        if taskbar_created != 0 && msg == taskbar_created {
+            if ensure_tray_icon(hwnd, shared) {
+                cancel_icon_retry(hwnd);
+            } else {
+                schedule_icon_retry(hwnd);
+            }
+            return LRESULT(0);
+        }
+    }
+
     match msg {
         WM_TRAY_CALLBACK => {
             if let Some(shared) = shared_opt {
@@ -246,31 +354,51 @@ unsafe extern "system" fn tray_wnd_proc(
             LRESULT(0)
         }
         WM_TRAY_UPDATE => {
-            if let Some(shared) = shared_opt
-                && let Ok(tip) = shared.tooltip.lock()
-            {
+            if let Some(shared) = shared_opt {
+                // WHY: Handled here, not in the outer `GetMessageW` loop: while the popup menu's
+                // modal loop runs, this message is dispatched straight to this procedure and
+                // would otherwise never reach the inhibitor.
+                apply_sleep_inhibit(shared);
+
+                // Snapshot the tooltip first so the mutex is not held across the shell call.
+                let tip = current_tooltip(shared);
                 let mut nid = build_notify_icon_data(hwnd, HICON::default(), &tip);
                 nid.uFlags = NIF_TIP;
                 // SAFETY: `nid` is initialized on the stack with `cbSize`.
-                unsafe {
-                    let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+                let ok = unsafe { Shell_NotifyIconW(NIM_MODIFY, &nid).as_bool() };
+                if !ok {
+                    // The icon vanished or the shell is busy: fall back to the add/retry path.
+                    shared.icon_visible.store(false, Ordering::Release);
+                    schedule_icon_retry(hwnd);
                 }
             }
             LRESULT(0)
         }
-        WM_TRAY_BALLOON => {
+        WM_TIMER if wparam.0 == TIMER_ICON_RETRY => {
             if let Some(shared) = shared_opt
-                && let Ok(mut guard) = shared.pending_balloon.lock()
-                && let Some((title, body)) = guard.take()
+                && ensure_tray_icon(hwnd, shared)
             {
-                let mut nid = build_notify_icon_data(hwnd, HICON::default(), "");
-                nid.uFlags = NIF_INFO;
-                nid.dwInfoFlags = NIIF_INFO;
-                copy_utf16_into(&title, &mut nid.szInfoTitle);
-                copy_utf16_into(&body, &mut nid.szInfo);
-                // SAFETY: `nid` is initialized on the stack with `cbSize`.
-                unsafe {
-                    let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+                cancel_icon_retry(hwnd);
+            }
+            LRESULT(0)
+        }
+        WM_TRAY_BALLOON => {
+            if let Some(shared) = shared_opt {
+                let drained: Vec<(String, String)> = shared
+                    .pending_balloons
+                    .lock()
+                    .map(|mut q| q.drain(..).collect())
+                    .unwrap_or_default();
+                for (title, body) in drained {
+                    let mut nid = build_notify_icon_data(hwnd, HICON::default(), "");
+                    nid.uFlags = NIF_INFO;
+                    nid.dwInfoFlags = NIIF_INFO;
+                    copy_utf16_into(&title, &mut nid.szInfoTitle);
+                    copy_utf16_into(&body, &mut nid.szInfo);
+                    // SAFETY: `nid` is initialized on the stack with `cbSize`.
+                    unsafe {
+                        let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+                    }
                 }
             }
             LRESULT(0)
@@ -283,6 +411,17 @@ unsafe extern "system" fn tray_wnd_proc(
             LRESULT(0)
         }
         WM_DESTROY => {
+            cancel_icon_retry(hwnd);
+            // WHY: Delete the icon while `hwnd` is still valid so no ghost icon is left behind.
+            let mut nid = build_notify_icon_data(hwnd, HICON::default(), "");
+            nid.uFlags = NIF_MESSAGE;
+            // SAFETY: `nid` is initialized on the stack with `cbSize`; `hwnd` is still alive.
+            unsafe {
+                let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+            }
+            if let Some(shared) = shared_opt {
+                shared.icon_visible.store(false, Ordering::Release);
+            }
             // SAFETY: Ends the tray thread's `GetMessageW` loop cleanly.
             unsafe {
                 PostQuitMessage(0);
@@ -356,17 +495,21 @@ fn load_tray_icon(hinstance: windows::Win32::Foundation::HINSTANCE) -> HICON {
     }
 }
 
+/// Copies `src` into the fixed UTF-16 buffer `dst` as a NUL-terminated string. Truncates on a
+/// `char` boundary, so a surrogate pair is never split at the cut.
 fn copy_utf16_into(src: &str, dst: &mut [u16]) {
-    if dst.is_empty() {
+    let Some(capacity) = dst.len().checked_sub(1) else {
         return;
-    }
+    };
     let mut idx = 0usize;
-    for unit in src.encode_utf16() {
-        if idx + 1 >= dst.len() {
+    for ch in src.chars() {
+        let mut buf = [0u16; 2];
+        let units = ch.encode_utf16(&mut buf);
+        if idx + units.len() > capacity {
             break;
         }
-        dst[idx] = unit;
-        idx += 1;
+        dst[idx..idx + units.len()].copy_from_slice(units);
+        idx += units.len();
     }
     dst[idx] = 0;
 }
@@ -396,5 +539,60 @@ mod tests {
         tray.update_status("LeanGet · 2 active · 14.2 MB/s · 64%", false, true, false);
         tray.update_status("LeanGet · Paused", true, false, true);
         drop(tray);
+    }
+
+    fn decode(buf: &[u16]) -> String {
+        let end = buf.iter().position(|&u| u == 0).expect("NUL terminator");
+        String::from_utf16(&buf[..end]).expect("no lone surrogates")
+    }
+
+    #[test]
+    fn copy_utf16_never_splits_surrogate_pair_at_the_cut() {
+        // Capacity is 127 units: 126 ASCII + one astral char (2 units) would need 128.
+        let src = format!("{}\u{1F600}", "a".repeat(126));
+        let mut dst = [0xFFFFu16; 128];
+        copy_utf16_into(&src, &mut dst);
+        assert_eq!(decode(&dst), "a".repeat(126));
+
+        // Valid use: exactly-fitting astral char is kept whole.
+        let src = format!("{}\u{1F600}", "a".repeat(125));
+        let mut dst = [0xFFFFu16; 128];
+        copy_utf16_into(&src, &mut dst);
+        assert_eq!(decode(&dst), src);
+    }
+
+    #[test]
+    fn copy_utf16_handles_short_empty_and_zero_length_buffers() {
+        let mut dst = [0xFFFFu16; 8];
+        copy_utf16_into("héllo", &mut dst);
+        assert_eq!(decode(&dst), "héllo");
+
+        let mut dst = [0xFFFFu16; 8];
+        copy_utf16_into("", &mut dst);
+        assert_eq!(dst[0], 0);
+
+        let mut empty: [u16; 0] = [];
+        copy_utf16_into("abc", &mut empty);
+
+        let mut one = [0xFFFFu16; 1];
+        copy_utf16_into("abc", &mut one);
+        assert_eq!(one[0], 0);
+    }
+
+    #[test]
+    fn balloon_queue_keeps_recent_entries_in_order() {
+        let mut q = VecDeque::new();
+        for i in 0..(MAX_PENDING_BALLOONS + 2) {
+            enqueue_balloon(&mut q, (format!("t{i}"), format!("b{i}")));
+        }
+        assert_eq!(q.len(), MAX_PENDING_BALLOONS);
+        assert_eq!(q.front().map(|(t, _)| t.as_str()), Some("t2"));
+        assert_eq!(q.back().map(|(t, _)| t.as_str()), Some("t5"));
+
+        // Valid use: below the cap nothing is dropped.
+        let mut q = VecDeque::new();
+        enqueue_balloon(&mut q, ("a".into(), "b".into()));
+        enqueue_balloon(&mut q, ("c".into(), "d".into()));
+        assert_eq!(q.len(), 2);
     }
 }

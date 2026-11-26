@@ -31,6 +31,8 @@ use crate::io::atomic_fs;
 const MULTI_SEGMENT_MIN_BYTES: u64 = 64 * 1024;
 const SNAPSHOT_INTERVAL_MS: u64 = 50; // 20 Hz max UI update rate
 const WRITE_BUF_BYTES: usize = 256 * 1024; // 256 KiB write coalescing buffer
+/// Maximum time a body read may stall before the transfer is failed (resets on every read).
+const READ_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, thiserror::Error)]
 pub enum EngineError {
@@ -76,6 +78,8 @@ struct ActiveControl {
     last_sample_at: Instant,
     smoothed_speed: f64,
     resume_after_stop: bool,
+    /// Set by `cancel_remove(.., true)`: also delete the target if the task finishes anyway.
+    delete_target_on_remove: bool,
     segment_counters: SegmentCounterList,
 }
 
@@ -106,8 +110,20 @@ impl DownloadEngine {
         persisted: PersistedState,
         state_path: PathBuf,
     ) -> Result<Arc<Self>, EngineError> {
+        Self::new_with_read_timeout(runtime, config, persisted, state_path, READ_IDLE_TIMEOUT)
+    }
+
+    fn new_with_read_timeout(
+        runtime: tokio::runtime::Handle,
+        config: &Config,
+        persisted: PersistedState,
+        state_path: PathBuf,
+        read_idle_timeout: Duration,
+    ) -> Result<Arc<Self>, EngineError> {
         let client = Client::builder()
             .connect_timeout(Duration::from_secs(15))
+            // WHY: a stalled body would otherwise hang the download (and its slot) forever.
+            .read_timeout(read_idle_timeout)
             .tcp_nodelay(true)
             .pool_max_idle_per_host(16)
             .pool_idle_timeout(Duration::from_secs(60))
@@ -209,7 +225,7 @@ impl DownloadEngine {
             let reserved: HashSet<String> = guard
                 .items
                 .iter()
-                .map(|i| i.target_path.to_string_lossy().to_ascii_lowercase())
+                .map(|i| i.target_path.to_string_lossy().to_lowercase())
                 .collect();
             let target_path = deduplicate_path_avoiding(&dir, &initial_name, &reserved);
             let filename = target_path
@@ -383,6 +399,7 @@ impl DownloadEngine {
         let (removed, was_active) = if let Ok(mut guard) = self.state.lock() {
             let was_active = if let Some(ctrl) = guard.active.get_mut(&id) {
                 ctrl.resume_after_stop = false;
+                ctrl.delete_target_on_remove = delete_completed_file;
                 let _ = ctrl.cancel_tx.send(StopReason::CancelRemove);
                 true
             } else {
@@ -445,6 +462,7 @@ impl DownloadEngine {
                 last_sample_at: Instant::now(),
                 smoothed_speed: 0.0,
                 resume_after_stop: false,
+                delete_target_on_remove: false,
                 segment_counters: Arc::new(Mutex::new(Vec::new())),
             },
         );
@@ -611,12 +629,17 @@ impl DownloadEngine {
         let stop_reason = *cancel_rx.borrow();
         let is_removed =
             matches!(outcome, Err(TaskAbort::Removed)) || stop_reason == StopReason::CancelRemove;
+        let finished_ok = outcome.is_ok();
+        let delete_target;
         let should_persist = {
             let Ok(mut guard) = self.state.lock() else {
                 return;
             };
             let removed_ctrl = guard.active.remove(&item.id);
             let resume_after_stop = removed_ctrl.as_ref().is_some_and(|c| c.resume_after_stop);
+            delete_target = removed_ctrl
+                .as_ref()
+                .is_some_and(|c| c.delete_target_on_remove);
 
             if is_removed {
                 guard.items.retain(|i| i.id != item.id);
@@ -652,6 +675,11 @@ impl DownloadEngine {
         if is_removed {
             let _ = fs::remove_file(&item.part_path);
             let _ = fs::remove_file(&item.meta_path);
+            // The download finished in the instant before the removal was observed: honour the
+            // caller's request to delete the finished file too.
+            if finished_ok && delete_target {
+                let _ = fs::remove_file(&item.target_path);
+            }
         }
 
         if should_persist {
@@ -692,27 +720,42 @@ impl DownloadEngine {
             let resolved = resolve_filename(Some(cd), &item.url, None);
             let sanitized = sanitize_windows_filename(&resolved);
             if sanitized != item.filename
-                && let Some(parent) = item.target_path.parent()
+                && let Some(parent) = item.target_path.parent().map(Path::to_path_buf)
             {
-                let reserved: HashSet<String> = self
-                    .state
-                    .lock()
-                    .map(|g| {
-                        g.items
+                // WHY: choose the name and publish the reservation under ONE lock so concurrent
+                // probes cannot pick the same Content-Disposition name.
+                let new_target = match self.state.lock() {
+                    Ok(mut guard) => {
+                        let reserved: HashSet<String> = guard
+                            .items
                             .iter()
                             .filter(|i| i.id != item.id)
-                            .map(|i| i.target_path.to_string_lossy().to_ascii_lowercase())
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let new_target = deduplicate_path_avoiding(parent, &sanitized, &reserved);
-                item.filename = new_target
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or(sanitized);
-                item.part_path = part_path_for(&new_target);
-                item.meta_path = meta_path_for(&new_target);
-                item.target_path = new_target;
+                            .map(|i| i.target_path.to_string_lossy().to_lowercase())
+                            .collect();
+                        let new_target = deduplicate_path_avoiding(&parent, &sanitized, &reserved);
+                        let new_name = new_target
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| sanitized.clone());
+                        if let Some(entry) = guard.items.iter_mut().find(|i| i.id == item.id) {
+                            entry.filename = new_name;
+                            entry.part_path = part_path_for(&new_target);
+                            entry.meta_path = meta_path_for(&new_target);
+                            entry.target_path = new_target.clone();
+                        }
+                        Some(new_target)
+                    }
+                    Err(_) => None,
+                };
+                if let Some(new_target) = new_target {
+                    item.filename = new_target
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or(sanitized);
+                    item.part_path = part_path_for(&new_target);
+                    item.meta_path = meta_path_for(&new_target);
+                    item.target_path = new_target;
+                }
             }
         }
 
@@ -768,7 +811,11 @@ impl DownloadEngine {
                 .map_err(|e| TaskAbort::Failed(e.to_string()))?;
             let shared_file = Arc::new(file);
 
-            save_part_meta(&item.meta_path, &meta);
+            if !save_part_meta(&item.meta_path, &meta) {
+                return Err(TaskAbort::Failed(
+                    "failed to write resume metadata (.leanget.meta)".to_string(),
+                ));
+            }
 
             let result = self
                 .run_ranged_segments(
@@ -788,6 +835,8 @@ impl DownloadEngine {
                     let _ = fs::remove_file(&item.meta_path);
                     let _ = fs::remove_file(&item.part_path);
                     item.downloaded_bytes = 0;
+                    // The file changed on the server: the old total no longer applies.
+                    item.total_bytes = None;
                     live_bytes.store(0, Ordering::Relaxed);
                     self.run_single_stream_from_response(item, *resp, cancel_rx, live_bytes)
                         .await?;
@@ -798,7 +847,8 @@ impl DownloadEngine {
                     return Err(TaskAbort::Removed);
                 }
                 Err(RangedOutcome::Abort(abort)) => {
-                    save_part_meta(&item.meta_path, &meta);
+                    // `run_ranged_segments` synced the part file before returning.
+                    let _ = save_part_meta(&item.meta_path, &meta);
                     item.downloaded_bytes = meta.segments.iter().map(|s| s.downloaded).sum();
                     return Err(abort);
                 }
@@ -810,6 +860,7 @@ impl DownloadEngine {
             live_bytes.store(0, Ordering::Relaxed);
             let resp = self
                 .build_get_request(item)
+                .header(ACCEPT_ENCODING, "identity")
                 .send()
                 .await
                 .map_err(|e| TaskAbort::Failed(e.to_string()))?;
@@ -832,9 +883,14 @@ impl DownloadEngine {
             return Err(TaskAbort::Removed);
         }
 
-        // Atomic finalization: rename `.part` -> target, then remove `.meta`.
-        atomic_fs::rename_with_retry(&item.part_path, &item.target_path)
-            .map_err(|e| TaskAbort::Failed(e.to_string()))?;
+        // Atomic finalization: claim a free target name, rename `.part` over our own placeholder,
+        // then remove `.meta`. A file that appeared at the target meanwhile is never replaced.
+        self.claim_final_target(item)?;
+        if let Err(e) = atomic_fs::rename_with_retry(&item.part_path, &item.target_path) {
+            // The placeholder is the empty file `claim_final_target` just created.
+            let _ = fs::remove_file(&item.target_path);
+            return Err(TaskAbort::Failed(e.to_string()));
+        }
         let _ = fs::remove_file(&item.meta_path);
 
         item.downloaded_bytes = live_bytes.load(Ordering::Relaxed);
@@ -842,6 +898,60 @@ impl DownloadEngine {
             item.total_bytes = Some(item.downloaded_bytes);
         }
         Ok(())
+    }
+
+    fn reserved_target_names(&self, except: DownloadId) -> HashSet<String> {
+        self.state
+            .lock()
+            .map(|g| {
+                g.items
+                    .iter()
+                    .filter(|i| i.id != except)
+                    .map(|i| i.target_path.to_string_lossy().to_lowercase())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Atomically claims a free final path by creating an empty placeholder with `create_new`.
+    /// If the planned target already exists (a foreign file appeared), a deduplicated name is
+    /// claimed instead and `item` is updated. The caller renames the `.part` over the placeholder.
+    fn claim_final_target(&self, item: &mut DownloadItem) -> Result<(), TaskAbort> {
+        let mut candidate = item.target_path.clone();
+        for _ in 0..1000 {
+            match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&candidate)
+            {
+                Ok(_) => {
+                    if candidate != item.target_path {
+                        item.filename = candidate
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| item.filename.clone());
+                        item.target_path = candidate;
+                    }
+                    return Ok(());
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let name = candidate
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| item.filename.clone());
+                    let dir = candidate
+                        .parent()
+                        .map(Path::to_path_buf)
+                        .unwrap_or_default();
+                    let reserved = self.reserved_target_names(item.id);
+                    candidate = deduplicate_path_avoiding(&dir, &name, &reserved);
+                }
+                Err(e) => return Err(TaskAbort::Failed(e.to_string())),
+            }
+        }
+        Err(TaskAbort::Failed(
+            "could not find a free file name for the finished download".to_string(),
+        ))
     }
 
     async fn run_ranged_segments(
@@ -871,10 +981,7 @@ impl DownloadEngine {
         }
 
         let (restart_tx, mut restart_rx) = watch::channel(false);
-        let validator = meta
-            .etag
-            .clone()
-            .or_else(|| meta.last_modified.clone());
+        let validator = if_range_validator(meta);
 
         let mut join_set = JoinSet::new();
         for (idx, seg) in meta.segments.iter().enumerate() {
@@ -900,6 +1007,7 @@ impl DownloadEngine {
             let mut seg_restart = restart_rx.clone();
             let restart_signal = restart_tx.clone();
             let start_offset = seg.start;
+            let request_offset = seg.next_offset();
             let expected_len = seg.total_len();
 
             join_set.spawn(async move {
@@ -915,6 +1023,19 @@ impl DownloadEngine {
                 }
                 if resp.status() != StatusCode::PARTIAL_CONTENT {
                     return Err(SegmentErr::Failed(format!("HTTP {}", resp.status())));
+                }
+                // A 206 that starts elsewhere would silently corrupt the file. A missing or
+                // unparsable header is tolerated (non-conforming servers), a wrong start is not.
+                if let Some(start) = resp
+                    .headers()
+                    .get(CONTENT_RANGE)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(parse_content_range_start)
+                    && start != request_offset
+                {
+                    return Err(SegmentErr::Failed(format!(
+                        "server returned bytes starting at {start}, expected {request_offset}"
+                    )));
                 }
 
                 let mut stream = resp.bytes_stream();
@@ -966,7 +1087,11 @@ impl DownloadEngine {
                             if chunk.is_empty() {
                                 continue;
                             }
-                            throttle.acquire(chunk.len()).await;
+                            // The stop reason is re-checked right below, so an interrupted
+                            // throttle wait needs no separate handling here.
+                            let _ = throttle
+                                .acquire_unless(chunk.len(), stop_requested(&mut seg_cancel))
+                                .await;
                             match *seg_cancel.borrow() {
                                 StopReason::Pause => {
                                     flush_buf(&mut write_buf, &mut buf_offset, &mut written)?;
@@ -1014,8 +1139,12 @@ impl DownloadEngine {
         loop {
             tokio::select! {
                 _ = meta_interval.tick() => {
+                    // WHY: snapshot the counters first, then make those bytes durable, and only
+                    // then persist the meta: it must never claim bytes the disk may not hold.
                     sync_meta_from_counters(meta, &segment_counters);
-                    save_part_meta(&item.meta_path, meta);
+                    if sync_part_file(&shared_file).await {
+                        let _ = save_part_meta(&item.meta_path, meta);
+                    }
                 }
                 _ = restart_rx.changed() => {}
                 res_opt = join_set.join_next() => {
@@ -1031,11 +1160,16 @@ impl DownloadEngine {
                         }
                         Ok(Err(err)) => {
                             if first_error.is_none() {
+                                if matches!(err, SegmentErr::Failed(_)) {
+                                    // WHY: do not wait on stalled siblings once the download failed.
+                                    let _ = restart_tx.send(true);
+                                }
                                 first_error = Some(err);
                             }
                         }
                         Err(join_err) => {
                             if first_error.is_none() {
+                                let _ = restart_tx.send(true);
                                 first_error = Some(SegmentErr::Failed(join_err.to_string()));
                             }
                         }
@@ -1045,22 +1179,23 @@ impl DownloadEngine {
         }
 
         sync_meta_from_counters(meta, &segment_counters);
+        let part_synced = sync_part_file(&shared_file).await;
 
         if let Some(resp) = restart_resp {
             return Err(RangedOutcome::ServerRestarted(Box::new(resp)));
         }
 
         if let Some(err) = first_error {
-            return match err {
-                SegmentErr::Paused => Err(RangedOutcome::Abort(TaskAbort::Paused)),
-                SegmentErr::Removed => Err(RangedOutcome::Abort(TaskAbort::Removed)),
-                SegmentErr::Failed(msg) => Err(RangedOutcome::Abort(TaskAbort::Failed(msg))),
-                SegmentErr::SiblingRestarted | SegmentErr::RestartWithResponse(_) => {
-                    Err(RangedOutcome::Abort(TaskAbort::Failed(
-                        "unexpected segment restart".to_string(),
-                    )))
-                }
-            };
+            return Err(RangedOutcome::Abort(map_segment_err(
+                err,
+                *cancel_rx.borrow(),
+            )));
+        }
+
+        if !part_synced {
+            return Err(RangedOutcome::Abort(TaskAbort::Failed(
+                "failed to flush the downloaded data to disk".to_string(),
+            )));
         }
 
         Ok(())
@@ -1127,7 +1262,10 @@ impl DownloadEngine {
                     if chunk.is_empty() {
                         continue;
                     }
-                    self.throttle.acquire(chunk.len()).await;
+                    let _ = self
+                        .throttle
+                        .acquire_unless(chunk.len(), stop_requested(&mut cancel_watch))
+                        .await;
                     match *cancel_watch.borrow() {
                         StopReason::Pause => {
                             flush_buf(&mut write_buf, &mut offset)?;
@@ -1150,6 +1288,13 @@ impl DownloadEngine {
 
         flush_buf(&mut write_buf, &mut offset)?;
         item.downloaded_bytes = offset;
+        if let Some(total) = item.total_bytes
+            && offset != total
+        {
+            return Err(TaskAbort::Failed(format!(
+                "incomplete download: received {offset} of {total} bytes"
+            )));
+        }
         Ok(())
     }
 
@@ -1180,11 +1325,10 @@ impl DownloadEngine {
             });
         }
 
-        // Fallback to GET with Range: bytes=0-0 when HEAD is rejected (405/501).
-        if matches!(
-            head_resp.status(),
-            StatusCode::METHOD_NOT_ALLOWED | StatusCode::NOT_IMPLEMENTED
-        ) {
+        // Fallback to GET with Range: bytes=0-0 when HEAD is rejected for any reason (many
+        // servers answer HEAD with 403/404/400 while serving GET); a failing GET reports its own
+        // status as the final error.
+        {
             let get_resp = self
                 .build_get_request(item)
                 .header(RANGE, "bytes=0-0")
@@ -1230,16 +1374,14 @@ impl DownloadEngine {
             let supports_ranges = status == StatusCode::PARTIAL_CONTENT
                 && total_bytes.is_some_and(|n| n >= MULTI_SEGMENT_MIN_BYTES);
 
-            return Ok(ProbeResult {
+            Ok(ProbeResult {
                 total_bytes,
                 supports_ranges,
                 etag: header_str(headers, ETAG),
                 last_modified: header_str(headers, LAST_MODIFIED),
                 content_disposition: header_str(headers, CONTENT_DISPOSITION),
-            });
+            })
         }
-
-        Err(format!("HTTP {}", head_resp.status()))
     }
 
     fn build_get_request(&self, item: &DownloadItem) -> reqwest::RequestBuilder {
@@ -1298,7 +1440,9 @@ impl DownloadEngine {
                 items: guard.items.clone(),
             }
         };
-        let _ = persisted.save_to(&self.state_path);
+        if let Err(err) = persisted.save_to(&self.state_path) {
+            eprintln!("[leanget] failed to persist download state: {err}");
+        }
     }
 }
 
@@ -1327,6 +1471,28 @@ enum SegmentErr {
     SiblingRestarted,
     RestartWithResponse(Box<Response>),
     Failed(String),
+}
+
+/// Resolves once a pause or removal has been requested (never if the sender is gone).
+async fn stop_requested(rx: &mut watch::Receiver<StopReason>) {
+    let res = rx.wait_for(|r| *r != StopReason::Running).await.map(|_| ());
+    if res.is_err() {
+        std::future::pending::<()>().await;
+    }
+}
+
+fn map_segment_err(err: SegmentErr, stop: StopReason) -> TaskAbort {
+    match err {
+        SegmentErr::Paused => TaskAbort::Paused,
+        SegmentErr::Removed => TaskAbort::Removed,
+        // A user stop that raced the error wins: the meta is resumable either way.
+        SegmentErr::Failed(_) if stop == StopReason::Pause => TaskAbort::Paused,
+        SegmentErr::Failed(_) if stop == StopReason::CancelRemove => TaskAbort::Removed,
+        SegmentErr::Failed(msg) => TaskAbort::Failed(msg),
+        SegmentErr::SiblingRestarted | SegmentErr::RestartWithResponse(_) => {
+            TaskAbort::Failed("unexpected segment restart".to_string())
+        }
+    }
 }
 
 fn build_snapshot(state: &EngineState, speed_limit_bps: u64) -> EngineSnapshot {
@@ -1405,6 +1571,15 @@ fn build_segments(total_bytes: Option<u64>, supports_ranges: bool, max_segments:
     segments
 }
 
+/// `If-Range` needs a strong validator: weak ETags (`W/`) are not allowed there, so prefer
+/// `Last-Modified` and otherwise send none.
+fn if_range_validator(meta: &PartMeta) -> Option<String> {
+    match meta.etag.as_deref() {
+        Some(etag) if !etag.starts_with("W/") => Some(etag.to_string()),
+        _ => meta.last_modified.clone(),
+    }
+}
+
 fn validators_match(meta: &PartMeta, probe: &ProbeResult) -> bool {
     if let (Some(a), Some(b)) = (&meta.etag, &probe.etag) {
         return a == b;
@@ -1431,6 +1606,14 @@ fn parse_content_range_total(value: &str) -> Option<u64> {
     total_str.trim().parse::<u64>().ok()
 }
 
+/// Returns the first byte offset of a `Content-Range: bytes <start>-<end>/<total>` value.
+fn parse_content_range_start(value: &str) -> Option<u64> {
+    let rest = value.trim().strip_prefix("bytes")?.trim_start();
+    let (range, _) = rest.split_once('/')?;
+    let (start, _) = range.split_once('-')?;
+    start.trim().parse::<u64>().ok()
+}
+
 fn write_all_at(file: &File, mut buf: &[u8], mut offset: u64) -> std::io::Result<()> {
     while !buf.is_empty() {
         let written = file.seek_write(buf, offset)?;
@@ -1452,14 +1635,35 @@ fn sync_meta_from_counters(meta: &mut PartMeta, counters: &[Arc<AtomicU64>]) {
     }
 }
 
+/// Flushes the part file to stable storage off the async threads. Returns `false` on failure.
+async fn sync_part_file(file: &Arc<File>) -> bool {
+    let file = Arc::clone(file);
+    matches!(
+        tokio::task::spawn_blocking(move || file.sync_data()).await,
+        Ok(Ok(()))
+    )
+}
+
 fn load_part_meta(path: &Path) -> Option<PartMeta> {
     let raw = fs::read(path).ok()?;
     serde_json::from_slice(&raw).ok()
 }
 
-fn save_part_meta(path: &Path, meta: &PartMeta) {
-    if let Ok(bytes) = serde_json::to_vec(meta) {
-        let _ = atomic_fs::write_atomic(path, &bytes);
+/// Persists resume metadata. Failures are logged and reported to the caller via `false`.
+fn save_part_meta(path: &Path, meta: &PartMeta) -> bool {
+    let bytes = match serde_json::to_vec(meta) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            eprintln!("[leanget] failed to encode resume metadata: {err}");
+            return false;
+        }
+    };
+    match atomic_fs::write_atomic(path, &bytes) {
+        Ok(()) => true,
+        Err(err) => {
+            eprintln!("[leanget] failed to save resume metadata: {err}");
+            false
+        }
     }
 }
 
@@ -2014,5 +2218,637 @@ mod tests {
         engine.cancel_remove(id2, false);
         server.abort();
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Scripted mock server used by the hardening regression tests below.
+    // ---------------------------------------------------------------------------------------
+
+    #[derive(Clone, Debug)]
+    struct ParsedReq {
+        method: String,
+        headers: HashMap<String, String>,
+    }
+
+    impl ParsedReq {
+        fn header(&self, name: &str) -> Option<&str> {
+            self.headers.get(name).map(String::as_str)
+        }
+
+        fn range(&self) -> Option<(usize, usize)> {
+            let spec = self.header("range")?.strip_prefix("bytes=")?;
+            let (s, e) = spec.split_once('-')?;
+            Some((s.parse().ok()?, e.parse().ok()?))
+        }
+    }
+
+    enum Step {
+        Write(Vec<u8>),
+        Sleep(Duration),
+        Hang,
+    }
+
+    type Handler = Arc<dyn Fn(&ParsedReq) -> Vec<Step> + Send + Sync>;
+    type ReqLog = Arc<Mutex<Vec<ParsedReq>>>;
+
+    async fn spawn_script_server(
+        handler: Handler,
+    ) -> (String, ReqLog, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+        let log: ReqLog = Arc::new(Mutex::new(Vec::new()));
+        let log_for_server = Arc::clone(&log);
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let handler = Arc::clone(&handler);
+                let log = Arc::clone(&log_for_server);
+                tokio::spawn(async move {
+                    let mut raw = Vec::new();
+                    let mut buf = [0u8; 2048];
+                    while !raw.windows(4).any(|w| w == b"\r\n\r\n") {
+                        let n = stream.read(&mut buf).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        raw.extend_from_slice(&buf[..n]);
+                    }
+                    let text = String::from_utf8_lossy(&raw).into_owned();
+                    let mut lines = text.split("\r\n");
+                    let method = lines
+                        .next()
+                        .unwrap_or("")
+                        .split_whitespace()
+                        .next()
+                        .unwrap_or("")
+                        .to_string();
+                    let mut headers = HashMap::new();
+                    for line in lines {
+                        if let Some((k, v)) = line.split_once(':') {
+                            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+                        }
+                    }
+                    let req = ParsedReq { method, headers };
+                    log.lock().expect("log").push(req.clone());
+                    for step in handler(&req) {
+                        match step {
+                            Step::Write(bytes) => {
+                                if stream.write_all(&bytes).await.is_err() {
+                                    return;
+                                }
+                            }
+                            Step::Sleep(d) => tokio::time::sleep(d).await,
+                            Step::Hang => tokio::time::sleep(Duration::from_secs(3600)).await,
+                        }
+                    }
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+        (format!("http://{addr}/payload.bin"), log, handle)
+    }
+
+    fn head_ok(len: usize, extra: &str) -> Vec<u8> {
+        format!("HTTP/1.1 200 OK\r\nContent-Length: {len}\r\n{extra}Connection: close\r\n\r\n")
+            .into_bytes()
+    }
+
+    fn partial_head(start: usize, end: usize, total: usize, extra: &str) -> Vec<u8> {
+        format!(
+            "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {start}-{end}/{total}\r\n{extra}Connection: close\r\n\r\n",
+            end - start + 1
+        )
+        .into_bytes()
+    }
+
+    /// Honest range-capable server: HEAD advertises ranges, GET honours `Range`.
+    fn ranged_handler(body: Vec<u8>, extra: &'static str) -> Handler {
+        Arc::new(move |req: &ParsedReq| {
+            if req.method.eq_ignore_ascii_case("HEAD") {
+                return vec![Step::Write(head_ok(
+                    body.len(),
+                    &format!("Accept-Ranges: bytes\r\n{extra}"),
+                ))];
+            }
+            match req.range() {
+                Some((s, e)) => {
+                    let e = e.min(body.len() - 1);
+                    vec![
+                        Step::Write(partial_head(s, e, body.len(), extra)),
+                        Step::Write(body[s..=e].to_vec()),
+                    ]
+                }
+                None => vec![
+                    Step::Write(head_ok(body.len(), extra)),
+                    Step::Write(body.clone()),
+                ],
+            }
+        })
+    }
+
+    fn payload(len: usize) -> Vec<u8> {
+        (0..len).map(|i| (i % 251) as u8).collect()
+    }
+
+    fn fresh_dir(tag: &str) -> PathBuf {
+        static DIR_SEQ: AtomicUsize = AtomicUsize::new(0);
+        let seq = DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("leanget_eng_{tag}_{}_{seq}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        dir
+    }
+
+    fn engine_for(dir: &Path, tweak: impl FnOnce(&mut Config)) -> Arc<DownloadEngine> {
+        let mut cfg = test_config(dir);
+        tweak(&mut cfg);
+        DownloadEngine::new(
+            tokio::runtime::Handle::current(),
+            &cfg,
+            PersistedState::default(),
+            dir.join("state.toml"),
+        )
+        .expect("engine")
+    }
+
+    async fn wait_within(
+        rx: &mut watch::Receiver<EngineSnapshot>,
+        id: DownloadId,
+        pred: impl Fn(&DownloadStatus) -> bool,
+        secs: u64,
+    ) -> Option<DownloadItem> {
+        let deadline = Instant::now() + Duration::from_secs(secs);
+        loop {
+            if let Some(item) = rx.borrow().items.iter().find(|i| i.id == id).cloned()
+                && pred(&item.status)
+            {
+                return Some(item);
+            }
+            if Instant::now() >= deadline {
+                return None;
+            }
+            let _ = tokio::time::timeout(Duration::from_millis(100), rx.changed()).await;
+        }
+    }
+
+    fn is_failed(s: &DownloadStatus) -> bool {
+        matches!(s, DownloadStatus::Failed { .. })
+    }
+
+    fn is_final(s: &DownloadStatus) -> bool {
+        matches!(s, DownloadStatus::Failed { .. } | DownloadStatus::Completed)
+    }
+
+    fn add_url(engine: &Arc<DownloadEngine>, url: &str) -> DownloadId {
+        engine
+            .add_download(AddDownloadRequest {
+                url: url.to_string(),
+                ..Default::default()
+            })
+            .expect("add")
+    }
+
+    // E1: finalization must never silently replace a file that appeared at the target.
+    #[tokio::test]
+    async fn finalize_never_replaces_existing_target() {
+        let dir = fresh_dir("e1");
+        let body = payload(64 * 1024);
+        let (url, server) = spawn_mock_server(MockServerConfig {
+            body: Arc::new(Mutex::new(body.clone())),
+            etag: Arc::new(Mutex::new("\"v1\"".to_string())),
+            accept_ranges: true,
+            chunk_delay: Duration::from_millis(100),
+            range_requests: Arc::new(AtomicUsize::new(0)),
+        })
+        .await;
+        let engine = engine_for(&dir, |_| {});
+        let mut rx = engine.subscribe();
+        let id = add_url(&engine, &url);
+        let target = engine
+            .snapshot()
+            .items
+            .iter()
+            .find(|i| i.id == id)
+            .expect("item")
+            .target_path
+            .clone();
+        // A foreign file shows up at the reserved target while the download is running.
+        fs::write(&target, b"user file").expect("sentinel");
+
+        let done = wait_within(&mut rx, id, is_final, 10).await.expect("final");
+        assert!(matches!(done.status, DownloadStatus::Completed), "{:?}", done.status);
+        assert_eq!(fs::read(&target).expect("sentinel intact"), b"user file");
+        assert_ne!(done.target_path, target);
+        assert_eq!(fs::read(&done.target_path).expect("download"), body);
+        assert!(!done.part_path.exists());
+
+        server.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // E2: concurrent Content-Disposition renames must reserve unique names atomically.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn content_disposition_renames_reserve_unique_targets() {
+        let dir = fresh_dir("e2");
+        let handler: Handler = Arc::new(|req: &ParsedReq| {
+            if req.method.eq_ignore_ascii_case("HEAD") {
+                return vec![Step::Write(head_ok(
+                    10,
+                    "Content-Disposition: attachment; filename=\"report.bin\"\r\n",
+                ))];
+            }
+            vec![
+                Step::Sleep(Duration::from_millis(500)),
+                Step::Write(head_ok(10, "")),
+                Step::Write(vec![7u8; 10]),
+            ]
+        });
+        let (url, _log, server) = spawn_script_server(handler).await;
+        let engine = engine_for(&dir, |c| c.max_concurrent_downloads = 6);
+        let mut rx = engine.subscribe();
+        let ids: Vec<DownloadId> = (0..6)
+            .map(|i| {
+                engine
+                    .add_download(AddDownloadRequest {
+                        url: url.clone(),
+                        filename: Some(format!("f{i}.bin")),
+                        ..Default::default()
+                    })
+                    .expect("add")
+            })
+            .collect();
+        for id in &ids {
+            wait_within(
+                &mut rx,
+                *id,
+                |s| matches!(s, DownloadStatus::Downloading | DownloadStatus::Completed),
+                10,
+            )
+            .await
+            .expect("downloading");
+        }
+        let mut live: Vec<String> = engine
+            .snapshot()
+            .items
+            .iter()
+            .map(|i| i.target_path.to_string_lossy().to_lowercase())
+            .collect();
+        live.sort();
+        live.dedup();
+        assert_eq!(live.len(), 6, "targets collided while downloading: {live:?}");
+
+        let mut finals = Vec::new();
+        for id in &ids {
+            let done = wait_within(&mut rx, *id, is_final, 10).await.expect("final");
+            assert!(matches!(done.status, DownloadStatus::Completed), "{:?}", done.status);
+            assert!(done.target_path.exists());
+            finals.push(done.target_path.to_string_lossy().to_lowercase());
+        }
+        finals.sort();
+        finals.dedup();
+        assert_eq!(finals.len(), 6);
+
+        server.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // E3a: a stalled body must fail after the read-idle timeout instead of hanging forever.
+    #[tokio::test]
+    async fn stalled_body_fails_after_read_idle_timeout() {
+        let dir = fresh_dir("e3a");
+        let handler: Handler = Arc::new(|req: &ParsedReq| {
+            if req.method.eq_ignore_ascii_case("HEAD") {
+                return vec![Step::Write(head_ok(5000, ""))];
+            }
+            vec![
+                Step::Write(head_ok(5000, "")),
+                Step::Write(vec![1u8; 100]),
+                Step::Hang,
+            ]
+        });
+        let (url, _log, server) = spawn_script_server(handler).await;
+        let cfg = test_config(&dir);
+        let engine = DownloadEngine::new_with_read_timeout(
+            tokio::runtime::Handle::current(),
+            &cfg,
+            PersistedState::default(),
+            dir.join("state.toml"),
+            Duration::from_millis(300),
+        )
+        .expect("engine");
+        let mut rx = engine.subscribe();
+        let id = add_url(&engine, &url);
+        let failed = wait_within(&mut rx, id, is_final, 5).await;
+        assert!(
+            failed.is_some_and(|i| is_failed(&i.status)),
+            "stalled download did not fail within the idle timeout"
+        );
+        server.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // E3b: the first non-pause segment failure must cancel stalled sibling segments.
+    #[tokio::test]
+    async fn segment_failure_cancels_stalled_siblings() {
+        let dir = fresh_dir("e3b");
+        let handler: Handler = Arc::new(|req: &ParsedReq| {
+            if req.method.eq_ignore_ascii_case("HEAD") {
+                return vec![Step::Write(head_ok(100_000, "Accept-Ranges: bytes\r\n"))];
+            }
+            let (s, e) = req.range().unwrap_or((0, 99_999));
+            if s == 0 {
+                // Claims a full segment, delivers 100 bytes and closes: unexpected EOF.
+                vec![
+                    Step::Write(partial_head(0, 24_999, 100_000, "")),
+                    Step::Write(vec![9u8; 100]),
+                ]
+            } else {
+                vec![Step::Write(partial_head(s, e, 100_000, "")), Step::Hang]
+            }
+        });
+        let (url, _log, server) = spawn_script_server(handler).await;
+        let engine = engine_for(&dir, |_| {});
+        let mut rx = engine.subscribe();
+        let id = add_url(&engine, &url);
+        let failed = wait_within(&mut rx, id, is_final, 5).await;
+        assert!(
+            failed.is_some_and(|i| is_failed(&i.status)),
+            "stalled siblings were not cancelled after a segment failure"
+        );
+        server.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // E4: any non-success HEAD falls back to a ranged GET probe.
+    #[tokio::test]
+    async fn head_forbidden_falls_back_to_ranged_get_probe() {
+        let dir = fresh_dir("e4");
+        let body = payload(100_000);
+        let inner = ranged_handler(body.clone(), "");
+        let handler: Handler = Arc::new(move |req: &ParsedReq| {
+            if req.method.eq_ignore_ascii_case("HEAD") {
+                return vec![Step::Write(
+                    b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_vec(),
+                )];
+            }
+            inner(req)
+        });
+        let (url, _log, server) = spawn_script_server(handler).await;
+        let engine = engine_for(&dir, |_| {});
+        let mut rx = engine.subscribe();
+        let id = add_url(&engine, &url);
+        let done = wait_within(&mut rx, id, is_final, 10).await.expect("final");
+        assert!(matches!(done.status, DownloadStatus::Completed), "{:?}", done.status);
+        assert_eq!(fs::read(&done.target_path).expect("read"), body);
+        server.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // E4 control: when the GET probe fails too, the final error is surfaced.
+    #[tokio::test]
+    async fn head_and_get_probe_failure_reports_get_status() {
+        let dir = fresh_dir("e4b");
+        let handler: Handler = Arc::new(|req: &ParsedReq| {
+            if req.method.eq_ignore_ascii_case("HEAD") {
+                return vec![Step::Write(
+                    b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_vec(),
+                )];
+            }
+            vec![Step::Write(
+                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    .to_vec(),
+            )]
+        });
+        let (url, _log, server) = spawn_script_server(handler).await;
+        let engine = engine_for(&dir, |_| {});
+        let mut rx = engine.subscribe();
+        let id = add_url(&engine, &url);
+        let done = wait_within(&mut rx, id, is_final, 10).await.expect("final");
+        match done.status {
+            DownloadStatus::Failed { error } => assert!(error.contains("404"), "{error}"),
+            other => panic!("expected failure, got {other:?}"),
+        }
+        server.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    async fn if_range_values(etag: Option<&'static str>, last_modified: Option<&'static str>) -> Vec<Option<String>> {
+        let dir = fresh_dir("e6");
+        let body = payload(100_000);
+        let mut extra = String::new();
+        if let Some(e) = etag {
+            extra.push_str(&format!("ETag: {e}\r\n"));
+        }
+        if let Some(l) = last_modified {
+            extra.push_str(&format!("Last-Modified: {l}\r\n"));
+        }
+        let extra: &'static str = Box::leak(extra.into_boxed_str());
+        let (url, log, server) = spawn_script_server(ranged_handler(body.clone(), extra)).await;
+        let engine = engine_for(&dir, |_| {});
+        let mut rx = engine.subscribe();
+        let id = add_url(&engine, &url);
+        let done = wait_within(&mut rx, id, is_final, 10).await.expect("final");
+        assert!(matches!(done.status, DownloadStatus::Completed), "{:?}", done.status);
+        assert_eq!(fs::read(&done.target_path).expect("read"), body);
+        let values = log
+            .lock()
+            .expect("log")
+            .iter()
+            .filter(|r| r.method.eq_ignore_ascii_case("GET"))
+            .map(|r| r.header("if-range").map(str::to_string))
+            .collect();
+        server.abort();
+        let _ = fs::remove_dir_all(&dir);
+        values
+    }
+
+    // E6: weak ETags are not valid for If-Range; prefer Last-Modified, else no validator.
+    #[tokio::test]
+    async fn weak_etag_is_not_used_as_if_range() {
+        let weak_only = if_range_values(Some("W/\"v1\""), None).await;
+        assert!(!weak_only.is_empty());
+        assert!(weak_only.iter().all(Option::is_none), "{weak_only:?}");
+
+        let lm = "Wed, 21 Oct 2015 07:28:00 GMT";
+        let weak_and_lm = if_range_values(Some("W/\"v1\""), Some(lm)).await;
+        assert!(!weak_and_lm.is_empty());
+        assert!(weak_and_lm.iter().all(|v| v.as_deref() == Some(lm)), "{weak_and_lm:?}");
+    }
+
+    // E6 control: a strong ETag still drives If-Range.
+    #[tokio::test]
+    async fn strong_etag_is_still_used_as_if_range() {
+        let strong = if_range_values(Some("\"v1\""), None).await;
+        assert!(!strong.is_empty());
+        assert!(strong.iter().all(|v| v.as_deref() == Some("\"v1\"")), "{strong:?}");
+    }
+
+    // E7: pause must interrupt a throttle wait instead of waiting for the bucket to refill.
+    #[tokio::test]
+    async fn pause_interrupts_throttle_wait() {
+        let dir = fresh_dir("e7");
+        let (url, _log, server) =
+            spawn_script_server(ranged_handler(payload(100_000), "ETag: \"v1\"\r\n")).await;
+        let engine = engine_for(&dir, |c| c.global_speed_limit_bps = 500);
+        let mut rx = engine.subscribe();
+        let id = add_url(&engine, &url);
+        wait_within(&mut rx, id, |s| matches!(s, DownloadStatus::Downloading), 5)
+            .await
+            .expect("downloading");
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        engine.pause(id);
+        let paused = wait_within(&mut rx, id, |s| matches!(s, DownloadStatus::Paused), 3).await;
+        assert!(paused.is_some(), "pause was not honoured while throttled");
+        engine.cancel_remove(id, false);
+        server.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // E8: the single-stream GET must request identity encoding.
+    #[tokio::test]
+    async fn single_stream_get_requests_identity_encoding() {
+        let dir = fresh_dir("e8a");
+        let body = payload(5000);
+        let body_for_handler = body.clone();
+        let handler: Handler = Arc::new(move |req: &ParsedReq| {
+            if req.method.eq_ignore_ascii_case("HEAD") {
+                return vec![Step::Write(head_ok(body_for_handler.len(), ""))];
+            }
+            vec![
+                Step::Write(head_ok(body_for_handler.len(), "")),
+                Step::Write(body_for_handler.clone()),
+            ]
+        });
+        let (url, log, server) = spawn_script_server(handler).await;
+        let engine = engine_for(&dir, |_| {});
+        let mut rx = engine.subscribe();
+        let id = add_url(&engine, &url);
+        let done = wait_within(&mut rx, id, is_final, 10).await.expect("final");
+        assert!(matches!(done.status, DownloadStatus::Completed), "{:?}", done.status);
+        assert_eq!(fs::read(&done.target_path).expect("read"), body);
+        let encodings: Vec<Option<String>> = log
+            .lock()
+            .expect("log")
+            .iter()
+            .filter(|r| r.method.eq_ignore_ascii_case("GET"))
+            .map(|r| r.header("accept-encoding").map(str::to_string))
+            .collect();
+        assert!(!encodings.is_empty());
+        assert!(
+            encodings.iter().all(|e| e.as_deref() == Some("identity")),
+            "{encodings:?}"
+        );
+        server.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn chunked_get_handler(head_len: usize, body: Vec<u8>) -> Handler {
+        Arc::new(move |req: &ParsedReq| {
+            if req.method.eq_ignore_ascii_case("HEAD") {
+                return vec![Step::Write(head_ok(head_len, ""))];
+            }
+            let mut out =
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+                    .to_vec();
+            out.extend_from_slice(format!("{:x}\r\n", body.len()).as_bytes());
+            out.extend_from_slice(&body);
+            out.extend_from_slice(b"\r\n0\r\n\r\n");
+            vec![Step::Write(out)]
+        })
+    }
+
+    // E8: a body shorter than the advertised total must not complete as a valid file.
+    #[tokio::test]
+    async fn single_stream_length_mismatch_fails() {
+        let dir = fresh_dir("e8b");
+        let (url, _log, server) =
+            spawn_script_server(chunked_get_handler(1000, payload(800))).await;
+        let engine = engine_for(&dir, |_| {});
+        let mut rx = engine.subscribe();
+        let id = add_url(&engine, &url);
+        let done = wait_within(&mut rx, id, is_final, 10).await.expect("final");
+        assert!(is_failed(&done.status), "{:?}", done.status);
+        server.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // E8 control: a chunked body matching the advertised total still completes.
+    #[tokio::test]
+    async fn single_stream_matching_length_completes() {
+        let dir = fresh_dir("e8c");
+        let body = payload(1000);
+        let (url, _log, server) =
+            spawn_script_server(chunked_get_handler(1000, body.clone())).await;
+        let engine = engine_for(&dir, |_| {});
+        let mut rx = engine.subscribe();
+        let id = add_url(&engine, &url);
+        let done = wait_within(&mut rx, id, is_final, 10).await.expect("final");
+        assert!(matches!(done.status, DownloadStatus::Completed), "{:?}", done.status);
+        assert_eq!(fs::read(&done.target_path).expect("read"), body);
+        server.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // E9: a 206 whose Content-Range does not start at the requested offset must fail loudly.
+    #[tokio::test]
+    async fn content_range_start_mismatch_fails() {
+        let dir = fresh_dir("e9a");
+        let body = payload(100_000);
+        let handler: Handler = Arc::new(move |req: &ParsedReq| {
+            if req.method.eq_ignore_ascii_case("HEAD") {
+                return vec![Step::Write(head_ok(body.len(), "Accept-Ranges: bytes\r\n"))];
+            }
+            let (s, e) = req.range().unwrap_or((0, body.len() - 1));
+            let len = e - s + 1;
+            // Lies about the offset: always answers with the first `len` bytes.
+            vec![
+                Step::Write(partial_head(0, len - 1, body.len(), "")),
+                Step::Write(body[..len].to_vec()),
+            ]
+        });
+        let (url, _log, server) = spawn_script_server(handler).await;
+        let engine = engine_for(&dir, |_| {});
+        let mut rx = engine.subscribe();
+        let id = add_url(&engine, &url);
+        let done = wait_within(&mut rx, id, is_final, 10).await.expect("final");
+        assert!(is_failed(&done.status), "{:?}", done.status);
+        server.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn content_range_start_parses_standard_forms() {
+        assert_eq!(parse_content_range_start("bytes 100-199/1000"), Some(100));
+        assert_eq!(parse_content_range_start("bytes 0-0/*"), Some(0));
+        assert_eq!(parse_content_range_start("bytes */1000"), None);
+        assert_eq!(parse_content_range_start("garbage"), None);
+    }
+
+    // E9: a pause requested while a segment error races in must not turn into Failed.
+    #[test]
+    fn pause_racing_segment_error_is_not_failed() {
+        let failed = || SegmentErr::Failed("boom".to_string());
+        assert!(matches!(
+            map_segment_err(failed(), StopReason::Pause),
+            TaskAbort::Paused
+        ));
+        assert!(matches!(
+            map_segment_err(failed(), StopReason::CancelRemove),
+            TaskAbort::Removed
+        ));
+        // Control: a genuine failure stays a failure.
+        assert!(matches!(
+            map_segment_err(failed(), StopReason::Running),
+            TaskAbort::Failed(m) if m == "boom"
+        ));
+        assert!(matches!(
+            map_segment_err(SegmentErr::Paused, StopReason::Running),
+            TaskAbort::Paused
+        ));
     }
 }

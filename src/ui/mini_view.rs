@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::time::Instant;
 
 use gpui::{Context, CursorStyle, MouseButton, Window, div, prelude::*, px};
 
@@ -10,7 +11,7 @@ use crate::io::win32_window::{
 };
 use crate::ui::theme::ThemeTokens;
 use crate::ui::{
-    AppMode, SharedAppContext, format_eta, format_speed, hwnd_from_window,
+    AppMode, SharedAppContext, SpeedDisplay, format_eta, format_speed, hwnd_from_window,
 };
 
 pub const MINI_WIDTH_PX: f32 = 300.0;
@@ -19,6 +20,8 @@ pub const MINI_HEIGHT_PX: f32 = 64.0;
 pub struct MiniView {
     shared: Arc<SharedAppContext>,
     snapshot: EngineSnapshot,
+    /// Smoothed total speed (the raw engine snapshot jumps at 20 Hz).
+    speed_display: SpeedDisplay,
     configured: bool,
     drag_origin: Option<(PhysicalPoint, PhysicalPoint)>,
 }
@@ -30,6 +33,8 @@ impl MiniView {
         cx: &mut Context<Self>,
     ) -> Self {
         let snapshot = shared.engine.snapshot();
+        let mut speed_display = SpeedDisplay::default();
+        speed_display.ingest(Instant::now(), &snapshot);
 
         let shared_close = Arc::clone(&shared);
         window.on_window_should_close(cx, move |window, _| {
@@ -46,6 +51,7 @@ impl MiniView {
             while rx.changed().await.is_ok() {
                 let next_snap = rx.borrow().clone();
                 let updated = weak_self.update(cx, |this, cx| {
+                    this.speed_display.ingest(Instant::now(), &next_snap);
                     this.snapshot = next_snap;
                     cx.notify();
                 });
@@ -77,6 +83,7 @@ impl MiniView {
         Self {
             shared,
             snapshot,
+            speed_display,
             configured: false,
             drag_origin: None,
         }
@@ -120,7 +127,7 @@ impl Render for MiniView {
         self.ensure_native_topmost_and_clamped(window);
 
         let cfg = self.shared.config_snapshot();
-        let theme = ThemeTokens::resolve(cfg.theme);
+        let theme = ThemeTokens::resolve(cfg.theme, cfg.accent, cfg.contrast);
 
         let title = if self.snapshot.active_count == 1 {
             self.snapshot
@@ -148,7 +155,7 @@ impl Render for MiniView {
         let subtitle = if self.snapshot.active_count > 0 {
             format!(
                 "{} · ETA {}",
-                format_speed(self.snapshot.total_speed_bps),
+                format_speed(self.speed_display.total()),
                 format_eta(active_eta)
             )
         } else {

@@ -78,6 +78,11 @@ pub struct DownloadItem {
     pub last_modified: Option<String>,
     pub referrer: Option<String>,
     pub user_agent: Option<String>,
+    /// Session cookies forwarded by the browser. They are credentials, so they live in memory
+    /// only: never written to `state.toml`. Consequence: a cookie-authenticated download that is
+    /// resumed after an app restart must be re-added from the browser. `default` keeps old state
+    /// files that still contain the key loadable.
+    #[serde(default, skip_serializing)]
     pub cookies: Option<String>,
     pub created_at_unix: u64,
     #[serde(default)]
@@ -117,4 +122,57 @@ pub struct EngineSnapshot {
     pub speed_limit_bps: u64,
     pub all_paused: bool,
     pub has_error: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_item(cookies: Option<&str>) -> DownloadItem {
+        DownloadItem {
+            id: DownloadId(1),
+            url: "https://example.com/a.bin".to_string(),
+            filename: "a.bin".to_string(),
+            target_path: PathBuf::from("C:/dl/a.bin"),
+            part_path: PathBuf::from("C:/dl/a.bin.leanget.part"),
+            meta_path: PathBuf::from("C:/dl/a.bin.leanget.meta"),
+            status: DownloadStatus::Paused,
+            total_bytes: Some(10),
+            downloaded_bytes: 5,
+            speed_bps: 0,
+            eta_secs: None,
+            supports_ranges: true,
+            etag: None,
+            last_modified: None,
+            referrer: None,
+            user_agent: None,
+            cookies: cookies.map(str::to_string),
+            created_at_unix: 0,
+            segment_progress: Vec::new(),
+        }
+    }
+
+    // E12: session cookies are credentials and must never be written to state.toml.
+    #[test]
+    fn cookies_are_not_serialized() {
+        let encoded = toml::to_string(&sample_item(Some("sid=SECRET-COOKIE-VALUE")))
+            .expect("serialize");
+        assert!(!encoded.contains("SECRET-COOKIE-VALUE"), "{encoded}");
+        assert!(!encoded.contains("cookies"), "{encoded}");
+    }
+
+    // E12 control: non-secret fields still round-trip, and old state files that still carry a
+    // `cookies` key keep loading.
+    #[test]
+    fn state_without_or_with_legacy_cookies_still_loads() {
+        let item = sample_item(None);
+        let encoded = toml::to_string(&item).expect("serialize");
+        let decoded: DownloadItem = toml::from_str(&encoded).expect("deserialize");
+        assert_eq!(decoded, item);
+        assert_eq!(decoded.cookies, None);
+
+        let legacy = format!("{encoded}cookies = \"sid=old\"\n");
+        let decoded: DownloadItem = toml::from_str(&legacy).expect("legacy deserialize");
+        assert_eq!(decoded.cookies.as_deref(), Some("sid=old"));
+    }
 }

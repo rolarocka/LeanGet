@@ -23,6 +23,27 @@ pub enum ThemeMode {
     OledDark,
 }
 
+/// Accent colour family used for primary actions, links and selection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AccentColor {
+    #[default]
+    Sky,
+    Emerald,
+    Violet,
+    Rose,
+    Amber,
+}
+
+/// Strength of borders and secondary text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ContrastMode {
+    #[default]
+    Default,
+    Strong,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum CloseBehavior {
@@ -72,6 +93,11 @@ pub struct Config {
     pub notify_on_complete: bool,
     pub auto_clear_completed_on_exit: bool,
     pub organize_by_file_type: bool,
+    pub accent: AccentColor,
+    pub contrast: ContrastMode,
+    pub show_segment_progress: bool,
+    /// Speed limit that was active before Focus mode switched it on; restored when Focus ends.
+    pub pre_focus_limit_bps: Option<u64>,
 }
 
 impl Default for Config {
@@ -92,6 +118,10 @@ impl Default for Config {
             notify_on_complete: true,
             auto_clear_completed_on_exit: false,
             organize_by_file_type: false,
+            accent: AccentColor::Sky,
+            contrast: ContrastMode::Default,
+            show_segment_progress: true,
+            pre_focus_limit_bps: None,
         }
     }
 }
@@ -106,7 +136,7 @@ impl Config {
     }
 
     pub fn load_from(path: &Path) -> Self {
-        let Ok(raw) = fs::read_to_string(path) else {
+        let Some(raw) = read_text_or_preserve(path) else {
             return Self::default();
         };
 
@@ -139,7 +169,7 @@ pub struct PersistedState {
 
 impl PersistedState {
     pub fn load_from(path: &Path) -> Self {
-        let Ok(raw) = fs::read_to_string(path) else {
+        let Some(raw) = read_text_or_preserve(path) else {
             return Self::default();
         };
 
@@ -171,9 +201,68 @@ impl PersistedState {
     }
 }
 
+/// Reads a config/state file as UTF-8 text. `None` means "use defaults": either the file does
+/// not exist (first run) or it could not be read, in which case the original is moved aside as a
+/// backup first so the next save cannot silently overwrite the user's data.
+fn read_text_or_preserve(path: &Path) -> Option<String> {
+    const ATTEMPTS: u32 = 5;
+    for attempt in 1..=ATTEMPTS {
+        match fs::read(path) {
+            Ok(bytes) => match String::from_utf8(bytes) {
+                Ok(text) => return Some(text),
+                Err(_) => {
+                    // Not valid UTF-8 can never parse as TOML: treat as corrupt, keep the bytes.
+                    backup_corrupt_file(path);
+                    return None;
+                }
+            },
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return None,
+            Err(err) => {
+                if attempt < ATTEMPTS {
+                    // Possibly transient (antivirus / indexer holding the file).
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                    continue;
+                }
+                eprintln!("[leanget] cannot read {}: {err}; preserving it", path.display());
+                backup_corrupt_file(path);
+                return None;
+            }
+        }
+    }
+    None
+}
+
+/// Moves `path` aside as `<name>.corrupt`, `<name>.corrupt.1`, ... without ever replacing an
+/// earlier backup. Failures are logged (the original then stays where it is).
 fn backup_corrupt_file(path: &Path) {
-    let corrupt_path = path.with_extension("toml.corrupt");
-    let _ = fs::rename(path, corrupt_path);
+    let base = path.with_extension("toml.corrupt");
+    let mut candidate = base.clone();
+    let mut n = 0u32;
+    while candidate.exists() {
+        n += 1;
+        if n > 999 {
+            eprintln!("[leanget] too many backups next to {}; leaving it", path.display());
+            return;
+        }
+        let mut name = base.as_os_str().to_owned();
+        name.push(format!(".{n}"));
+        candidate = PathBuf::from(name);
+    }
+    if let Err(err) = fs::rename(path, &candidate) {
+        eprintln!(
+            "[leanget] cannot move {} to {}: {err}; trying to copy it instead",
+            path.display(),
+            candidate.display()
+        );
+        // The original stays in place and the next save will replace it, so keep a copy.
+        if let Err(copy_err) = fs::copy(path, &candidate) {
+            eprintln!(
+                "[leanget] cannot back up {} to {}: {copy_err}",
+                path.display(),
+                candidate.display()
+            );
+        }
+    }
 }
 
 pub fn app_data_dir() -> PathBuf {
@@ -241,6 +330,99 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    fn fresh_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("leanget_{tag}_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        dir
+    }
+
+    fn count_backups(dir: &Path, prefix: &str) -> usize {
+        fs::read_dir(dir)
+            .expect("read_dir")
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().starts_with(prefix))
+            .count()
+    }
+
+    #[test]
+    fn non_utf8_config_is_backed_up_not_silently_overwritten() {
+        let dir = fresh_dir("cfg_nonutf8");
+        let path = dir.join("config.toml");
+        let original: &[u8] = &[0xff, 0xfe, 0x00, 0x9f, b'x'];
+        fs::write(&path, original).expect("write non-utf8");
+
+        let loaded = Config::load_from(&path);
+        assert_eq!(loaded.max_concurrent_downloads, 3);
+        // The user's bytes must survive somewhere before any later save replaces config.toml.
+        loaded.save_to(&path).expect("save defaults");
+        let backup = dir.join("config.toml.corrupt");
+        assert_eq!(fs::read(&backup).expect("backup exists"), original);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unreadable_config_that_is_not_missing_is_preserved() {
+        // A directory at the config path makes `read` fail with a non-NotFound error.
+        let dir = fresh_dir("cfg_unreadable");
+        let path = dir.join("config.toml");
+        fs::create_dir_all(&path).expect("dir as config");
+        fs::write(path.join("marker.txt"), b"keep me").expect("marker");
+
+        let loaded = Config::load_from(&path);
+        assert_eq!(loaded.max_concurrent_downloads, 3);
+        loaded.save_to(&path).expect("save defaults after recovery");
+        assert!(
+            dir.join("config.toml.corrupt").join("marker.txt").exists(),
+            "the unreadable original must be preserved, not overwritten"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn missing_config_is_not_backed_up() {
+        let dir = fresh_dir("cfg_missing");
+        let path = dir.join("config.toml");
+        let loaded = Config::load_from(&path);
+        assert_eq!(loaded.max_concurrent_downloads, 3);
+        assert_eq!(count_backups(&dir, "config.toml"), 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn repeated_corruption_keeps_every_backup() {
+        let dir = fresh_dir("cfg_repeat");
+        let path = dir.join("config.toml");
+        fs::write(&path, "first = [bad").expect("write 1");
+        let _ = Config::load_from(&path);
+        fs::write(&path, "second = [bad").expect("write 2");
+        let _ = Config::load_from(&path);
+
+        assert_eq!(count_backups(&dir, "config.toml.corrupt"), 2);
+        let contents: Vec<String> = fs::read_dir(&dir)
+            .expect("read_dir")
+            .filter_map(Result::ok)
+            .map(|e| fs::read_to_string(e.path()).expect("read backup"))
+            .collect();
+        assert!(contents.iter().any(|c| c == "first = [bad"));
+        assert!(contents.iter().any(|c| c == "second = [bad"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_state_is_backed_up_too() {
+        let dir = fresh_dir("state_nonutf8");
+        let path = dir.join("state.toml");
+        fs::write(&path, [0xffu8, 0xfe, 0x00]).expect("write non-utf8");
+        let state = PersistedState::load_from(&path);
+        assert!(state.items.is_empty());
+        assert!(dir.join("state.toml.corrupt").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn corrupt_config_recovers_with_backup() {
         let dir = std::env::temp_dir().join(format!("leanget_corrupt_cfg_{}", std::process::id()));
@@ -292,6 +474,63 @@ mod tests {
         assert_eq!(loaded.items[0].status, DownloadStatus::Paused);
         assert_eq!(loaded.items[0].speed_bps, 0);
         assert_eq!(loaded.items[0].eta_secs, None);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn appearance_and_focus_fields_round_trip() {
+        let dir = fresh_dir("cfg_appearance_rt");
+        let path = dir.join("config.toml");
+
+        let cfg = Config {
+            download_dir: dir.clone(),
+            accent: AccentColor::Violet,
+            contrast: ContrastMode::Strong,
+            show_segment_progress: false,
+            pre_focus_limit_bps: Some(1_500_000),
+            ..Config::default()
+        };
+        cfg.save_to(&path).expect("save config");
+
+        let text = fs::read_to_string(&path).expect("read config");
+        assert!(text.contains("accent = \"violet\""), "snake_case accent: {text}");
+        assert!(text.contains("contrast = \"strong\""), "snake_case contrast: {text}");
+
+        let loaded = Config::load_from(&path);
+        assert_eq!(loaded.accent, AccentColor::Violet);
+        assert_eq!(loaded.contrast, ContrastMode::Strong);
+        assert!(!loaded.show_segment_progress);
+        assert_eq!(loaded.pre_focus_limit_bps, Some(1_500_000));
+
+        let none_cfg = Config {
+            download_dir: dir.clone(),
+            ..Config::default()
+        };
+        none_cfg.save_to(&path).expect("save config");
+        assert_eq!(Config::load_from(&path).pre_focus_limit_bps, None);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn old_config_without_new_fields_loads_defaults() {
+        let dir = fresh_dir("cfg_old_toml");
+        let path = dir.join("config.toml");
+        fs::write(
+            &path,
+            "global_speed_limit_bps = 2000000\ntheme = \"light\"\nsegments_per_download = 5\n",
+        )
+        .expect("write old config");
+
+        let loaded = Config::load_from(&path);
+        assert_eq!(loaded.global_speed_limit_bps, 2_000_000);
+        assert_eq!(loaded.theme, ThemeMode::Light);
+        assert_eq!(loaded.accent, AccentColor::Sky);
+        assert_eq!(loaded.contrast, ContrastMode::Default);
+        assert!(loaded.show_segment_progress);
+        assert_eq!(loaded.pre_focus_limit_bps, None);
+        assert_eq!(count_backups(&dir, "config.toml.corrupt"), 0);
 
         let _ = fs::remove_dir_all(&dir);
     }

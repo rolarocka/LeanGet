@@ -1,6 +1,11 @@
 const NATIVE_HOST_NAME = "dev.rolarocka.leanget";
 const CONTEXT_MENU_ID = "leanget-download-link";
 const CLEAR_BADGE_ALARM = "leanget-clear-badge";
+// Chrome clamps alarms to a 30 s minimum, so ask for exactly that instead of an unsupported 6 s.
+const CLEAR_BADGE_DELAY_MINUTES = 0.5;
+// Must exceed the native host's own pipe timeout (15 s) so the host reports its error first.
+const NATIVE_TIMEOUT_MS = 20000;
+const PING_TIMEOUT_MS = 10000;
 
 const DEFAULT_SETTINGS = {
   enabled: true,
@@ -20,9 +25,40 @@ function isHttpUrl(rawUrl) {
   return rawUrl.startsWith("http://") || rawUrl.startsWith("https://");
 }
 
-async function gatherCookies(url) {
+// Finds the cookie store a download/click belongs to (incognito and container windows have
+// their own); `undefined` falls back to the default store.
+async function resolveCookieStoreId({ tabId, incognito }) {
   try {
-    const cookies = await chrome.cookies.getAll({ url });
+    const stores = await chrome.cookies.getAllCookieStores();
+    if (typeof tabId === "number" && tabId >= 0) {
+      const byTab = stores.find((s) => Array.isArray(s.tabIds) && s.tabIds.includes(tabId));
+      if (byTab) return byTab.id;
+    }
+    if (typeof incognito === "boolean") {
+      for (const store of stores) {
+        for (const id of store.tabIds || []) {
+          try {
+            const tab = await chrome.tabs.get(id);
+            if (tab.incognito === incognito) return store.id;
+          } catch {
+            // Tab closed meanwhile.
+          }
+          break; // One live tab is enough to classify a store.
+        }
+      }
+    }
+  } catch {
+    // Fall through to the default store.
+  }
+  return undefined;
+}
+
+async function gatherCookies(url, storeContext = {}) {
+  try {
+    const query = { url };
+    const storeId = await resolveCookieStoreId(storeContext);
+    if (storeId !== undefined) query.storeId = storeId;
+    const cookies = await chrome.cookies.getAll(query);
     if (!Array.isArray(cookies) || cookies.length === 0) {
       return null;
     }
@@ -32,15 +68,25 @@ async function gatherCookies(url) {
   }
 }
 
-async function sendNative(payload) {
+async function sendNative(payload, timeoutMs = NATIVE_TIMEOUT_MS) {
+  let timer;
   try {
-    const response = await chrome.runtime.sendNativeMessage(NATIVE_HOST_NAME, payload);
+    // A wedged host/app must not leave callers (and a paused browser download) waiting forever.
+    const timeout = new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error("Timed out waiting for LeanGet")), timeoutMs);
+    });
+    const response = await Promise.race([
+      chrome.runtime.sendNativeMessage(NATIVE_HOST_NAME, payload),
+      timeout,
+    ]);
     return response ?? { ok: false, error: "Empty response from native host" };
   } catch (err) {
     return {
       ok: false,
       error: err instanceof Error ? err.message : String(err),
     };
+  } finally {
+    clearTimeout(timer);
   }
 }
 
@@ -48,7 +94,7 @@ async function flashBadge(text, color) {
   try {
     await chrome.action.setBadgeBackgroundColor({ color });
     await chrome.action.setBadgeText({ text });
-    await chrome.alarms.create(CLEAR_BADGE_ALARM, { delayInMinutes: 0.1 });
+    await chrome.alarms.create(CLEAR_BADGE_ALARM, { delayInMinutes: CLEAR_BADGE_DELAY_MINUTES });
   } catch {
     // Ignore badge errors if action is unavailable.
   }
@@ -81,6 +127,29 @@ chrome.runtime.onInstalled.addListener(async () => {
   }
 });
 
+// LeanGet now owns the transfer: remove Chrome's copy. Each step is independent so a failed
+// cancel (download already finished) cannot leave a duplicate file or a stale list entry.
+async function dropBrowserDownload(id) {
+  try {
+    await chrome.downloads.cancel(id);
+  } catch {
+    // Chrome may have completed the download before we cancelled it: delete that duplicate.
+    try {
+      const [done] = await chrome.downloads.search({ id });
+      if (done && done.state === "complete" && done.exists !== false) {
+        await chrome.downloads.removeFile(id);
+      }
+    } catch {
+      // Nothing more we can do; leave Chrome's copy alone.
+    }
+  }
+  try {
+    await chrome.downloads.erase({ id });
+  } catch {
+    // Entry already gone.
+  }
+}
+
 chrome.downloads.onCreated.addListener(async (item) => {
   const targetUrl = item.finalUrl || item.url;
   if (!isHttpUrl(targetUrl)) {
@@ -106,6 +175,8 @@ chrome.downloads.onCreated.addListener(async (item) => {
     return;
   }
 
+  // Unknown size (totalBytes <= 0, e.g. chunked responses) is deliberately intercepted: the size
+  // threshold can only exclude downloads that are known to be small.
   const minBytes = settings.minSizeMB * 1024 * 1024;
   if (item.totalBytes > 0 && item.totalBytes < minBytes) {
     if (pausedByUs) {
@@ -114,7 +185,7 @@ chrome.downloads.onCreated.addListener(async (item) => {
     return;
   }
 
-  const cookies = await gatherCookies(targetUrl);
+  const cookies = await gatherCookies(targetUrl, { incognito: item.incognito });
   const filename = item.filename
     ? item.filename.split(/[/\\]/).pop() || null
     : null;
@@ -130,12 +201,7 @@ chrome.downloads.onCreated.addListener(async (item) => {
 
   const resp = await sendNative(payload);
   if (resp && resp.ok === true) {
-    try {
-      await chrome.downloads.cancel(item.id);
-      await chrome.downloads.erase({ id: item.id });
-    } catch {
-      // Download may already have finished before cancel.
-    }
+    await dropBrowserDownload(item.id);
     await flashBadge("↓", "#0284c7");
   } else if (pausedByUs) {
     // Native host unavailable: resume Chrome's download cleanly as fallback.
@@ -145,12 +211,15 @@ chrome.downloads.onCreated.addListener(async (item) => {
   }
 });
 
-chrome.contextMenus.onClicked.addListener(async (info) => {
+chrome.contextMenus.onClicked.addListener(async (info, tab) => {
   if (info.menuItemId !== CONTEXT_MENU_ID || !isHttpUrl(info.linkUrl)) {
     return;
   }
 
-  const cookies = await gatherCookies(info.linkUrl);
+  const cookies = await gatherCookies(info.linkUrl, {
+    tabId: tab && tab.id,
+    incognito: tab && tab.incognito,
+  });
   const resp = await sendNative({
     cmd: "add_download",
     url: info.linkUrl,
@@ -170,7 +239,7 @@ chrome.contextMenus.onClicked.addListener(async (info) => {
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   if (message && message.type === "ping") {
     (async () => {
-      const resp = await sendNative({ cmd: "ping" });
+      const resp = await sendNative({ cmd: "ping" }, PING_TIMEOUT_MS);
       sendResponse(resp);
     })();
     return true;

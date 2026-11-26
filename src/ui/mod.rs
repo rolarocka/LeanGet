@@ -4,8 +4,9 @@ pub mod settings_view;
 pub mod text_input;
 pub mod theme;
 
-use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -14,7 +15,7 @@ use url::Url;
 
 use crate::config::{Config, LastVisibleMode};
 use crate::core::engine::DownloadEngine;
-use crate::core::model::EngineSnapshot;
+use crate::core::model::{DownloadId, EngineSnapshot};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AppMode {
@@ -78,22 +79,110 @@ impl SharedAppContext {
     }
 
     pub fn config_snapshot(&self) -> Config {
-        self.config
-            .lock()
-            .map(|g| g.clone())
-            .unwrap_or_default()
+        lock_recover(&self.config).clone()
     }
 
+    /// Applies `f` to the shared config and persists it. Saves are serialized and always write the
+    /// latest in-memory state, so an older snapshot can never land after a newer one. Failures are
+    /// logged and exposed through [`SharedAppContext::last_config_error`].
     pub fn update_config(&self, f: impl FnOnce(&mut Config)) {
-        let updated = {
-            let Ok(mut guard) = self.config.lock() else {
-                return;
-            };
-            f(&mut guard);
-            guard.normalize();
-            guard.clone()
-        };
-        let _ = updated.save_to(&self.config_path);
+        apply_config_update(&self.config, f);
+        let outcome = persist_config(&self.config, &self.config_path);
+        record_save_outcome(outcome);
+    }
+
+    /// Toggles Focus mode (limit = [`FOCUS_MODE_BPS`]) and returns the limit now in force. The
+    /// previous limit is stored in the config so leaving Focus restores it (see [`toggle_focus`]).
+    pub fn toggle_focus_mode(&self) -> u64 {
+        let mut applied = 0;
+        self.update_config(|cfg| {
+            let change = toggle_focus(cfg.global_speed_limit_bps, cfg.pre_focus_limit_bps);
+            cfg.global_speed_limit_bps = change.limit_bps;
+            cfg.pre_focus_limit_bps = change.pre_focus_limit_bps;
+            applied = change.limit_bps;
+        });
+        self.engine.set_speed_limit(applied);
+        applied
+    }
+
+    /// Applies a speed limit the user picked directly (preset, custom box or settings). It also
+    /// ends Focus mode unless the value is the Focus limit itself (see
+    /// [`pre_focus_after_manual_limit`]).
+    pub fn set_manual_speed_limit(&self, bps: u64) {
+        self.update_config(|cfg| {
+            cfg.pre_focus_limit_bps = pre_focus_after_manual_limit(bps, cfg.pre_focus_limit_bps);
+            cfg.global_speed_limit_bps = bps;
+        });
+        self.engine.set_speed_limit(bps);
+    }
+
+    /// Message of the most recent failed config save, cleared by the next successful save.
+    pub fn last_config_error() -> Option<String> {
+        lock_recover(&LAST_CONFIG_ERROR).clone()
+    }
+}
+
+/// Serializes config writes so concurrent `update_config` calls cannot reorder on disk.
+static CONFIG_SAVE_LOCK: Mutex<()> = Mutex::new(());
+static LAST_CONFIG_ERROR: Mutex<Option<String>> = Mutex::new(None);
+
+/// Locks `m`, recovering the data when a panicking thread poisoned it (config is plain data, so a
+/// poisoned lock must not silently drop updates or fall back to defaults).
+fn lock_recover<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn apply_config_update(config: &Mutex<Config>, f: impl FnOnce(&mut Config)) {
+    let mut guard = lock_recover(config);
+    f(&mut guard);
+    guard.normalize();
+}
+
+/// Writes the latest config state to `path` while holding the save lock (latest-wins).
+fn persist_config(config: &Mutex<Config>, path: &Path) -> Result<(), String> {
+    let _serial = lock_recover(&CONFIG_SAVE_LOCK);
+    let latest = lock_recover(config).clone();
+    latest.save_to(path).map_err(|e| e.to_string())
+}
+
+fn record_save_outcome(outcome: Result<(), String>) {
+    let mut slot = lock_recover(&LAST_CONFIG_ERROR);
+    match outcome {
+        Ok(()) => *slot = None,
+        Err(err) => {
+            eprintln!("LeanGet: could not save config: {err}");
+            *slot = Some(err);
+        }
+    }
+}
+
+/// Single-slot time-based cache for values that are cheap to keep but expensive to recompute on
+/// every render (registry reads, filesystem probes).
+pub struct TtlCache<T> {
+    ttl: Duration,
+    slot: Option<(Instant, T)>,
+}
+
+impl<T: Clone> TtlCache<T> {
+    pub const fn new(ttl: Duration) -> Self {
+        Self { ttl, slot: None }
+    }
+
+    /// Returns the cached value while it is younger than the TTL, otherwise recomputes via `read`.
+    pub fn get_or_refresh(&mut self, now: Instant, read: impl FnOnce() -> T) -> T {
+        if let Some((at, value)) = &self.slot
+            && now.saturating_duration_since(*at) < self.ttl
+        {
+            return value.clone();
+        }
+        let value = read();
+        self.slot = Some((now, value.clone()));
+        value
+    }
+
+    /// Drops the cached value so the next read recomputes it (e.g. after the underlying state changed).
+    pub fn invalidate(&mut self) {
+        self.slot = None;
     }
 }
 
@@ -111,12 +200,15 @@ pub fn format_bytes(bytes: u64) -> String {
     const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
 
     let b = bytes as f64;
-    if b >= GIB {
+    // Round first, then pick the unit, so e.g. 1048575 B shows "1.0 MB" instead of "1024 KB".
+    let mb_tenths = (b / MIB * 10.0).round() as u64;
+    let kb = (b / KIB).round() as u64;
+    if b >= GIB || mb_tenths >= 10_240 {
         format!("{:.2} GB", b / GIB)
-    } else if b >= MIB {
-        format!("{:.1} MB", b / MIB)
+    } else if b >= MIB || kb >= 1024 {
+        format!("{}.{} MB", mb_tenths / 10, mb_tenths % 10)
     } else if b >= KIB {
-        format!("{:.0} KB", b / KIB)
+        format!("{kb} KB")
     } else {
         format!("{bytes} B")
     }
@@ -127,6 +219,129 @@ pub fn format_speed(bps: u64) -> String {
         return "0 B/s".to_string();
     }
     format!("{}/s", format_bytes(bps))
+}
+
+/// Speed limit applied by the "Focus 2M" button and the tray's Focus toggle.
+pub const FOCUS_MODE_BPS: u64 = 2 * 1024 * 1024;
+
+/// Result of a Focus toggle: the limit to apply and the limit to remember for leaving Focus.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FocusChange {
+    pub limit_bps: u64,
+    pub pre_focus_limit_bps: Option<u64>,
+}
+
+/// Focus is "on" exactly when the limit equals [`FOCUS_MODE_BPS`]. Entering stores the limit that
+/// was active; leaving restores it (0 = unlimited when nothing usable is stored).
+pub fn toggle_focus(current_limit_bps: u64, stored_pre_focus: Option<u64>) -> FocusChange {
+    if current_limit_bps == FOCUS_MODE_BPS {
+        FocusChange {
+            limit_bps: stored_pre_focus.filter(|&bps| bps != FOCUS_MODE_BPS).unwrap_or(0),
+            pre_focus_limit_bps: None,
+        }
+    } else {
+        FocusChange {
+            limit_bps: FOCUS_MODE_BPS,
+            pre_focus_limit_bps: Some(current_limit_bps),
+        }
+    }
+}
+
+/// What to remember after the user picks `new_limit_bps` by hand. Any other limit ends Focus, so
+/// the stored value is dropped; re-picking the Focus limit itself (the "2 MB/s" preset) keeps it.
+pub fn pre_focus_after_manual_limit(new_limit_bps: u64, stored_pre_focus: Option<u64>) -> Option<u64> {
+    if new_limit_bps == FOCUS_MODE_BPS {
+        stored_pre_focus
+    } else {
+        None
+    }
+}
+
+/// Minimum time between visible changes of a displayed speed (about 2 Hz).
+pub const SPEED_REFRESH_INTERVAL: Duration = Duration::from_millis(500);
+/// Time constant of the speed moving average; a single 20 Hz sample moves it by only a few percent.
+const SPEED_SMOOTHING_TAU: Duration = Duration::from_millis(2000);
+
+/// Calms a raw speed signal for display: exponential moving average, with the shown number
+/// refreshed at most every [`SPEED_REFRESH_INTERVAL`]. A raw 0 shows 0 immediately so a finished
+/// or paused download never keeps a stale speed. Time is passed in, so it is testable.
+#[derive(Debug, Clone, Default)]
+pub struct SpeedSmoother {
+    ema_bps: f64,
+    shown_bps: u64,
+    last_sample: Option<Instant>,
+    last_refresh: Option<Instant>,
+}
+
+impl SpeedSmoother {
+    /// The number to display.
+    pub fn value(&self) -> u64 {
+        self.shown_bps
+    }
+
+    /// Feeds one raw sample. Returns `true` when the displayed value was refreshed (also when it
+    /// stayed the same), which callers use to pace secondary displays such as the sparkline.
+    pub fn update(&mut self, now: Instant, raw_bps: u64) -> bool {
+        if raw_bps == 0 {
+            self.ema_bps = 0.0;
+        } else if self.ema_bps <= 0.0 {
+            self.ema_bps = raw_bps as f64;
+        } else {
+            let dt = self
+                .last_sample
+                .map_or(0.0, |t| now.saturating_duration_since(t).as_secs_f64());
+            let alpha = 1.0 - (-dt / SPEED_SMOOTHING_TAU.as_secs_f64()).exp();
+            self.ema_bps += alpha * (raw_bps as f64 - self.ema_bps);
+        }
+        self.last_sample = Some(now);
+
+        let due = self
+            .last_refresh
+            .is_none_or(|t| now.saturating_duration_since(t) >= SPEED_REFRESH_INTERVAL);
+        let dropped_to_zero = raw_bps == 0 && self.shown_bps != 0;
+        if due || dropped_to_zero {
+            self.shown_bps = self.ema_bps.round() as u64;
+            self.last_refresh = Some(now);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Smoothed speeds for the header total and every download row.
+#[derive(Debug, Default)]
+pub struct SpeedDisplay {
+    total: SpeedSmoother,
+    rows: HashMap<DownloadId, SpeedSmoother>,
+}
+
+impl SpeedDisplay {
+    /// Feeds an engine snapshot; returns `true` when the total's displayed value was refreshed.
+    /// Smoothers of rows that no longer exist are dropped.
+    pub fn ingest(&mut self, now: Instant, snap: &EngineSnapshot) -> bool {
+        let live: HashSet<DownloadId> = snap.items.iter().map(|item| item.id).collect();
+        self.rows.retain(|id, _| live.contains(id));
+        for item in &snap.items {
+            let raw = if item.status.is_active() { item.speed_bps } else { 0 };
+            self.rows.entry(item.id).or_default().update(now, raw);
+        }
+        let total_raw = if snap.active_count == 0 { 0 } else { snap.total_speed_bps };
+        self.total.update(now, total_raw)
+    }
+
+    pub fn total(&self) -> u64 {
+        self.total.value()
+    }
+
+    pub fn row(&self, id: DownloadId) -> u64 {
+        self.rows.get(&id).map_or(0, SpeedSmoother::value)
+    }
+
+    #[cfg(test)]
+    fn tracked_rows(&self) -> usize {
+        self.rows.len()
+    }
 }
 
 pub fn format_eta(secs: Option<u64>) -> String {
@@ -204,6 +419,7 @@ pub fn detect_direct_download_url(text: &str) -> Option<(String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::model::{DownloadItem, DownloadStatus};
 
     #[test]
     fn formats_bytes_speed_and_eta() {
@@ -212,6 +428,89 @@ mod tests {
         assert_eq!(format_speed(2 * 1024 * 1024), "2.0 MB/s");
         assert_eq!(format_eta(Some(125)), "2m 05s");
         assert_eq!(format_eta(None), "—");
+    }
+
+    #[test]
+    fn format_bytes_carries_over_after_rounding() {
+        // Expected strings derived from exact KiB/MiB/GiB arithmetic, not from the implementation.
+        assert_eq!(format_bytes(0), "0 B");
+        assert_eq!(format_bytes(1023), "1023 B");
+        assert_eq!(format_bytes(1024), "1 KB");
+        assert_eq!(format_bytes(1023 * 1024), "1023 KB");
+        // 1023.5 KiB rounds to 1024 KB -> must carry into MB.
+        assert_eq!(format_bytes(1023 * 1024 + 512), "1.0 MB");
+        assert_eq!(format_bytes(1_048_575), "1.0 MB");
+        assert_eq!(format_bytes(1_048_576), "1.0 MB");
+        // 1023.9 MiB stays in MB.
+        assert_eq!(format_bytes(1023 * 1_048_576 + 943_718), "1023.9 MB");
+        // 1023.95 MiB rounds to 1024.0 MB -> must carry into GB.
+        assert_eq!(format_bytes(1023 * 1_048_576 + 996_148), "1.00 GB");
+        assert_eq!(format_bytes(1_073_741_823), "1.00 GB");
+        assert_eq!(format_bytes(1_073_741_824), "1.00 GB");
+        assert_eq!(format_bytes(u64::MAX), "17179869184.00 GB");
+    }
+
+    fn temp_config_path(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("leanget_ui_{tag}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        dir.join("config.toml")
+    }
+
+    #[test]
+    fn persist_config_writes_latest_state_after_sequential_updates() {
+        let path = temp_config_path("persist");
+        let config = Mutex::new(Config::default());
+        apply_config_update(&config, |c| c.global_speed_limit_bps = 111);
+        apply_config_update(&config, |c| c.global_speed_limit_bps = 222);
+        // Saving after both updates must persist the newest value, never an older snapshot.
+        persist_config(&config, &path).expect("save");
+        assert_eq!(Config::load_from(&path).global_speed_limit_bps, 222);
+    }
+
+    #[test]
+    fn config_updates_survive_a_poisoned_lock() {
+        let path = temp_config_path("poison");
+        let config = Arc::new(Mutex::new(Config::default()));
+        let poisoner = Arc::clone(&config);
+        let _ = std::thread::spawn(move || {
+            let _guard = poisoner.lock();
+            panic!("poison the config lock");
+        })
+        .join();
+        assert!(config.lock().is_err(), "lock must be poisoned for this test");
+
+        apply_config_update(&config, |c| c.global_speed_limit_bps = 777);
+        persist_config(&config, &path).expect("save");
+        assert_eq!(lock_recover(&config).global_speed_limit_bps, 777);
+        assert_eq!(Config::load_from(&path).global_speed_limit_bps, 777);
+    }
+
+    #[test]
+    fn persist_config_reports_write_failure() {
+        // The parent of the target is a regular file, so the atomic write cannot succeed.
+        let blocker = temp_config_path("fail").with_file_name("blocker");
+        std::fs::write(&blocker, b"x").expect("write blocker");
+        let config = Mutex::new(Config::default());
+        assert!(persist_config(&config, &blocker.join("config.toml")).is_err());
+    }
+
+    #[test]
+    fn ttl_cache_reuses_value_until_expiry_or_invalidation() {
+        let mut cache = TtlCache::new(Duration::from_secs(2));
+        let t0 = Instant::now();
+        let mut reads = 0;
+        assert_eq!(cache.get_or_refresh(t0, || { reads += 1; 10 }), 10);
+        // Within the TTL the reader must not run again, even if it would return something else.
+        assert_eq!(cache.get_or_refresh(t0 + Duration::from_millis(1999), || { reads += 1; 20 }), 10);
+        assert_eq!(reads, 1);
+        // At/after the TTL the value is recomputed.
+        assert_eq!(cache.get_or_refresh(t0 + Duration::from_secs(2), || { reads += 1; 30 }), 30);
+        assert_eq!(reads, 2);
+        // Explicit invalidation forces a recompute even inside the TTL.
+        cache.invalidate();
+        assert_eq!(cache.get_or_refresh(t0 + Duration::from_secs(2), || { reads += 1; 40 }), 40);
+        assert_eq!(reads, 3);
     }
 
     #[test]
@@ -254,5 +553,186 @@ mod tests {
         );
         assert_eq!(detect_direct_download_url("https://example.com/blog/post"), None);
         assert_eq!(detect_direct_download_url("not a url"), None);
+    }
+
+    const MIB: u64 = 1024 * 1024;
+
+    #[test]
+    fn focus_enter_remembers_the_previous_limit() {
+        assert_eq!(
+            toggle_focus(0, None),
+            FocusChange { limit_bps: FOCUS_MODE_BPS, pre_focus_limit_bps: Some(0) }
+        );
+        assert_eq!(
+            toggle_focus(5 * MIB, None),
+            FocusChange { limit_bps: FOCUS_MODE_BPS, pre_focus_limit_bps: Some(5 * MIB) }
+        );
+        // A stale stored value never survives entering Focus.
+        assert_eq!(toggle_focus(10 * MIB, Some(MIB)).pre_focus_limit_bps, Some(10 * MIB));
+    }
+
+    #[test]
+    fn focus_leave_restores_stored_limit_or_falls_back_to_unlimited() {
+        for before in [0, 300_000, 5 * MIB, 10 * MIB] {
+            let on = toggle_focus(before, None);
+            let off = toggle_focus(on.limit_bps, on.pre_focus_limit_bps);
+            assert_eq!(off, FocusChange { limit_bps: before, pre_focus_limit_bps: None });
+        }
+        // Focus active (e.g. the 2 MB/s preset or the tray) with nothing stored: unlimited.
+        assert_eq!(
+            toggle_focus(FOCUS_MODE_BPS, None),
+            FocusChange { limit_bps: 0, pre_focus_limit_bps: None }
+        );
+        // A hand-edited config storing the Focus limit itself must not trap the user in Focus.
+        assert_eq!(toggle_focus(FOCUS_MODE_BPS, Some(FOCUS_MODE_BPS)).limit_bps, 0);
+    }
+
+    #[test]
+    fn manual_limit_change_ends_focus_unless_it_is_the_focus_limit() {
+        assert_eq!(pre_focus_after_manual_limit(10 * MIB, Some(5 * MIB)), None);
+        assert_eq!(pre_focus_after_manual_limit(0, Some(5 * MIB)), None);
+        assert_eq!(pre_focus_after_manual_limit(10 * MIB, None), None);
+        // Picking the 2 MB/s preset while Focus is on is no change: keep what leaving restores.
+        assert_eq!(pre_focus_after_manual_limit(FOCUS_MODE_BPS, Some(5 * MIB)), Some(5 * MIB));
+        assert_eq!(pre_focus_after_manual_limit(FOCUS_MODE_BPS, None), None);
+    }
+
+    fn feed(s: &mut SpeedSmoother, t0: Instant, from_ms: u64, to_ms: u64, bps: u64) {
+        let mut ms = from_ms;
+        while ms < to_ms {
+            s.update(t0 + Duration::from_millis(ms), bps);
+            ms += 50;
+        }
+    }
+
+    #[test]
+    fn speed_smoother_converges_to_a_constant_input() {
+        let t0 = Instant::now();
+        let mut s = SpeedSmoother::default();
+        feed(&mut s, t0, 0, 3_000, MIB);
+        assert_eq!(s.value(), MIB);
+        // Step to a new level: the shown value approaches it within 1% after 15 s.
+        feed(&mut s, t0, 3_000, 18_000, 3 * MIB);
+        let target = (3 * MIB) as f64;
+        assert!((s.value() as f64 - target).abs() / target < 0.01, "{}", s.value());
+    }
+
+    #[test]
+    fn speed_smoother_damps_a_single_sample_spike() {
+        let t0 = Instant::now();
+        let mut s = SpeedSmoother::default();
+        feed(&mut s, t0, 0, 10_000, 2 * MIB);
+        s.update(t0 + Duration::from_millis(10_000), 20 * MIB);
+        let mut peak = 0;
+        let mut ms = 10_050;
+        while ms < 14_000 {
+            s.update(t0 + Duration::from_millis(ms), 2 * MIB);
+            peak = peak.max(s.value());
+            ms += 50;
+        }
+        // Raw jumped 10x for one sample; the display may not move more than 30% above baseline.
+        assert!(peak < 2 * MIB * 13 / 10, "peak {peak}");
+        assert!(peak >= 2 * MIB * 99 / 100, "display must not dip below the baseline: {peak}");
+    }
+
+    #[test]
+    fn speed_smoother_shows_zero_immediately() {
+        let t0 = Instant::now();
+        let mut s = SpeedSmoother::default();
+        feed(&mut s, t0, 0, 5_000, 4 * MIB);
+        assert!(s.value() > 0);
+        // 10 ms after the previous sample (well inside the refresh interval).
+        let refreshed = s.update(t0 + Duration::from_millis(5_000 - 50 + 10), 0);
+        assert!(refreshed);
+        assert_eq!(s.value(), 0);
+        // And it comes back quickly with a fresh value instead of ramping up from the old EMA.
+        s.update(t0 + Duration::from_millis(6_000), MIB);
+        assert_eq!(s.value(), MIB);
+    }
+
+    #[test]
+    fn speed_smoother_changes_at_most_once_per_refresh_interval() {
+        let t0 = Instant::now();
+        let mut s = SpeedSmoother::default();
+        let mut last_refresh: Option<Instant> = None;
+        let mut shown_before = s.value();
+        for i in 0..400u64 {
+            let now = t0 + Duration::from_millis(i * 50);
+            // Noisy but never zero.
+            let raw = MIB + (i * 7919 % 13) * 150_000;
+            let refreshed = s.update(now, raw);
+            if refreshed {
+                if let Some(prev) = last_refresh {
+                    assert!(now - prev >= SPEED_REFRESH_INTERVAL, "refresh too early at {i}");
+                }
+                last_refresh = Some(now);
+            } else {
+                assert_eq!(s.value(), shown_before, "value moved without a refresh at {i}");
+            }
+            shown_before = s.value();
+        }
+        assert!(last_refresh.is_some());
+    }
+
+    fn running_item(id: u64, status: DownloadStatus, speed_bps: u64) -> DownloadItem {
+        DownloadItem {
+            id: DownloadId(id),
+            url: "https://example.com/a.bin".to_string(),
+            filename: "a.bin".to_string(),
+            target_path: PathBuf::from("C:/dl/a.bin"),
+            part_path: PathBuf::from("C:/dl/a.bin.leanget.part"),
+            meta_path: PathBuf::from("C:/dl/a.bin.leanget.meta"),
+            status,
+            total_bytes: Some(100 * MIB),
+            downloaded_bytes: 0,
+            speed_bps,
+            eta_secs: None,
+            supports_ranges: true,
+            etag: None,
+            last_modified: None,
+            referrer: None,
+            user_agent: None,
+            cookies: None,
+            created_at_unix: 0,
+            segment_progress: Vec::new(),
+        }
+    }
+
+    fn snapshot_of(items: Vec<DownloadItem>) -> EngineSnapshot {
+        let active = items.iter().filter(|i| i.status.is_active()).count();
+        EngineSnapshot {
+            total_speed_bps: items.iter().map(|i| i.speed_bps).sum(),
+            active_count: active,
+            items,
+            ..EngineSnapshot::default()
+        }
+    }
+
+    #[test]
+    fn speed_display_prunes_rows_and_zeroes_inactive_ones() {
+        let t0 = Instant::now();
+        let mut display = SpeedDisplay::default();
+        let snap = snapshot_of(vec![
+            running_item(1, DownloadStatus::Downloading, 2 * MIB),
+            running_item(2, DownloadStatus::Downloading, MIB),
+            running_item(3, DownloadStatus::Paused, 999),
+        ]);
+        display.ingest(t0, &snap);
+        assert_eq!(display.tracked_rows(), 3);
+        assert_eq!(display.row(DownloadId(1)), 2 * MIB);
+        assert_eq!(display.row(DownloadId(2)), MIB);
+        assert_eq!(display.row(DownloadId(3)), 0, "paused rows never show a speed");
+        assert_eq!(display.total(), 3 * MIB + 999);
+
+        // Item 2 disappears and item 1 finishes: its smoother is gone / shows 0 at once.
+        let later = snapshot_of(vec![running_item(1, DownloadStatus::Completed, 0)]);
+        display.ingest(t0 + Duration::from_millis(50), &later);
+        assert_eq!(display.tracked_rows(), 1);
+        assert_eq!(display.row(DownloadId(2)), 0);
+        assert_eq!(display.row(DownloadId(1)), 0);
+        assert_eq!(display.total(), 0);
+
+        display.ingest(t0 + Duration::from_millis(100), &snapshot_of(Vec::new()));
+        assert_eq!(display.tracked_rows(), 0);
     }
 }

@@ -1,8 +1,10 @@
+use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, SystemTime};
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -72,6 +74,48 @@ pub fn rename_with_retry(from: &Path, to: &Path) -> Result<(), FsError> {
     })
 }
 
+/// Temp files older than this are leftovers of a crashed write, never of a live writer.
+const STALE_TMP_AGE: Duration = Duration::from_secs(60 * 60);
+
+static SWEPT_TARGETS: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+
+/// Best-effort, once per target and process: removes `<file_name>.tmp.*` siblings that a crashed
+/// earlier run left behind. Only files older than [`STALE_TMP_AGE`] are touched.
+fn sweep_stale_tmp_files(path: &Path, file_name: &str) {
+    let swept = SWEPT_TARGETS.get_or_init(|| Mutex::new(HashSet::new()));
+    let Ok(mut swept) = swept.lock() else {
+        return;
+    };
+    if !swept.insert(path.to_path_buf()) {
+        return;
+    }
+    drop(swept);
+
+    let dir = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let prefix = format!("{file_name}.tmp.");
+    let now = SystemTime::now();
+    for entry in entries.flatten() {
+        if !entry.file_name().to_string_lossy().starts_with(&prefix) {
+            continue;
+        }
+        let is_stale = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|modified| now.duration_since(modified).ok())
+            .is_some_and(|age| age >= STALE_TMP_AGE);
+        if is_stale {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
 /// Atomically writes `bytes` to `path` by flushing a unique sibling `.tmp` file and renaming it.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), FsError> {
     if let Some(parent) = path.parent()
@@ -89,6 +133,7 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), FsError> {
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "file".to_string());
+    sweep_stale_tmp_files(path, &file_name);
     let tmp_path = path.with_file_name(format!("{file_name}.tmp.{pid}.{seq}"));
 
     let write_result = (|| -> Result<(), FsError> {
@@ -139,6 +184,39 @@ mod tests {
 
         write_atomic(&target, b"second = 2\n").expect("second write");
         assert_eq!(fs::read(&target).expect("read second"), b"second = 2\n");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn set_age(path: &Path, age: Duration) {
+        let file = fs::OpenOptions::new().write(true).open(path).expect("open tmp");
+        file.set_modified(std::time::SystemTime::now() - age)
+            .expect("set mtime");
+    }
+
+    // E11: tmp files left behind by a crashed write are cleaned up on the next write.
+    #[test]
+    fn write_atomic_removes_stale_tmp_files_but_keeps_fresh_and_unrelated_ones() {
+        let dir = std::env::temp_dir().join(format!("leanget_atomic_stale_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        let target = dir.join("state.toml");
+
+        let stale = dir.join("state.toml.tmp.99999.1");
+        let fresh = dir.join("state.toml.tmp.99998.2");
+        let unrelated = dir.join("other.toml.tmp.99999.1");
+        for p in [&stale, &fresh, &unrelated] {
+            fs::write(p, b"partial").expect("seed tmp");
+        }
+        set_age(&stale, Duration::from_secs(3 * 3600));
+        set_age(&unrelated, Duration::from_secs(3 * 3600));
+
+        write_atomic(&target, b"x = 1\n").expect("write");
+
+        assert!(!stale.exists(), "stale tmp should be removed");
+        assert!(fresh.exists(), "a recent tmp may belong to a live writer");
+        assert!(unrelated.exists(), "tmp of another target must be untouched");
+        assert_eq!(fs::read(&target).expect("read"), b"x = 1\n");
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -4,10 +4,13 @@ use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 const PIPE_NAME: &str = r"\\.\pipe\LeanGet.IPC";
 const MAX_MESSAGE_BYTES: usize = 256 * 1024;
+/// Must exceed LeanGet's own startup-hold window (10 s) and stay below the extension's timeout.
+const PIPE_EXCHANGE_TIMEOUT: Duration = Duration::from_secs(15);
 
 fn main() {
     if let Err(err) = run() {
@@ -66,23 +69,46 @@ fn forward_to_pipe(pipe_name: &str, payload: &[u8]) -> Result<String, String> {
         }
     };
 
-    pipe.write_all(payload)
-        .map_err(|e| format!("pipe write failed: {e}"))?;
-    pipe.write_all(b"\n")
-        .map_err(|e| format!("pipe newline write failed: {e}"))?;
-    pipe.flush()
-        .map_err(|e| format!("pipe flush failed: {e}"))?;
+    // Blocking pipe I/O has no timeout in std: bound the whole exchange so a wedged LeanGet can
+    // never leave the browser extension waiting forever (the process exits right after).
+    let payload = payload.to_vec();
+    run_with_timeout(PIPE_EXCHANGE_TIMEOUT, move || {
+        pipe.write_all(&payload)
+            .map_err(|e| format!("pipe write failed: {e}"))?;
+        pipe.write_all(b"\n")
+            .map_err(|e| format!("pipe newline write failed: {e}"))?;
+        pipe.flush()
+            .map_err(|e| format!("pipe flush failed: {e}"))?;
 
-    let mut reader = BufReader::new(pipe);
-    let mut line = String::new();
-    reader
-        .read_line(&mut line)
-        .map_err(|e| format!("pipe read failed: {e}"))?;
-    let trimmed = line.trim();
-    if trimmed.is_empty() {
-        return Err("empty response from LeanGet".to_string());
+        let mut reader = BufReader::new(pipe);
+        let mut line = String::new();
+        reader
+            .read_line(&mut line)
+            .map_err(|e| format!("pipe read failed: {e}"))?;
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            return Err("empty response from LeanGet".to_string());
+        }
+        Ok(trimmed.to_string())
+    })
+}
+
+/// Runs `work` on a helper thread and waits at most `timeout` for its result.
+fn run_with_timeout<T: Send + 'static>(
+    timeout: Duration,
+    work: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::Builder::new()
+        .name("leanget-host-io".to_string())
+        .spawn(move || {
+            let _ = tx.send(work());
+        })
+        .map_err(|e| format!("failed to start pipe worker: {e}"))?;
+    match rx.recv_timeout(timeout) {
+        Ok(result) => result,
+        Err(_) => Err("timed out waiting for LeanGet to answer".to_string()),
     }
-    Ok(trimmed.to_string())
 }
 
 fn open_pipe_with_retry(pipe_name: &str, timeout: Duration) -> Result<std::fs::File, String> {
@@ -161,6 +187,23 @@ mod tests {
 
         let mut huge = Cursor::new((MAX_MESSAGE_BYTES as u32 + 1).to_le_bytes());
         assert!(read_native_message(&mut huge).is_err());
+    }
+
+    #[test]
+    fn stalled_work_times_out_instead_of_hanging() {
+        let started = Instant::now();
+        let result: Result<u8, String> = run_with_timeout(Duration::from_millis(100), || {
+            std::thread::sleep(Duration::from_secs(5));
+            Ok(1)
+        });
+        assert!(result.is_err());
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn finished_work_returns_its_result() {
+        let result: Result<u8, String> = run_with_timeout(Duration::from_secs(5), || Ok(7));
+        assert_eq!(result, Ok(7));
     }
 
     #[test]
