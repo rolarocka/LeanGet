@@ -1,22 +1,26 @@
 # Handoff: Design-Baseline Compliance & Startup Fixes
 
-_Date: 2026-11-27 · Branch: `main` · HEAD: `e1db207` · Working tree: clean (only untracked `.token-optimizer/`)_
+_Date: 2026-11-27 · Branch: `main` · Base: `c73c788` · Working tree: clean after this commit_
 
 ## 1. Goal & Phase
 
 Close the findings from the read-only Windows design audit against the global
 `C:\Users\Admin\.config\opencode\DESIGN.md` (no local `DESIGN.md`; sections 0, 1, 3, 5).
-The first implementation phase is finished and pushed: contrast tokens, typography,
-keyboard focus for main controls, settings hardening, DPI clamping, startup/pipe fixes,
-and the hex-field Enter crash fix.
+Contrast tokens, typography, keyboard focus for main controls, settings hardening, DPI
+clamping, startup/pipe fixes, and the hex-field Enter crash fix are finished and pushed.
+Settings keyboard focus (item 1) is implemented and verified locally, not committed yet.
 
 ## 2. Verified State
 
 - `cargo clippy --all-targets -- -D warnings`: **0 warnings**.
 - `cargo test`: **150 lib tests + 6 `leanget-host` tests passed, 0 failed**.
 - `cargo build --release` and `--smoke-exit-ms 1500`: **exit 0, stderr empty**.
-- Visual evidence (real window, Dark, 125 %): main list, Settings, Tab focus ring,
+- Visual evidence (real window, 125 %): main list, Settings, Tab focus ring,
   Enter activation, Esc speed-menu close, `#FF0000` + Enter applies without a crash.
+- Settings keyboard pass (Dark and Light, 968×697 debug window): Tab reaches Back → Browse →
+  speed chips → steppers → presets → Theme → accents → toggles; Enter switched the theme,
+  Space activated a speed preset; Shift+Tab wraps to "Check for updates" and the panel scrolls
+  to the Updates card. Mouse-wheel scrolling verified after the `track_scroll` fix.
 - Startup: stale IPC discovery file reclaimed in **429–474 ms** (was **3047 ms**);
   opening the window from Tray (ShowMain) takes ~363 ms.
 - Release artifact: `C:\Users\Admin\Downloads\LeanGet-v0.1.0-win64.exe`
@@ -38,6 +42,12 @@ and the hex-field Enter crash fix.
 - **Submit callbacks** always run through `Window::defer` to avoid entity re-entrancy.
 - **Tab stops** must be set on the `FocusHandle` (`cx.focus_handle().tab_stop(true)`),
   not only via the element's `.tab_stop(true)`.
+- **Settings chips**: one helper (`focusable_chip`) attaches the stable handle, the ring and
+  Enter/Space, and runs the same closure as the click, so mouse and keyboard cannot drift.
+  Ring colour is `on_accent` on selected chips, `text_primary` otherwise.
+- **Settings scrolling**: gpui 0.2.2 does not scroll `overflow_y_scroll` divs on its own.
+  The panel now uses `ScrollHandle` + `track_scroll` + an `on_scroll_wheel` handler, and
+  `ScrollAnchor` per section card reveals the focused card (only when the card changes).
 
 ## 4. Active Files
 
@@ -54,10 +64,9 @@ and the hex-field Enter crash fix.
 
 ## 5. Remaining Work (ordered for tomorrow)
 
-1. **Settings chips into the focus model (P1 remainder).** Presets, Theme, accent swatches,
-   Contrast, Mini Backdrop, toggles, steppers, Close behavior, browser intake, extension
-   buttons, schedule, site rules, updates. Add handles + `track_focus` + visible ring +
-   Enter/Space. `SettingsView` currently exposes only Back and the inputs.
+1. ~~**Settings chips into the focus model (P1 remainder).**~~ **Done** in
+   `src/ui/settings_view.rs`: every chip/stepper is a Tab stop with a visible ring and
+   Enter/Space activation, plus wheel scrolling and focus reveal. Commit is still pending.
 2. **Right-click context menu on download rows (P2-10).** No GPUI context-menu primitive in
    0.2.2; build an anchored overlay with Open/Reveal/Copy hash/Pause/Remove and Esc.
 3. **Row density decision (P2-3).** Keep ~66 px cards, or implement 32–36 px single-line
@@ -67,7 +76,7 @@ and the hex-field Enter crash fix.
 5. **Screenreader/UIA (P1-4).** Decide: document the gpui 0.2.2 limitation or plan an
    AccessKit/GPUI upgrade (breaks the pinned stack).
 6. **Visual matrix.** Light theme, 100 / 150 / 200 % DPI, empty/error/hover/pressed states,
-   long German labels; capture screenshots. The current evidence is Dark @125 % only.
+   long German labels; capture screenshots. Settings was checked in Dark and Light at 125 %.
 7. **Optional polish.** Toolbar height decision, footer density, hover transition (80 ms).
 8. **Packaging.** Re-run the Inno Setup build if an installer is needed; the extension and
    `leanget-host.exe` are unchanged.
@@ -85,9 +94,12 @@ and the hex-field Enter crash fix.
 
 ## 7. Next Step
 
-Start with **item 1 (Settings chips keyboard)** and verify with the same UI harness used
-today: launch the debug build, Tab through Settings, screenshot the focus ring, and press
-Enter on a preset/theme chip. Then take the context-menu work (item 2).
+Settings keyboard focus is done and verified; commit it, then take the context-menu work
+(item 2). Known gap: focus reveal only runs on Tab/Shift-Tab (the gpui 0.2.2 API has no
+"scroll focused into view"), and focus is not moved by clicking a chip — clicking works as
+before, but the ring only appears for keyboard focus. Mouse-wheel scrolling in Settings now
+works via the manual handler; the same missing `track_scroll` may affect other
+`overflow_y_scroll` areas (none currently found outside Settings).
 
 ## 8. Planned: Browser-extension onboarding
 

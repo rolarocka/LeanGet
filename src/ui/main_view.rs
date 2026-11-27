@@ -23,7 +23,7 @@ use crate::ui::theme::ThemeTokens;
 use crate::ui::{
     AppMode, FOCUS_MODE_BPS, SharedAppContext, SpeedDisplay, detect_direct_download_url,
     extract_http_urls, extract_urls_from_external_paths, format_bytes, format_eta, format_speed,
-    hwnd_from_window, tnum,
+    hwnd_from_window, is_activation_key, tnum,
 };
 
 actions!(leanget_main, [MainPaste, FocusSearch, CloseOverlay, FocusNext, FocusPrev]);
@@ -2067,11 +2067,6 @@ fn row_button(
         .hover(|s| s.bg(theme.surface_hover))
         .active(|s| s.bg(theme.surface_hover).border_color(theme.accent))
         .child(label.into())
-}
-
-/// Enter or Space activates a focused button.
-fn is_activation_key(ev: &gpui::KeyDownEvent) -> bool {
-    matches!(ev.keystroke.key.as_str(), "enter" | "space")
 }
 
 /// Adds a stable focus handle, a visible ring and Enter/Space activation to a row button.

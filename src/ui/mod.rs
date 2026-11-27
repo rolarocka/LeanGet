@@ -30,6 +30,11 @@ pub enum AppMode {
 /// Seconds between "queue finished" and an automatic sleep/shutdown.
 pub const POWER_COUNTDOWN_SECS: u8 = 15;
 
+/// Enter or Space activates a focused button-like control.
+pub fn is_activation_key(ev: &gpui::KeyDownEvent) -> bool {
+    matches!(ev.keystroke.key.as_str(), "enter" | "space")
+}
+
 /// Enables tabular numerals so dynamic numbers (speed, sizes, timers) keep a stable width.
 pub fn tnum<E: gpui::Styled>(mut el: E) -> E {
     let style = el.text_style().get_or_insert_with(Default::default);
