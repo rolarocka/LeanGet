@@ -1,43 +1,90 @@
-# Handoff: LeanGet Feature Expansion & Release State
+# Handoff: Design-Baseline Compliance & Startup Fixes
 
-_Date: 2026-11-26_
+_Date: 2026-11-27 · Branch: `main` · HEAD: `e1db207` · Working tree: clean (only untracked `.token-optimizer/`)_
 
-## 1. Current Verified State
+## 1. Goal & Phase
+
+Close the findings from the read-only Windows design audit against the global
+`C:\Users\Admin\.config\opencode\DESIGN.md` (no local `DESIGN.md`; sections 0, 1, 3, 5).
+The first implementation phase is finished and pushed: contrast tokens, typography,
+keyboard focus for main controls, settings hardening, DPI clamping, startup/pipe fixes,
+and the hex-field Enter crash fix.
+
+## 2. Verified State
+
 - `cargo clippy --all-targets -- -D warnings`: **0 warnings**.
-- `cargo test`: **126 lib tests + 5 `leanget-host` tests passed, 0 failed**.
-- `node --check`: `extension/background.js`, `extension/content.js`, `extension/popup.js` passed.
-- `cargo build --release` & `.\target\release\leanget.exe --smoke-exit-ms 1200`: updated right after final code changes.
-- Repo docs updated: `README.md`, `LICENSE` (GNU GPL v3.0 verbatim), `PRIVACY.md`, `THIRD_PARTY_NOTICES.md` (617 Cargo.lock packages), `INDEX.md`, `AGENTS.md`, `HANDOFF.md`.
+- `cargo test`: **150 lib tests + 6 `leanget-host` tests passed, 0 failed**.
+- `cargo build --release` and `--smoke-exit-ms 1500`: **exit 0, stderr empty**.
+- Visual evidence (real window, Dark, 125 %): main list, Settings, Tab focus ring,
+  Enter activation, Esc speed-menu close, `#FF0000` + Enter applies without a crash.
+- Startup: stale IPC discovery file reclaimed in **429–474 ms** (was **3047 ms**);
+  opening the window from Tray (ShowMain) takes ~363 ms.
+- Release artifact: `C:\Users\Admin\Downloads\LeanGet-v0.1.0-win64.exe`
+  (8.99 MB, SHA-256 `E3B09F665FD9F2C43C0DA7505A0F841DED23FD227A76C76BE7A94DA0F7B64B94`).
+  Unsigned → SmartScreen may warn.
 
-## 2. Implemented Across All 5 Pillars
-1. **Windows 11 HUD & Completion Hooks**
-   - `MiniView` magnetic screen-edge snap (`18 px`, `snap_rect_to_work_area_edges` in `src/io/win32_window.rs`).
-   - Optional idle Dynamic Pill auto-collapse (`mini_auto_collapse`, `168×34` px after 5 s idle) with automatic restore on hover, intake pulse, or active download.
-   - `MiniView` `.url` drag-and-drop zone (`on_drop::<ExternalPaths>` using shared `ui::extract_urls_from_external_paths`).
-   - Windows 11 DWM backdrop options (`MiniBackdrop::{None, Acrylic, Mica}` via `DWMWA_SYSTEMBACKDROP_TYPE`).
-   - Session-scoped `AfterCompletionAction` (`OpenFolder`, `Sleep`, `Shutdown`) in `MainView` with a 15 s cancelable countdown before calling `sleep_system()` / `shutdown_system()`.
-2. **Chromium Extension 2.0 & Site Automation**
-   - Popup Batch Link Grabber (`extension/popup.html`, `extension/popup.js`, `extension/content.js`, `extension/background.js`) + bounded `IpcCommand::AddBatch` (`src/io/ipc.rs`, `src/main.rs`).
-   - Per-domain `SiteRule`s (`subfolder`, `max_connections`, `show_mini`) in `Config`, `DownloadEngine`, and `SettingsView`.
-   - Failed auth/cookie **Re-auth** action in `MainView` opening the item's referrer/source URL in the browser via `win32_shell::open_url_in_browser` while preserving `.part`/`.meta`, paired with `replace_url_and_cookies`.
-3. **Engine Intelligence & Speed**
-   - Dynamic work-stealing verified with disjoint split test (`claim_or_steal_segment_splits_tail_without_overlap`).
-   - Per-host temporary `429`/`503` concurrency backoff (`host_caps` in `DownloadEngine`).
-   - Night Mode / Download Schedule (`ScheduleConfig` + Win32 `GetLocalTime` check in `schedule_queue` and 30 s monitor tick).
-   - Automatic post-download SHA-256 verification (`expected_sha256` / `sha256_verified`) surfaced in `MainView`.
-4. **Post-Processing & Power-User Extras**
-   - Universal archive extraction (`.zip`, `.tar.gz`, `.tgz`, `.tar`) using `zip`, `flate2`, `tar` with traversal/symlink guards + optional Win32 Recycle Bin cleanup (`recycle_file` via `SHFileOperationW`).
-   - NTFS Mark-of-the-Web (`:Zone.Identifier` ADS via `atomic_fs::write_zone_identifier`) with token redaction.
-   - Inline Duplicate Download Guard (`find_existing_completed` + *Open existing* / *Download again* banner).
-   - Local cumulative stats (`PersistedStats`: completed count, total bytes, peak speed) saved in `state.toml`.
-5. **Distribution, Portable Mode & Opt-In Updates**
-   - Portable Mode (`portable.flag` or `leanget.portable` beside `leanget.exe` -> `<exe_dir>\data\`, badge in Settings).
-   - Opt-in manual **Check for updates** in Settings (`src/core/update.rs`, zero automatic startup traffic).
-   - Release workflow (`.github/workflows/release.yml`) and Inno Setup script (`packaging/leanget.iss`).
+## 3. Settled Decisions
 
-## 3. Manual Desktop Verification Checklist (Interactive Session)
-Automated checks in this session ran in a locked headless Windows session (`GetCursorPos()` returns `(0, 0)`), so desktop visuals & interactive pointer flows should be spot-checked by the user:
-1. Mini-View drag snap at screen edges, `◢` corner resize to expanded detail list, Dynamic Pill auto-collapse/expand, and Acrylic/Mica backdrop look.
-2. Extension Batch Link Grabber in Chrome/Edge (`Grab Links` on a downloads page → filter → send batch).
-3. After-Completion Hook countdown (`After: Folder` / `Sleep` / `Shutdown` + Cancel) and archive extract + Recycle Bin flow.
-4. `portable.flag` next to `leanget.exe` routing config/state into `.\data\`.
+- **No redesign**: existing OLED/Mono identity, two-line card list, and copy are kept.
+- **Custom backgrounds**: text/accent/track/control tokens are re-derived from the actual
+  background (`ensure_contrast_hex`), instead of trusting fixed neutral values.
+- **Control borders**: resting state targets ~2:1 (WCAG label exemption), focus/hover ≥3:1.
+  Strict 3:1 resting borders are still an open decision.
+- **Row density**: two-line cards (~66 px) kept for now; true 28–36 px rows need the
+  single-line redesign decision.
+- **Header**: two-tier intake header (~90 px) kept; documented deviation from 36–44 px.
+- **Screenreader/UIA**: blocked by gpui 0.2.2 (no accessibility layer); needs an
+  explicit upgrade/backlog decision.
+- **Submit callbacks** always run through `Window::defer` to avoid entity re-entrancy.
+- **Tab stops** must be set on the `FocusHandle` (`cx.focus_handle().tab_stop(true)`),
+  not only via the element's `.tab_stop(true)`.
+
+## 4. Active Files
+
+| Area | Path |
+|---|---|
+| Theme tokens, contrast tests | `src/ui/theme.rs` |
+| Main view, focus registry, `uniform_list`, toolbar | `src/ui/main_view.rs` |
+| Settings panel, Back focus, hex alignment | `src/ui/settings_view.rs` |
+| Text input Tab stop + deferred submit | `src/ui/text_input.rs` |
+| Mini view sizing | `src/ui/mini_view.rs` |
+| `tnum` helper | `src/ui/mod.rs` |
+| DPI clamp, 400 ms stale-pipe grace, panic cleanup | `src/main.rs` |
+| Read-only audit report (findings table) | conversation only; no file committed |
+
+## 5. Remaining Work (ordered for tomorrow)
+
+1. **Settings chips into the focus model (P1 remainder).** Presets, Theme, accent swatches,
+   Contrast, Mini Backdrop, toggles, steppers, Close behavior, browser intake, extension
+   buttons, schedule, site rules, updates. Add handles + `track_focus` + visible ring +
+   Enter/Space. `SettingsView` currently exposes only Back and the inputs.
+2. **Right-click context menu on download rows (P2-10).** No GPUI context-menu primitive in
+   0.2.2; build an anchored overlay with Open/Reveal/Copy hash/Pause/Remove and Esc.
+3. **Row density decision (P2-3).** Keep ~66 px cards, or implement 32–36 px single-line
+   rows with an overflow action menu; adjust `uniform_list` accordingly.
+4. **Vector icon set (P3-3).** Replace glyphs (`× ↓ ✓ ✗ ◐ ↗ ▶︎ −`) with 16 px SVGs and add
+   tooltips/accessible names for the MiniView icon-only buttons.
+5. **Screenreader/UIA (P1-4).** Decide: document the gpui 0.2.2 limitation or plan an
+   AccessKit/GPUI upgrade (breaks the pinned stack).
+6. **Visual matrix.** Light theme, 100 / 150 / 200 % DPI, empty/error/hover/pressed states,
+   long German labels; capture screenshots. The current evidence is Dark @125 % only.
+7. **Optional polish.** Toolbar height decision, footer density, hover transition (80 ms).
+8. **Packaging.** Re-run the Inno Setup build if an installer is needed; the extension and
+   `leanget-host.exe` are unchanged.
+
+## 6. Gotchas
+
+- Release build fails with `os error 5` if `leanget.exe` is running; close it first.
+- `target\release\leanget.exe` is the current build; `cargo build --release` is incremental.
+- `uniform_list` requires uniform item height; each row wrapper adds `pb_2` for spacing.
+- Config/state live in `%APPDATA%\LeanGet\` (portable mode: `<exe>\data\`). Test backups
+  from this session are in `%TEMP%\leanget-*.bak2` and may disappear after a reboot.
+- Panic hook now removes this process's IPC discovery file; force-kills are covered by the
+  400 ms stale grace.
+- Previous feature-expansion handoff (126 tests) is preserved in git history (commit `46ff25f`).
+
+## 7. Next Step
+
+Start with **item 1 (Settings chips keyboard)** and verify with the same UI harness used
+today: launch the debug build, Tab through Settings, screenshot the focus ring, and press
+Enter on a preset/theme chip. Then take the context-menu work (item 2).
