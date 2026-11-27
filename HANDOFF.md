@@ -93,8 +93,9 @@ inspection.
 ## 7. Next Step
 
 All prioritized items from the current milestone are implemented, verified, and documented in
-`CHANGELOG.md`, `README.md`, `INDEX.md`, and `HANDOFF.md`. Next optional UI work is row density
-(`P2-3`), SVG vector icons (`P3-3`), and the visual DPI matrix check.
+`CHANGELOG.md`, `README.md`, `INDEX.md`, and `HANDOFF.md`. See **Section 9** below for the
+afternoon implementation plan covering Remote-ZIP UI, UI Polish (`P3-3`/`P2-3`/Visual Matrix),
+and Browser TLS-Fingerprinting.
 
 ## 8. Browser-Extension Onboarding Status
 
@@ -102,5 +103,48 @@ Implemented in `extension/manifest.json` (pinned `"key"` -> `dkkgnfiiopeaacamden
 `src/io/native_host_reg.rs`, `src/config.rs`, `src/main.rs`, and `src/ui/settings_view.rs`.
 Once the Chrome Web Store / Edge / AMO listings are live, flip `STORE_PUBLISHED` to `true` in
 `src/io/native_host_reg.rs` so `offer_extension` enables store-backed prompting via HKCU.
+
+## 9. Afternoon Plan (Items 1, 2, 4)
+
+### A. Remote-ZIP UI Picker (builds on `src/core/remote_zip.rs`)
+1. **Trigger in `MainView` (`src/ui/main_view.rs`):**
+   - Add a `Inspect ZIP` action in the row right-click context menu (for `.zip` URLs or `Queued`/
+     `Paused` items) and/or an inline action when a `.zip` URL is entered in the intake bar.
+2. **Async inspection & modal overlay:**
+   - Call `remote_zip::inspect_remote_zip(&client, &url, &headers)` on the Tokio runtime and
+     store `zip_preview: Option<ZipPreviewState>` (`url`, `entries: Vec<RemoteZipEntry>`,
+     `selected: HashSet<usize>`, `error: Option<String>`) in `MainView`.
+   - Render a scrollable overlay card with per-file checkboxes, uncompressed sizes, Select All /
+     None, and `Esc` / backdrop close.
+3. **Selective extraction (`src/core/engine.rs` + `src/core/remote_zip.rs`):**
+   - Extend `remote_zip.rs` with selective range extraction: read only the chosen entry's Local
+     File Header (`PK\x03\x04`) + compressed bytes via `Range` and decompress (`Stored` /
+     `Deflate`) directly to the sanitized target path (`sanitize_windows_filename`).
+
+### B. UI Polish (`P3-3`, `P2-3`, Visual Matrix)
+1. **16 px SVG Vector Icons (`P3-3`):**
+   - Add crisp monochrome SVGs under `resources/icons/` (or embedded `include_str!`) and replace
+     Unicode glyphs (`× ↓ ✓ ✗ ◐ ↗ ▶︎ −`) in `MainView` and `MiniView`.
+   - Add hover tooltips / accessible labels for MiniView icon-only buttons.
+2. **Row Density Decision (`P2-3`):**
+   - Decide between keeping the current ~66 px two-line cards or adding a compact ~34 px
+     single-line mode (with an overflow `⋯` menu) and update `uniform_list` item height.
+3. **Visual Matrix Check:**
+   - Verify Light (`Soft Paper`, `Daylight Sky`) and Dark (`Graphite Dark`, `OLED Dark`) at
+     100 %, 125 %, 150 %, and 200 % DPI across empty, active, paused, error, hover, and
+     long-label states.
+
+### C. Browser TLS-Fingerprinting (for strict Anti-Bot / CDN hosts)
+1. **Evaluate Rust TLS-emulation crate:**
+   - Prototype replacing or supplementing `reqwest` (`rustls-tls`) with a BoringSSL/Chrome-TLS
+     impersonation client (e.g. `wreq` / `rquest` compatible with Tokio) behind an engine
+     adapter trait, keeping proxy, `If-Range`, and streaming chunk behavior intact.
+2. **Per-Host Profile Selection (`src/config.rs` + `SiteRule`):**
+   - Add an optional `tls_profile` (`Auto`, `Chrome`, `Firefox`, `Edge`, `Raw`) on `SiteRule`
+     (and a global default in `Config`), plus `cf-mitigated` header detection for clearer
+     error reporting when a site presents a JS/Turnstile challenge.
+3. **Verification:**
+   - Add mock/local integration tests ensuring header preservation, `If-Range` resume, and
+     fallback behavior remain green.
 
 
