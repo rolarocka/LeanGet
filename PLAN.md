@@ -1,6 +1,6 @@
 # LeanGet — Detailed Plan after the Section 9 Slice (2026-11-27)
 
-Baseline: `main` @ `c37d101` plus branch `feat/section-9-remote-zip` (this work).
+Baseline: `main` @ `51e6492` (Section 9 slice merged, single-branch workflow).
 Gates at baseline: `cargo clippy --all-targets -- -D warnings` 0 warnings,
 `cargo test` 161 lib + 6 host + 1 integration, `cargo build --release`, smoke exit.
 

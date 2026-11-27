@@ -151,7 +151,8 @@ Once the Chrome Web Store / Edge / AMO listings are live, flip `STORE_PUBLISHED`
 
 Branch `refactor/large-files`, HEAD `bafd579` (`refactor: split engine and settings_view into
 modules`), working tree clean before and after the run. This closes the "Pending for tonight's
-Windows PC run" note from that commit.
+Windows PC run" note from that commit. The branch was fast-forwarded into `main` (`c37d101`) and
+deleted afterwards; `main` is the only branch.
 
 | Check | Result |
 |---|---|
