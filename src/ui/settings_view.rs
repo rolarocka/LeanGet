@@ -704,7 +704,7 @@ impl SettingsView {
             .flex()
             .flex_col()
             .size_full()
-            .bg(theme.bg)
+            .bg(theme.window_bg)
             .text_color(theme.text_primary)
             .key_context("LeanGetSettings")
             .track_focus(&self.focus_handle)

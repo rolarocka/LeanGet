@@ -6,7 +6,7 @@ use windows::Win32::Foundation::ERROR_SUCCESS;
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
 use windows::core::w;
 
-use crate::config::{AccentColor, Config, ContrastMode, ThemeMode, parse_hex_rgb};
+use crate::config::{AccentColor, Config, ContrastMode, MiniBackdrop, ThemeMode, parse_hex_rgb};
 use crate::ui::TtlCache;
 
 /// Neutral surface family. `Graphite` uses tonal dark steps; `Oled` keeps a pure black base.
@@ -36,6 +36,8 @@ pub mod metrics {
 pub struct ThemeTokens {
     pub is_dark: bool,
     pub bg: Hsla,
+    /// Root fill of the main window; `bg` with reduced alpha when a backdrop material is active.
+    pub window_bg: Hsla,
     pub surface: Hsla,
     pub surface_alt: Hsla,
     pub surface_hover: Hsla,
@@ -208,13 +210,21 @@ fn ensure_contrast_hex(mut fg: u32, bgs: &[u32], min: f64, toward_white: bool) -
 impl ThemeTokens {
     /// Resolves all theme tokens from `Config`, including optional custom `#RRGGBB` overrides.
     pub fn from_config(cfg: &Config) -> Self {
-        Self::resolve_with_custom(
+        let windows_hex = cfg
+            .use_windows_accent
+            .then(windows_accent)
+            .flatten()
+            .map(|rgb| format!("#{rgb:06x}"));
+        let accent_hex = windows_hex.as_deref().or(cfg.custom_accent_hex.as_deref());
+        let mut t = Self::resolve_with_custom(
             cfg.theme,
             cfg.accent,
             cfg.contrast,
-            cfg.custom_accent_hex.as_deref(),
+            accent_hex,
             cfg.custom_bg_hex.as_deref(),
-        )
+        );
+        t.window_bg = t.bg.opacity(backdrop_alpha(cfg.main_backdrop));
+        t
     }
 
     /// Resolves the tokens for the configured mode. `System` follows Windows (cached registry read).
@@ -274,8 +284,6 @@ impl ThemeTokens {
             None => accent_hexes(accent, is_dark),
         };
         let n = neutrals(is_dark, contrast);
-        let selection: Hsla = rgb(accent_hex).into();
-        let selection_bg = selection.opacity(if is_dark { 0.25 } else { 0.20 });
 
         let (bg_hex, surface_hex, surface_alt_hex, surface_hover_hex) = match custom_bg {
             Some(bg) => (
@@ -298,6 +306,17 @@ impl ThemeTokens {
 
         // Custom backgrounds bypass the fixed neutral table, so re-derive the tokens whose
         // contrast would otherwise silently drop below the baseline (e.g. #151515).
+        // Custom and Windows accents are arbitrary; lift them to the 3:1 UI-contrast floor the
+        // built-in families already meet (e.g. a dark Windows blue on a graphite base).
+        let (accent_hex, hover_hex) = if custom_accent.is_some() {
+            let lifted = ensure_contrast_hex(accent_hex, &[bg_hex], 3.0, is_dark);
+            (lifted, shift_hex(lifted, true, 0.18))
+        } else {
+            (accent_hex, hover_hex)
+        };
+        let selection: Hsla = rgb(accent_hex).into();
+        let selection_bg = selection.opacity(if is_dark { 0.25 } else { 0.20 });
+
         let canvas = [bg_hex, surface_hex, surface_alt_hex];
         let text_primary_hex = ensure_contrast_hex(n.text_primary, &canvas, 4.5, is_dark);
         let text_muted_hex = ensure_contrast_hex(n.text_muted, &canvas, 4.5, is_dark);
@@ -314,6 +333,7 @@ impl ThemeTokens {
         Self {
             is_dark,
             bg: rgb(bg_hex).into(),
+            window_bg: rgb(bg_hex).into(),
             surface: rgb(surface_hex).into(),
             surface_alt: rgb(surface_alt_hex).into(),
             surface_hover: rgb(surface_hover_hex).into(),
@@ -344,6 +364,26 @@ const SYSTEM_DARK_MODE_TTL: Duration = Duration::from_secs(1);
 
 static SYSTEM_DARK_MODE_CACHE: Mutex<TtlCache<bool>> =
     Mutex::new(TtlCache::new(SYSTEM_DARK_MODE_TTL));
+
+static WINDOWS_ACCENT_CACHE: Mutex<TtlCache<Option<u32>>> =
+    Mutex::new(TtlCache::new(SYSTEM_DARK_MODE_TTL));
+
+/// Windows accent colour as `0xRRGGBB` (cached like the dark-mode flag).
+fn windows_accent() -> Option<u32> {
+    let mut cache = WINDOWS_ACCENT_CACHE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    cache.get_or_refresh(Instant::now(), crate::io::win32_window::read_windows_accent_rgb)
+}
+
+/// Background alpha for the main window: lets a DWM Mica/Acrylic backdrop show through.
+pub fn backdrop_alpha(backdrop: MiniBackdrop) -> f32 {
+    match backdrop {
+        MiniBackdrop::None => 1.0,
+        MiniBackdrop::Mica => 0.80,
+        MiniBackdrop::Acrylic => 0.65,
+    }
+}
 
 /// Returns `true` when Windows Dark Mode is active (cached for [`SYSTEM_DARK_MODE_TTL`]).
 pub fn detect_system_dark_mode() -> bool {
@@ -585,6 +625,28 @@ mod tests {
                     ratio(t.control_border, t.surface_alt)
                 );
             }
+        }
+    }
+
+    #[test]
+    fn dwm_accent_dword_is_read_as_abgr() {
+        // Windows default blue 0x0078D4 is stored as 0xFFD47800.
+        assert_eq!(crate::io::win32_window::dwm_accent_abgr_to_rgb(0xFFD4_7800), 0x0078d4);
+        assert_eq!(crate::io::win32_window::dwm_accent_abgr_to_rgb(0x0000_00FF), 0xff0000);
+    }
+
+    #[test]
+    fn dark_custom_accent_is_lifted_to_ui_contrast_on_dark_bases() {
+        for mode in [ThemeMode::Dark, ThemeMode::OledDark] {
+            let t = ThemeTokens::resolve_with_custom(
+                mode,
+                AccentColor::Sky,
+                ContrastMode::Default,
+                Some("#003E92"),
+                None,
+            );
+            assert!(ratio(t.accent, t.bg) >= 3.0, "{mode:?}: {:.2}", ratio(t.accent, t.bg));
+            assert!(ratio(t.on_accent, t.accent) >= 4.5, "{mode:?} on_accent");
         }
     }
 

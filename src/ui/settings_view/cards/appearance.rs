@@ -321,6 +321,86 @@ impl SettingsView {
                 ))
                 .child(appearance_row(
                     theme,
+                    "Windows Accent",
+                    segmented_group(theme).children(
+                        [("Off", false), ("Follow Windows", true)].into_iter().map(
+                            |(label, on)| {
+                                let active = cfg.use_windows_accent == on;
+                                let id = SharedString::from(format!("win-accent-{label}"));
+                                self.focusable_chip(
+                                    id.clone(),
+                                    segment(theme, id, label, active),
+                                    active,
+                                    theme,
+                                    window,
+                                    cx,
+                                    move |this, _, cx| {
+                                        this.shared
+                                            .update_config(|c| c.use_windows_accent = on);
+                                        this.apply_appearance(cx);
+                                    },
+                                )
+                            },
+                        ),
+                    ),
+                ))
+                .child(appearance_row(
+                    theme,
+                    "Window Material",
+                    segmented_group(theme).children(
+                        [
+                            ("Solid", MiniBackdrop::None),
+                            ("Mica", MiniBackdrop::Mica),
+                            ("Acrylic", MiniBackdrop::Acrylic),
+                        ]
+                        .into_iter()
+                        .map(|(label, mat)| {
+                            let active = cfg.main_backdrop == mat;
+                            let id = SharedString::from(format!("main-bd-{label}"));
+                            self.focusable_chip(
+                                id.clone(),
+                                segment(theme, id, label, active),
+                                active,
+                                theme,
+                                window,
+                                cx,
+                                move |this, _, cx| {
+                                    this.shared.update_config(|c| c.main_backdrop = mat);
+                                    this.apply_appearance(cx);
+                                },
+                            )
+                        }),
+                    ),
+                ))
+                .child(appearance_row(
+                    theme,
+                    "Density",
+                    segmented_group(theme).children(
+                        [
+                            ("Comfortable", crate::config::Density::Comfortable),
+                            ("Compact", crate::config::Density::Compact),
+                        ]
+                        .into_iter()
+                        .map(|(label, density)| {
+                            let active = cfg.density == density;
+                            let id = SharedString::from(format!("density-{label}"));
+                            self.focusable_chip(
+                                id.clone(),
+                                segment(theme, id, label, active),
+                                active,
+                                theme,
+                                window,
+                                cx,
+                                move |this, _, cx| {
+                                    this.shared.update_config(|c| c.density = density);
+                                    cx.notify();
+                                },
+                            )
+                        }),
+                    ),
+                ))
+                .child(appearance_row(
+                    theme,
                     "Mini Backdrop",
                     segmented_group(theme).children(
                         [

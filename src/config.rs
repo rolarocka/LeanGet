@@ -86,6 +86,15 @@ pub enum MiniBackdrop {
     Mica,
 }
 
+/// Row spacing of the download list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum Density {
+    #[default]
+    Comfortable,
+    Compact,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum AfterCompletionAction {
     #[default]
@@ -212,6 +221,12 @@ pub struct Config {
     pub write_zone_identifier: bool,
     /// Windows 11 backdrop material for Mini-View (`none`, `acrylic`, `mica`).
     pub mini_backdrop: MiniBackdrop,
+    /// Windows 11 backdrop material for the main window (`none`, `acrylic`, `mica`).
+    pub main_backdrop: MiniBackdrop,
+    /// Follow the Windows accent colour instead of `accent` / `custom_accent_hex`.
+    pub use_windows_accent: bool,
+    /// Download list row spacing.
+    pub density: Density,
     /// Collapse Mini-View to a compact Dynamic Pill when idle.
     pub mini_auto_collapse: bool,
     /// Domain automation rules overriding subfolder, concurrency, or HUD focus.
@@ -252,6 +267,9 @@ impl Default for Config {
             recycle_archive_after_extract: false,
             write_zone_identifier: true,
             mini_backdrop: MiniBackdrop::None,
+            main_backdrop: MiniBackdrop::None,
+            use_windows_accent: false,
+            density: Density::Comfortable,
             mini_auto_collapse: false,
             site_rules: Vec::new(),
             schedule: ScheduleConfig::default(),
@@ -737,6 +755,37 @@ mod tests {
         assert_eq!(loaded.items[0].eta_secs, None);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn window_style_fields_round_trip_and_default_when_missing() {
+        let dir = fresh_dir("cfg_window_style_rt");
+        let path = dir.join("config.toml");
+        let cfg = Config {
+            download_dir: dir.clone(),
+            theme: ThemeMode::Dark,
+            main_backdrop: MiniBackdrop::Mica,
+            use_windows_accent: true,
+            density: Density::Compact,
+            ..Config::default()
+        };
+        cfg.save_to(&path).expect("save config");
+        let text = fs::read_to_string(&path).expect("read config");
+        assert!(text.contains("theme = \"dark\""), "{text}");
+        assert!(text.contains("density = \"compact\""), "{text}");
+        let loaded = Config::load_from(&path);
+        assert_eq!(loaded.theme, ThemeMode::Dark);
+        assert_eq!(loaded.main_backdrop, MiniBackdrop::Mica);
+        assert!(loaded.use_windows_accent);
+        assert_eq!(loaded.density, Density::Compact);
+
+        // Configs written before these fields existed load with the defaults.
+        fs::write(&path, "theme = \"oled_dark\"\n").expect("write legacy config");
+        let legacy = Config::load_from(&path);
+        assert_eq!(legacy.theme, ThemeMode::OledDark);
+        assert_eq!(legacy.main_backdrop, MiniBackdrop::None);
+        assert!(!legacy.use_windows_accent);
+        assert_eq!(legacy.density, Density::Comfortable);
     }
 
     #[test]

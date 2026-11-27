@@ -17,7 +17,9 @@ use crate::core::model::{
 use crate::core::remote_zip::RemoteZipEntry;
 use crate::io::win32_shell;
 use crate::io::win32_window::{
-    TaskbarProgress, TaskbarProgressState, flash_taskbar_icon, is_window_minimized,
+    TaskbarProgress, TaskbarProgressState, apply_mini_backdrop, extend_frame_into_client_area,
+    flash_taskbar_icon,
+    is_window_minimized, set_immersive_dark_mode,
 };
 use crate::ui::settings_view::{SettingsBack, SettingsView};
 use crate::ui::text_input::TextInput;
@@ -223,6 +225,10 @@ pub struct MainView {
     taskbar: Option<TaskbarProgress>,
     /// Tokens used for the previous frame; child inputs are re-themed when they change.
     last_theme: ThemeTokens,
+    /// Backdrop material and dark-frame flag last pushed to DWM for this window.
+    applied_frame: Option<(crate::config::MiniBackdrop, bool)>,
+    /// Download list row spacing, refreshed from config each render.
+    density: crate::config::Density,
     seen_ids: HashSet<DownloadId>,
     hash_states: HashMap<DownloadId, HashVerifyState>,
     speed_history: VecDeque<u64>,
@@ -490,6 +496,8 @@ impl MainView {
             status_error: None,
             taskbar,
             last_theme: theme,
+            applied_frame: None,
+            density: crate::config::Density::default(),
             seen_ids,
             hash_states: HashMap::new(),
             speed_history: VecDeque::from(vec![0; SPARKLINE_SAMPLES]),
@@ -1178,11 +1186,13 @@ impl MainView {
                 .into_any_element()
         };
 
+        let compact = self.density == crate::config::Density::Compact;
         div()
             .flex()
             .flex_col()
-            .gap_1()
-            .p_2()
+            .gap(px(if compact { 2.0 } else { 4.0 }))
+            .px_2()
+            .py(px(if compact { 4.0 } else { 10.0 }))
             .rounded(metrics::RADIUS_XL)
             .bg(theme.surface)
             .border_1()
@@ -1477,6 +1487,29 @@ impl Render for MainView {
 
         let cfg = self.shared.config_snapshot();
         let theme = ThemeTokens::from_config(&cfg);
+        self.density = cfg.density;
+        let frame = (cfg.main_backdrop, theme.is_dark);
+        if self.applied_frame != Some(frame)
+            && let Some(hwnd) = hwnd_from_window(window)
+        {
+            set_immersive_dark_mode(hwnd, theme.is_dark);
+            // A transparent GPUI surface is only requested while a material is active: with the
+            // default opaque surface DWM has nothing to show through.
+            use crate::config::MiniBackdrop;
+            use gpui::WindowBackgroundAppearance as Bg;
+            // Acrylic uses GPUI's blur-behind accent. Mica is a DWM system backdrop, which only
+            // shows through client pixels once the frame is extended over the client area.
+            window.set_background_appearance(match cfg.main_backdrop {
+                MiniBackdrop::None | MiniBackdrop::Mica => Bg::Opaque,
+                MiniBackdrop::Acrylic => Bg::Blurred,
+            });
+            extend_frame_into_client_area(hwnd, cfg.main_backdrop == MiniBackdrop::Mica);
+            apply_mini_backdrop(
+                hwnd,
+                if cfg.main_backdrop == MiniBackdrop::Mica { MiniBackdrop::Mica } else { MiniBackdrop::None },
+            );
+            self.applied_frame = Some(frame);
+        }
         if self.last_theme != theme {
             self.last_theme = theme;
             self.url_input.update(cx, |i, cx| i.set_theme(theme, cx));
@@ -1629,7 +1662,7 @@ impl Render for MainView {
             .flex()
             .flex_col()
             .size_full()
-            .bg(theme.bg)
+            .bg(theme.window_bg)
             .text_color(theme.text_primary)
             .key_context("LeanGetMain")
             .track_focus(&self.focus_handle)

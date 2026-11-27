@@ -250,6 +250,75 @@ pub fn apply_mini_backdrop(hwnd_raw: isize, backdrop: MiniBackdrop) {
     }
 }
 
+/// Tells DWM whether the window frame (title bar, Mica tint) should render dark.
+pub fn set_immersive_dark_mode(hwnd_raw: isize, dark: bool) {
+    if hwnd_raw == 0 {
+        return;
+    }
+    let hwnd = HWND(hwnd_raw as *mut _);
+    let value = windows::core::BOOL::from(dark);
+    // SAFETY: `hwnd` is a valid top-level window handle and `value` is a stack `BOOL`.
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            windows::Win32::Graphics::Dwm::DWMWA_USE_IMMERSIVE_DARK_MODE,
+            (&raw const value).cast(),
+            size_of::<windows::core::BOOL>() as u32,
+        );
+    }
+}
+
+/// Extends the DWM frame over the whole client area (`true`) so a system backdrop can render
+/// behind transparent client pixels, or restores the default frame (`false`).
+pub fn extend_frame_into_client_area(hwnd_raw: isize, extend: bool) {
+    if hwnd_raw == 0 {
+        return;
+    }
+    let hwnd = HWND(hwnd_raw as *mut _);
+    let m = if extend { -1 } else { 0 };
+    let margins = windows::Win32::UI::Controls::MARGINS {
+        cxLeftWidth: m,
+        cxRightWidth: m,
+        cyTopHeight: m,
+        cyBottomHeight: m,
+    };
+    // SAFETY: `hwnd` is a valid top-level window handle and `margins` is a stack `MARGINS`.
+    unsafe {
+        let _ = windows::Win32::Graphics::Dwm::DwmExtendFrameIntoClientArea(hwnd, &margins);
+    }
+}
+
+/// Converts the DWM `AccentColor` registry DWORD (`0xAABBGGRR`) to `0xRRGGBB`.
+pub fn dwm_accent_abgr_to_rgb(abgr: u32) -> u32 {
+    let r = abgr & 0xff;
+    let g = (abgr >> 8) & 0xff;
+    let b = (abgr >> 16) & 0xff;
+    (r << 16) | (g << 8) | b
+}
+
+/// Reads the user's Windows accent colour as `0xRRGGBB`; `None` if the value is missing.
+pub fn read_windows_accent_rgb() -> Option<u32> {
+    use windows::Win32::Foundation::ERROR_SUCCESS;
+    use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
+    use windows::core::w;
+
+    let mut value: u32 = 0;
+    let mut size_bytes: u32 = size_of::<u32>() as u32;
+    // SAFETY: `value` and `size_bytes` are valid stack locals sized for `REG_DWORD`.
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!(r"Software\Microsoft\Windows\DWM"),
+            w!("AccentColor"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some((&mut value as *mut u32).cast()),
+            Some(&mut size_bytes),
+        )
+    };
+    (status == ERROR_SUCCESS).then(|| dwm_accent_abgr_to_rgb(value))
+}
+
 /// Returns current local wall-clock hour (`0..=23`) using Windows `GetLocalTime`.
 pub fn current_local_hour() -> u8 {
     // SAFETY: `GetLocalTime` returns a populated `SYSTEMTIME` value.
