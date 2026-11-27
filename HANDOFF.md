@@ -88,3 +88,35 @@ and the hex-field Enter crash fix.
 Start with **item 1 (Settings chips keyboard)** and verify with the same UI harness used
 today: launch the debug build, Tab through Settings, screenshot the focus ring, and press
 Enter on a preset/theme chip. Then take the context-menu work (item 2).
+
+## 8. Planned: Browser-extension onboarding
+
+User request (2026-11-27): add a browser-extension section to Settings with per-browser
+buttons. Clicking a button should open the browser and offer to install the LeanGet
+extension without the Chrome Web Store, so the user only has to accept.
+
+Feasibility notes:
+
+- Chrome/Edge on Windows block off-store extension installs; a desktop app cannot inject an
+  extension into an existing browser profile. "Load unpacked" still needs Developer mode and
+  a folder selection.
+- Reliable paths:
+  1. **Guided unpacked install**: buttons open `chrome://extensions` and the extension folder,
+     a three-step wizard, a pinned manifest `"key"` for a stable ID, and automatic native-host
+     registration. Only "Load unpacked" remains manual.
+  2. **Web Store / Edge Add-ons**: true one-click install and updates (account + review).
+  3. **`--load-extension`**: launch a dedicated LeanGet Chrome profile/shortcut with the
+     extension preloaded. Works, but does not touch the user's normal profile and Chrome shows
+     its command-line-flag warning.
+  4. **Enterprise policy**: managed devices only.
+- Confirm which flow the user saw before promising silent installation.
+
+Planned UI (Settings → "Browser Extension"):
+
+- Chrome / Brave / Edge rows with registration status.
+- Buttons: "Open extensions page", "Open extension folder", "Register native host",
+  "Copy extension ID".
+- Onboarding wizard with a native-messaging success check.
+- Prerequisite: pin the extension ID in `extension/manifest.json` (`key`) and default it in
+  `Config`; register the host automatically on first run.
+
