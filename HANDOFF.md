@@ -95,28 +95,39 @@ User request (2026-11-27): add a browser-extension section to Settings with per-
 buttons. Clicking a button should open the browser and offer to install the LeanGet
 extension without the Chrome Web Store, so the user only has to accept.
 
-Feasibility notes:
+Verified reference pattern (source-reviewed 2026-11-27). A comparable open-source
+download manager does **not** install off-store silently either; it uses three pieces:
 
-- Chrome/Edge on Windows block off-store extension installs; a desktop app cannot inject an
-  extension into an existing browser profile. "Load unpacked" still needs Developer mode and
-  a folder selection.
-- Reliable paths:
-  1. **Guided unpacked install**: buttons open `chrome://extensions` and the extension folder,
-     a three-step wizard, a pinned manifest `"key"` for a stable ID, and automatic native-host
-     registration. Only "Load unpacked" remains manual.
-  2. **Web Store / Edge Add-ons**: true one-click install and updates (account + review).
-  3. **`--load-extension`**: launch a dedicated LeanGet Chrome profile/shortcut with the
-     extension preloaded. Works, but does not touch the user's normal profile and Chrome shows
-     its command-line-flag warning.
-  4. **Enterprise policy**: managed devices only.
-- Confirm which flow the user saw before promising silent installation.
+1. **Pinned extension ID.** `extension/manifest.json` contains a `"key"`; the app hard-codes
+   the derived ID and keeps the key when publishing to the Web Store, so the ID never changes.
+2. **Auto-registered native host.** The app writes the host manifest and the HKCU
+   `NativeMessagingHosts` entry for Chrome/Edge/Brave on **every launch** (self-healing if the
+   app moves). No ID copy/paste for the user.
+3. **Store-gated offer.** `STORE_PUBLISHED: bool` is `false` until the Web Store listing is
+   live. Once true, `offer_extension` writes
+   `HKCU\Software\<Browser>\Extensions\<id>` with
+   `update_url = https://clients2.google.com/service/update2/crx`. On the next browser start the
+   browser shows its own **"New extension added" → Enable** prompt. That prompt is the
+   "user only accepts" flow; it only works for a Web Store extension. Before publication,
+   the app opens `chrome://extensions` and the bundled extension folder and guides the four
+   unpacked steps. No browser lets an app install an extension silently.
 
-Planned UI (Settings → "Browser Extension"):
+Planned LeanGet port:
 
-- Chrome / Brave / Edge rows with registration status.
-- Buttons: "Open extensions page", "Open extension folder", "Register native host",
-  "Copy extension ID".
-- Onboarding wizard with a native-messaging success check.
-- Prerequisite: pin the extension ID in `extension/manifest.json` (`key`) and default it in
-  `Config`; register the host automatically on first run.
+- Add a `"key"` to `extension/manifest.json`, use the stable ID as `Config`'s default, and
+  register the native host automatically on launch (keep the manual button as repair).
+- Settings → **Browser** section: Chrome / Edge / Brave cards with installed/connected state;
+  buttons "Add the extension", "Open extension folder", "Open extensions page", "Register
+  native host"; last-seen timestamp from a native-messaging ping.
+- **Before the store**: "Add the extension" launches the browser at `chrome://extensions`
+  (via the browser exe, internal pages are not accepted as links) and opens the bundled
+  extension folder; show the four steps.
+- **After publishing** (Chrome Web Store, Edge/Brave share it): flip a `STORE_PUBLISHED`
+  constant and write the external-extension registry key, so the browser offers the
+  extension on next start. Keep the pinned key in the store upload so the ID stays stable.
+- Firefox: direct addons.mozilla.org link once an AMO listing exists.
+- Bundle `extension/` next to `leanget.exe` (portable ZIP/installer already do this) and
+  refresh it on updates.
+- Do not promise silent installation; the browser's own confirmation stays mandatory.
+
 
