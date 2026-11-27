@@ -19,8 +19,7 @@ impl SettingsView {
                 .child(
                     div()
                         .flex()
-                        .gap_2()
-                        .children([
+                        .child(segmented_group(theme).children([
                             ("Close → Tray", CloseBehavior::MinimizeToTray),
                             ("Close → Quit", CloseBehavior::Quit),
                         ]
@@ -31,7 +30,7 @@ impl SettingsView {
                                 SharedString::from(format!("close-{label}"));
                             self.focusable_chip(
                                 id.clone(),
-                                action_chip(theme, id, label, active),
+                                segment(theme, id, label, active),
                                 active,
                                 theme,
                                 window,
@@ -43,7 +42,7 @@ impl SettingsView {
                                     cx.notify();
                                 },
                             )
-                        })),
+                        }))),
                 ),
             )
     }

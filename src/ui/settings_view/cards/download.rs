@@ -55,13 +55,13 @@ impl SettingsView {
         section_card(theme, "Default Speed Limit", "card-speed")
             .anchor_scroll(Some(self.card_anchor("card-speed")))
             .child(
-                div().flex().flex_wrap().gap_2().children(
+                div().flex().child(segmented_group(theme).children(
                     speed_presets.into_iter().map(|(label, bps)| {
                         let active = cfg.global_speed_limit_bps == bps;
                         let id = SharedString::from(format!("spd-{bps}"));
                         self.focusable_chip(
                             id.clone(),
-                            action_chip(theme, id, label, active),
+                            segment(theme, id, label, active),
                             active,
                             theme,
                             window,
@@ -72,7 +72,7 @@ impl SettingsView {
                             },
                         )
                     }),
-                ),
+                )),
             )
     }
 

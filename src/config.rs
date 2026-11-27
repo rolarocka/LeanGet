@@ -21,6 +21,8 @@ pub enum ThemeMode {
     #[default]
     System,
     Light,
+    /// Graphite dark: tonal surfaces instead of pure black.
+    Dark,
     OledDark,
 }
 

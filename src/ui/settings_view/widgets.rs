@@ -1,24 +1,137 @@
 //! Reusable settings-panel building blocks shared by the section cards.
 
 use super::*;
+use crate::ui::theme::metrics;
 
 pub(crate) fn section_card(theme: ThemeTokens, title: &str, id: &'static str) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
+        // Cards live in a scrolling flex column; without this they shrink to
+        // fit the viewport and clip their rows (Appearance, Startup).
+        .flex_shrink_0()
         .flex()
         .flex_col()
-        .gap_2()
-        .p_3()
-        .rounded_lg()
+        .gap_3()
+        .p_4()
+        .rounded(metrics::RADIUS_XL)
         .bg(theme.surface_alt)
         .border_1()
-        .border_color(theme.border)
+        .border_color(theme.hairline)
         .child(
             div()
-                .text_size(px(13.0))
+                .text_size(metrics::TEXT_TITLE)
                 .font_weight(gpui::FontWeight::SEMIBOLD)
                 .text_color(theme.text_primary)
                 .child(title.to_string()),
+        )
+}
+
+/// Track that holds [`segment`]s as one connected control (Fluent-style segmented button).
+pub(crate) fn segmented_group(theme: ThemeTokens) -> gpui::Div {
+    div()
+        .flex()
+        .flex_wrap()
+        .gap(px(2.0))
+        .p(px(3.0))
+        .rounded(metrics::RADIUS_LG)
+        .bg(if theme.is_dark { theme.bg } else { theme.surface_hover })
+}
+
+/// One option inside a [`segmented_group`]. The transparent border is where the keyboard focus
+/// ring is drawn, so it must stay.
+pub(crate) fn segment(
+    theme: ThemeTokens,
+    id: impl Into<gpui::ElementId>,
+    label: &str,
+    active: bool,
+) -> gpui::Stateful<gpui::Div> {
+    let active_bg = if theme.is_dark { theme.surface_hover } else { theme.bg };
+    div()
+        .id(id)
+        .h(px(28.0))
+        .px_3()
+        .flex()
+        .items_center()
+        .rounded(metrics::RADIUS_MD)
+        .border_1()
+        .border_color(gpui::transparent_black())
+        .bg(if active { active_bg } else { gpui::transparent_black() })
+        .text_size(metrics::TEXT_BODY)
+        .text_color(if active { theme.text_primary } else { theme.text_muted })
+        .when(active, |el| el.font_weight(gpui::FontWeight::SEMIBOLD))
+        .cursor_pointer()
+        .hover(move |s| s.bg(active_bg).text_color(theme.text_primary))
+        .child(label.to_string())
+}
+
+/// Preset card with a miniature of the window in that preset's own colours.
+pub(crate) fn preset_tile(
+    theme: ThemeTokens,
+    id: impl Into<gpui::ElementId>,
+    preset: &AppearancePreset,
+    active: bool,
+) -> gpui::Stateful<gpui::Div> {
+    let p = ThemeTokens::resolve_with_custom(
+        preset.theme,
+        preset.accent,
+        preset.contrast,
+        None,
+        preset.custom_bg_hex,
+    );
+    let bar = |width: f32, color: gpui::Hsla| {
+        div().h(px(3.0)).w(gpui::relative(width)).rounded(px(2.0)).bg(color)
+    };
+    div()
+        .id(id)
+        .w(px(124.0))
+        .flex()
+        .flex_col()
+        .gap_1p5()
+        .p(px(5.0))
+        .rounded(metrics::RADIUS_XL)
+        .bg(theme.surface)
+        .border_2()
+        .border_color(if active { theme.accent } else { theme.hairline })
+        .cursor_pointer()
+        .hover(move |s| s.border_color(if active { theme.accent } else { theme.control_border }))
+        .child(
+            div()
+                .h(px(56.0))
+                .flex()
+                .flex_col()
+                .gap_1()
+                .p(px(5.0))
+                .rounded(metrics::RADIUS_LG)
+                .bg(p.bg)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .child(div().size(px(8.0)).rounded(px(2.0)).bg(p.accent))
+                        .child(div().flex_1().h(px(6.0)).rounded(px(3.0)).bg(p.surface_alt)),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .p(px(5.0))
+                        .rounded(metrics::RADIUS_MD)
+                        .bg(p.surface_alt)
+                        .child(bar(0.7, p.accent))
+                        .child(bar(0.45, p.surface_hover))
+                        .child(bar(0.58, p.surface_hover)),
+                ),
+        )
+        .child(
+            div()
+                .px_0p5()
+                .text_size(metrics::TEXT_CAPTION)
+                .text_color(if active { theme.text_primary } else { theme.text_muted })
+                .when(active, |el| el.font_weight(gpui::FontWeight::SEMIBOLD))
+                .child(preset.label),
         )
 }
 
@@ -85,11 +198,11 @@ pub(crate) struct AppearancePreset {
 
 pub(crate) const APPEARANCE_PRESETS: [AppearancePreset; 7] = [
     AppearancePreset {
-        label: "Graphite Dark",
-        theme: ThemeMode::OledDark,
+        label: "Graphite",
+        theme: ThemeMode::Dark,
         accent: AccentColor::Sky,
         contrast: ContrastMode::Default,
-        custom_bg_hex: Some("#16181d"),
+        custom_bg_hex: None,
     },
     AppearancePreset {
         label: "Soft Paper",

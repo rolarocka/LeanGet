@@ -21,7 +21,7 @@ use crate::io::win32_window::{
 };
 use crate::ui::settings_view::{SettingsBack, SettingsView};
 use crate::ui::text_input::TextInput;
-use crate::ui::theme::ThemeTokens;
+use crate::ui::theme::{ThemeTokens, metrics};
 use crate::ui::{
     AppMode, FOCUS_MODE_BPS, SharedAppContext, SpeedDisplay, detect_direct_download_url,
     extract_http_urls, extract_urls_from_external_paths, format_bytes, format_eta, format_speed,
@@ -1183,10 +1183,10 @@ impl MainView {
             .flex_col()
             .gap_1()
             .p_2()
-            .rounded_lg()
+            .rounded(metrics::RADIUS_XL)
             .bg(theme.surface)
             .border_1()
-            .border_color(theme.border)
+            .border_color(theme.hairline)
             .on_mouse_down(
                 gpui::MouseButton::Right,
                 cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
@@ -1647,7 +1647,7 @@ impl Render for MainView {
                     .gap_1p5()
                     .p_3()
                     .border_b_1()
-                    .border_color(theme.border)
+                    .border_color(theme.hairline)
                     .bg(theme.surface_alt)
                     .child(
                         div()
@@ -1664,7 +1664,7 @@ impl Render for MainView {
                                     .h(px(32.0))
                                     .flex()
                                     .items_center()
-                                    .rounded_sm()
+                                    .rounded(metrics::RADIUS_MD)
                                     .bg(theme.primary_bg)
                                     .text_size(px(13.0))
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
@@ -1717,7 +1717,7 @@ impl Render for MainView {
                                                 .id(SharedString::from(format!("flt-{label}")))
                                                 .px_2()
                                                 .py_1()
-                                                .rounded_sm()
+                                                .rounded(metrics::RADIUS_MD)
                                                 .text_size(px(13.0))
                                                 .cursor_pointer()
                                                 .track_focus(&chip_handle)
@@ -1854,7 +1854,7 @@ impl Render for MainView {
                                 .gap_2()
                                 .px_2p5()
                                 .py_1()
-                                .rounded_sm()
+                                .rounded(metrics::RADIUS_MD)
                                 .bg(theme.surface)
                                 .border_1()
                                 .border_color(theme.accent)
@@ -1873,7 +1873,7 @@ impl Render for MainView {
                                 .gap_2()
                                 .px_2p5()
                                 .py_1()
-                                .rounded_sm()
+                                .rounded(metrics::RADIUS_MD)
                                 .bg(theme.surface)
                                 .border_1()
                                 .border_color(theme.warning)
@@ -1944,7 +1944,7 @@ impl Render for MainView {
                                 .gap_2()
                                 .px_2p5()
                                 .py_1()
-                                .rounded_sm()
+                                .rounded(metrics::RADIUS_MD)
                                 .bg(theme.surface)
                                 .border_1()
                                 .border_color(theme.danger)
@@ -1975,10 +1975,10 @@ impl Render for MainView {
                                 .gap_2()
                                 .px_2p5()
                                 .py_1()
-                                .rounded_sm()
+                                .rounded(metrics::RADIUS_MD)
                                 .bg(theme.surface)
                                 .border_1()
-                                .border_color(theme.border)
+                                .border_color(theme.hairline)
                                 .text_size(px(13.0))
                                 .child(
                                     div()
@@ -2002,7 +2002,7 @@ impl Render for MainView {
                                         .flex()
                                         .items_center()
                                         .justify_center()
-                                        .rounded_sm()
+                                        .rounded(metrics::RADIUS_MD)
                                         .text_color(theme.text_muted)
                                         .cursor_pointer()
                                         .hover(|s| s.bg(theme.surface_hover))
@@ -2048,7 +2048,7 @@ impl Render for MainView {
                                     .rounded_lg()
                                     .bg(theme.surface)
                                     .border_1()
-                                    .border_color(theme.border)
+                                    .border_color(theme.hairline)
                                     .child(
                                         div()
                                             .text_sm()
@@ -2092,7 +2092,7 @@ impl Render for MainView {
                         .py_2()
                         .bg(theme.surface_alt)
                         .border_t_1()
-                        .border_color(theme.border)
+                        .border_color(theme.hairline)
                         .children([
                             ("Unlimited", 0u64),
                             ("2 MB/s", 2 * 1024 * 1024),
@@ -2134,7 +2134,7 @@ impl Render for MainView {
                     .px_3()
                     .py_2()
                     .border_t_1()
-                    .border_color(theme.border)
+                    .border_color(theme.hairline)
                     .bg(theme.surface_alt)
                     .text_size(px(13.0))
                     .child(tnum(
@@ -2335,7 +2335,7 @@ impl Render for MainView {
                                     .rounded_md()
                                     .bg(theme.surface_alt)
                                     .border_1()
-                                    .border_color(theme.border)
+                                    .border_color(theme.hairline)
                                     .on_mouse_down(
                                         gpui::MouseButton::Left,
                                         |_, _, cx| cx.stop_propagation(),
@@ -2527,7 +2527,7 @@ impl Render for MainView {
                             .gap_2()
                             .px_2()
                             .py_1()
-                            .rounded_sm()
+                            .rounded(metrics::RADIUS_MD)
                             .when(selectable, |d| {
                                 d.cursor_pointer().hover(|s| s.bg(theme.surface_hover))
                             })
@@ -2587,7 +2587,7 @@ impl Render for MainView {
                                 .rounded_md()
                                 .bg(theme.surface_alt)
                                 .border_1()
-                                .border_color(theme.border)
+                                .border_color(theme.hairline)
                                 .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
                                     cx.stop_propagation()
                                 })
@@ -2599,7 +2599,7 @@ impl Render for MainView {
                                         .px_3()
                                         .py_2()
                                         .border_b_1()
-                                        .border_color(theme.border)
+                                        .border_color(theme.hairline)
                                         .child(
                                             div()
                                                 .flex()
@@ -2682,7 +2682,7 @@ impl Render for MainView {
                                         .px_3()
                                         .py_2()
                                         .border_t_1()
-                                        .border_color(theme.border)
+                                        .border_color(theme.hairline)
                                         .child(
                                             row_button(theme, "zip-select-all", "Select all")
                                                 .on_click(cx.listener(|this, _, _, cx| {
@@ -2748,7 +2748,7 @@ fn context_menu_item(
         .w_full()
         .px_2()
         .py_1p5()
-        .rounded_sm()
+        .rounded(metrics::RADIUS_MD)
         .text_xs()
         .text_color(text_color)
         .cursor_pointer()
@@ -2766,10 +2766,10 @@ fn row_button(
         .id(id)
         .px_2()
         .py_1()
-        .rounded_sm()
+        .rounded(metrics::RADIUS_MD)
         .bg(theme.surface_alt)
         .border_1()
-        .border_color(theme.border)
+        .border_color(theme.hairline)
         .text_size(px(13.0))
         .text_color(theme.text_primary)
         .cursor_pointer()
@@ -2789,10 +2789,10 @@ fn row_icon_button(
         .id(id)
         .px_2()
         .py_1()
-        .rounded_sm()
+        .rounded(metrics::RADIUS_MD)
         .bg(theme.surface_alt)
         .border_1()
-        .border_color(theme.border)
+        .border_color(theme.hairline)
         .cursor_pointer()
         .hover(|s| s.bg(theme.surface_hover))
         .active(|s| s.bg(theme.surface_hover).border_color(theme.accent))

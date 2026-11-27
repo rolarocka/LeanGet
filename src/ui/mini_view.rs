@@ -13,7 +13,7 @@ use crate::io::win32_window::{
     configure_mini_window, get_cursor_pos, get_window_rect, release_capture, set_capture,
     set_window_bounds, set_window_position, snap_to_nearest_monitor_edges,
 };
-use crate::ui::theme::ThemeTokens;
+use crate::ui::theme::{ThemeTokens, metrics};
 use crate::ui::icon;
 use crate::ui::{
     AppMode, SharedAppContext, SpeedDisplay, extract_urls_from_external_paths, format_bytes,
@@ -332,7 +332,7 @@ impl Render for MiniView {
                 .rounded_full()
                 .bg(theme.bg.opacity(bg_alpha))
                 .border_1()
-                .border_color(theme.border)
+                .border_color(theme.hairline)
                 .px_3()
                 .text_size(px(13.0))
                 .text_color(theme.text_primary)
@@ -454,7 +454,7 @@ impl Render for MiniView {
             .overflow_hidden()
             .bg(theme.bg.opacity(bg_alpha))
             .when(has_intake_pulse, |el| el.border_2().border_color(theme.accent))
-            .when(!has_intake_pulse, |el| el.border_1().border_color(theme.border))
+            .when(!has_intake_pulse, |el| el.border_1().border_color(theme.hairline))
             .px_2p5()
             .py_1p5()
             .gap_1()
@@ -934,10 +934,10 @@ fn render_mini_detail_row(
         .gap_0p5()
         .px_1p5()
         .py_1()
-        .rounded_sm()
+        .rounded(metrics::RADIUS_MD)
         .bg(theme.surface.opacity(surface_alpha))
         .border_1()
-        .border_color(theme.border)
+        .border_color(theme.hairline)
         .child(
             div()
                 .flex()
@@ -993,10 +993,10 @@ fn mini_btn_el(
         .flex()
         .items_center()
         .justify_center()
-        .rounded_sm()
+        .rounded(metrics::RADIUS_MD)
         .bg(theme.surface_alt.opacity(surface_alpha))
         .border_1()
-        .border_color(theme.border)
+        .border_color(theme.hairline)
         .text_size(px(13.0))
         .text_color(theme.text_primary)
         .cursor_pointer()

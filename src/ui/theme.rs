@@ -9,6 +9,29 @@ use windows::core::w;
 use crate::config::{AccentColor, Config, ContrastMode, ThemeMode, parse_hex_rgb};
 use crate::ui::TtlCache;
 
+/// Neutral surface family. `Graphite` uses tonal dark steps; `Oled` keeps a pure black base.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Palette {
+    Light,
+    Graphite,
+    Oled,
+}
+
+/// Shared size scale so views stop hard-coding ad-hoc radii and text sizes.
+pub mod metrics {
+    use gpui::{Pixels, px};
+
+    pub const RADIUS_SM: Pixels = px(4.0);
+    pub const RADIUS_MD: Pixels = px(6.0);
+    pub const RADIUS_LG: Pixels = px(8.0);
+    pub const RADIUS_XL: Pixels = px(10.0);
+
+    pub const TEXT_CAPTION: Pixels = px(12.0);
+    pub const TEXT_BODY: Pixels = px(13.0);
+    pub const TEXT_TITLE: Pixels = px(14.0);
+    pub const TEXT_HEADING: Pixels = px(20.0);
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ThemeTokens {
     pub is_dark: bool,
@@ -17,6 +40,8 @@ pub struct ThemeTokens {
     pub surface_alt: Hsla,
     pub surface_hover: Hsla,
     pub border: Hsla,
+    /// Low-contrast separator for same-tone areas (cards, rows); depth comes from surface steps.
+    pub hairline: Hsla,
     pub text_primary: Hsla,
     pub text_muted: Hsla,
     pub accent: Hsla,
@@ -205,17 +230,18 @@ impl ThemeTokens {
         custom_bg_hex: Option<&str>,
     ) -> Self {
         let custom_bg = custom_bg_hex.and_then(parse_hex_rgb);
-        let is_dark = if let Some(bg_hex) = custom_bg {
-            hex_luminance(bg_hex) < 0.18
+        let palette = if let Some(bg_hex) = custom_bg {
+            if hex_luminance(bg_hex) < 0.18 { Palette::Graphite } else { Palette::Light }
         } else {
             match mode {
-                ThemeMode::System => detect_system_dark_mode(),
-                ThemeMode::Light => false,
-                ThemeMode::OledDark => true,
+                ThemeMode::System if detect_system_dark_mode() => Palette::Graphite,
+                ThemeMode::System | ThemeMode::Light => Palette::Light,
+                ThemeMode::Dark => Palette::Graphite,
+                ThemeMode::OledDark => Palette::Oled,
             }
         };
-        Self::resolve_for_with_custom(
-            is_dark,
+        Self::resolve_palette_with_custom(
+            palette,
             accent,
             contrast,
             custom_accent_hex.and_then(parse_hex_rgb),
@@ -224,17 +250,25 @@ impl ThemeTokens {
     }
 
     /// Pure token table for an already-decided brightness.
+    /// `true` maps to the OLED palette, matching [`ThemeMode::OledDark`].
     pub fn resolve_for(is_dark: bool, accent: AccentColor, contrast: ContrastMode) -> Self {
-        Self::resolve_for_with_custom(is_dark, accent, contrast, None, None)
+        let palette = if is_dark { Palette::Oled } else { Palette::Light };
+        Self::resolve_palette(palette, accent, contrast)
     }
 
-    fn resolve_for_with_custom(
-        is_dark: bool,
+    /// Pure token table for an explicit surface palette.
+    pub fn resolve_palette(palette: Palette, accent: AccentColor, contrast: ContrastMode) -> Self {
+        Self::resolve_palette_with_custom(palette, accent, contrast, None, None)
+    }
+
+    fn resolve_palette_with_custom(
+        palette: Palette,
         accent: AccentColor,
         contrast: ContrastMode,
         custom_accent: Option<u32>,
         custom_bg: Option<u32>,
     ) -> Self {
+        let is_dark = palette != Palette::Light;
         let (accent_hex, hover_hex) = match custom_accent {
             Some(hex) => (hex, shift_hex(hex, true, 0.18)),
             None => accent_hexes(accent, is_dark),
@@ -250,8 +284,16 @@ impl ThemeTokens {
                 shift_hex(bg, is_dark, 0.09),
                 shift_hex(bg, is_dark, 0.14),
             ),
-            None if is_dark => (0x000000, 0x0d0d0f, 0x141418, 0x1c1c22),
-            None => (0xffffff, 0xf8fafc, 0xf1f5f9, 0xe2e8f0),
+            None => match palette {
+                Palette::Oled => (0x000000, 0x0d0d0f, 0x141418, 0x1c1c22),
+                Palette::Graphite => (0x0e1014, 0x161920, 0x1e222b, 0x262b36),
+                Palette::Light => (0xffffff, 0xf8fafc, 0xf1f5f9, 0xe2e8f0),
+            },
+        };
+        let hairline: Hsla = if is_dark {
+            gpui::white().opacity(0.07)
+        } else {
+            gpui::black().opacity(0.08)
         };
 
         // Custom backgrounds bypass the fixed neutral table, so re-derive the tokens whose
@@ -276,6 +318,7 @@ impl ThemeTokens {
             surface_alt: rgb(surface_alt_hex).into(),
             surface_hover: rgb(surface_hover_hex).into(),
             border: rgb(n.border).into(),
+            hairline,
             text_primary: rgb(text_primary_hex).into(),
             text_muted: rgb(text_muted_hex).into(),
             accent: rgb(accent_hex).into(),
@@ -541,6 +584,41 @@ mod tests {
                     "control border on alt for {bg}: {:.2}",
                     ratio(t.control_border, t.surface_alt)
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn dark_mode_uses_graphite_and_oled_keeps_pure_black() {
+        let dark = ThemeTokens::resolve(ThemeMode::Dark, AccentColor::Sky, ContrastMode::Default);
+        let oled = ThemeTokens::resolve(ThemeMode::OledDark, AccentColor::Sky, ContrastMode::Default);
+        assert_eq!(
+            dark,
+            ThemeTokens::resolve_palette(Palette::Graphite, AccentColor::Sky, ContrastMode::Default)
+        );
+        assert!(dark.is_dark && oled.is_dark);
+        assert!(luminance(oled.bg) < 1e-9, "OLED base must stay pure black");
+        assert!(luminance(dark.bg) > luminance(oled.bg), "graphite base is lifted off black");
+    }
+
+    #[test]
+    fn graphite_surfaces_step_up_and_stay_readable() {
+        for accent in ACCENTS {
+            for contrast in CONTRASTS {
+                let t = ThemeTokens::resolve_palette(Palette::Graphite, accent, contrast);
+                let label = format!("{accent:?} {contrast:?}");
+                let steps = [t.bg, t.surface, t.surface_alt, t.surface_hover];
+                for pair in steps.windows(2) {
+                    assert!(luminance(pair[1]) > luminance(pair[0]), "tonal order: {label}");
+                }
+                for surface in [t.bg, t.surface, t.surface_alt] {
+                    assert!(ratio(t.text_primary, surface) >= 4.5, "primary: {label}");
+                    assert!(ratio(t.text_muted, surface) >= 4.5, "muted: {label}");
+                    assert!(ratio(t.accent_text, surface) >= 4.5, "accent text: {label}");
+                }
+                assert!(ratio(t.accent, t.bg) >= 3.0, "accent vs bg: {label}");
+                assert!(ratio(t.progress_track, t.surface) >= 1.15, "track: {label}");
+                assert!(ratio(t.control_border, t.surface) >= 2.0, "control border: {label}");
             }
         }
     }

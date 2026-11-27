@@ -16,10 +16,18 @@ impl SettingsView {
                 .flex()
                 .flex_col()
                 .gap_2p5()
-                .child(appearance_row(
-                    theme,
-                    "Presets",
-                    div().flex().flex_wrap().justify_end().gap_1p5().children(
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_size(px(13.0))
+                                .text_color(theme.text_muted)
+                                .child("Presets"),
+                        )
+                        .child(div().flex().flex_wrap().gap_2().children(
                         APPEARANCE_PRESETS.iter().map(|preset| {
                             let active = cfg.theme == preset.theme
                                 && cfg.accent == preset.accent
@@ -37,7 +45,7 @@ impl SettingsView {
                             ));
                             self.focusable_chip(
                                 id.clone(),
-                                action_chip(theme, id, preset.label, active),
+                                preset_tile(theme, id, preset, active),
                                 active,
                                 theme,
                                 window,
@@ -66,16 +74,17 @@ impl SettingsView {
                                 },
                             )
                         }),
-                    ),
-                ))
+                    )),
+                )
                 .child(appearance_row(
                     theme,
                     "Theme",
-                    div().flex().flex_wrap().justify_end().gap_2().children(
+                    segmented_group(theme).children(
                         [
                             ("System", ThemeMode::System),
                             ("Light", ThemeMode::Light),
-                            ("OLED Dark", ThemeMode::OledDark),
+                            ("Dark", ThemeMode::Dark),
+                            ("OLED", ThemeMode::OledDark),
                         ]
                         .into_iter()
                         .map(|(label, mode)| {
@@ -83,7 +92,7 @@ impl SettingsView {
                             let id = SharedString::from(format!("theme-{label}"));
                             self.focusable_chip(
                                 id.clone(),
-                                action_chip(theme, id, label, active),
+                                segment(theme, id, label, active),
                                 active,
                                 theme,
                                 window,
@@ -285,7 +294,7 @@ impl SettingsView {
                 .child(appearance_row(
                     theme,
                     "Contrast",
-                    div().flex().flex_wrap().justify_end().gap_2().children(
+                    segmented_group(theme).children(
                         [
                             ("Default", ContrastMode::Default),
                             ("Strong", ContrastMode::Strong),
@@ -297,7 +306,7 @@ impl SettingsView {
                                 SharedString::from(format!("contrast-{label}"));
                             self.focusable_chip(
                                 id.clone(),
-                                action_chip(theme, id, label, active),
+                                segment(theme, id, label, active),
                                 active,
                                 theme,
                                 window,
@@ -313,7 +322,7 @@ impl SettingsView {
                 .child(appearance_row(
                     theme,
                     "Mini Backdrop",
-                    div().flex().flex_wrap().justify_end().gap_1p5().children(
+                    segmented_group(theme).children(
                         [
                             ("Standard", MiniBackdrop::None),
                             ("Acrylic", MiniBackdrop::Acrylic),
@@ -326,7 +335,7 @@ impl SettingsView {
                                 SharedString::from(format!("mini-bd-{label}"));
                             self.focusable_chip(
                                 id.clone(),
-                                action_chip(theme, id, label, active),
+                                segment(theme, id, label, active),
                                 active,
                                 theme,
                                 window,
