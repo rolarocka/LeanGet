@@ -1,0 +1,1428 @@
+//! Multi-segment ranged transfers, single-stream fallback and segment work-stealing.
+
+use std::fs::{self, File, OpenOptions};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use futures_util::StreamExt;
+use reqwest::header::{
+    ACCEPT_ENCODING, CONTENT_RANGE, COOKIE, IF_RANGE, RANGE, REFERER, USER_AGENT,
+};
+use reqwest::{Response, StatusCode};
+use tokio::sync::watch;
+use tokio::task::JoinSet;
+use url::Url;
+
+use crate::core::engine::*;
+use crate::core::http::*;
+use crate::core::model::{DownloadItem, PartMeta, SegmentState};
+use crate::core::part_file::*;
+
+pub(in crate::core) const WRITE_BUF_BYTES: usize = 256 * 1024; // 256 KiB write coalescing buffer
+
+/// Minimum size of the stolen half when rebalancing an unfinished segment to an idle worker.
+pub(in crate::core) const MIN_SPLIT_HALF_BYTES: u64 = 512 * 1024;
+
+pub(in crate::core) const MAX_DYNAMIC_SEGMENTS: usize = 64;
+
+pub(in crate::core) const MAX_SEGMENT_RETRIES: u32 = 5;
+
+pub(in crate::core) const MAX_COOPERATIVE_RETRIES: u32 = 12;
+
+pub(in crate::core) const MIN_EOF_RETRY_BYTES: u64 = 64 * 1024;
+
+pub(in crate::core) enum TaskAbort {
+    Paused,
+    Removed,
+    Failed(String),
+}
+
+pub(in crate::core) enum RangedOutcome {
+    ServerRestarted(Box<Response>),
+    Abort {
+        abort: TaskAbort,
+        part_synced: bool,
+    },
+}
+
+/// Execution state for one ranged download. Grouped to keep the worker signature readable and
+/// avoid passing the file/cancel/total bundle individually.
+pub(in crate::core) struct RangedContext {
+    pub(in crate::core) max_segments: u8,
+    pub(in crate::core) shared_file: Arc<File>,
+    pub(in crate::core) cancel_rx: watch::Receiver<StopReason>,
+    pub(in crate::core) live_bytes: Arc<AtomicU64>,
+}
+
+pub(in crate::core) enum SegmentErr {
+    Paused,
+    Removed,
+    SiblingRestarted,
+    RestartWithResponse(Box<Response>),
+    Failed(String),
+}
+
+/// Resolves once a pause or removal has been requested (never if the sender is gone).
+pub(in crate::core) async fn stop_requested(rx: &mut watch::Receiver<StopReason>) {
+    let res = rx.wait_for(|r| *r != StopReason::Running).await.map(|_| ());
+    if res.is_err() {
+        std::future::pending::<()>().await;
+    }
+}
+
+pub(in crate::core) fn map_segment_err(err: SegmentErr, stop: StopReason) -> TaskAbort {
+    match err {
+        SegmentErr::Paused => TaskAbort::Paused,
+        SegmentErr::Removed => TaskAbort::Removed,
+        // A user stop that raced the error wins: the meta is resumable either way.
+        SegmentErr::Failed(_) if stop == StopReason::Pause => TaskAbort::Paused,
+        SegmentErr::Failed(_) if stop == StopReason::CancelRemove => TaskAbort::Removed,
+        SegmentErr::Failed(msg) => TaskAbort::Failed(msg),
+        SegmentErr::SiblingRestarted | SegmentErr::RestartWithResponse(_) => {
+            TaskAbort::Failed("unexpected segment restart".to_string())
+        }
+    }
+}
+
+pub(in crate::core) fn build_segments(total_bytes: Option<u64>, supports_ranges: bool, max_segments: u8) -> Vec<SegmentState> {
+    if !supports_ranges {
+        return Vec::new();
+    }
+    let Some(total) = total_bytes else {
+        return Vec::new();
+    };
+    if total == 0 {
+        return Vec::new();
+    }
+
+    let count = (max_segments.clamp(1, 8) as u64).min(total).max(1);
+    let chunk_size = total / count;
+    let mut segments = Vec::with_capacity(count as usize);
+    let mut start = 0u64;
+
+    for idx in 0..count {
+        let end = if idx + 1 == count {
+            total - 1
+        } else {
+            start + chunk_size - 1
+        };
+        segments.push(SegmentState {
+            index: idx as u8,
+            start,
+            end,
+            downloaded: 0,
+        });
+        start = end + 1;
+    }
+
+    segments
+}
+
+pub(in crate::core) struct SegmentBounds {
+    pub(in crate::core) start: u64,
+    pub(in crate::core) pos: u64,
+    /// Inclusive end byte offset.
+    pub(in crate::core) end: u64,
+}
+
+pub(in crate::core) struct ActiveSegment {
+    pub(in crate::core) bounds: Mutex<SegmentBounds>,
+    pub(in crate::core) downloaded: Arc<AtomicU64>,
+    pub(in crate::core) len: Arc<AtomicU64>,
+}
+
+pub(in crate::core) struct HealthyGuard(Arc<AtomicUsize>);
+
+impl HealthyGuard {
+    fn enter(counter: &Arc<AtomicUsize>) -> Self {
+        counter.fetch_add(1, Ordering::AcqRel);
+        Self(Arc::clone(counter))
+    }
+}
+
+impl Drop for HealthyGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+impl ActiveSegment {
+    fn current_range(&self) -> Option<(u64, u64)> {
+        let b = self.bounds.lock().ok()?;
+        (b.pos <= b.end).then_some((b.pos, b.end))
+    }
+
+    fn remaining(&self) -> u64 {
+        self.bounds
+            .lock()
+            .map(|b| (b.end.saturating_add(1)).saturating_sub(b.pos))
+            .unwrap_or(0)
+    }
+}
+
+pub(in crate::core) struct WorkTable {
+    pub(in crate::core) segments: Vec<Arc<ActiveSegment>>,
+    pub(in crate::core) next_unclaimed: usize,
+}
+
+pub(in crate::core) fn claim_or_steal_segment(
+    table: &Mutex<WorkTable>,
+    counters: Option<&SegmentCounterList>,
+) -> Option<(Arc<ActiveSegment>, u64, u64)> {
+    let mut wt = table.lock().ok()?;
+    while wt.next_unclaimed < wt.segments.len() {
+        let seg = Arc::clone(&wt.segments[wt.next_unclaimed]);
+        wt.next_unclaimed += 1;
+        if let Ok(b) = seg.bounds.lock()
+            && b.pos <= b.end
+        {
+            return Some((Arc::clone(&seg), b.pos, b.end));
+        }
+    }
+
+    if wt.segments.len() >= MAX_DYNAMIC_SEGMENTS {
+        return None;
+    }
+
+    // Rebalance by splitting the back half of whichever active segment has the most bytes left.
+    let mut best_victim: Option<(usize, u64)> = None;
+    for (idx, seg) in wt.segments.iter().enumerate() {
+        let rem = seg.remaining();
+        if rem >= MIN_SPLIT_HALF_BYTES * 2 && best_victim.is_none_or(|(_, r)| rem > r) {
+            best_victim = Some((idx, rem));
+        }
+    }
+    let (victim_idx, _) = best_victim?;
+    let stolen = {
+        let victim = &wt.segments[victim_idx];
+        let mut vb = victim.bounds.lock().ok()?;
+        let rem = (vb.end.saturating_add(1)).saturating_sub(vb.pos);
+        if rem < MIN_SPLIT_HALF_BYTES * 2 {
+            return None;
+        }
+        let mid = vb.pos + rem / 2;
+        let old_end = vb.end;
+        vb.end = mid - 1;
+        let new_victim_len = mid.saturating_sub(vb.start);
+        victim.len.store(new_victim_len, Ordering::Release);
+
+        Arc::new(ActiveSegment {
+            bounds: Mutex::new(SegmentBounds {
+                start: mid,
+                pos: mid,
+                end: old_end,
+            }),
+            downloaded: Arc::new(AtomicU64::new(0)),
+            len: Arc::new(AtomicU64::new(old_end.saturating_sub(mid).saturating_add(1))),
+        })
+    };
+
+    wt.segments.push(Arc::clone(&stolen));
+    wt.next_unclaimed = wt.segments.len();
+    if let Some(seg_list_arc) = counters
+        && let Ok(mut seg_list) = seg_list_arc.lock()
+    {
+        seg_list.push((Arc::clone(&stolen.downloaded), Arc::clone(&stolen.len)));
+    }
+    let b = stolen.bounds.lock().ok()?;
+    Some((Arc::clone(&stolen), b.pos, b.end))
+}
+
+pub(in crate::core) fn flush_segment_buf(
+    file: &File,
+    seg: &ActiveSegment,
+    buf: &mut Vec<u8>,
+    total_live: &AtomicU64,
+) -> Result<bool, SegmentErr> {
+    let mut b = seg
+        .bounds
+        .lock()
+        .map_err(|_| SegmentErr::Failed("segment lock poisoned".to_string()))?;
+    if !buf.is_empty() {
+        let avail = (b.end.saturating_add(1)).saturating_sub(b.pos);
+        let n = buf.len().min(avail as usize);
+        if n > 0 {
+            write_all_at(file, &buf[..n], b.pos)
+                .map_err(|e| SegmentErr::Failed(e.to_string()))?;
+            b.pos = b.pos.saturating_add(n as u64);
+            seg.downloaded
+                .store(b.pos.saturating_sub(b.start), Ordering::Relaxed);
+            total_live.fetch_add(n as u64, Ordering::Relaxed);
+        }
+        buf.clear();
+    }
+    Ok(b.pos > b.end)
+}
+
+impl DownloadEngine {
+    pub(in crate::core) async fn run_ranged_segments(
+        &self,
+        item: &DownloadItem,
+        probe: &ProbeResult,
+        meta: &mut PartMeta,
+        context: RangedContext,
+    ) -> Result<(), RangedOutcome> {
+        let RangedContext {
+            max_segments,
+            shared_file,
+            cancel_rx,
+            live_bytes,
+        } = context;
+        let work_segments: Vec<Arc<ActiveSegment>> = meta
+            .segments
+            .iter()
+            .map(|s| {
+                let len = s.total_len();
+                Arc::new(ActiveSegment {
+                    bounds: Mutex::new(SegmentBounds {
+                        start: s.start,
+                        pos: s.next_offset(),
+                        end: s.end,
+                    }),
+                    downloaded: Arc::new(AtomicU64::new(s.downloaded)),
+                    len: Arc::new(AtomicU64::new(len)),
+                })
+            })
+            .collect();
+
+        let ctrl_counters = self
+            .state
+            .lock()
+            .ok()
+            .and_then(|g| g.active.get(&item.id).map(|c| Arc::clone(&c.segment_counters)));
+
+        if let Some(ref seg_list_arc) = ctrl_counters
+            && let Ok(mut seg_list) = seg_list_arc.lock()
+        {
+            *seg_list = work_segments
+                .iter()
+                .map(|s| (Arc::clone(&s.downloaded), Arc::clone(&s.len)))
+                .collect();
+        }
+
+        let work_table = Arc::new(Mutex::new(WorkTable {
+            segments: work_segments,
+            next_unclaimed: 0,
+        }));
+
+        let (restart_tx, mut restart_rx) = watch::channel(false);
+        let validator = if_range_validator(meta, probe.date.as_deref());
+        let expected_total = meta.total_bytes;
+        let healthy_workers = Arc::new(AtomicUsize::new(0));
+        let allow_retries = self.read_idle_timeout >= Duration::from_secs(5);
+        let worker_count = {
+            // Respect the cap computed by activate_item (site rule / host backoff). Existing
+            // segment metadata may contain more segments; fewer workers simply process them
+            // sequentially, so the server never sees more concurrent connections than allowed.
+            let max_workers = usize::from(max_segments.max(1));
+            let unfinished = meta.segments.iter().filter(|s| !s.is_complete()).count();
+            unfinished.min(max_workers)
+        };
+
+        let mut join_set = JoinSet::new();
+        for _ in 0..worker_count {
+            let client = self.http_client();
+            let redirect_url = probe.final_url.clone();
+            let original_url = item.url.clone();
+            let user_agent = item.user_agent.clone();
+            let referrer = item.referrer.clone();
+            let cookies = item.cookies.clone();
+            let validator = validator.clone();
+            let file = Arc::clone(&shared_file);
+            let throttle = Arc::clone(&self.throttle);
+            let host_caps_ref = Arc::clone(&self.host_caps);
+            let read_idle_timeout = self.read_idle_timeout;
+            let header_timeout = self.header_timeout;
+            let total_live = Arc::clone(&live_bytes);
+            let table = Arc::clone(&work_table);
+            let counters = ctrl_counters.clone();
+            let healthy = Arc::clone(&healthy_workers);
+            let mut seg_cancel = cancel_rx.clone();
+            let mut seg_restart = restart_rx.clone();
+            let restart_signal = restart_tx.clone();
+
+            join_set.spawn(async move {
+                let mut use_original_url = false;
+                loop {
+                    let Some((seg, _, _)) = claim_or_steal_segment(&table, counters.as_ref())
+                    else {
+                        return Ok(());
+                    };
+
+                    let mut own_retries = 0u32;
+                    let mut coop_retries = 0u32;
+                    let mut consecutive_failures = 0u32;
+
+                    while let Some((request_offset, end_offset)) = seg.current_range() {
+                        let active_url = if use_original_url {
+                            &original_url
+                        } else {
+                            &redirect_url
+                        };
+
+                        match *seg_cancel.borrow() {
+                            StopReason::Pause => {
+                                return Err(SegmentErr::Paused);
+                            }
+                            StopReason::CancelRemove => {
+                                return Err(SegmentErr::Removed);
+                            }
+                            StopReason::Running => {}
+                        }
+
+                        let mut req = client.get(active_url);
+                        if let Some(ref ua) = user_agent {
+                            req = req.header(USER_AGENT, ua);
+                        }
+                        // Cookies belong to the original download URL. Referrers are reduced to
+                        // their origin when the redirect target differs, so page tokens do not
+                        // follow the request to another host.
+                        let send_referer = referrer
+                            .as_deref()
+                            .and_then(|value| referer_for_request(value, active_url));
+                        if let Some(ref referer) = send_referer {
+                            req = req.header(REFERER, referer);
+                        }
+                        if same_origin(&original_url, active_url)
+                            && let Some(ref c) = cookies
+                        {
+                            req = req.header(COOKIE, c);
+                        }
+                        req = req
+                            .header(RANGE, format!("bytes={request_offset}-{end_offset}"))
+                            .header(ACCEPT_ENCODING, "identity");
+                        if let Some(ref val) = validator {
+                            req = req.header(IF_RANGE, val);
+                        }
+
+                        enum AttemptFailure {
+                            Fatal(SegmentErr),
+                            Retry {
+                                msg: String,
+                                delay: Option<Duration>,
+                            },
+                        }
+
+                        let attempt_outcome: Result<(), AttemptFailure> = async {
+                            enum HeaderOutcome {
+                                Stopped(StopReason),
+                                TimedOut,
+                                Response(Result<Response, reqwest::Error>),
+                            }
+
+                            let header_outcome = tokio::select! {
+                                biased;
+                                _ = seg_cancel.changed() => {
+                                    HeaderOutcome::Stopped(*seg_cancel.borrow())
+                                }
+                                result = tokio::time::timeout(header_timeout, req.send()) => {
+                                    match result {
+                                        Ok(response) => HeaderOutcome::Response(response),
+                                        Err(_) => HeaderOutcome::TimedOut,
+                                    }
+                                }
+                            };
+                            let resp = match header_outcome {
+                                HeaderOutcome::Stopped(StopReason::Pause) => {
+                                    return Err(AttemptFailure::Fatal(SegmentErr::Paused));
+                                }
+                                HeaderOutcome::Stopped(StopReason::CancelRemove) => {
+                                    return Err(AttemptFailure::Fatal(SegmentErr::Removed));
+                                }
+                                HeaderOutcome::Stopped(StopReason::Running) => {
+                                    return Err(AttemptFailure::Fatal(SegmentErr::Failed(
+                                        "download stop state changed unexpectedly".to_string(),
+                                    )));
+                                }
+                                HeaderOutcome::TimedOut => {
+                                    return Err(AttemptFailure::Retry {
+                                        msg: format!(
+                                            "request header timeout after {}s",
+                                            header_timeout.as_secs()
+                                        ),
+                                        delay: None,
+                                    });
+                                }
+                                HeaderOutcome::Response(Ok(response)) => response,
+                                HeaderOutcome::Response(Err(err)) => {
+                                    return Err(AttemptFailure::Retry {
+                                        msg: err.to_string(),
+                                        delay: None,
+                                    });
+                                }
+                            };
+
+                            let status = resp.status();
+                            if status == StatusCode::OK {
+                                // Server ignored Range or If-Range failed: restart cleanly from byte 0.
+                                let _ = restart_signal.send(true);
+                                return Err(AttemptFailure::Fatal(
+                                    SegmentErr::RestartWithResponse(Box::new(resp)),
+                                ));
+                            }
+                            if !use_original_url
+                                && redirect_url != original_url
+                                && matches!(
+                                    status,
+                                    StatusCode::UNAUTHORIZED
+                                        | StatusCode::FORBIDDEN
+                                        | StatusCode::NOT_FOUND
+                                        | StatusCode::GONE
+                                )
+                            {
+                                use_original_url = true;
+                                return Err(AttemptFailure::Retry {
+                                    msg: format!("HTTP {status} on redirect target"),
+                                    delay: Some(Duration::from_millis(100)),
+                                });
+                            }
+                            if status != StatusCode::PARTIAL_CONTENT {
+                                if is_retryable_status(status) {
+                                    if matches!(
+                                        status,
+                                        StatusCode::TOO_MANY_REQUESTS
+                                            | StatusCode::SERVICE_UNAVAILABLE
+                                    ) && let Ok(parsed_host) = Url::parse(active_url)
+                                        && let Some(h) = parsed_host.host_str()
+                                    {
+                                        let key = h.trim_start_matches("www.").to_ascii_lowercase();
+                                        if let Ok(mut g) = host_caps_ref.lock() {
+                                            let now = Instant::now();
+                                            g.retain(|_, (_, exp)| *exp > now);
+                                            if g.len() < HOST_CAP_LIMIT {
+                                                g.insert(
+                                                    key,
+                                                    (1, now + Duration::from_secs(HOST_BACKOFF_SECS)),
+                                                );
+                                            }
+                                        }
+                                    }
+                                    return Err(AttemptFailure::Retry {
+                                        msg: format!("HTTP {status}"),
+                                        delay: parse_retry_after(resp.headers()),
+                                    });
+                                }
+                                return Err(AttemptFailure::Fatal(SegmentErr::Failed(format!(
+                                    "HTTP {status}"
+                                ))));
+                            }
+                            // A 206 that starts elsewhere would silently corrupt the file.
+                            if let Some(start) = resp
+                                .headers()
+                                .get(CONTENT_RANGE)
+                                .and_then(|v| v.to_str().ok())
+                                .and_then(parse_content_range_start)
+                                && start != request_offset
+                            {
+                                return Err(AttemptFailure::Fatal(SegmentErr::Failed(format!(
+                                    "server returned bytes starting at {start}, expected {request_offset}"
+                                ))));
+                            }
+                            if let (Some(expected), Some(actual)) = (
+                                expected_total,
+                                resp.headers()
+                                    .get(CONTENT_RANGE)
+                                    .and_then(|v| v.to_str().ok())
+                                    .and_then(parse_content_range_total),
+                            ) && expected != actual
+                            {
+                                return Err(AttemptFailure::Fatal(SegmentErr::Failed(format!(
+                                    "server total changed while resuming: expected {expected}, got {actual}"
+                                ))));
+                            }
+
+                            let mut stream = resp.bytes_stream();
+                            let mut write_buf = Vec::with_capacity(WRITE_BUF_BYTES);
+                            let mut seg_done = false;
+                            let mut bytes_this_attempt = 0u64;
+                            let mut healthy_guard: Option<HealthyGuard> = None;
+
+                            loop {
+                                tokio::select! {
+                                    biased;
+                                    _ = seg_cancel.changed() => {
+                                        match *seg_cancel.borrow() {
+                                            StopReason::Pause => {
+                                                flush_segment_buf(&file, &seg, &mut write_buf, &total_live)
+                                                    .map_err(AttemptFailure::Fatal)?;
+                                                return Err(AttemptFailure::Fatal(SegmentErr::Paused));
+                                            }
+                                            StopReason::CancelRemove => {
+                                                return Err(AttemptFailure::Fatal(SegmentErr::Removed));
+                                            }
+                                            StopReason::Running => {}
+                                        }
+                                    }
+                                    _ = seg_restart.changed() => {
+                                        if *seg_restart.borrow() {
+                                            return Err(AttemptFailure::Fatal(
+                                                SegmentErr::SiblingRestarted,
+                                            ));
+                                        }
+                                    }
+                                    chunk_res = tokio::time::timeout(read_idle_timeout, stream.next()) => {
+                                        let chunk_res = match chunk_res {
+                                            Ok(value) => value,
+                                            Err(_) => {
+                                                // Commit the bytes received so far before retrying;
+                                                // otherwise a trickling server makes no progress and
+                                                // the same bytes are downloaded forever.
+                                                flush_segment_buf(&file, &seg, &mut write_buf, &total_live)
+                                                    .map_err(AttemptFailure::Fatal)?;
+                                                return Err(AttemptFailure::Retry {
+                                                    msg: "read idle timeout".to_string(),
+                                                    delay: None,
+                                                });
+                                            }
+                                        };
+                                        let Some(chunk_res) = chunk_res else {
+                                            break;
+                                        };
+                                        let chunk = match chunk_res {
+                                            Ok(c) => c,
+                                            Err(e) => {
+                                                flush_segment_buf(&file, &seg, &mut write_buf, &total_live)
+                                                    .map_err(AttemptFailure::Fatal)?;
+                                                if bytes_this_attempt >= MIN_EOF_RETRY_BYTES {
+                                                    return Err(AttemptFailure::Retry {
+                                                        msg: e.to_string(),
+                                                        delay: None,
+                                                    });
+                                                }
+                                                return Err(AttemptFailure::Fatal(
+                                                    SegmentErr::Failed(e.to_string()),
+                                                ));
+                                            }
+                                        };
+                                        if chunk.is_empty() {
+                                            continue;
+                                        }
+                                        if healthy_guard.is_none() {
+                                            healthy_guard = Some(HealthyGuard::enter(&healthy));
+                                        }
+                                        consecutive_failures = 0;
+
+                                        let _ = throttle
+                                            .acquire_unless(chunk.len(), stop_requested(&mut seg_cancel))
+                                            .await;
+                                        match *seg_cancel.borrow() {
+                                            StopReason::Pause => {
+                                                flush_segment_buf(&file, &seg, &mut write_buf, &total_live)
+                                                    .map_err(AttemptFailure::Fatal)?;
+                                                return Err(AttemptFailure::Fatal(SegmentErr::Paused));
+                                            }
+                                            StopReason::CancelRemove => {
+                                                return Err(AttemptFailure::Fatal(SegmentErr::Removed));
+                                            }
+                                            StopReason::Running => {}
+                                        }
+
+                                        let remaining_in_seg =
+                                            seg.remaining().saturating_sub(write_buf.len() as u64);
+                                        let to_copy = chunk.len().min(remaining_in_seg as usize);
+                                        if to_copy > 0 {
+                                            write_buf.extend_from_slice(&chunk[..to_copy]);
+                                            bytes_this_attempt =
+                                                bytes_this_attempt.saturating_add(to_copy as u64);
+                                        }
+                                        if write_buf.len() >= WRITE_BUF_BYTES
+                                            || (write_buf.len() as u64) >= seg.remaining()
+                                        {
+                                            seg_done = flush_segment_buf(
+                                                &file,
+                                                &seg,
+                                                &mut write_buf,
+                                                &total_live,
+                                            )
+                                            .map_err(AttemptFailure::Fatal)?;
+                                        }
+                                        if seg_done {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+
+                            if !seg_done {
+                                seg_done =
+                                    flush_segment_buf(&file, &seg, &mut write_buf, &total_live)
+                                        .map_err(AttemptFailure::Fatal)?;
+                            }
+                            if !seg_done {
+                                // Only retry mid-transfer drops when real data arrived; short
+                                // truncated responses fail promptly to avoid stalling siblings.
+                                if bytes_this_attempt >= MIN_EOF_RETRY_BYTES {
+                                    return Err(AttemptFailure::Retry {
+                                        msg: "unexpected EOF in segment".to_string(),
+                                        delay: None,
+                                    });
+                                }
+                                return Err(AttemptFailure::Fatal(SegmentErr::Failed(
+                                    "unexpected EOF in segment".to_string(),
+                                )));
+                            }
+                            Ok(())
+                        }
+                        .await;
+
+                        match attempt_outcome {
+                            Ok(()) => break,
+                            Err(AttemptFailure::Fatal(err)) => return Err(err),
+                            Err(AttemptFailure::Retry { msg, delay }) => {
+                                if !allow_retries {
+                                    return Err(SegmentErr::Failed(msg));
+                                }
+                                if healthy.load(Ordering::Acquire) > 0
+                                    && coop_retries < MAX_COOPERATIVE_RETRIES
+                                {
+                                    coop_retries += 1;
+                                } else if own_retries < MAX_SEGMENT_RETRIES {
+                                    own_retries += 1;
+                                } else {
+                                    return Err(SegmentErr::Failed(msg));
+                                }
+                                consecutive_failures += 1;
+                                let wait = delay.unwrap_or_else(|| {
+                                    Duration::from_secs(u64::from(consecutive_failures.min(5)))
+                                });
+                                tokio::select! {
+                                    biased;
+                                    _ = seg_cancel.changed() => {
+                                        match *seg_cancel.borrow() {
+                                            StopReason::Pause => return Err(SegmentErr::Paused),
+                                            StopReason::CancelRemove => return Err(SegmentErr::Removed),
+                                            StopReason::Running => {}
+                                        }
+                                    }
+                                    _ = seg_restart.changed() => {
+                                        if *seg_restart.borrow() {
+                                            return Err(SegmentErr::SiblingRestarted);
+                                        }
+                                    }
+                                    _ = tokio::time::sleep(wait) => {}
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+        }
+
+        // Periodically flush `.leanget.meta` while segments are running (skip immediate t=0 tick).
+        let mut meta_interval = tokio::time::interval(Duration::from_secs(1));
+        meta_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        meta_interval.tick().await;
+        let mut first_error: Option<SegmentErr> = None;
+        let mut restart_resp: Option<Response> = None;
+
+        // WHY: `JoinSet::join_next()` is cancel-safe across `select!` branches (unlike `Vec::remove(0)`).
+        loop {
+            tokio::select! {
+                _ = meta_interval.tick() => {
+                    // WHY: snapshot the counters first, then make those bytes durable, and only
+                    // then persist the meta: it must never claim bytes the disk may not hold.
+                    sync_meta_from_work(&work_table, meta);
+                    if sync_part_file(&shared_file).await {
+                        let _ = save_part_meta(&item.meta_path, meta);
+                    }
+                }
+                _ = restart_rx.changed() => {}
+                res_opt = join_set.join_next() => {
+                    let Some(res) = res_opt else {
+                        break;
+                    };
+                    match res {
+                        Ok(Ok(())) => {}
+                        Ok(Err(SegmentErr::RestartWithResponse(resp))) => {
+                            if restart_resp.is_none() {
+                                restart_resp = Some(*resp);
+                            }
+                        }
+                        Ok(Err(err)) => {
+                            if first_error.is_none() {
+                                if matches!(err, SegmentErr::Failed(_)) {
+                                    // WHY: do not wait on stalled siblings once the download failed.
+                                    let _ = restart_tx.send(true);
+                                }
+                                first_error = Some(err);
+                            }
+                        }
+                        Err(join_err) => {
+                            if first_error.is_none() {
+                                let _ = restart_tx.send(true);
+                                first_error = Some(SegmentErr::Failed(join_err.to_string()));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        sync_meta_from_work(&work_table, meta);
+        let part_synced = sync_part_file(&shared_file).await;
+
+        if let Some(resp) = restart_resp {
+            return Err(RangedOutcome::ServerRestarted(Box::new(resp)));
+        }
+
+        if let Some(err) = first_error {
+            return Err(RangedOutcome::Abort {
+                abort: map_segment_err(err, *cancel_rx.borrow()),
+                part_synced,
+            });
+        }
+
+        if !part_synced {
+            return Err(RangedOutcome::Abort {
+                abort: TaskAbort::Failed(
+                    "failed to flush the downloaded data to disk".to_string(),
+                ),
+                part_synced: false,
+            });
+        }
+
+        Ok(())
+    }
+
+    pub(in crate::core) async fn run_single_stream_from_response(
+        &self,
+        item: &mut DownloadItem,
+        resp: Response,
+        cancel_rx: &watch::Receiver<StopReason>,
+        live_bytes: &Arc<AtomicU64>,
+    ) -> Result<(), TaskAbort> {
+        if let Some(len) = resp.content_length() {
+            item.total_bytes = Some(len);
+            item.supports_ranges = false;
+            self.sync_item_metadata(item);
+        }
+
+        let file = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&item.part_path)
+            .map_err(|e| TaskAbort::Failed(e.to_string()))?;
+
+        let mut offset = 0u64;
+        let mut stream = resp.bytes_stream();
+        let mut cancel_watch = cancel_rx.clone();
+        let mut write_buf = Vec::with_capacity(WRITE_BUF_BYTES);
+
+        let flush_buf = |buf: &mut Vec<u8>, off: &mut u64| -> Result<(), TaskAbort> {
+            if buf.is_empty() {
+                return Ok(());
+            }
+            write_all_at(&file, buf, *off).map_err(|e| TaskAbort::Failed(e.to_string()))?;
+            *off = off.saturating_add(buf.len() as u64);
+            live_bytes.store(*off, Ordering::Relaxed);
+            buf.clear();
+            Ok(())
+        };
+
+        loop {
+            tokio::select! {
+                biased;
+                _ = cancel_watch.changed() => {
+                    match *cancel_watch.borrow() {
+                        StopReason::Pause => {
+                            flush_buf(&mut write_buf, &mut offset)?;
+                            item.downloaded_bytes = offset;
+                            return Err(TaskAbort::Paused);
+                        }
+                        StopReason::CancelRemove => {
+                            drop(file);
+                            let _ = fs::remove_file(&item.part_path);
+                            return Err(TaskAbort::Removed);
+                        }
+                        StopReason::Running => {}
+                    }
+                }
+                chunk_res = tokio::time::timeout(self.read_idle_timeout, stream.next()) => {
+                    let Some(chunk_res) = chunk_res.map_err(|_| {
+                        TaskAbort::Failed("read idle timeout".to_string())
+                    })? else {
+                        break;
+                    };
+                    let chunk = chunk_res.map_err(|e| TaskAbort::Failed(e.to_string()))?;
+                    if chunk.is_empty() {
+                        continue;
+                    }
+                    let _ = self
+                        .throttle
+                        .acquire_unless(chunk.len(), stop_requested(&mut cancel_watch))
+                        .await;
+                    match *cancel_watch.borrow() {
+                        StopReason::Pause => {
+                            flush_buf(&mut write_buf, &mut offset)?;
+                            item.downloaded_bytes = offset;
+                            return Err(TaskAbort::Paused);
+                        }
+                        StopReason::CancelRemove => {
+                            drop(file);
+                            let _ = fs::remove_file(&item.part_path);
+                            return Err(TaskAbort::Removed);
+                        }
+                        StopReason::Running => {}
+                    }
+                    write_buf.extend_from_slice(&chunk);
+                    if write_buf.len() >= WRITE_BUF_BYTES {
+                        flush_buf(&mut write_buf, &mut offset)?;
+                    }
+                }
+            }
+        }
+
+        flush_buf(&mut write_buf, &mut offset)?;
+        item.downloaded_bytes = offset;
+        if let Some(total) = item.total_bytes
+            && offset != total
+        {
+            return Err(TaskAbort::Failed(format!(
+                "incomplete download: received {offset} of {total} bytes"
+            )));
+        }
+        // The final rename does not flush file contents. Sync the data first so a crash right
+        // after completion cannot publish a truncated target (the ranged path does the same).
+        match tokio::task::spawn_blocking(move || file.sync_data()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                return Err(TaskAbort::Failed(format!(
+                    "failed to flush download file: {err}"
+                )));
+            }
+            Err(err) => {
+                return Err(TaskAbort::Failed(format!(
+                    "failed to flush download file: {err}"
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::test_support::*;
+    use std::fs;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+    use crate::config::*;
+    use crate::core::model::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn multi_segment_download_completes_and_cleans_meta() {
+        let dir = std::env::temp_dir().join(format!("leanget_eng_multi_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+
+        let payload: Vec<u8> = (0..180_000usize).map(|i| (i % 251) as u8).collect();
+        let range_requests = Arc::new(AtomicUsize::new(0));
+        let (url, server) = spawn_mock_server(MockServerConfig {
+            body: Arc::new(Mutex::new(payload.clone())),
+            etag: Arc::new(Mutex::new("\"v1\"".to_string())),
+            accept_ranges: true,
+            chunk_delay: Duration::ZERO,
+            range_requests: Arc::clone(&range_requests),
+        })
+        .await;
+
+        let cfg = test_config(&dir);
+        let engine = DownloadEngine::new(
+            tokio::runtime::Handle::current(),
+            &cfg,
+            PersistedState::default(),
+            dir.join("state.toml"),
+        )
+        .expect("engine");
+        let mut rx = engine.subscribe();
+
+        let id = engine
+            .add_download(AddDownloadRequest {
+                url,
+                ..Default::default()
+            })
+            .expect("add");
+
+        let done = wait_for_status(&mut rx, id, |s| matches!(s, DownloadStatus::Completed)).await;
+        assert_eq!(fs::read(&done.target_path).expect("read target"), payload);
+        assert!(!done.part_path.exists());
+        assert!(!done.meta_path.exists());
+        assert!(range_requests.load(Ordering::Relaxed) >= 4);
+
+        server.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn pause_and_resume_with_if_range_match_completes() {
+        let dir = std::env::temp_dir().join(format!("leanget_eng_resume_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+
+        let payload: Vec<u8> = (0..160_000usize).map(|i| ((i * 7) % 256) as u8).collect();
+        let (url, server) = spawn_mock_server(MockServerConfig {
+            body: Arc::new(Mutex::new(payload.clone())),
+            etag: Arc::new(Mutex::new("\"v1\"".to_string())),
+            accept_ranges: true,
+            chunk_delay: Duration::from_millis(12),
+            range_requests: Arc::new(AtomicUsize::new(0)),
+        })
+        .await;
+
+        let cfg = test_config(&dir);
+        let engine = DownloadEngine::new(
+            tokio::runtime::Handle::current(),
+            &cfg,
+            PersistedState::default(),
+            dir.join("state.toml"),
+        )
+        .expect("engine");
+        let mut rx = engine.subscribe();
+
+        let id = engine
+            .add_download(AddDownloadRequest {
+                url,
+                ..Default::default()
+            })
+            .expect("add");
+
+        wait_for_status(&mut rx, id, |s| matches!(s, DownloadStatus::Downloading)).await;
+        tokio::time::sleep(Duration::from_millis(35)).await;
+        engine.pause(id);
+        let paused = wait_for_status(&mut rx, id, |s| matches!(s, DownloadStatus::Paused)).await;
+        assert!(paused.part_path.exists());
+
+        engine.resume(id);
+        let done = wait_for_status(&mut rx, id, |s| matches!(s, DownloadStatus::Completed)).await;
+        assert_eq!(fs::read(&done.target_path).expect("read target"), payload);
+
+        server.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn if_range_mismatch_restarts_cleanly_from_200_ok() {
+        let dir = std::env::temp_dir().join(format!("leanget_eng_ifrange_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+
+        let old_payload = vec![0xAAu8; 140_000];
+        let new_payload = vec![0x55u8; 90_000];
+        let body_arc = Arc::new(Mutex::new(old_payload));
+        let etag_arc = Arc::new(Mutex::new("\"v1\"".to_string()));
+
+        let (url, server) = spawn_mock_server(MockServerConfig {
+            body: Arc::clone(&body_arc),
+            etag: Arc::clone(&etag_arc),
+            accept_ranges: true,
+            chunk_delay: Duration::from_millis(12),
+            range_requests: Arc::new(AtomicUsize::new(0)),
+        })
+        .await;
+
+        let cfg = test_config(&dir);
+        let engine = DownloadEngine::new(
+            tokio::runtime::Handle::current(),
+            &cfg,
+            PersistedState::default(),
+            dir.join("state.toml"),
+        )
+        .expect("engine");
+        let mut rx = engine.subscribe();
+
+        let id = engine
+            .add_download(AddDownloadRequest {
+                url,
+                ..Default::default()
+            })
+            .expect("add");
+
+        wait_for_status(&mut rx, id, |s| matches!(s, DownloadStatus::Downloading)).await;
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        engine.pause(id);
+        wait_for_status(&mut rx, id, |s| matches!(s, DownloadStatus::Paused)).await;
+
+        // Mutate server payload + ETag while paused -> If-Range must trigger clean 200 OK restart.
+        *body_arc.lock().expect("lock body") = new_payload.clone();
+        *etag_arc.lock().expect("lock etag") = "\"v2\"".to_string();
+
+        engine.resume(id);
+        let done = wait_for_status(&mut rx, id, |s| matches!(s, DownloadStatus::Completed)).await;
+        assert_eq!(fs::read(&done.target_path).expect("read target"), new_payload);
+
+        server.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn single_stream_fallback_when_ranges_unsupported() {
+        let dir = std::env::temp_dir().join(format!("leanget_eng_single_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+
+        let payload = vec![0x3Cu8; 100_000];
+        let (url, server) = spawn_mock_server(MockServerConfig {
+            body: Arc::new(Mutex::new(payload.clone())),
+            etag: Arc::new(Mutex::new("\"s1\"".to_string())),
+            accept_ranges: false,
+            chunk_delay: Duration::ZERO,
+            range_requests: Arc::new(AtomicUsize::new(0)),
+        })
+        .await;
+
+        let cfg = test_config(&dir);
+        let engine = DownloadEngine::new(
+            tokio::runtime::Handle::current(),
+            &cfg,
+            PersistedState::default(),
+            dir.join("state.toml"),
+        )
+        .expect("engine");
+        let mut rx = engine.subscribe();
+
+        let id = engine
+            .add_download(AddDownloadRequest {
+                url,
+                ..Default::default()
+            })
+            .expect("add");
+
+        let done = wait_for_status(&mut rx, id, |s| matches!(s, DownloadStatus::Completed)).await;
+        assert_eq!(fs::read(&done.target_path).expect("read target"), payload);
+        assert!(!done.supports_ranges);
+
+        server.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn pausing_a_single_stream_keeps_received_progress_visible() {
+        let dir = fresh_dir("single_pause");
+        let body = payload(1024 * 1024);
+        let handler: Handler = Arc::new(move |req: &ParsedReq| {
+            if req.method.eq_ignore_ascii_case("HEAD") {
+                // No Accept-Ranges: the engine must take the single-stream path.
+                return vec![Step::Write(head_ok(body.len(), ""))];
+            }
+            let mut steps = vec![Step::Write(head_ok(body.len(), ""))];
+            for chunk in body.chunks(32 * 1024) {
+                steps.push(Step::Write(chunk.to_vec()));
+                steps.push(Step::Sleep(Duration::from_millis(40)));
+            }
+            steps
+        });
+        let (url, _log, server) = spawn_script_server(handler).await;
+        let engine = engine_for(&dir, |_| {});
+        let mut rx = engine.subscribe();
+        let id = add_url(&engine, &url);
+
+        // Wait until bytes are flowing, then pause mid-transfer.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let progressed = rx
+                .borrow()
+                .items
+                .iter()
+                .find(|i| i.id == id)
+                .is_some_and(|i| i.downloaded_bytes > 0 && i.status.is_active());
+            if progressed {
+                break;
+            }
+            assert!(Instant::now() < deadline, "single-stream download never started");
+            let _ = tokio::time::timeout(Duration::from_millis(50), rx.changed()).await;
+        }
+        engine.pause(id);
+        let paused = wait_for_status(&mut rx, id, |s| matches!(s, DownloadStatus::Paused)).await;
+        assert!(
+            paused.downloaded_bytes > 0,
+            "paused single-stream must keep its received bytes, got {}",
+            paused.downloaded_bytes
+        );
+        assert_eq!(
+            paused.downloaded_bytes,
+            fs::metadata(&paused.part_path).expect("part file").len(),
+            "reported progress must match the bytes written to .part"
+        );
+
+        server.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn multi_segment_download_survives_meta_flush_over_1s() {
+        let dir = std::env::temp_dir().join(format!("leanget_eng_slow_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+
+        // 160 KiB across 4 segments (~40 KiB/seg -> 5 chunks of 8 KiB * 250ms = ~1.25s > 1s meta tick).
+        let payload: Vec<u8> = (0..160_000usize).map(|i| ((i * 13) % 251) as u8).collect();
+        let (url, server) = spawn_mock_server(MockServerConfig {
+            body: Arc::new(Mutex::new(payload.clone())),
+            etag: Arc::new(Mutex::new("\"slow1\"".to_string())),
+            accept_ranges: true,
+            chunk_delay: Duration::from_millis(250),
+            range_requests: Arc::new(AtomicUsize::new(0)),
+        })
+        .await;
+
+        let cfg = test_config(&dir);
+        let engine = DownloadEngine::new(
+            tokio::runtime::Handle::current(),
+            &cfg,
+            PersistedState::default(),
+            dir.join("state.toml"),
+        )
+        .expect("engine");
+        let mut rx = engine.subscribe();
+
+        let id = engine
+            .add_download(AddDownloadRequest {
+                url,
+                ..Default::default()
+            })
+            .expect("add");
+
+        let done = wait_for_status(&mut rx, id, |s| matches!(s, DownloadStatus::Completed)).await;
+        assert_eq!(fs::read(&done.target_path).expect("read target"), payload);
+
+        server.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn truncated_segment_eof_fails_instead_of_corrupting() {
+        let dir = std::env::temp_dir().join(format!("leanget_eng_eof_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+        let url = format!("http://{addr}/trunc.bin");
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    if req.starts_with("HEAD") {
+                        let resp = "HTTP/1.1 200 OK\r\nContent-Length: 100000\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n";
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                    } else {
+                        // Claim 25000 bytes in Content-Length, but close after 100 bytes.
+                        let resp = "HTTP/1.1 206 Partial Content\r\nContent-Length: 25000\r\nContent-Range: bytes 0-24999/100000\r\nConnection: close\r\n\r\n";
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                        let _ = stream.write_all(&[0xABu8; 100]).await;
+                    }
+                });
+            }
+        });
+
+        let cfg = test_config(&dir);
+        let engine = DownloadEngine::new(
+            tokio::runtime::Handle::current(),
+            &cfg,
+            PersistedState::default(),
+            dir.join("state.toml"),
+        )
+        .expect("engine");
+        let mut rx = engine.subscribe();
+
+        let id = engine
+            .add_download(AddDownloadRequest {
+                url,
+                ..Default::default()
+            })
+            .expect("add");
+
+        let failed = wait_for_status(&mut rx, id, |s| {
+            matches!(s, DownloadStatus::Failed { .. } | DownloadStatus::Completed)
+        })
+        .await;
+        assert!(matches!(failed.status, DownloadStatus::Failed { .. }));
+
+        server.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // E3a: a stalled body must fail after the read-idle timeout instead of hanging forever.
+    #[tokio::test]
+    async fn stalled_body_fails_after_read_idle_timeout() {
+        let dir = fresh_dir("e3a");
+        let handler: Handler = Arc::new(|req: &ParsedReq| {
+            if req.method.eq_ignore_ascii_case("HEAD") {
+                return vec![Step::Write(head_ok(5000, ""))];
+            }
+            vec![
+                Step::Write(head_ok(5000, "")),
+                Step::Write(vec![1u8; 100]),
+                Step::Hang,
+            ]
+        });
+        let (url, _log, server) = spawn_script_server(handler).await;
+        let cfg = test_config(&dir);
+        let engine = DownloadEngine::new_with_read_timeout(
+            tokio::runtime::Handle::current(),
+            &cfg,
+            PersistedState::default(),
+            dir.join("state.toml"),
+            Duration::from_millis(300),
+        )
+        .expect("engine");
+        let mut rx = engine.subscribe();
+        let id = add_url(&engine, &url);
+        let failed = wait_within(&mut rx, id, is_final, 5).await;
+        assert!(
+            failed.is_some_and(|i| is_failed(&i.status)),
+            "stalled download did not fail within the idle timeout"
+        );
+        server.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // E3b: the first non-pause segment failure must cancel stalled sibling segments.
+    #[tokio::test]
+    async fn segment_failure_cancels_stalled_siblings() {
+        let dir = fresh_dir("e3b");
+        let handler: Handler = Arc::new(|req: &ParsedReq| {
+            if req.method.eq_ignore_ascii_case("HEAD") {
+                return vec![Step::Write(head_ok(100_000, "Accept-Ranges: bytes\r\n"))];
+            }
+            let (s, e) = req.range().unwrap_or((0, 99_999));
+            if s == 0 {
+                // Claims a full segment, delivers 100 bytes and closes: unexpected EOF.
+                vec![
+                    Step::Write(partial_head(0, 24_999, 100_000, "")),
+                    Step::Write(vec![9u8; 100]),
+                ]
+            } else {
+                vec![Step::Write(partial_head(s, e, 100_000, "")), Step::Hang]
+            }
+        });
+        let (url, _log, server) = spawn_script_server(handler).await;
+        let engine = engine_for(&dir, |_| {});
+        let mut rx = engine.subscribe();
+        let id = add_url(&engine, &url);
+        let failed = wait_within(&mut rx, id, is_final, 5).await;
+        assert!(
+            failed.is_some_and(|i| is_failed(&i.status)),
+            "stalled siblings were not cancelled after a segment failure"
+        );
+        server.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // E7: pause must interrupt a throttle wait instead of waiting for the bucket to refill.
+    #[tokio::test]
+    async fn pause_interrupts_throttle_wait() {
+        let dir = fresh_dir("e7");
+        let (url, _log, server) =
+            spawn_script_server(ranged_handler(payload(100_000), "ETag: \"v1\"\r\n")).await;
+        let engine = engine_for(&dir, |c| c.global_speed_limit_bps = 500);
+        let mut rx = engine.subscribe();
+        let id = add_url(&engine, &url);
+        wait_within(&mut rx, id, |s| matches!(s, DownloadStatus::Downloading), 5)
+            .await
+            .expect("downloading");
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        engine.pause(id);
+        let paused = wait_within(&mut rx, id, |s| matches!(s, DownloadStatus::Paused), 3).await;
+        assert!(paused.is_some(), "pause was not honoured while throttled");
+        engine.cancel_remove(id, false);
+        server.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // E8: a body shorter than the advertised total must not complete as a valid file.
+    #[tokio::test]
+    async fn single_stream_length_mismatch_fails() {
+        let dir = fresh_dir("e8b");
+        let (url, _log, server) =
+            spawn_script_server(chunked_get_handler(1000, payload(800))).await;
+        let engine = engine_for(&dir, |_| {});
+        let mut rx = engine.subscribe();
+        let id = add_url(&engine, &url);
+        let done = wait_within(&mut rx, id, is_final, 10).await.expect("final");
+        assert!(is_failed(&done.status), "{:?}", done.status);
+        server.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // E8 control: a chunked body matching the advertised total still completes.
+    #[tokio::test]
+    async fn single_stream_matching_length_completes() {
+        let dir = fresh_dir("e8c");
+        let body = payload(1000);
+        let (url, _log, server) =
+            spawn_script_server(chunked_get_handler(1000, body.clone())).await;
+        let engine = engine_for(&dir, |_| {});
+        let mut rx = engine.subscribe();
+        let id = add_url(&engine, &url);
+        let done = wait_within(&mut rx, id, is_final, 10).await.expect("final");
+        assert!(matches!(done.status, DownloadStatus::Completed), "{:?}", done.status);
+        assert_eq!(fs::read(&done.target_path).expect("read"), body);
+        server.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // E9: a pause requested while a segment error races in must not turn into Failed.
+    #[test]
+    fn pause_racing_segment_error_is_not_failed() {
+        let failed = || SegmentErr::Failed("boom".to_string());
+        assert!(matches!(
+            map_segment_err(failed(), StopReason::Pause),
+            TaskAbort::Paused
+        ));
+        assert!(matches!(
+            map_segment_err(failed(), StopReason::CancelRemove),
+            TaskAbort::Removed
+        ));
+        // Control: a genuine failure stays a failure.
+        assert!(matches!(
+            map_segment_err(failed(), StopReason::Running),
+            TaskAbort::Failed(m) if m == "boom"
+        ));
+        assert!(matches!(
+            map_segment_err(SegmentErr::Paused, StopReason::Running),
+            TaskAbort::Paused
+        ));
+    }
+
+    #[test]
+    fn claim_or_steal_segment_splits_tail_without_overlap() {
+        let seg0 = Arc::new(ActiveSegment {
+            bounds: Mutex::new(SegmentBounds {
+                start: 0,
+                pos: 100,
+                end: (4 * 1024 * 1024) - 1,
+            }),
+            downloaded: Arc::new(AtomicU64::new(100)),
+            len: Arc::new(AtomicU64::new(4 * 1024 * 1024)),
+        });
+        let table = Mutex::new(WorkTable {
+            segments: vec![Arc::clone(&seg0)],
+            next_unclaimed: 1,
+        });
+        let counters: SegmentCounterList = Arc::new(Mutex::new(vec![(
+            Arc::clone(&seg0.downloaded),
+            Arc::clone(&seg0.len),
+        )]));
+
+        let stolen = claim_or_steal_segment(&table, Some(&counters)).expect("steal");
+        let b0 = seg0.bounds.lock().expect("b0");
+        assert_eq!(b0.end + 1, stolen.1, "disjoint boundary");
+        assert_eq!(stolen.2, (4 * 1024 * 1024) - 1);
+        assert_eq!(counters.lock().expect("counters").len(), 2);
+    }
+}

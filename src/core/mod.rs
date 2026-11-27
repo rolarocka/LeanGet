@@ -1,4 +1,11 @@
 pub mod engine;
+pub(crate) mod archive;
+pub(crate) mod http;
+pub(crate) mod part_file;
+pub(crate) mod ranged;
+pub(crate) mod task;
+#[cfg(test)]
+pub(crate) mod test_support;
 pub mod filename;
 pub mod hash;
 pub mod log_redact;
