@@ -1,11 +1,25 @@
+use std::io::Read;
+use std::path::{Path, PathBuf};
+
 use reqwest::header::{CONTENT_RANGE, HeaderMap, RANGE};
+
+use crate::core::archive::safe_archive_target;
+use crate::io::atomic_fs::write_atomic;
 
 /// Maximum tail window fetched to locate EOCD + optional ZIP64 locator/EOCD.
 const TAIL_FETCH_BYTES: u64 = 64 * 1024 + 98;
 /// Upper bound on Central Directory size to protect memory on untrusted archives.
 const MAX_CENTRAL_DIR_BYTES: u64 = 8 * 1024 * 1024;
+/// Upper bound for one selectively extracted entry (compressed or uncompressed). Larger files
+/// should be downloaded as a whole archive instead of being buffered in memory.
+pub const MAX_SELECTIVE_ENTRY_BYTES: u64 = 512 * 1024 * 1024;
 const CD_HEADER_SIG: &[u8; 4] = b"PK\x01\x02";
 const CD_FIXED_LEN: usize = 46;
+const LOCAL_HEADER_SIG: &[u8; 4] = b"PK\x03\x04";
+const LOCAL_HEADER_LEN: usize = 30;
+const METHOD_STORED: u16 = 0;
+const METHOD_DEFLATE: u16 = 8;
+const FLAG_ENCRYPTED: u16 = 0x0001;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RemoteZipEntry {
@@ -13,6 +27,24 @@ pub struct RemoteZipEntry {
     pub compressed_size: u64,
     pub uncompressed_size: u64,
     pub is_dir: bool,
+    /// Central Directory compression method (`0` stored, `8` deflate).
+    pub method: u16,
+    /// Absolute offset of this entry's Local File Header.
+    pub local_header_offset: u64,
+    /// General-purpose bit flags from the Central Directory (bit 0 = encrypted).
+    pub flags: u16,
+}
+
+impl RemoteZipEntry {
+    /// True when LeanGet can decompress this entry inside the selective extractor.
+    pub fn is_selectable(&self) -> bool {
+        !self.is_dir
+            && !self.name.is_empty()
+            && self.flags & FLAG_ENCRYPTED == 0
+            && matches!(self.method, METHOD_STORED | METHOD_DEFLATE)
+            && self.compressed_size <= MAX_SELECTIVE_ENTRY_BYTES
+            && self.uncompressed_size <= MAX_SELECTIVE_ENTRY_BYTES
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -29,6 +61,22 @@ pub enum RemoteZipError {
     CentralDirectoryTooLarge(u64),
     #[error("malformed ZIP central directory header")]
     MalformedCentralDirectory,
+    #[error("unsupported ZIP compression method {0} (only stored/deflate)")]
+    UnsupportedCompression(u16),
+    #[error("ZIP entry '{0}' is encrypted")]
+    EncryptedEntry(String),
+    #[error("malformed ZIP local file header for '{0}'")]
+    MalformedLocalHeader(String),
+    #[error("ZIP entry '{0}' is too large for selective extraction ({1} bytes)")]
+    EntryTooLarge(String, u64),
+    #[error("ZIP entry '{0}' has an unsafe target path")]
+    UnsafeEntryPath(String),
+    #[error("ZIP entry '{0}' size mismatch (expected {1}, got {2})")]
+    EntrySizeMismatch(String, u64, u64),
+    #[error("failed to write {0}: {1}")]
+    Write(PathBuf, String),
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
 }
 
 /// Parses `(central_dir_offset, central_dir_size)` from the tail slice of a ZIP archive.
@@ -96,6 +144,8 @@ pub fn parse_entries_from_central_dir(
             return Err(RemoteZipError::MalformedCentralDirectory);
         }
 
+        let flags = u16::from_le_bytes(cd_bytes[pos + 8..pos + 10].try_into().unwrap());
+        let method = u16::from_le_bytes(cd_bytes[pos + 10..pos + 12].try_into().unwrap());
         let compressed_32 = u32::from_le_bytes(cd_bytes[pos + 20..pos + 24].try_into().unwrap());
         let uncompressed_32 = u32::from_le_bytes(cd_bytes[pos + 24..pos + 28].try_into().unwrap());
         let name_len = u16::from_le_bytes(cd_bytes[pos + 28..pos + 30].try_into().unwrap()) as usize;
@@ -103,6 +153,8 @@ pub fn parse_entries_from_central_dir(
             u16::from_le_bytes(cd_bytes[pos + 30..pos + 32].try_into().unwrap()) as usize;
         let comment_len =
             u16::from_le_bytes(cd_bytes[pos + 32..pos + 34].try_into().unwrap()) as usize;
+        let local_offset_32 =
+            u32::from_le_bytes(cd_bytes[pos + 42..pos + 46].try_into().unwrap());
 
         let name_start = pos + CD_FIXED_LEN;
         let extra_start = name_start + name_len;
@@ -112,9 +164,10 @@ pub fn parse_entries_from_central_dir(
         }
 
         let name = String::from_utf8_lossy(&cd_bytes[name_start..extra_start]).into_owned();
-        let (uncompressed_size, compressed_size) = resolve_zip64_sizes(
+        let (uncompressed_size, compressed_size, local_header_offset) = resolve_zip64_fields(
             uncompressed_32,
             compressed_32,
+            local_offset_32,
             &cd_bytes[extra_start..extra_start + extra_len],
         );
         let is_dir = name.ends_with('/');
@@ -124,6 +177,9 @@ pub fn parse_entries_from_central_dir(
             compressed_size,
             uncompressed_size,
             is_dir,
+            method,
+            local_header_offset,
+            flags,
         });
         pos = next_pos;
     }
@@ -131,11 +187,20 @@ pub fn parse_entries_from_central_dir(
     Ok(entries)
 }
 
-fn resolve_zip64_sizes(uncompressed_32: u32, compressed_32: u32, extra: &[u8]) -> (u64, u64) {
+fn resolve_zip64_fields(
+    uncompressed_32: u32,
+    compressed_32: u32,
+    local_offset_32: u32,
+    extra: &[u8],
+) -> (u64, u64, u64) {
     let mut uncompressed = u64::from(uncompressed_32);
     let mut compressed = u64::from(compressed_32);
-    if uncompressed_32 != u32::MAX && compressed_32 != u32::MAX {
-        return (uncompressed, compressed);
+    let mut local_offset = u64::from(local_offset_32);
+    if uncompressed_32 != u32::MAX
+        && compressed_32 != u32::MAX
+        && local_offset_32 != u32::MAX
+    {
+        return (uncompressed, compressed, local_offset);
     }
 
     let mut idx = 0usize;
@@ -162,12 +227,20 @@ fn resolve_zip64_sizes(uncompressed_32: u32, compressed_32: u32, extra: &[u8]) -
                         .try_into()
                         .unwrap(),
                 );
+                field_off += 8;
+            }
+            if local_offset_32 == u32::MAX && field_off + 8 <= len {
+                local_offset = u64::from_le_bytes(
+                    extra[idx + field_off..idx + field_off + 8]
+                        .try_into()
+                        .unwrap(),
+                );
             }
             break;
         }
         idx += len;
     }
-    (uncompressed, compressed)
+    (uncompressed, compressed, local_offset)
 }
 
 fn parse_content_range_bounds(header: &str) -> Option<(u64, u64, u64)> {
@@ -226,6 +299,173 @@ pub async fn inspect_remote_zip(
     parse_entries_from_central_dir(&cd_bytes)
 }
 
+/// Byte offset of the entry payload relative to the start of its Local File Header.
+pub fn local_payload_offset(
+    local_header: &[u8],
+    entry_name: &str,
+) -> Result<u64, RemoteZipError> {
+    if local_header.len() < LOCAL_HEADER_LEN || &local_header[0..4] != LOCAL_HEADER_SIG {
+        return Err(RemoteZipError::MalformedLocalHeader(
+            entry_name.to_string(),
+        ));
+    }
+    let name_len = u16::from_le_bytes(local_header[26..28].try_into().unwrap()) as u64;
+    let extra_len = u16::from_le_bytes(local_header[28..30].try_into().unwrap()) as u64;
+    Ok(LOCAL_HEADER_LEN as u64 + name_len + extra_len)
+}
+
+/// Decompresses one entry's payload (`stored` or `deflate`) with the advertised size as the cap.
+pub fn decompress_entry(
+    entry: &RemoteZipEntry,
+    compressed: &[u8],
+) -> Result<Vec<u8>, RemoteZipError> {
+    if entry.flags & FLAG_ENCRYPTED != 0 {
+        return Err(RemoteZipError::EncryptedEntry(entry.name.clone()));
+    }
+    if entry.uncompressed_size > MAX_SELECTIVE_ENTRY_BYTES {
+        return Err(RemoteZipError::EntryTooLarge(
+            entry.name.clone(),
+            entry.uncompressed_size,
+        ));
+    }
+
+    let mut out = Vec::with_capacity(usize::try_from(entry.uncompressed_size).unwrap_or(0).min(8 * 1024 * 1024));
+    match entry.method {
+        METHOD_STORED => {
+            if compressed.len() as u64 != entry.compressed_size {
+                return Err(RemoteZipError::EntrySizeMismatch(
+                    entry.name.clone(),
+                    entry.compressed_size,
+                    compressed.len() as u64,
+                ));
+            }
+            out.extend_from_slice(compressed);
+        }
+        METHOD_DEFLATE => {
+            let mut decoder = flate2::read::DeflateDecoder::new(compressed)
+                .take(entry.uncompressed_size.saturating_add(1));
+            decoder.read_to_end(&mut out)?;
+            if out.len() as u64 > entry.uncompressed_size {
+                return Err(RemoteZipError::EntrySizeMismatch(
+                    entry.name.clone(),
+                    entry.uncompressed_size,
+                    out.len() as u64,
+                ));
+            }
+        }
+        other => return Err(RemoteZipError::UnsupportedCompression(other)),
+    }
+
+    if out.len() as u64 != entry.uncompressed_size {
+        return Err(RemoteZipError::EntrySizeMismatch(
+            entry.name.clone(),
+            entry.uncompressed_size,
+            out.len() as u64,
+        ));
+    }
+    Ok(out)
+}
+
+async fn fetch_range(
+    client: &reqwest::Client,
+    url: &str,
+    extra_headers: &HeaderMap,
+    start: u64,
+    end_inclusive: u64,
+) -> Result<Vec<u8>, RemoteZipError> {
+    let resp = client
+        .get(url)
+        .headers(extra_headers.clone())
+        .header(RANGE, format!("bytes={start}-{end_inclusive}"))
+        .send()
+        .await?;
+    let status = resp.status().as_u16();
+    if status != 206 {
+        return Err(RemoteZipError::RangeUnsupported(status));
+    }
+    Ok(resp.bytes().await?.to_vec())
+}
+
+/// Fetches only one entry's compressed payload via two small HTTP Range requests.
+pub async fn fetch_entry_compressed(
+    client: &reqwest::Client,
+    url: &str,
+    extra_headers: &HeaderMap,
+    entry: &RemoteZipEntry,
+) -> Result<Vec<u8>, RemoteZipError> {
+    if entry.flags & FLAG_ENCRYPTED != 0 {
+        return Err(RemoteZipError::EncryptedEntry(entry.name.clone()));
+    }
+    if entry.compressed_size > MAX_SELECTIVE_ENTRY_BYTES {
+        return Err(RemoteZipError::EntryTooLarge(
+            entry.name.clone(),
+            entry.compressed_size,
+        ));
+    }
+    if entry.compressed_size == 0 {
+        return Ok(Vec::new());
+    }
+
+    let header_end = entry
+        .local_header_offset
+        .checked_add(LOCAL_HEADER_LEN as u64 - 1)
+        .ok_or_else(|| RemoteZipError::MalformedLocalHeader(entry.name.clone()))?;
+    let header = fetch_range(
+        client,
+        url,
+        extra_headers,
+        entry.local_header_offset,
+        header_end,
+    )
+    .await?;
+    if header.len() < LOCAL_HEADER_LEN {
+        return Err(RemoteZipError::MalformedLocalHeader(
+            entry.name.clone(),
+        ));
+    }
+    let payload_offset = local_payload_offset(&header, &entry.name)?;
+    let start = entry
+        .local_header_offset
+        .checked_add(payload_offset)
+        .ok_or_else(|| RemoteZipError::MalformedLocalHeader(entry.name.clone()))?;
+    let end = start
+        .checked_add(entry.compressed_size - 1)
+        .ok_or_else(|| RemoteZipError::MalformedLocalHeader(entry.name.clone()))?;
+    fetch_range(client, url, extra_headers, start, end).await
+}
+
+/// Extracts one selected entry into `dest_root`, sanitizing its relative path for Windows.
+pub async fn extract_entry(
+    client: &reqwest::Client,
+    url: &str,
+    extra_headers: &HeaderMap,
+    entry: &RemoteZipEntry,
+    dest_root: &Path,
+) -> Result<PathBuf, RemoteZipError> {
+    let target = safe_archive_target(dest_root, Path::new(&entry.name))
+        .ok_or_else(|| RemoteZipError::UnsafeEntryPath(entry.name.clone()))?;
+    let compressed = fetch_entry_compressed(client, url, extra_headers, entry).await?;
+    let data = decompress_entry(entry, &compressed)?;
+    write_atomic(&target, &data)
+        .map_err(|err| RemoteZipError::Write(target.clone(), err.to_string()))?;
+    Ok(target)
+}
+
+/// Extracts every selected (non-directory) entry and returns the written paths.
+pub async fn extract_entries(
+    client: &reqwest::Client,
+    url: &str,
+    extra_headers: &HeaderMap,
+    entries: &[RemoteZipEntry],
+    dest_root: &Path,
+) -> Result<Vec<PathBuf>, RemoteZipError> {
+    let mut written = Vec::new();
+    for entry in entries.iter().filter(|entry| !entry.is_dir) {
+        written.push(extract_entry(client, url, extra_headers, entry, dest_root).await?);
+    }
+    Ok(written)
+}
+
 #[cfg(test)]
 mod tests {
     use std::io::{Cursor, Write};
@@ -239,35 +479,120 @@ mod tests {
         let mut buf = Cursor::new(Vec::new());
         {
             let mut writer = ZipWriter::new(&mut buf);
-            let opts = SimpleFileOptions::default();
-            writer.add_directory("docs/", opts).unwrap();
-            writer.start_file("docs/readme.txt", opts).unwrap();
+            let stored = SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            let deflated = SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            writer.add_directory("docs/", stored).unwrap();
+            writer.start_file("docs/readme.txt", deflated).unwrap();
             writer.write_all(b"Hello LeanGet Remote ZIP!").unwrap();
-            writer.start_file("bin/tool.bin", opts).unwrap();
+            writer.start_file("bin/tool.bin", stored).unwrap();
             writer.write_all(&vec![0xAB; 4096]).unwrap();
             writer.finish().unwrap();
         }
         buf.into_inner()
     }
 
+    fn sample_entries(archive: &[u8]) -> Vec<RemoteZipEntry> {
+        let total = archive.len() as u64;
+        let tail_start = total.saturating_sub(256);
+        let tail = &archive[tail_start as usize..];
+        let (cd_offset, cd_size) = parse_central_dir_bounds(tail, tail_start).unwrap();
+        let cd_end = (cd_offset + cd_size) as usize;
+        parse_entries_from_central_dir(&archive[cd_offset as usize..cd_end]).unwrap()
+    }
+
+    /// Serves the byte range that `fetch_entry_compressed` would request over HTTP.
+    fn slice(archive: &[u8], start: u64, end_inclusive: u64) -> Vec<u8> {
+        archive[start as usize..=end_inclusive as usize].to_vec()
+    }
+
     #[test]
     fn parses_entries_from_tail_and_central_dir_without_payload() {
         let archive = build_sample_zip();
-        let total = archive.len() as u64;
-        let tail_start = total.saturating_sub(256);
-        let tail = archive[tail_start as usize..].to_vec();
-        let (cd_offset, cd_size) = parse_central_dir_bounds(&tail, tail_start).unwrap();
-        let cd_end = (cd_offset + cd_size) as usize;
-        let cd_bytes = &archive[cd_offset as usize..cd_end];
+        let entries = sample_entries(&archive);
 
-        let entries = parse_entries_from_central_dir(cd_bytes).unwrap();
         assert_eq!(entries.len(), 3);
         assert_eq!(entries[0].name, "docs/");
         assert!(entries[0].is_dir);
         assert_eq!(entries[1].name, "docs/readme.txt");
         assert_eq!(entries[1].uncompressed_size, 25);
+        assert_eq!(entries[1].method, 8);
+        assert!(entries[1].local_header_offset < archive.len() as u64);
         assert_eq!(entries[2].name, "bin/tool.bin");
         assert_eq!(entries[2].uncompressed_size, 4096);
+        assert_eq!(entries[2].method, 0);
+        assert!(entries[2].is_selectable());
+    }
+
+    #[test]
+    fn selective_range_extraction_round_trips_deflated_and_stored_entries() {
+        let archive = build_sample_zip();
+        let entries = sample_entries(&archive);
+
+        let decode = |entry: &RemoteZipEntry| {
+            let header = slice(
+                &archive,
+                entry.local_header_offset,
+                entry.local_header_offset + LOCAL_HEADER_LEN as u64 - 1,
+            );
+            let payload_offset = local_payload_offset(&header, &entry.name).unwrap();
+            let start = entry.local_header_offset + payload_offset;
+            let compressed = slice(
+                &archive,
+                start,
+                start + entry.compressed_size.saturating_sub(1),
+            );
+            decompress_entry(entry, &compressed).unwrap()
+        };
+
+        assert_eq!(decode(&entries[1]), b"Hello LeanGet Remote ZIP!");
+        assert_eq!(decode(&entries[2]), vec![0xABu8; 4096]);
+    }
+
+    #[test]
+    fn rejects_encrypted_unsupported_and_oversized_entries() {
+        let mut entry = sample_entries(&build_sample_zip()).remove(2);
+        entry.flags |= FLAG_ENCRYPTED;
+        assert!(matches!(
+            decompress_entry(&entry, &[]),
+            Err(RemoteZipError::EncryptedEntry(_))
+        ));
+        assert!(!entry.is_selectable());
+
+        entry.flags = 0;
+        entry.method = 12;
+        assert!(matches!(
+            decompress_entry(&entry, &[]),
+            Err(RemoteZipError::UnsupportedCompression(12))
+        ));
+        assert!(!entry.is_selectable());
+
+        entry.method = METHOD_STORED;
+        entry.uncompressed_size = MAX_SELECTIVE_ENTRY_BYTES + 1;
+        assert!(!entry.is_selectable());
+        assert!(matches!(
+            decompress_entry(&entry, &[]),
+            Err(RemoteZipError::EntryTooLarge(_, _))
+        ));
+    }
+
+    #[test]
+    fn size_mismatch_and_bad_local_header_are_rejected() {
+        let entries = sample_entries(&build_sample_zip());
+        let stored = &entries[2];
+
+        let mut lying = stored.clone();
+        lying.uncompressed_size = 1;
+        assert!(matches!(
+            decompress_entry(&lying, &vec![0u8; stored.compressed_size as usize]),
+            Err(RemoteZipError::EntrySizeMismatch(_, _, _))
+        ));
+
+        assert!(matches!(
+            local_payload_offset(b"not a local header", "x"),
+            Err(RemoteZipError::MalformedLocalHeader(_))
+        ));
     }
 
     #[test]

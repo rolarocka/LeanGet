@@ -5,14 +5,16 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     App, ClipboardItem, Context, Entity, ExternalPaths, FocusHandle, Focusable, KeyBinding,
-    SharedString, Window, actions, div, prelude::*, px, uniform_list,
+    ScrollHandle, SharedString, Window, actions, div, prelude::*, px, uniform_list,
 };
 
 use crate::config::{AfterCompletionAction, CloseBehavior};
+use crate::core::filename::sanitize_windows_filename;
 use crate::core::hash::{compute_sha256_hex, extract_sha256_from_text};
 use crate::core::model::{
     AddDownloadRequest, DownloadId, DownloadItem, DownloadStatus, EngineSnapshot,
 };
+use crate::core::remote_zip::RemoteZipEntry;
 use crate::io::win32_shell;
 use crate::io::win32_window::{
     TaskbarProgress, TaskbarProgressState, flash_taskbar_icon, is_window_minimized,
@@ -23,7 +25,7 @@ use crate::ui::theme::ThemeTokens;
 use crate::ui::{
     AppMode, FOCUS_MODE_BPS, SharedAppContext, SpeedDisplay, detect_direct_download_url,
     extract_http_urls, extract_urls_from_external_paths, format_bytes, format_eta, format_speed,
-    hwnd_from_window, is_activation_key, tnum,
+    hwnd_from_window, icon, is_activation_key, tnum,
 };
 
 actions!(leanget_main, [MainPaste, FocusSearch, CloseOverlay, FocusNext, FocusPrev]);
@@ -245,6 +247,54 @@ pub struct MainView {
     focus_handles: HashMap<SharedString, FocusHandle>,
     /// Anchored right-click context menu for a download row.
     context_menu: Option<RowContextMenu>,
+    /// Remote-ZIP picker overlay (inspect a `.zip` URL and extract selected entries).
+    zip_preview: Option<ZipPreviewState>,
+}
+
+struct ZipPreviewState {
+    url: String,
+    display_name: String,
+    entries: Vec<RemoteZipEntry>,
+    selected: HashSet<usize>,
+    loading: bool,
+    extracting: bool,
+    error: Option<String>,
+    result: Option<String>,
+    scroll: ScrollHandle,
+}
+
+impl ZipPreviewState {
+    fn new(url: String, display_name: String) -> Self {
+        Self {
+            url,
+            display_name,
+            entries: Vec::new(),
+            selected: HashSet::new(),
+            loading: true,
+            extracting: false,
+            error: None,
+            result: None,
+            scroll: ScrollHandle::new(),
+        }
+    }
+}
+
+/// True when a URL path ends in `.zip` (query/fragment ignored).
+fn looks_like_zip_url(url: &str) -> bool {
+    let without_fragment = url.split('#').next().unwrap_or(url);
+    let path = without_fragment.split('?').next().unwrap_or(without_fragment);
+    path.to_ascii_lowercase().ends_with(".zip")
+}
+
+/// Selected entries, in archive order, limited to entries the extractor can handle.
+fn selected_zip_entries(state: &ZipPreviewState) -> Vec<RemoteZipEntry> {
+    state
+        .entries
+        .iter()
+        .enumerate()
+        .filter(|(index, entry)| state.selected.contains(index) && entry.is_selectable())
+        .map(|(_, entry)| entry.clone())
+        .collect()
 }
 
 #[derive(Clone)]
@@ -456,6 +506,7 @@ impl MainView {
             power_countdown: None,
             focus_handles: HashMap::new(),
             context_menu: None,
+            zip_preview: None,
         };
         if this.shared.power_countdown().is_some() {
             this.start_power_display(cx);
@@ -747,7 +798,9 @@ impl MainView {
     }
 
     fn on_close_overlay(&mut self, _: &CloseOverlay, _: &mut Window, cx: &mut Context<Self>) {
-        if self.context_menu.is_some() {
+        if self.zip_preview.is_some() {
+            self.zip_preview = None;
+        } else if self.context_menu.is_some() {
             self.context_menu = None;
         } else if self.show_speed_menu {
             self.show_speed_menu = false;
@@ -799,6 +852,143 @@ impl MainView {
         self.show_settings = true;
         let handle = self.settings_view.read(cx).panel_focus();
         window.focus(&handle);
+        cx.notify();
+    }
+
+    /// Opens the Remote-ZIP picker and inspects `url` on the engine runtime.
+    fn open_zip_preview(&mut self, url: String, display_name: String, cx: &mut Context<Self>) {
+        self.context_menu = None;
+        self.zip_preview = Some(ZipPreviewState::new(url.clone(), display_name));
+        let engine = Arc::clone(&self.shared.engine);
+        let rt = engine.runtime_handle();
+        cx.spawn(async move |weak, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    rt.block_on(async move { engine.inspect_remote_zip(&url).await })
+                })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                if let Some(state) = this.zip_preview.as_mut() {
+                    state.loading = false;
+                    match result {
+                        Ok(entries) => {
+                            state.selected = entries
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, entry)| entry.is_selectable())
+                                .map(|(index, _)| index)
+                                .collect();
+                            state.entries = entries;
+                        }
+                        Err(err) => state.error = Some(err),
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn toggle_zip_entry(&mut self, index: usize, cx: &mut Context<Self>) {
+        if let Some(state) = self.zip_preview.as_mut()
+            && state.entries.get(index).is_some_and(RemoteZipEntry::is_selectable)
+            && !state.selected.remove(&index)
+        {
+            state.selected.insert(index);
+        }
+        cx.notify();
+    }
+
+    fn select_all_zip_entries(&mut self, cx: &mut Context<Self>) {
+        if let Some(state) = self.zip_preview.as_mut() {
+            state.selected = state
+                .entries
+                .iter()
+                .enumerate()
+                .filter(|(_, entry)| entry.is_selectable())
+                .map(|(index, _)| index)
+                .collect();
+        }
+        cx.notify();
+    }
+
+    fn select_no_zip_entries(&mut self, cx: &mut Context<Self>) {
+        if let Some(state) = self.zip_preview.as_mut() {
+            state.selected.clear();
+        }
+        cx.notify();
+    }
+
+    fn extract_selected_zip_entries(&mut self, cx: &mut Context<Self>) {
+        let Some(state) = self.zip_preview.as_mut() else {
+            return;
+        };
+        if state.loading || state.extracting {
+            return;
+        }
+        let entries = selected_zip_entries(state);
+        if entries.is_empty() {
+            state.error = Some("Select at least one file to extract.".to_string());
+            cx.notify();
+            return;
+        }
+
+        let url = state.url.clone();
+        let zip_name = if state.display_name.trim().is_empty() {
+            "archive.zip".to_string()
+        } else {
+            state.display_name.clone()
+        };
+        state.extracting = true;
+        state.error = None;
+        state.result = None;
+
+        let stem = std::path::Path::new(&zip_name)
+            .file_stem()
+            .map(|stem| sanitize_windows_filename(&stem.to_string_lossy()))
+            .filter(|stem| !stem.is_empty())
+            .unwrap_or_else(|| "archive".to_string());
+        let dest_root = self.shared.config_snapshot().download_dir.join(stem);
+
+        let engine = Arc::clone(&self.shared.engine);
+        let rt = engine.runtime_handle();
+        cx.spawn(async move |weak, cx| {
+            let dest_for_result = dest_root.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    rt.block_on(async move {
+                        engine
+                            .extract_remote_zip_entries(&url, &entries, dest_root)
+                            .await
+                    })
+                })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                if let Some(state) = this.zip_preview.as_mut() {
+                    state.extracting = false;
+                    match result {
+                        Ok(paths) => {
+                            state.result = Some(format!(
+                                "Extracted {} file(s) to {}",
+                                paths.len(),
+                                dest_for_result.display()
+                            ));
+                        }
+                        Err(err) => state.error = Some(err),
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn close_zip_preview(&mut self, cx: &mut Context<Self>) {
+        self.zip_preview = None;
         cx.notify();
     }
 
@@ -1225,15 +1415,19 @@ impl MainView {
                             })
                             .child(focus_button(
                                 {
-                                    let label = if delete_armed { "Confirm delete" } else { "×" };
-                                    row_button(
-                                        theme,
-                                        SharedString::from(format!("del-{}", id.0)),
-                                        label,
-                                    )
-                                    .when(delete_armed, |el| {
-                                        el.text_color(theme.danger).border_color(theme.danger)
-                                    })
+                                    let delete_id = SharedString::from(format!("del-{}", id.0));
+                                    if delete_armed {
+                                        row_button(theme, delete_id, "Confirm delete")
+                                            .text_color(theme.danger)
+                                            .border_color(theme.danger)
+                                    } else {
+                                        row_icon_button(
+                                            theme,
+                                            delete_id,
+                                            "icons/close.svg",
+                                            theme.text_muted,
+                                        )
+                                    }
                                     .on_click(cx.listener(
                                         move |this, event: &gpui::ClickEvent, _, cx| {
                                             let shift = event.modifiers().shift;
@@ -1718,7 +1912,13 @@ impl Render for MainView {
                                             ),
                                         )
                                         .child(
-                                            row_button(theme, "dup-dismiss", "×").on_click(
+                                            row_icon_button(
+                                                theme,
+                                                "dup-dismiss",
+                                                "icons/close.svg",
+                                                theme.text_primary,
+                                            )
+                                            .on_click(
                                                 cx.listener(|this, _, _, cx| {
                                                     this.duplicate_prompt = None;
                                                     cx.notify();
@@ -2086,7 +2286,7 @@ impl Render for MainView {
                 |el, (menu, item)| {
                     let vp = window.viewport_size();
                     let menu_w = px(196.0);
-                    let menu_h = px(220.0);
+                    let menu_h = px(252.0);
                     let max_x = (vp.width - menu_w - px(8.0)).max(px(8.0));
                     let max_y = (vp.height - menu_h - px(8.0)).max(px(8.0));
                     let left = menu.position.x.max(px(8.0)).min(max_x);
@@ -2246,6 +2446,23 @@ impl Render for MainView {
                                             }),
                                         ))
                                     })
+                                    .when(looks_like_zip_url(&item_url), |m| {
+                                        let zip_url = item_url.clone();
+                                        let zip_name = item.filename.clone();
+                                        m.child(context_menu_item(
+                                            theme,
+                                            "ctx-inspect-zip",
+                                            "Inspect ZIP…",
+                                            theme.accent_text,
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.open_zip_preview(
+                                                    zip_url.clone(),
+                                                    zip_name.clone(),
+                                                    cx,
+                                                );
+                                            }),
+                                        ))
+                                    })
                                     .child(context_menu_item(
                                         theme,
                                         "ctx-copy-url",
@@ -2277,6 +2494,244 @@ impl Render for MainView {
                     )
                 },
             )
+            .when_some(self.zip_preview.as_ref(), |el, state| {
+                let selected = state.selected.clone();
+                let entry_count = state.entries.len();
+                let loading = state.loading;
+                let extracting = state.extracting;
+                let is_error = state.error.is_some();
+                let status_line = state
+                    .error
+                    .clone()
+                    .or_else(|| state.result.clone())
+                    .map(SharedString::from);
+                let display_name = state.display_name.clone();
+                let selected_count = selected.len();
+                let viewport = window.viewport_size();
+                let card_w = px(660.0).min((viewport.width - px(48.0)).max(px(320.0)));
+                let card_h = px(520.0).min((viewport.height - px(48.0)).max(px(240.0)));
+
+                let rows: Vec<gpui::AnyElement> = state
+                    .entries
+                    .iter()
+                    .enumerate()
+                    .map(|(index, entry)| {
+                        let checked = selected.contains(&index);
+                        let selectable = entry.is_selectable();
+                        let name = entry.name.clone();
+                        let size = format_bytes(entry.uncompressed_size);
+                        div()
+                            .id(("zip-row", index))
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .px_2()
+                            .py_1()
+                            .rounded_sm()
+                            .when(selectable, |d| {
+                                d.cursor_pointer().hover(|s| s.bg(theme.surface_hover))
+                            })
+                            .when(!selectable, |d| d.opacity(0.4))
+                            .when(checked, |d| d.bg(theme.surface))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.toggle_zip_entry(index, cx);
+                            }))
+                            .child(
+                                div()
+                                    .w(px(14.0))
+                                    .text_size(px(12.0))
+                                    .text_color(if checked {
+                                        theme.accent_text
+                                    } else {
+                                        theme.text_muted
+                                    })
+                                    .child(if checked { "✓" } else { "·" }),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_size(px(12.0))
+                                    .child(name),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(theme.text_muted)
+                                    .child(size),
+                            )
+                            .into_any_element()
+                    })
+                    .collect();
+
+                el.child(
+                    div()
+                        .id("zip-backdrop")
+                        .absolute()
+                        .inset_0()
+                        .bg(theme.bg.opacity(0.9))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .on_mouse_down(
+                            gpui::MouseButton::Left,
+                            cx.listener(|this, _, _, cx| this.close_zip_preview(cx)),
+                        )
+                        .child(
+                            div()
+                                .id("zip-card")
+                                .w(card_w)
+                                .h(card_h)
+                                .flex()
+                                .flex_col()
+                                .rounded_md()
+                                .bg(theme.surface_alt)
+                                .border_1()
+                                .border_color(theme.border)
+                                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation()
+                                })
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .px_3()
+                                        .py_2()
+                                        .border_b_1()
+                                        .border_color(theme.border)
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_col()
+                                                .gap_0p5()
+                                                .child(
+                                                    div()
+                                                        .text_size(px(14.0))
+                                                        .child(display_name),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(px(11.0))
+                                                        .text_color(theme.text_muted)
+                                                        .child(format!(
+                                                            "{entry_count} entries · remote ZIP preview"
+                                                        )),
+                                                ),
+                                        )
+                                        .child(
+                                            row_button(theme, "zip-close", "Close").on_click(
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.close_zip_preview(cx);
+                                                }),
+                                            ),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .id("zip-scroll")
+                                        .flex()
+                                        .flex_col()
+                                        .flex_1()
+                                        .min_h_0()
+                                        .p_2()
+                                        .gap_0p5()
+                                        .overflow_y_scroll()
+                                        .track_scroll(&state.scroll)
+                                        .on_scroll_wheel(cx.listener(
+                                            |this, ev: &gpui::ScrollWheelEvent, _, cx| {
+                                                let Some(state) = this.zip_preview.as_mut()
+                                                else {
+                                                    return;
+                                                };
+                                                let dy = match ev.delta {
+                                                    gpui::ScrollDelta::Lines(pt) => pt.y * 20.0,
+                                                    gpui::ScrollDelta::Pixels(pt) => {
+                                                        f32::from(pt.y)
+                                                    }
+                                                };
+                                                if dy.abs() < 0.01 {
+                                                    return;
+                                                }
+                                                let current = state.scroll.offset();
+                                                let max = state.scroll.max_offset().height;
+                                                state.scroll.set_offset(gpui::point(
+                                                    current.x,
+                                                    (current.y + gpui::px(dy))
+                                                        .clamp(-max, gpui::px(0.0)),
+                                                ));
+                                                cx.notify();
+                                            },
+                                        ))
+                                        .when(loading, |d| {
+                                            d.child(
+                                                div()
+                                                    .p_4()
+                                                    .text_size(px(12.0))
+                                                    .text_color(theme.text_muted)
+                                                    .child("Inspecting archive…"),
+                                            )
+                                        })
+                                        .children(rows),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .px_3()
+                                        .py_2()
+                                        .border_t_1()
+                                        .border_color(theme.border)
+                                        .child(
+                                            row_button(theme, "zip-select-all", "Select all")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.select_all_zip_entries(cx);
+                                                })),
+                                        )
+                                        .child(
+                                            row_button(theme, "zip-select-none", "None").on_click(
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.select_no_zip_entries(cx);
+                                                }),
+                                            ),
+                                        )
+                                        .child(div().flex_1())
+                                        .when_some(status_line, |d, line| {
+                                            d.child(
+                                                div()
+                                                    .max_w(px(260.0))
+                                                    .text_size(px(11.0))
+                                                    .text_color(if is_error {
+                                                        theme.danger
+                                                    } else {
+                                                        theme.text_muted
+                                                    })
+                                                    .child(line),
+                                            )
+                                        })
+                                        .child(
+                                            row_button(
+                                                theme,
+                                                "zip-extract",
+                                                if extracting {
+                                                    "Extracting…".to_string()
+                                                } else {
+                                                    format!("Extract {selected_count}")
+                                                },
+                                            )
+                                            .when(!extracting, |el| {
+                                                el.bg(theme.accent)
+                                                    .text_color(theme.on_accent)
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.extract_selected_zip_entries(cx);
+                                            })),
+                                        ),
+                                ),
+                        ),
+                )
+            })
             .into_any_element()
     }
 }
@@ -2323,6 +2778,27 @@ fn row_button(
         .child(label.into())
 }
 
+/// Icon-only variant of [`row_button`] for destructive/dismiss controls.
+fn row_icon_button(
+    theme: ThemeTokens,
+    id: impl Into<gpui::ElementId>,
+    path: &'static str,
+    color: gpui::Hsla,
+) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .px_2()
+        .py_1()
+        .rounded_sm()
+        .bg(theme.surface_alt)
+        .border_1()
+        .border_color(theme.border)
+        .cursor_pointer()
+        .hover(|s| s.bg(theme.surface_hover))
+        .active(|s| s.bg(theme.surface_hover).border_color(theme.accent))
+        .child(icon(path, color))
+}
+
 /// Adds a stable focus handle, a visible ring and Enter/Space activation to a row button.
 fn focus_button(
     el: gpui::Stateful<gpui::Div>,
@@ -2350,6 +2826,44 @@ mod tests {
 
     const HASH_A: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
     const HASH_B: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+
+    fn zip_entry(name: &str, method: u16, flags: u16, is_dir: bool) -> RemoteZipEntry {
+        RemoteZipEntry {
+            name: name.to_string(),
+            compressed_size: 10,
+            uncompressed_size: 10,
+            is_dir,
+            method,
+            local_header_offset: 0,
+            flags,
+        }
+    }
+
+    #[test]
+    fn zip_preview_urls_are_detected_case_insensitively() {
+        assert!(looks_like_zip_url("https://example.com/a.ZIP"));
+        assert!(looks_like_zip_url("https://example.com/a.zip?token=1#frag"));
+        assert!(!looks_like_zip_url("https://example.com/a.zipped"));
+        assert!(!looks_like_zip_url("https://example.com/a.tar.gz"));
+    }
+
+    #[test]
+    fn zip_selection_skips_directories_and_unsupported_entries() {
+        let mut state = ZipPreviewState::new("url".into(), "a.zip".into());
+        state.entries = vec![
+            zip_entry("docs/", 0, 0, true),
+            zip_entry("a.txt", 0, 0, false),
+            zip_entry("a.txt.deflate", 8, 0, false),
+            zip_entry("encrypted.bin", 8, 1, false),
+            zip_entry("legacy.lzma", 14, 0, false),
+        ];
+        state.selected = (0..state.entries.len()).collect();
+
+        let picked = selected_zip_entries(&state);
+        assert_eq!(picked.len(), 2);
+        assert_eq!(picked[0].name, "a.txt");
+        assert_eq!(picked[1].name, "a.txt.deflate");
+    }
 
     #[test]
     fn hash_state_is_computed_without_expected_digest() {

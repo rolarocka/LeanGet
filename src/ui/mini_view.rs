@@ -14,6 +14,7 @@ use crate::io::win32_window::{
     set_window_bounds, set_window_position, snap_to_nearest_monitor_edges,
 };
 use crate::ui::theme::ThemeTokens;
+use crate::ui::icon;
 use crate::ui::{
     AppMode, SharedAppContext, SpeedDisplay, extract_urls_from_external_paths, format_bytes,
     format_eta, format_speed, hwnd_from_window, tnum,
@@ -398,11 +399,7 @@ impl Render for MiniView {
 
         let progress = self.snapshot.aggregate_progress.unwrap_or(0.0).clamp(0.0, 1.0);
         let pause_icon = if self.snapshot.all_paused {
-            div()
-                .text_size(px(13.0))
-                .text_color(theme.text_primary)
-                .child("▶\u{FE0E}")
-                .into_any_element()
+            icon("icons/play.svg", theme.text_primary)
         } else {
             div()
                 .flex()
@@ -631,7 +628,16 @@ impl Render for MiniView {
                             .items_center()
                             .gap_1()
                             .child(
-                                mini_btn(theme, surface_alpha, "mini-opacity", opacity_label)
+                                (if cfg.mini_opacity_enabled {
+                                    mini_btn(theme, surface_alpha, "mini-opacity", opacity_label)
+                                } else {
+                                    mini_btn_el(
+                                        theme,
+                                        surface_alpha,
+                                        "mini-opacity",
+                                        icon("icons/opacity.svg", theme.text_primary),
+                                    )
+                                })
                                     .when(cfg.mini_opacity_enabled, |el| {
                                         el.border_color(theme.accent).text_color(theme.accent_text)
                                     })
@@ -679,7 +685,12 @@ impl Render for MiniView {
                                     })),
                             )
                             .child(
-                                mini_btn(theme, surface_alpha, "mini-expand", "↗")
+                                mini_btn_el(
+                                    theme,
+                                    surface_alpha,
+                                    "mini-expand",
+                                    icon("icons/expand.svg", theme.text_primary),
+                                )
                                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                         cx.stop_propagation();
                                     })
@@ -689,7 +700,12 @@ impl Render for MiniView {
                                     })),
                             )
                             .child(
-                                mini_btn(theme, surface_alpha, "mini-hide", "×")
+                                mini_btn_el(
+                                    theme,
+                                    surface_alpha,
+                                    "mini-hide",
+                                    icon("icons/close.svg", theme.text_primary),
+                                )
                                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                         cx.stop_propagation();
                                     })

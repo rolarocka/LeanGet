@@ -204,6 +204,30 @@ pub(in crate::core) fn is_retryable_status(status: StatusCode) -> bool {
         || status.is_server_error()
 }
 
+/// Adds an actionable hint to anti-bot status codes (Cloudflare challenge/block) instead of
+/// surfacing a bare `HTTP 403`, which users cannot act on.
+pub(in crate::core) fn describe_status(
+    status: StatusCode,
+    headers: &reqwest::header::HeaderMap,
+) -> String {
+    let base = format!("HTTP {status}");
+    let challenge = headers
+        .get("cf-mitigated")
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.eq_ignore_ascii_case("challenge"));
+    if challenge {
+        return format!("{base} (Cloudflare browser challenge — download it in the browser)");
+    }
+    let cloudflare = headers
+        .get(reqwest::header::SERVER)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.to_ascii_lowercase().contains("cloudflare"));
+    if cloudflare && matches!(status.as_u16(), 403 | 429 | 503) {
+        return format!("{base} (Cloudflare/anti-bot block — download it in the browser)");
+    }
+    base
+}
+
 pub(in crate::core) fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
     let raw = headers.get(RETRY_AFTER)?.to_str().ok()?.trim();
     let secs = raw.parse::<u64>().ok()?;
@@ -324,7 +348,7 @@ impl DownloadEngine {
                         content_type: header_str(headers, CONTENT_TYPE),
                     });
                 }
-                return Err(TaskAbort::Failed(format!("HTTP {status}")));
+                return Err(TaskAbort::Failed(describe_status(status, headers)));
             }
             if !status.is_success() {
                 if matches!(
@@ -333,7 +357,7 @@ impl DownloadEngine {
                 ) {
                     self.record_host_throttle(&final_url, 1);
                 }
-                return Err(TaskAbort::Failed(format!("HTTP {status}")));
+                return Err(TaskAbort::Failed(describe_status(status, headers)));
             }
             let cd = header_str(headers, CONTENT_DISPOSITION);
             let ct = header_str(headers, CONTENT_TYPE);
@@ -421,6 +445,22 @@ mod tests {
     use std::sync::Arc;
     use std::time::{Duration, Instant};
     use crate::core::model::*;
+
+    #[test]
+    fn cloudflare_statuses_carry_an_actionable_hint() {
+        let mut challenged = reqwest::header::HeaderMap::new();
+        challenged.insert("cf-mitigated", "challenge".parse().unwrap());
+        let msg = describe_status(StatusCode::FORBIDDEN, &challenged);
+        assert!(msg.contains("Cloudflare browser challenge"), "{msg}");
+
+        let mut cloudflare = reqwest::header::HeaderMap::new();
+        cloudflare.insert(reqwest::header::SERVER, "cloudflare".parse().unwrap());
+        let msg = describe_status(StatusCode::SERVICE_UNAVAILABLE, &cloudflare);
+        assert!(msg.contains("anti-bot"), "{msg}");
+
+        let plain = describe_status(StatusCode::NOT_FOUND, &reqwest::header::HeaderMap::new());
+        assert_eq!(plain, "HTTP 404 Not Found");
+    }
 
     #[test]
     fn origin_policy_helpers_are_strict_and_origin_only_for_cross_origin_referrers() {

@@ -473,7 +473,10 @@ impl DownloadEngine {
                             {
                                 use_original_url = true;
                                 return Err(AttemptFailure::Retry {
-                                    msg: format!("HTTP {status} on redirect target"),
+                                    msg: format!(
+                                        "{} on redirect target",
+                                        describe_status(status, resp.headers())
+                                    ),
                                     delay: Some(Duration::from_millis(100)),
                                 });
                             }
@@ -503,9 +506,9 @@ impl DownloadEngine {
                                         delay: parse_retry_after(resp.headers()),
                                     });
                                 }
-                                return Err(AttemptFailure::Fatal(SegmentErr::Failed(format!(
-                                    "HTTP {status}"
-                                ))));
+                                return Err(AttemptFailure::Fatal(SegmentErr::Failed(
+                                    describe_status(status, resp.headers()),
+                                )));
                             }
                             // A 206 that starts elsewhere would silently corrupt the file.
                             if let Some(start) = resp

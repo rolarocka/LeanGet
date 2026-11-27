@@ -180,4 +180,40 @@ Not re-checked tonight: keyboard Tab order (verified on `main` in the earlier se
 theme, 100/125/150/200 % DPI, long German labels, and a live end-to-end download. Screenshots
 are in `%TEMP%\leanget-ui-*.png` and are not committed.
 
+## 11. Section 9 Slice (2026-11-27, evening)
+
+### A. Remote-ZIP picker — done
+
+- `src/core/remote_zip.rs`: entries now carry `method`, `local_header_offset` and `flags`
+  (ZIP64 offsets included). New: `local_payload_offset`, `decompress_entry` (stored/deflate,
+  size-checked, encrypted/unsupported/oversized rejected, 512 MiB cap), `fetch_entry_compressed`
+  (Local Header + payload via two Range GETs), `extract_entry` / `extract_entries`
+  (`safe_archive_target` per component + atomic write).
+- `src/core/engine.rs`: `runtime_handle()`, `inspect_remote_zip()`, `extract_remote_zip_entries()`.
+- `src/ui/main_view.rs`: `Inspect ZIP…` in the row context menu; modal with per-entry checkboxes,
+  sizes, `Select all` / `None`, wheel scrolling, `Esc`/backdrop dismissal, `Extract N`, and a
+  result/error line. Card size clamps to the viewport.
+- Tests: 5 unit tests in `remote_zip`, 2 in `main_view`, and `tests/remote_zip_ranges.rs`
+  (in-process HTTP range server) all pass. UI run against that server extracted both files to
+  `Downloads\sample` with correct contents; test state and files were removed afterwards.
+
+### B. UI polish — partial
+
+- **P3-3 (icons):** Mini-View opacity/expand/hide and the row delete/dismiss controls now render
+  embedded 14 px SVGs (`resources/icons/`, `src/ui/assets.rs`) instead of `◐ ↗ ×` glyphs;
+  `Application::with_assets(...)` wires the source into both app modes.
+  Tooltips/accessible names are still impossible on gpui 0.2.2 (no accessibility layer) — same
+  limitation as P1-4.
+- **P2-3 (row density):** unchanged; needs the product decision (66 px cards vs 32–36 px
+  single-line rows).
+- **Visual matrix:** only OLED dark at 125 % DPI was re-checked tonight; light themes and other
+  scale factors remain open.
+
+### C. TLS fingerprinting — partial
+
+- `describe_status()` (`src/core/http.rs`, used by the probe and ranged attempts) turns
+  `cf-mitigated: challenge` and Cloudflare `403/429/503` into an actionable browser-fallback hint.
+- Real TLS impersonation (`wreq`/`rquest`) would replace the pinned `reqwest 0.12` +
+  `rustls-tls` stack (AGENTS invariant) and still needs an explicit decision; not done.
+
 

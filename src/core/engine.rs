@@ -21,6 +21,7 @@ use crate::core::model::{
     AddDownloadRequest, DownloadId, DownloadItem, DownloadStatus, EngineSnapshot, PersistedStats,
 };
 use crate::core::part_file::{load_part_meta, save_part_meta, unix_now};
+use crate::core::remote_zip::{self, RemoteZipEntry};
 use crate::core::throttle::GlobalThrottle;
 use crate::core::update::{UpdateInfo, check_latest_release};
 use crate::io::{atomic_fs, win32_window};
@@ -248,6 +249,38 @@ impl DownloadEngine {
     pub async fn check_for_updates(&self) -> Result<UpdateInfo, String> {
         let client = self.http_client();
         check_latest_release(&client, env!("CARGO_PKG_VERSION")).await
+    }
+
+    /// Handle to the engine's Tokio runtime for UI-initiated HTTP work (Remote-ZIP inspection).
+    pub fn runtime_handle(&self) -> tokio::runtime::Handle {
+        self.runtime.clone()
+    }
+
+    /// Lists a remote ZIP archive's entries via HTTP Range requests (no full download).
+    pub async fn inspect_remote_zip(&self, url: &str) -> Result<Vec<RemoteZipEntry>, String> {
+        let client = self.http_client();
+        remote_zip::inspect_remote_zip(&client, url, &reqwest::header::HeaderMap::new())
+            .await
+            .map_err(|err| err.to_string())
+    }
+
+    /// Extracts the selected entries of a remote ZIP directly through Ranged requests.
+    pub async fn extract_remote_zip_entries(
+        &self,
+        url: &str,
+        entries: &[RemoteZipEntry],
+        dest_root: PathBuf,
+    ) -> Result<Vec<PathBuf>, String> {
+        let client = self.http_client();
+        remote_zip::extract_entries(
+            &client,
+            url,
+            &reqwest::header::HeaderMap::new(),
+            entries,
+            &dest_root,
+        )
+        .await
+        .map_err(|err| err.to_string())
     }
 
     /// Returns a completed item matching `url` whose destination file still exists on disk.

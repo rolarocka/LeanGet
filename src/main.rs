@@ -535,7 +535,7 @@ fn main() -> ExitCode {
                 let shared_ui = Arc::clone(&shared);
                 let smoke_ms = cli.smoke_exit_ms;
 
-                Application::new().run(move |cx: &mut App| {
+                Application::new().with_assets(leanget::ui::assets::EmbeddedAssets).run(move |cx: &mut App| {
                     bind_text_input_keys(cx);
                     bind_main_keys(cx);
 
@@ -598,7 +598,7 @@ fn main() -> ExitCode {
             AppMode::Mini => {
                 let shared_ui = Arc::clone(&shared);
 
-                Application::new().run(move |cx: &mut App| {
+                Application::new().with_assets(leanget::ui::assets::EmbeddedAssets).run(move |cx: &mut App| {
                     let bounds = Bounds::centered(
                         None,
                         size(px(MINI_WIDTH_PX), px(MINI_HEIGHT_PX)),

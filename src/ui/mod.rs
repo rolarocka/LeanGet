@@ -1,3 +1,4 @@
+pub mod assets;
 pub mod main_view;
 pub mod mini_view;
 pub mod settings_view;
@@ -29,6 +30,17 @@ pub enum AppMode {
 
 /// Seconds between "queue finished" and an automatic sleep/shutdown.
 pub const POWER_COUNTDOWN_SECS: u8 = 15;
+
+/// 14 px monochrome icon from `resources/icons/`, tinted by `color`.
+pub(crate) fn icon(path: &'static str, color: gpui::Hsla) -> gpui::AnyElement {
+    use gpui::prelude::*;
+    gpui::svg()
+        .path(path)
+        .w(gpui::px(14.0))
+        .h(gpui::px(14.0))
+        .text_color(color)
+        .into_any_element()
+}
 
 /// Enter or Space activates a focused button-like control.
 pub fn is_activation_key(ev: &gpui::KeyDownEvent) -> bool {
