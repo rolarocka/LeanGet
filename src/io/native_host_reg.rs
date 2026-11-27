@@ -12,8 +12,64 @@ use crate::config::app_data_dir;
 use crate::io::atomic_fs::{self, FsError};
 
 pub const NATIVE_HOST_NAME: &str = "dev.rolarocka.leanget";
+/// Derived from the pinned RSA public key in `extension/manifest.json`.
+pub const DEFAULT_EXTENSION_ID: &str = "dkkgnfiiopeaacamdenhhjpgglpgohfc";
+/// Flip to `true` once the extension is published on the Chrome Web Store.
+pub const STORE_PUBLISHED: bool = false;
+const CHROME_UPDATE_URL: &str = "https://clients2.google.com/service/update2/crx";
 const RUN_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const RUN_VALUE_NAME: &str = "LeanGet";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChromiumBrowser {
+    Chrome,
+    Brave,
+    Edge,
+}
+
+impl ChromiumBrowser {
+    pub const ALL: [Self; 3] = [Self::Chrome, Self::Edge, Self::Brave];
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::Chrome => "Chrome",
+            Self::Edge => "Edge",
+            Self::Brave => "Brave",
+        }
+    }
+
+    pub fn extensions_url(self) -> &'static str {
+        match self {
+            Self::Chrome => "chrome://extensions",
+            Self::Edge => "edge://extensions",
+            Self::Brave => "brave://extensions",
+        }
+    }
+
+    pub fn external_extension_subkey(self, extension_id: &str) -> String {
+        let base = match self {
+            Self::Chrome => r"Software\Google\Chrome\Extensions",
+            Self::Brave => r"Software\BraveSoftware\Brave-Browser\Extensions",
+            Self::Edge => r"Software\Microsoft\Edge\Extensions",
+        };
+        format!(r"{base}\{extension_id}")
+    }
+}
+
+/// Registers the external-extension `update_url` in HKCU so the browser prompts to enable it on
+/// next launch. Only active when `STORE_PUBLISHED` is `true`; returns `Ok(false)` otherwise.
+pub fn offer_extension(browser: ChromiumBrowser, extension_id: &str) -> Result<bool, RegError> {
+    let trimmed = extension_id.trim();
+    if !validate_extension_id(trimmed) {
+        return Err(RegError::InvalidExtensionId);
+    }
+    if !STORE_PUBLISHED {
+        return Ok(false);
+    }
+    let subkey = browser.external_extension_subkey(trimmed);
+    write_hkcu_named_sz(&subkey, Some("update_url"), CHROME_UPDATE_URL)?;
+    Ok(true)
+}
 
 const BROWSER_KEY_PATHS: [&str; 3] = [
     r"Software\Google\Chrome\NativeMessagingHosts\dev.rolarocka.leanget",
@@ -367,10 +423,24 @@ mod tests {
 
     #[test]
     fn validates_chromium_extension_ids() {
+        assert!(validate_extension_id(DEFAULT_EXTENSION_ID));
         assert!(validate_extension_id("abcdefghijklmnopabcdefghijklmnop"));
         assert!(!validate_extension_id("short"));
         assert!(!validate_extension_id("ABCDEFGHIJKLMNOPABCDEFGHIJKLMNOP"));
         assert!(!validate_extension_id("abcdefghijklmnopabcdefghijklmnoq"));
+    }
+
+    #[test]
+    fn offer_extension_respects_store_gate_and_validates_id() {
+        assert!(offer_extension(ChromiumBrowser::Chrome, "bad").is_err());
+        assert_eq!(
+            offer_extension(ChromiumBrowser::Chrome, DEFAULT_EXTENSION_ID).unwrap(),
+            STORE_PUBLISHED
+        );
+        assert_eq!(
+            ChromiumBrowser::Edge.external_extension_subkey(DEFAULT_EXTENSION_ID),
+            format!(r"Software\Microsoft\Edge\Extensions\{DEFAULT_EXTENSION_ID}")
+        );
     }
 
     #[test]

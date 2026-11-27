@@ -27,6 +27,10 @@ pub struct ThemeTokens {
     pub control_border: Hsla,
     /// Text/icon colour that stays readable on a solid `accent` or `accent_hover` fill.
     pub on_accent: Hsla,
+    /// Dedicated fill/hover/text for solid primary CTA buttons (always high-contrast, never harsh neon).
+    pub primary_bg: Hsla,
+    pub primary_hover: Hsla,
+    pub primary_fg: Hsla,
     pub success: Hsla,
     pub warning: Hsla,
     pub danger: Hsla,
@@ -41,25 +45,39 @@ pub struct ThemeTokens {
 fn accent_hexes(accent: AccentColor, is_dark: bool) -> (u32, u32) {
     match (accent, is_dark) {
         (AccentColor::Sky, true) => (0x38bdf8, 0x7dd3fc),
-        (AccentColor::Sky, false) => (0x0284c7, 0x0369a1),
+        (AccentColor::Sky, false) => (0x006cbe, 0x0078d4),
         (AccentColor::Cyan, true) => (0x22d3ee, 0x67e8f9),
-        (AccentColor::Cyan, false) => (0x0891b2, 0x0e7490),
+        (AccentColor::Cyan, false) => (0x155e75, 0x0e7490),
         (AccentColor::Indigo, true) => (0x818cf8, 0xa5b4fc),
-        (AccentColor::Indigo, false) => (0x4f46e5, 0x4338ca),
+        (AccentColor::Indigo, false) => (0x4338ca, 0x4f46e5),
         (AccentColor::Emerald, true) => (0x10b981, 0x34d399),
-        (AccentColor::Emerald, false) => (0x047857, 0x065f46),
+        (AccentColor::Emerald, false) => (0x065f46, 0x047857),
         (AccentColor::Violet, true) => (0xa78bfa, 0xc4b5fd),
-        (AccentColor::Violet, false) => (0x7c3aed, 0x6d28d9),
+        (AccentColor::Violet, false) => (0x6d28d9, 0x7c3aed),
         (AccentColor::Rose, true) => (0xf472b6, 0xf9a8d4),
-        (AccentColor::Rose, false) => (0xdb2777, 0xbe185d),
+        (AccentColor::Rose, false) => (0xbe185d, 0xdb2777),
         (AccentColor::Crimson, true) => (0xfb7185, 0xfda4af),
-        (AccentColor::Crimson, false) => (0xe11d48, 0xbe123c),
+        (AccentColor::Crimson, false) => (0xbe123c, 0xe11d48),
         (AccentColor::Amber, true) => (0xf59e0b, 0xfbbf24),
-        (AccentColor::Amber, false) => (0xb45309, 0x92400e),
+        (AccentColor::Amber, false) => (0xa14207, 0xb45309),
         (AccentColor::Orange, true) => (0xfb923c, 0xfdba74),
-        (AccentColor::Orange, false) => (0xea580c, 0xc2410c),
+        (AccentColor::Orange, false) => (0x9a3412, 0xc2410c),
         (AccentColor::Mono, true) => (0xe4e4e7, 0xffffff),
-        (AccentColor::Mono, false) => (0x27272a, 0x18181b),
+        (AccentColor::Mono, false) => (0x27272a, 0x3f3f46),
+    }
+}
+
+/// Rich, non-glaring `(bg, hover)` fill colours for solid primary CTA buttons (`white` text ≥ 4.5:1).
+fn primary_button_hexes(accent: AccentColor, is_dark: bool) -> (u32, u32) {
+    match accent {
+        AccentColor::Mono => {
+            if is_dark {
+                (0x3f3f46, 0x52525b)
+            } else {
+                (0x27272a, 0x3f3f46)
+            }
+        }
+        other => accent_hexes(other, false),
     }
 }
 
@@ -218,7 +236,7 @@ impl ThemeTokens {
         custom_bg: Option<u32>,
     ) -> Self {
         let (accent_hex, hover_hex) = match custom_accent {
-            Some(hex) => (hex, shift_hex(hex, is_dark, 0.22)),
+            Some(hex) => (hex, shift_hex(hex, true, 0.18)),
             None => accent_hexes(accent, is_dark),
         };
         let n = neutrals(is_dark, contrast);
@@ -245,6 +263,11 @@ impl ThemeTokens {
         let control_border_hex =
             ensure_contrast_hex(n.border, &[surface_hex, surface_alt_hex], 2.0, is_dark);
         let accent_text_hex = ensure_contrast_hex(accent_hex, &canvas, 4.5, is_dark);
+        let (primary_bg_hex, primary_hover_hex) = match custom_accent {
+            Some(hex) => (hex, shift_hex(hex, true, 0.18)),
+            None => primary_button_hexes(accent, is_dark),
+        };
+        let primary_fg_hex = on_accent_hex(primary_bg_hex);
 
         Self {
             is_dark,
@@ -260,6 +283,9 @@ impl ThemeTokens {
             accent_text: rgb(accent_text_hex).into(),
             control_border: rgb(control_border_hex).into(),
             on_accent: rgb(on_accent_hex(accent_hex)).into(),
+            primary_bg: rgb(primary_bg_hex).into(),
+            primary_hover: rgb(primary_hover_hex).into(),
+            primary_fg: rgb(primary_fg_hex).into(),
             success: rgb(if is_dark { 0x34d399 } else { 0x1a7f37 }).into(),
             warning: rgb(if is_dark { 0xfbbf24 } else { 0x8a5a00 }).into(),
             danger: rgb(if is_dark { 0xf87171 } else { 0xcf222e }).into(),
@@ -403,6 +429,8 @@ mod tests {
                     assert!(ratio(t.accent, t.bg) >= 3.0, "accent vs bg: {label}");
                     assert!(ratio(t.on_accent, t.accent) >= 4.5, "label on accent: {label}");
                     assert!(ratio(t.on_accent, t.accent_hover) >= 3.0, "label on hover: {label}");
+                    assert!(ratio(t.primary_fg, t.primary_bg) >= 4.5, "primary fg on bg: {label}");
+                    assert!(ratio(t.primary_fg, t.primary_hover) >= 4.5, "primary fg on hover: {label}");
                     assert!(ratio(t.progress_track, t.surface) >= 1.15, "track visible: {label}");
                     assert!(ratio(t.accent, t.progress_track) >= 2.0, "fill vs track: {label}");
                 }
@@ -449,8 +477,8 @@ mod tests {
         assert_eq!(dark.border, Hsla::from(rgb(0x26262c)));
         assert_eq!(dark.text_muted, Hsla::from(rgb(0x9aa3b2)));
         let light = ThemeTokens::resolve_for(false, AccentColor::Sky, ContrastMode::Default);
-        assert_eq!(light.accent, Hsla::from(rgb(0x0284c7)));
-        assert_eq!(light.on_accent, Hsla::from(rgb(0x000000)));
+        assert_eq!(light.accent, Hsla::from(rgb(0x006cbe)));
+        assert_eq!(light.on_accent, Hsla::from(rgb(0xffffff)));
     }
 
     #[test]

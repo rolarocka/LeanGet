@@ -6,7 +6,8 @@ LeanGet is a native Windows 11 HTTP/HTTPS download manager built with Rust, GPUI
 
 | Intent / Task | Location |
 |---|---|
-| Multi-segment HTTP/HTTPS engine, `If-Range` validators, work-stealing, `429`/`503` host backoff, site rules, schedule, proxy, archive auto-extract (`.zip`/`.tar.gz`/`.tar`), auto-SHA-256, 20 Hz snapshots | [engine.rs](src/core/engine.rs) |
+| Multi-segment HTTP/HTTPS engine, `If-Range` validators, work-stealing, relink validation, `429`/`503` host backoff, site rules, schedule, proxy, archive auto-extract (`.zip`/`.tar.gz`/`.tar`), auto-SHA-256, 20 Hz snapshots | [engine.rs](src/core/engine.rs) |
+| Remote ZIP Central Directory / ZIP64 inspector over HTTP Range requests | [remote_zip.rs](src/core/remote_zip.rs) |
 | Domain types (`DownloadItem`, `DownloadStatus`, `EngineSnapshot`, `PartMeta`, `PersistedStats`) | [model.rs](src/core/model.rs) |
 | Signed query token & credential redaction for persisted/UI logs & MOTW | [log_redact.rs](src/core/log_redact.rs) |
 | Opt-in GitHub Releases manual update check & semver comparison | [update.rs](src/core/update.rs) |
@@ -17,13 +18,13 @@ LeanGet is a native Windows 11 HTTP/HTTPS download manager built with Rust, GPUI
 | Per-user Named Pipe IPC server/client (`\\.\pipe\LeanGet.IPC.<random>` via `%LOCALAPPDATA%\LeanGet\ipc-pipe`, `AddDownload`, `AddBatch`, `start_early`/`HandlerSlot`) | [ipc.rs](src/io/ipc.rs) |
 | Pure-`std` Chrome Native Messaging bridge (`leanget-host.exe`) | [leanget_host.rs](src/bin/leanget_host.rs) |
 | Win32 Tray icon, context menu, and pinned-thread `SleepInhibitor` | [win32_tray.rs](src/io/win32_tray.rs) |
-| Mini-View `HWND_TOPMOST`/`WS_EX_TOOLWINDOW`/`DWMWCP_ROUND`/Acrylic/Mica, edge snap, bounds clamping, `ITaskbarList3`, local clock & sleep/shutdown hooks | [win32_window.rs](src/io/win32_window.rs) |
+| Mini-View `HWND_TOPMOST`/`WS_EX_TOOLWINDOW`/`DWMWCP_ROUND`/Acrylic/Mica, edge snap, bounds clamping, `ITaskbarList3`, fullscreen Do-Not-Disturb (`SHQueryUserNotificationState`), local clock & sleep/shutdown hooks | [win32_window.rs](src/io/win32_window.rs) |
 | Native `IFileOpenDialog` folder picker, `open_file`, `open_url_in_browser`, Recycle Bin (`SHFileOperationW`), and Explorer reveal | [win32_shell.rs](src/io/win32_shell.rs) |
-| HKCU Native Messaging registration for Chrome, Brave, and Edge | [native_host_reg.rs](src/io/native_host_reg.rs) |
-| GPUI Full Window (filters, search, duplicate guard, countdown power hooks, Re-auth, stats), Mini-View (edge snap, Dynamic Pill auto-collapse, `.url` dropzone), Settings (`SiteRule`, Schedule, Backdrop, Portable badge, Updates), `TextInput`, and Theme | [ui/mod.rs](src/ui/mod.rs), [main_view.rs](src/ui/main_view.rs), [mini_view.rs](src/ui/mini_view.rs), [settings_view.rs](src/ui/settings_view.rs), [text_input.rs](src/ui/text_input.rs), [theme.rs](src/ui/theme.rs) |
-| Manifest V3 Chromium extension (download interception, `Alt+Click` bypass, popup Batch Link Grabber, cookies) | [manifest.json](extension/manifest.json), [background.js](extension/background.js), [batch.js](extension/batch.js), [content.js](extension/content.js), [popup.html](extension/popup.html), [popup.js](extension/popup.js) |
+| HKCU Native Messaging registration, pinned default extension ID & store-gated `offer_extension` for Chrome, Brave, and Edge | [native_host_reg.rs](src/io/native_host_reg.rs) |
+| GPUI Full Window (filters, search, right-click row context menu, duplicate guard, countdown power hooks, Re-auth, stats), Mini-View (edge snap, Dynamic Pill auto-collapse, `.url` dropzone), Settings (`SiteRule`, Schedule, Backdrop, Browser onboarding, Portable badge, Updates), `TextInput`, and Theme (`primary_*` CTA + soft-tinted chips) | [ui/mod.rs](src/ui/mod.rs), [main_view.rs](src/ui/main_view.rs), [mini_view.rs](src/ui/mini_view.rs), [settings_view.rs](src/ui/settings_view.rs), [text_input.rs](src/ui/text_input.rs), [theme.rs](src/ui/theme.rs) |
+| Manifest V3 Chromium extension (pinned ID, download interception, `Alt+Click` bypass, popup Batch Link Grabber, cookies) | [manifest.json](extension/manifest.json), [background.js](extension/background.js), [batch.js](extension/batch.js), [content.js](extension/content.js), [popup.html](extension/popup.html), [popup.js](extension/popup.js) |
 | Windows `PerMonitorV2` manifest, icon resources, Inno Setup & GitHub Release workflow | [build.rs](build.rs), [leanget.rc](resources/leanget.rc), [leanget.iss](packaging/leanget.iss), [release.yml](.github/workflows/release.yml) |
-| License (GNU GPL v3.0), Privacy Policy, Third-Party Notices & Handoff | [LICENSE](LICENSE), [PRIVACY.md](PRIVACY.md), [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md), [HANDOFF.md](HANDOFF.md) |
+| Changelog, License (GNU GPL v3.0), Privacy Policy, Third-Party Notices & Handoff | [CHANGELOG.md](CHANGELOG.md), [LICENSE](LICENSE), [PRIVACY.md](PRIVACY.md), [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md), [HANDOFF.md](HANDOFF.md) |
 
 ## Module & Directory Map
 

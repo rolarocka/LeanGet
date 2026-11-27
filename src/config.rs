@@ -229,7 +229,7 @@ impl Default for Config {
             segments_per_download: 4,
             theme: ThemeMode::System,
             close_behavior: CloseBehavior::MinimizeToTray,
-            extension_id: String::new(),
+            extension_id: crate::io::native_host_reg::DEFAULT_EXTENSION_ID.to_string(),
             mini_window_pos: None,
             last_visible_mode: LastVisibleMode::Full,
             start_with_windows: false,
@@ -260,6 +260,9 @@ impl Default for Config {
 
 impl Config {
     pub fn normalize(&mut self) {
+        if self.extension_id.trim().is_empty() {
+            self.extension_id = crate::io::native_host_reg::DEFAULT_EXTENSION_ID.to_string();
+        }
         self.max_concurrent_downloads = self.max_concurrent_downloads.clamp(1, 6);
         self.segments_per_download = self.segments_per_download.clamp(1, 8);
         self.mini_opacity_pct = self.mini_opacity_pct.clamp(35, 100);

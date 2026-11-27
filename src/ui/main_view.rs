@@ -243,6 +243,14 @@ pub struct MainView {
     power_countdown: Option<(AfterCompletionAction, u8)>,
     /// Stable focus handles for toolbar/footer/row controls (tab navigation).
     focus_handles: HashMap<SharedString, FocusHandle>,
+    /// Anchored right-click context menu for a download row.
+    context_menu: Option<RowContextMenu>,
+}
+
+#[derive(Clone)]
+struct RowContextMenu {
+    id: DownloadId,
+    position: gpui::Point<gpui::Pixels>,
 }
 
 impl MainView {
@@ -447,6 +455,7 @@ impl MainView {
             seen_completed,
             power_countdown: None,
             focus_handles: HashMap::new(),
+            context_menu: None,
         };
         if this.shared.power_countdown().is_some() {
             this.start_power_display(cx);
@@ -738,7 +747,9 @@ impl MainView {
     }
 
     fn on_close_overlay(&mut self, _: &CloseOverlay, _: &mut Window, cx: &mut Context<Self>) {
-        if self.show_speed_menu {
+        if self.context_menu.is_some() {
+            self.context_menu = None;
+        } else if self.show_speed_menu {
             self.show_speed_menu = false;
             self.speed_input_error = None;
         } else if self.duplicate_prompt.is_some() {
@@ -986,6 +997,17 @@ impl MainView {
             .bg(theme.surface)
             .border_1()
             .border_color(theme.border)
+            .on_mouse_down(
+                gpui::MouseButton::Right,
+                cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                    this.context_menu = Some(RowContextMenu {
+                        id,
+                        position: ev.position,
+                    });
+                    this.show_speed_menu = false;
+                    cx.notify();
+                }),
+            )
             .child(
                 div()
                     .flex()
@@ -1444,26 +1466,26 @@ impl Render for MainView {
                             .child(
                                 div()
                                     .id("add-url-btn")
-                                    .px_3()
+                                    .px_3p5()
                                     .h(px(32.0))
                                     .flex()
                                     .items_center()
                                     .rounded_sm()
-                                    .bg(theme.accent)
+                                    .bg(theme.primary_bg)
                                     .text_size(px(13.0))
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(theme.on_accent)
+                                    .text_color(theme.primary_fg)
                                     .border_1()
                                     .border_color(if add_handle.is_focused(window) {
-                                        theme.on_accent
+                                        theme.primary_fg
                                     } else {
-                                        theme.accent
+                                        theme.primary_bg
                                     })
                                     .cursor_pointer()
                                     .track_focus(&add_handle)
                                     .tab_stop(true)
-                                    .hover(|s| s.bg(theme.accent_hover))
-                                    .active(|s| s.bg(theme.accent_hover))
+                                    .hover(|s| s.bg(theme.primary_hover))
+                                    .active(|s| s.bg(theme.primary_hover))
                                     .on_key_down(cx.listener(
                                         |this, ev: &gpui::KeyDownEvent, _, cx| {
                                             if is_activation_key(ev) {
@@ -1507,29 +1529,36 @@ impl Render for MainView {
                                                 .track_focus(&chip_handle)
                                                 .tab_stop(true)
                                                 .bg(if active {
-                                                    theme.accent
+                                                    theme.selection_bg
                                                 } else {
                                                     theme.surface
                                                 })
                                                 .text_color(if active {
-                                                    theme.on_accent
+                                                    theme.accent_text
                                                 } else {
                                                     theme.text_muted
                                                 })
+                                                .when(active, |el| {
+                                                    el.font_weight(gpui::FontWeight::SEMIBOLD)
+                                                })
                                                 .border_1()
                                                 .border_color(if chip_focused {
-                                                    if active {
-                                                        theme.on_accent
-                                                    } else {
-                                                        theme.text_primary
-                                                    }
+                                                    theme.text_primary
                                                 } else if active {
                                                     theme.accent
                                                 } else {
                                                     theme.control_border
                                                 })
-                                                .when(!active, |el| {
-                                                    el.hover(|s| s.bg(theme.surface_hover))
+                                                .hover(move |s| {
+                                                    s.bg(if active {
+                                                        theme.accent.opacity(if theme.is_dark {
+                                                            0.34
+                                                        } else {
+                                                            0.28
+                                                        })
+                                                    } else {
+                                                        theme.surface_hover
+                                                    })
                                                 })
                                                 .active(|s| s.border_color(theme.accent))
                                                 .on_key_down(cx.listener(
@@ -1814,6 +1843,12 @@ impl Render for MainView {
                                     .flex_col()
                                     .items_center()
                                     .gap_3()
+                                    .px_6()
+                                    .py_5()
+                                    .rounded_lg()
+                                    .bg(theme.surface)
+                                    .border_1()
+                                    .border_color(theme.border)
                                     .child(
                                         div()
                                             .text_sm()
@@ -1964,16 +1999,12 @@ impl Render for MainView {
                             .child(
                                 row_button(theme, "focus-mode-btn", "Focus 2M")
                                     .when(focus_active, |el| {
-                                        el.bg(theme.accent)
+                                        el.bg(theme.selection_bg)
                                             .border_color(theme.accent)
-                                            .text_color(theme.on_accent)
+                                            .text_color(theme.accent_text)
                                     })
                                     .when(focus_handle.is_focused(window), |el| {
-                                        el.border_color(if focus_active {
-                                            theme.on_accent
-                                        } else {
-                                            theme.text_primary
-                                        })
+                                        el.border_color(theme.text_primary)
                                     })
                                     .track_focus(&focus_handle)
                                     .tab_stop(true)
@@ -2044,8 +2075,231 @@ impl Render for MainView {
                             ),
                     ),
             )
+            .when_some(
+                self.context_menu.as_ref().and_then(|menu| {
+                    self.snapshot
+                        .items
+                        .iter()
+                        .find(|i| i.id == menu.id)
+                        .map(|item| (menu.clone(), item.clone()))
+                }),
+                |el, (menu, item)| {
+                    let vp = window.viewport_size();
+                    let menu_w = px(196.0);
+                    let menu_h = px(220.0);
+                    let max_x = (vp.width - menu_w - px(8.0)).max(px(8.0));
+                    let max_y = (vp.height - menu_h - px(8.0)).max(px(8.0));
+                    let left = menu.position.x.max(px(8.0)).min(max_x);
+                    let top = menu.position.y.max(px(8.0)).min(max_y);
+                    let id = item.id;
+                    let is_completed = item.status.is_terminal();
+                    let is_running = item.status.is_active();
+                    let is_queued = matches!(item.status, DownloadStatus::Queued);
+                    let target_path = item.target_path.clone();
+                    let item_url = item.url.clone();
+                    let has_computed_hash = matches!(
+                        self.hash_states.get(&id),
+                        Some(HashVerifyState::Computed(_))
+                    );
+
+                    el.child(
+                        div()
+                            .id("row-context-backdrop")
+                            .absolute()
+                            .inset_0()
+                            .on_mouse_down(
+                                gpui::MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.context_menu = None;
+                                    cx.notify();
+                                }),
+                            )
+                            .on_mouse_down(
+                                gpui::MouseButton::Right,
+                                cx.listener(|this, _, _, cx| {
+                                    this.context_menu = None;
+                                    cx.notify();
+                                }),
+                            )
+                            .child(
+                                div()
+                                    .id("row-context-menu")
+                                    .absolute()
+                                    .left(left)
+                                    .top(top)
+                                    .w(menu_w)
+                                    .p_1()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_0p5()
+                                    .rounded_md()
+                                    .bg(theme.surface_alt)
+                                    .border_1()
+                                    .border_color(theme.border)
+                                    .on_mouse_down(
+                                        gpui::MouseButton::Left,
+                                        |_, _, cx| cx.stop_propagation(),
+                                    )
+                                    .when(is_completed, |m| {
+                                        let open_path = target_path.clone();
+                                        let rev_path = target_path.clone();
+                                        let sha_path = target_path.clone();
+                                        m.child(context_menu_item(
+                                            theme,
+                                            "ctx-open",
+                                            "Open file",
+                                            theme.text_primary,
+                                            cx.listener(move |this, _, _, cx| {
+                                                let _ = win32_shell::open_file(&open_path);
+                                                this.context_menu = None;
+                                                cx.notify();
+                                            }),
+                                        ))
+                                        .child(context_menu_item(
+                                            theme,
+                                            "ctx-reveal",
+                                            "Reveal in Explorer",
+                                            theme.text_primary,
+                                            cx.listener(move |this, _, _, cx| {
+                                                let _ = win32_shell::reveal_in_explorer(&rev_path);
+                                                this.context_menu = None;
+                                                cx.notify();
+                                            }),
+                                        ))
+                                        .when(has_computed_hash, |m| {
+                                            m.child(context_menu_item(
+                                                theme,
+                                                "ctx-copy-hash",
+                                                "Copy SHA-256",
+                                                theme.accent_text,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    this.copy_hash(id, cx);
+                                                    this.context_menu = None;
+                                                    cx.notify();
+                                                }),
+                                            ))
+                                        })
+                                        .when(!has_computed_hash, |m| {
+                                            m.child(context_menu_item(
+                                                theme,
+                                                "ctx-sha",
+                                                "Verify SHA-256",
+                                                theme.text_primary,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    this.verify_sha256(id, sha_path.clone(), cx);
+                                                    this.context_menu = None;
+                                                    cx.notify();
+                                                }),
+                                            ))
+                                        })
+                                    })
+                                    .when(!is_completed, |m| {
+                                        let rev_path = target_path.clone();
+                                        m.child(context_menu_item(
+                                            theme,
+                                            "ctx-toggle",
+                                            if is_running { "Pause" } else { "Resume" },
+                                            theme.text_primary,
+                                            cx.listener(move |this, _, _, cx| {
+                                                if is_running {
+                                                    this.shared.engine.pause(id);
+                                                } else {
+                                                    this.shared.engine.resume(id);
+                                                }
+                                                this.context_menu = None;
+                                                cx.notify();
+                                            }),
+                                        ))
+                                        .when(is_queued, |m| {
+                                            m.child(context_menu_item(
+                                                theme,
+                                                "ctx-start-now",
+                                                "Start now",
+                                                theme.text_primary,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    this.shared.engine.start_now(id);
+                                                    this.context_menu = None;
+                                                    cx.notify();
+                                                }),
+                                            ))
+                                        })
+                                        .child(context_menu_item(
+                                            theme,
+                                            "ctx-update-url",
+                                            "Update URL",
+                                            theme.text_primary,
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.update_row_url(id, cx);
+                                                this.context_menu = None;
+                                                cx.notify();
+                                            }),
+                                        ))
+                                        .child(context_menu_item(
+                                            theme,
+                                            "ctx-reveal-part",
+                                            "Reveal in Explorer",
+                                            theme.text_primary,
+                                            cx.listener(move |this, _, _, cx| {
+                                                let _ = win32_shell::reveal_in_explorer(&rev_path);
+                                                this.context_menu = None;
+                                                cx.notify();
+                                            }),
+                                        ))
+                                    })
+                                    .child(context_menu_item(
+                                        theme,
+                                        "ctx-copy-url",
+                                        "Copy URL",
+                                        theme.text_primary,
+                                        cx.listener(move |this, _, _, cx| {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                                item_url.clone(),
+                                            ));
+                                            this.context_menu = None;
+                                            cx.notify();
+                                        }),
+                                    ))
+                                    .child(
+                                        div().h(px(1.0)).my_0p5().bg(theme.border),
+                                    )
+                                    .child(context_menu_item(
+                                        theme,
+                                        "ctx-remove",
+                                        "Remove",
+                                        theme.danger,
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.shared.engine.cancel_remove(id, false);
+                                            this.context_menu = None;
+                                            cx.notify();
+                                        }),
+                                    )),
+                            ),
+                    )
+                },
+            )
             .into_any_element()
     }
+}
+
+fn context_menu_item(
+    theme: ThemeTokens,
+    id: impl Into<gpui::ElementId>,
+    label: impl Into<SharedString>,
+    text_color: gpui::Hsla,
+    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .w_full()
+        .px_2()
+        .py_1p5()
+        .rounded_sm()
+        .text_xs()
+        .text_color(text_color)
+        .cursor_pointer()
+        .hover(move |s| s.bg(theme.surface_hover))
+        .on_click(on_click)
+        .child(label.into())
 }
 
 fn row_button(

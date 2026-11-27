@@ -246,6 +246,19 @@ fn main() -> ExitCode {
         return ExitCode::from(1);
     };
 
+    if cli.smoke_exit_ms.is_none()
+        && let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let host_exe = dir.join("leanget-host.exe");
+        if host_exe.is_file() {
+            let _ = leanget::io::native_host_reg::register_native_host(
+                &config.extension_id,
+                &host_exe,
+            );
+        }
+    }
+
     if let Some(url) = cli.initial_url {
         let _ = engine.add_download(AddDownloadRequest {
             url,
@@ -279,6 +292,9 @@ fn main() -> ExitCode {
                               url: &str,
                               display_name: &str| {
         shared_ipc.notify_browser_intake(display_name.to_string());
+        if leanget::io::win32_window::is_user_do_not_disturb() {
+            return;
+        }
         if shared_ipc.engine.matching_rule_shows_mini(url)
             && shared_ipc.current_mode() == AppMode::Tray
         {

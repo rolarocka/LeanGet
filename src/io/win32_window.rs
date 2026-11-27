@@ -26,7 +26,9 @@ use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows::Win32::UI::Shell::{
-    ITaskbarList3, TBPF_ERROR, TBPF_NOPROGRESS, TBPF_NORMAL, TBPF_PAUSED, TaskbarList,
+    ITaskbarList3, QUNS_BUSY, QUNS_NOT_PRESENT, QUNS_PRESENTATION_MODE,
+    QUNS_RUNNING_D3D_FULL_SCREEN, QUERY_USER_NOTIFICATION_STATE, SHQueryUserNotificationState,
+    TBPF_ERROR, TBPF_NOPROGRESS, TBPF_NORMAL, TBPF_PAUSED, TaskbarList,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     FLASHW_TRAY, FLASHWINFO, FlashWindowEx, GWL_EXSTYLE, GetCursorPos, GetWindowLongW,
@@ -539,6 +541,23 @@ impl Drop for SleepInhibitor {
     }
 }
 
+fn is_dnd_notification_state(state: QUERY_USER_NOTIFICATION_STATE) -> bool {
+    matches!(
+        state,
+        QUNS_BUSY | QUNS_NOT_PRESENT | QUNS_PRESENTATION_MODE | QUNS_RUNNING_D3D_FULL_SCREEN
+    )
+}
+
+/// Returns `true` when the user is in a fullscreen game, presentation, busy, or absent/locked
+/// (`SHQueryUserNotificationState`), so popups and auto-shown overlays do not interrupt.
+pub fn is_user_do_not_disturb() -> bool {
+    // SAFETY: `SHQueryUserNotificationState` writes a single enum value on the stack.
+    let Ok(state) = (unsafe { SHQueryUserNotificationState() }) else {
+        return false;
+    };
+    is_dnd_notification_state(state)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -593,5 +612,16 @@ mod tests {
         assert!(!inhibitor.is_active());
         inhibitor.set_active(true);
         drop(inhibitor);
+    }
+
+    #[test]
+    fn dnd_notification_state_flags_fullscreen_and_busy_only() {
+        use windows::Win32::UI::Shell::{QUNS_ACCEPTS_NOTIFICATIONS, QUNS_QUIET_TIME};
+        assert!(is_dnd_notification_state(QUNS_BUSY));
+        assert!(is_dnd_notification_state(QUNS_RUNNING_D3D_FULL_SCREEN));
+        assert!(is_dnd_notification_state(QUNS_PRESENTATION_MODE));
+        assert!(is_dnd_notification_state(QUNS_NOT_PRESENT));
+        assert!(!is_dnd_notification_state(QUNS_ACCEPTS_NOTIFICATIONS));
+        assert!(!is_dnd_notification_state(QUNS_QUIET_TIME));
     }
 }

@@ -18,14 +18,15 @@ Minimalist, native Windows 11 HTTP/HTTPS download manager written in **Rust** wi
 - **Live Global Speed Limiter & Focus Mode**
   - Shared `AtomicU64` token bucket (`Unlimited`, `2 MB/s`, `5 MB/s`, `10 MB/s`, custom MB/s) plus a 1-click **Focus 2M** toggle in Full Window & Tray that restores your prior speed limit.
 - **Three Window Modes**
-  - **Full Window**: URL intake bar (`Enter`, `Ctrl+V`, `.url` drag-and-drop), duplicate-download guard (*Open existing* / *Download again*), clipboard URL sniffer, status filter pills (`All`, `Active`, `Paused`, `Done`, `Failed`), live filename search, **Retry failed**, **Re-auth** button for expired browser auth, **Open** & **Reveal in Explorer**, `Shift+Click` delete with file, **Clear completed**, local lifetime stats, and session **After-Completion Hooks** (*Open Folder*, *Sleep*, or *Shutdown* with a 15 s cancelable countdown).
+  - **Full Window**: URL intake bar (`Enter`, `Ctrl+V`, `.url` drag-and-drop), right-click row context menu, duplicate-download guard (*Open existing* / *Download again*), clipboard URL sniffer, status filter pills (`All`, `Active`, `Paused`, `Done`, `Failed`), live filename search, **Retry failed**, **Re-auth** button for expired browser auth, **Open** & **Reveal in Explorer**, `Shift+Click` delete with file, **Clear completed**, local lifetime stats, and session **After-Completion Hooks** (*Open Folder*, *Sleep*, or *Shutdown* with a 15 s cancelable countdown).
+  - **Fullscreen Do-Not-Disturb**: Automatically suppresses intrusive intake popups and window surfacing during fullscreen games, presentations, or lockscreen sessions (`SHQueryUserNotificationState`).
   - **Floating Mini-View**: Rounded Windows 11 HUD (`HWND_TOPMOST`, `WS_EX_TOOLWINDOW`, `DWMWCP_ROUND`, optional **Acrylic / Mica** backdrop), magnetic screen-edge snapping (`18 px`), draggable and resizable (`280–760 × 64–520` px) with `◢` corner grip, optional **Dynamic Pill** idle auto-collapse (`168×34`), adjustable transparency (`35%–100%`), scrollable per-download detail mode (`>= 120 px` tall), and `.url` drag-and-drop dropzone.
   - **Zero-VRAM Tray**: Minimizing or closing to tray drops DirectX surfaces (`~0 VRAM`) while the 2-thread Tokio engine and native Win32 tray thread (`Shell_NotifyIconW`, `SleepInhibitor`) stay running.
 - **Appearance, Portable Mode & Opt-In Updates**
-  - **System / Light / OLED Dark** themes, **Default / Strong** contrast, **10 accent presets**, and custom `#RRGGBB` hex colors for accent and background.
+  - **System / Light / OLED Dark** themes, **Default / Strong** contrast, **7 curated presets** (including **Graphite Dark** and **Soft Paper**), **10 accent presets** with WCAG-AA primary CTA tokens and soft-tinted active chips, plus custom `#RRGGBB` hex colors for accent and background.
   - **Portable Mode**: Place `portable.flag` (or `leanget.portable`) beside `leanget.exe` to store `config.toml` and `state.toml` inside `<exe_dir>\data\`.
   - **Opt-In Update Check**: Manual **Check for updates** button in Settings (no startup network pings).
-- **Chromium Extension 2.0 (`extension/`)**: MV3 extension for Chrome, Brave, and Edge featuring size-threshold interception, `Alt+Click` bypass (`content.js`), per-site pause toggle, incognito-isolated cookies, and a **Batch Page-Link Grabber** (`AddBatch`, up to 200 links filtered by Archives/Setup/Media/Docs or pattern).
+- **Chromium Extension 2.0 (`extension/`)**: MV3 extension with a pinned Extension ID (`dkkgnfiiopeaacamdenhhjpgglpgohfc`) and self-healing Native Messaging registration on launch for Chrome, Brave, and Edge, featuring size-threshold interception, `Alt+Click` bypass (`content.js`), per-site pause toggle, incognito-isolated cookies, and a **Batch Page-Link Grabber** (`AddBatch`, up to 200 links filtered by Archives/Setup/Media/Docs or pattern).
 
 ## Architecture
 
@@ -65,10 +66,11 @@ Packaging & Releases: see [packaging/leanget.iss](packaging/leanget.iss) (Inno S
 
 ## Chromium Extension Setup (Chrome / Brave / Edge)
 
-1. Open `chrome://extensions` (or `brave://extensions` / `edge://extensions`) and enable **Developer mode**.
-2. Click **Load unpacked** and select the `extension/` folder.
-3. Copy the assigned **Extension ID** (or click **Copy ID** in the LeanGet extension popup).
-4. Launch `leanget.exe` → **Settings** → paste the Extension ID → click **Register Native Host**.
+`leanget.exe` automatically registers its Native Messaging host on launch using the extension's pinned ID (`dkkgnfiiopeaacamdenhhjpgglpgohfc`).
+
+1. Launch `leanget.exe` → **Settings** → click **Add to Chrome** (or **Edge** / **Brave**). This copies the browser's extensions URL to your clipboard and highlights the `extension/` folder in Explorer.
+2. Paste (`Ctrl+V`) into your browser's address bar and enable **Developer mode**.
+3. Drag the highlighted `extension/` folder onto the extensions page (or click **Load unpacked** and select it).
 
 ## Configuration & Data Paths
 

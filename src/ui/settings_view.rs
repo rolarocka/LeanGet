@@ -289,8 +289,8 @@ impl SettingsView {
         self.control_cards.insert(key.clone(), self.current_card);
         let handle = self.control_handle(key, cx);
         let focused = handle.is_focused(window);
-        // Active chips sit on the accent fill, so their ring uses the on-accent colour for contrast.
-        let ring = if active { theme.on_accent } else { theme.text_primary };
+        let _ = active;
+        let ring = theme.text_primary;
         let on_click = activate.clone();
         el.track_focus(&handle)
             .tab_stop(true)
@@ -593,6 +593,47 @@ impl SettingsView {
         }
         // The registry/manifest just changed: show the new status immediately.
         self.registration_cache.invalidate();
+        cx.notify();
+    }
+
+    fn add_extension_for_browser(
+        &mut self,
+        browser: native_host_reg::ChromiumBrowser,
+        cx: &mut Context<Self>,
+    ) {
+        let ext_id = self.ext_id_input.read(cx).text().trim().to_string();
+        let host_exe = Self::host_exe_path();
+        let _ = native_host_reg::register_native_host(&ext_id, &host_exe);
+        self.registration_cache.invalidate();
+
+        match native_host_reg::offer_extension(browser, &ext_id) {
+            Ok(true) => {
+                self.bridge_feedback = Some((
+                    true,
+                    format!(
+                        "{}: extension offer written. Restart {} and click Enable when prompted.",
+                        browser.display_name(),
+                        browser.display_name()
+                    ),
+                ));
+            }
+            Ok(false) => {
+                let ext_url = browser.extensions_url();
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(ext_url.to_string()));
+                let dir = Self::extension_folder_path();
+                let revealed = win32_shell::reveal_in_explorer(&dir).is_ok();
+                self.bridge_feedback = Some((
+                    revealed,
+                    format!(
+                        "Copied `{ext_url}` to clipboard and highlighted the `extension` folder. Paste (Ctrl+V) in {}'s address bar -> turn on Developer mode -> drag the `extension` folder onto the page (or click Load unpacked).",
+                        browser.display_name()
+                    ),
+                ));
+            }
+            Err(err) => {
+                self.bridge_feedback = Some((false, err.to_string()));
+            }
+        }
         cx.notify();
     }
 
@@ -1633,11 +1674,47 @@ impl SettingsView {
                                         } else {
                                             theme.text_muted
                                         })
-                                        .child(if reg_status.any_registered() {
-                                            "Status: Registered in HKCU (Chrome / Brave / Edge)"
-                                        } else {
-                                            "Status: Not registered yet"
-                                        }),
+                                        .child(format!(
+                                            "Native Host: Chrome {} · Edge {} · Brave {}",
+                                            if reg_status.chrome_registered { "✓" } else { "–" },
+                                            if reg_status.edge_registered { "✓" } else { "–" },
+                                            if reg_status.brave_registered { "✓" } else { "–" },
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_wrap()
+                                        .gap_2()
+                                        .children(native_host_reg::ChromiumBrowser::ALL.into_iter().map(
+                                            |browser| {
+                                                let id = SharedString::from(format!(
+                                                    "add-ext-{}",
+                                                    browser.display_name().to_ascii_lowercase()
+                                                ));
+                                                let label = format!(
+                                                    "Add to {}",
+                                                    browser.display_name()
+                                                );
+                                                self.focusable_chip(
+                                                    id.clone(),
+                                                    action_chip(theme, id, &label, false),
+                                                    false,
+                                                    theme,
+                                                    window,
+                                                    cx,
+                                                    move |this, _, cx| {
+                                                        this.add_extension_for_browser(browser, cx)
+                                                    },
+                                                )
+                                            },
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .text_color(theme.text_muted)
+                                        .child("1. Click a browser above to copy its extensions URL & locate the extension folder. 2. Paste (Ctrl+V) in browser, turn on Developer mode. 3. Drag the folder in or click Load unpacked."),
                                 )
                                 .child(self.ext_id_input.clone())
                                 .child(
@@ -1997,6 +2074,9 @@ fn action_chip(
     label: &str,
     active: bool,
 ) -> gpui::Stateful<gpui::Div> {
+    let active_hover = theme
+        .accent
+        .opacity(if theme.is_dark { 0.34 } else { 0.28 });
     div()
         .id(id)
         .px_2p5()
@@ -2005,25 +2085,26 @@ fn action_chip(
         .border_1()
         .border_color(if active { theme.accent } else { theme.control_border })
         .bg(if active {
-            theme.accent
+            theme.selection_bg
         } else {
             theme.surface
         })
         .text_size(px(13.0))
+        .when(active, |el| el.font_weight(gpui::FontWeight::SEMIBOLD))
         .text_color(if active {
-            theme.on_accent
+            theme.accent_text
         } else {
             theme.text_primary
         })
         .cursor_pointer()
-        .hover(|s| {
+        .hover(move |s| {
             s.bg(if active {
-                theme.accent_hover
+                active_hover
             } else {
                 theme.surface_hover
             })
         })
-        .active(|s| s.bg(theme.accent_hover).border_color(theme.accent))
+        .active(|s| s.bg(active_hover).border_color(theme.accent))
         .child(label.to_string())
 }
 
@@ -2048,7 +2129,21 @@ struct AppearancePreset {
     custom_bg_hex: Option<&'static str>,
 }
 
-const APPEARANCE_PRESETS: [AppearancePreset; 5] = [
+const APPEARANCE_PRESETS: [AppearancePreset; 7] = [
+    AppearancePreset {
+        label: "Graphite Dark",
+        theme: ThemeMode::OledDark,
+        accent: AccentColor::Sky,
+        contrast: ContrastMode::Default,
+        custom_bg_hex: Some("#16181d"),
+    },
+    AppearancePreset {
+        label: "Soft Paper",
+        theme: ThemeMode::Light,
+        accent: AccentColor::Sky,
+        contrast: ContrastMode::Default,
+        custom_bg_hex: Some("#f4f6f8"),
+    },
     AppearancePreset {
         label: "OLED Cyan",
         theme: ThemeMode::OledDark,

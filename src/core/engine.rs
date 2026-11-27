@@ -635,6 +635,28 @@ impl DownloadEngine {
         self.replace_url_and_cookies(id, new_url, None)
     }
 
+    /// Validates that a probed relink target supports byte-range resumption and matches the
+    /// expected file size before resuming against existing partial data.
+    fn validate_relink_probe(
+        probe: &ProbeResult,
+        expected_total_bytes: Option<u64>,
+    ) -> Result<(), EngineError> {
+        if !probe.supports_ranges {
+            return Err(EngineError::InvalidUrl(
+                "relink target does not support range requests".to_string(),
+            ));
+        }
+        if let Some(expected) = expected_total_bytes
+            && probe.total_bytes != Some(expected)
+        {
+            return Err(EngineError::InvalidUrl(format!(
+                "relink target size mismatch (expected {expected} bytes, got {:?})",
+                probe.total_bytes
+            )));
+        }
+        Ok(())
+    }
+
     pub fn pause_all(self: &Arc<Self>) {
         let mut changed = false;
         if let Ok(mut guard) = self.state.lock() {
@@ -1155,7 +1177,12 @@ impl DownloadEngine {
         }
 
         let mut meta = match existing_meta {
-            Some(m) if validators_match(&m, &probe) && m.total_bytes == probe.total_bytes => m,
+            Some(m)
+                if validators_match(&m, &probe)
+                    && Self::validate_relink_probe(&probe, m.total_bytes).is_ok() =>
+            {
+                m
+            }
             Some(_) if is_html_interstitial(probe.content_type.as_deref(), &item.filename) => {
                 return Err(TaskAbort::Failed(
                     "Server returned an HTML page instead of the file - partial data kept"
@@ -4958,5 +4985,28 @@ mod tests {
 
         server.abort();
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validate_relink_probe_requires_range_and_matching_size() {
+        let ok_probe = ProbeResult {
+            final_url: "https://cdn2.example.com/app.zip".into(),
+            total_bytes: Some(1024),
+            supports_ranges: true,
+            etag: None,
+            last_modified: None,
+            date: None,
+            content_disposition: None,
+            content_type: None,
+        };
+        assert!(DownloadEngine::validate_relink_probe(&ok_probe, Some(1024)).is_ok());
+        assert!(DownloadEngine::validate_relink_probe(&ok_probe, None).is_ok());
+        assert!(DownloadEngine::validate_relink_probe(&ok_probe, Some(2048)).is_err());
+
+        let no_range = ProbeResult {
+            supports_ranges: false,
+            ..ok_probe
+        };
+        assert!(DownloadEngine::validate_relink_probe(&no_range, Some(1024)).is_err());
     }
 }
