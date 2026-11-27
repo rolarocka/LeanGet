@@ -89,7 +89,9 @@ enum ForwardOutcome {
 /// Forwards a command to the owner published in the per-user discovery file. `Stale` means the
 /// name exists but no pipe is listening behind it (for example after a crash).
 fn forward_to_running(pipe_name: &str, cmd: &IpcCommand, deadline: Instant) -> ForwardOutcome {
-    let stale_after = Instant::now() + Duration::from_secs(3);
+    // The owner publishes the discovery file immediately before binding its pipe. 400 ms covers
+    // that window without stalling every start after a crash by the old 3 s grace.
+    let stale_after = Instant::now() + Duration::from_millis(400);
     loop {
         match send_ipc_command(pipe_name, cmd) {
             Ok(resp) if resp.ok => return ForwardOutcome::Delivered,
@@ -156,7 +158,10 @@ fn claim_single_instance(cli: &CliArgs) -> InstanceRole {
         match try_claim_pipe_name(&pipe_name) {
             Ok(true) => {
                 return match IpcServer::start_early(&pipe_name) {
-                    Ok((server, slot)) => InstanceRole::Primary(server, slot),
+                    Ok((server, slot)) => {
+                        let _ = OWNED_PIPE.set(pipe_name.clone());
+                        InstanceRole::Primary(server, slot)
+                    }
                     Err(err) => {
                         // Release the claim so the next start can bind instead of waiting.
                         unpublish_pipe_name(&pipe_name);
@@ -182,11 +187,19 @@ fn claim_single_instance(cli: &CliArgs) -> InstanceRole {
 fn install_panic_hook() {
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
+        // A crashed primary must not leave a discovery file that makes the next start wait for
+        // a pipe that no longer exists.
+        if let Some(pipe_name) = OWNED_PIPE.get() {
+            unpublish_pipe_name(pipe_name);
+        }
         #[cfg(debug_assertions)]
         eprintln!("[leanget] panic: {info}");
         default_hook(info);
     }));
 }
+
+/// Discovery-file name claimed by this process, removed on panic as well as on normal shutdown.
+static OWNED_PIPE: OnceLock<String> = OnceLock::new();
 
 fn main() -> ExitCode {
     install_panic_hook();
