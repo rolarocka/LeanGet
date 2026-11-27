@@ -16,6 +16,11 @@ impl AssetSource for EmbeddedAssets {
             "icons/play.svg" => Some(include_bytes!("../../resources/icons/play.svg")),
             "icons/opacity.svg" => Some(include_bytes!("../../resources/icons/opacity.svg")),
             "icons/expand.svg" => Some(include_bytes!("../../resources/icons/expand.svg")),
+            "icons/power.svg" => Some(include_bytes!("../../resources/icons/power.svg")),
+            "icons/focus.svg" => Some(include_bytes!("../../resources/icons/focus.svg")),
+            "icons/gauge.svg" => Some(include_bytes!("../../resources/icons/gauge.svg")),
+            "icons/pip.svg" => Some(include_bytes!("../../resources/icons/pip.svg")),
+            "icons/sliders.svg" => Some(include_bytes!("../../resources/icons/sliders.svg")),
             _ => None,
         };
         Ok(bytes.map(Cow::Borrowed))

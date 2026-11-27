@@ -47,6 +47,8 @@ pub struct SettingsView {
     current_card: &'static str,
     /// Section card most recently scrolled into view (avoids re-aligning on every Tab).
     last_revealed: Option<&'static str>,
+    /// Sidebar entry shown as current; follows nav clicks and keyboard focus.
+    nav_selected: &'static str,
     scroll_handle: gpui::ScrollHandle,
     scroll_anchors: HashMap<&'static str, gpui::ScrollAnchor>,
     ext_id_input: Entity<TextInput>,
@@ -172,6 +174,7 @@ impl SettingsView {
             input_cards: Vec::new(),
             current_card: "card-download",
             last_revealed: None,
+            nav_selected: NAV_SECTIONS[0].1,
             scroll_handle: gpui::ScrollHandle::new(),
             scroll_anchors: HashMap::new(),
             ext_id_input,
@@ -251,6 +254,7 @@ impl SettingsView {
         if let Some(anchor) = self.scroll_anchors.get(card) {
             anchor.scroll_to(window, cx);
             self.last_revealed = Some(card);
+            self.nav_selected = nav_section_for(card);
         }
     }
 
@@ -736,7 +740,7 @@ impl SettingsView {
                     .justify_between()
                     .pb_2()
                     .border_b_1()
-                    .border_color(theme.border)
+                    .border_color(theme.hairline)
                     .child(
                         div()
                             .flex()
@@ -800,6 +804,13 @@ impl SettingsView {
             )
             .child(
                 div()
+                    .flex()
+                    .flex_1()
+                    .min_h_0()
+                    .gap_4()
+                    .child(self.render_nav(theme, window, cx))
+                    .child(
+                div()
                     .id("settings-scroll")
                     .flex()
                     .flex_col()
@@ -844,7 +855,92 @@ impl SettingsView {
                     .child(self.card_schedule(theme, &cfg, window, cx))
                     .child(self.card_site_rules(theme, &cfg, window, cx))
                     .child(self.card_updates(theme, window, cx))
+                    ),
             )
+    }
+
+    /// Left category list; each entry scrolls to the first card of its group.
+    fn render_nav(
+        &mut self,
+        theme: ThemeTokens,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        div()
+            .id("settings-nav")
+            .w(px(168.0))
+            .flex_none()
+            .flex()
+            .flex_col()
+            .gap_0p5()
+            .children(NAV_SECTIONS.iter().map(|&(label, card)| {
+                let active = self.nav_selected == card;
+                let handle = self.control_handle(format!("nav-{card}"), cx);
+                let focused = handle.is_focused(window);
+                let go = move |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
+                    this.nav_selected = card;
+                    this.last_revealed = Some(card);
+                    this.card_anchor(card).scroll_to(window, cx);
+                    cx.notify();
+                };
+                div()
+                    .id(SharedString::from(format!("nav-{card}")))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .h(px(34.0))
+                    .px_2()
+                    .rounded(crate::ui::theme::metrics::RADIUS_MD)
+                    .border_1()
+                    .border_color(if focused { theme.text_primary } else { gpui::transparent_black() })
+                    .when(active, |el| el.bg(theme.surface_alt))
+                    .text_size(px(13.0))
+                    .text_color(if active { theme.text_primary } else { theme.text_muted })
+                    .when(active, |el| el.font_weight(gpui::FontWeight::SEMIBOLD))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme.surface_hover).text_color(theme.text_primary))
+                    .track_focus(&handle)
+                    .tab_stop(true)
+                    .on_key_down(cx.listener(move |this, ev: &gpui::KeyDownEvent, window, cx| {
+                        if is_activation_key(ev) {
+                            go(this, window, cx);
+                        }
+                    }))
+                    .on_click(cx.listener(move |this, _: &gpui::ClickEvent, window, cx| {
+                        go(this, window, cx);
+                    }))
+                    .child(
+                        div()
+                            .w(px(3.0))
+                            .h(px(16.0))
+                            .rounded(px(2.0))
+                            .bg(if active { theme.accent } else { gpui::transparent_black() }),
+                    )
+                    .child(label)
+            }))
+    }
+}
+
+/// Sidebar categories: label and the card each one scrolls to.
+const NAV_SECTIONS: [(&str, &str); 7] = [
+    ("Downloads", "card-download"),
+    ("Appearance", "card-appearance"),
+    ("Behavior", "card-close"),
+    ("Browser", "card-extension"),
+    ("Schedule", "card-schedule"),
+    ("Site rules", "card-rules"),
+    ("Updates", "card-updates"),
+];
+
+/// Maps any card id to the sidebar entry that owns it.
+fn nav_section_for(card: &str) -> &'static str {
+    match card {
+        "card-speed" | "card-concurrency" => "card-download",
+        "card-startup" => "card-close",
+        other => NAV_SECTIONS
+            .iter()
+            .find(|(_, c)| *c == other)
+            .map_or(NAV_SECTIONS[0].1, |(_, c)| c),
     }
 }
 
@@ -852,6 +948,26 @@ impl SettingsView {
 mod tests {
     use super::*;
     use std::cell::RefCell;
+
+    #[test]
+    fn every_card_maps_to_a_sidebar_entry() {
+        let cards = [
+            ("card-download", "card-download"),
+            ("card-speed", "card-download"),
+            ("card-concurrency", "card-download"),
+            ("card-appearance", "card-appearance"),
+            ("card-close", "card-close"),
+            ("card-startup", "card-close"),
+            ("card-extension", "card-extension"),
+            ("card-schedule", "card-schedule"),
+            ("card-rules", "card-rules"),
+            ("card-updates", "card-updates"),
+        ];
+        for (card, section) in cards {
+            assert_eq!(nav_section_for(card), section, "{card}");
+        }
+        assert!(NAV_SECTIONS.iter().all(|(_, c)| nav_section_for(c) == *c));
+    }
 
     #[test]
     fn autostart_success_passes_arguments_through() {

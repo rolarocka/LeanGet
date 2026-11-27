@@ -2211,7 +2211,7 @@ impl Render for MainView {
                                     AfterCompletionAction::Sleep => "After: Sleep",
                                     AfterCompletionAction::Shutdown => "After: Shutdown",
                                 };
-                                row_button(theme, "after-hook-btn", after_label)
+                                status_button(theme, "after-hook-btn", "icons/power.svg", after_label)
                                     .when(after != AfterCompletionAction::None, |el| {
                                         el.text_color(theme.accent_text).border_color(theme.accent)
                                     })
@@ -2230,7 +2230,7 @@ impl Render for MainView {
                                     .on_click(cx.listener(|this, _, _, cx| this.toggle_after_hook(cx)))
                             })
                             .child(
-                                row_button(theme, "focus-mode-btn", "Focus 2M")
+                                status_button(theme, "focus-mode-btn", "icons/focus.svg", "Focus 2M")
                                     .when(focus_active, |el| {
                                         el.bg(theme.selection_bg)
                                             .border_color(theme.accent)
@@ -2252,7 +2252,7 @@ impl Render for MainView {
                             )
                             .child(
                                 tnum(
-                                    row_button(theme, "speed-pill", SharedString::from(speed_label))
+                                    status_button(theme, "speed-pill", "icons/gauge.svg", SharedString::from(speed_label))
                                         .when(speed_handle.is_focused(window), |el| {
                                             el.border_color(theme.text_primary)
                                         })
@@ -2271,7 +2271,7 @@ impl Render for MainView {
                                 ),
                             )
                             .child(
-                                row_button(theme, "mini-btn", "Mini View")
+                                status_button(theme, "mini-btn", "icons/pip.svg", "Mini View")
                                     .when(mini_handle.is_focused(window), |el| {
                                         el.border_color(theme.text_primary)
                                     })
@@ -2289,7 +2289,7 @@ impl Render for MainView {
                                     })),
                             )
                             .child(
-                                row_button(theme, "settings-btn", "Settings")
+                                status_button(theme, "settings-btn", "icons/sliders.svg", "Settings")
                                     .when(settings_handle.is_focused(window), |el| {
                                         el.border_color(theme.text_primary)
                                     })
@@ -2787,6 +2787,33 @@ fn context_menu_item(
         .cursor_pointer()
         .hover(move |s| s.bg(theme.surface_hover))
         .on_click(on_click)
+        .child(label.into())
+}
+
+/// Ghost button with a leading icon for the status bar; the transparent border carries the
+/// keyboard focus ring.
+fn status_button(
+    theme: ThemeTokens,
+    id: impl Into<gpui::ElementId>,
+    path: &'static str,
+    label: impl Into<SharedString>,
+) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .gap_1p5()
+        .h(px(28.0))
+        .px_2p5()
+        .rounded(metrics::RADIUS_MD)
+        .border_1()
+        .border_color(gpui::transparent_black())
+        .text_size(metrics::TEXT_CAPTION)
+        .text_color(theme.text_muted)
+        .cursor_pointer()
+        .hover(|s| s.bg(theme.surface_hover).text_color(theme.text_primary))
+        .active(|s| s.bg(theme.surface_hover))
+        .child(icon(path, theme.text_muted))
         .child(label.into())
 }
 
