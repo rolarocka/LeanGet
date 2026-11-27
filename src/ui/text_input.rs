@@ -1,4 +1,5 @@
 use std::ops::Range;
+use std::rc::Rc;
 
 use gpui::{
     App, Bounds, ClipboardItem, Context, CursorStyle, ElementId, ElementInputHandler, Entity,
@@ -47,7 +48,7 @@ pub fn bind_text_input_keys(cx: &mut App) {
     ]);
 }
 
-type SubmitCallback = Box<dyn Fn(String, &mut Window, &mut App)>;
+type SubmitCallback = Rc<dyn Fn(String, &mut Window, &mut App)>;
 
 pub struct TextInput {
     focus_handle: FocusHandle,
@@ -98,7 +99,7 @@ impl TextInput {
         &mut self,
         callback: impl Fn(String, &mut Window, &mut App) + 'static,
     ) {
-        self.on_submit = Some(Box::new(callback));
+        self.on_submit = Some(Rc::new(callback));
     }
 
     pub fn text(&self) -> &str {
@@ -199,9 +200,12 @@ impl TextInput {
     }
 
     fn submit(&mut self, _: &Submit, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(cb) = &self.on_submit {
+        // Run the callback after this input update has been returned to the app: applying a hex
+        // colour re-themes and re-writes the same input, which would otherwise re-enter its
+        // entity update and abort. `Window::defer` runs at the end of the app effect cycle.
+        if let Some(cb) = self.on_submit.clone() {
             let value = self.content.to_string();
-            cb(value, window, cx);
+            window.defer(cx, move |window, cx| cb(value, window, cx));
         }
     }
 
