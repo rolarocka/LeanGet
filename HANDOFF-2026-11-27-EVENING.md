@@ -12,8 +12,8 @@ Mini-View/row controls, and actionable anti-bot status hints. The next phase is 
 
 - Root: `C:\Users\Admin\Documents\GitHub\LeanGet`
 - `main` @ `c37d101` (refactor + verification handoff, pushed).
-- This work: branch `feat/section-9-remote-zip`, feature commit `30f2e60`; the docs/plan
-  follow-up (this file) comes after it.
+- This work: branch `feat/section-9-remote-zip`; feature + docs commit `30f2e60`, plus a
+  follow-up that pins this hash (`12c74ae`).
 - Working tree clean after the commit; `target\release\leanget.exe` is current (see below).
 
 ## Delivered
