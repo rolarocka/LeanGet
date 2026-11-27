@@ -147,4 +147,37 @@ Once the Chrome Web Store / Edge / AMO listings are live, flip `STORE_PUBLISHED`
    - Add mock/local integration tests ensuring header preservation, `If-Range` resume, and
      fallback behavior remain green.
 
+## 10. `refactor/large-files` Verification (2026-11-27, evening)
+
+Branch `refactor/large-files`, HEAD `bafd579` (`refactor: split engine and settings_view into
+modules`), working tree clean before and after the run. This closes the "Pending for tonight's
+Windows PC run" note from that commit.
+
+| Check | Result |
+|---|---|
+| `cargo clippy --all-targets -- -D warnings` | **PASS** (0 warnings; only the upstream `proc-macro-error2` future-incompat note) |
+| `cargo test` | **PASS** (155 lib + 6 `leanget-host`, 0 failed) |
+| `cargo build --release` | **PASS** |
+| `target\release\leanget.exe --smoke-exit-ms 1500` | **PASS** (process gone after ~3 s; no exit code is observable because the release binary is `windows_subsystem`) |
+| `node --check extension\background.js` / `content.js` / `popup.js` | **PASS** |
+| `node extension\batch.test.js` | **PASS** (200 items -> 3 messages, all <= 256 KiB) |
+| `git diff --check` | **PASS** |
+
+UI checks against the release binary (started with the shipped `start_minimized_to_tray = true`,
+so the window was opened with the IPC `show_main` command):
+
+- Main view renders: intake bar, `Download` CTA, empty state with `Paste from clipboard`, and the
+  toolbar (`After: Off`, `Focus 2M`, `5.0 MB/s`, `Mini View`, `Settings`).
+- Settings panel renders after the `settings_view` split: `Download Folder` + `Browse`,
+  `Default Speed Limit` chips, `Concurrency & Segments` steppers, `Appearance` presets,
+  `Close Button`, `Startup & Behavior`, `Chrome / Brave / Edge Extension Bridge`
+  (`Native Host: Chrome ✓ · Edge ✓ · Brave ✓`), `Night Mode / Download Schedule`,
+  `Per-Domain Site Rules`, `Updates (Opt-In)`.
+- Wheel scrolling over the panel works; the lower cards are reachable.
+- Window closed through `WM_CLOSE`; the process exited and the tray/pipe cleanup stayed silent.
+
+Not re-checked tonight: keyboard Tab order (verified on `main` in the earlier session), light
+theme, 100/125/150/200 % DPI, long German labels, and a live end-to-end download. Screenshots
+are in `%TEMP%\leanget-ui-*.png` and are not committed.
+
 
