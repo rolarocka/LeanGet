@@ -80,6 +80,12 @@ pub(in crate::core) struct ActiveControl {
     /// Slowly-averaged speed used only for the ETA, so the remaining time does not jitter with
     /// bursty network/write throughput. Zero until the first non-zero sample.
     pub(in crate::core) eta_speed: f64,
+    /// Seconds of speed samples collected so far; the ETA stays hidden during the warm-up.
+    pub(in crate::core) eta_warm_secs: f64,
+    /// Remaining seconds as currently shown. It counts down on its own and is only nudged
+    /// towards each new estimate, so the display never jumps with throughput noise.
+    pub(in crate::core) eta_shown: Option<f64>,
+    pub(in crate::core) eta_shown_at: Option<Instant>,
     pub(in crate::core) resume_after_stop: bool,
     /// Set by `cancel_remove(.., true)`: also delete the target if the task finishes anyway.
     pub(in crate::core) delete_target_on_remove: bool,
@@ -99,12 +105,46 @@ fn ema_step(prev: f64, sample: f64, dt_secs: f64, tau_secs: f64) -> f64 {
     prev + (sample - prev) * alpha
 }
 
-/// Remaining seconds for `total - downloaded` at `speed_bps`; `None` when the speed is unknown.
-fn eta_from_speed(total: u64, downloaded: u64, speed_bps: u64) -> Option<u64> {
+/// The ETA stays hidden until this many seconds of speed samples exist.
+const ETA_WARMUP_SECS: f64 = 3.0;
+/// How slowly the shown ETA is pulled towards a new estimate.
+const ETA_SMOOTH_TAU_SECS: f64 = 10.0;
+
+/// Advances the shown remaining time: it counts down by `dt_secs` on its own and is only nudged
+/// towards `estimate`, so throughput noise cannot make the display jump. `None` input seeds from
+/// the estimate; a missing estimate just keeps counting down.
+fn eta_countdown_step(shown: Option<f64>, estimate: Option<f64>, dt_secs: f64) -> Option<f64> {
+    let dt = dt_secs.max(0.0);
+    let projected = shown.map(|s| (s - dt).max(0.0));
+    match (projected, estimate) {
+        (None, estimate) => estimate,
+        (Some(p), None) => Some(p),
+        (Some(p), Some(e)) => Some(p + (e - p) * (1.0 - (-dt / ETA_SMOOTH_TAU_SECS).exp())),
+    }
+}
+
+/// Remaining whole seconds to display for one active download, updating its countdown state.
+fn stable_eta_secs(
+    ctrl: &mut ActiveControl,
+    total: u64,
+    downloaded: u64,
+    eta_speed_bps: u64,
+    now: Instant,
+) -> Option<u64> {
+    let dt = ctrl
+        .eta_shown_at
+        .map_or(0.0, |at| now.saturating_duration_since(at).as_secs_f64());
+    ctrl.eta_shown_at = Some(now);
     if downloaded >= total {
+        ctrl.eta_shown = None;
         return Some(0);
     }
-    (total - downloaded).checked_div(speed_bps)
+    if ctrl.eta_warm_secs < ETA_WARMUP_SECS {
+        return None;
+    }
+    let estimate = (eta_speed_bps > 0).then(|| (total - downloaded) as f64 / eta_speed_bps as f64);
+    ctrl.eta_shown = eta_countdown_step(ctrl.eta_shown, estimate, dt);
+    ctrl.eta_shown.map(|secs| secs.round() as u64)
 }
 
 pub(in crate::core) const HOST_BACKOFF_SECS: u64 = 120;
@@ -831,6 +871,9 @@ impl DownloadEngine {
                 last_sample_at: Instant::now(),
                 smoothed_speed: 0.0,
                 eta_speed: 0.0,
+                eta_warm_secs: 0.0,
+                eta_shown: None,
+                eta_shown_at: None,
                 resume_after_stop: false,
                 delete_target_on_remove: false,
                 segment_counters: Arc::new(Mutex::new(Vec::new())),
@@ -972,6 +1015,7 @@ impl DownloadEngine {
                     ctrl.smoothed_speed * 0.7 + instant_bps * 0.3
                 };
                 ctrl.eta_speed = ema_step(ctrl.eta_speed, instant_bps, elapsed, ETA_SPEED_TAU_SECS);
+                ctrl.eta_warm_secs += elapsed;
                 ctrl.last_sample_bytes = current;
                 ctrl.last_sample_at = now;
             }
@@ -1004,13 +1048,17 @@ impl DownloadEngine {
         let mut total_sample_speed = 0u64;
         for (id, downloaded, speed_bps, eta_bps, seg_fracs) in updates {
             total_sample_speed = total_sample_speed.saturating_add(speed_bps);
-            if let Some(item) = guard.items.iter_mut().find(|i| i.id == id) {
+            let state = &mut *guard;
+            if let Some(item) = state.items.iter_mut().find(|i| i.id == id) {
                 item.downloaded_bytes = downloaded;
                 item.speed_bps = speed_bps;
                 item.segment_progress = seg_fracs;
-                item.eta_secs = item
-                    .total_bytes
-                    .and_then(|total| eta_from_speed(total, downloaded, eta_bps));
+                item.eta_secs = match (item.total_bytes, state.active.get_mut(&id)) {
+                    (Some(total), Some(ctrl)) => {
+                        stable_eta_secs(ctrl, total, downloaded, eta_bps, now)
+                    }
+                    _ => None,
+                };
             }
         }
         guard.stats.peak_speed_bps = guard.stats.peak_speed_bps.max(total_sample_speed);
@@ -1208,12 +1256,77 @@ mod tests {
         assert!((avg - 1000.0).abs() < 1.0);
     }
 
+    fn test_control() -> ActiveControl {
+        ActiveControl {
+            cancel_tx: watch::channel(StopReason::Running).0,
+            live_bytes: Arc::new(AtomicU64::new(0)),
+            last_sample_bytes: 0,
+            last_sample_at: Instant::now(),
+            smoothed_speed: 0.0,
+            eta_speed: 0.0,
+            eta_warm_secs: 0.0,
+            eta_shown: None,
+            eta_shown_at: None,
+            resume_after_stop: false,
+            delete_target_on_remove: false,
+            segment_counters: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
     #[test]
-    fn eta_from_speed_handles_unknown_speed_and_completion() {
-        assert_eq!(eta_from_speed(1000, 0, 100), Some(10));
-        assert_eq!(eta_from_speed(1000, 500, 0), None);
-        assert_eq!(eta_from_speed(1000, 1000, 0), Some(0));
-        assert_eq!(eta_from_speed(1000, 1200, 5), Some(0));
+    fn eta_counts_down_steadily_and_ignores_estimate_noise() {
+        // 600 s remain and the true value falls 1 s per second, but every estimate is off by
+        // +-250 s (alternating), as raw throughput noise would make it.
+        let mut shown = eta_countdown_step(None, Some(600.0), 0.0);
+        assert_eq!(shown, Some(600.0));
+        let mut max_step_back = 0.0_f64;
+        for tick in 0..60 {
+            let truth = 600.0 - f64::from(tick + 1);
+            let noisy = if tick % 2 == 0 { truth - 250.0 } else { truth + 250.0 };
+            let next = eta_countdown_step(shown, Some(noisy), 1.0);
+            let (prev, now) = (shown.unwrap_or(0.0), next.unwrap_or(0.0));
+            // Counting down is 1 s per second; noise may add or remove only a few seconds.
+            max_step_back = max_step_back.max((now - prev).abs());
+            shown = next;
+        }
+        // Raw estimates swing by 500 s per second; the shown value may move only a few seconds.
+        assert!(max_step_back < 30.0, "ETA jumped by {max_step_back} s in one second");
+        // After a minute the display must still sit near the real remaining time (540 s).
+        let end = shown.unwrap_or(0.0);
+        assert!((end - 540.0).abs() < 30.0, "ETA drifted to {end}");
+    }
+
+    #[test]
+    fn eta_converges_to_a_sustained_new_estimate() {
+        let mut shown = Some(600.0);
+        for _ in 0..180 {
+            shown = eta_countdown_step(shown, Some(200.0), 1.0);
+        }
+        // True remaining time fell to 200 s, so the estimate stays at 200; shown must follow.
+        assert!(shown.unwrap_or(f64::MAX) < 205.0);
+    }
+
+    #[test]
+    fn eta_keeps_counting_down_without_an_estimate_and_never_goes_negative() {
+        let shown = eta_countdown_step(Some(10.0), None, 4.0);
+        assert_eq!(shown, Some(6.0));
+        assert_eq!(eta_countdown_step(Some(2.0), None, 5.0), Some(0.0));
+    }
+
+    #[test]
+    fn eta_is_hidden_during_warmup_then_seeded_and_zero_when_complete() {
+        let now = Instant::now();
+        let mut ctrl = test_control();
+        ctrl.eta_warm_secs = 1.0;
+        assert_eq!(stable_eta_secs(&mut ctrl, 1000, 100, 100, now), None);
+
+        ctrl.eta_warm_secs = 3.5;
+        assert_eq!(stable_eta_secs(&mut ctrl, 1000, 100, 100, now), Some(9));
+        // No speed known yet: nothing to show on a fresh control, and completion still yields 0.
+        let mut fresh = test_control();
+        fresh.eta_warm_secs = 5.0;
+        assert_eq!(stable_eta_secs(&mut fresh, 1000, 100, 0, now), None);
+        assert_eq!(stable_eta_secs(&mut fresh, 1000, 1000, 0, now), Some(0));
     }
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
