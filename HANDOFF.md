@@ -217,4 +217,32 @@ are in `%TEMP%\leanget-ui-*.png` and are not committed.
 - Real TLS impersonation (`wreq`/`rquest`) would replace the pinned `reqwest 0.12` +
   `rustls-tls` stack (AGENTS invariant) and still needs an explicit decision; not done.
 
+## 12. Fluent redesign (2026-11-28, overrides "No redesign" in §Settled decisions)
+
+The user asked for a more modern look and approved a redesign from a clickable mockup
+(claude.ai artifact "LeanGet Redesign": main window, Settings › Appearance, Mini view).
+Landed on `main`, all pushed:
+
+| Commit | Content |
+|---|---|
+| `0dbc3ae` | Stage 1: settings cards no longer shrink/clip (`flex_shrink_0`); `ThemeMode::Dark` (Graphite tonal surfaces `#0E1014/#161920/#1E222B/#262B36`), OLED stays pure black, System-dark → Graphite; `hairline` token + `theme::metrics` (radius 4/6/8/10, text 12/13/14/20); `segmented_group`/`segment`/`preset_tile` widgets |
+| `a20bddc` | Stage 2: `use_windows_accent` (HKCU `DWM\AccentColor`, 1 s cache), `main_backdrop` Solid/Mica/Acrylic (Mica = DWM backdrop + `DwmExtendFrameIntoClientArea`, Acrylic = GPUI `Blurred`), `density` Comfortable/Compact; custom/Windows accents lifted to 3:1 on `bg` |
+| `c1651b0` | Stage 3: settings category sidebar (`NAV_SECTIONS`, `nav_section_for`), status bar ghost buttons with SVG icons (`resources/icons/{power,focus,gauge,pip,sliders}.svg`) |
+| `1f68cf1` | Fix: settings scroll column `min_w_0` (cards overflowed right of the sidebar) |
+| `a054ca1` | Segmented download filters; `row_button`/`row_icon_button` are ghost buttons |
+
+Verified: clippy 0 warnings, `cargo test` 167 + 6 + 1 green, release build + smoke. UI checked in
+the running release build: OLED dark (settings, sidebar, status icons, filters, row buttons),
+Light + Mica (blue-grey tint vs. white Solid) + Compact rows, Windows accent (red) follows the OS.
+
+Open / next:
+- `Paste from clipboard` (empty state) became a ghost button and reads weakly — give it emphasis.
+- `Clear completed` still has its own bordered style.
+- Delete-armed `Confirm delete` not re-checked with ghost buttons.
+- Not checked: other DPI, long German labels, sidebar keyboard flow, Comfortable vs. Compact
+  side by side, Mica on Windows 10 (no-op expected).
+- Mockup ideas not built: title bar with integrated URL field, file-type tiles in rows, mini-view
+  progress ring.
+- Test leftover: `rust-logo-blk.svg` (2 KB) in `%USERPROFILE%\Downloads` and its list entry.
+
 
