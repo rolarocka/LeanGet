@@ -10,23 +10,25 @@ audit state and what comes next.
 - Branch `main`, base commit `acf6690`, code commit `4ede904` (10 source files), plus the docs
   commit that adds this handoff and RUNBOOK section 13.
 - R2-01..R2-11, R3-01..R3-07 and R4 A1/A2/B1/C1 are implemented. The D1 long-body test is added.
-  11 files changed in total (10 code/config + `docs/RUNBOOK.md`).
+- **Follow-up (same evening, Windows host):** the suite was run for real and two test-only defects
+  were fixed in the working tree (`src/ui/zip_preview.rs`, `src/core/engine.rs` test module). No
+  production code changed. Details in RUNBOOK section 13.
 - This is the **audit state, not a release.** No tag, no published assets, no version bump.
 
 ## Verified gates
 
 | Gate | Result |
 |---|---|
-| `cargo test --target x86_64-pc-windows-gnu --no-run` | PASS (compile only, 4 test binaries) |
-| `cargo clippy --all-targets --target x86_64-pc-windows-gnu -- -D warnings` | PASS (0 warnings) |
+| `cargo test` (Windows, native msvc, 3 full runs) | PASS: 230 lib + 6 host + 1 integration |
+| `cargo clippy --all-targets -- -D warnings` | PASS (0 warnings) |
 | `node extension/batch.test.js` | PASS |
 | `node extension/sender.test.js` | PASS |
-| `node --check` on the seven extension JS files | PASS |
 | `git grep -nI -E '[[:blank:]]+$'` | PASS (exit 1, no trailing whitespace) |
 | `git diff --check` | PASS |
+| `cargo build --release` + `leanget.exe --smoke-exit-ms 1200` | PASS (exit 0) |
 
-**Windows runtime NOT RUN.** No Windows host or Wine here; the Rust tests are compile-verified
-only. Live UI, IPC, browser bridge and the release smoke still need a Windows pass.
+The earlier compile-only gates (`--target x86_64-pc-windows-gnu --no-run`) still stand; they were
+what the audit had. **Live UI, IPC and browser-bridge passes are still outstanding.**
 
 ## Changed files
 
@@ -46,6 +48,9 @@ only. Live UI, IPC, browser bridge and the release smoke still need a Windows pa
 
 ## Open gaps
 
+- A completed row is published (`execute_download` -> `sync_item_metadata`) before
+  `run_download_task` increments `total_completed_count`; the UI can briefly show the row as
+  completed while the stats card is one behind. Already visible during SHA-256/extraction.
 - `Authorization` is not stripped on a cross-origin redirect of an already resolved URL; 307/308
   request-body semantics unimplemented (GET/HEAD only today).
 - Blocking file I/O runs on the 2-worker network runtime.
@@ -56,8 +61,7 @@ only. Live UI, IPC, browser bridge and the release smoke still need a Windows pa
 
 ## Next steps
 
-1. On a Windows machine: run `cargo test` (not just `--no-run`), the release smoke
-   (`leanget.exe --smoke-exit-ms 1200`) and a live UI/IPC/browser pass.
+1. Live UI/IPC/browser pass on Windows (the automated gates and the release smoke are green).
 2. Then decide on a focused R5 for the open gaps above.
 
 ## Notes for the next agent

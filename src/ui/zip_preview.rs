@@ -212,11 +212,20 @@ mod tests {
         assert_eq!(preview.selected_entries().len(), 500);
     }
 
-    #[test]
-    fn close_cancels_the_current_preview() {
+    #[tokio::test]
+    async fn close_cancels_the_current_preview() {
         let mut controller = ZipPreviewController::new();
         let (_, cancel) = controller.open("u".into(), "a.zip".into(), HeaderMap::new());
+        // In-flight Range requests hold a clone of this receiver and wait on `changed()`.
+        // Closing sends the cancel signal and then drops the preview (which closes the
+        // channel); either way the waiter must be released instead of hanging forever.
+        let mut waiter = cancel.clone();
         controller.close();
-        assert!(cancel.has_changed().unwrap_or(false));
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(1), waiter.changed())
+                .await
+                .is_ok(),
+            "closing the preview must release in-flight cancellation waiters"
+        );
     }
 }

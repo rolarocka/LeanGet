@@ -279,8 +279,24 @@ Verification gates (run in this environment):
 | `git grep -nI -E '[[:blank:]]+$'` | PASS (exit 1, no trailing whitespace) |
 | `git diff --check` | PASS |
 
-**Windows runtime NOT RUN.** No Windows host or Wine in this environment; the Rust tests are
-compile-verified only. Live UI, IPC, browser bridge and the release smoke still need a Windows pass.
+**Windows runtime pass (2026-11-28, later; native `x86_64-pc-windows-msvc`):** `cargo test` green
+(230 lib + 6 host + 1 integration, three consecutive full runs), `cargo clippy --all-targets --
+-D warnings` PASS, both extension tests PASS, whitespace and `git diff --check` PASS,
+`cargo build --release` PASS, `leanget.exe --smoke-exit-ms 1200` exit 0. Two tests had to be
+corrected first (test-only, no production change) because the suite had never actually run on
+Windows:
+
+- `ui::zip_preview::tests::close_cancels_the_current_preview` asserted `has_changed() == true`.
+  `close()` sends the cancel signal and then drops the preview, which drops the sender, so a
+  receiver reports a closed channel (`Err`) instead of a change. The test now waits on
+  `changed()` and fails only if the waiter is never released, which is what in-flight Range
+  requests actually depend on.
+- `core::engine::tests::queue_storm_respects_caps_and_never_resurrects_completed` could read a
+  drained snapshot while the last task had already persisted its `Completed` row but not yet
+  incremented `total_completed_count` (both happen in `run_download_task`, the row is published
+  earlier by `execute_download`). The drain loop now also requires an empty `active` task table.
+
+Still outstanding on Windows: live UI, IPC and browser-bridge pass.
 
 Open gaps (not fixed in R2-R4):
 

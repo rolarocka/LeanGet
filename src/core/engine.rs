@@ -1868,7 +1868,16 @@ mod tests {
                 .iter()
                 .filter(|item| !is_final_status(&item.status))
                 .count();
-            if outstanding == 0 && snap.active_count == 0 {
+            // `execute_download` persists the completed row before `run_download_task` removes
+            // the task from `active` and increments the lifetime counter in the same critical
+            // section. A drained snapshot can therefore still be one increment behind, so wait
+            // for the task table as well before asserting on the completion stats.
+            let tasks_running = engine
+                .state
+                .lock()
+                .map(|guard| !guard.active.is_empty())
+                .unwrap_or(true);
+            if outstanding == 0 && snap.active_count == 0 && !tasks_running {
                 break;
             }
             assert!(
