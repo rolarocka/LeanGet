@@ -1,6 +1,6 @@
 # Privacy Policy for LeanGet
 
-_Last updated: 2026-11-26_
+_Last updated: 2026-11-28_
 
 LeanGet is an open-source, local-first Windows 11 download manager and companion Chromium Manifest V3 extension. It is built to perform transfers directly on your machine without accounts, telemetry, or third-party tracking.
 
@@ -16,7 +16,7 @@ LeanGet is an open-source, local-first Windows 11 download manager and companion
   - An **HTTP proxy** only if you explicitly configure one in **Settings → HTTP Proxy**.
   - The GitHub Releases API (`api.github.com/repos/rolarocka/LeanGet/releases/latest`) **only** when you manually click **Check for updates** in Settings — never automatically on startup or in the background.
 - **`leanget-host.exe`** makes **no network connections**; it bridges JSON messages locally between your browser and `leanget.exe` over a per-user Windows Named Pipe (`\\.\pipe\LeanGet.IPC.<random>`, discovered via `%LOCALAPPDATA%\LeanGet\ipc-pipe`).
-- TLS connections use `rustls` with Windows native certificate roots (`rustls-native-certs`).
+- TLS connections use `rustls` with the bundled Mozilla root certificates (`webpki-roots`). The Windows certificate store is not consulted, so certificates that are only trusted through a corporate or locally installed root will not validate.
 
 ## 3. Browser Extension Permissions & Data Handling (`extension/`)
 
@@ -45,8 +45,9 @@ Everything LeanGet persists stays locally under your Windows user profile (or `<
 - **Settings**: `%APPDATA%\LeanGet\config.toml` (download folder, theme/appearance, proxy URL, mini-view position/transparency/backdrop/auto-collapse, archive/Recycle Bin/MOTW options, site rules, schedule, limits).
 - **Transfer queue & local stats**: `%APPDATA%\LeanGet\state.toml` (queue items, filenames, source URLs, byte counts, failure reasons, timestamps, cumulative byte/count/peak-speed counters; corrupted files are rotated to `.corrupt` backups locally).
 - **In-progress download artifacts**: `<target>.leanget.part` and `<target>.leanget.meta` inside your chosen download folder until finalized.
-- **Native Messaging registration (optional)**: Clicking **Register Native Host** in Settings writes `%APPDATA%\LeanGet\leanget-host.json` and `HKCU\Software\{Google\Chrome,BraveSoftware\Brave-Browser,Microsoft\Edge}\NativeMessagingHosts\dev.rolarocka.leanget`.
+- **Native Messaging registration**: When `leanget-host.exe` sits next to `leanget.exe`, every launch (and the **Register Native Host** button in Settings) writes `%APPDATA%\LeanGet\leanget-host.json` and `HKCU\Software\{Google\Chrome,BraveSoftware\Brave-Browser,Microsoft\Edge}\NativeMessagingHosts\dev.rolarocka.leanget`. Nothing is written outside your user profile (`HKCU`).
 - **Autostart (optional)**: Toggling **Start with Windows** manages `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\LeanGet`.
+- **Legal notices (optional)**: Opening the license, third-party or privacy text from **Settings → About** unpacks the embedded document to `%TEMP%\LeanGet-notices\` and opens it in your default text viewer.
 - **Clipboard monitor (Full Window only)**: While the main window is open, LeanGet checks clipboard text locally to pre-fill direct HTTP/HTTPS download URLs or match SHA-256 digests during hash verification. Clipboard contents are never transmitted anywhere.
 
 ## 6. Deleting Your Data

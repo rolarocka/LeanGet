@@ -47,7 +47,7 @@ jobs:
           Copy-Item "target\release\leanget.exe" "$stage\"
           Copy-Item "target\release\leanget-host.exe" "$stage\"
           Copy-Item -Recurse "extension" "$stage\extension"
-          Copy-Item "LICENSE", "PRIVACY.md", "THIRD_PARTY_NOTICES.md", "README.md" "$stage\"
+          Copy-Item "LICENSE", "PRIVACY.md", "THIRD_PARTY_NOTICES.md", "THIRD_PARTY_LICENSES.txt", "README.md" "$stage\"
           Set-Content -Path "$stage\portable.flag" -Value "portable=1" -NoNewline
 
           New-Item -ItemType Directory -Force -Path "release-assets" | Out-Null

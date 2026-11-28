@@ -139,7 +139,11 @@ Packaging lives in [packaging/leanget.iss](packaging/leanget.iss) (Inno Setup) a
 
 ## License, privacy and third parties
 
-- **License:** GNU General Public License v3.0, see [LICENSE](LICENSE)
+Copyright © 2026 rolarocka. LeanGet is free software and comes with **absolutely no warranty**.
+
+- **License:** GNU General Public License v3.0 only, see [LICENSE](LICENSE)
 - **Privacy:** zero telemetry, local-only data, see [PRIVACY.md](PRIVACY.md)
-- **Third-party notices:** [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)
+- **Third-party notices:** [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md), with the full license texts in [THIRD_PARTY_LICENSES.txt](THIRD_PARTY_LICENSES.txt)
+
+All three documents are also embedded in `leanget.exe`: open **Settings → About** to read them offline.
 - **Changelog:** [CHANGELOG.md](CHANGELOG.md)

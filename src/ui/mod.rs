@@ -1,4 +1,5 @@
 pub mod assets;
+pub mod legal;
 pub mod main_view;
 pub mod mini_view;
 pub mod settings_view;

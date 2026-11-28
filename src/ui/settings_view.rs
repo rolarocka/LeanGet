@@ -931,7 +931,7 @@ const NAV_SECTIONS: [(&str, &str); 7] = [
     ("Browser", "card-extension"),
     ("Schedule", "card-schedule"),
     ("Site rules", "card-rules"),
-    ("Updates", "card-updates"),
+    ("About", "card-updates"),
 ];
 
 /// Maps any card id to the sidebar entry that owns it.

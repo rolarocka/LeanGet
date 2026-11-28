@@ -2,7 +2,9 @@
 
 LeanGet (`leanget` and `leanget-host`) is licensed under the **GNU General Public License v3.0** (`GPL-3.0-only`). See [LICENSE](LICENSE) for the full license text.
 
-This document lists the third-party software components resolved in `Cargo.lock` (`cargo metadata`, 617 packages total across all targets and build dependencies) together with their declared SPDX license expressions and upstream repositories.
+This document lists the third-party software components resolved in `Cargo.lock` (`cargo metadata`, 617 packages across all targets; **452 of them are compiled into the Windows binaries**) together with their declared SPDX license expressions and upstream repositories.
+
+**Full license and copyright texts** of every crate that is compiled into `leanget.exe` / `leanget-host.exe` are reproduced in [THIRD_PARTY_LICENSES.txt](THIRD_PARTY_LICENSES.txt). The same text is embedded in `leanget.exe` and can be opened from **Settings → About → Third-party licenses**, so a standalone executable always carries its notices. Regenerate it with [packaging/gen-third-party-licenses.js](packaging/gen-third-party-licenses.js) whenever `Cargo.lock` changes.
 
 ## 1. Direct Rust Dependencies (`Cargo.toml`)
 
@@ -29,26 +31,14 @@ Note: `leanget-host` (`src/bin/leanget_host.rs`) compiles with zero third-party 
 
 ## 2. Transitive Rust Crate License Summary (`Cargo.lock`, 617 Packages)
 
-All resolved crates in the dependency graph carry GPLv3-compatible licenses:
+All resolved crates in the dependency graph carry licenses that are compatible with `GPL-3.0-only` (permissive licenses, Apache-2.0 which is one-way compatible with GPLv3, and MPL-2.0). The license families present are:
 
-| License Expression | Package Count |
-|---|---:|
-| `MIT OR Apache-2.0` / `Apache-2.0 OR MIT` / slash variants | 399 |
-| `MIT` | 112 |
-| `Apache-2.0` *(including `gpui 0.2.2`)* | 19 |
-| `Unicode-3.0` *(ICU4X crates)* | 18 |
-| `BSD-3-Clause` / `BSD-2-Clause` *(e.g. `tiny-skia`, `subtle`, `zerocopy`, `encoding_rs`)* | 20 |
-| `MIT OR Apache-2.0 OR Zlib` / `Zlib` *(e.g. `miniz_oxide`, `zlib-rs`, `bytemuck`, `foldhash`, `slotmap`)* | 17 |
-| `Unlicense OR MIT` | 9 |
-| `Apache-2.0 WITH LLVM-exception` *(standalone or `OR MIT/Apache-2.0`)* | 8 |
-| `ISC` / `Apache-2.0 OR ISC OR MIT` / `Apache-2.0 AND ISC` *(e.g. `ring`, `rustls`, `rustls-webpki`, `libloading`, `untrusted`)* | 9 |
-| `MPL-2.0` *(`cbindgen 0.28.0`, `dwrote 0.11.5`, `option-ext 0.2.0`)* | 3 |
-| `CC0-1.0` *(standalone or `OR Apache-2.0` / `OR MIT-0 OR Apache-2.0`)* | 3 |
-| `MIT OR Apache-2.0 OR LGPL-2.1-or-later` *(`r-efi 5.3.0`, `r-efi 6.0.0`)* | 2 |
-| `0BSD OR MIT OR Apache-2.0` *(`adler2 2.0.1`)* | 1 |
-| `Apache-2.0 OR BSL-1.0` *(`ryu 1.0.23`)* | 1 |
-| `(MIT OR Apache-2.0) AND NCSA` *(`libfuzzer-sys 0.4.13`)* | 1 |
-| `CDLA-Permissive-2.0` *(`webpki-roots 1.0.12`)* | 1 |
+- `MIT`, `Apache-2.0`, and the dual form `MIT OR Apache-2.0` (the large majority; `gpui 0.2.2` is `Apache-2.0`)
+- `BSD-2-Clause`, `BSD-3-Clause`, `ISC`, `Zlib`, `0BSD`, `Unlicense`, `CC0-1.0`, `BSL-1.0`
+- `Unicode-3.0` (ICU4X crates) and `CDLA-Permissive-2.0` (`webpki-roots`, the Mozilla root certificate data used for TLS)
+- `Apache-2.0 WITH LLVM-exception`
+- `MPL-2.0` (file-level copyleft, see below)
+- Multi-licensed crates that offer a choice: for example `r-efi` (`MIT OR Apache-2.0 OR LGPL-2.1-or-later`) is used under `MIT`/`Apache-2.0`.
 
 Notice on file-level copyleft dependencies:
 - **Mozilla Public License 2.0 (`MPL-2.0`)**: `cbindgen 0.28.0` (build), `dwrote 0.11.5`, `option-ext 0.2.0`. Source files of those crates remain subject to `MPL-2.0`, while LeanGet as a larger work is distributed under `GPL-3.0-only` (compatible under MPL-2.0 Section 3.3).
