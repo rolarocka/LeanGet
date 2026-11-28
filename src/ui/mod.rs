@@ -72,17 +72,21 @@ impl gpui::Render for TextTooltip {
         _cx: &mut gpui::Context<Self>,
     ) -> impl gpui::IntoElement {
         use gpui::prelude::*;
-        gpui::div()
-            .px_2()
-            .py_1()
-            .max_w(gpui::px(280.0))
-            .rounded(theme::metrics::RADIUS_MD)
-            .bg(self.theme.surface_alt)
-            .border_1()
-            .border_color(self.theme.control_border)
-            .text_size(theme::metrics::TEXT_CAPTION)
-            .text_color(self.theme.text_primary)
-            .child(self.text.clone())
+        // GPUI anchors `.tooltip(...)` directly at the cursor tip; offset below the pointer
+        // so the cursor never covers the tooltip text.
+        gpui::div().pt(gpui::px(20.0)).pl(gpui::px(4.0)).child(
+            gpui::div()
+                .px_2()
+                .py_1()
+                .max_w(gpui::px(280.0))
+                .rounded(theme::metrics::RADIUS_MD)
+                .bg(self.theme.surface_alt)
+                .border_1()
+                .border_color(self.theme.control_border)
+                .text_size(theme::metrics::TEXT_CAPTION)
+                .text_color(self.theme.text_primary)
+                .child(self.text.clone()),
+        )
     }
 }
 

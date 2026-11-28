@@ -25,7 +25,8 @@ fn notices_dir() -> PathBuf {
 pub fn open_embedded_text(file_name: &str, text: &str) -> Result<(), String> {
     let path = notices_dir().join(file_name);
     write_atomic(&path, text.as_bytes()).map_err(|err| format!("could not write {file_name}: {err}"))?;
-    win32_shell::open_file(&path).map_err(|err| format!("could not open {file_name}: {err}"))
+    win32_shell::open_file_async(path);
+    Ok(())
 }
 
 #[cfg(test)]

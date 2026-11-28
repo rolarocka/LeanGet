@@ -146,6 +146,40 @@ pub fn open_file(target: &Path) -> Result<(), ShellError> {
     open_with_shell(target)
 }
 
+/// Runs a Win32 shell action on a dedicated background thread so `ShellExecuteW` /
+/// `SHOpenFolderAndSelectItems` COM/message pumping can never re-enter GPUI's UI thread
+/// (`RefCell` borrow panic -> process abort).
+fn spawn_shell_action(name: &'static str, action: impl FnOnce() + Send + 'static) {
+    let _ = std::thread::Builder::new().name(name.into()).spawn(action);
+}
+
+/// Non-blocking `open_file` safe to call from GPUI event handlers.
+pub fn open_file_async(target: PathBuf) {
+    spawn_shell_action("leanget-shell-open", move || {
+        let _ = open_file(&target);
+    });
+}
+
+/// Non-blocking `reveal_in_explorer` safe to call from GPUI event handlers.
+pub fn reveal_in_explorer_async(target: PathBuf) {
+    spawn_shell_action("leanget-shell-reveal", move || {
+        if reveal_in_explorer(&target).is_err() {
+            if target.is_dir() {
+                let _ = open_folder_in_explorer(&target);
+            } else if let Some(parent) = target.parent() {
+                let _ = open_folder_in_explorer(parent);
+            }
+        }
+    });
+}
+
+/// Non-blocking `open_url_in_browser` safe to call from GPUI event handlers.
+pub fn open_url_in_browser_async(url: String) {
+    spawn_shell_action("leanget-shell-url", move || {
+        let _ = open_url_in_browser(&url);
+    });
+}
+
 /// Opens an `http://` or `https://` URL in the user's default browser.
 pub fn open_url_in_browser(url: &str) -> Result<(), ShellError> {
     let trimmed = url.trim();

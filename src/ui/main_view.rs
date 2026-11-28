@@ -1311,14 +1311,14 @@ impl MainView {
                                     )
                                     .text_color(theme.accent_text)
                                     .on_click(move |_, _, _| {
-                                        let _ = win32_shell::open_file(&open_path);
+                                        win32_shell::open_file_async(open_path.clone());
                                     }),
                                     &open_handle,
                                     open_handle.is_focused(window),
                                     theme,
                                     cx,
                                     move |_, _| {
-                                        let _ = win32_shell::open_file(&open_path_key);
+                                        win32_shell::open_file_async(open_path_key.clone());
                                     },
                                 ))
                                 .child(focus_button(
@@ -1361,15 +1361,16 @@ impl MainView {
                                         "Reveal",
                                     )
                                     .on_click(move |_, _, _| {
-                                        let _ = win32_shell::reveal_in_explorer(&reveal_path);
+                                        win32_shell::reveal_in_explorer_async(reveal_path.clone());
                                     }),
                                     &reveal_handle,
                                     reveal_handle.is_focused(window),
                                     theme,
                                     cx,
                                     move |_, _| {
-                                        let _ =
-                                            win32_shell::reveal_in_explorer(&reveal_path_key);
+                                        win32_shell::reveal_in_explorer_async(
+                                            reveal_path_key.clone(),
+                                        );
                                     },
                                 ))
                             })
@@ -1429,14 +1430,18 @@ impl MainView {
                                         )
                                         .text_color(theme.warning)
                                         .on_click(move |_, _, _| {
-                                            let _ = win32_shell::open_url_in_browser(&browser_url);
+                                            win32_shell::open_url_in_browser_async(
+                                                browser_url.clone(),
+                                            );
                                         }),
                                         &reauth_handle,
                                         reauth_handle.is_focused(window),
                                         theme,
                                         cx,
                                         move |_, _| {
-                                            let _ = win32_shell::open_url_in_browser(&browser_url_key);
+                                            win32_shell::open_url_in_browser_async(
+                                                browser_url_key.clone(),
+                                            );
                                         },
                                     ))
                                 })
@@ -2006,7 +2011,9 @@ impl Render for MainView {
                                             row_button(theme, "dup-open", "Open existing")
                                                 .text_color(theme.accent_text)
                                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                                    let _ = win32_shell::open_file(&open_existing);
+                                                    win32_shell::open_file_async(
+                                                        open_existing.clone(),
+                                                    );
                                                     this.duplicate_prompt = None;
                                                     cx.notify();
                                                 })),
@@ -2471,7 +2478,7 @@ impl Render for MainView {
                                             "Open file",
                                             theme.text_primary,
                                             cx.listener(move |this, _, _, cx| {
-                                                let _ = win32_shell::open_file(&open_path);
+                                                win32_shell::open_file_async(open_path.clone());
                                                 this.context_menu = None;
                                                 cx.notify();
                                             }),
@@ -2482,7 +2489,9 @@ impl Render for MainView {
                                             "Reveal in Explorer",
                                             theme.text_primary,
                                             cx.listener(move |this, _, _, cx| {
-                                                let _ = win32_shell::reveal_in_explorer(&rev_path);
+                                                win32_shell::reveal_in_explorer_async(
+                                                    rev_path.clone(),
+                                                );
                                                 this.context_menu = None;
                                                 cx.notify();
                                             }),
@@ -2561,7 +2570,9 @@ impl Render for MainView {
                                             "Reveal in Explorer",
                                             theme.text_primary,
                                             cx.listener(move |this, _, _, cx| {
-                                                let _ = win32_shell::reveal_in_explorer(&rev_path);
+                                                win32_shell::reveal_in_explorer_async(
+                                                    rev_path.clone(),
+                                                );
                                                 this.context_menu = None;
                                                 cx.notify();
                                             }),

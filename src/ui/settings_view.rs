@@ -700,9 +700,7 @@ impl SettingsView {
         };
 
         cx.write_to_clipboard(gpui::ClipboardItem::new_string(url.to_string()));
-        if win32_shell::reveal_in_explorer(&dir).is_err() {
-            let _ = win32_shell::open_folder_in_explorer(&dir);
-        }
+        win32_shell::reveal_in_explorer_async(dir.clone());
         self.bridge_feedback = Some(match browser.open_new_window() {
             Ok(()) => (
                 true,
