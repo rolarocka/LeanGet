@@ -1,4 +1,4 @@
-importScripts("batch.js");
+importScripts("batch.js", "sender.js");
 
 const NATIVE_HOST_NAME = "dev.rolarocka.leanget";
 const CONTEXT_MENU_ID = "leanget-download-link";
@@ -258,9 +258,12 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
   }
 });
 
-chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message && message.type === "alt_bypass") {
     altBypassUntil = Date.now() + 3000;
+    return false;
+  }
+  if (!LeanGetSender.isExtensionPage(sender, chrome.runtime.id, chrome.runtime.getURL(""))) {
     return false;
   }
   if (message && message.type === "ping") {

@@ -18,13 +18,14 @@ LeanGet is a minimalist, native Windows 11 HTTP/HTTPS download manager built wit
   - Minimal Chromium Native Messaging host (<300 KB) with `#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]`.
   - Reads 4-byte little-endian length-prefixed JSON from `stdin`, discovers the per-user pipe via `%LOCALAPPDATA%\LeanGet\ipc-pipe`, forwards the message (auto-launching `leanget.exe` if not running), and writes the length-prefixed JSON response to `stdout`.
 - **Browser Extension (`extension/`)**:
-  - MV3 extension (`manifest.json`, `background.js`, `batch.js`, `content.js`, `popup.html`, `popup.js`) that intercepts downloads above `minSizeMB` (default 1 MB) or via context menu (*"Download with LeanGet"*), supports `Alt+Click` bypass (`content.js`), forwards URLs + cookies/headers to `dev.rolarocka.leanget`, splits oversized Batch Grabber messages under the 256 KiB native cap (`batch.js`, tested by `node extension/batch.test.js`), and flashes a cyan `↓` badge.
+  - MV3 extension (`manifest.json`, `background.js`, `batch.js`, `sender.js`, `content.js`, `popup.html`, `popup.js`) that intercepts downloads above `minSizeMB` (default 1 MB) or via context menu (*"Download with LeanGet"*), supports `Alt+Click` bypass (`content.js`), forwards URLs + cookies/headers to `dev.rolarocka.leanget`, splits oversized Batch Grabber messages under the 256 KiB native cap (`batch.js`, tested by `node extension/batch.test.js`), accepts cookie/batch requests only from its own popup (`sender.js`, tested by `node extension/sender.test.js`), and flashes a cyan `↓` badge.
 
 ## 3. Module Map
 - `src/main.rs` — Entry point, CLI flags (`--tray`, `--smoke-exit-ms`, URL forwarding), early single-instance IPC claim (`start_early`/`HandlerSlot`), tray/IPC wiring (`AddDownload` / `AddBatch`), `OpenFolder` & schedule tick monitor, `AppMode` UI loop.
 - `src/config.rs` — `Config` and `PersistedState` (`%APPDATA%\LeanGet\` or `<exe_dir>\data\` in Portable Mode), normalization, `.corrupt` backup recovery, custom Appearance hex/presets, proxy, archive/MOTW flags, `MiniBackdrop`, `SiteRule`, `ScheduleConfig`.
 - `src/core/model.rs` — `DownloadItem` (`expected_sha256`, `sha256_verified`), `DownloadStatus`, `EngineSnapshot`, `PersistedStats`, `AddDownloadRequest`.
 - `src/core/engine.rs` — `DownloadEngine`, queue scheduler (`schedule_queue`, `start_now`, `retry_failed`, `ScheduleConfig`), HTTP probing, dynamic work-stealing, cooperative retries, per-host `429`/`503` cap, strict `If-Range`, runtime HTTP proxy, `.zip`/`.tar.gz`/`.tar` auto-extract + Recycle Bin, auto-SHA-256, duplicate lookup, site rules.
+- `src/core/archive.rs` — Bounded, traversal-safe `.zip`/`.tar.gz`/`.tar` extraction into a unique `<archive> (n)` folder; `ZoneMark` copies Mark of the Web onto every extracted file (also used by `remote_zip.rs`).
 - `src/core/update.rs` — Opt-in manual GitHub Releases update checker & semver comparison.
 - `src/core/log_redact.rs` — Signed query token & credential redaction for stored/UI failure text and `:Zone.Identifier`.
 - `src/core/filename.rs` — RFC 5987 / `Content-Disposition` / URL filename resolution, path traversal & Windows reserved-name sanitization, file-type subfolder categorization, in-memory & disk deduplication.
@@ -45,6 +46,8 @@ Run all checks from the repository root:
 ```pwsh
 cargo clippy --all-targets -- -D warnings
 cargo test
+node extensionatch.test.js
+node extensionsender.test.js
 cargo build --release
 .\target\release\leanget.exe --smoke-exit-ms 1200
 ```
@@ -72,6 +75,8 @@ Do **not** violate these constraints:
 ## 6. Coding & Safety Rules
 - **No `unwrap()` / `expect()`** on OS, filesystem, network, parsing, or UI code paths (tests excluded).
 - **`unsafe` Containment**: Keep all `unsafe` Win32/COM calls inside `src/io/` with an explicit `// SAFETY:` comment explaining the upheld invariants.
+- **Mark of the Web**: every file LeanGet writes from the network (downloads, auto-extracted archive entries, Remote ZIP entries) gets the `Zone.Identifier` stream when `write_zone_identifier` is on (`archive::ZoneMark`). Never add a write path that skips it.
+- **DLL search order**: keep `cargo:rustc-link-arg-bins=/DEPENDENTLOADFLAG:0x800` in `build.rs`; it stops DLL planting from the exe folder (`docs/RUNBOOK.md` section 11).
 - **Sanitization & Atomicity**: Always route filenames through `src/core/filename.rs` and config/state/meta writes through `src/io/atomic_fs::write_atomic`.
 - **No build-path leaks**: never use `env!("CARGO_MANIFEST_DIR")` or similar macros in shipped code, and never write local absolute paths (user profile, computer name) into docs or the repo.
 - **Git Gate**: Stage explicit file paths only (`git add <paths>`); never `git add .`, `git add -A`, `--no-verify`, or `--force`.

@@ -27,7 +27,10 @@ pub(in crate::core) fn build_http_client(proxy_url: Option<&str>) -> Result<Clie
         .tcp_nodelay(true)
         .pool_max_idle_per_host(16)
         .pool_idle_timeout(Duration::from_secs(60))
-        .redirect(reqwest::redirect::Policy::limited(10));
+        .redirect(reqwest::redirect::Policy::limited(10))
+        // reqwest would otherwise set `Referer: <previous hop URL>` on every redirect, leaking a
+        // download URL with signed query tokens to the redirect target.
+        .referer(false);
     if let Some(raw) = proxy_url.map(str::trim).filter(|s| !s.is_empty()) {
         let proxy = Proxy::all(raw).map_err(EngineError::ClientInit)?;
         builder = builder.proxy(proxy);
@@ -174,6 +177,12 @@ pub(in crate::core) fn referer_for_request(referrer: &str, request_url: &str) ->
     }
 }
 
+/// Origin of an http(s) referrer (`https://host[:port]`), without path, query or credentials.
+pub(in crate::core) fn origin_only_referer(referrer: &str) -> Option<String> {
+    let parsed = Url::parse(referrer).ok()?;
+    matches!(parsed.scheme(), "http" | "https").then(|| parsed.origin().ascii_serialization())
+}
+
 pub(in crate::core) fn header_str(headers: &reqwest::header::HeaderMap, name: reqwest::header::HeaderName) -> Option<String> {
     headers
         .get(name)
@@ -294,7 +303,7 @@ impl DownloadEngine {
     ) -> Result<ProbeResult, TaskAbort> {
         let client = self.http_client();
         let head_req = self
-            .attach_headers(client.head(&item.url), item, &item.url)
+            .attach_headers(client.head(&item.url), item, &item.url, false)
             .header(ACCEPT_ENCODING, "identity");
         let head_resp = self.send_with_cancel(head_req, cancel_rx).await?;
 
@@ -417,29 +426,39 @@ impl DownloadEngine {
         }
     }
 
+    /// Probe GET to the original URL. Like the probe HEAD it may still be redirected, so the
+    /// referrer is origin-only (see [`Self::attach_headers`]).
     pub(in crate::core) fn build_get_request(&self, item: &DownloadItem) -> reqwest::RequestBuilder {
-        self.build_get_request_url(&item.url, item)
+        let client = self.http_client();
+        self.attach_headers(client.get(&item.url), item, &item.url, false)
     }
 
+    /// GET to the resolved `probe.final_url`, where the redirect chain was already followed.
     pub(in crate::core) fn build_get_request_url(&self, url: &str, item: &DownloadItem) -> reqwest::RequestBuilder {
         let client = self.http_client();
-        self.attach_headers(client.get(url), item, url)
+        self.attach_headers(client.get(url), item, url, true)
     }
 
+    /// `full_referrer` allows the full page URL for a same-origin request. Requests that may still
+    /// be redirected pass `false`: reqwest forwards the header unchanged to every hop, so a page
+    /// URL with tokens would otherwise reach the redirect target.
     pub(in crate::core) fn attach_headers(
         &self,
         mut req: reqwest::RequestBuilder,
         item: &DownloadItem,
         request_url: &str,
+        full_referrer: bool,
     ) -> reqwest::RequestBuilder {
         if let Some(ref ua) = item.user_agent {
             req = req.header(USER_AGENT, ua);
         }
-        if let Some(referer) = item
-            .referrer
-            .as_deref()
-            .and_then(|value| referer_for_request(value, request_url))
-        {
+        if let Some(referer) = item.referrer.as_deref().and_then(|value| {
+            if full_referrer {
+                referer_for_request(value, request_url)
+            } else {
+                origin_only_referer(value)
+            }
+        }) {
             req = req.header(REFERER, referer);
         }
         // The browser collected these cookies for the original download URL. A redirect to a
@@ -601,7 +620,8 @@ mod tests {
         let mut rx = engine.subscribe();
         let id = engine
             .add_download(AddDownloadRequest {
-                url: source_url,
+                // Signed download URL: its query must not reach the redirect target either.
+                url: format!("{source_url}?sig=SIGNED"),
                 cookies: Some("sid=SECRET".to_string()),
                 referrer: Some("https://source.example/page?token=SECRET".to_string()),
                 ..Default::default()
@@ -627,6 +647,16 @@ mod tests {
             Some("https://source.example"),
             "cross-origin referrer must be origin-only"
         );
+        // Every request at the target, including the redirected probe HEAD, is checked.
+        for req in target_log.lock().expect("target log").iter() {
+            let referer = req.header("referer").unwrap_or_default();
+            assert!(
+                !referer.contains("SECRET") && !referer.contains("SIGNED"),
+                "{} leaked referrer {referer:?}",
+                req.method
+            );
+            assert_eq!(req.header("cookie"), None, "{} leaked cookie", req.method);
+        }
 
         source_server.abort();
         target_server.abort();

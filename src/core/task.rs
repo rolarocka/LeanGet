@@ -9,7 +9,7 @@ use std::sync::Arc;
 use reqwest::header::{ACCEPT_ENCODING, CONTENT_TYPE};
 use tokio::sync::watch;
 
-use crate::core::archive::{extract_archive_safely, is_supported_archive};
+use crate::core::archive::{ZoneMark, extract_archive_safely, is_supported_archive};
 use crate::core::filename::{
     deduplicate_path_avoiding, meta_path_for, part_path_for, resolve_filename,
     sanitize_windows_filename,
@@ -414,7 +414,12 @@ impl DownloadEngine {
 
         if should_extract && is_supported_archive(&item.target_path) {
             let archive_path = item.target_path.clone();
-            let _ = tokio::task::spawn_blocking(move || match extract_archive_safely(&archive_path) {
+            // Extracted files inherit the archive's Mark-of-the-Web (as Explorer does).
+            let zone = write_motw.then(|| ZoneMark {
+                referrer: item.referrer.clone(),
+                host_url: Some(item.url.clone()),
+            });
+            let _ = tokio::task::spawn_blocking(move || match extract_archive_safely(&archive_path, zone.as_ref()) {
                 Ok(true) if recycle_archive => {
                     if let Err(err) = win32_shell::recycle_file(&archive_path) {
                         eprintln!(

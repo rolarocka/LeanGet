@@ -63,8 +63,8 @@ An always-on-top floating bar that snaps to screen edges, shrinks to a tiny pill
 ### Smart about files
 - **Automatic SHA-256**: paste a hash along with the link and LeanGet shows `✓ Verified` or `✗ Mismatch` when the download finishes.
 - **Remote ZIP inspector**: peek into a `.zip` on a server and download only the entries you pick, using a couple of tiny range requests.
-- **Auto-extract** `.zip`, `.tar.gz`, `.tgz` and `.tar` (path-traversal and symlink safe), with optional Recycle Bin cleanup of the archive.
-- **Mark of the Web**: optional NTFS `Zone.Identifier` stream (`ZoneId=3`) with redacted referrer and host URLs.
+- **Auto-extract** `.zip`, `.tar.gz`, `.tgz` and `.tar` (path-traversal and symlink safe, never overwrites an existing folder), with optional Recycle Bin cleanup of the archive.
+- **Mark of the Web**: optional NTFS `Zone.Identifier` stream (`ZoneId=3`) with redacted referrer and host URLs, also written onto every file extracted from a downloaded archive.
 - **Filename sanity**: RFC 5987 / `Content-Disposition` parsing, reserved-name and traversal protection, automatic de-duplication.
 
 ### Made for Windows 11

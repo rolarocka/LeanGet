@@ -21,6 +21,7 @@ use crate::core::model::{
     AddDownloadRequest, DownloadId, DownloadItem, DownloadStatus, EngineSnapshot, PersistedStats,
 };
 use crate::core::part_file::{load_part_meta, save_part_meta, unix_now};
+use crate::core::archive::ZoneMark;
 use crate::core::remote_zip::{self, RemoteZipEntry};
 use crate::core::throttle::GlobalThrottle;
 use crate::core::update::{UpdateInfo, check_latest_release};
@@ -336,12 +337,23 @@ impl DownloadEngine {
         dest_root: PathBuf,
     ) -> Result<Vec<PathBuf>, String> {
         let client = self.http_client();
+        // Extracted entries carry Mark-of-the-Web like a regular download of the same URL.
+        let write_motw = self
+            .state
+            .lock()
+            .map(|g| g.write_zone_identifier)
+            .unwrap_or(true);
+        let zone = write_motw.then(|| ZoneMark {
+            referrer: None,
+            host_url: Some(url.to_string()),
+        });
         remote_zip::extract_entries(
             &client,
             url,
             &reqwest::header::HeaderMap::new(),
             entries,
             &dest_root,
+            zone.as_ref(),
         )
         .await
         .map_err(|err| err.to_string())

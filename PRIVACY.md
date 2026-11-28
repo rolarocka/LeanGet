@@ -36,6 +36,8 @@ The companion Chromium MV3 extension (`LeanGet`) requests the following permissi
 ## 4. Credential & Token Hygiene
 
 - **Cookies stay in memory**: Forwarded session cookies are tagged `#[serde(skip_serializing)]` in `src/core/model.rs` and are **never written to disk** (`state.toml`, `config.toml`, or `.leanget.meta`). Only a boolean `had_cookies` flag is saved so expired cookie-gated downloads do not wipe partial data after restart.
+- **Cookies only from the extension itself**: the extension's background worker hands out cookies (and queues batch downloads) only for requests from its own popup; web pages and the content script cannot ask for them. LeanGet sends cookies only to the origin they were collected for, never to a redirect target on another host.
+- **Referrer scope**: the full page address is sent only to the same site. Requests that may be redirected (the size probe) and requests to other sites receive only the page origin (`https://host`), and redirect hops never receive the download URL as referrer.
 - **URL token redaction**: Error messages, persisted failure strings, and optional NTFS `:Zone.Identifier` (`Mark of the Web`) `HostUrl`/`ReferrerUrl` metadata run through `src/core/log_redact.rs` (`redact_log_text`) to mask signed query parameters and tokens (`token`, `sig`, `signature`, `x-amz-*`, `x-goog-*`, Azure SAS parameters `sv`/`se`/`sp`/`sr`/`st`, `auth`, `key`, `hdnea`).
 
 ## 5. Local Files, Clipboard, and Registry Storage

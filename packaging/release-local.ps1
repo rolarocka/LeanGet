@@ -31,10 +31,14 @@ if (-not $Tag) {
 Write-Host "Release tag: $Tag"
 
 if (-not $SkipChecks) {
-    cargo clippy --all-targets -- -D warnings
+    cargo clippy --locked --all-targets -- -D warnings
     if ($LASTEXITCODE -ne 0) { throw 'clippy failed' }
-    cargo test
+    cargo test --locked
     if ($LASTEXITCODE -ne 0) { throw 'tests failed' }
+    foreach ($jsTest in 'extension\batch.test.js', 'extension\sender.test.js') {
+        node $jsTest
+        if ($LASTEXITCODE -ne 0) { throw "$jsTest failed" }
+    }
 }
 
 # Remap the user profile so source/registry paths in panic messages do not carry the user name.
@@ -43,7 +47,7 @@ $profileDir = $env:USERPROFILE
 $remap = @("--remap-path-prefix=$profileDir=C:\build", "--remap-path-prefix=$($profileDir -replace '\\', '/')=C:/build")
 $env:RUSTFLAGS = $remap -join ' '
 $env:CARGO_TARGET_DIR = $TargetDir
-cargo build --release
+cargo build --locked --release
 if ($LASTEXITCODE -ne 0) { throw 'release build failed' }
 $rel = Join-Path $TargetDir 'release'
 

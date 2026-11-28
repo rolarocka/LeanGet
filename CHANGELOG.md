@@ -4,6 +4,19 @@ All notable changes to **LeanGet** are documented in this file.
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-11-28
+
+Security release from a full review of the app, extension and release pipeline (details: `docs/RUNBOOK.md` section 11).
+
+### Security
+- **Mark of the Web on extracted files (`src/core/archive.rs`, `src/core/remote_zip.rs`, `src/core/task.rs`, `src/core/engine.rs`):** auto-extract and the Remote ZIP picker now write the archive's `Zone.Identifier` onto every extracted file (when the Mark-of-the-Web option is on). Before, an `.exe`, script or Office file from a downloaded archive opened without the SmartScreen / Protected View warning, and *Recycle archive after extract* removed the only marked copy.
+- **No overwriting on extraction:** auto-extract writes into `<archive> (1)`, `<archive> (2)` … when the folder already exists, and the Remote ZIP picker writes `name (1).ext` instead of replacing an existing file.
+- **Referrer on redirects (`src/core/http.rs`):** reqwest no longer adds `Referer: <previous hop URL>` on redirects (`.referer(false)`), and the probe requests, which may be redirected, send the page referrer origin-only. A signed download URL or a page URL with tokens no longer reaches the redirect target. The regression test now checks every request at the target, including the probe `HEAD`.
+- **Filename spoofing (`src/core/filename.rs`):** Unicode bidirectional controls (U+202A–U+202E, U+2066–U+2069, U+200E/F, U+061C) are replaced with `_`, so `invoice<U+202E>fdp.exe` can no longer display as `invoiceexe.pdf`.
+- **Extension message sender check (`extension/background.js`, new `extension/sender.js` + `sender.test.js`):** cookie collection and `add_batch` / `ping` are accepted only from extension pages (the popup). A content script inside a web page can only send the `Alt+Click` bypass signal.
+- **DLL planting (`build.rs`):** both executables are linked with `/DEPENDENTLOADFLAG:0x800`, so their imports (`dwmapi`, `dxgi`, `d3d11`, `dcomp`, `VCRUNTIME140`, …) load from System32 only, never from the folder the exe sits in (usually Downloads). Verified with planted fake DLLs next to the exe.
+- **Release workflow (`.github/workflows/release.yml`, `packaging/release-local.ps1`):** third-party actions pinned to commit SHAs, `--locked` builds, extension tests in the gate, and a check that the tag equals the `Cargo.toml` version.
+
 ### Added
 - **`docs/RUNBOOK.md`:** current status, release process, personal-data audit, extension setup facts, screenshot method, known traps and open items, written for handing the work to other agents.
 - **`packaging/release-local.ps1`:** local release build (home directory remapped out of the binaries), scan of both executables for the user profile path and computer name, ZIP + standalone exe + `SHA256SUMS.txt`, smoke test. Used while GitHub Actions is unavailable.

@@ -4,6 +4,8 @@ use std::path::{Path, PathBuf};
 use reqwest::header::{CONTENT_RANGE, HeaderMap, RANGE};
 
 use crate::core::archive::safe_archive_target;
+pub use crate::core::archive::ZoneMark;
+use crate::core::filename::deduplicate_path;
 use crate::io::atomic_fs::write_atomic;
 
 /// Maximum tail window fetched to locate EOCD + optional ZIP64 locator/EOCD.
@@ -441,13 +443,24 @@ pub async fn extract_entry(
     extra_headers: &HeaderMap,
     entry: &RemoteZipEntry,
     dest_root: &Path,
+    zone: Option<&ZoneMark>,
 ) -> Result<PathBuf, RemoteZipError> {
     let target = safe_archive_target(dest_root, Path::new(&entry.name))
         .ok_or_else(|| RemoteZipError::UnsafeEntryPath(entry.name.clone()))?;
     let compressed = fetch_entry_compressed(client, url, extra_headers, entry).await?;
     let data = decompress_entry(entry, &compressed)?;
+    // Never replace an existing file (an earlier extraction or the user's own file).
+    let target = match (target.parent(), target.file_name()) {
+        (Some(parent), Some(name)) if target.exists() => {
+            deduplicate_path(parent, &name.to_string_lossy())
+        }
+        _ => target,
+    };
     write_atomic(&target, &data)
         .map_err(|err| RemoteZipError::Write(target.clone(), err.to_string()))?;
+    if let Some(zone) = zone {
+        zone.apply(&target);
+    }
     Ok(target)
 }
 
@@ -458,10 +471,11 @@ pub async fn extract_entries(
     extra_headers: &HeaderMap,
     entries: &[RemoteZipEntry],
     dest_root: &Path,
+    zone: Option<&ZoneMark>,
 ) -> Result<Vec<PathBuf>, RemoteZipError> {
     let mut written = Vec::new();
     for entry in entries.iter().filter(|entry| !entry.is_dir) {
-        written.push(extract_entry(client, url, extra_headers, entry, dest_root).await?);
+        written.push(extract_entry(client, url, extra_headers, entry, dest_root, zone).await?);
     }
     Ok(written)
 }

@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::thread;
 
-use leanget::core::remote_zip::{extract_entries, inspect_remote_zip};
+use leanget::core::remote_zip::{ZoneMark, extract_entries, inspect_remote_zip};
 use reqwest::header::HeaderMap;
 use zip::write::SimpleFileOptions;
 use zip::ZipWriter;
@@ -128,7 +128,11 @@ async fn inspects_and_extracts_selected_entries_over_ranges() {
 
     let dest = unique_dir("extract");
     let selected: Vec<_> = entries.iter().skip(1).cloned().collect();
-    let written = extract_entries(&client, &url, &HeaderMap::new(), &selected, &dest)
+    let zone = ZoneMark {
+        referrer: None,
+        host_url: Some(url.clone()),
+    };
+    let written = extract_entries(&client, &url, &HeaderMap::new(), &selected, &dest, Some(&zone))
         .await
         .expect("extract");
     assert_eq!(written.len(), 2);
@@ -140,6 +144,24 @@ async fn inspects_and_extracts_selected_entries_over_ranges() {
         std::fs::read(dest.join("bin").join("tool.bin")).expect("tool"),
         vec![0xABu8; 4096]
     );
+    // Security regression: extracted entries carry Mark-of-the-Web.
+    for path in &written {
+        let mut ads = path.as_os_str().to_os_string();
+        ads.push(":Zone.Identifier");
+        let stream = std::fs::read_to_string(PathBuf::from(ads)).expect("zone stream");
+        assert!(stream.contains("ZoneId=3"), "{}: {stream}", path.display());
+    }
+
+    // Security regression: a second extraction never replaces an existing file.
+    std::fs::write(dest.join("docs").join("readme.txt"), b"user edit").expect("edit");
+    let again = extract_entries(&client, &url, &HeaderMap::new(), &selected[..1], &dest, None)
+        .await
+        .expect("extract again");
+    assert_eq!(
+        std::fs::read(dest.join("docs").join("readme.txt")).expect("user file"),
+        b"user edit"
+    );
+    assert_eq!(again[0], dest.join("docs").join("readme (1).txt"));
 
     std::fs::remove_dir_all(&dest).ok();
     drop(server);

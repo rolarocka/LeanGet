@@ -7,6 +7,48 @@ use flate2::read::GzDecoder;
 use tar::Archive;
 
 use crate::core::filename::sanitize_windows_filename;
+use crate::io::atomic_fs::write_zone_identifier;
+
+/// Mark-of-the-Web origin copied onto every extracted file. Without it, an `.exe`, script or
+/// Office file inside a downloaded archive would lose the SmartScreen / Protected View warning
+/// that the archive itself carries (the same propagation Windows Explorer performs).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ZoneMark {
+    pub referrer: Option<String>,
+    pub host_url: Option<String>,
+}
+
+impl ZoneMark {
+    pub(in crate::core) fn apply(&self, path: &Path) {
+        write_zone_identifier(path, self.referrer.as_deref(), self.host_url.as_deref());
+    }
+}
+
+/// Creates `path` for an extracted entry and marks it before any byte is written, so a file
+/// left behind by a failed extraction is still marked.
+fn create_extracted_file(path: &Path, zone: Option<&ZoneMark>) -> Result<File, String> {
+    let file = File::create(path).map_err(|e| e.to_string())?;
+    if let Some(zone) = zone {
+        zone.apply(path);
+    }
+    Ok(file)
+}
+
+/// First of `<name>`, `<name> (1)`, `<name> (2)` ... below `parent` that does not exist yet, so
+/// extraction never writes into (and overwrites files of) an existing folder.
+pub(in crate::core) fn unique_dir(parent: &Path, name: &str) -> PathBuf {
+    let first = parent.join(name);
+    if !first.exists() {
+        return first;
+    }
+    for idx in 1..10_000u32 {
+        let next = parent.join(format!("{name} ({idx})"));
+        if !next.exists() {
+            return next;
+        }
+    }
+    parent.join(format!("{name} ({})", std::process::id()))
+}
 
 pub(in crate::core) fn is_supported_archive(path: &Path) -> bool {
     let name = path
@@ -50,10 +92,7 @@ pub(in crate::core) fn archive_dest_root(archive_path: &Path) -> PathBuf {
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "extracted".to_string())
     };
-    archive_path
-        .parent()
-        .unwrap_or_else(|| Path::new("."))
-        .join(stem)
+    unique_dir(archive_path.parent().unwrap_or_else(|| Path::new(".")), &stem)
 }
 
 pub(in crate::core) fn safe_relative_archive_path(rel: &Path) -> Option<PathBuf> {
@@ -108,6 +147,7 @@ pub(in crate::core) fn extract_tar_reader<R: std::io::Read>(
     reader: R,
     dest_root: &Path,
     limits: ExtractLimits,
+    zone: Option<&ZoneMark>,
 ) -> Result<(), String> {
     let mut archive = Archive::new(reader);
     let entries = archive.entries().map_err(|e| e.to_string())?;
@@ -139,7 +179,7 @@ pub(in crate::core) fn extract_tar_reader<R: std::io::Read>(
             if let Some(parent) = out_path.parent() {
                 fs::create_dir_all(parent).map_err(|e| e.to_string())?;
             }
-            let mut out_file = File::create(&out_path).map_err(|e| e.to_string())?;
+            let mut out_file = create_extracted_file(&out_path, zone)?;
             copy_entry_bounded(
                 &mut entry,
                 &mut out_file,
@@ -153,13 +193,18 @@ pub(in crate::core) fn extract_tar_reader<R: std::io::Read>(
 
 /// Extracts `.zip`, `.tar.gz`, `.tgz`, or `.tar` into `<stem>/`, rejecting traversal or link
 /// entries and enforcing [`DEFAULT_EXTRACT_LIMITS`].
-pub(in crate::core) fn extract_archive_safely(archive_path: &Path) -> Result<bool, String> {
-    extract_archive_with_limits(archive_path, DEFAULT_EXTRACT_LIMITS)
+/// `zone`, when set, is written as Mark-of-the-Web onto every extracted file.
+pub(in crate::core) fn extract_archive_safely(
+    archive_path: &Path,
+    zone: Option<&ZoneMark>,
+) -> Result<bool, String> {
+    extract_archive_with_limits(archive_path, DEFAULT_EXTRACT_LIMITS, zone)
 }
 
 pub(in crate::core) fn extract_archive_with_limits(
     archive_path: &Path,
     limits: ExtractLimits,
+    zone: Option<&ZoneMark>,
 ) -> Result<bool, String> {
     let lower = archive_path
         .file_name()
@@ -198,7 +243,7 @@ pub(in crate::core) fn extract_archive_with_limits(
             if let Some(parent) = out_path.parent() {
                 fs::create_dir_all(parent).map_err(|e| e.to_string())?;
             }
-            let mut out_file = File::create(&out_path).map_err(|e| e.to_string())?;
+            let mut out_file = create_extracted_file(&out_path, zone)?;
             copy_entry_bounded(
                 &mut entry,
                 &mut out_file,
@@ -212,14 +257,14 @@ pub(in crate::core) fn extract_archive_with_limits(
     if lower.ends_with(".tar.gz") || lower.ends_with(".tgz") {
         let file = File::open(archive_path).map_err(|e| e.to_string())?;
         fs::create_dir_all(&dest_root).map_err(|e| e.to_string())?;
-        extract_tar_reader(GzDecoder::new(file), &dest_root, limits)?;
+        extract_tar_reader(GzDecoder::new(file), &dest_root, limits, zone)?;
         return Ok(true);
     }
 
     if lower.ends_with(".tar") {
         let file = File::open(archive_path).map_err(|e| e.to_string())?;
         fs::create_dir_all(&dest_root).map_err(|e| e.to_string())?;
-        extract_tar_reader(file, &dest_root, limits)?;
+        extract_tar_reader(file, &dest_root, limits, zone)?;
         return Ok(true);
     }
 
@@ -250,7 +295,7 @@ mod tests {
             builder.finish().expect("finish");
         }
 
-        assert!(extract_archive_safely(&archive_path).expect("extract"));
+        assert!(extract_archive_safely(&archive_path, None).expect("extract"));
         assert_eq!(
             fs::read_to_string(dir.join("bundle").join("sub").join("hello.txt")).expect("read"),
             "hello tar"
@@ -292,7 +337,8 @@ mod tests {
             ExtractLimits {
                 max_entries: 10,
                 max_total_bytes: 1024,
-            }
+            },
+            None,
         )
         .expect("control extraction"));
         let root = dir.join("bundle");
@@ -316,6 +362,7 @@ mod tests {
                 max_entries: 1,
                 max_total_bytes: 1024,
             },
+            None,
         );
         assert!(entry_limited.is_err(), "entry cap must reject the archive");
 
@@ -326,6 +373,7 @@ mod tests {
                 max_entries: 10,
                 max_total_bytes: 5,
             },
+            None,
         );
         assert!(size_limited.is_err(), "size cap must reject the archive");
 
@@ -354,7 +402,8 @@ mod tests {
                 ExtractLimits {
                     max_entries: 10,
                     max_total_bytes: 5,
-                }
+                },
+                None,
             )
             .is_err(),
             "size cap must reject the oversized tar entry"
@@ -369,12 +418,66 @@ mod tests {
                 ExtractLimits {
                     max_entries: 10,
                     max_total_bytes: 1024,
-                }
+                },
+                None,
             )
             .is_ok(),
             "control extraction succeeds"
         );
         assert_eq!(fs::read(dest.join("big.txt")).expect("read"), data.to_vec());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn zone_stream(path: &Path) -> Option<String> {
+        let mut ads = path.as_os_str().to_os_string();
+        ads.push(":Zone.Identifier");
+        fs::read_to_string(PathBuf::from(ads)).ok()
+    }
+
+    // Security regression: files extracted from a downloaded archive must carry the archive's
+    // Mark-of-the-Web, otherwise an `.exe` inside a ZIP runs without a SmartScreen prompt.
+    #[test]
+    fn extracted_files_inherit_mark_of_the_web() {
+        let dir = fresh_dir("archive_motw");
+        let zip_path = dir.join("tools.zip");
+        write_test_zip(&zip_path, &[("setup.exe", b"MZ"), ("doc/readme.txt", b"hi")], &[]);
+        let zone = ZoneMark {
+            referrer: Some("https://example.com/page".to_string()),
+            host_url: Some("https://example.com/tools.zip".to_string()),
+        };
+
+        assert!(extract_archive_safely(&zip_path, Some(&zone)).expect("extract"));
+        for rel in ["setup.exe", r"doc\readme.txt"] {
+            let stream = zone_stream(&dir.join("tools").join(rel)).expect("zone stream written");
+            assert!(stream.contains("ZoneId=3"), "{rel}: {stream}");
+            assert!(stream.contains("HostUrl=https://example.com/tools.zip"), "{rel}: {stream}");
+        }
+
+        // Control: without a zone (MOTW disabled in settings) nothing is written.
+        let plain = dir.join("plain.zip");
+        write_test_zip(&plain, &[("a.txt", b"a")], &[]);
+        assert!(extract_archive_safely(&plain, None).expect("extract plain"));
+        assert_eq!(zone_stream(&dir.join("plain").join("a.txt")), None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // Security regression: extraction must not write into an existing folder of the same name
+    // and silently replace the user's files there.
+    #[test]
+    fn extraction_never_overwrites_an_existing_folder() {
+        let dir = fresh_dir("archive_no_overwrite");
+        let existing = dir.join("photos");
+        fs::create_dir_all(&existing).expect("mkdir");
+        fs::write(existing.join("a.txt"), b"user data").expect("seed");
+        let zip_path = dir.join("photos.zip");
+        write_test_zip(&zip_path, &[("a.txt", b"from archive")], &[]);
+
+        assert!(extract_archive_safely(&zip_path, None).expect("extract"));
+        assert_eq!(fs::read(existing.join("a.txt")).expect("user file"), b"user data");
+        assert_eq!(
+            fs::read(dir.join("photos (1)").join("a.txt")).expect("extracted copy"),
+            b"from archive"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

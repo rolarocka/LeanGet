@@ -5,16 +5,16 @@ checked for personal data, what went wrong before, and what is still open. Read 
 [AGENTS.md](../AGENTS.md) (coding rules) and [INDEX.md](../INDEX.md) (file map). Keep this file
 current: when you change a process or learn a trap, update it in the same commit.
 
-_Last updated: 2026-11-28 (release `v0.1.0`)._
+_Last updated: 2026-11-28 (release `v0.1.1`, security review)._
 
 ## 1. Status snapshot
 
 | Item | State |
 |---|---|
-| Version | `0.1.0` (`Cargo.toml`), tag `v0.1.0`, published as GitHub Release (marked Latest) |
-| Repository | GitHub `rolarocka/LeanGet`, **private** (the owner plans to make it public) |
+| Version | `0.1.1` (`Cargo.toml`, extension `manifest.json`, `packaging/leanget.iss`), tag `v0.1.1`, published as GitHub Release (marked Latest). `v0.1.0` stays published as the previous release. |
+| Repository | GitHub `rolarocka/LeanGet`, **private**. The owner decided (2026-11-28) to keep it private until the Actions quota returns at the start of the next month and will say when to make it public. |
 | GitHub Actions | **Blocked**: the account's Actions quota/billing is exhausted until the next billing month. Every pushed tag starts a run that fails immediately with a billing message. Releases are therefore built locally (section 4). |
-| Release assets | `LeanGet-v0.1.0-win64-portable.zip`, `leanget-v0.1.0-win64.exe`, `SHA256SUMS.txt`, built by `packaging/release-local.ps1` |
+| Release assets | `LeanGet-v<version>-win64-portable.zip`, `leanget-v<version>-win64.exe`, `SHA256SUMS.txt`, built by `packaging/release-local.ps1` |
 | In-app update check | Calls `api.github.com/repos/rolarocka/LeanGet/releases/latest` without auth, so it returns 404 until the repository is public. Not a bug. |
 
 ## 2. Rules for agents working on this repo
@@ -45,7 +45,10 @@ _Last updated: 2026-11-28 (release `v0.1.0`)._
    `env!("CARGO_MANIFEST_DIR")`). Fixed by removing `CARGO_MANIFEST_DIR` from the sources and by
    building with `--remap-path-prefix` (section 4). Never reintroduce `env!("CARGO_MANIFEST_DIR")`
    or other build-path macros in shipped code. `trim-paths` in `Cargo.toml` is not stable yet.
-5. **Moving a tag that has a release** turns the release into a draft. To re-publish: delete the
+5. **DLL search order.** Both exes are linked with `/DEPENDENTLOADFLAG:0x800` (`build.rs`) so
+   static imports load from System32 only. Without it a fake `dwmapi.dll` next to the exe (for
+   example in Downloads) was loaded. Keep the flag; check with a planted dummy DLL (section 11).
+6. **Moving a tag that has a release** turns the release into a draft. To re-publish: delete the
    release, delete the tag (remote and local), re-tag, push, create the release again (section 4).
 
 ## 3. Everyday checks (run from the repository root, PowerShell 7)
@@ -53,6 +56,8 @@ _Last updated: 2026-11-28 (release `v0.1.0`)._
 ```powershell
 cargo clippy --all-targets -- -D warnings   # must be clean
 cargo test
+node extension\batch.test.js
+node extension\sender.test.js
 cargo build --release
 .\target\release\leanget.exe --smoke-exit-ms 1200
 ```
@@ -182,6 +187,43 @@ Source review is not visual verification. The method used for the 2026-11-28 UI 
   and accent are one family at two tonal steps, by design); the sparkline in the status bar was kept.
 - Version history in `CHANGELOG.md`: `0.1.0-dev` is the first internal build, `0.1.0` is the first
   published release.
-- Possible next steps: tag/version consistency check in `release.yml`; re-run the release through
-  Actions once the quota is back (the workflow packs the same files as `release-local.ps1`);
-  decide on provenance of icons; make the repository public (run section 5 again first).
+- Possible next steps: re-run the release through Actions once the quota is back (the workflow
+  packs the same files as `release-local.ps1`; the tag/version check is now in `release.yml`);
+  decide on provenance of icons; make the repository public when the owner says so (run section 5
+  again first); after that, verify the in-app update check finds the newest release.
+
+## 11. Security review (2026-11-28, fixed in 0.1.1)
+
+Full review of IPC, native host, extension, download engine, extraction, filenames, shell and
+registry calls, update check and the release pipeline. A separate reviewer validated every lead.
+
+| ID | Finding | Severity | Fix | Evidence |
+|---|---|---|---|---|
+| S1 | Files from auto-extract and the Remote ZIP picker had no Mark of the Web (SmartScreen / Protected View bypass) | P2 | `ZoneMark` written per extracted file (`archive.rs`, `remote_zip.rs`) | `extracted_files_inherit_mark_of_the_web`, `tests/remote_zip_ranges.rs`; red without the fix |
+| S2 | reqwest set `Referer: <previous hop URL>` (signed download URL) on redirects; probe sent the full page referrer across redirects | P3 | `.referer(false)`, origin-only referrer for probe requests (`http.rs`) | `cross_origin_redirect_does_not_forward_cookies_or_full_referrer` checks every target request; red reproduced `HEAD leaked referrer ...?sig=...` |
+| S3 | Bidi controls (U+202E ...) kept in filenames, extension spoofing | P3 | replaced with `_` (`filename.rs`) | `bidi_controls_cannot_spoof_the_extension`; red without the fix |
+| S4 | Extension background accepted `add_batch` / `ping` from any sender (content scripts in web renderers) | P3 | `extension/sender.js` check | `node extension/sender.test.js`; not tested in a live browser |
+| S5 | Extraction overwrote files in an existing folder of the same name | P3 | unique `<name> (n)` folder, `name (n).ext` for Remote ZIP | `extraction_never_overwrites_an_existing_folder`, `tests/remote_zip_ranges.rs` |
+| S6 | DLL planting from the exe folder (static imports of non-KnownDLLs) | P3 | `/DEPENDENTLOADFLAG:0x800` | fake `dwmapi.dll` next to the exe: loader failure before, exit 0 after (also with fake `dxgi.dll`, `VCRUNTIME140.dll`) |
+| S7 | Release workflow: actions on mutable tags with `contents: write`, no `--locked` | P3 | SHAs pinned, `--locked`, tag check | workflow not run (Actions blocked) |
+
+Checked and found sound: named pipe (DACL current user + SYSTEM + Administrators,
+`PIPE_REJECT_REMOTE_CLIENTS`, first-instance flag, server SID check, engine-only fields cleared),
+native host (length limits, hex pipe name, SID check, no arguments to the launched exe), archive
+traversal (parent/root/prefix rejected, device names and ADS sanitized, links skipped), cookies on
+cross-origin redirects (dropped by LeanGet and by reqwest), http(s)-only schemes, Inno Setup
+without elevation.
+
+Not covered: `cargo audit` is not installed (dependency CVEs not checked); the extension sender
+check and the new referrer scope were not exercised in a real browser; residual: a later redirect of
+an already resolved `final_url` still carries the full same-origin referrer; a junction planted
+inside the destination folder is followed (needs local write access).
+
+DLL planting check (portable copy without `leanget-host.exe`, see trap 1):
+
+```powershell
+# in an empty temp folder with leanget.exe and portable.flag
+Set-Content dwmapi.dll 'not a dll'
+(Start-Process .\leanget.exe '--smoke-exit-ms 1200' -Wait -PassThru).ExitCode   # must be 0
+# a loader error (the planted DLL was used) shows as a non-zero code such as 0xC000007B
+```

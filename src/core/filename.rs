@@ -211,7 +211,10 @@ pub fn sanitize_windows_filename(raw: &str) -> String {
 
     let mut cleaned = String::with_capacity(leaf.len());
     for ch in leaf.chars() {
-        if ch.is_control() || matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') {
+        if ch.is_control()
+            || is_bidi_control(ch)
+            || matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
+        {
             cleaned.push('_');
         } else {
             cleaned.push(ch);
@@ -237,6 +240,15 @@ pub fn sanitize_windows_filename(raw: &str) -> String {
     } else {
         capped
     }
+}
+
+/// Unicode bidirectional controls. A server-chosen name such as `invoice<U+202E>fdp.exe` would
+/// otherwise be shown as `invoiceexe.pdf` in the list and in Explorer (extension spoofing).
+fn is_bidi_control(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+    )
 }
 
 /// Trims trailing dots and Unicode whitespace (NBSP, U+3000, ...), which Windows strips or rejects.
@@ -458,6 +470,23 @@ mod tests {
         // Valid use: other superscripts and ordinary names are untouched.
         assert_eq!(sanitize_windows_filename("COM\u{2074}.txt"), "COM\u{2074}.txt");
         assert_eq!(sanitize_windows_filename("CONIN.txt"), "CONIN.txt");
+    }
+
+    // Security regression: bidi controls must not let a server disguise the real extension.
+    #[test]
+    fn bidi_controls_cannot_spoof_the_extension() {
+        assert_eq!(sanitize_windows_filename("invoice\u{202E}fdp.exe"), "invoice_fdp.exe");
+        assert_eq!(sanitize_windows_filename("a\u{2066}b\u{2069}.txt"), "a_b_.txt");
+        assert_eq!(
+            resolve_filename(
+                Some("attachment; filename*=UTF-8''report%E2%80%AEfdp.exe"),
+                "https://example.com/dl",
+                None,
+            ),
+            "report_fdp.exe"
+        );
+        // Valid use: right-to-left text itself (Arabic, Hebrew) is kept.
+        assert_eq!(sanitize_windows_filename("\u{05E9}\u{05DC}\u{05D5}\u{05DD}.pdf"), "\u{05E9}\u{05DC}\u{05D5}\u{05DD}.pdf");
     }
 
     #[test]
