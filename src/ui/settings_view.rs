@@ -816,6 +816,8 @@ impl SettingsView {
                     .flex_col()
                     .flex_1()
                     .min_h_0()
+                    // Without min_w_0 the cards widen the column past the window next to the sidebar.
+                    .min_w_0()
                     .overflow_y_scroll()
                     .track_scroll(&self.scroll_handle)
                     .on_scroll_wheel(cx.listener(
