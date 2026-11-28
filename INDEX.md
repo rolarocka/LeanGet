@@ -32,7 +32,7 @@ LeanGet is a native Windows 11 HTTP/HTTPS download manager built with Rust, GPUI
 | About card (version, copyright, GPL notice, embedded license/privacy texts) | [legal.rs](src/ui/legal.rs), [updates.rs](src/ui/settings_view/cards/updates.rs) |
 | Extension setup flow (register host, clipboard address, Explorer folder, new browser window via `App Paths`) | [settings_view.rs](src/ui/settings_view.rs) (`add_extension_for_browser`, `sideload_extension`), [native_host_reg.rs](src/io/native_host_reg.rs) |
 | README screenshots | [docs/screenshots/](docs/screenshots/) |
-| Historical handoffs and plans (not current) | [HANDOFF.md](HANDOFF.md), [HANDOFF-2026-11-27-EVENING.md](HANDOFF-2026-11-27-EVENING.md), [BUGFIX-HANDOFF.md](BUGFIX-HANDOFF.md), [PLAN.md](PLAN.md) |
+| Historical handoffs and plans (not current) | [HANDOFF.md](docs/archive/2026-11/HANDOFF.md), [HANDOFF-2026-11-27-EVENING.md](docs/archive/2026-11/HANDOFF-2026-11-27-EVENING.md), [BUGFIX-HANDOFF.md](docs/archive/2026-11/BUGFIX-HANDOFF.md), [PLAN.md](docs/archive/2026-11/PLAN.md) |
 
 ## Module & Directory Map
 

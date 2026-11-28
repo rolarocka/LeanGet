@@ -4,6 +4,9 @@ All notable changes to **LeanGet** are documented in this file.
 
 ## [Unreleased]
 
+### Changed
+- **Docs archive:** the four historical snapshots in the repository root (`HANDOFF.md`, `HANDOFF-2026-11-27-EVENING.md`, `BUGFIX-HANDOFF.md`, `PLAN.md`) moved to `docs/archive/2026-11/` with `git mv`; links in `INDEX.md` and the moved files rewritten; `.ignore` hides the archive from searches. `docs/RUNBOOK.md` points to the latest handoff and records the archive rule.
+
 ## [0.1.2] - 2026-11-28
 
 ### Fixed

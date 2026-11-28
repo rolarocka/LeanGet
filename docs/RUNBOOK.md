@@ -5,7 +5,7 @@ checked for personal data, what went wrong before, and what is still open. Read 
 [AGENTS.md](../AGENTS.md) (coding rules) and [INDEX.md](../INDEX.md) (file map). Keep this file
 current: when you change a process or learn a trap, update it in the same commit.
 
-_Last updated: 2026-11-28 (release `v0.1.2`)._
+_Last updated: 2026-11-28 (release `v0.1.2`; docs archive)._
 
 ## 1. Status snapshot
 
@@ -205,7 +205,13 @@ Source review is not visual verification. The method used for the 2026-11-28 UI 
   decided for later, planned in
   [INSTALLER-PLAN.md](INSTALLER-PLAN.md). Until then releases ship the portable ZIP (recommended)
   plus the standalone exe, whose release notes say it cannot set up the browser bridge.
-- Latest session handoff: [HANDOFF-2026-11-28.md](../HANDOFF-2026-11-28.md).
+- Latest session handoff: [HANDOFF-2026-11-28-EVENING.md](../HANDOFF-2026-11-28-EVENING.md) (R2-R4 audit
+  state); the release handoff before it is [HANDOFF-2026-11-28.md](../HANDOFF-2026-11-28.md).
+- Doc archive (2026-11-28): the four historical snapshots from the repository root (`HANDOFF.md`,
+  `HANDOFF-2026-11-27-EVENING.md`, `BUGFIX-HANDOFF.md`, `PLAN.md`) moved with `git mv` to
+  [archive/2026-11/](archive/2026-11/); `.ignore` keeps `docs/archive/` out of agent searches. When a
+  new handoff replaces the latest one, move the previous one there. No personal path is tracked
+  (`git grep -n -i -F "\Users\$env:USERNAME"` returns nothing).
 
 ## 11. Security review (2026-11-28, fixed in 0.1.1)
 

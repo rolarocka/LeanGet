@@ -1,8 +1,8 @@
 # Bugfix Handoff — 2026-11-26
 
 > **Historical snapshot.** Written during an earlier session and not updated since. For the current
-> state, release process and known traps read [docs/RUNBOOK.md](docs/RUNBOOK.md) first.
-> Since then: releases `v0.1.0` and `v0.1.1` (security fixes, RUNBOOK section 11; [CHANGELOG.md](CHANGELOG.md)).
+> state, release process and known traps read [docs/RUNBOOK.md](../../RUNBOOK.md) first.
+> Since then: releases `v0.1.0` and `v0.1.1` (security fixes, RUNBOOK section 11; [CHANGELOG.md](../../../CHANGELOG.md)).
 
 Branch: `fix/leanget-bughunt-20261126`
 Base: `8b766b5` (`main`)
