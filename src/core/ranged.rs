@@ -501,9 +501,19 @@ impl DownloadEngine {
                                             }
                                         }
                                     }
+                                    let retry_after = parse_retry_after(resp.headers());
+                                    let delay = if matches!(
+                                        status,
+                                        StatusCode::TOO_MANY_REQUESTS
+                                            | StatusCode::SERVICE_UNAVAILABLE
+                                    ) {
+                                        Some(rate_limit_delay(retry_after, consecutive_failures))
+                                    } else {
+                                        retry_after
+                                    };
                                     return Err(AttemptFailure::Retry {
                                         msg: format!("HTTP {status}"),
-                                        delay: parse_retry_after(resp.headers()),
+                                        delay,
                                     });
                                 }
                                 return Err(AttemptFailure::Fatal(SegmentErr::Failed(

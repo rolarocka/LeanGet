@@ -231,7 +231,23 @@ pub(in crate::core) fn describe_status(
 pub(in crate::core) fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
     let raw = headers.get(RETRY_AFTER)?.to_str().ok()?.trim();
     let secs = raw.parse::<u64>().ok()?;
-    Some(Duration::from_secs(secs.clamp(1, 15)))
+    Some(Duration::from_secs(secs.clamp(1, RETRY_AFTER_MAX_SECS)))
+}
+
+/// Upper bound for a server-supplied `Retry-After` that we are willing to honor.
+pub(in crate::core) const RETRY_AFTER_MAX_SECS: u64 = 120;
+
+/// Wait before retrying a rate-limited (`429`/`503`) request. Honors `Retry-After` when present,
+/// otherwise backs off exponentially (5, 10, 20, 40, then 60 s) so a short server-side rate
+/// limit does not exhaust the retry budget within a few seconds.
+pub(in crate::core) fn rate_limit_delay(
+    retry_after: Option<Duration>,
+    consecutive_failures: u32,
+) -> Duration {
+    retry_after.unwrap_or_else(|| {
+        let exp = consecutive_failures.min(4);
+        Duration::from_secs((5u64 << exp).min(60))
+    })
 }
 
 impl DownloadEngine {
@@ -445,6 +461,26 @@ mod tests {
     use std::sync::Arc;
     use std::time::{Duration, Instant};
     use crate::core::model::*;
+
+    #[test]
+    fn rate_limit_delay_backs_off_and_honors_retry_after() {
+        let secs = |n| Some(Duration::from_secs(n));
+        assert_eq!(rate_limit_delay(None, 0), Duration::from_secs(5));
+        assert_eq!(rate_limit_delay(None, 1), Duration::from_secs(10));
+        assert_eq!(rate_limit_delay(None, 3), Duration::from_secs(40));
+        assert_eq!(rate_limit_delay(None, 4), Duration::from_secs(60));
+        assert_eq!(rate_limit_delay(None, 50), Duration::from_secs(60));
+        assert_eq!(rate_limit_delay(secs(90), 0), Duration::from_secs(90));
+    }
+
+    #[test]
+    fn retry_after_allows_up_to_two_minutes() {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(reqwest::header::RETRY_AFTER, "90".parse().unwrap());
+        assert_eq!(parse_retry_after(&headers), Some(Duration::from_secs(90)));
+        headers.insert(reqwest::header::RETRY_AFTER, "9999".parse().unwrap());
+        assert_eq!(parse_retry_after(&headers), Some(Duration::from_secs(120)));
+    }
 
     #[test]
     fn cloudflare_statuses_carry_an_actionable_hint() {
