@@ -53,7 +53,8 @@ _Last updated: 2026-11-28 (release `v0.1.2`)._
 7. **Modal Win32 dialogs inside GPUI handlers abort the app.** *Browse* (download folder) crashed
    LeanGet up to 0.1.1 because `IFileOpenDialog::Show` ran in the click handler. Run such dialogs on
    their own thread (`SettingsView::pick_download_folder`). Test UI changes live with a portable
-   copy; the computer-use grant is bound to `targeteleaseleanget.exe`, so stage the copy there
+   copy; the computer-use grant is bound to `target
+eleaseleanget.exe`, so stage the copy there
    (with `portable.flag`, a temp `dataconfig.toml` and `leanget-host.exe` moved away, see trap 1)
    and restore the folder afterwards. Close the owner's running instance only with their OK.
 
@@ -64,9 +65,13 @@ cargo clippy --all-targets -- -D warnings   # must be clean
 cargo test
 node extension\batch.test.js
 node extension\sender.test.js
+git grep -nI -E '[[:blank:]]+$'              # must return no matches
 cargo build --release
 .\target\release\leanget.exe --smoke-exit-ms 1200
 ```
+
+`cargo fmt --check` is part of the release workflow but is currently advisory until the pending
+repo-wide formatting cleanup lands; do not mix that mechanical cleanup into functional fixes.
 
 If `leanget.exe` is running (tray), `cargo build --release` fails with `os error 5`: close it first.
 

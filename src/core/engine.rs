@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
+use reqwest::header::{COOKIE, HeaderMap, HeaderValue, REFERER, USER_AGENT};
 use reqwest::{Client, StatusCode};
 use tokio::sync::watch;
 use url::Url;
@@ -15,14 +16,14 @@ use crate::core::filename::{
     resolve_filename, sanitize_windows_filename,
 };
 use crate::core::hash::extract_sha256_from_text;
-use crate::core::http::{build_http_client, ProbeResult};
-use crate::core::log_redact::redact_log_text;
+use crate::core::http::{ProbeResult, build_http_client, referer_for_request, same_origin};
 use crate::core::model::{
     AddDownloadRequest, DownloadId, DownloadItem, DownloadStatus, EngineSnapshot, PersistedStats,
 };
 use crate::core::part_file::{load_part_meta, save_part_meta, unix_now};
 use crate::core::archive::ZoneMark;
 use crate::core::remote_zip::{self, RemoteZipEntry};
+use crate::core::state_persist::StatePersister;
 use crate::core::throttle::GlobalThrottle;
 use crate::core::update::{UpdateInfo, check_latest_release};
 use crate::io::{atomic_fs, win32_window};
@@ -176,14 +177,43 @@ pub struct DownloadEngine {
     pub(in crate::core) header_timeout: Duration,
     pub(in crate::core) throttle: Arc<GlobalThrottle>,
     pub(in crate::core) host_caps: Arc<Mutex<HashMap<String, (u8, Instant)>>>,
-    pub(in crate::core) state_path: PathBuf,
-    pub(in crate::core) state: Mutex<EngineState>,
-    /// Serializes state-file writes so an older snapshot can never land after a newer one.
-    pub(in crate::core) state_save_lock: Mutex<()>,
+    pub(in crate::core) state: Arc<Mutex<EngineState>>,
+    pub(in crate::core) state_persister: StatePersister,
     pub(in crate::core) snapshot_tx: watch::Sender<EngineSnapshot>,
     pub(in crate::core) ticker_running: AtomicBool,
 }
 
+
+/// Request headers for a Remote-ZIP Range request, mirroring the download's browser context.
+/// Cookies are only sent to the item's own origin; a cross-origin redirect target gets the
+/// origin-only referrer, exactly like the download path.
+pub fn remote_zip_headers(item: &DownloadItem, url: &str) -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    if let Some(value) = item
+        .user_agent
+        .as_deref()
+        .and_then(|ua| HeaderValue::from_str(ua).ok())
+    {
+        headers.insert(USER_AGENT, value);
+    }
+    if same_origin(&item.url, url)
+        && let Some(value) = item
+            .cookies
+            .as_deref()
+            .and_then(|cookies| HeaderValue::from_str(cookies).ok())
+    {
+        headers.insert(COOKIE, value);
+    }
+    if let Some(value) = item
+        .referrer
+        .as_deref()
+        .and_then(|referrer| referer_for_request(referrer, url))
+        .and_then(|referrer| HeaderValue::from_str(&referrer).ok())
+    {
+        headers.insert(REFERER, value);
+    }
+    headers
+}
 
 impl DownloadEngine {
     pub fn new(
@@ -244,6 +274,13 @@ impl DownloadEngine {
 
         let initial_snapshot = build_snapshot(&initial_state, throttle.limit_bps());
         let (snapshot_tx, _) = watch::channel(initial_snapshot);
+        let state = Arc::new(Mutex::new(initial_state));
+        let state_save_lock = Arc::new(Mutex::new(()));
+        let state_persister = StatePersister::new(
+            Arc::clone(&state),
+            state_path,
+            Arc::clone(&state_save_lock),
+        )?;
 
         Ok(Arc::new(Self {
             runtime,
@@ -252,9 +289,8 @@ impl DownloadEngine {
             header_timeout,
             throttle,
             host_caps: Arc::new(Mutex::new(HashMap::new())),
-            state_path,
-            state: Mutex::new(initial_state),
-            state_save_lock: Mutex::new(()),
+            state,
+            state_persister,
             snapshot_tx,
             ticker_running: AtomicBool::new(false),
         }))
@@ -322,9 +358,14 @@ impl DownloadEngine {
     }
 
     /// Lists a remote ZIP archive's entries via HTTP Range requests (no full download).
-    pub async fn inspect_remote_zip(&self, url: &str) -> Result<Vec<RemoteZipEntry>, String> {
+    pub async fn inspect_remote_zip(
+        &self,
+        url: &str,
+        headers: &HeaderMap,
+        cancel: &tokio::sync::watch::Receiver<()>,
+    ) -> Result<Vec<RemoteZipEntry>, String> {
         let client = self.http_client();
-        remote_zip::inspect_remote_zip(&client, url, &reqwest::header::HeaderMap::new())
+        remote_zip::inspect_remote_zip(&client, url, headers, cancel)
             .await
             .map_err(|err| err.to_string())
     }
@@ -333,6 +374,8 @@ impl DownloadEngine {
     pub async fn extract_remote_zip_entries(
         &self,
         url: &str,
+        headers: &HeaderMap,
+        cancel: &tokio::sync::watch::Receiver<()>,
         entries: &[RemoteZipEntry],
         dest_root: PathBuf,
     ) -> Result<Vec<PathBuf>, String> {
@@ -343,20 +386,17 @@ impl DownloadEngine {
             .lock()
             .map(|g| g.write_zone_identifier)
             .unwrap_or(true);
+        let referrer = headers
+            .get(REFERER)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_string);
         let zone = write_motw.then(|| ZoneMark {
-            referrer: None,
+            referrer,
             host_url: Some(url.to_string()),
         });
-        remote_zip::extract_entries(
-            &client,
-            url,
-            &reqwest::header::HeaderMap::new(),
-            entries,
-            &dest_root,
-            zone.as_ref(),
-        )
-        .await
-        .map_err(|err| err.to_string())
+        remote_zip::extract_entries(&client, url, headers, entries, &dest_root, zone.as_ref(), cancel)
+            .await
+            .map_err(|err| err.to_string())
     }
 
     /// Returns a completed item matching `url` whose destination file still exists on disk.
@@ -531,7 +571,7 @@ impl DownloadEngine {
             id
         };
 
-        self.persist_state();
+        self.request_persist_state();
         self.publish_snapshot();
         self.schedule_queue();
         Ok(id)
@@ -553,7 +593,7 @@ impl DownloadEngine {
             }
         }
         if changed {
-            self.persist_state();
+            self.request_persist_state();
             self.publish_snapshot();
             self.schedule_queue();
         }
@@ -579,7 +619,7 @@ impl DownloadEngine {
             }
         }
         if changed {
-            self.persist_state();
+            self.request_persist_state();
             self.publish_snapshot();
             self.schedule_queue();
         }
@@ -606,7 +646,7 @@ impl DownloadEngine {
         }
 
         if let Some((item, segments, cancel_rx, live_bytes)) = spawned {
-            self.persist_state();
+            self.request_persist_state();
             self.publish_snapshot();
             self.ensure_ticker();
             let engine = Arc::clone(self);
@@ -637,7 +677,7 @@ impl DownloadEngine {
             changed = true;
         }
         if changed {
-            self.persist_state();
+            self.request_persist_state();
             self.publish_snapshot();
             self.schedule_queue();
         }
@@ -699,7 +739,7 @@ impl DownloadEngine {
             let _ = save_part_meta(&meta_path, &meta);
         }
 
-        self.persist_state();
+        self.request_persist_state();
         self.publish_snapshot();
         self.schedule_queue();
         Ok(())
@@ -750,7 +790,7 @@ impl DownloadEngine {
             }
         }
         if changed {
-            self.persist_state();
+            self.request_persist_state();
             self.publish_snapshot();
         }
     }
@@ -769,7 +809,7 @@ impl DownloadEngine {
             }
         }
         if count > 0 {
-            self.persist_state();
+            self.request_persist_state();
             self.publish_snapshot();
             self.schedule_queue();
         }
@@ -795,7 +835,7 @@ impl DownloadEngine {
             }
         }
         if changed {
-            self.persist_state();
+            self.request_persist_state();
             self.publish_snapshot();
             self.schedule_queue();
         }
@@ -830,7 +870,7 @@ impl DownloadEngine {
                     let _ = fs::remove_file(&item.target_path);
                 }
             }
-            self.persist_state();
+            self.request_persist_state();
             self.publish_snapshot();
             self.schedule_queue();
         }
@@ -844,7 +884,7 @@ impl DownloadEngine {
             changed = guard.items.len() != before;
         }
         if changed {
-            self.persist_state();
+            self.request_persist_state();
             self.publish_snapshot();
         }
     }
@@ -1098,29 +1138,19 @@ impl DownloadEngine {
         self.snapshot_tx.send_replace(snap);
     }
 
+    /// Critical transitions (completion/finalization) still write immediately.
     pub(in crate::core) fn persist_state(&self) {
-        // Hold the save lock across the clone and the write: a slower, older snapshot must never
-        // be renamed over a newer one. The state mutex is only held for the clone, so other
-        // engine operations are not blocked by the fsync/rename.
-        let _save = self
-            .state_save_lock
-            .lock()
-            .unwrap_or_else(|err| err.into_inner());
-        let persisted = {
-            let Ok(guard) = self.state.lock() else {
-                return;
-            };
-            PersistedState {
-                items: guard.items.clone(),
-                stats: guard.stats,
-            }
-        };
-        if let Err(err) = persisted.save_to(&self.state_path) {
-            eprintln!(
-                "[leanget] failed to persist download state: {}",
-                redact_log_text(&err.to_string())
-            );
-        }
+        let _ = self.state_persister.persist_now();
+    }
+
+    /// UI-triggered mutations mark the state dirty; the worker debounces and coalesces writes.
+    pub(in crate::core) fn request_persist_state(&self) {
+        self.state_persister.mark_dirty();
+    }
+
+    /// Writes the latest state immediately; used on shutdown.
+    pub fn flush_state(&self) -> Result<(), String> {
+        self.state_persister.flush()
     }
 }
 
@@ -1233,6 +1263,52 @@ mod tests {
     use crate::core::test_support::*;
     use std::fs;
     use std::sync::atomic::AtomicUsize;
+
+    #[tokio::test]
+    async fn remote_zip_headers_carry_same_origin_browser_context() {
+        let dir = fresh_dir("rz_headers");
+        let engine = engine_for(&dir, |_| {});
+        engine
+            .add_download(AddDownloadRequest {
+                url: "https://example.com/a.zip".to_string(),
+                referrer: Some("https://example.com/page?token=1".to_string()),
+                user_agent: Some("LeanGet-Test/1".to_string()),
+                cookies: Some("sid=1".to_string()),
+                ..Default::default()
+            })
+            .expect("add");
+        let item = engine.snapshot().items[0].clone();
+
+        let headers = remote_zip_headers(&item, &item.url);
+        assert_eq!(
+            headers
+                .get(reqwest::header::COOKIE)
+                .and_then(|v| v.to_str().ok()),
+            Some("sid=1")
+        );
+        assert_eq!(
+            headers
+                .get(reqwest::header::REFERER)
+                .and_then(|v| v.to_str().ok()),
+            Some("https://example.com/page?token=1")
+        );
+        assert_eq!(
+            headers
+                .get(reqwest::header::USER_AGENT)
+                .and_then(|v| v.to_str().ok()),
+            Some("LeanGet-Test/1")
+        );
+
+        let cross_origin = remote_zip_headers(&item, "https://cdn.example.net/a.zip");
+        assert!(cross_origin.get(reqwest::header::COOKIE).is_none());
+        assert_eq!(
+            cross_origin
+                .get(reqwest::header::REFERER)
+                .and_then(|v| v.to_str().ok()),
+            Some("https://example.com")
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn eta_average_ignores_short_throughput_bursts() {
@@ -1427,7 +1503,7 @@ mod tests {
         let dir = fresh_dir("state_save_lock");
         let engine = engine_for(&dir, |_| {});
         let path = dir.join("state.toml");
-        let guard = engine.state_save_lock.lock().expect("hold save lock");
+        let guard = engine.state_persister.test_save_lock().lock().expect("hold save lock");
 
         let worker = Arc::clone(&engine);
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
@@ -1456,6 +1532,18 @@ mod tests {
 
         let loaded = PersistedState::load_from(&path);
         assert_eq!(loaded.stats.total_completed_count, 2);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn requested_state_persist_is_flushed_on_shutdown() {
+        let dir = fresh_dir("state_flush");
+        let engine = engine_for(&dir, |_| {});
+        add_url(&engine, "https://example.com/flush-me.bin");
+        engine.flush_state().expect("flush state");
+        let loaded = PersistedState::load_from(&dir.join("state.toml"));
+        assert_eq!(loaded.items.len(), 1);
+        assert_eq!(loaded.items[0].url, "https://example.com/flush-me.bin");
         let _ = fs::remove_dir_all(&dir);
     }
 

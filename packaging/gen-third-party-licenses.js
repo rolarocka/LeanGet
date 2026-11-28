@@ -30,7 +30,13 @@ for (const p of pkgs) {
   for (const f of fs.readdirSync(dir)) {
     const full = path.join(dir, f);
     if (!re.test(f) || !fs.statSync(full).isFile()) continue;
-    const text = fs.readFileSync(full, 'utf8').replace(/\r\n/g, '\n').trim();
+    const text = fs
+      .readFileSync(full, 'utf8')
+      .replace(/\r\n/g, '\n')
+      .split('\n')
+      .map((line) => line.trimEnd())
+      .join('\n')
+      .trim();
     if (!text) continue;
     found++;
     const h = crypto.createHash('sha256').update(text).digest('hex');

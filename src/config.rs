@@ -225,6 +225,29 @@ pub fn format_hex_rgb(hex: u32) -> String {
     format!("#{:06X}", hex & 0x00ff_ffff)
 }
 
+/// Normalizes a user-entered site-rule domain to the form `matching_site_rule` compares against.
+/// Scheme, port, path, whitespace and empty labels are rejected so a saved rule cannot be a no-op.
+pub fn normalize_site_domain(raw: &str) -> Result<String, String> {
+    const HINT: &str = "Enter a valid domain (e.g. github.com)";
+    let domain = raw
+        .trim()
+        .trim_start_matches("www.")
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if domain.is_empty()
+        || !domain.contains('.')
+        || domain.split('.').any(|label| {
+            label.is_empty()
+                || label.chars().any(|c| {
+                    c.is_whitespace() || matches!(c, '/' | '\\' | ':' | '?' | '#' | '@' | '[' | ']')
+                })
+        })
+    {
+        return Err(HINT.to_string());
+    }
+    Ok(domain)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -356,12 +379,8 @@ impl Config {
             .site_rules
             .drain(..)
             .filter_map(|mut rule| {
-                let dom = rule
-                    .domain
-                    .trim()
-                    .trim_start_matches("www.")
-                    .to_ascii_lowercase();
-                if dom.is_empty() || !seen_domains.insert(dom.clone()) {
+                let dom = normalize_site_domain(&rule.domain).ok()?;
+                if !seen_domains.insert(dom.clone()) {
                     return None;
                 }
                 rule.domain = dom;
@@ -1014,5 +1033,25 @@ mod tests {
         assert_eq!(cfg.site_rules[0].domain, "github.com");
         assert_eq!(cfg.site_rules[0].subfolder.as_deref(), Some("Dev"));
         assert_eq!(cfg.site_rules[0].max_connections, Some(8));
+    }
+
+    #[test]
+    fn site_rule_domains_reject_scheme_port_path_and_empty_labels() {
+        assert_eq!(
+            normalize_site_domain("  www.Example.COM.  ").as_deref(),
+            Ok("example.com")
+        );
+        for raw in [
+            "https://example.com",
+            "example.com:8080",
+            "example.com/path",
+            ".example.com",
+            "example..com",
+            "example com",
+            "localhost",
+            "   ",
+        ] {
+            assert!(normalize_site_domain(raw).is_err(), "{raw} must be rejected");
+        }
     }
 }

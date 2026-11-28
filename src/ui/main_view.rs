@@ -5,17 +5,18 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     App, ClipboardItem, Context, Entity, ExternalPaths, FocusHandle, Focusable, KeyBinding,
-    ScrollHandle, SharedString, Window, actions, div, prelude::*, px, uniform_list,
+    SharedString, Window, actions, div, prelude::*, px, uniform_list,
 };
 
 use crate::config::{AfterCompletionAction, CloseBehavior, MainWindowSize};
+use crate::core::engine::remote_zip_headers;
 use crate::core::filename::sanitize_windows_filename;
 use crate::core::hash::{compute_sha256_hex, extract_sha256_from_text};
 use crate::core::model::{
     AddDownloadRequest, DownloadId, DownloadItem, DownloadStatus, EngineSnapshot,
 };
-use crate::core::remote_zip::RemoteZipEntry;
-use crate::io::win32_shell;
+use crate::ui::shell;
+use crate::ui::zip_preview::ZipPreviewController;
 use crate::io::win32_window::{
     TaskbarProgress, TaskbarProgressState, apply_mini_backdrop, extend_frame_into_client_area,
     flash_taskbar_icon,
@@ -141,6 +142,22 @@ fn delete_click_action(is_completed: bool, shift: bool, armed: Option<bool>) -> 
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ToggleAction {
+    Pause,
+    Resume,
+}
+
+/// Queued rows can be paused, but resuming them must go through the queue. `start_now` is a
+/// separate user choice ("Start now") because it bypasses `max_concurrent` and the schedule.
+fn toggle_action(is_running: bool, is_queued: bool) -> ToggleAction {
+    if is_running || is_queued {
+        ToggleAction::Pause
+    } else {
+        ToggleAction::Resume
+    }
+}
+
 /// Adds every URL via `add`, returning the URLs that failed together with their error text so the
 /// caller can keep only those in the input box (resubmitting must not re-add the successes).
 fn add_each(
@@ -256,35 +273,19 @@ pub struct MainView {
     /// Anchored right-click context menu for a download row.
     context_menu: Option<RowContextMenu>,
     /// Remote-ZIP picker overlay (inspect a `.zip` URL and extract selected entries).
-    zip_preview: Option<ZipPreviewState>,
+    zip_preview: ZipPreviewController,
 }
 
-struct ZipPreviewState {
-    url: String,
-    display_name: String,
-    entries: Vec<RemoteZipEntry>,
-    selected: HashSet<usize>,
-    loading: bool,
-    extracting: bool,
-    error: Option<String>,
-    result: Option<String>,
-    scroll: ScrollHandle,
-}
-
-impl ZipPreviewState {
-    fn new(url: String, display_name: String) -> Self {
-        Self {
-            url,
-            display_name,
-            entries: Vec::new(),
-            selected: HashSet::new(),
-            loading: true,
-            extracting: false,
-            error: None,
-            result: None,
-            scroll: ScrollHandle::new(),
-        }
+/// Parses the download id out of a per-row focus-handle key (`open-42`, `del-42`, ...).
+fn row_control_id(key: &str) -> Option<DownloadId> {
+    const ROW_CONTROLS: [&str; 10] = [
+        "open", "sha", "cpy", "rev", "next", "now", "reauth", "url", "tog", "del",
+    ];
+    let (prefix, id) = key.rsplit_once('-')?;
+    if !ROW_CONTROLS.contains(&prefix) {
+        return None;
     }
+    id.parse::<u64>().ok().map(DownloadId)
 }
 
 /// True when a URL path ends in `.zip` (query/fragment ignored).
@@ -319,17 +320,6 @@ fn offers_reauth(error: &str, had_cookies: bool) -> bool {
         || lower.contains("timeout")
         || lower.contains("timed out");
     !transient_status
-}
-
-/// Selected entries, in archive order, limited to entries the extractor can handle.
-fn selected_zip_entries(state: &ZipPreviewState) -> Vec<RemoteZipEntry> {
-    state
-        .entries
-        .iter()
-        .enumerate()
-        .filter(|(index, entry)| state.selected.contains(index) && entry.is_selectable())
-        .map(|(_, entry)| entry.clone())
-        .collect()
 }
 
 #[derive(Clone)]
@@ -440,6 +430,7 @@ impl MainView {
                             Some((countdown.action, countdown.remaining_secs()));
                     }
                     this.snapshot = next_snap;
+                    this.prune_removed_rows();
                     cx.notify();
                 });
                 if updated.is_err() {
@@ -547,7 +538,7 @@ impl MainView {
             power_countdown: None,
             focus_handles: HashMap::new(),
             context_menu: None,
-            zip_preview: None,
+            zip_preview: ZipPreviewController::new(),
         };
         if this.shared.power_countdown().is_some() {
             this.start_power_display(cx);
@@ -713,7 +704,26 @@ impl MainView {
         handle
     }
 
-    fn sync_taskbar_progress(&mut self, window: &Window) {        let Some(hwnd) = hwnd_from_window(window) else {
+    /// Drops per-row state for downloads removed since the previous snapshot. Without this the
+    /// hash cache, seen sets and focus handles grow for the whole session.
+    fn prune_removed_rows(&mut self) {
+        let live: HashSet<DownloadId> = self.snapshot.items.iter().map(|item| item.id).collect();
+        self.seen_ids.retain(|id| live.contains(id));
+        self.seen_completed.retain(|id| live.contains(id));
+        self.hash_states.retain(|id, _| live.contains(id));
+        self.focus_handles.retain(|key, _| {
+            row_control_id(key).is_none_or(|id| live.contains(&id))
+        });
+        if self
+            .armed_delete
+            .is_some_and(|(id, _)| !live.contains(&id))
+        {
+            self.armed_delete = None;
+        }
+    }
+
+    fn sync_taskbar_progress(&mut self, window: &Window) {
+        let Some(hwnd) = hwnd_from_window(window) else {
             return;
         };
 
@@ -839,8 +849,8 @@ impl MainView {
     }
 
     fn on_close_overlay(&mut self, _: &CloseOverlay, _: &mut Window, cx: &mut Context<Self>) {
-        if self.zip_preview.is_some() {
-            self.zip_preview = None;
+        if self.zip_preview.current().is_some() {
+            self.zip_preview.close();
         } else if self.context_menu.is_some() {
             self.context_menu = None;
         } else if self.show_speed_menu {
@@ -896,21 +906,33 @@ impl MainView {
         cx.notify();
     }
 
-    /// Opens the Remote-ZIP picker and inspects `url` on the engine runtime.
-    fn open_zip_preview(&mut self, url: String, display_name: String, cx: &mut Context<Self>) {
+    /// Opens the Remote-ZIP picker and inspects `item` on the engine runtime.
+    fn open_zip_preview(&mut self, item: DownloadItem, cx: &mut Context<Self>) {
+        let url = item.url.clone();
+        let display_name = item.filename.clone();
+        let headers = remote_zip_headers(&item, &url);
+        let (request_id, cancel_rx) =
+            self.zip_preview
+                .open(url.clone(), display_name, headers.clone());
         self.context_menu = None;
-        self.zip_preview = Some(ZipPreviewState::new(url.clone(), display_name));
         let engine = Arc::clone(&self.shared.engine);
         let rt = engine.runtime_handle();
-        cx.spawn(async move |weak, cx| {
+        let task = cx.spawn(async move |weak, cx| {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    rt.block_on(async move { engine.inspect_remote_zip(&url).await })
+                    rt.block_on(async move {
+                        engine
+                            .inspect_remote_zip(&url, &headers, &cancel_rx)
+                            .await
+                    })
                 })
                 .await;
             let _ = weak.update(cx, |this, cx| {
-                if let Some(state) = this.zip_preview.as_mut() {
+                if !this.zip_preview.is_current(request_id) {
+                    return;
+                }
+                if let Some(state) = this.zip_preview.current_mut() {
                     state.loading = false;
                     match result {
                         Ok(entries) => {
@@ -927,49 +949,42 @@ impl MainView {
                 }
                 cx.notify();
             });
-        })
-        .detach();
+        });
+        if let Some(state) = self.zip_preview.current_mut() {
+            state.inspect_task = Some(task);
+        }
         cx.notify();
     }
 
     fn toggle_zip_entry(&mut self, index: usize, cx: &mut Context<Self>) {
-        if let Some(state) = self.zip_preview.as_mut()
-            && state.entries.get(index).is_some_and(RemoteZipEntry::is_selectable)
-            && !state.selected.remove(&index)
-        {
-            state.selected.insert(index);
+        if let Some(state) = self.zip_preview.current_mut() {
+            state.toggle(index);
         }
         cx.notify();
     }
 
     fn select_all_zip_entries(&mut self, cx: &mut Context<Self>) {
-        if let Some(state) = self.zip_preview.as_mut() {
-            state.selected = state
-                .entries
-                .iter()
-                .enumerate()
-                .filter(|(_, entry)| entry.is_selectable())
-                .map(|(index, _)| index)
-                .collect();
+        if let Some(state) = self.zip_preview.current_mut() {
+            state.select_all();
         }
         cx.notify();
     }
 
     fn select_no_zip_entries(&mut self, cx: &mut Context<Self>) {
-        if let Some(state) = self.zip_preview.as_mut() {
+        if let Some(state) = self.zip_preview.current_mut() {
             state.selected.clear();
         }
         cx.notify();
     }
 
     fn extract_selected_zip_entries(&mut self, cx: &mut Context<Self>) {
-        let Some(state) = self.zip_preview.as_mut() else {
+        let Some(state) = self.zip_preview.current_mut() else {
             return;
         };
         if state.loading || state.extracting {
             return;
         }
-        let entries = selected_zip_entries(state);
+        let entries = state.selected_entries();
         if entries.is_empty() {
             state.error = Some("Select at least one file to extract.".to_string());
             cx.notify();
@@ -977,6 +992,9 @@ impl MainView {
         }
 
         let url = state.url.clone();
+        let headers = state.headers.clone();
+        let request_id = state.request_id;
+        let cancel_rx = state.cancel_receiver();
         let zip_name = if state.display_name.trim().is_empty() {
             "archive.zip".to_string()
         } else {
@@ -995,20 +1013,29 @@ impl MainView {
 
         let engine = Arc::clone(&self.shared.engine);
         let rt = engine.runtime_handle();
-        cx.spawn(async move |weak, cx| {
+        let task = cx.spawn(async move |weak, cx| {
             let dest_for_result = dest_root.clone();
             let result = cx
                 .background_executor()
                 .spawn(async move {
                     rt.block_on(async move {
                         engine
-                            .extract_remote_zip_entries(&url, &entries, dest_root)
+                            .extract_remote_zip_entries(
+                                &url,
+                                &headers,
+                                &cancel_rx,
+                                &entries,
+                                dest_root,
+                            )
                             .await
                     })
                 })
                 .await;
             let _ = weak.update(cx, |this, cx| {
-                if let Some(state) = this.zip_preview.as_mut() {
+                if !this.zip_preview.is_current(request_id) {
+                    return;
+                }
+                if let Some(state) = this.zip_preview.current_mut() {
                     state.extracting = false;
                     match result {
                         Ok(paths) => {
@@ -1023,13 +1050,15 @@ impl MainView {
                 }
                 cx.notify();
             });
-        })
-        .detach();
+        });
+        if let Some(state) = self.zip_preview.current_mut() {
+            state.extract_task = Some(task);
+        }
         cx.notify();
     }
 
     fn close_zip_preview(&mut self, cx: &mut Context<Self>) {
-        self.zip_preview = None;
+        self.zip_preview.close();
         cx.notify();
     }
 
@@ -1311,14 +1340,14 @@ impl MainView {
                                     )
                                     .text_color(theme.accent_text)
                                     .on_click(move |_, _, _| {
-                                        win32_shell::open_file_async(open_path.clone());
+                                        shell::open_file(open_path.clone());
                                     }),
                                     &open_handle,
                                     open_handle.is_focused(window),
                                     theme,
                                     cx,
                                     move |_, _| {
-                                        win32_shell::open_file_async(open_path_key.clone());
+                                        shell::open_file(open_path_key.clone());
                                     },
                                 ))
                                 .child(focus_button(
@@ -1361,14 +1390,14 @@ impl MainView {
                                         "Reveal",
                                     )
                                     .on_click(move |_, _, _| {
-                                        win32_shell::reveal_in_explorer_async(reveal_path.clone());
+                                        shell::reveal(reveal_path.clone());
                                     }),
                                     &reveal_handle,
                                     reveal_handle.is_focused(window),
                                     theme,
                                     cx,
                                     move |_, _| {
-                                        win32_shell::reveal_in_explorer_async(
+                                        shell::reveal(
                                             reveal_path_key.clone(),
                                         );
                                     },
@@ -1430,7 +1459,7 @@ impl MainView {
                                         )
                                         .text_color(theme.warning)
                                         .on_click(move |_, _, _| {
-                                            win32_shell::open_url_in_browser_async(
+                                            shell::open_url(
                                                 browser_url.clone(),
                                             );
                                         }),
@@ -1439,7 +1468,7 @@ impl MainView {
                                         theme,
                                         cx,
                                         move |_, _| {
-                                            win32_shell::open_url_in_browser_async(
+                                            shell::open_url(
                                                 browser_url_key.clone(),
                                             );
                                         },
@@ -1464,34 +1493,28 @@ impl MainView {
                                 })
                                 .child(focus_button(
                                     {
-                                        let label = if is_running || is_queued {
-                                            "Pause"
-                                        } else {
-                                            "Resume"
+                                        let toggle = toggle_action(is_running, is_queued);
+                                        let label = match toggle {
+                                            ToggleAction::Pause => "Pause",
+                                            ToggleAction::Resume => "Resume",
                                         };
                                         row_button(
                                             theme,
                                             SharedString::from(format!("tog-{}", id.0)),
                                             label,
                                         )
-                                        .on_click(move |_, _, _| {
-                                            if is_running || is_queued {
-                                                shared_pause.engine.pause(id);
-                                            } else {
-                                                shared_pause.engine.start_now(id);
-                                            }
+                                        .on_click(move |_, _, _| match toggle {
+                                            ToggleAction::Pause => shared_pause.engine.pause(id),
+                                            ToggleAction::Resume => shared_pause.engine.resume(id),
                                         })
                                     },
                                     &toggle_handle,
                                     toggle_handle.is_focused(window),
                                     theme,
                                     cx,
-                                    move |_, _| {
-                                        if is_running || is_queued {
-                                            shared_pause_key.engine.pause(id);
-                                        } else {
-                                            shared_pause_key.engine.start_now(id);
-                                        }
+                                    move |_, _| match toggle_action(is_running, is_queued) {
+                                        ToggleAction::Pause => shared_pause_key.engine.pause(id),
+                                        ToggleAction::Resume => shared_pause_key.engine.resume(id),
                                     },
                                 ))
                             })
@@ -2011,7 +2034,7 @@ impl Render for MainView {
                                             row_button(theme, "dup-open", "Open existing")
                                                 .text_color(theme.accent_text)
                                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                                    win32_shell::open_file_async(
+                                                    shell::open_file(
                                                         open_existing.clone(),
                                                     );
                                                     this.duplicate_prompt = None;
@@ -2478,7 +2501,7 @@ impl Render for MainView {
                                             "Open file",
                                             theme.text_primary,
                                             cx.listener(move |this, _, _, cx| {
-                                                win32_shell::open_file_async(open_path.clone());
+                                                shell::open_file(open_path.clone());
                                                 this.context_menu = None;
                                                 cx.notify();
                                             }),
@@ -2489,7 +2512,7 @@ impl Render for MainView {
                                             "Reveal in Explorer",
                                             theme.text_primary,
                                             cx.listener(move |this, _, _, cx| {
-                                                win32_shell::reveal_in_explorer_async(
+                                                shell::reveal(
                                                     rev_path.clone(),
                                                 );
                                                 this.context_menu = None;
@@ -2525,16 +2548,23 @@ impl Render for MainView {
                                     })
                                     .when(!is_completed, |m| {
                                         let rev_path = target_path.clone();
+                                        let toggle = toggle_action(is_running, is_queued);
                                         m.child(context_menu_item(
                                             theme,
                                             "ctx-toggle",
-                                            if is_running { "Pause" } else { "Resume" },
+                                            match toggle {
+                                                ToggleAction::Pause => "Pause",
+                                                ToggleAction::Resume => "Resume",
+                                            },
                                             theme.text_primary,
                                             cx.listener(move |this, _, _, cx| {
-                                                if is_running {
-                                                    this.shared.engine.pause(id);
-                                                } else {
-                                                    this.shared.engine.resume(id);
+                                                match toggle {
+                                                    ToggleAction::Pause => {
+                                                        this.shared.engine.pause(id)
+                                                    }
+                                                    ToggleAction::Resume => {
+                                                        this.shared.engine.resume(id)
+                                                    }
                                                 }
                                                 this.context_menu = None;
                                                 cx.notify();
@@ -2570,7 +2600,7 @@ impl Render for MainView {
                                             "Reveal in Explorer",
                                             theme.text_primary,
                                             cx.listener(move |this, _, _, cx| {
-                                                win32_shell::reveal_in_explorer_async(
+                                                shell::reveal(
                                                     rev_path.clone(),
                                                 );
                                                 this.context_menu = None;
@@ -2579,19 +2609,14 @@ impl Render for MainView {
                                         ))
                                     })
                                     .when(looks_like_zip_url(&item_url), |m| {
-                                        let zip_url = item_url.clone();
-                                        let zip_name = item.filename.clone();
+                                        let zip_item = item.clone();
                                         m.child(context_menu_item(
                                             theme,
                                             "ctx-inspect-zip",
                                             "Inspect ZIP…",
                                             theme.accent_text,
                                             cx.listener(move |this, _, _, cx| {
-                                                this.open_zip_preview(
-                                                    zip_url.clone(),
-                                                    zip_name.clone(),
-                                                    cx,
-                                                );
+                                                this.open_zip_preview(zip_item.clone(), cx);
                                             }),
                                         ))
                                     })
@@ -2626,7 +2651,7 @@ impl Render for MainView {
                     )
                 },
             )
-            .when_some(self.zip_preview.as_ref(), |el, state| {
+            .when_some(self.zip_preview.current(), |el, state| {
                 let selected = state.selected.clone();
                 let entry_count = state.entries.len();
                 let loading = state.loading;
@@ -2643,58 +2668,74 @@ impl Render for MainView {
                 let card_w = px(660.0).min((viewport.width - px(48.0)).max(px(320.0)));
                 let card_h = px(520.0).min((viewport.height - px(48.0)).max(px(240.0)));
 
-                let rows: Vec<gpui::AnyElement> = state
-                    .entries
-                    .iter()
-                    .enumerate()
-                    .map(|(index, entry)| {
-                        let checked = selected.contains(&index);
-                        let selectable = entry.is_selectable();
-                        let name = entry.name.clone();
-                        let size = format_bytes(entry.uncompressed_size);
-                        div()
-                            .id(("zip-row", index))
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .px_2()
-                            .py_1()
-                            .rounded(metrics::RADIUS_MD)
-                            .when(selectable, |d| {
-                                d.cursor_pointer().hover(|s| s.bg(theme.surface_hover))
+                let scroll = state.scroll.clone();
+                let zip_rows = uniform_list(
+                    "zip-preview-rows",
+                    entry_count,
+                    cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
+                        let Some(state) = this.zip_preview.current() else {
+                            return Vec::new();
+                        };
+                        range
+                            .filter_map(|index| {
+                                let entry = state.entries.get(index)?;
+                                let checked = state.selected.contains(&index);
+                                let selectable = entry.is_selectable();
+                                let name = entry.name.clone();
+                                let size = format_bytes(entry.uncompressed_size);
+                                Some(
+                                    div()
+                                        .id(("zip-row", index))
+                                        .h(px(28.0))
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .px_2()
+                                        .rounded(metrics::RADIUS_MD)
+                                        .when(selectable, |d| {
+                                            d.cursor_pointer().hover(|s| s.bg(theme.surface_hover))
+                                        })
+                                        .when(!selectable, |d| d.opacity(0.4))
+                                        .when(checked, |d| d.bg(theme.surface))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.toggle_zip_entry(index, cx);
+                                        }))
+                                        .child(
+                                            div()
+                                                .w(px(14.0))
+                                                .text_size(px(12.0))
+                                                .text_color(if checked {
+                                                    theme.accent_text
+                                                } else {
+                                                    theme.text_muted
+                                                })
+                                                .child(if checked { "✓" } else { "·" }),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .text_size(px(12.0))
+                                                .line_clamp(1)
+                                                .text_ellipsis()
+                                                .child(name),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_none()
+                                                .text_size(metrics::TEXT_CAPTION)
+                                                .text_color(theme.text_muted)
+                                                .child(size),
+                                        )
+                                        .into_any_element(),
+                                )
                             })
-                            .when(!selectable, |d| d.opacity(0.4))
-                            .when(checked, |d| d.bg(theme.surface))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.toggle_zip_entry(index, cx);
-                            }))
-                            .child(
-                                div()
-                                    .w(px(14.0))
-                                    .text_size(px(12.0))
-                                    .text_color(if checked {
-                                        theme.accent_text
-                                    } else {
-                                        theme.text_muted
-                                    })
-                                    .child(if checked { "✓" } else { "·" }),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .text_size(px(12.0))
-                                    .child(name),
-                            )
-                            .child(
-                                div()
-                                    .text_size(metrics::TEXT_CAPTION)
-                                    .text_color(theme.text_muted)
-                                    .child(size),
-                            )
-                            .into_any_element()
-                    })
-                    .collect();
+                            .collect::<Vec<_>>()
+                    }),
+                )
+                .flex_1()
+                .min_h_0()
+                .track_scroll(scroll);
 
                 el.child(
                     div()
@@ -2759,53 +2800,24 @@ impl Render for MainView {
                                             ),
                                         ),
                                 )
-                                .child(
+                                .child(if entry_count == 0 {
                                     div()
-                                        .id("zip-scroll")
-                                        .flex()
-                                        .flex_col()
                                         .flex_1()
                                         .min_h_0()
-                                        .p_2()
-                                        .gap_0p5()
-                                        .overflow_y_scroll()
-                                        .track_scroll(&state.scroll)
-                                        .on_scroll_wheel(cx.listener(
-                                            |this, ev: &gpui::ScrollWheelEvent, _, cx| {
-                                                let Some(state) = this.zip_preview.as_mut()
-                                                else {
-                                                    return;
-                                                };
-                                                let dy = match ev.delta {
-                                                    gpui::ScrollDelta::Lines(pt) => pt.y * 20.0,
-                                                    gpui::ScrollDelta::Pixels(pt) => {
-                                                        f32::from(pt.y)
-                                                    }
-                                                };
-                                                if dy.abs() < 0.01 {
-                                                    return;
-                                                }
-                                                let current = state.scroll.offset();
-                                                let max = state.scroll.max_offset().height;
-                                                state.scroll.set_offset(gpui::point(
-                                                    current.x,
-                                                    (current.y + gpui::px(dy))
-                                                        .clamp(-max, gpui::px(0.0)),
-                                                ));
-                                                cx.notify();
-                                            },
-                                        ))
-                                        .when(loading, |d| {
-                                            d.child(
-                                                div()
-                                                    .p_4()
-                                                    .text_size(px(12.0))
-                                                    .text_color(theme.text_muted)
-                                                    .child("Inspecting archive…"),
-                                            )
+                                        .p_4()
+                                        .text_size(px(12.0))
+                                        .text_color(theme.text_muted)
+                                        .child(if loading {
+                                            "Inspecting archive…"
+                                        } else if is_error {
+                                            "Archive inspection failed."
+                                        } else {
+                                            "No extractable entries."
                                         })
-                                        .children(rows),
-                                )
+                                        .into_any_element()
+                                } else {
+                                    zip_rows.into_any_element()
+                                })
                                 .child(
                                     div()
                                         .flex()
@@ -2979,11 +2991,30 @@ fn focus_button(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::remote_zip::RemoteZipEntry;
     use crate::ui::{parse_internet_shortcut, parse_internet_shortcut_text};
+    use reqwest::header::HeaderMap;
     use std::fs;
 
     const HASH_A: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
     const HASH_B: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+
+    #[test]
+    fn row_control_keys_recover_only_row_download_ids() {
+        assert_eq!(row_control_id("open-42"), Some(DownloadId(42)));
+        assert_eq!(row_control_id("del-9001"), Some(DownloadId(9001)));
+        assert_eq!(row_control_id("add-url-btn"), None);
+        assert_eq!(row_control_id("flt-All"), None);
+        assert_eq!(row_control_id("zip-close"), None);
+        assert_eq!(row_control_id("url-not-a-number"), None);
+    }
+
+    #[test]
+    fn toggle_action_pauses_queued_rows_and_resumes_without_start_now() {
+        assert_eq!(toggle_action(true, false), ToggleAction::Pause);
+        assert_eq!(toggle_action(false, true), ToggleAction::Pause);
+        assert_eq!(toggle_action(false, false), ToggleAction::Resume);
+    }
 
     #[test]
     fn reauth_is_not_offered_for_rate_limits_or_server_errors() {
@@ -3025,7 +3056,9 @@ mod tests {
 
     #[test]
     fn zip_selection_skips_directories_and_unsupported_entries() {
-        let mut state = ZipPreviewState::new("url".into(), "a.zip".into());
+        let mut controller = ZipPreviewController::new();
+        let (_, _) = controller.open("url".into(), "a.zip".into(), HeaderMap::new());
+        let state = controller.current_mut().expect("preview");
         state.entries = vec![
             zip_entry("docs/", 0, 0, true),
             zip_entry("a.txt", 0, 0, false),
@@ -3033,9 +3066,9 @@ mod tests {
             zip_entry("encrypted.bin", 8, 1, false),
             zip_entry("legacy.lzma", 14, 0, false),
         ];
-        state.selected = (0..state.entries.len()).collect();
+        state.select_all();
 
-        let picked = selected_zip_entries(&state);
+        let picked = state.selected_entries();
         assert_eq!(picked.len(), 2);
         assert_eq!(picked[0].name, "a.txt");
         assert_eq!(picked[1].name, "a.txt.deflate");

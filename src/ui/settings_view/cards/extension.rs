@@ -105,16 +105,20 @@ impl SettingsView {
                             window,
                             cx,
                             |this, _, cx| {
-                                this.bridge_feedback = match Self::extension_folder_path() {
-                                    Some(dir) => win32_shell::open_folder_in_explorer(&dir)
-                                        .err()
-                                        .map(|err| (false, err.to_string())),
-                                    None => Some((
-                                        false,
-                                        "The `extension` folder was not found next to leanget.exe. Use the portable ZIP from the release page, which includes it."
-                                            .to_string(),
-                                    )),
-                                };
+                                this.bridge_feedback =
+                                    Self::extension_folder_path().map_or_else(
+                                        || {
+                                            Some((
+                                                false,
+                                                "The `extension` folder was not found next to leanget.exe. Use the portable ZIP from the release page, which includes it."
+                                                    .to_string(),
+                                            ))
+                                        },
+                                        |dir| {
+                                            shell::open_folder(dir);
+                                            None
+                                        },
+                                    );
                                 cx.notify();
                             },
                         )),

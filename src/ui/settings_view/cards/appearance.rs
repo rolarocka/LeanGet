@@ -1,5 +1,14 @@
 use super::*;
 
+/// Config normalization stores `#RRGGBB` uppercase; preset literals are mixed case.
+fn same_hex_color(configured: Option<&str>, preset: Option<&str>) -> bool {
+    match (configured, preset) {
+        (Some(configured), Some(preset)) => configured.eq_ignore_ascii_case(preset),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
 impl SettingsView {
     pub(crate) fn card_appearance(
         &mut self,
@@ -33,8 +42,10 @@ impl SettingsView {
                                 && cfg.accent == preset.accent
                                 && cfg.contrast == preset.contrast
                                 && cfg.custom_accent_hex.is_none()
-                                && cfg.custom_bg_hex.as_deref()
-                                    == preset.custom_bg_hex;
+                                && same_hex_color(
+                                    cfg.custom_bg_hex.as_deref(),
+                                    preset.custom_bg_hex,
+                                );
                             let p_theme = preset.theme;
                             let p_accent = preset.accent;
                             let p_contrast = preset.contrast;
@@ -524,5 +535,18 @@ impl SettingsView {
                     )
                 }),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::same_hex_color;
+
+    #[test]
+    fn preset_hex_comparison_ignores_case() {
+        assert!(same_hex_color(Some("#F4F6F8"), Some("#f4f6f8")));
+        assert!(same_hex_color(None, None));
+        assert!(!same_hex_color(Some("#F4F6F8"), None));
+        assert!(!same_hex_color(Some("#F4F6F8"), Some("#0B0B14")));
     }
 }

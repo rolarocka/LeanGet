@@ -39,6 +39,13 @@ if (-not $SkipChecks) {
         node $jsTest
         if ($LASTEXITCODE -ne 0) { throw "$jsTest failed" }
     }
+    cargo fmt --check
+    if ($LASTEXITCODE -ne 0) {
+        Write-Warning 'cargo fmt --check failed; repo-wide formatting cleanup is still pending'
+    }
+    $badWhitespace = git grep -nI -E '[[:blank:]]+$'
+    if ($LASTEXITCODE -eq 0) { throw "Trailing whitespace:`n$badWhitespace" }
+    if ($LASTEXITCODE -ne 1) { throw "git grep failed with exit code $LASTEXITCODE" }
 }
 
 # Remap the user profile so source/registry paths in panic messages do not carry the user name.

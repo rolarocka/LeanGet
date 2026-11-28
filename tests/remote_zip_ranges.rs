@@ -8,6 +8,7 @@ use std::thread;
 
 use leanget::core::remote_zip::{ZoneMark, extract_entries, inspect_remote_zip};
 use reqwest::header::HeaderMap;
+use tokio::sync::watch;
 use zip::write::SimpleFileOptions;
 use zip::ZipWriter;
 
@@ -117,7 +118,8 @@ async fn inspects_and_extracts_selected_entries_over_ranges() {
     let (url, server) = spawn_range_server(Arc::clone(&body));
     let client = reqwest::Client::new();
 
-    let entries = inspect_remote_zip(&client, &url, &HeaderMap::new())
+    let (_cancel_tx, cancel) = watch::channel(());
+    let entries = inspect_remote_zip(&client, &url, &HeaderMap::new(), &cancel)
         .await
         .expect("inspect");
     assert_eq!(entries.len(), 3);
@@ -132,9 +134,17 @@ async fn inspects_and_extracts_selected_entries_over_ranges() {
         referrer: None,
         host_url: Some(url.clone()),
     };
-    let written = extract_entries(&client, &url, &HeaderMap::new(), &selected, &dest, Some(&zone))
-        .await
-        .expect("extract");
+    let written = extract_entries(
+        &client,
+        &url,
+        &HeaderMap::new(),
+        &selected,
+        &dest,
+        Some(&zone),
+        &cancel,
+    )
+    .await
+    .expect("extract");
     assert_eq!(written.len(), 2);
     assert_eq!(
         std::fs::read(dest.join("docs").join("readme.txt")).expect("readme"),
@@ -154,9 +164,17 @@ async fn inspects_and_extracts_selected_entries_over_ranges() {
 
     // Security regression: a second extraction never replaces an existing file.
     std::fs::write(dest.join("docs").join("readme.txt"), b"user edit").expect("edit");
-    let again = extract_entries(&client, &url, &HeaderMap::new(), &selected[..1], &dest, None)
-        .await
-        .expect("extract again");
+    let again = extract_entries(
+        &client,
+        &url,
+        &HeaderMap::new(),
+        &selected[..1],
+        &dest,
+        None,
+        &cancel,
+    )
+    .await
+    .expect("extract again");
     assert_eq!(
         std::fs::read(dest.join("docs").join("readme.txt")).expect("user file"),
         b"user edit"

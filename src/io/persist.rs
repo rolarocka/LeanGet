@@ -1,0 +1,196 @@
+//! Debounced, latest-wins config persistence. GPUI event handlers only mutate the in-memory
+//! config; a dedicated thread performs the fsync/rename off the UI thread.
+
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use crate::config::Config;
+
+/// Quiet period before the worker writes the latest config snapshot.
+const DEBOUNCE: Duration = Duration::from_millis(300);
+const FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
+
+enum Command {
+    Dirty,
+    Flush(Sender<Result<(), String>>),
+    Shutdown(Sender<Result<(), String>>),
+}
+
+/// Owns the background writer thread. `SharedAppContext` drops it after an explicit flush on
+/// shutdown; dropping the value also asks the worker to write one final snapshot.
+pub struct ConfigPersister {
+    tx: Sender<Command>,
+    join: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl ConfigPersister {
+    pub fn new(config: Arc<Mutex<Config>>, path: PathBuf) -> Result<Self, std::io::Error> {
+        let (tx, rx) = mpsc::channel();
+        let join = std::thread::Builder::new()
+            .name("leanget-config-persist".to_string())
+            .spawn(move || run_worker(config, path, rx))?;
+        Ok(Self {
+            tx,
+            join: Mutex::new(Some(join)),
+        })
+    }
+
+    /// Marks the in-memory config as needing a write. Never touches the filesystem.
+    pub fn mark_dirty(&self) {
+        let _ = self.tx.send(Command::Dirty);
+    }
+
+    /// Writes the current in-memory snapshot immediately and waits for the worker.
+    pub fn flush(&self) -> Result<(), String> {
+        let (tx, rx) = mpsc::channel();
+        self.tx
+            .send(Command::Flush(tx))
+            .map_err(|_| "config writer stopped".to_string())?;
+        rx.recv_timeout(FLUSH_TIMEOUT)
+            .unwrap_or_else(|_| Err("timed out waiting for config write".to_string()))
+    }
+}
+
+impl Drop for ConfigPersister {
+    fn drop(&mut self) {
+        let (tx, rx) = mpsc::channel();
+        if self.tx.send(Command::Shutdown(tx)).is_ok() {
+            let _ = rx.recv_timeout(FLUSH_TIMEOUT);
+        }
+        if let Ok(mut join) = self.join.lock()
+            && let Some(handle) = join.take()
+        {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn run_worker(config: Arc<Mutex<Config>>, path: PathBuf, rx: Receiver<Command>) {
+    loop {
+        match rx.recv() {
+            Ok(Command::Dirty) => {
+                let mut deadline = Instant::now() + DEBOUNCE;
+                let mut shutdown = None;
+                loop {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        break;
+                    }
+                    match rx.recv_timeout(deadline - now) {
+                        Ok(Command::Dirty) => deadline = Instant::now() + DEBOUNCE,
+                        Ok(Command::Flush(ack)) => {
+                            let _ = ack.send(persist_latest(&config, &path));
+                        }
+                        Ok(Command::Shutdown(ack)) => {
+                            shutdown = Some(ack);
+                            break;
+                        }
+                        Err(RecvTimeoutError::Timeout) => break,
+                        Err(RecvTimeoutError::Disconnected) => return,
+                    }
+                }
+                let result = persist_latest(&config, &path);
+                if let Some(ack) = shutdown {
+                    let _ = ack.send(result);
+                    return;
+                }
+            }
+            Ok(Command::Flush(ack)) => {
+                let _ = ack.send(persist_latest(&config, &path));
+            }
+            Ok(Command::Shutdown(ack)) => {
+                let _ = ack.send(persist_latest(&config, &path));
+                return;
+            }
+            Err(_) => return,
+        }
+    }
+}
+
+fn persist_latest(config: &Mutex<Config>, path: &Path) -> Result<(), String> {
+    let latest = config
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    let result = latest.save_to(path).map_err(|err| err.to_string());
+    record_save_outcome(result.clone());
+    result
+}
+
+fn record_save_outcome(outcome: Result<(), String>) {
+    let mut slot = LAST_CONFIG_ERROR
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    match outcome {
+        Ok(()) => *slot = None,
+        Err(err) => {
+            eprintln!("LeanGet: could not save config: {err}");
+            *slot = Some(err);
+        }
+    }
+}
+
+static LAST_CONFIG_ERROR: Mutex<Option<String>> = Mutex::new(None);
+
+/// Most recent failed config write, used by the Settings panel.
+pub fn last_config_error() -> Option<String> {
+    LAST_CONFIG_ERROR
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "leanget_persist_{tag}_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        fs::create_dir_all(&dir).expect("temp dir");
+        dir
+    }
+
+    #[test]
+    fn debounce_coalesces_updates_and_flush_writes_the_latest_snapshot() {
+        let dir = temp_dir("coalesce");
+        let path = dir.join("config.toml");
+        let config = Arc::new(Mutex::new(Config::default()));
+        let writer = ConfigPersister::new(Arc::clone(&config), path.clone()).expect("worker");
+
+        for bps in 1..=32 {
+            config
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .global_speed_limit_bps = bps;
+            writer.mark_dirty();
+        }
+        writer.flush().expect("flush");
+        assert_eq!(Config::load_from(&path).global_speed_limit_bps, 32);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn flush_reports_write_failures() {
+        let dir = temp_dir("failure");
+        let blocker = dir.join("blocker");
+        fs::write(&blocker, b"x").expect("write blocker");
+        let config = Arc::new(Mutex::new(Config::default()));
+        let writer =
+            ConfigPersister::new(Arc::clone(&config), blocker.join("config.toml")).expect("worker");
+        writer.mark_dirty();
+        assert!(writer.flush().is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

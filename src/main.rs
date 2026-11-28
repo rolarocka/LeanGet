@@ -22,6 +22,7 @@ use leanget::io::ipc::{
     HandlerSlot, IpcCommand, IpcError, IpcResponse, IpcServer, generate_pipe_name,
     published_pipe_name, send_ipc_command, try_claim_pipe_name, unpublish_pipe_name,
 };
+use leanget::io::persist::ConfigPersister;
 use leanget::io::win32_shell;
 use leanget::io::win32_tray::{TrayController, TrayEvent};
 use leanget::io::win32_window::{
@@ -275,10 +276,18 @@ fn main() -> ExitCode {
     };
 
     let (mode_tx, _) = watch::channel(initial_mode);
+    let config = Arc::new(Mutex::new(config));
+    let config_persister = match ConfigPersister::new(Arc::clone(&config), cfg_path) {
+        Ok(persister) => persister,
+        Err(err) => {
+            eprintln!("[leanget] failed to start the config writer: {err}");
+            return ExitCode::from(1);
+        }
+    };
     let shared = Arc::new(SharedAppContext {
         engine: Arc::clone(&engine),
-        config: Mutex::new(config),
-        config_path: cfg_path,
+        config,
+        config_persister,
         mode_tx,
         intake_notice: Mutex::new(None),
         after_completion: Mutex::new(AfterCompletionAction::None),
@@ -660,6 +669,12 @@ fn main() -> ExitCode {
 
     if shared.config_snapshot().auto_clear_completed_on_exit {
         engine.clear_completed();
+    }
+    if let Err(err) = shared.flush_config() {
+        eprintln!("[leanget] final config save failed: {err}");
+    }
+    if let Err(err) = engine.flush_state() {
+        eprintln!("[leanget] final state save failed: {err}");
     }
 
     // Tear down tray, UI context, engine, and Tokio runtime BEFORE releasing the IPC pipe so a

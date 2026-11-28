@@ -153,6 +153,13 @@ fn spawn_shell_action(name: &'static str, action: impl FnOnce() + Send + 'static
     let _ = std::thread::Builder::new().name(name.into()).spawn(action);
 }
 
+/// Non-blocking `open_folder_in_explorer` safe to call from GPUI event handlers.
+pub fn open_folder_in_explorer_async(dir: PathBuf) {
+    spawn_shell_action("leanget-shell-folder", move || {
+        let _ = open_folder_in_explorer(&dir);
+    });
+}
+
 /// Non-blocking `open_file` safe to call from GPUI event handlers.
 pub fn open_file_async(target: PathBuf) {
     spawn_shell_action("leanget-shell-open", move || {
@@ -267,5 +274,20 @@ mod tests {
         let encoded = encode_double_nul_utf16(Path::new(r"C:\Temp\a.zip"));
         assert!(encoded.ends_with(&[0, 0]));
         assert!(encoded.len() > 2);
+    }
+
+    #[test]
+    fn shell_actions_run_on_a_background_thread() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let caller = std::thread::current().id();
+        spawn_shell_action("leanget-shell-test", move || {
+            let _ = tx.send(std::thread::current().id() != caller);
+        });
+
+        assert_eq!(
+            rx.recv_timeout(std::time::Duration::from_secs(2)),
+            Ok(true),
+            "shell action must not run on the GPUI thread"
+        );
     }
 }

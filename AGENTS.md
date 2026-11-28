@@ -48,10 +48,12 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 node extension\batch.test.js
 node extension\sender.test.js
+git grep -nI -E '[[:blank:]]+$'
 cargo build --release
 .\target\release\leanget.exe --smoke-exit-ms 1200
 ```
 - `cargo clippy --all-targets -- -D warnings` must pass with **0 warnings**.
+- `git grep -nI -E '[[:blank:]]+$'` must return no matches. `cargo fmt --check` is advisory until the repo-wide formatting cleanup lands; keep that cleanup isolated from functional changes.
 - **Local release (while GitHub Actions is unavailable):** `pwsh -File packaging\release-local.ps1` builds with the home directory remapped out of the binaries, scans them for the user profile path and computer name, and writes the ZIP, exe and `SHA256SUMS.txt`. Publishing steps and approvals: `docs/RUNBOOK.md` section 4.
 - If `leanget.exe` is currently running in the system tray, `cargo build --release` will fail with `os error 5` when overwriting `target\release\leanget.exe`; ask the user to close the running instance before rebuilding release.
 

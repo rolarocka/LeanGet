@@ -1,0 +1,222 @@
+//! Remote-ZIP picker state and request lifecycle. A request id guards against late results from a
+//! closed/replaced preview, and the watch sender cancels in-flight Range requests on close.
+
+use std::collections::HashSet;
+
+use gpui::{Task, UniformListScrollHandle};
+use reqwest::header::HeaderMap;
+use tokio::sync::watch;
+
+use crate::core::remote_zip::RemoteZipEntry;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ZipRequestId(pub(crate) u64);
+
+pub(crate) struct ZipPreview {
+    pub(crate) url: String,
+    pub(crate) display_name: String,
+    pub(crate) headers: HeaderMap,
+    pub(crate) request_id: ZipRequestId,
+    pub(crate) entries: Vec<RemoteZipEntry>,
+    pub(crate) selected: HashSet<usize>,
+    pub(crate) loading: bool,
+    pub(crate) extracting: bool,
+    pub(crate) error: Option<String>,
+    pub(crate) result: Option<String>,
+    pub(crate) scroll: UniformListScrollHandle,
+    pub(crate) inspect_task: Option<Task<()>>,
+    pub(crate) extract_task: Option<Task<()>>,
+    cancel_tx: watch::Sender<()>,
+}
+
+impl ZipPreview {
+    fn new(
+        url: String,
+        display_name: String,
+        headers: HeaderMap,
+        request_id: ZipRequestId,
+    ) -> Self {
+        let (cancel_tx, _) = watch::channel(());
+        Self {
+            url,
+            display_name,
+            headers,
+            request_id,
+            entries: Vec::new(),
+            selected: HashSet::new(),
+            loading: true,
+            extracting: false,
+            error: None,
+            result: None,
+            scroll: UniformListScrollHandle::new(),
+            inspect_task: None,
+            extract_task: None,
+            cancel_tx,
+        }
+    }
+
+    pub(crate) fn cancel_receiver(&self) -> watch::Receiver<()> {
+        self.cancel_tx.subscribe()
+    }
+
+    pub(crate) fn selected_entries(&self) -> Vec<RemoteZipEntry> {
+        self.entries
+            .iter()
+            .enumerate()
+            .filter(|(index, entry)| self.selected.contains(index) && entry.is_selectable())
+            .map(|(_, entry)| entry.clone())
+            .collect()
+    }
+
+    pub(crate) fn toggle(&mut self, index: usize) {
+        if self
+            .entries
+            .get(index)
+            .is_some_and(RemoteZipEntry::is_selectable)
+            && !self.selected.remove(&index)
+        {
+            self.selected.insert(index);
+        }
+    }
+
+    pub(crate) fn select_all(&mut self) {
+        self.selected = self
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| entry.is_selectable())
+            .map(|(index, _)| index)
+            .collect();
+    }
+
+    fn cancel(&self) {
+        let _ = self.cancel_tx.send(());
+    }
+}
+
+pub(crate) struct ZipPreviewController {
+    next_request: u64,
+    current: Option<ZipPreview>,
+}
+
+impl ZipPreviewController {
+    pub(crate) fn new() -> Self {
+        Self {
+            next_request: 0,
+            current: None,
+        }
+    }
+
+    pub(crate) fn current(&self) -> Option<&ZipPreview> {
+        self.current.as_ref()
+    }
+
+    pub(crate) fn current_mut(&mut self) -> Option<&mut ZipPreview> {
+        self.current.as_mut()
+    }
+
+    pub(crate) fn is_current(&self, request_id: ZipRequestId) -> bool {
+        self.current
+            .as_ref()
+            .is_some_and(|preview| preview.request_id == request_id)
+    }
+
+    pub(crate) fn open(
+        &mut self,
+        url: String,
+        display_name: String,
+        headers: HeaderMap,
+    ) -> (ZipRequestId, watch::Receiver<()>) {
+        if let Some(old) = self.current.take() {
+            old.cancel();
+        }
+        let request_id = ZipRequestId(self.next_request);
+        self.next_request = self.next_request.wrapping_add(1);
+        let preview = ZipPreview::new(url, display_name, headers, request_id);
+        let cancel_rx = preview.cancel_receiver();
+        self.current = Some(preview);
+        (request_id, cancel_rx)
+    }
+
+    pub(crate) fn close(&mut self) {
+        if let Some(preview) = self.current.take() {
+            preview.cancel();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use reqwest::header::HeaderMap;
+
+    fn entry(name: &str, selectable: bool) -> RemoteZipEntry {
+        RemoteZipEntry {
+            name: name.to_string(),
+            compressed_size: 1,
+            uncompressed_size: 1,
+            is_dir: false,
+            method: if selectable { 0 } else { 14 },
+            local_header_offset: 0,
+            flags: 0,
+        }
+    }
+
+    #[test]
+    fn stale_requests_do_not_match_a_newer_preview() {
+        let mut controller = ZipPreviewController::new();
+        let (first, _) = controller.open(
+            "https://example.com/a.zip".into(),
+            "a.zip".into(),
+            HeaderMap::new(),
+        );
+        let (second, _) = controller.open(
+            "https://example.com/b.zip".into(),
+            "b.zip".into(),
+            HeaderMap::new(),
+        );
+        assert_ne!(first, second);
+        assert!(controller.is_current(second));
+        assert!(!controller.is_current(first));
+    }
+
+    #[test]
+    fn selection_skips_unsupported_entries_and_survives_indexing() {
+        let mut controller = ZipPreviewController::new();
+        let (_, _) = controller.open("u".into(), "a.zip".into(), HeaderMap::new());
+        let preview = controller.current_mut().expect("preview");
+        preview.entries = vec![
+            entry("a.txt", true),
+            entry("encrypted", false),
+            entry("b.txt", true),
+        ];
+        preview.select_all();
+        assert_eq!(preview.selected, HashSet::from([0, 2]));
+        preview.toggle(0);
+        assert_eq!(preview.selected, HashSet::from([2]));
+        let picked = preview.selected_entries();
+        assert_eq!(picked.len(), 1);
+        assert_eq!(picked[0].name, "b.txt");
+    }
+
+    #[test]
+    fn select_all_covers_entries_outside_any_visible_window() {
+        let mut controller = ZipPreviewController::new();
+        let (_, _) = controller.open("u".into(), "a.zip".into(), HeaderMap::new());
+        let preview = controller.current_mut().expect("preview");
+        preview.entries = (0..500)
+            .map(|index| entry(&format!("{index}.txt"), true))
+            .collect();
+        preview.select_all();
+        assert!(preview.selected.contains(&499));
+        assert_eq!(preview.selected_entries().len(), 500);
+    }
+
+    #[test]
+    fn close_cancels_the_current_preview() {
+        let mut controller = ZipPreviewController::new();
+        let (_, cancel) = controller.open("u".into(), "a.zip".into(), HeaderMap::new());
+        controller.close();
+        assert!(cancel.has_changed().unwrap_or(false));
+    }
+}

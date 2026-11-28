@@ -75,7 +75,9 @@ impl SettingsView {
                                 window,
                                 cx,
                                 |_, _, _| {
-                                    let _ = win32_shell::open_url_in_browser(legal::REPOSITORY_URL);
+                                    shell::open_url(
+                                        legal::REPOSITORY_URL.to_string(),
+                                    );
                                 },
                             ))
                             .child(self.focusable_chip(
@@ -152,7 +154,9 @@ impl SettingsView {
                                                 window,
                                                 cx,
                                                 move |_, _, _| {
-                                                    let _ = win32_shell::open_url_in_browser(&rel_url);
+                                                    shell::open_url(
+                                                        rel_url.clone(),
+                                                    );
                                                 },
                                             ))
                                         }

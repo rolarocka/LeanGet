@@ -4,7 +4,8 @@
 
 use std::path::PathBuf;
 
-use crate::io::{atomic_fs::write_atomic, win32_shell};
+use crate::io::atomic_fs::write_atomic;
+use crate::ui::shell;
 
 pub const COPYRIGHT_LINE: &str = "Copyright © 2026 rolarocka";
 pub const REPOSITORY_URL: &str = "https://github.com/rolarocka/LeanGet";
@@ -25,7 +26,7 @@ fn notices_dir() -> PathBuf {
 pub fn open_embedded_text(file_name: &str, text: &str) -> Result<(), String> {
     let path = notices_dir().join(file_name);
     write_atomic(&path, text.as_bytes()).map_err(|err| format!("could not write {file_name}: {err}"))?;
-    win32_shell::open_file_async(path);
+    shell::open_file(path);
     Ok(())
 }
 

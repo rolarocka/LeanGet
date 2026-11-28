@@ -20,11 +20,12 @@ type BackHandler = std::rc::Rc<dyn Fn(&mut Window, &mut gpui::App)>;
 
 use crate::config::{
     AccentColor, BrowserDownloadBehavior, CloseBehavior, ContrastMode, MiniBackdrop, SiteRule,
-    ThemeMode, format_hex_rgb, is_portable_mode, parse_hex_rgb,
+    ThemeMode, format_hex_rgb, is_portable_mode, normalize_site_domain, parse_hex_rgb,
 };
 use crate::core::update::UpdateInfo;
 use crate::io::native_host_reg::RegistrationStatus;
-use crate::io::{native_host_reg, win32_shell};
+use crate::io::native_host_reg;
+use crate::ui::shell;
 use crate::ui::text_input::TextInput;
 use crate::ui::theme::ThemeTokens;
 use crate::ui::{SharedAppContext, TtlCache, hwnd_from_window, is_activation_key};
@@ -418,18 +419,14 @@ impl SettingsView {
     }
 
     fn add_site_rule(&mut self, cx: &mut Context<Self>) {
-        let domain = self
-            .rule_domain_input
-            .read(cx)
-            .text()
-            .trim()
-            .trim_start_matches("www.")
-            .to_ascii_lowercase();
-        if domain.is_empty() || !domain.contains('.') {
-            self.rule_error = Some("Enter a valid domain (e.g. github.com)".to_string());
-            cx.notify();
-            return;
-        }
+        let domain = match normalize_site_domain(self.rule_domain_input.read(cx).text()) {
+            Ok(domain) => domain,
+            Err(message) => {
+                self.rule_error = Some(message);
+                cx.notify();
+                return;
+            }
+        };
         let subfolder_raw = self.rule_subfolder_input.read(cx).text().trim().to_string();
         let subfolder = (!subfolder_raw.is_empty()).then_some(subfolder_raw);
         let conns_raw = self.rule_conns_input.read(cx).text().trim().to_string();
@@ -595,7 +592,7 @@ impl SettingsView {
                     std::thread::Builder::new()
                         .name("leanget-folder-picker".into())
                         .spawn(move || {
-                            win32_shell::pick_folder(owner).map_err(|err| err.to_string())
+                            shell::pick_folder_blocking(owner)
                         })
                         .map_err(|err| format!("could not start the folder picker: {err}"))?
                         .join()
@@ -700,22 +697,37 @@ impl SettingsView {
         };
 
         cx.write_to_clipboard(gpui::ClipboardItem::new_string(url.to_string()));
-        win32_shell::reveal_in_explorer_async(dir.clone());
-        self.bridge_feedback = Some(match browser.open_new_window() {
-            Ok(()) => (
-                true,
-                format!(
-                    "Copied `{url}`. In the new {name} window press Ctrl+V and Enter, turn on Developer mode, then drag the highlighted `extension` folder onto the page (or click Load unpacked and choose {})."
-                    , dir.display()
-                ),
-            ),
-            Err(err) => (
-                false,
-                format!(
-                    "{err}. Open {name} yourself and paste `{url}` (copied) into its address bar, turn on Developer mode, then drag the highlighted `extension` folder onto the page."
-                ),
-            ),
-        });
+        self.bridge_feedback = None;
+        let dir_display = dir.display().to_string();
+        // Reveal and browser launch run on one background worker in this order: the browser
+        // must be the last window raised, otherwise Explorer can cover the new tab.
+        cx.spawn(async move |weak, cx| {
+            let launch = cx
+                .background_executor()
+                .spawn(async move {
+                    let _ = shell::open_folder_blocking(&dir);
+                    browser.open_new_window()
+                })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                this.bridge_feedback = Some(match launch {
+                    Ok(()) => (
+                        true,
+                        format!(
+                            "Copied `{url}`. In the new {name} window press Ctrl+V and Enter, turn on Developer mode, then drag the highlighted `extension` folder onto the page (or click Load unpacked and choose {dir_display})."
+                        ),
+                    ),
+                    Err(err) => (
+                        false,
+                        format!(
+                            "{err}. Open {name} yourself and paste `{url}` (copied) into its address bar, turn on Developer mode, then drag the highlighted `extension` folder onto the page."
+                        ),
+                    ),
+                });
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn toggle_autostart(&mut self, cx: &mut Context<Self>) {
@@ -892,24 +904,6 @@ impl SettingsView {
                     .min_w_0()
                     .overflow_y_scroll()
                     .track_scroll(&self.scroll_handle)
-                    .on_scroll_wheel(cx.listener(
-                        |this, ev: &gpui::ScrollWheelEvent, _, cx| {
-                            let dy = match ev.delta {
-                                gpui::ScrollDelta::Lines(pt) => pt.y * 20.0,
-                                gpui::ScrollDelta::Pixels(pt) => f32::from(pt.y),
-                            };
-                            if dy.abs() < 0.01 {
-                                return;
-                            }
-                            let current = this.scroll_handle.offset();
-                            let max = this.scroll_handle.max_offset().height;
-                            this.scroll_handle.set_offset(gpui::point(
-                                current.x,
-                                (current.y + gpui::px(dy)).clamp(-max, gpui::px(0.0)),
-                            ));
-                            cx.notify();
-                        },
-                    ))
                     .gap_3()
                     .when_some(save_error, |el, err| {
                         el.child(

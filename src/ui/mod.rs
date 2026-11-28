@@ -3,8 +3,10 @@ pub mod legal;
 pub mod main_view;
 pub mod mini_view;
 pub mod settings_view;
+pub(crate) mod shell;
 pub mod text_input;
 pub mod theme;
+pub(crate) mod zip_preview;
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -20,6 +22,7 @@ use url::Url;
 use crate::config::{AfterCompletionAction, Config, LastVisibleMode};
 use crate::core::engine::DownloadEngine;
 use crate::core::model::{DownloadId, EngineSnapshot};
+use crate::io::persist::{ConfigPersister, last_config_error};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AppMode {
@@ -128,8 +131,8 @@ pub struct BrowserIntakeNotice {
 
 pub struct SharedAppContext {
     pub engine: Arc<DownloadEngine>,
-    pub config: Mutex<Config>,
-    pub config_path: PathBuf,
+    pub config: Arc<Mutex<Config>>,
+    pub config_persister: ConfigPersister,
     pub mode_tx: watch::Sender<AppMode>,
     pub intake_notice: Mutex<Option<BrowserIntakeNotice>>,
     pub after_completion: Mutex<AfterCompletionAction>,
@@ -230,13 +233,16 @@ impl SharedAppContext {
         lock_recover(&self.config).clone()
     }
 
-    /// Applies `f` to the shared config and persists it. Saves are serialized and always write the
-    /// latest in-memory state, so an older snapshot can never land after a newer one. Failures are
-    /// logged and exposed through [`SharedAppContext::last_config_error`].
+    /// Applies `f` to the shared config and marks it dirty. The background persister debounces
+    /// and coalesces writes, so the UI thread never waits for an fsync/rename.
     pub fn update_config(&self, f: impl FnOnce(&mut Config)) {
         apply_config_update(&self.config, f);
-        let outcome = persist_config(&self.config, &self.config_path);
-        record_save_outcome(outcome);
+        self.config_persister.mark_dirty();
+    }
+
+    /// Writes the latest config snapshot immediately. Call this before exiting.
+    pub fn flush_config(&self) -> Result<(), String> {
+        self.config_persister.flush()
     }
 
     /// Toggles Focus mode (limit = [`FOCUS_MODE_BPS`]) and returns the limit now in force. The
@@ -266,13 +272,9 @@ impl SharedAppContext {
 
     /// Message of the most recent failed config save, cleared by the next successful save.
     pub fn last_config_error() -> Option<String> {
-        lock_recover(&LAST_CONFIG_ERROR).clone()
+        last_config_error()
     }
 }
-
-/// Serializes config writes so concurrent `update_config` calls cannot reorder on disk.
-static CONFIG_SAVE_LOCK: Mutex<()> = Mutex::new(());
-static LAST_CONFIG_ERROR: Mutex<Option<String>> = Mutex::new(None);
 
 /// Locks `m`, recovering the data when a panicking thread poisoned it (config is plain data, so a
 /// poisoned lock must not silently drop updates or fall back to defaults).
@@ -286,22 +288,15 @@ fn apply_config_update(config: &Mutex<Config>, f: impl FnOnce(&mut Config)) {
     guard.normalize();
 }
 
-/// Writes the latest config state to `path` while holding the save lock (latest-wins).
+/// Test-only synchronous helper retained for the existing persistence ordering tests.
+#[cfg(test)]
+static CONFIG_SAVE_LOCK: Mutex<()> = Mutex::new(());
+
+#[cfg(test)]
 fn persist_config(config: &Mutex<Config>, path: &Path) -> Result<(), String> {
     let _serial = lock_recover(&CONFIG_SAVE_LOCK);
     let latest = lock_recover(config).clone();
     latest.save_to(path).map_err(|e| e.to_string())
-}
-
-fn record_save_outcome(outcome: Result<(), String>) {
-    let mut slot = lock_recover(&LAST_CONFIG_ERROR);
-    match outcome {
-        Ok(()) => *slot = None,
-        Err(err) => {
-            eprintln!("LeanGet: could not save config: {err}");
-            *slot = Some(err);
-        }
-    }
 }
 
 /// Single-slot time-based cache for values that are cheap to keep but expensive to recompute on
