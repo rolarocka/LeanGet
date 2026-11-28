@@ -69,6 +69,9 @@ pub struct SettingsView {
     update_result: Option<Result<UpdateInfo, String>>,
     registration_cache: TtlCache<RegistrationStatus>,
     autostart_error: Option<String>,
+    /// True while the folder picker dialog is open (it runs on its own thread).
+    picking_folder: bool,
+    folder_error: Option<String>,
 }
 
 /// Applies the Windows login-autostart entry and reports failure as user-facing text.
@@ -195,6 +198,8 @@ impl SettingsView {
             update_result: None,
             registration_cache: TtlCache::new(REGISTRATION_STATUS_TTL),
             autostart_error: None,
+            picking_folder: false,
+            folder_error: None,
         }
     }
 
@@ -572,20 +577,52 @@ impl SettingsView {
             .find(|candidate| candidate.join("manifest.json").is_file())
     }
 
+    /// Opens the folder picker on its own STA thread. `IFileOpenDialog::Show` runs a modal message
+    /// loop; called inside this GPUI click handler it re-entered GPUI's window procedure while the
+    /// app state was borrowed, which panicked and aborted the process (same class as AGENTS.md
+    /// invariant 3). On a separate thread GPUI keeps pumping its own messages normally.
     fn pick_download_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let hwnd = hwnd_from_window(window);
-        if let Ok(Some(folder)) = win32_shell::pick_folder(hwnd) {
-            self.shared.update_config(|cfg| {
-                cfg.download_dir = folder.clone();
-            });
-            let cfg = self.shared.config_snapshot();
-            self.shared.engine.update_settings(
-                cfg.max_concurrent_downloads,
-                cfg.segments_per_download,
-                cfg.download_dir,
-            );
-            cx.notify();
+        if self.picking_folder {
+            return;
         }
+        self.picking_folder = true;
+        self.folder_error = None;
+        let owner = hwnd_from_window(window);
+        cx.spawn(async move |weak, cx| {
+            let picked = cx
+                .background_executor()
+                .spawn(async move {
+                    std::thread::Builder::new()
+                        .name("leanget-folder-picker".into())
+                        .spawn(move || {
+                            win32_shell::pick_folder(owner).map_err(|err| err.to_string())
+                        })
+                        .map_err(|err| format!("could not start the folder picker: {err}"))?
+                        .join()
+                        .map_err(|_| "the folder picker stopped unexpectedly".to_string())?
+                })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                this.picking_folder = false;
+                match picked {
+                    Ok(Some(folder)) => {
+                        this.shared.update_config(|cfg| {
+                            cfg.download_dir = folder.clone();
+                        });
+                        let cfg = this.shared.config_snapshot();
+                        this.shared.engine.update_settings(
+                            cfg.max_concurrent_downloads,
+                            cfg.segments_per_download,
+                            cfg.download_dir,
+                        );
+                    }
+                    Ok(None) => {}
+                    Err(err) => this.folder_error = Some(format!("Folder picker failed: {err}")),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn register_bridge(&mut self, cx: &mut Context<Self>) {

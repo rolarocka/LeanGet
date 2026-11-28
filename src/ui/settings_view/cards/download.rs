@@ -36,6 +36,9 @@ impl SettingsView {
                         |this, window, cx| this.pick_download_folder(window, cx),
                     )),
             )
+            .when_some(self.folder_error.as_ref(), |el, err| {
+                el.child(div().text_size(px(13.0)).text_color(theme.danger).child(err.clone()))
+            })
     }
 
     pub(crate) fn card_speed_limit(

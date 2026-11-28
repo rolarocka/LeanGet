@@ -5,13 +5,13 @@ checked for personal data, what went wrong before, and what is still open. Read 
 [AGENTS.md](../AGENTS.md) (coding rules) and [INDEX.md](../INDEX.md) (file map). Keep this file
 current: when you change a process or learn a trap, update it in the same commit.
 
-_Last updated: 2026-11-28 (release `v0.1.1`, security review)._
+_Last updated: 2026-11-28 (release `v0.1.2`)._
 
 ## 1. Status snapshot
 
 | Item | State |
 |---|---|
-| Version | `0.1.1` (`Cargo.toml`, extension `manifest.json`, `packaging/leanget.iss`), tag `v0.1.1`, published as GitHub Release (marked Latest). `v0.1.0` stays published as the previous release. |
+| Version | `0.1.2` (`Cargo.toml`, extension `manifest.json`, `packaging/leanget.iss`), tag `v0.1.2`, published as GitHub Release (marked Latest). `v0.1.0` and `v0.1.1` stay published as earlier releases. |
 | Repository | GitHub `rolarocka/LeanGet`, **private**. The owner decided (2026-11-28) to keep it private until the Actions quota returns at the start of the next month and will say when to make it public. |
 | GitHub Actions | **Blocked**: the account's Actions quota/billing is exhausted until the next billing month. Every pushed tag starts a run that fails immediately with a billing message. Releases are therefore built locally (section 4). |
 | Release assets | `LeanGet-v<version>-win64-portable.zip`, `leanget-v<version>-win64.exe`, `SHA256SUMS.txt`, built by `packaging/release-local.ps1` |
@@ -50,6 +50,12 @@ _Last updated: 2026-11-28 (release `v0.1.1`, security review)._
    example in Downloads) was loaded. Keep the flag; check with a planted dummy DLL (section 11).
 6. **Moving a tag that has a release** turns the release into a draft. To re-publish: delete the
    release, delete the tag (remote and local), re-tag, push, create the release again (section 4).
+7. **Modal Win32 dialogs inside GPUI handlers abort the app.** *Browse* (download folder) crashed
+   LeanGet up to 0.1.1 because `IFileOpenDialog::Show` ran in the click handler. Run such dialogs on
+   their own thread (`SettingsView::pick_download_folder`). Test UI changes live with a portable
+   copy; the computer-use grant is bound to `targeteleaseleanget.exe`, so stage the copy there
+   (with `portable.flag`, a temp `dataconfig.toml` and `leanget-host.exe` moved away, see trap 1)
+   and restore the folder afterwards. Close the owner's running instance only with their OK.
 
 ## 3. Everyday checks (run from the repository root, PowerShell 7)
 

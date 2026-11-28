@@ -4,6 +4,11 @@ All notable changes to **LeanGet** are documented in this file.
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-11-28
+
+### Fixed
+- **Crash when choosing the download folder (`src/ui/settings_view.rs`):** *Browse* ran the modal Windows folder dialog inside the GPUI click handler; its message loop re-entered GPUI while the app state was borrowed and the process aborted at once (present since the first version). The dialog now runs on its own thread; a second click while it is open is ignored, and failures are shown under the Download Folder card. Verified live: the 0.1.1 build closes on *Browse*, the fixed build opens the dialog, applies the chosen folder and survives *Cancel*.
+
 ## [0.1.1] - 2026-11-28
 
 Security release from a full review of the app, extension and release pipeline (details: `docs/RUNBOOK.md` section 11).
