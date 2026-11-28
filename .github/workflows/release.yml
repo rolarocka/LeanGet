@@ -22,7 +22,7 @@ jobs:
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           toolchain: stable
-          components: clippy
+          components: clippy, rustfmt
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
@@ -36,6 +36,18 @@ jobs:
           if ("v$version" -ne $env:GITHUB_REF_NAME) {
             throw "Tag $env:GITHUB_REF_NAME does not match Cargo.toml version $version"
           }
+
+      - name: Formatting (advisory until repo-wide cleanup)
+        continue-on-error: true
+        shell: pwsh
+        run: cargo fmt --check
+
+      - name: Tracked-file whitespace
+        shell: pwsh
+        run: |
+          $bad = git grep -nI -E '[[:blank:]]+$'
+          if ($LASTEXITCODE -eq 0) { throw "Trailing whitespace:`n$bad" }
+          if ($LASTEXITCODE -ne 1) { throw "git grep failed with exit code $LASTEXITCODE" }
 
       - name: Lint and test
         shell: pwsh
