@@ -558,15 +558,19 @@ impl SettingsView {
     }
 
     fn extension_folder_path() -> PathBuf {
-        if let Ok(exe) = std::env::current_exe()
-            && let Some(dir) = exe.parent()
-        {
-            let next_to_exe = dir.join("extension");
-            if next_to_exe.exists() {
-                return next_to_exe;
+        // Installed/portable layout: `extension\` sits next to the exe. A repo checkout runs
+        // from `<repo>\target\<profile>\`, so also try the two parent folders. The build-time
+        // `CARGO_MANIFEST_DIR` is deliberately not used: it would bake the build machine's
+        // home directory into every shipped binary.
+        if let Ok(exe) = std::env::current_exe() {
+            for dir in exe.ancestors().skip(1).take(3) {
+                let candidate = dir.join("extension");
+                if candidate.join("manifest.json").is_file() {
+                    return candidate;
+                }
             }
         }
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("extension")
+        PathBuf::from("extension")
     }
 
     fn pick_download_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {

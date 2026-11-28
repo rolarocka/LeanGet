@@ -39,7 +39,7 @@ LeanGet is a minimalist, native Windows 11 HTTP/HTTPS download manager built wit
 - `extension/`, `packaging/leanget.iss`, `.github/workflows/release.yml` — MV3 extension (Batch Grabber + `Alt+Click`), Inno Setup & GitHub release packaging.
 
 ## 4. Build & Verification Commands (`pwsh`)
-Run all checks from `C:\Users\Admin\Documents\GitHub\LeanGet`:
+Run all checks from the repository root:
 ```pwsh
 cargo clippy --all-targets -- -D warnings
 cargo test
