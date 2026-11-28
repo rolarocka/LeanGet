@@ -289,7 +289,7 @@ impl Default for Config {
             global_speed_limit_bps: 0,
             max_concurrent_downloads: 3,
             segments_per_download: 4,
-            theme: ThemeMode::System,
+            theme: ThemeMode::Carbon,
             close_behavior: CloseBehavior::MinimizeToTray,
             extension_id: crate::io::native_host_reg::DEFAULT_EXTENSION_ID.to_string(),
             mini_window_pos: None,
@@ -312,11 +312,11 @@ impl Default for Config {
             auto_extract_zip: false,
             recycle_archive_after_extract: false,
             write_zone_identifier: true,
-            mini_backdrop: MiniBackdrop::None,
-            main_backdrop: MiniBackdrop::None,
+            mini_backdrop: MiniBackdrop::Mica,
+            main_backdrop: MiniBackdrop::Mica,
             use_windows_accent: false,
             density: Density::Comfortable,
-            mini_auto_collapse: false,
+            mini_auto_collapse: true,
             site_rules: Vec::new(),
             schedule: ScheduleConfig::default(),
             pre_focus_limit_bps: None,
@@ -857,7 +857,7 @@ mod tests {
         fs::write(&path, "theme = \"oled_dark\"\n").expect("write legacy config");
         let legacy = Config::load_from(&path);
         assert_eq!(legacy.theme, ThemeMode::OledDark);
-        assert_eq!(legacy.main_backdrop, MiniBackdrop::None);
+        assert_eq!(legacy.main_backdrop, MiniBackdrop::Mica);
         assert!(!legacy.use_windows_accent);
         assert_eq!(legacy.density, Density::Comfortable);
     }
@@ -915,10 +915,26 @@ mod tests {
         assert!(loaded.show_segment_progress);
         assert_eq!(loaded.pre_focus_limit_bps, None);
         assert!(loaded.write_zone_identifier);
-        assert_eq!(loaded.mini_backdrop, MiniBackdrop::None);
+        assert_eq!(loaded.mini_backdrop, MiniBackdrop::Mica);
         assert_eq!(count_backups(&dir, "config.toml.corrupt"), 0);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn factory_defaults_match_the_intended_first_run_setup() {
+        let d = Config::default();
+        assert_eq!(d.global_speed_limit_bps, 0, "unlimited speed by default");
+        assert_eq!(d.theme, ThemeMode::Carbon);
+        assert_eq!(d.accent, AccentColor::Sky);
+        assert_eq!(d.contrast, ContrastMode::Default);
+        assert!(!d.use_windows_accent);
+        assert_eq!(d.main_backdrop, MiniBackdrop::Mica);
+        assert_eq!(d.density, Density::Comfortable);
+        assert_eq!(d.mini_backdrop, MiniBackdrop::Mica);
+        assert!(d.mini_auto_collapse);
+        assert_eq!(d.custom_accent_hex, None);
+        assert_eq!(d.custom_bg_hex, None);
     }
 
     #[test]
