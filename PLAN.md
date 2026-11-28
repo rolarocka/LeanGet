@@ -2,6 +2,7 @@
 
 > **Historical snapshot.** Written during an earlier session and not updated since. For the current
 > state, release process and known traps read [docs/RUNBOOK.md](docs/RUNBOOK.md) first.
+> Since then: releases `v0.1.0` and `v0.1.1` (security fixes, RUNBOOK section 11; [CHANGELOG.md](CHANGELOG.md)).
 
 Baseline: `main` @ `51e6492` (Section 9 slice merged, single-branch workflow).
 Gates at baseline: `cargo clippy --all-targets -- -D warnings` 0 warnings,
