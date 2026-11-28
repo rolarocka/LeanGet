@@ -16,7 +16,9 @@ use crate::core::filename::{
     resolve_filename, sanitize_windows_filename,
 };
 use crate::core::hash::extract_sha256_from_text;
-use crate::core::http::{ProbeResult, build_http_client, referer_for_request, same_origin};
+use crate::core::http::{
+    ProbeResult, build_http_client, build_redirectless_http_client, referer_for_request, same_origin,
+};
 use crate::core::model::{
     AddDownloadRequest, DownloadId, DownloadItem, DownloadStatus, EngineSnapshot, PersistedStats,
 };
@@ -53,6 +55,19 @@ pub enum EngineError {
     Io(#[from] std::io::Error),
     #[error("failed to build HTTP client: {0}")]
     ClientInit(reqwest::Error),
+    #[error("downloads are blocked until the proxy configuration is fixed: {0}")]
+    ProxyInvalid(String),
+}
+
+impl EngineError {
+    /// The underlying reason without the user-facing "downloads are blocked" prefix. Stored in
+    /// `proxy_error` so the per-download error does not repeat the prefix.
+    fn proxy_reason(&self) -> String {
+        match self {
+            Self::ProxyInvalid(reason) => reason.clone(),
+            other => other.to_string(),
+        }
+    }
 }
 
 pub fn build_engine_runtime() -> Result<tokio::runtime::Runtime, std::io::Error> {
@@ -173,6 +188,12 @@ pub(in crate::core) struct EngineState {
 pub struct DownloadEngine {
     pub(in crate::core) runtime: tokio::runtime::Handle,
     pub(in crate::core) client: RwLock<Client>,
+    /// Same transport/proxy settings, but without automatic redirects, for transfers that
+    /// rebuild each hop to strip the referrer on an origin change.
+    pub(in crate::core) transfer_client: RwLock<Client>,
+    /// Set when `proxy_url` could not be parsed. The app stays open, but every download is
+    /// blocked instead of silently falling back to a direct connection.
+    pub(in crate::core) proxy_error: RwLock<Option<String>>,
     pub(in crate::core) read_idle_timeout: Duration,
     pub(in crate::core) header_timeout: Duration,
     pub(in crate::core) throttle: Arc<GlobalThrottle>,
@@ -250,7 +271,24 @@ impl DownloadEngine {
         read_idle_timeout: Duration,
         header_timeout: Duration,
     ) -> Result<Arc<Self>, EngineError> {
-        let client = build_http_client(config.proxy_url.as_deref())?;
+        let proxy_url = config.proxy_url.as_deref();
+        let (client, transfer_client, proxy_error) = match build_http_client(proxy_url) {
+            Ok(client) => (
+                client,
+                build_redirectless_http_client(proxy_url)?,
+                None,
+            ),
+            Err(err) if proxy_url.is_some() => {
+                // An invalid proxy must not exit before the UI: keep the app open and block
+                // downloads so an intended proxy never degrades silently to a direct connection.
+                (
+                    build_http_client(None)?,
+                    build_redirectless_http_client(None)?,
+                    Some(err.proxy_reason()),
+                )
+            }
+            Err(err) => return Err(err),
+        };
 
         let max_id = persisted.items.iter().map(|i| i.id.0).max().unwrap_or(0);
         let throttle = Arc::new(GlobalThrottle::new(config.global_speed_limit_bps));
@@ -285,6 +323,8 @@ impl DownloadEngine {
         Ok(Arc::new(Self {
             runtime,
             client: RwLock::new(client),
+            transfer_client: RwLock::new(transfer_client),
+            proxy_error: RwLock::new(proxy_error),
             read_idle_timeout,
             header_timeout,
             throttle,
@@ -303,12 +343,48 @@ impl DownloadEngine {
             .clone()
     }
 
-    /// Rebuilds the underlying HTTP client with an optional proxy URL (`http://host:port`).
-    pub fn set_proxy(&self, proxy_url: Option<&str>) -> Result<(), EngineError> {
-        let next = build_http_client(proxy_url)?;
+    pub(in crate::core) fn transfer_http_client(&self) -> Client {
+        self.transfer_client
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Error text when the configured proxy could not be parsed. Downloads stay blocked while
+    /// this is set, so the user can open Settings and correct the value.
+    pub fn proxy_config_error(&self) -> Option<String> {
+        self.proxy_error
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn set_proxy_error(&self, message: Option<String>) {
+        if let Ok(mut guard) = self.proxy_error.write() {
+            *guard = message;
+        }
+    }
+
+    /// Rebuilds the underlying HTTP clients with an optional proxy URL (`http://host:port`).
+    /// A value that cannot be parsed leaves the previous clients in place and blocks downloads.
+    ///
+    /// A successful change also resumes scheduling: while the proxy was invalid every queued
+    /// download was parked, so without this the queue would idle until the next 30 s tick.
+    pub fn set_proxy(self: &Arc<Self>, proxy_url: Option<&str>) -> Result<(), EngineError> {
+        let next = build_http_client(proxy_url).inspect_err(|err| {
+            self.set_proxy_error(Some(err.proxy_reason()));
+        })?;
+        let next_transfer = build_redirectless_http_client(proxy_url).inspect_err(|err| {
+            self.set_proxy_error(Some(err.proxy_reason()));
+        })?;
         if let Ok(mut guard) = self.client.write() {
             *guard = next;
         }
+        if let Ok(mut guard) = self.transfer_client.write() {
+            *guard = next_transfer;
+        }
+        self.set_proxy_error(None);
+        self.schedule_queue();
         Ok(())
     }
 
@@ -348,6 +424,11 @@ impl DownloadEngine {
     }
 
     pub async fn check_for_updates(&self) -> Result<UpdateInfo, String> {
+        if let Some(message) = self.proxy_config_error() {
+            return Err(format!(
+                "Downloads and network requests are blocked until the proxy configuration is fixed: {message}"
+            ));
+        }
         let client = self.http_client();
         check_latest_release(&client, env!("CARGO_PKG_VERSION")).await
     }
@@ -364,7 +445,12 @@ impl DownloadEngine {
         headers: &HeaderMap,
         cancel: &tokio::sync::watch::Receiver<()>,
     ) -> Result<Vec<RemoteZipEntry>, String> {
-        let client = self.http_client();
+        if let Some(message) = self.proxy_config_error() {
+            return Err(format!(
+                "Remote-ZIP access is blocked until the proxy configuration is fixed: {message}"
+            ));
+        }
+        let client = self.transfer_http_client();
         remote_zip::inspect_remote_zip(&client, url, headers, cancel)
             .await
             .map_err(|err| err.to_string())
@@ -379,7 +465,12 @@ impl DownloadEngine {
         entries: &[RemoteZipEntry],
         dest_root: PathBuf,
     ) -> Result<Vec<PathBuf>, String> {
-        let client = self.http_client();
+        if let Some(message) = self.proxy_config_error() {
+            return Err(format!(
+                "Remote-ZIP extraction is blocked until the proxy configuration is fixed: {message}"
+            ));
+        }
+        let client = self.transfer_http_client();
         // Extracted entries carry Mark-of-the-Web like a regular download of the same URL.
         let write_motw = self
             .state
@@ -487,6 +578,9 @@ impl DownloadEngine {
         self: &Arc<Self>,
         req: AddDownloadRequest,
     ) -> Result<DownloadId, EngineError> {
+        if let Some(message) = self.proxy_config_error() {
+            return Err(EngineError::ProxyInvalid(message));
+        }
         let parsed =
             Url::parse(req.url.trim()).map_err(|e| EngineError::InvalidUrl(e.to_string()))?;
         if !matches!(parsed.scheme(), "http" | "https") {
@@ -627,6 +721,9 @@ impl DownloadEngine {
 
     /// Immediately starts a queued, paused, or failed download, bypassing `max_concurrent`.
     pub fn start_now(self: &Arc<Self>, id: DownloadId) {
+        if self.proxy_config_error().is_some() {
+            return;
+        }
         let mut spawned = None;
         if let Ok(mut guard) = self.state.lock() {
             if let Some(ctrl) = guard.active.get_mut(&id) {
@@ -936,6 +1033,9 @@ impl DownloadEngine {
 
     /// Schedules queued downloads up to `max_concurrent` and ensures the 20 Hz snapshot ticker runs.
     pub(in crate::core) fn schedule_queue(self: &Arc<Self>) {
+        if self.proxy_config_error().is_some() {
+            return;
+        }
         let to_start: Vec<(DownloadItem, u8, watch::Receiver<StopReason>, Arc<AtomicU64>)> = {
             let Ok(mut guard) = self.state.lock() else {
                 return;
@@ -1013,6 +1113,10 @@ impl DownloadEngine {
             let engine = Arc::clone(self);
             self.runtime.spawn(async move {
                 let mut interval = tokio::time::interval(Duration::from_millis(SNAPSHOT_INTERVAL_MS));
+                // After a stall (blocked disk, sleep/resume) `Burst` would fire every missed tick
+                // back-to-back, cloning the whole item list dozens of times in a row. Delay keeps
+                // the 20 Hz cadence without the catch-up storm.
+                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                 loop {
                     interval.tick().await;
                     let still_active = engine.sample_active_progress();
@@ -1265,6 +1369,139 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
 
     #[tokio::test]
+    async fn invalid_proxy_keeps_the_app_reachable_but_blocks_downloads() {
+        let dir = fresh_dir("proxy_invalid");
+        let mut cfg = test_config(&dir);
+        cfg.proxy_url = Some("http://".to_string());
+
+        let engine = DownloadEngine::new(
+            tokio::runtime::Handle::current(),
+            &cfg,
+            PersistedState::default(),
+            dir.join("state.toml"),
+        )
+        .expect("an invalid proxy must not exit before the UI starts");
+        assert!(engine.proxy_config_error().is_some());
+
+        let err = engine
+            .add_download(AddDownloadRequest {
+                url: "https://example.com/a.bin".to_string(),
+                ..Default::default()
+            })
+            .expect_err("downloads must stay blocked while the proxy is invalid");
+        assert!(matches!(err, EngineError::ProxyInvalid(_)), "{err:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn scheme_less_proxy_is_normalized_before_the_client_is_built() {
+        let dir = fresh_dir("proxy_scheme_less");
+        let mut cfg = test_config(&dir);
+        cfg.proxy_url = Some(" 127.0.0.1:8080 ".to_string());
+        cfg.normalize();
+        assert_eq!(cfg.proxy_url.as_deref(), Some("http://127.0.0.1:8080"));
+
+        let engine = DownloadEngine::new(
+            tokio::runtime::Handle::current(),
+            &cfg,
+            PersistedState::default(),
+            dir.join("state.toml"),
+        )
+        .expect("a normalizable proxy must not block startup");
+        assert!(engine.proxy_config_error().is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn socks_proxy_is_rejected_instead_of_failing_every_transfer() {
+        // reqwest is built without the `socks` feature: accepting a SOCKS URL here would build a
+        // client that cannot connect at all, so it must be reported as a configuration error.
+        let dir = fresh_dir("proxy_socks");
+        let mut cfg = test_config(&dir);
+        cfg.proxy_url = Some("socks5://127.0.0.1:1080".to_string());
+
+        let engine = DownloadEngine::new(
+            tokio::runtime::Handle::current(),
+            &cfg,
+            PersistedState::default(),
+            dir.join("state.toml"),
+        )
+        .expect("an unsupported proxy scheme must not exit before the UI starts");
+        assert!(
+            engine
+                .proxy_config_error()
+                .is_some_and(|message| message.contains("socks5")),
+            "{:?}",
+            engine.proxy_config_error()
+        );
+
+        assert!(
+            engine.set_proxy(Some("socks5h://proxy.example:1080")).is_err(),
+            "set_proxy must refuse an unsupported scheme"
+        );
+        assert!(engine.proxy_config_error().is_some());
+
+        // A later valid HTTP proxy clears the block.
+        engine.set_proxy(Some("http://127.0.0.1:8080")).expect("http proxy");
+        assert!(engine.proxy_config_error().is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn fixing_the_proxy_starts_the_parked_queue_immediately() {
+        let dir = fresh_dir("proxy_unpark");
+        let body = payload(2048);
+        let handler: Handler = Arc::new(move |req: &ParsedReq| {
+            if req.method.eq_ignore_ascii_case("HEAD") {
+                return vec![Step::Write(head_ok(body.len(), ""))];
+            }
+            vec![
+                Step::Write(head_ok(body.len(), "")),
+                // Keep the transfer active long enough to pause it mid-body.
+                Step::Sleep(Duration::from_millis(400)),
+                Step::Write(body.clone()),
+            ]
+        });
+        let (url, _log, server) = spawn_script_server(handler).await;
+        let engine = engine_for(&dir, |cfg| cfg.max_concurrent_downloads = 1);
+        let mut rx = engine.subscribe();
+
+        let id = add_url(&engine, &url);
+        wait_within(&mut rx, id, |s| s.is_active(), 5)
+            .await
+            .expect("download active");
+        engine.pause(id);
+        wait_within(&mut rx, id, |s| matches!(s, DownloadStatus::Paused), 5)
+            .await
+            .expect("download paused");
+
+        // While the proxy is invalid, a resume requeues the row but must not start it.
+        engine
+            .set_proxy(Some("http://"))
+            .expect_err("an invalid proxy must be rejected");
+        engine.resume(id);
+        let paused_task_done = engine.snapshot();
+        assert!(matches!(
+            paused_task_done.items.iter().find(|i| i.id == id).expect("item").status,
+            DownloadStatus::Queued
+        ));
+        assert_eq!(
+            paused_task_done.active_count, 0,
+            "nothing may start while the proxy is invalid"
+        );
+
+        // Correcting the proxy must start the parked row immediately, not after the 30 s tick.
+        engine.set_proxy(None).expect("clear proxy");
+        let done = wait_within(&mut rx, id, is_final, 5)
+            .await
+            .expect("parked download must start as soon as the proxy is fixed");
+        assert!(matches!(done.status, DownloadStatus::Completed), "{:?}", done.status);
+
+        server.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
     async fn remote_zip_headers_carry_same_origin_browser_context() {
         let dir = fresh_dir("rz_headers");
         let engine = engine_for(&dir, |_| {});
@@ -1498,6 +1735,168 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn queue_storm_respects_caps_and_never_resurrects_completed() {
+        use std::collections::{HashMap, HashSet};
+
+        fn is_final_status(status: &DownloadStatus) -> bool {
+            matches!(
+                status,
+                DownloadStatus::Completed | DownloadStatus::Failed { .. }
+            )
+        }
+
+        let dir = fresh_dir("queue_storm");
+        let body = payload(4096);
+        let handler: Handler = Arc::new(move |req: &ParsedReq| {
+            if req.method.eq_ignore_ascii_case("HEAD") {
+                // No Accept-Ranges: every toy download stays on the single-stream path.
+                return vec![Step::Write(head_ok(body.len(), ""))];
+            }
+            vec![
+                Step::Write(head_ok(body.len(), "")),
+                Step::Sleep(Duration::from_millis(30)),
+                Step::Write(body.clone()),
+            ]
+        });
+        let (url, _log, server) = spawn_script_server(handler).await;
+        let engine = engine_for(&dir, |cfg| {
+            cfg.max_concurrent_downloads = 6;
+            cfg.segments_per_download = 8;
+        });
+        let ids: Vec<DownloadId> = (0..200)
+            .map(|i| {
+                engine
+                    .add_download(AddDownloadRequest {
+                        url: url.clone(),
+                        filename: Some(format!("storm-{i:03}.bin")),
+                        ..Default::default()
+                    })
+                    .expect("add")
+            })
+            .collect();
+        assert_eq!(engine.snapshot().items.len(), 200);
+
+        let mut canceled: HashSet<DownloadId> = HashSet::new();
+        let mut terminal_seen: HashMap<DownloadId, DownloadStatus> = HashMap::new();
+
+        let check = |snap: &EngineSnapshot,
+                     canceled: &HashSet<DownloadId>,
+                     terminal_seen: &mut HashMap<DownloadId, DownloadStatus>| {
+            let active = snap.items.iter().filter(|i| i.status.is_active()).count();
+            assert!(active <= 6, "more than 6 downloads active at once: {active}");
+            assert_eq!(
+                snap.active_count, active,
+                "active_count disagrees with the per-item statuses"
+            );
+            assert_eq!(
+                snap.items.len(),
+                200 - canceled.len(),
+                "a removed row came back"
+            );
+            for item in &snap.items {
+                if terminal_seen
+                    .get(&item.id)
+                    .is_some_and(|previous| matches!(previous, DownloadStatus::Completed))
+                {
+                    assert!(
+                        matches!(item.status, DownloadStatus::Completed),
+                        "completed download {:?} reverted to {:?}",
+                        item.id,
+                        item.status
+                    );
+                }
+                if is_final_status(&item.status) {
+                    terminal_seen.insert(item.id, item.status.clone());
+                }
+                if matches!(item.status, DownloadStatus::Completed) {
+                    assert_eq!(
+                        item.total_bytes,
+                        Some(item.downloaded_bytes),
+                        "completed item {:?} reports {} of {:?} bytes",
+                        item.id,
+                        item.downloaded_bytes,
+                        item.total_bytes
+                    );
+                }
+            }
+        };
+
+        // Deterministic xorshift so the storm is reproducible.
+        let mut rng: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut next_cancel = 0usize;
+        let storm_deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < storm_deadline {
+            let snap = engine.snapshot();
+            check(&snap, &canceled, &mut terminal_seen);
+            for _ in 0..4 {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                let id = ids[(rng as usize) % ids.len()];
+                if canceled.contains(&id) {
+                    continue;
+                }
+                match rng % 5 {
+                    0 => engine.pause(id),
+                    1 => engine.resume(id),
+                    2 => {
+                        engine.download_next(id);
+                    }
+                    _ => {}
+                }
+            }
+            if canceled.len() < 20 && next_cancel < ids.len() {
+                let id = ids[next_cancel];
+                if !canceled.contains(&id) {
+                    engine.cancel_remove(id, false);
+                    canceled.insert(id);
+                }
+            }
+            next_cancel += 1;
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        // Stop perturbing, requeue anything paused, and require a complete drain.
+        engine.resume_all();
+        let drain_deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let snap = engine.snapshot();
+            check(&snap, &canceled, &mut terminal_seen);
+            let outstanding = snap
+                .items
+                .iter()
+                .filter(|item| !is_final_status(&item.status))
+                .count();
+            if outstanding == 0 && snap.active_count == 0 {
+                break;
+            }
+            assert!(
+                Instant::now() < drain_deadline,
+                "the queue did not drain: {outstanding} items still running"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        let final_snap = engine.snapshot();
+        assert_eq!(final_snap.items.len(), 200 - canceled.len());
+        assert!(final_snap.items.iter().all(|item| matches!(item.status, DownloadStatus::Completed)));
+        assert_eq!(final_snap.active_count, 0);
+        let completed_rows = final_snap
+            .items
+            .iter()
+            .filter(|item| matches!(item.status, DownloadStatus::Completed))
+            .count();
+        assert!(
+            final_snap.stats.total_completed_count as usize >= completed_rows,
+            "completion stats lost finished downloads: {} < {completed_rows}",
+            final_snap.stats.total_completed_count
+        );
+
+        server.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[tokio::test]
     async fn state_save_lock_prevents_older_snapshot_from_winning() {
         let dir = fresh_dir("state_save_lock");
@@ -1532,6 +1931,106 @@ mod tests {
 
         let loaded = PersistedState::load_from(&path);
         assert_eq!(loaded.stats.total_completed_count, 2);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn startup_with_200_persisted_items_restores_paused_and_does_not_block() {
+        let dir = fresh_dir("startup_200");
+        let state_file = dir.join("state.toml");
+        let mut items = Vec::new();
+        for i in 0..200u64 {
+            let name = format!("item-{i:03}.bin");
+            let target = dir.join(&name);
+            let status = match i % 4 {
+                0 => DownloadStatus::Completed,
+                1 => DownloadStatus::Downloading,
+                2 => DownloadStatus::Probing,
+                _ => DownloadStatus::Queued,
+            };
+            items.push(DownloadItem {
+                id: DownloadId(i + 1),
+                url: format!("https://example.com/{name}"),
+                filename: name.clone(),
+                part_path: part_path_for(&target),
+                meta_path: meta_path_for(&target),
+                target_path: target,
+                status,
+                total_bytes: Some(4096),
+                downloaded_bytes: 1024,
+                speed_bps: 1234,
+                eta_secs: Some(7),
+                supports_ranges: i % 2 == 0,
+                etag: Some("\"v1\"".to_string()),
+                last_modified: None,
+                referrer: None,
+                user_agent: Some("LeanGet-Test/1".to_string()),
+                cookies: None,
+                had_cookies: false,
+                created_at_unix: i,
+                segment_progress: vec![0.25, 0.5],
+                // None of the target files exist; startup must not probe or block on them.
+                expected_sha256: None,
+                sha256_verified: None,
+            });
+        }
+        PersistedState {
+            items,
+            stats: PersistedStats {
+                total_bytes_downloaded: 200 * 1024,
+                total_completed_count: 50,
+                peak_speed_bps: 1_000_000,
+            },
+        }
+        .save_to(&state_file)
+        .expect("write 200-item state");
+
+        let loaded = PersistedState::load_from(&state_file);
+        assert_eq!(loaded.items.len(), 200);
+        assert!(
+            loaded.items.iter().all(|item| !matches!(
+                item.status,
+                DownloadStatus::Queued | DownloadStatus::Downloading | DownloadStatus::Probing
+            )),
+            "no download may be left in a transient state after a restart"
+        );
+        for item in &loaded.items {
+            assert_eq!(item.speed_bps, 0, "stale speed must be cleared on load");
+            assert_eq!(item.eta_secs, None, "stale ETA must be cleared on load");
+        }
+        assert!(
+            loaded
+                .items
+                .iter()
+                .filter(|item| matches!(item.status, DownloadStatus::Paused))
+                .count()
+                >= 100,
+            "in-flight statuses must be restored as Paused"
+        );
+
+        let engine = DownloadEngine::new(
+            tokio::runtime::Handle::current(),
+            &test_config(&dir),
+            loaded,
+            state_file,
+        )
+        .expect("a 200-item state must not block startup");
+        let snap = engine.snapshot();
+        assert_eq!(snap.items.len(), 200);
+        assert_eq!(snap.active_count, 0, "nothing may start before the user asks");
+        assert_eq!(snap.stats.total_completed_count, 50);
+        // A missing final file is left untouched at startup; the duplicate guard ignores it.
+        assert!(engine.find_existing_completed("https://example.com/item-000.bin").is_none());
+        let next = engine
+            .add_download(AddDownloadRequest {
+                url: "https://127.0.0.1:1/next.bin".to_string(),
+                ..Default::default()
+            })
+            .expect("add after restore");
+        assert_eq!(next.0, 201, "ids must continue after the largest persisted id");
+        assert_eq!(engine.snapshot().items.len(), 201);
+        engine.cancel_remove(next, false);
+
         let _ = fs::remove_dir_all(&dir);
     }
 

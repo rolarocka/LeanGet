@@ -5,7 +5,8 @@ use std::time::Duration;
 
 use reqwest::header::{
     ACCEPT_ENCODING, ACCEPT_RANGES, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE,
-    CONTENT_TYPE, COOKIE, DATE, ETAG, LAST_MODIFIED, RANGE, REFERER, RETRY_AFTER, USER_AGENT,
+    CONTENT_TYPE, COOKIE, DATE, ETAG, LAST_MODIFIED, LOCATION, RANGE, REFERER, RETRY_AFTER,
+    USER_AGENT,
 };
 use reqwest::{Client, Proxy, Response, StatusCode};
 use tokio::sync::watch;
@@ -19,6 +20,33 @@ use crate::core::ranged::TaskAbort;
 pub(in crate::core) const MULTI_SEGMENT_MIN_BYTES: u64 = 64 * 1024;
 
 pub(in crate::core) fn build_http_client(proxy_url: Option<&str>) -> Result<Client, EngineError> {
+    build_http_client_with_redirects(proxy_url, true)
+}
+
+/// Client for transfers that rebuild each redirect hop themselves, so `Referer` can be dropped
+/// when an already-resolved URL redirects to another origin.
+pub(in crate::core) fn build_redirectless_http_client(
+    proxy_url: Option<&str>,
+) -> Result<Client, EngineError> {
+    build_http_client_with_redirects(proxy_url, false)
+}
+
+fn build_http_client_with_redirects(
+    proxy_url: Option<&str>,
+    follow_redirects: bool,
+) -> Result<Client, EngineError> {
+    let redirect_policy = if follow_redirects {
+        reqwest::redirect::Policy::limited(10)
+    } else {
+        reqwest::redirect::Policy::none()
+    };
+    // Validate and normalize here as well: `set_proxy` receives raw UI text before
+    // `Config::normalize` runs, and reqwest would otherwise accept an unsupported scheme and
+    // fail later on every transfer.
+    let proxy_url = match proxy_url {
+        Some(raw) => crate::config::normalize_proxy_url(raw).map_err(EngineError::ProxyInvalid)?,
+        None => None,
+    };
     let mut builder = Client::builder()
         .connect_timeout(Duration::from_secs(15))
         // Body-read stalls are enforced per chunk via `self.read_idle_timeout` rather than
@@ -27,15 +55,83 @@ pub(in crate::core) fn build_http_client(proxy_url: Option<&str>) -> Result<Clie
         .tcp_nodelay(true)
         .pool_max_idle_per_host(16)
         .pool_idle_timeout(Duration::from_secs(60))
-        .redirect(reqwest::redirect::Policy::limited(10))
+        .redirect(redirect_policy)
+        // LeanGet always requests identity bytes, including for `Range` segments. Returning a
+        // decompressed body here would shift every byte offset and corrupt resumed downloads.
+        .no_gzip()
         // reqwest would otherwise set `Referer: <previous hop URL>` on every redirect, leaking a
         // download URL with signed query tokens to the redirect target.
         .referer(false);
-    if let Some(raw) = proxy_url.map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(raw) = proxy_url.as_deref() {
         let proxy = Proxy::all(raw).map_err(EngineError::ClientInit)?;
         builder = builder.proxy(proxy);
     }
     builder.build().map_err(EngineError::ClientInit)
+}
+
+/// Manually follows redirects for a client built with [`build_redirectless_http_client`].
+/// `Referer` and `Cookie` are dropped as soon as a hop changes origin, so a full same-origin
+/// referrer cannot follow a cross-origin redirect of the already-resolved download URL.
+pub(in crate::core) async fn send_with_origin_guarded_redirects(
+    client: &Client,
+    request: reqwest::RequestBuilder,
+) -> Result<Response, reqwest::Error> {
+    const MAX_REDIRECTS: usize = 10;
+    let mut current = request.build()?;
+    let mut hops = 0usize;
+    loop {
+        let url = current.url().clone();
+        let method = current.method().clone();
+        let mut headers = current.headers().clone();
+        let response = client.execute(current).await?;
+        let status = response.status();
+        if !status.is_redirection() {
+            return Ok(response);
+        }
+        let Some(location) = response
+            .headers()
+            .get(LOCATION)
+            .and_then(|value| value.to_str().ok())
+        else {
+            return Ok(response);
+        };
+        let Ok(next_url) = url.join(location) else {
+            return Ok(response);
+        };
+        if hops >= MAX_REDIRECTS {
+            return Ok(response);
+        }
+        hops += 1;
+        if next_url.origin() != url.origin() {
+            headers.remove(REFERER);
+            headers.remove(COOKIE);
+        }
+        // RFC 9110: 301/302 only rewrite POST to GET; 303 rewrites anything but HEAD. A HEAD
+        // must never turn into a GET, or probing a redirect would start a full body transfer.
+        let next_method = match status {
+            StatusCode::SEE_OTHER => {
+                if method == reqwest::Method::HEAD {
+                    method
+                } else {
+                    reqwest::Method::GET
+                }
+            }
+            StatusCode::MOVED_PERMANENTLY | StatusCode::FOUND => {
+                if method == reqwest::Method::POST {
+                    reqwest::Method::GET
+                } else {
+                    method
+                }
+            }
+            // 307/308 preserve the method. LeanGet only issues GET/HEAD here, so there is no
+            // request body to forward.
+            _ => method,
+        };
+        current = client
+            .request(next_method, next_url)
+            .headers(headers)
+            .build()?;
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -200,8 +296,14 @@ pub(in crate::core) fn parse_content_range_total(value: &str) -> Option<u64> {
 }
 
 /// Returns the first byte offset of a `Content-Range: bytes <start>-<end>/<total>` value.
+/// The range unit is case-insensitive per RFC 7233.
 pub(in crate::core) fn parse_content_range_start(value: &str) -> Option<u64> {
-    let rest = value.trim().strip_prefix("bytes")?.trim_start();
+    let trimmed = value.trim();
+    let unit = trimmed.get(..5)?;
+    if !unit.eq_ignore_ascii_case("bytes") {
+        return None;
+    }
+    let rest = trimmed[5..].trim_start();
     let (range, _) = rest.split_once('/')?;
     let (start, _) = range.split_once('-')?;
     start.trim().parse::<u64>().ok()
@@ -260,9 +362,11 @@ pub(in crate::core) fn rate_limit_delay(
 }
 
 impl DownloadEngine {
-    /// Sends a request while enforcing the header timeout and reacting to pause/removal. The
-    /// body read timeout is applied later, per chunk, so slow but progressing downloads survive.
-    pub(in crate::core) async fn send_with_cancel(
+    /// Sends a request while enforcing the header timeout and reacting to pause/removal. Redirects
+    /// are followed manually so the full same-origin referrer and cookies are stripped before a
+    /// cross-origin hop. The body read timeout is applied later, per chunk, so slow but
+    /// progressing downloads survive.
+    pub(in crate::core) async fn send_with_cancel_redirectless(
         &self,
         request: reqwest::RequestBuilder,
         cancel_rx: &watch::Receiver<StopReason>,
@@ -273,6 +377,7 @@ impl DownloadEngine {
             StopReason::Running => {}
         }
 
+        let client = self.transfer_http_client();
         let mut cancel = cancel_rx.clone();
         tokio::select! {
             biased;
@@ -283,7 +388,10 @@ impl DownloadEngine {
                     "download stop state changed unexpectedly".to_string(),
                 )),
             },
-            result = tokio::time::timeout(self.header_timeout, request.send()) => {
+            result = tokio::time::timeout(
+                self.header_timeout,
+                send_with_origin_guarded_redirects(&client, request),
+            ) => {
                 match result {
                     Ok(Ok(response)) => Ok(response),
                     Ok(Err(err)) => Err(TaskAbort::Failed(err.to_string())),
@@ -305,7 +413,11 @@ impl DownloadEngine {
         let head_req = self
             .attach_headers(client.head(&item.url), item, &item.url, false)
             .header(ACCEPT_ENCODING, "identity");
-        let head_resp = self.send_with_cancel(head_req, cancel_rx).await?;
+        // The probe carries the original origin's cookies, so its redirect chain must apply the
+        // same cross-origin credential guard as the transfer paths.
+        let head_resp = self
+            .send_with_cancel_redirectless(head_req, cancel_rx)
+            .await?;
 
         if head_resp.status().is_success() {
             let final_url = head_resp.url().to_string();
@@ -352,7 +464,9 @@ impl DownloadEngine {
                 .build_get_request(item)
                 .header(RANGE, "bytes=0-0")
                 .header(ACCEPT_ENCODING, "identity");
-            let get_resp = self.send_with_cancel(get_req, cancel_rx).await?;
+            let get_resp = self
+                .send_with_cancel_redirectless(get_req, cancel_rx)
+                .await?;
             let final_url = get_resp.url().to_string();
             let status = get_resp.status();
             let headers = get_resp.headers();
@@ -888,6 +1002,47 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    // A 206 is only usable with a matching Content-Range. Without it the body could be the
+    // whole file (or another range) written at the requested offset, silently corrupting the
+    // target while still reporting Completed.
+    #[tokio::test]
+    async fn partial_content_without_content_range_fails_instead_of_corrupting() {
+        let dir = fresh_dir("e9_missing_cr");
+        let body_len = 100_000usize;
+        let handler: Handler = Arc::new(move |req: &ParsedReq| {
+            if req.method.eq_ignore_ascii_case("HEAD") {
+                return vec![Step::Write(head_ok(
+                    body_len,
+                    "Accept-Ranges: bytes\r\n",
+                ))];
+            }
+            let (s, e) = req.range().unwrap_or((0, body_len - 1));
+            let len = e - s + 1;
+            let mut out = format!(
+                "HTTP/1.1 206 Partial Content\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n"
+            )
+            .into_bytes();
+            out.extend_from_slice(&vec![0u8; len]);
+            vec![Step::Write(out)]
+        });
+        let (url, _log, server) = spawn_script_server(handler).await;
+        let engine = engine_for(&dir, |_| {});
+        let mut rx = engine.subscribe();
+        let id = add_url(&engine, &url);
+        let done = wait_within(&mut rx, id, is_final, 10).await.expect("final");
+        assert!(
+            is_failed(&done.status),
+            "a 206 without Content-Range must not complete: {:?}",
+            done.status
+        );
+        assert!(
+            !done.target_path.exists(),
+            "failed download must not publish a corrupt target"
+        );
+        server.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     // E9: a 206 whose Content-Range does not start at the requested offset must fail loudly.
     #[tokio::test]
     async fn content_range_start_mismatch_fails() {
@@ -915,10 +1070,80 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    // E9: a 206 must not carry a non-numeric total; accepting it would hide a broken server.
+    #[tokio::test]
+    async fn malformed_content_range_total_fails() {
+        let dir = fresh_dir("e9b_bad_total");
+        let body = payload(100_000);
+        let handler: Handler = Arc::new(move |req: &ParsedReq| {
+            if req.method.eq_ignore_ascii_case("HEAD") {
+                return vec![Step::Write(head_ok(body.len(), "Accept-Ranges: bytes\r\n"))];
+            }
+            let (s, e) = req.range().unwrap_or((0, body.len() - 1));
+            let payload = body[s..=e].to_vec();
+            vec![
+                Step::Write(
+                    format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {s}-{e}/notanumber\r\nConnection: close\r\n\r\n",
+                        payload.len()
+                    )
+                    .into_bytes(),
+                ),
+                Step::Write(payload),
+            ]
+        });
+        let (url, _log, server) = spawn_script_server(handler).await;
+        let engine = engine_for(&dir, |_| {});
+        let mut rx = engine.subscribe();
+        let id = add_url(&engine, &url);
+        let done = wait_within(&mut rx, id, is_final, 10).await.expect("final");
+        assert!(is_failed(&done.status), "{:?}", done.status);
+        assert!(!done.target_path.exists());
+        server.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // E9: a 206 whose total no longer matches the probe must fail instead of rewriting offsets.
+    #[tokio::test]
+    async fn changed_content_range_total_fails() {
+        let dir = fresh_dir("e9c_total_changed");
+        let body = payload(100_000);
+        let handler: Handler = Arc::new(move |req: &ParsedReq| {
+            if req.method.eq_ignore_ascii_case("HEAD") {
+                return vec![Step::Write(head_ok(body.len(), "Accept-Ranges: bytes\r\n"))];
+            }
+            let (s, e) = req.range().unwrap_or((0, body.len() - 1));
+            let payload = body[s..=e].to_vec();
+            // The resource grew since the probe: every segment now belongs to a different file.
+            let changed_total = body.len() + 1;
+            vec![
+                Step::Write(
+                    format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {s}-{e}/{changed_total}\r\nConnection: close\r\n\r\n",
+                        payload.len()
+                    )
+                    .into_bytes(),
+                ),
+                Step::Write(payload),
+            ]
+        });
+        let (url, _log, server) = spawn_script_server(handler).await;
+        let engine = engine_for(&dir, |_| {});
+        let mut rx = engine.subscribe();
+        let id = add_url(&engine, &url);
+        let done = wait_within(&mut rx, id, is_final, 10).await.expect("final");
+        assert!(is_failed(&done.status), "{:?}", done.status);
+        assert!(!done.target_path.exists());
+        server.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn content_range_start_parses_standard_forms() {
         assert_eq!(parse_content_range_start("bytes 100-199/1000"), Some(100));
         assert_eq!(parse_content_range_start("bytes 0-0/*"), Some(0));
+        // RFC 7233 range units are case-insensitive.
+        assert_eq!(parse_content_range_start("Bytes 100-199/1000"), Some(100));
         assert_eq!(parse_content_range_start("bytes */1000"), None);
         assert_eq!(parse_content_range_start("garbage"), None);
     }
@@ -944,5 +1169,284 @@ mod tests {
             ..ok_probe
         };
         assert!(DownloadEngine::validate_relink_probe(&no_range, Some(1024)).is_err());
+    }
+
+    // R2-09: the download client must hand back raw bytes, never a decompressed body, because
+    // segment offsets are computed from the encoded representation.
+    #[tokio::test]
+    async fn download_client_keeps_gzip_responses_raw() {
+        use std::io::Write;
+        let mut encoder =
+            flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(b"raw payload that must not be decompressed").expect("gzip");
+        let gz = encoder.finish().expect("finish");
+        let len = gz.len();
+        let gz_for_handler = gz.clone();
+        let handler: Handler = Arc::new(move |_req: &ParsedReq| {
+            let mut out = format!(
+                "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n"
+            )
+            .into_bytes();
+            out.extend_from_slice(&gz_for_handler);
+            vec![Step::Write(out)]
+        });
+        let (url, _log, server) = spawn_script_server(handler).await;
+        let client = build_http_client(None).expect("client");
+        let bytes = client
+            .get(&url)
+            .header(ACCEPT_ENCODING, "identity")
+            .send()
+            .await
+            .expect("send")
+            .bytes()
+            .await
+            .expect("body");
+        assert_eq!(
+            bytes.as_ref(),
+            gz.as_slice(),
+            "a gzip body must stay encoded for the download client"
+        );
+        server.abort();
+    }
+
+    // R2-09: a non-conforming server that encodes a 206 would shift every later offset.
+    #[tokio::test]
+    async fn gzip_encoded_partial_content_fails_instead_of_corrupting() {
+        let dir = fresh_dir("e10_gzip_206");
+        let body_len = 100_000usize;
+        let handler: Handler = Arc::new(move |req: &ParsedReq| {
+            if req.method.eq_ignore_ascii_case("HEAD") {
+                return vec![Step::Write(head_ok(body_len, "Accept-Ranges: bytes\r\n"))];
+            }
+            let (s, e) = req.range().unwrap_or((0, body_len - 1));
+            let payload = vec![0u8; e - s + 1];
+            vec![Step::Write(
+                format!(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {s}-{e}/{body_len}\r\nContent-Encoding: gzip\r\nConnection: close\r\n\r\n",
+                    payload.len()
+                )
+                .into_bytes(),
+            ), Step::Write(payload)]
+        });
+        let (url, _log, server) = spawn_script_server(handler).await;
+        let engine = engine_for(&dir, |_| {});
+        let mut rx = engine.subscribe();
+        let id = add_url(&engine, &url);
+        let done = wait_within(&mut rx, id, is_final, 10).await.expect("final");
+        assert!(
+            is_failed(&done.status),
+            "encoded 206 must fail, not splice bytes: {:?}",
+            done.status
+        );
+        assert!(!done.target_path.exists());
+        server.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // R2-09 follow-up: a 200 that is encoded anyway must fail, not publish gzip bytes as the file.
+    #[tokio::test]
+    async fn gzip_encoded_single_stream_fails_instead_of_saving_encoded_bytes() {
+        use std::io::Write;
+
+        let dir = fresh_dir("e10_gzip_200");
+        let mut encoder =
+            flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder
+            .write_all(b"logical payload that must not be saved encoded")
+            .expect("gzip");
+        let gz = encoder.finish().expect("finish");
+        let len = gz.len();
+        let gz_for_handler = gz.clone();
+        let handler: Handler = Arc::new(move |req: &ParsedReq| {
+            if req.method.eq_ignore_ascii_case("HEAD") {
+                // No Accept-Ranges: force the single-stream GET path.
+                return vec![Step::Write(head_ok(len, ""))];
+            }
+            let mut out = format!(
+                "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n"
+            )
+            .into_bytes();
+            out.extend_from_slice(&gz_for_handler);
+            vec![Step::Write(out)]
+        });
+        let (url, _log, server) = spawn_script_server(handler).await;
+        let engine = engine_for(&dir, |_| {});
+        let mut rx = engine.subscribe();
+        let id = add_url(&engine, &url);
+        let done = wait_within(&mut rx, id, is_final, 10).await.expect("final");
+        assert!(
+            is_failed(&done.status),
+            "an encoded 200 must fail, not save encoded bytes: {:?}",
+            done.status
+        );
+        assert!(!done.target_path.exists());
+        server.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // R2-11: `bytes start-end/*` is valid for a 206 when the requested start matches.
+    #[tokio::test]
+    async fn partial_content_with_unknown_total_is_accepted_when_start_matches() {
+        let dir = fresh_dir("e11_star_total");
+        let body_len = 100_000usize;
+        let handler: Handler = Arc::new(move |req: &ParsedReq| {
+            if req.method.eq_ignore_ascii_case("HEAD") {
+                return vec![Step::Write(head_ok(body_len, "Accept-Ranges: bytes\r\n"))];
+            }
+            let (s, e) = req.range().unwrap_or((0, body_len - 1));
+            let payload = vec![7u8; e - s + 1];
+            vec![
+                Step::Write(
+                    format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {s}-{e}/*\r\nConnection: close\r\n\r\n",
+                        payload.len()
+                    )
+                    .into_bytes(),
+                ),
+                Step::Write(payload),
+            ]
+        });
+        let (url, _log, server) = spawn_script_server(handler).await;
+        let engine = engine_for(&dir, |_| {});
+        let mut rx = engine.subscribe();
+        let id = add_url(&engine, &url);
+        let done = wait_within(&mut rx, id, is_final, 10).await.expect("final");
+        assert!(
+            matches!(done.status, DownloadStatus::Completed),
+            "a 206 with `*` total and a matching start must complete: {:?}",
+            done.status
+        );
+        assert_eq!(fs::read(&done.target_path).expect("read"), vec![7u8; body_len]);
+        server.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // R2-10: a same-origin full referrer must not follow a cross-origin redirect of the
+    // already-resolved URL. The first hop still receives the full referrer.
+    #[tokio::test]
+    async fn same_origin_referrer_is_stripped_on_cross_origin_redirect() {
+        let dir = fresh_dir("r2_10_referrer");
+        let body = payload(4096);
+        let body_for_target = body.clone();
+        let (target_url, target_log, target_server) =
+            spawn_script_server(Arc::new(move |req: &ParsedReq| {
+                if req.method.eq_ignore_ascii_case("HEAD") {
+                    vec![Step::Write(head_ok(body_for_target.len(), ""))]
+                } else {
+                    vec![
+                        Step::Write(head_ok(body_for_target.len(), "")),
+                        Step::Write(body_for_target.clone()),
+                    ]
+                }
+            }))
+            .await;
+
+        let location = target_url.clone();
+        let body_len = body.len();
+        let source_log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let source_log_for_handler = Arc::clone(&source_log);
+        let (source_url, _script_log, source_server) =
+            spawn_script_server(Arc::new(move |req: &ParsedReq| {
+                source_log_for_handler
+                    .lock()
+                    .expect("source log")
+                    .push(req.clone());
+                if req.method.eq_ignore_ascii_case("HEAD") {
+                    // No Accept-Ranges: force the single-stream GET path.
+                    vec![Step::Write(head_ok(body_len, ""))]
+                } else {
+                    vec![Step::Write(
+                        format!(
+                            "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        )
+                        .into_bytes(),
+                    )]
+                }
+            }))
+            .await;
+
+        let referrer = format!("{source_url}?page=source&token=SECRET");
+        let engine = engine_for(&dir, |_| {});
+        let mut rx = engine.subscribe();
+        let id = engine
+            .add_download(AddDownloadRequest {
+                url: source_url.clone(),
+                referrer: Some(referrer.clone()),
+                cookies: Some("sid=SECRET".to_string()),
+                ..Default::default()
+            })
+            .expect("add");
+        let done = wait_within(&mut rx, id, is_final, 10).await.expect("final");
+        assert!(matches!(done.status, DownloadStatus::Completed), "{:?}", done.status);
+        assert_eq!(fs::read(&done.target_path).expect("read"), body);
+
+        let source_get = source_log
+            .lock()
+            .expect("source log")
+            .iter()
+            .find(|r| r.method.eq_ignore_ascii_case("GET"))
+            .cloned()
+            .expect("source GET");
+        assert_eq!(
+            source_get.header("referer"),
+            Some(referrer.as_str()),
+            "the same-origin first hop must still get the full referrer"
+        );
+
+        let target_get = target_log
+            .lock()
+            .expect("target log")
+            .iter()
+            .find(|r| r.method.eq_ignore_ascii_case("GET"))
+            .cloned()
+            .expect("target GET");
+        assert_eq!(
+            target_get.header("referer"),
+            None,
+            "the cross-origin hop must not receive a referrer"
+        );
+        assert_eq!(target_get.header("cookie"), None, "cookie leaked to target");
+
+        source_server.abort();
+        target_server.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // The guard now drives the HEAD probe, so a 302 must not start a body GET.
+    #[tokio::test]
+    async fn redirect_guard_preserves_head_on_302() {
+        let (target_url, target_log, target_server) =
+            spawn_script_server(Arc::new(|_req: &ParsedReq| {
+                vec![Step::Write(head_ok(10, ""))]
+            }))
+            .await;
+        let location = target_url.clone();
+        let (source_url, _source_log, source_server) =
+            spawn_script_server(Arc::new(move |_req: &ParsedReq| {
+                vec![Step::Write(
+                    format!(
+                        "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    )
+                    .into_bytes(),
+                )]
+            }))
+            .await;
+
+        let client = build_redirectless_http_client(None).expect("client");
+        let response = send_with_origin_guarded_redirects(&client, client.head(&source_url))
+            .await
+            .expect("follow redirect");
+        assert_eq!(response.url().as_str(), target_url);
+
+        let log = target_log.lock().expect("target log");
+        assert_eq!(log.len(), 1, "exactly one redirected request");
+        assert!(
+            log[0].method.eq_ignore_ascii_case("HEAD"),
+            "a 302 must not turn HEAD into GET: {}",
+            log[0].method
+        );
+
+        source_server.abort();
+        target_server.abort();
     }
 }

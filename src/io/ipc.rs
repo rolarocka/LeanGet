@@ -149,13 +149,28 @@ pub fn try_claim_pipe_name(pipe_name: &str) -> std::io::Result<bool> {
 }
 
 fn claim_pipe_name_at(path: &Path, pipe_name: &str) -> std::io::Result<bool> {
+    claim_pipe_name_with(path, |file| {
+        file.write_all(pipe_name.as_bytes())?;
+        file.sync_all()
+    })
+}
+
+fn claim_pipe_name_with<F>(path: &Path, write_claim: F) -> std::io::Result<bool>
+where
+    F: FnOnce(&mut std::fs::File) -> std::io::Result<()>,
+{
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
     match OpenOptions::new().write(true).create_new(true).open(path) {
         Ok(mut file) => {
-            file.write_all(pipe_name.as_bytes())?;
-            file.sync_all()?;
+            if let Err(err) = write_claim(&mut file) {
+                // The file was created by this call, so remove the partial/empty claim. Otherwise
+                // the next start would see `AlreadyExists` and fail to claim the pipe.
+                drop(file);
+                let _ = fs::remove_file(path);
+                return Err(err);
+            }
             Ok(true)
         }
         Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
@@ -189,6 +204,33 @@ fn unpublish_pipe_name_at(path: &Path, pipe_name: &str) {
     if fs::read_to_string(path).is_ok_and(|raw| raw.trim() == pipe_name) {
         let _ = fs::remove_file(path);
     }
+}
+
+/// How long an invalid discovery file must be untouched before it is treated as a crash
+/// artifact. A live claim writes its name immediately after `create_new`, so a real writer is
+/// far below this age; requiring it avoids deleting a claim another process is still filling in.
+const STALE_DISCOVERY_AGE: Duration = Duration::from_secs(2);
+
+/// Removes a discovery file that does not contain a valid pipe name once it is clearly stale
+/// (see `STALE_DISCOVERY_AGE`). Without this, an empty file left by a hard kill between
+/// `create_new` and the first write would make every later start fail the single-instance gate.
+pub fn discard_stale_discovery_file() -> bool {
+    discard_stale_discovery_file_at(&pipe_name_file(), STALE_DISCOVERY_AGE)
+}
+
+fn discard_stale_discovery_file_at(path: &Path, min_age: Duration) -> bool {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return false;
+    };
+    if valid_pipe_name(raw.trim()) {
+        return false;
+    }
+    let stale = fs::metadata(path)
+        .and_then(|meta| meta.modified())
+        .ok()
+        .and_then(|modified| modified.elapsed().ok())
+        .is_some_and(|age| age >= min_age);
+    stale && fs::remove_file(path).is_ok()
 }
 
 struct OwnedTokenHandle(HANDLE);
@@ -1051,6 +1093,64 @@ mod tests {
         assert!(path.exists(), "a mismatched name must not remove the claim");
         unpublish_pipe_name_at(&path, first);
         assert!(!path.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_discovery_write_removes_the_partial_claim() {
+        let dir =
+            std::env::temp_dir().join(format!("leanget_ipc_claim_fail_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("LeanGet").join("ipc-pipe");
+
+        let err = claim_pipe_name_with(&path, |_file| {
+            Err(std::io::Error::other("disk full"))
+        })
+        .expect_err("the failing writer must surface an error");
+        assert_eq!(err.kind(), std::io::ErrorKind::Other);
+        assert!(
+            !path.exists(),
+            "a failed claim must not leave a partial discovery file behind"
+        );
+
+        // The next startup can claim the same path instead of seeing a stale `AlreadyExists`.
+        assert!(
+            claim_pipe_name_at(&path, r"\\.\pipe\LeanGet.IPC.cccc").expect("retry claim")
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stale_invalid_discovery_file_is_discarded_but_valid_claims_survive() {
+        let dir =
+            std::env::temp_dir().join(format!("leanget_ipc_stale_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("LeanGet").join("ipc-pipe");
+        fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+        let age = |path: &Path, seconds: u64| {
+            let file = OpenOptions::new().write(true).open(path).expect("open");
+            file.set_modified(std::time::SystemTime::now() - Duration::from_secs(seconds))
+                .expect("set mtime");
+        };
+
+        // A crash artifact: empty and old -> removed so the next start can claim.
+        fs::write(&path, b"").expect("write empty");
+        age(&path, 30);
+        assert!(discard_stale_discovery_file_at(&path, Duration::from_secs(2)));
+        assert!(!path.exists());
+
+        // A valid claim is never removed, no matter how old.
+        fs::write(&path, r"\\.\pipe\LeanGet.IPC.dddd").expect("write valid");
+        age(&path, 3600);
+        assert!(!discard_stale_discovery_file_at(&path, Duration::from_secs(2)));
+        assert!(path.exists());
+
+        // A fresh invalid file may still be a claim being written right now; keep it.
+        fs::write(&path, b"").expect("write fresh empty");
+        assert!(!discard_stale_discovery_file_at(&path, Duration::from_secs(2)));
+        assert!(path.exists());
 
         let _ = fs::remove_dir_all(&dir);
     }

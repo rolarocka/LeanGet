@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
 use reqwest::header::{
-    ACCEPT_ENCODING, CONTENT_RANGE, COOKIE, IF_RANGE, RANGE, REFERER, USER_AGENT,
+    ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_RANGE, COOKIE, IF_RANGE, RANGE, REFERER, USER_AGENT,
 };
 use reqwest::{Response, StatusCode};
 use tokio::sync::watch;
@@ -71,16 +71,40 @@ pub(in crate::core) async fn stop_requested(rx: &mut watch::Receiver<StopReason>
     }
 }
 
+/// Resolves once a user stop is requested or a sibling signalled a server restart. Used while a
+/// worker waits on the global throttle: without it, a failing session keeps a rate-limited peer
+/// asleep for the whole throttle wait before the download can report the failure.
+pub(in crate::core) async fn stop_or_sibling_restart(
+    stop: &mut watch::Receiver<StopReason>,
+    restart: &mut watch::Receiver<bool>,
+) {
+    if *restart.borrow() {
+        return;
+    }
+    tokio::select! {
+        _ = stop.wait_for(|r| *r != StopReason::Running) => {}
+        _ = restart.changed() => {}
+    }
+}
+
 pub(in crate::core) fn map_segment_err(err: SegmentErr, stop: StopReason) -> TaskAbort {
     match err {
         SegmentErr::Paused => TaskAbort::Paused,
         SegmentErr::Removed => TaskAbort::Removed,
-        // A user stop that raced the error wins: the meta is resumable either way.
+        // A user stop that raced the error wins: the meta is resumable either way. A sibling
+        // restart is only ever raised because another segment failed, so a concurrent pause or
+        // removal must not turn the download into a hard failure.
         SegmentErr::Failed(_) if stop == StopReason::Pause => TaskAbort::Paused,
         SegmentErr::Failed(_) if stop == StopReason::CancelRemove => TaskAbort::Removed,
         SegmentErr::Failed(msg) => TaskAbort::Failed(msg),
         SegmentErr::SiblingRestarted | SegmentErr::RestartWithResponse(_) => {
-            TaskAbort::Failed("unexpected segment restart".to_string())
+            match stop {
+                StopReason::Pause => TaskAbort::Paused,
+                StopReason::CancelRemove => TaskAbort::Removed,
+                StopReason::Running => {
+                    TaskAbort::Failed("unexpected segment restart".to_string())
+                }
+            }
         }
     }
 }
@@ -322,7 +346,7 @@ impl DownloadEngine {
 
         let mut join_set = JoinSet::new();
         for _ in 0..worker_count {
-            let client = self.http_client();
+            let client = self.transfer_http_client();
             let redirect_url = probe.final_url.clone();
             let original_url = item.url.clone();
             let user_agent = item.user_agent.clone();
@@ -416,7 +440,10 @@ impl DownloadEngine {
                                 _ = seg_cancel.changed() => {
                                     HeaderOutcome::Stopped(*seg_cancel.borrow())
                                 }
-                                result = tokio::time::timeout(header_timeout, req.send()) => {
+                                result = tokio::time::timeout(
+                                    header_timeout,
+                                    send_with_origin_guarded_redirects(&client, req),
+                                ) => {
                                     match result {
                                         Ok(response) => HeaderOutcome::Response(response),
                                         Err(_) => HeaderOutcome::TimedOut,
@@ -520,25 +547,63 @@ impl DownloadEngine {
                                     describe_status(status, resp.headers()),
                                 )));
                             }
-                            // A 206 that starts elsewhere would silently corrupt the file.
-                            if let Some(start) = resp
+                            // A 206 is only meaningful with a matching Content-Range. A server that
+                            // omits it (or sends the whole file) would otherwise be written at
+                            // `request_offset` and silently splice the wrong bytes into the file.
+                            if let Some(encoding) = resp
+                                .headers()
+                                .get(CONTENT_ENCODING)
+                                .and_then(|value| value.to_str().ok())
+                                && !encoding.trim().eq_ignore_ascii_case("identity")
+                            {
+                                return Err(AttemptFailure::Fatal(SegmentErr::Failed(format!(
+                                    "server sent Content-Encoding '{encoding}' on a byte range; refusing to splice encoded bytes"
+                                ))));
+                            }
+                            let Some(content_range) = resp
                                 .headers()
                                 .get(CONTENT_RANGE)
                                 .and_then(|v| v.to_str().ok())
-                                .and_then(parse_content_range_start)
-                                && start != request_offset
-                            {
+                            else {
+                                return Err(AttemptFailure::Fatal(SegmentErr::Failed(
+                                    "server returned 206 without a Content-Range header"
+                                        .to_string(),
+                                )));
+                            };
+                            let Some(start) = parse_content_range_start(content_range) else {
+                                return Err(AttemptFailure::Fatal(SegmentErr::Failed(
+                                    "server returned 206 with a malformed Content-Range header"
+                                        .to_string(),
+                                )));
+                            };
+                            if start != request_offset {
                                 return Err(AttemptFailure::Fatal(SegmentErr::Failed(format!(
                                     "server returned bytes starting at {start}, expected {request_offset}"
                                 ))));
                             }
-                            if let (Some(expected), Some(actual)) = (
-                                expected_total,
-                                resp.headers()
-                                    .get(CONTENT_RANGE)
-                                    .and_then(|v| v.to_str().ok())
-                                    .and_then(parse_content_range_total),
-                            ) && expected != actual
+                            let actual_total = match content_range
+                                .rsplit_once('/')
+                                .map(|(_, total)| total.trim())
+                            {
+                                Some("*") => None,
+                                Some(total) => match total.parse::<u64>() {
+                                    Ok(value) => Some(value),
+                                    Err(_) => {
+                                        return Err(AttemptFailure::Fatal(SegmentErr::Failed(
+                                            "server returned 206 with a malformed Content-Range total"
+                                                .to_string(),
+                                        )));
+                                    }
+                                },
+                                None => {
+                                    return Err(AttemptFailure::Fatal(SegmentErr::Failed(
+                                        "server returned 206 with a malformed Content-Range total"
+                                            .to_string(),
+                                    )));
+                                }
+                            };
+                            if let (Some(expected), Some(actual)) = (expected_total, actual_total)
+                                && actual != expected
                             {
                                 return Err(AttemptFailure::Fatal(SegmentErr::Failed(format!(
                                     "server total changed while resuming: expected {expected}, got {actual}"
@@ -617,8 +682,16 @@ impl DownloadEngine {
                                         consecutive_failures = 0;
 
                                         let _ = throttle
-                                            .acquire_unless(chunk.len(), stop_requested(&mut seg_cancel))
+                                            .acquire_unless(
+                                                chunk.len(),
+                                                stop_or_sibling_restart(
+                                                    &mut seg_cancel,
+                                                    &mut seg_restart,
+                                                ),
+                                            )
                                             .await;
+                                        // A user stop always wins over a sibling restart: flush the
+                                        // buffered bytes so a pause keeps every received byte.
                                         match *seg_cancel.borrow() {
                                             StopReason::Pause => {
                                                 flush_segment_buf(&file, &seg, &mut write_buf, &total_live)
@@ -629,6 +702,11 @@ impl DownloadEngine {
                                                 return Err(AttemptFailure::Fatal(SegmentErr::Removed));
                                             }
                                             StopReason::Running => {}
+                                        }
+                                        if *seg_restart.borrow() {
+                                            return Err(AttemptFailure::Fatal(
+                                                SegmentErr::SiblingRestarted,
+                                            ));
                                         }
 
                                         let remaining_in_seg =
@@ -805,6 +883,19 @@ impl DownloadEngine {
         cancel_rx: &watch::Receiver<StopReason>,
         live_bytes: &Arc<AtomicU64>,
     ) -> Result<(), TaskAbort> {
+        // LeanGet requests identity bytes and disables automatic decompression so resumed
+        // offsets stay valid. A non-conforming server that encodes anyway must not have its
+        // encoded payload published under the requested filename.
+        if let Some(encoding) = resp
+            .headers()
+            .get(CONTENT_ENCODING)
+            .and_then(|value| value.to_str().ok())
+            && !encoding.trim().eq_ignore_ascii_case("identity")
+        {
+            return Err(TaskAbort::Failed(format!(
+                "server sent Content-Encoding '{encoding}' for an identity request; refusing to save encoded bytes"
+            )));
+        }
         if let Some(len) = resp.content_length() {
             item.total_bytes = Some(len);
             item.supports_ranges = false;
@@ -1410,6 +1501,109 @@ mod tests {
             map_segment_err(SegmentErr::Paused, StopReason::Running),
             TaskAbort::Paused
         ));
+        // A sibling restart is only a symptom of another segment's error. When the user paused or
+        // removed at the same time, the user action must win instead of becoming a hard failure.
+        assert!(matches!(
+            map_segment_err(SegmentErr::SiblingRestarted, StopReason::Pause),
+            TaskAbort::Paused
+        ));
+        assert!(matches!(
+            map_segment_err(SegmentErr::SiblingRestarted, StopReason::CancelRemove),
+            TaskAbort::Removed
+        ));
+        assert!(matches!(
+            map_segment_err(SegmentErr::SiblingRestarted, StopReason::Running),
+            TaskAbort::Failed(_)
+        ));
+    }
+
+    // A failing session must not wait for a rate-limited sibling's full throttle sleep before the
+    // download can report the failure.
+    #[tokio::test]
+    async fn sibling_failure_interrupts_a_throttled_peer() {
+        let dir = fresh_dir("e_throttle_restart");
+        let total = 100_000usize;
+        let handler: Handler = Arc::new(move |req: &ParsedReq| {
+            if req.method.eq_ignore_ascii_case("HEAD") {
+                return vec![Step::Write(head_ok(total, "Accept-Ranges: bytes\r\n"))];
+            }
+            let (s, e) = req.range().unwrap_or((0, total - 1));
+            if s == 0 {
+                // Fail just after the peer has read its first chunk and entered the throttle.
+                return vec![
+                    Step::Sleep(Duration::from_millis(150)),
+                    Step::Write(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            .to_vec(),
+                    ),
+                ];
+            }
+            // Healthy range: hand over one chunk immediately, then stall while throttled.
+            vec![
+                Step::Write(partial_head(s, e, total, "")),
+                Step::Write(vec![0x5Au8; 8 * 1024]),
+                Step::Hang,
+            ]
+        });
+        let (url, _log, server) = spawn_script_server(handler).await;
+        let engine = engine_for(&dir, |cfg| {
+            cfg.segments_per_download = 2;
+            // ~16 s to acquire one 8 KiB chunk at 500 B/s without the restart wake-up.
+            cfg.global_speed_limit_bps = 500;
+        });
+        let mut rx = engine.subscribe();
+        let id = add_url(&engine, &url);
+
+        let started = Instant::now();
+        let failed = wait_within(&mut rx, id, is_final, 3).await;
+        assert!(
+            failed.is_some_and(|item| is_failed(&item.status)),
+            "download did not fail within 3 s (took {:?}); a throttled sibling kept it alive",
+            started.elapsed()
+        );
+
+        server.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // A server may answer a range request with a body that runs past the requested end (some
+    // ignore the end offset). The worker must keep the extra bytes out of neighbouring segments.
+    #[tokio::test]
+    async fn overlong_206_body_is_capped_to_the_requested_range() {
+        let dir = fresh_dir("long_206");
+        let payload = payload(1024 * 1024);
+        let body_for_handler = payload.clone();
+        let total = body_for_handler.len();
+        let handler: Handler = Arc::new(move |req: &ParsedReq| {
+            if req.method.eq_ignore_ascii_case("HEAD") {
+                return vec![Step::Write(head_ok(total, "Accept-Ranges: bytes\r\n"))];
+            }
+            let (s, _e) = req.range().unwrap_or((0, total - 1));
+            // Content-Range and body both extend to EOF, not just to the requested end.
+            vec![
+                Step::Write(partial_head(s, total - 1, total, "")),
+                Step::Write(body_for_handler[s..].to_vec()),
+            ]
+        });
+        let (url, _log, server) = spawn_script_server(handler).await;
+        let engine = engine_for(&dir, |cfg| cfg.segments_per_download = 4);
+        let mut rx = engine.subscribe();
+        let id = add_url(&engine, &url);
+
+        let done = wait_within(&mut rx, id, is_final, 20)
+            .await
+            .expect("long-body 206 download must finish");
+        assert!(matches!(done.status, DownloadStatus::Completed), "{:?}", done.status);
+        assert_eq!(
+            fs::read(&done.target_path).expect("read target"),
+            payload,
+            "an overlong 206 body must not splice bytes past the segment boundary"
+        );
+        assert!(!done.part_path.exists());
+        assert!(!done.meta_path.exists());
+
+        server.abort();
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -339,7 +339,9 @@ impl DownloadEngine {
             let request = self
                 .build_get_request_url(&probe.final_url, item)
                 .header(ACCEPT_ENCODING, "identity");
-            let resp = self.send_with_cancel(request, cancel_rx).await?;
+            let resp = self
+                .send_with_cancel_redirectless(request, cancel_rx)
+                .await?;
             if !resp.status().is_success() {
                 return Err(TaskAbort::Failed(format!("HTTP {}", resp.status())));
             }

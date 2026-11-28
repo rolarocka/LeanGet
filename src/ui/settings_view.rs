@@ -95,6 +95,7 @@ impl SettingsView {
         cx: &mut Context<Self>,
     ) -> Self {
         let cfg = shared.config_snapshot();
+        let startup_proxy_error = shared.engine.proxy_config_error();
         let initial_ext_id = cfg.extension_id.clone();
         let ext_id_input = cx.new(|cx| {
             let mut input = TextInput::new(cx, "32-char Chromium Extension ID (a-p)", theme);
@@ -191,7 +192,7 @@ impl SettingsView {
             schedule_start_input,
             schedule_end_input,
             appearance_hex_error: None,
-            proxy_error: None,
+            proxy_error: startup_proxy_error,
             rule_error: None,
             schedule_error: None,
             bridge_feedback: None,

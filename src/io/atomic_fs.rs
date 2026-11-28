@@ -125,6 +125,16 @@ fn sweep_stale_tmp_files(path: &Path, file_name: &str) {
 
 /// Atomically writes `bytes` to `path` by flushing a unique sibling `.tmp` file and renaming it.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), FsError> {
+    write_atomic_with(path, bytes, |_| Ok(()))
+}
+
+/// Like [`write_atomic`], but calls `before_rename` on the fully written temp file before it
+/// replaces `path`. Remote-ZIP extraction uses this to attach Mark-of-the-Web to the temp file,
+/// so a crash between the rename and a later marking step cannot leave an unmarked file.
+pub fn write_atomic_with<F>(path: &Path, bytes: &[u8], before_rename: F) -> Result<(), FsError>
+where
+    F: FnOnce(&Path) -> Result<(), FsError>,
+{
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -160,7 +170,7 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), FsError> {
             path: tmp_path.clone(),
             source,
         })?;
-        Ok(())
+        before_rename(&tmp_path)
     })();
 
     if let Err(err) = write_result {
@@ -213,6 +223,57 @@ mod tests {
 
         write_atomic(&target, b"second = 2\n").expect("second write");
         assert_eq!(fs::read(&target).expect("read second"), b"second = 2\n");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_atomic_with_runs_the_hook_on_the_temp_file_before_the_rename() {
+        let dir = std::env::temp_dir().join(format!("leanget_atomic_hook_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let target = dir.join("entry.bin");
+        let mut hook_saw_target = true;
+        let mut tmp_was_written = false;
+
+        write_atomic_with(&target, b"payload", |tmp| {
+            hook_saw_target = target.exists();
+            tmp_was_written = fs::read(tmp).is_ok_and(|bytes| bytes == b"payload")
+                && tmp
+                    .file_name()
+                    .is_some_and(|name| name.to_string_lossy().contains(".tmp."));
+            Ok(())
+        })
+        .expect("write");
+
+        assert!(!hook_saw_target, "the target must not exist before the rename");
+        assert!(tmp_was_written, "the hook must see the fully written temp file");
+        assert_eq!(fs::read(&target).expect("read"), b"payload");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_atomic_with_removes_the_temp_file_when_the_hook_fails() {
+        let dir = std::env::temp_dir().join(format!("leanget_atomic_hookfail_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let target = dir.join("entry.bin");
+        let mut tmp_path = None;
+
+        let err = write_atomic_with(&target, b"payload", |tmp| {
+            tmp_path = Some(tmp.to_path_buf());
+            Err(FsError::Io {
+                path: tmp.to_path_buf(),
+                source: std::io::Error::other("marker failed"),
+            })
+        })
+        .unwrap_err();
+
+        assert!(matches!(err, FsError::Io { .. }));
+        assert!(!target.exists(), "a failed hook must not publish the target");
+        assert!(
+            tmp_path.is_some_and(|path| !path.exists()),
+            "the temp file must be removed on failure"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

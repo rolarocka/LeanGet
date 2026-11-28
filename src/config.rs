@@ -3,6 +3,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use url::Url;
 
 use crate::core::model::{DownloadItem, DownloadStatus, PersistedStats};
 use crate::io::atomic_fs::{self, FsError};
@@ -348,6 +349,35 @@ impl Default for Config {
     }
 }
 
+/// Normalizes a proxy value for load. Bare `host:port` gains an `http://` scheme; an empty value
+/// means "no proxy". Anything that cannot be parsed is returned as `Err` so the caller keeps the
+/// original text and the engine blocks downloads instead of silently going direct.
+///
+/// Only HTTP CONNECT proxies are supported: reqwest is built without its `socks` feature, so a
+/// SOCKS URL would otherwise be accepted here and then fail on every transfer at connect time.
+pub(crate) fn normalize_proxy_url(raw: &str) -> Result<Option<String>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let candidate = if trimmed.contains("://") {
+        trimmed.to_string()
+    } else {
+        format!("http://{trimmed}")
+    };
+    let parsed = Url::parse(&candidate).map_err(|e| format!("invalid proxy URL: {e}"))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(format!(
+            "unsupported proxy scheme '{}' (use http://host:port)",
+            parsed.scheme()
+        ));
+    }
+    if parsed.host_str().is_none() {
+        return Err("proxy URL has no host".to_string());
+    }
+    Ok(Some(candidate))
+}
+
 impl Config {
     pub fn normalize(&mut self) {
         if self.extension_id.trim().is_empty() {
@@ -357,12 +387,15 @@ impl Config {
         self.segments_per_download = self.segments_per_download.clamp(1, 8);
         self.mini_opacity_pct = self.mini_opacity_pct.clamp(35, 100);
         self.main_window_size = self.main_window_size.map(MainWindowSize::clamped);
-        self.proxy_url = self
-            .proxy_url
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
+        self.proxy_url = match self.proxy_url.as_deref() {
+            None => None,
+            Some(raw) => match normalize_proxy_url(raw) {
+                Ok(value) => value,
+                // Keep the invalid text so the app opens with a visible error and downloads stay
+                // blocked instead of silently connecting directly.
+                Err(_) => Some(raw.trim().to_string()),
+            },
+        };
         self.custom_accent_hex = self
             .custom_accent_hex
             .as_deref()
@@ -1053,5 +1086,39 @@ mod tests {
         ] {
             assert!(normalize_site_domain(raw).is_err(), "{raw} must be rejected");
         }
+    }
+
+    #[test]
+    fn proxy_url_is_normalized_on_load_and_invalid_values_are_kept() {
+        assert_eq!(
+            normalize_proxy_url(" 127.0.0.1:8080 ").expect("normalizable"),
+            Some("http://127.0.0.1:8080".to_string())
+        );
+        assert_eq!(
+            normalize_proxy_url("https://proxy.example:443").expect("scheme kept"),
+            Some("https://proxy.example:443".to_string())
+        );
+        assert_eq!(normalize_proxy_url("   ").expect("empty"), None);
+        assert!(normalize_proxy_url("http://").is_err());
+        assert!(normalize_proxy_url(":::").is_err());
+        // The reqwest build has no `socks` feature, so a SOCKS URL must be rejected instead of
+        // being accepted and then failing on every transfer.
+        assert!(normalize_proxy_url("socks5://127.0.0.1:1080").is_err());
+        assert!(normalize_proxy_url("socks5h://proxy.example:1080").is_err());
+
+        let mut cfg = Config {
+            proxy_url: Some(" 127.0.0.1:8080 ".to_string()),
+            ..Config::default()
+        };
+        cfg.normalize();
+        assert_eq!(cfg.proxy_url.as_deref(), Some("http://127.0.0.1:8080"));
+
+        // An invalid value is preserved verbatim so it stays visible and keeps blocking downloads.
+        let mut cfg = Config {
+            proxy_url: Some("http://".to_string()),
+            ..Config::default()
+        };
+        cfg.normalize();
+        assert_eq!(cfg.proxy_url.as_deref(), Some("http://"));
     }
 }

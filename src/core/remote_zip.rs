@@ -10,7 +10,8 @@ use tokio::sync::watch;
 use crate::core::archive::safe_archive_target;
 pub use crate::core::archive::ZoneMark;
 use crate::core::filename::deduplicate_path;
-use crate::io::atomic_fs::write_atomic;
+use crate::core::http::send_with_origin_guarded_redirects;
+use crate::io::atomic_fs::write_atomic_with;
 
 /// Maximum tail window fetched to locate EOCD + optional ZIP64 locator/EOCD.
 const TAIL_FETCH_BYTES: u64 = 64 * 1024 + 98;
@@ -25,6 +26,9 @@ const ZIP_BODY_TIMEOUT: Duration = Duration::from_secs(30);
 /// Upper bound for one selectively extracted entry (compressed or uncompressed). Larger files
 /// should be downloaded as a whole archive instead of being buffered in memory.
 pub const MAX_SELECTIVE_ENTRY_BYTES: u64 = 512 * 1024 * 1024;
+/// Total uncompressed bytes one selective extraction may write across all selected entries,
+/// matching the automatic extractor's 16 GiB cap so "select all" cannot fill the disk.
+pub const MAX_SELECTIVE_TOTAL_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 const CD_HEADER_SIG: &[u8; 4] = b"PK\x01\x02";
 const CD_FIXED_LEN: usize = 46;
 const LOCAL_HEADER_SIG: &[u8; 4] = b"PK\x03\x04";
@@ -94,6 +98,8 @@ pub enum RemoteZipError {
     MalformedLocalHeader(String),
     #[error("ZIP entry '{0}' is too large for selective extraction ({1} bytes)")]
     EntryTooLarge(String, u64),
+    #[error("selected ZIP entries exceed the extraction budget of {0} bytes")]
+    ExtractionBudgetExceeded(u64),
     #[error("ZIP entry '{0}' has an unsafe target path")]
     UnsafeEntryPath(String),
     #[error("ZIP entry '{0}' size mismatch (expected {1}, got {2})")]
@@ -102,6 +108,24 @@ pub enum RemoteZipError {
     Write(PathBuf, String),
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
+}
+
+/// Reads a little-endian `u16` at `at`, or `None` when the slice is truncated.
+fn read_u16_le(bytes: &[u8], at: usize) -> Option<u16> {
+    let end = at.checked_add(2)?;
+    Some(u16::from_le_bytes(bytes.get(at..end)?.try_into().ok()?))
+}
+
+/// Reads a little-endian `u32` at `at`, or `None` when the slice is truncated.
+fn read_u32_le(bytes: &[u8], at: usize) -> Option<u32> {
+    let end = at.checked_add(4)?;
+    Some(u32::from_le_bytes(bytes.get(at..end)?.try_into().ok()?))
+}
+
+/// Reads a little-endian `u64` at `at`, or `None` when the slice is truncated.
+fn read_u64_le(bytes: &[u8], at: usize) -> Option<u64> {
+    let end = at.checked_add(8)?;
+    Some(u64::from_le_bytes(bytes.get(at..end)?.try_into().ok()?))
 }
 
 /// Parses `(central_dir_offset, central_dir_size)` from the tail slice of a ZIP archive.
@@ -117,32 +141,23 @@ pub fn parse_central_dir_bounds(
         return Err(RemoteZipError::EocdNotFound);
     }
 
-    let cd_size_32 = u32::from_le_bytes(tail[eocd_pos + 12..eocd_pos + 16].try_into().unwrap());
-    let cd_offset_32 = u32::from_le_bytes(tail[eocd_pos + 16..eocd_pos + 20].try_into().unwrap());
+    let cd_size_32 = read_u32_le(tail, eocd_pos + 12).ok_or(RemoteZipError::EocdNotFound)?;
+    let cd_offset_32 = read_u32_le(tail, eocd_pos + 16).ok_or(RemoteZipError::EocdNotFound)?;
 
     // Check for ZIP64 EOCD Locator immediately preceding EOCD.
     if eocd_pos >= 20 && &tail[eocd_pos - 20..eocd_pos - 16] == b"PK\x06\x07" {
         let locator_pos = eocd_pos - 20;
-        let zip64_eocd_abs = u64::from_le_bytes(
-            tail[locator_pos + 8..locator_pos + 16]
-                .try_into()
-                .unwrap(),
-        );
+        let zip64_eocd_abs = read_u64_le(tail, locator_pos + 8)
+            .ok_or(RemoteZipError::MalformedCentralDirectory)?;
         if let Some(rel) = zip64_eocd_abs.checked_sub(tail_offset)
             && let Some(rel_usize) = usize::try_from(rel).ok()
             && rel_usize + 56 <= tail.len()
             && &tail[rel_usize..rel_usize + 4] == b"PK\x06\x06"
         {
-            let cd_size_64 = u64::from_le_bytes(
-                tail[rel_usize + 40..rel_usize + 48]
-                    .try_into()
-                    .unwrap(),
-            );
-            let cd_offset_64 = u64::from_le_bytes(
-                tail[rel_usize + 48..rel_usize + 56]
-                    .try_into()
-                    .unwrap(),
-            );
+            let cd_size_64 = read_u64_le(tail, rel_usize + 40)
+                .ok_or(RemoteZipError::MalformedCentralDirectory)?;
+            let cd_offset_64 = read_u64_le(tail, rel_usize + 48)
+                .ok_or(RemoteZipError::MalformedCentralDirectory)?;
             if cd_size_64 > MAX_CENTRAL_DIR_BYTES {
                 return Err(RemoteZipError::CentralDirectoryTooLarge(cd_size_64));
             }
@@ -179,17 +194,25 @@ fn parse_entries_from_central_dir_with_limit(
             return Err(RemoteZipError::MalformedCentralDirectory);
         }
 
-        let flags = u16::from_le_bytes(cd_bytes[pos + 8..pos + 10].try_into().unwrap());
-        let method = u16::from_le_bytes(cd_bytes[pos + 10..pos + 12].try_into().unwrap());
-        let compressed_32 = u32::from_le_bytes(cd_bytes[pos + 20..pos + 24].try_into().unwrap());
-        let uncompressed_32 = u32::from_le_bytes(cd_bytes[pos + 24..pos + 28].try_into().unwrap());
-        let name_len = u16::from_le_bytes(cd_bytes[pos + 28..pos + 30].try_into().unwrap()) as usize;
-        let extra_len =
-            u16::from_le_bytes(cd_bytes[pos + 30..pos + 32].try_into().unwrap()) as usize;
-        let comment_len =
-            u16::from_le_bytes(cd_bytes[pos + 32..pos + 34].try_into().unwrap()) as usize;
-        let local_offset_32 =
-            u32::from_le_bytes(cd_bytes[pos + 42..pos + 46].try_into().unwrap());
+        let flags = read_u16_le(cd_bytes, pos + 8)
+            .ok_or(RemoteZipError::MalformedCentralDirectory)?;
+        let method = read_u16_le(cd_bytes, pos + 10)
+            .ok_or(RemoteZipError::MalformedCentralDirectory)?;
+        let compressed_32 = read_u32_le(cd_bytes, pos + 20)
+            .ok_or(RemoteZipError::MalformedCentralDirectory)?;
+        let uncompressed_32 = read_u32_le(cd_bytes, pos + 24)
+            .ok_or(RemoteZipError::MalformedCentralDirectory)?;
+        let name_len = usize::from(
+            read_u16_le(cd_bytes, pos + 28).ok_or(RemoteZipError::MalformedCentralDirectory)?,
+        );
+        let extra_len = usize::from(
+            read_u16_le(cd_bytes, pos + 30).ok_or(RemoteZipError::MalformedCentralDirectory)?,
+        );
+        let comment_len = usize::from(
+            read_u16_le(cd_bytes, pos + 32).ok_or(RemoteZipError::MalformedCentralDirectory)?,
+        );
+        let local_offset_32 = read_u32_le(cd_bytes, pos + 42)
+            .ok_or(RemoteZipError::MalformedCentralDirectory)?;
 
         let name_start = pos + CD_FIXED_LEN;
         let extra_start = name_start + name_len;
@@ -204,7 +227,7 @@ fn parse_entries_from_central_dir_with_limit(
             compressed_32,
             local_offset_32,
             &cd_bytes[extra_start..extra_start + extra_len],
-        );
+        )?;
         let is_dir = name.ends_with('/');
 
         entries.push(RemoteZipEntry {
@@ -227,7 +250,7 @@ fn resolve_zip64_fields(
     compressed_32: u32,
     local_offset_32: u32,
     extra: &[u8],
-) -> (u64, u64, u64) {
+) -> Result<(u64, u64, u64), RemoteZipError> {
     let mut uncompressed = u64::from(uncompressed_32);
     let mut compressed = u64::from(compressed_32);
     let mut local_offset = u64::from(local_offset_32);
@@ -235,47 +258,59 @@ fn resolve_zip64_fields(
         && compressed_32 != u32::MAX
         && local_offset_32 != u32::MAX
     {
-        return (uncompressed, compressed, local_offset);
+        return Ok((uncompressed, compressed, local_offset));
     }
 
     let mut idx = 0usize;
+    let mut saw_zip64 = false;
     while idx + 4 <= extra.len() {
-        let tag = u16::from_le_bytes([extra[idx], extra[idx + 1]]);
-        let len = u16::from_le_bytes([extra[idx + 2], extra[idx + 3]]) as usize;
+        let tag = read_u16_le(extra, idx).ok_or(RemoteZipError::MalformedCentralDirectory)?;
+        let len = usize::from(
+            read_u16_le(extra, idx + 2).ok_or(RemoteZipError::MalformedCentralDirectory)?,
+        );
         idx += 4;
-        if idx + len > extra.len() {
+        let end = idx
+            .checked_add(len)
+            .ok_or(RemoteZipError::MalformedCentralDirectory)?;
+        if end > extra.len() {
             break;
         }
         if tag == 0x0001 {
+            saw_zip64 = true;
             let mut field_off = 0usize;
-            if uncompressed_32 == u32::MAX && field_off + 8 <= len {
-                uncompressed = u64::from_le_bytes(
-                    extra[idx + field_off..idx + field_off + 8]
-                        .try_into()
-                        .unwrap(),
-                );
+            if uncompressed_32 == u32::MAX {
+                if field_off + 8 > len {
+                    return Err(RemoteZipError::MalformedCentralDirectory);
+                }
+                uncompressed = read_u64_le(extra, idx + field_off)
+                    .ok_or(RemoteZipError::MalformedCentralDirectory)?;
                 field_off += 8;
             }
-            if compressed_32 == u32::MAX && field_off + 8 <= len {
-                compressed = u64::from_le_bytes(
-                    extra[idx + field_off..idx + field_off + 8]
-                        .try_into()
-                        .unwrap(),
-                );
+            if compressed_32 == u32::MAX {
+                if field_off + 8 > len {
+                    return Err(RemoteZipError::MalformedCentralDirectory);
+                }
+                compressed = read_u64_le(extra, idx + field_off)
+                    .ok_or(RemoteZipError::MalformedCentralDirectory)?;
                 field_off += 8;
             }
-            if local_offset_32 == u32::MAX && field_off + 8 <= len {
-                local_offset = u64::from_le_bytes(
-                    extra[idx + field_off..idx + field_off + 8]
-                        .try_into()
-                        .unwrap(),
-                );
+            if local_offset_32 == u32::MAX {
+                if field_off + 8 > len {
+                    return Err(RemoteZipError::MalformedCentralDirectory);
+                }
+                local_offset = read_u64_le(extra, idx + field_off)
+                    .ok_or(RemoteZipError::MalformedCentralDirectory)?;
             }
             break;
         }
-        idx += len;
+        idx = end;
     }
-    (uncompressed, compressed, local_offset)
+    if !saw_zip64 {
+        // A 0xFFFFFFFF field is only a sentinel when the ZIP64 extra field supplies the real
+        // value. Without it the size/offset is unknown, not a literal 4 GiB.
+        return Err(RemoteZipError::MalformedCentralDirectory);
+    }
+    Ok((uncompressed, compressed, local_offset))
 }
 
 fn parse_content_range_bounds(header: &str) -> Option<(u64, u64, u64)> {
@@ -320,7 +355,12 @@ async fn send_range_request(
         .header(RANGE, range)
         .header(ACCEPT_ENCODING, "identity");
     with_cancel(cancel, async {
-        match tokio::time::timeout(header_timeout, req.send()).await {
+        match tokio::time::timeout(
+            header_timeout,
+            send_with_origin_guarded_redirects(client, req),
+        )
+        .await
+        {
             Ok(Ok(response)) => Ok(response),
             Ok(Err(err)) => Err(err.into()),
             Err(_) => Err(RemoteZipError::Timeout("HTTP response headers")),
@@ -454,8 +494,16 @@ pub fn local_payload_offset(
             entry_name.to_string(),
         ));
     }
-    let name_len = u16::from_le_bytes(local_header[26..28].try_into().unwrap()) as u64;
-    let extra_len = u16::from_le_bytes(local_header[28..30].try_into().unwrap()) as u64;
+    let name_len = u64::from(
+        read_u16_le(local_header, 26).ok_or_else(|| {
+            RemoteZipError::MalformedLocalHeader(entry_name.to_string())
+        })?,
+    );
+    let extra_len = u64::from(
+        read_u16_le(local_header, 28).ok_or_else(|| {
+            RemoteZipError::MalformedLocalHeader(entry_name.to_string())
+        })?,
+    );
     Ok(LOCAL_HEADER_LEN as u64 + name_len + extra_len)
 }
 
@@ -614,12 +662,30 @@ pub async fn extract_entry(
         }
         _ => target,
     };
-    write_atomic(&target, &data)
-        .map_err(|err| RemoteZipError::Write(target.clone(), err.to_string()))?;
-    if let Some(zone) = zone {
-        zone.apply(&target);
-    }
+    write_atomic_with(&target, &data, |tmp| {
+        // Mark the temp file before the rename, so a crash cannot publish an unmarked file.
+        if let Some(zone) = zone {
+            zone.apply(tmp);
+        }
+        Ok(())
+    })
+    .map_err(|err| RemoteZipError::Write(target.clone(), err.to_string()))?;
     Ok(target)
+}
+
+/// Enforces the total uncompressed-size budget across all selected entries.
+fn check_extraction_budget(
+    entries: &[RemoteZipEntry],
+    limit: u64,
+) -> Result<(), RemoteZipError> {
+    let mut total = 0u64;
+    for entry in entries.iter().filter(|entry| !entry.is_dir) {
+        total = total
+            .checked_add(entry.uncompressed_size)
+            .filter(|sum| *sum <= limit)
+            .ok_or(RemoteZipError::ExtractionBudgetExceeded(limit))?;
+    }
+    Ok(())
 }
 
 /// Extracts every selected (non-directory) entry and returns the written paths.
@@ -632,6 +698,7 @@ pub async fn extract_entries(
     zone: Option<&ZoneMark>,
     cancel: &watch::Receiver<()>,
 ) -> Result<Vec<PathBuf>, RemoteZipError> {
+    check_extraction_budget(entries, MAX_SELECTIVE_TOTAL_BYTES)?;
     let mut written = Vec::new();
     for entry in entries.iter().filter(|entry| !entry.is_dir) {
         written.push(
@@ -783,6 +850,72 @@ mod tests {
     fn rejects_missing_eocd() {
         let err = parse_central_dir_bounds(b"not a zip file", 0).unwrap_err();
         assert!(matches!(err, RemoteZipError::EocdNotFound));
+    }
+
+    #[test]
+    fn truncated_and_malformed_zip_metadata_is_rejected_without_panicking() {
+        // Signature present, but fewer than the 22 fixed EOCD bytes follow it.
+        let mut short_eocd = b"PK\x05\x06".to_vec();
+        short_eocd.extend_from_slice(&[0u8; 10]);
+        assert!(matches!(
+            parse_central_dir_bounds(&short_eocd, 0).unwrap_err(),
+            RemoteZipError::EocdNotFound
+        ));
+
+        // Central-directory signature with a truncated fixed header.
+        let mut short_cd = CD_HEADER_SIG.to_vec();
+        short_cd.extend_from_slice(&[0u8; 10]);
+        assert!(matches!(
+            parse_entries_from_central_dir(&short_cd).unwrap_err(),
+            RemoteZipError::MalformedCentralDirectory
+        ));
+
+        // A declared name length that runs past the central-directory buffer.
+        let mut overlong_name = vec![0u8; CD_FIXED_LEN];
+        overlong_name[0..4].copy_from_slice(CD_HEADER_SIG);
+        overlong_name[28..30].copy_from_slice(&10u16.to_le_bytes());
+        overlong_name.extend_from_slice(b"ab");
+        assert!(matches!(
+            parse_entries_from_central_dir(&overlong_name).unwrap_err(),
+            RemoteZipError::MalformedCentralDirectory
+        ));
+
+        // ZIP64 sentinel sizes with a too-short ZIP64 extra field.
+        let mut short_zip64 = vec![0u8; CD_FIXED_LEN];
+        short_zip64[0..4].copy_from_slice(CD_HEADER_SIG);
+        short_zip64[20..24].copy_from_slice(&1u32.to_le_bytes());
+        short_zip64[24..28].copy_from_slice(&u32::MAX.to_le_bytes());
+        short_zip64[30..32].copy_from_slice(&8u16.to_le_bytes());
+        short_zip64[42..46].copy_from_slice(&1u32.to_le_bytes());
+        short_zip64.extend_from_slice(&[0x01, 0x00, 0x04, 0x00, 0, 0, 0, 0]);
+        assert!(matches!(
+            parse_entries_from_central_dir(&short_zip64).unwrap_err(),
+            RemoteZipError::MalformedCentralDirectory
+        ));
+
+        // A ZIP64 sentinel without any ZIP64 extra field is malformed, not a literal 4 GiB.
+        let mut missing_zip64 = vec![0u8; CD_FIXED_LEN];
+        missing_zip64[0..4].copy_from_slice(CD_HEADER_SIG);
+        missing_zip64[24..28].copy_from_slice(&u32::MAX.to_le_bytes());
+        missing_zip64[30..32].copy_from_slice(&0u16.to_le_bytes());
+        assert!(matches!(
+            parse_entries_from_central_dir(&missing_zip64).unwrap_err(),
+            RemoteZipError::MalformedCentralDirectory
+        ));
+    }
+
+    #[test]
+    fn total_extraction_budget_is_enforced_across_selected_entries() {
+        let mut first = sample_entries(&build_sample_zip()).remove(2);
+        first.uncompressed_size = 100;
+        let mut second = first.clone();
+        second.uncompressed_size = 100;
+
+        assert!(matches!(
+            check_extraction_budget(&[first.clone(), second.clone()], 150).unwrap_err(),
+            RemoteZipError::ExtractionBudgetExceeded(150)
+        ));
+        assert!(check_extraction_budget(&[first, second], 200).is_ok());
     }
 
     #[test]

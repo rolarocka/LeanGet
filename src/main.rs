@@ -19,8 +19,9 @@ use leanget::core::engine::{DownloadEngine, build_engine_runtime};
 use leanget::core::filename::resolve_filename;
 use leanget::core::model::{AddDownloadRequest, DownloadId, DownloadStatus};
 use leanget::io::ipc::{
-    HandlerSlot, IpcCommand, IpcError, IpcResponse, IpcServer, generate_pipe_name,
-    published_pipe_name, send_ipc_command, try_claim_pipe_name, unpublish_pipe_name,
+    HandlerSlot, IpcCommand, IpcError, IpcResponse, IpcServer, discard_stale_discovery_file,
+    generate_pipe_name, published_pipe_name, send_ipc_command, try_claim_pipe_name,
+    unpublish_pipe_name,
 };
 use leanget::io::persist::ConfigPersister;
 use leanget::io::win32_shell;
@@ -153,6 +154,10 @@ fn claim_single_instance(cli: &CliArgs) -> InstanceRole {
                     unpublish_pipe_name(&existing);
                 }
             }
+        } else if discard_stale_discovery_file() {
+            // A crash between `create_new` and the first write leaves an empty discovery file;
+            // retry once so it cannot block every later start.
+            continue;
         }
 
         let pipe_name = generate_pipe_name();
@@ -450,6 +455,10 @@ fn main() -> ExitCode {
 
             loop {
                 let snap = rx.borrow().clone();
+                // Downloads are never re-added under the same id, so forgetting ids that left
+                // the list keeps this set bounded across a long session.
+                let live_ids: HashSet<DownloadId> = snap.items.iter().map(|i| i.id).collect();
+                seen_completed.retain(|id| live_ids.contains(id));
                 let inhibit = snap.active_count > 0;
                 let focus_mode = snap.speed_limit_bps == 2 * 1024 * 1024;
                 if let Some(ref t) = tray_monitor
