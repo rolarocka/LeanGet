@@ -12,8 +12,8 @@ use gpui::{
 use tokio::sync::watch;
 
 use leanget::config::{
-    AfterCompletionAction, BrowserDownloadBehavior, Config, LastVisibleMode, PersistedState,
-    config_path, state_path,
+    AfterCompletionAction, BrowserDownloadBehavior, Config, LastVisibleMode, MainWindowSize,
+    PersistedState, config_path, state_path,
 };
 use leanget::core::engine::{DownloadEngine, build_engine_runtime};
 use leanget::core::filename::resolve_filename;
@@ -539,7 +539,12 @@ fn main() -> ExitCode {
                     bind_text_input_keys(cx);
                     bind_main_keys(cx);
 
-                    let bounds = Bounds::centered(None, size(px(760.0), px(520.0)), cx);
+                    let saved = shared_ui.config_snapshot().main_window_size;
+                    let (win_w, win_h) = saved.map_or(
+                        (MainWindowSize::DEFAULT_WIDTH, MainWindowSize::DEFAULT_HEIGHT),
+                        |s| (s.width, s.height),
+                    );
+                    let bounds = Bounds::centered(None, size(px(win_w as f32), px(win_h as f32)), cx);
                     let options = WindowOptions {
                         window_bounds: Some(WindowBounds::Windowed(bounds)),
                         titlebar: Some(TitlebarOptions {

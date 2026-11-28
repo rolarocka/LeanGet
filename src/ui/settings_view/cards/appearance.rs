@@ -85,6 +85,9 @@ impl SettingsView {
                             ("Light", ThemeMode::Light),
                             ("Dark", ThemeMode::Dark),
                             ("OLED", ThemeMode::OledDark),
+                            ("Off-White", ThemeMode::OffWhite),
+                            ("Carbon", ThemeMode::Carbon),
+                            ("Charcoal", ThemeMode::Charcoal),
                         ]
                         .into_iter()
                         .map(|(label, mode)| {

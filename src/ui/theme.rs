@@ -239,14 +239,19 @@ impl ThemeTokens {
         custom_accent_hex: Option<&str>,
         custom_bg_hex: Option<&str>,
     ) -> Self {
-        let custom_bg = custom_bg_hex.and_then(parse_hex_rgb);
+        // A user-entered background wins over a preset's own base colour.
+        let custom_bg = custom_bg_hex
+            .and_then(parse_hex_rgb)
+            .or_else(|| mode.preset_bg());
         let palette = if let Some(bg_hex) = custom_bg {
             if hex_luminance(bg_hex) < 0.18 { Palette::Graphite } else { Palette::Light }
         } else {
             match mode {
                 ThemeMode::System if detect_system_dark_mode() => Palette::Graphite,
-                ThemeMode::System | ThemeMode::Light => Palette::Light,
-                ThemeMode::Dark => Palette::Graphite,
+                // Presets always carry a base colour (handled above); these arms only keep the
+                // match exhaustive.
+                ThemeMode::System | ThemeMode::Light | ThemeMode::OffWhite => Palette::Light,
+                ThemeMode::Dark | ThemeMode::Carbon | ThemeMode::Charcoal => Palette::Graphite,
                 ThemeMode::OledDark => Palette::Oled,
             }
         };
@@ -626,6 +631,39 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn preset_themes_use_their_base_color_and_stay_readable() {
+        let cases = [
+            (ThemeMode::OffWhite, 0xF2F0EF_u32, false),
+            (ThemeMode::Carbon, 0x151515, true),
+            (ThemeMode::Charcoal, 0x202020, true),
+        ];
+        for (mode, base, dark) in cases {
+            for contrast in [ContrastMode::Default, ContrastMode::Strong] {
+                let t = ThemeTokens::resolve(mode, AccentColor::Sky, contrast);
+                assert_eq!(t.is_dark, dark, "{mode:?} brightness");
+                assert_eq!(t.bg, rgb(base).into(), "{mode:?} background");
+                assert!(ratio(t.text_primary, t.surface_alt) >= 4.5, "{mode:?} primary text");
+                assert!(ratio(t.text_muted, t.surface_alt) >= 4.5, "{mode:?} muted text");
+                assert!(ratio(t.progress_track, t.surface) >= 1.18, "{mode:?} track");
+                assert!(ratio(t.control_border, t.surface_alt) >= 2.0, "{mode:?} border");
+            }
+        }
+    }
+
+    #[test]
+    fn explicit_custom_background_overrides_a_preset_theme() {
+        let t = ThemeTokens::resolve_with_custom(
+            ThemeMode::OffWhite,
+            AccentColor::Sky,
+            ContrastMode::Default,
+            None,
+            Some("#101820"),
+        );
+        assert!(t.is_dark);
+        assert_eq!(t.bg, rgb(0x101820).into());
     }
 
     #[test]

@@ -24,6 +24,25 @@ pub enum ThemeMode {
     /// Graphite dark: tonal surfaces instead of pure black.
     Dark,
     OledDark,
+    /// Warm light theme on `#F2F0EF`.
+    OffWhite,
+    /// Neutral dark theme on `#151515`.
+    Carbon,
+    /// Neutral dark theme on `#202020`.
+    Charcoal,
+}
+
+impl ThemeMode {
+    /// Base background (`0xRRGGBB`) of the presets that are defined by a single colour. Surfaces,
+    /// text and borders are derived from it exactly like a custom background.
+    pub fn preset_bg(self) -> Option<u32> {
+        match self {
+            Self::OffWhite => Some(0xF2F0EF),
+            Self::Carbon => Some(0x151515),
+            Self::Charcoal => Some(0x202020),
+            Self::System | Self::Light | Self::Dark | Self::OledDark => None,
+        }
+    }
 }
 
 /// Accent colour family used for primary actions, links and selection.
@@ -167,6 +186,30 @@ pub struct MiniWindowPos {
     pub height: Option<u32>,
 }
 
+/// Last user-chosen size of the main window, in logical (DPI-independent) pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MainWindowSize {
+    pub width: u32,
+    pub height: u32,
+}
+
+impl MainWindowSize {
+    pub const DEFAULT_WIDTH: u32 = 760;
+    pub const DEFAULT_HEIGHT: u32 = 520;
+    const MIN_WIDTH: u32 = 480;
+    const MIN_HEIGHT: u32 = 320;
+    const MAX_WIDTH: u32 = 7680;
+    const MAX_HEIGHT: u32 = 4320;
+
+    /// Keeps a stored size inside a range that can never produce an unusable window.
+    pub fn clamped(self) -> Self {
+        Self {
+            width: self.width.clamp(Self::MIN_WIDTH, Self::MAX_WIDTH),
+            height: self.height.clamp(Self::MIN_HEIGHT, Self::MAX_HEIGHT),
+        }
+    }
+}
+
 /// Parses `#RRGGBB` or `RRGGBB` into a 24-bit `0xRRGGBB` value.
 pub fn parse_hex_rgb(raw: &str) -> Option<u32> {
     let s = raw.trim().strip_prefix('#').unwrap_or(raw.trim());
@@ -192,6 +235,8 @@ pub struct Config {
     pub close_behavior: CloseBehavior,
     pub extension_id: String,
     pub mini_window_pos: Option<MiniWindowPos>,
+    /// Size of the main window when it was last resized; restored on the next start.
+    pub main_window_size: Option<MainWindowSize>,
     pub last_visible_mode: LastVisibleMode,
     pub start_with_windows: bool,
     pub start_minimized_to_tray: bool,
@@ -248,6 +293,7 @@ impl Default for Config {
             close_behavior: CloseBehavior::MinimizeToTray,
             extension_id: crate::io::native_host_reg::DEFAULT_EXTENSION_ID.to_string(),
             mini_window_pos: None,
+            main_window_size: None,
             last_visible_mode: LastVisibleMode::Full,
             start_with_windows: false,
             start_minimized_to_tray: false,
@@ -286,6 +332,7 @@ impl Config {
         self.max_concurrent_downloads = self.max_concurrent_downloads.clamp(1, 6);
         self.segments_per_download = self.segments_per_download.clamp(1, 8);
         self.mini_opacity_pct = self.mini_opacity_pct.clamp(35, 100);
+        self.main_window_size = self.main_window_size.map(MainWindowSize::clamped);
         self.proxy_url = self
             .proxy_url
             .as_deref()
@@ -589,6 +636,33 @@ mod tests {
                 height: None,
             })
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn main_window_size_round_trips_and_is_clamped() {
+        let dir = std::env::temp_dir().join(format!("leanget_winsize_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("config.toml");
+
+        let cfg = Config {
+            download_dir: dir.clone(),
+            main_window_size: Some(MainWindowSize { width: 1100, height: 700 }),
+            ..Config::default()
+        };
+        cfg.save_to(&path).expect("save config");
+        let loaded = Config::load_from(&path);
+        assert_eq!(loaded.main_window_size, Some(MainWindowSize { width: 1100, height: 700 }));
+
+        let absurd = Config {
+            download_dir: dir.clone(),
+            main_window_size: Some(MainWindowSize { width: 10, height: 99_999 }),
+            ..Config::default()
+        };
+        absurd.save_to(&path).expect("save config");
+        let loaded = Config::load_from(&path);
+        assert_eq!(loaded.main_window_size, Some(MainWindowSize { width: 480, height: 4320 }));
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -8,7 +8,7 @@ use gpui::{
     ScrollHandle, SharedString, Window, actions, div, prelude::*, px, uniform_list,
 };
 
-use crate::config::{AfterCompletionAction, CloseBehavior};
+use crate::config::{AfterCompletionAction, CloseBehavior, MainWindowSize};
 use crate::core::filename::sanitize_windows_filename;
 use crate::core::hash::{compute_sha256_hex, extract_sha256_from_text};
 use crate::core::model::{
@@ -246,6 +246,8 @@ pub struct MainView {
     /// Row whose delete button is armed ("Confirm delete") and the arming generation.
     armed_delete: Option<(DownloadId, bool)>,
     armed_epoch: u64,
+    /// Bumped on every window resize; only the last resize of a drag is persisted.
+    size_save_epoch: u64,
     duplicate_prompt: Option<(DownloadItem, String)>,
     seen_completed: HashSet<DownloadId>,
     power_countdown: Option<(AfterCompletionAction, u8)>,
@@ -378,6 +380,9 @@ impl MainView {
         let settings_view = cx.new(|cx| SettingsView::new(Arc::clone(&shared), theme, cx));
         // P2 #4: Re-render MainView whenever SettingsView calls `cx.notify()` (even while idle).
         cx.observe(&settings_view, |_, _, cx| cx.notify()).detach();
+
+        cx.observe_window_bounds(window, |this, window, cx| this.remember_window_size(window, cx))
+            .detach();
 
         let shared_close = Arc::clone(&shared);
         window.on_window_should_close(cx, move |_window, _cx| {
@@ -536,6 +541,7 @@ impl MainView {
             speed_input_error: None,
             armed_delete: None,
             armed_epoch: 0,
+            size_save_epoch: 0,
             duplicate_prompt: None,
             seen_completed,
             power_countdown: None,
@@ -1038,6 +1044,40 @@ impl MainView {
                 .update(cx, |input, cx| input.set_text(String::new(), cx));
             cx.notify();
         }
+    }
+
+    /// Persists the restored (non-maximized) window size shortly after the user stops resizing.
+    fn remember_window_size(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if window.is_maximized()
+            || window.is_fullscreen()
+            || hwnd_from_window(window).is_some_and(is_window_minimized)
+        {
+            return;
+        }
+        let logical = window.window_bounds().get_bounds().size;
+        let (w, h) = (f32::from(logical.width).round(), f32::from(logical.height).round());
+        if !w.is_finite() || !h.is_finite() || w < 1.0 || h < 1.0 {
+            return;
+        }
+        let wanted = MainWindowSize { width: w as u32, height: h as u32 }.clamped();
+        if self.shared.config_snapshot().main_window_size == Some(wanted) {
+            return;
+        }
+        self.size_save_epoch += 1;
+        let epoch = self.size_save_epoch;
+        let shared = Arc::clone(&self.shared);
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(600))
+                .await;
+            let still_latest = this
+                .update(cx, |this, _| this.size_save_epoch == epoch)
+                .unwrap_or(false);
+            if still_latest {
+                shared.update_config(|cfg| cfg.main_window_size = Some(wanted));
+            }
+        })
+        .detach();
     }
 
     fn update_row_url(&mut self, id: DownloadId, cx: &mut Context<Self>) {
