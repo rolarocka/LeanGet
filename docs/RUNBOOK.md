@@ -53,8 +53,7 @@ _Last updated: 2026-11-28 (release `v0.1.2`)._
 7. **Modal Win32 dialogs inside GPUI handlers abort the app.** *Browse* (download folder) crashed
    LeanGet up to 0.1.1 because `IFileOpenDialog::Show` ran in the click handler. Run such dialogs on
    their own thread (`SettingsView::pick_download_folder`). Test UI changes live with a portable
-   copy; the computer-use grant is bound to `target
-eleaseleanget.exe`, so stage the copy there
+   copy; the computer-use grant is bound to `target\release\leanget.exe`, so stage the copy there
    (with `portable.flag`, a temp `dataconfig.toml` and `leanget-host.exe` moved away, see trap 1)
    and restore the folder afterwards. Close the owner's running instance only with their OK.
 
@@ -243,3 +242,52 @@ Set-Content dwmapi.dll 'not a dll'
 (Start-Process .\leanget.exe '--smoke-exit-ms 1200' -Wait -PassThru).ExitCode   # must be 0
 # a loader error (the planted DLL was used) shows as a non-zero code such as 0xC000007B
 ```
+
+## 12. Stability review R4 (2026-11-28)
+
+- **IPC discovery recovery window.** A crash between `create_new` and the first write can leave a
+  zero-byte `%LOCALAPPDATA%\LeanGet\ipc-pipe`. While such a file is younger than
+  `STALE_DISCOVERY_AGE` (2 s) the single-instance gate cannot distinguish it from a claim another
+  process is still filling in, so exactly one start exits 1 with
+  `The IPC pipe name is claimed but the owner is unreachable`. The next start after the file is
+  2 s old deletes it (`discard_stale_discovery_file`) and claims a fresh random pipe. A valid
+  claim is never removed, whatever its age. Repro: write a zero-byte `ipc-pipe`, start
+  `leanget.exe` twice back-to-back; the first exits 1, the second opens normally.
+- **Mark of the Web is best-effort.** `write_zone_identifier` writes the NTFS
+  `:Zone.Identifier` alternate data stream. On FAT/exFAT, some SMB shares, or when the stream
+  write is denied, it silently does nothing and the download/extraction still succeeds. Treat
+  SmartScreen / Protected View propagation as defense-in-depth, not a guarantee.
+- **Open after R4 (not fixed):** `Authorization` is not stripped on a cross-origin redirect of an
+  already resolved URL, and 307/308 request-body forwarding is not implemented (LeanGet only
+  issues GET/HEAD, which carry no body). The Windows runtime gate (test execution, live
+  UI/IPC/browser, release smoke) was not run in the R4 environment.
+
+## 13. R2-R4 audit handoff (2026-11-28)
+
+Base commit `acf6690`; code commit `4ede904` on `main`. R2, R3 and R4 findings are implemented
+across 10 source files; `docs/RUNBOOK.md` and the handoff are the follow-up docs commit.
+
+Verification gates (run in this environment):
+
+| Gate | Result |
+|---|---|
+| `cargo test --target x86_64-pc-windows-gnu --no-run` | PASS (compile only, 4 test binaries) |
+| `cargo clippy --all-targets --target x86_64-pc-windows-gnu -- -D warnings` | PASS (0 warnings) |
+| `node extension/batch.test.js` | PASS |
+| `node extension/sender.test.js` | PASS |
+| `node --check` on the seven extension JS files | PASS |
+| `git grep -nI -E '[[:blank:]]+$'` | PASS (exit 1, no trailing whitespace) |
+| `git diff --check` | PASS |
+
+**Windows runtime NOT RUN.** No Windows host or Wine in this environment; the Rust tests are
+compile-verified only. Live UI, IPC, browser bridge and the release smoke still need a Windows pass.
+
+Open gaps (not fixed in R2-R4):
+
+- `Authorization` is not stripped on a cross-origin redirect of an already resolved URL, and
+  307/308 request-body forwarding semantics are unimplemented (GET/HEAD only today).
+- Blocking file I/O runs on the 2-worker network runtime.
+- The persister can hang on exit when an `fsync` is wedged.
+- Remote-ZIP has an `exists()` -> rename TOCTOU window.
+- A `Completed` row whose target file was deleted is not reconciled.
+- Select-all over ~10k entries is not bounded/cancellable yet.
