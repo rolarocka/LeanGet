@@ -196,8 +196,9 @@ pub struct MainWindowSize {
 impl MainWindowSize {
     pub const DEFAULT_WIDTH: u32 = 760;
     pub const DEFAULT_HEIGHT: u32 = 520;
-    const MIN_WIDTH: u32 = 480;
-    const MIN_HEIGHT: u32 = 320;
+    /// Matches `window_min_size` in `main.rs`: narrower windows clip the toolbar and status bar.
+    const MIN_WIDTH: u32 = 640;
+    const MIN_HEIGHT: u32 = 400;
     const MAX_WIDTH: u32 = 7680;
     const MAX_HEIGHT: u32 = 4320;
 
@@ -662,7 +663,7 @@ mod tests {
         };
         absurd.save_to(&path).expect("save config");
         let loaded = Config::load_from(&path);
-        assert_eq!(loaded.main_window_size, Some(MainWindowSize { width: 480, height: 4320 }));
+        assert_eq!(loaded.main_window_size, Some(MainWindowSize { width: 640, height: 4320 }));
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -17,6 +17,17 @@ impl SettingsView {
                 .flex_col()
                 .gap_2()
                 .child(
+                    // Visible field labels: placeholders vanish as soon as the user types.
+                    div()
+                        .flex()
+                        .gap_1p5()
+                        .text_size(crate::ui::theme::metrics::TEXT_CAPTION)
+                        .text_color(theme.text_muted)
+                        .child(div().w(px(170.0)).child("Domain"))
+                        .child(div().w(px(160.0)).child("Subfolder (optional)"))
+                        .child(div().w(px(105.0)).child("Segments (1–8)")),
+                )
+                .child(
                     div()
                         .flex()
                         .items_center()
@@ -61,7 +72,7 @@ impl SettingsView {
                         .border_t_1()
                         .border_color(theme.border)
                         .text_size(px(13.0))
-                        .child(div().truncate().child(summary))
+                        .child(div().line_clamp(1).text_ellipsis().child(summary))
                         .child(
                             div()
                                 .flex()

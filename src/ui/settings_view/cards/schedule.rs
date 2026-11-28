@@ -63,6 +63,14 @@ impl SettingsView {
                             |this, _, cx| this.apply_schedule_hours(cx),
                         )),
                 )
+                .child(
+                    div()
+                        .text_size(crate::ui::theme::metrics::TEXT_CAPTION)
+                        .text_color(theme.text_muted)
+                        .child(
+                            "Queued downloads only start between these hours (0–23, local time). Press Set Hours to apply.",
+                        ),
+                )
                 .when_some(self.schedule_error.clone(), |el, err| {
                     el.child(div().text_size(px(13.0)).text_color(theme.danger).child(err))
                 }),

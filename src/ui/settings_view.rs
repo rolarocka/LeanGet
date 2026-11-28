@@ -142,7 +142,7 @@ impl SettingsView {
         let rule_domain_input = cx.new(|cx| TextInput::new(cx, "Domain", theme));
         let rule_subfolder_input =
             cx.new(|cx| TextInput::new(cx, "Subfolder (optional)", theme));
-        let rule_conns_input = cx.new(|cx| TextInput::new(cx, "Max 1-8", theme));
+        let rule_conns_input = cx.new(|cx| TextInput::new(cx, "e.g. 4", theme));
 
         let start_h = cfg.schedule.start_hour.to_string();
         let end_h = cfg.schedule.end_hour.to_string();

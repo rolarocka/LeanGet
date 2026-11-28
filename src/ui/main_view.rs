@@ -27,7 +27,7 @@ use crate::ui::theme::{ThemeTokens, metrics};
 use crate::ui::{
     AppMode, FOCUS_MODE_BPS, SharedAppContext, SpeedDisplay, detect_direct_download_url,
     extract_http_urls, extract_urls_from_external_paths, format_bytes, format_eta, format_speed,
-    hwnd_from_window, icon, is_activation_key, tnum,
+    hwnd_from_window, icon, is_activation_key, text_tooltip, tnum,
 };
 
 actions!(leanget_main, [MainPaste, FocusSearch, CloseOverlay, FocusNext, FocusPrev]);
@@ -1122,7 +1122,7 @@ impl MainView {
         theme: ThemeTokens,
         window: &Window,
         cx: &mut Context<Self>,
-    ) -> gpui::Div {
+    ) -> gpui::Stateful<gpui::Div> {
         let shared = Arc::clone(&self.shared);
         let RowView {
             shown_speed_bps,
@@ -1209,7 +1209,10 @@ impl MainView {
             .clone()
             .unwrap_or_else(|| item.url.clone());
 
-        let progress_bar = if show_segments && !is_completed && item.segment_progress.len() > 1 {
+        let progress_bar = if is_completed {
+            // The status line already says "Completed"; a full green bar is just noise.
+            div().w_full().h(px(4.0)).into_any_element()
+        } else if show_segments && item.segment_progress.len() > 1 {
             div()
                 .flex()
                 .w_full()
@@ -1248,16 +1251,19 @@ impl MainView {
         };
 
         let compact = self.density == crate::config::Density::Compact;
+        // A hairline list on the window surface instead of a card per row: same-tone rows are
+        // separated by a line and lit on hover. `uniform_list` needs every row to be equally
+        // tall, so a completed row keeps its (invisible) 4 px progress slot.
         div()
+            .id(SharedString::from(format!("row-{}", id.0)))
             .flex()
             .flex_col()
-            .gap(px(if compact { 2.0 } else { 4.0 }))
-            .px_2()
-            .py(px(if compact { 4.0 } else { 10.0 }))
-            .rounded(metrics::RADIUS_XL)
-            .bg(theme.surface)
-            .border_1()
+            .gap(px(if compact { 2.0 } else { 3.0 }))
+            .px_3()
+            .py(px(if compact { 4.0 } else { 8.0 }))
+            .border_b_1()
             .border_color(theme.hairline)
+            .hover(|s| s.bg(theme.surface))
             .on_mouse_down(
                 gpui::MouseButton::Right,
                 cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
@@ -1282,7 +1288,7 @@ impl MainView {
                             .text_sm()
                             .font_weight(gpui::FontWeight::MEDIUM)
                             .text_color(theme.text_primary)
-                            .truncate()
+                            .line_clamp(1).text_ellipsis()
                             .child(item.filename.clone()),
                     )
                     .child(
@@ -1512,6 +1518,16 @@ impl MainView {
                                             cx.notify();
                                         }
                                     }))
+                                    .tooltip(text_tooltip(
+                                        theme,
+                                        if delete_armed {
+                                            "Click again to confirm"
+                                        } else if is_completed {
+                                            "Remove from list (Shift+click also deletes the file)"
+                                        } else {
+                                            "Cancel and remove this download"
+                                        },
+                                    ))
                                 },
                                 &delete_handle,
                                 delete_handle.is_focused(window),
@@ -1530,7 +1546,7 @@ impl MainView {
                     } else {
                         theme.text_muted
                     })
-                    .truncate()
+                    .line_clamp(1).text_ellipsis()
                     .child(status_text),
             ))
     }
@@ -1655,7 +1671,6 @@ impl Render for MainView {
                             Some(
                                 div()
                                     .w_full()
-                                    .pb_2()
                                     .child(this.render_download_row(
                                         item,
                                         RowView {
@@ -1715,6 +1730,8 @@ impl Render for MainView {
         let has_completed = self.snapshot.items.iter().any(|i| i.status.is_terminal());
         let speed_label = if self.snapshot.speed_limit_bps == 0 {
             "Unlimited".to_string()
+        } else if focus_active {
+            format!("Focus · {}", format_speed(self.snapshot.speed_limit_bps))
         } else {
             format_speed(self.snapshot.speed_limit_bps)
         };
@@ -1798,6 +1815,7 @@ impl Render for MainView {
                         el.child(
                             div()
                                 .flex()
+                                .flex_wrap()
                                 .items_center()
                                 .justify_between()
                                 .gap_2()
@@ -1975,7 +1993,7 @@ impl Render for MainView {
                                     div()
                                         .flex_1()
                                         .min_w_0()
-                                        .truncate()
+                                        .line_clamp(1).text_ellipsis()
                                         .text_color(theme.warning)
                                         .child(format!("Already downloaded: {}", existing.filename)),
                                 )
@@ -2078,7 +2096,7 @@ impl Render for MainView {
                                         .id("clip-sniffer-add")
                                         .flex_1()
                                         .min_w_0()
-                                        .truncate()
+                                        .line_clamp(1).text_ellipsis()
                                         .text_color(theme.accent_text)
                                         .cursor_pointer()
                                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -2186,6 +2204,29 @@ impl Render for MainView {
                         .bg(theme.surface_alt)
                         .border_t_1()
                         .border_color(theme.hairline)
+                        .child(
+                            row_button(theme, "focus-mode-btn", "Focus mode")
+                                .when(focus_active, |el| {
+                                    el.bg(theme.selection_bg)
+                                        .border_color(theme.accent)
+                                        .text_color(theme.accent_text)
+                                })
+                                .when(focus_handle.is_focused(window), |el| {
+                                    el.border_color(theme.text_primary)
+                                })
+                                .track_focus(&focus_handle)
+                                .tab_stop(true)
+                                .on_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, _, cx| {
+                                    if is_activation_key(ev) {
+                                        this.toggle_focus_mode(cx);
+                                    }
+                                }))
+                                .on_click(cx.listener(|this, _, _, cx| this.toggle_focus_mode(cx)))
+                                .tooltip(text_tooltip(
+                                    theme,
+                                    "Cap speed at 2 MB/s while you work. Click again to restore your previous limit",
+                                )),
+                        )
                         .children([
                             ("Unlimited", 0u64),
                             ("2 MB/s", 2 * 1024 * 1024),
@@ -2238,12 +2279,15 @@ impl Render for MainView {
                             .overflow_hidden()
                             .gap_2()
                             .text_color(theme.text_muted)
-                            .child(format!("{} active", self.snapshot.active_count))
-                            .child(format_speed(self.speed_display.total()))
+                            .child(format!(
+                                "{} active · {}",
+                                self.snapshot.active_count,
+                                format_speed(self.speed_display.total())
+                            ))
                             .when(self.snapshot.stats.total_completed_count > 0, |el| {
                                 let st = self.snapshot.stats;
-                                el.child(format!(
-                                    "{} done · {}",
+                                el.child("·").child(format!(
+                                    "{} done ({})",
                                     st.total_completed_count,
                                     format_bytes(st.total_bytes_downloaded)
                                 ))
@@ -2288,31 +2332,15 @@ impl Render for MainView {
                                         },
                                     ))
                                     .on_click(cx.listener(|this, _, _, cx| this.toggle_after_hook(cx)))
-                            })
-                            .child(
-                                status_button(theme, "focus-mode-btn", "icons/focus.svg", "Focus 2M")
-                                    .when(focus_active, |el| {
-                                        el.bg(theme.selection_bg)
-                                            .border_color(theme.accent)
-                                            .text_color(theme.accent_text)
-                                    })
-                                    .when(focus_handle.is_focused(window), |el| {
-                                        el.border_color(theme.text_primary)
-                                    })
-                                    .track_focus(&focus_handle)
-                                    .tab_stop(true)
-                                    .on_key_down(cx.listener(
-                                        |this, ev: &gpui::KeyDownEvent, _, cx| {
-                                            if is_activation_key(ev) {
-                                                this.toggle_focus_mode(cx);
-                                            }
-                                        },
+                                    .tooltip(text_tooltip(
+                                        theme,
+                                        "When the queue finishes. Click to cycle: Off, open folder, sleep, shut down",
                                     ))
-                                    .on_click(cx.listener(|this, _, _, cx| this.toggle_focus_mode(cx))),
-                            )
+                            })
                             .child(
                                 tnum(
                                     status_button(theme, "speed-pill", "icons/gauge.svg", SharedString::from(speed_label))
+                                        .tooltip(text_tooltip(theme, "Speed limit"))
                                         .when(speed_handle.is_focused(window), |el| {
                                             el.border_color(theme.text_primary)
                                         })
@@ -2649,7 +2677,7 @@ impl Render for MainView {
                             )
                             .child(
                                 div()
-                                    .text_size(px(11.0))
+                                    .text_size(metrics::TEXT_CAPTION)
                                     .text_color(theme.text_muted)
                                     .child(size),
                             )
@@ -2705,7 +2733,7 @@ impl Render for MainView {
                                                 )
                                                 .child(
                                                     div()
-                                                        .text_size(px(11.0))
+                                                        .text_size(metrics::TEXT_CAPTION)
                                                         .text_color(theme.text_muted)
                                                         .child(format!(
                                                             "{entry_count} entries · remote ZIP preview"
@@ -2794,7 +2822,7 @@ impl Render for MainView {
                                             d.child(
                                                 div()
                                                     .max_w(px(260.0))
-                                                    .text_size(px(11.0))
+                                                    .text_size(metrics::TEXT_CAPTION)
                                                     .text_color(if is_error {
                                                         theme.danger
                                                     } else {

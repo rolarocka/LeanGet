@@ -547,6 +547,8 @@ fn main() -> ExitCode {
                     let bounds = Bounds::centered(None, size(px(win_w as f32), px(win_h as f32)), cx);
                     let options = WindowOptions {
                         window_bounds: Some(WindowBounds::Windowed(bounds)),
+                        // Below this width the toolbar and status bar clip their controls.
+                        window_min_size: Some(size(px(640.0), px(400.0))),
                         titlebar: Some(TitlebarOptions {
                             title: Some("LeanGet".into()),
                             ..Default::default()

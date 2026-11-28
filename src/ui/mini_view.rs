@@ -17,7 +17,7 @@ use crate::ui::theme::{ThemeTokens, metrics};
 use crate::ui::icon;
 use crate::ui::{
     AppMode, SharedAppContext, SpeedDisplay, extract_urls_from_external_paths, format_bytes,
-    format_eta, format_speed, hwnd_from_window, tnum,
+    format_eta, format_speed, hwnd_from_window, text_tooltip, tnum,
 };
 
 pub const MINI_WIDTH_PX: f32 = 300.0;
@@ -291,7 +291,9 @@ impl Render for MiniView {
         let bg_alpha = if cfg.mini_opacity_enabled {
             f32::from(cfg.mini_opacity_pct.clamp(35, 100)) / 100.0
         } else if cfg.mini_backdrop != MiniBackdrop::None {
-            0.78
+            // Mostly opaque: at ~0.78 the text of the window behind showed through and competed
+            // with the 13 px speed/ETA line.
+            0.92
         } else {
             1.0
         };
@@ -611,14 +613,14 @@ impl Render for MiniView {
                                     .text_size(px(13.0))
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(theme.text_primary)
-                                    .truncate()
+                                    .line_clamp(1).text_ellipsis()
                                     .child(title),
                             )
                             .child(
                                 tnum(div()
                                     .text_size(px(13.0))
                                     .text_color(theme.text_muted)
-                                    .truncate()
+                                    .line_clamp(1).text_ellipsis()
                                     .child(subtitle)),
                             ),
                     )
@@ -644,6 +646,10 @@ impl Render for MiniView {
                                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                         cx.stop_propagation();
                                     })
+                                    .tooltip(text_tooltip(
+                                        theme,
+                                        "Transparency on/off. Scroll over it to adjust",
+                                    ))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.shared.update_config(|c| {
                                             c.mini_opacity_enabled = !c.mini_opacity_enabled;
@@ -673,6 +679,10 @@ impl Render for MiniView {
                             )
                             .child(
                                 mini_btn_el(theme, surface_alpha, "mini-pause", pause_icon)
+                                    .tooltip(text_tooltip(
+                                        theme,
+                                        if self.snapshot.all_paused { "Resume all" } else { "Pause all" },
+                                    ))
                                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                         cx.stop_propagation();
                                     })
@@ -691,6 +701,7 @@ impl Render for MiniView {
                                     "mini-expand",
                                     icon("icons/expand.svg", theme.text_primary),
                                 )
+                                    .tooltip(text_tooltip(theme, "Open the full window"))
                                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                         cx.stop_propagation();
                                     })
@@ -706,6 +717,7 @@ impl Render for MiniView {
                                     "mini-hide",
                                     icon("icons/close.svg", theme.text_primary),
                                 )
+                                    .tooltip(text_tooltip(theme, "Hide to tray (downloads keep running)"))
                                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                         cx.stop_propagation();
                                     })
@@ -950,7 +962,7 @@ fn render_mini_detail_row(
                         .min_w_0()
                         .text_size(px(13.0))
                         .text_color(theme.text_primary)
-                        .truncate()
+                        .line_clamp(1).text_ellipsis()
                         .child(item.filename.clone()),
                 )
                 .child(
@@ -964,7 +976,7 @@ fn render_mini_detail_row(
             tnum(div()
                 .text_size(px(13.0))
                 .text_color(theme.text_muted)
-                .truncate()
+                .line_clamp(1).text_ellipsis()
                 .child(status_text)),
         )
         .child(bar)

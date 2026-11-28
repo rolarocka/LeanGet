@@ -54,6 +54,47 @@ pub fn tnum<E: gpui::Styled>(mut el: E) -> E {
     el
 }
 
+// One-line text with a trailing "…" is written `.line_clamp(1).text_ellipsis()` in the views, not
+// `.truncate()`: GPUI 0.2.2 caches the first (unbounded) text measurement when `white-space:
+// nowrap` is set, so `truncate()` clips the text without ever drawing the ellipsis.
+
+/// Hover tooltip view: one short line on an opaque surface so it stays legible over a backdrop.
+pub(crate) struct TextTooltip {
+    text: gpui::SharedString,
+    theme: theme::ThemeTokens,
+}
+
+impl gpui::Render for TextTooltip {
+    fn render(
+        &mut self,
+        _window: &mut gpui::Window,
+        _cx: &mut gpui::Context<Self>,
+    ) -> impl gpui::IntoElement {
+        use gpui::prelude::*;
+        gpui::div()
+            .px_2()
+            .py_1()
+            .max_w(gpui::px(280.0))
+            .rounded(theme::metrics::RADIUS_MD)
+            .bg(self.theme.surface_alt)
+            .border_1()
+            .border_color(self.theme.control_border)
+            .text_size(theme::metrics::TEXT_CAPTION)
+            .text_color(self.theme.text_primary)
+            .child(self.text.clone())
+    }
+}
+
+/// Builder for `.tooltip(...)`: `el.tooltip(text_tooltip(theme, "Pause"))`.
+pub(crate) fn text_tooltip(
+    theme: theme::ThemeTokens,
+    text: impl Into<gpui::SharedString>,
+) -> impl Fn(&mut gpui::Window, &mut gpui::App) -> gpui::AnyView + 'static {
+    use gpui::AppContext as _;
+    let text = text.into();
+    move |_, cx| cx.new(|_| TextTooltip { text: text.clone(), theme }).into()
+}
+
 /// Shared countdown for an after-completion sleep/shutdown. Living in `SharedAppContext` keeps
 /// the action alive while the main window is closed to Tray/Mini, and the single slot guarantees
 /// only one executor even when several monitors observe the same completion.

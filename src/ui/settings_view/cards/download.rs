@@ -23,7 +23,7 @@ impl SettingsView {
                             .min_w_0()
                             .text_size(px(13.0))
                             .text_color(theme.text_muted)
-                            .truncate()
+                            .line_clamp(1).text_ellipsis()
                             .child(cfg.download_dir.to_string_lossy().into_owned()),
                     )
                     .child(self.focusable_chip(
