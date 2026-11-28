@@ -90,8 +90,8 @@ Grab the latest portable `.zip` and its `SHA256SUMS.txt` from the [Releases page
 **Portable mode:** put an empty file named `portable.flag` next to `leanget.exe` and everything (config, state) lives in `<exe_dir>\data\`.
 
 ### Connect your browser
-1. Launch `leanget.exe`, open **Settings** and click **Add to Chrome** (or **Edge** / **Brave**). LeanGet copies the extensions URL to your clipboard and highlights the `extension/` folder.
-2. Paste the URL into the address bar and switch on **Developer mode**.
+1. Launch `leanget.exe` from the portable ZIP (it ships the `extension/` folder and `leanget-host.exe`), open **Settings → Browser** and click **Set up in Chrome** (or **Edge** / **Brave**). LeanGet registers the bridge, copies the extensions address, shows the `extension/` folder in Explorer and opens a new browser window.
+2. In that window press `Ctrl+V` and `Enter`, then switch on **Developer mode**. (Browsers do not allow other programs to open their extensions page directly.)
 3. Drag the highlighted `extension/` folder onto the page, or use **Load unpacked**.
 
 The native host registers itself on every launch using the extension's pinned ID (`dkkgnfiiopeaacamdenhhjpgglpgohfc`), so there is nothing to configure by hand.

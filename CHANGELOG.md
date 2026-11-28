@@ -23,6 +23,8 @@ All notable changes to **LeanGet** are documented in this file.
 ### Fixed
 - **PRIVACY.md:** TLS uses the bundled Mozilla roots (`webpki-roots`), not the Windows certificate store; the native messaging host is registered on every launch, not only via the Settings button. **THIRD_PARTY_NOTICES.md:** removed a license count table whose rows did not add up to the package total.
 
+- **Extension setup flow (`src/ui/settings_view.rs`, `src/io/native_host_reg.rs`):** *Set up in Chrome / Edge / Brave* now registers the native host and **reports a failed registration** (it was silently ignored, so the standalone exe without `leanget-host.exe` looked successful), copies the extensions address, shows the `extension` folder in Explorer and then opens a **new window of the chosen browser** (found via the `App Paths` registry key) instead of leaving only an Explorer window. A missing `extension` folder is reported instead of revealing a wrong relative path. Chrome and Edge ignore `chrome://` / `edge://` URLs given on the command line, so the page address is pasted by the user.
+
 ### Changed
 - **UI Review Pass (`src/ui/`, `src/main.rs`, `src/config.rs`):**
   - Main window now has a `640×400` minimum size (config clamp raised to match) and the filter toolbar wraps instead of clipping `Clear completed` / the filter box.

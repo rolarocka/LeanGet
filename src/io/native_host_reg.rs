@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
 use windows::Win32::System::Registry::{
-    HKEY_CURRENT_USER, KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ, RRF_RT_REG_SZ,
+    HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ, RRF_RT_REG_SZ,
     RegCloseKey, RegCreateKeyExW, RegDeleteKeyW, RegDeleteValueW, RegGetValueW, RegOpenKeyExW, RegSetValueExW,
 };
 use windows::core::{HSTRING, PCWSTR};
@@ -44,6 +44,49 @@ impl ChromiumBrowser {
             Self::Edge => "edge://extensions",
             Self::Brave => "brave://extensions",
         }
+    }
+
+    fn exe_name(self) -> &'static str {
+        match self {
+            Self::Chrome => "chrome.exe",
+            Self::Edge => "msedge.exe",
+            Self::Brave => "brave.exe",
+        }
+    }
+
+    /// The installed browser executable, read from the `App Paths` registry key that the Windows
+    /// Run dialog uses. `None` when the browser is not installed (or its entry is stale).
+    pub fn installed_exe(self) -> Option<PathBuf> {
+        let subkey = format!(
+            r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\{}",
+            self.exe_name()
+        );
+        [HKEY_LOCAL_MACHINE, HKEY_CURRENT_USER]
+            .into_iter()
+            .find_map(|root| match read_default_sz(root, &subkey) {
+                PreviousKeyState::Value(value) => {
+                    let path = PathBuf::from(value.trim().trim_matches('"'));
+                    path.is_file().then_some(path)
+                }
+                _ => None,
+            })
+    }
+
+    /// Brings up a fresh window of this browser so the user can paste `extensions_url()`.
+    ///
+    /// The extensions page itself cannot be opened for the user: Chrome and Edge ignore a
+    /// `chrome://` / `edge://` URL passed on the command line (verified with current builds, in a
+    /// clean profile), and the default-browser shell verb only accepts http(s). A new window opens
+    /// on the new-tab page with the address bar focused, ready for Ctrl+V.
+    pub fn open_new_window(self) -> Result<(), RegError> {
+        let exe = self
+            .installed_exe()
+            .ok_or(RegError::BrowserNotInstalled(self.display_name()))?;
+        std::process::Command::new(&exe)
+            .arg("--new-window")
+            .spawn()
+            .map(drop)
+            .map_err(|err| RegError::BrowserLaunch(format!("{}: {err}", self.display_name())))
     }
 
     pub fn external_extension_subkey(self, extension_id: &str) -> String {
@@ -89,6 +132,10 @@ pub enum RegError {
     Registry(u32),
     #[error("native host executable not found: {}", .0.display())]
     HostExeMissing(PathBuf),
+    #[error("{0} is not installed (no App Paths entry found)")]
+    BrowserNotInstalled(&'static str),
+    #[error("could not start {0}")]
+    BrowserLaunch(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -365,13 +412,17 @@ enum PreviousKeyState {
 }
 
 fn read_hkcu_default_sz(subkey: &str) -> PreviousKeyState {
+    read_default_sz(HKEY_CURRENT_USER, subkey)
+}
+
+fn read_default_sz(root: HKEY, subkey: &str) -> PreviousKeyState {
     let wide_subkey = HSTRING::from(subkey);
     let mut bytes_len: u32 = 0;
 
     // SAFETY: Query required buffer size in bytes for the `(Default)` `REG_SZ` value.
     let status = unsafe {
         RegGetValueW(
-            HKEY_CURRENT_USER,
+            root,
             &wide_subkey,
             PCWSTR::null(),
             RRF_RT_REG_SZ,
@@ -395,7 +446,7 @@ fn read_hkcu_default_sz(subkey: &str) -> PreviousKeyState {
     // SAFETY: `buf` is sized to hold at least `bytes_len` bytes of UTF-16 data.
     let status = unsafe {
         RegGetValueW(
-            HKEY_CURRENT_USER,
+            root,
             &wide_subkey,
             PCWSTR::null(),
             RRF_RT_REG_SZ,
@@ -428,6 +479,23 @@ mod tests {
         assert!(!validate_extension_id("short"));
         assert!(!validate_extension_id("ABCDEFGHIJKLMNOPABCDEFGHIJKLMNOP"));
         assert!(!validate_extension_id("abcdefghijklmnopabcdefghijklmnoq"));
+    }
+
+    #[test]
+    fn each_browser_resolves_its_own_executable_and_extensions_page() {
+        let expected = [
+            (ChromiumBrowser::Chrome, "chrome.exe", "chrome://extensions"),
+            (ChromiumBrowser::Edge, "msedge.exe", "edge://extensions"),
+            (ChromiumBrowser::Brave, "brave.exe", "brave://extensions"),
+        ];
+        for (browser, exe, url) in expected {
+            assert_eq!(browser.exe_name(), exe);
+            assert_eq!(browser.extensions_url(), url);
+            // Whatever is installed on the machine, a returned path must be a real file.
+            if let Some(path) = browser.installed_exe() {
+                assert!(path.is_file(), "{browser:?}: {}", path.display());
+            }
+        }
     }
 
     #[test]

@@ -557,20 +557,19 @@ impl SettingsView {
             .unwrap_or_else(|| PathBuf::from("leanget-host.exe"))
     }
 
-    fn extension_folder_path() -> PathBuf {
+    /// The folder holding the unpacked extension, or `None` when it is not shipped with this
+    /// install (for example the standalone exe).
+    fn extension_folder_path() -> Option<PathBuf> {
         // Installed/portable layout: `extension\` sits next to the exe. A repo checkout runs
         // from `<repo>\target\<profile>\`, so also try the two parent folders. The build-time
         // `CARGO_MANIFEST_DIR` is deliberately not used: it would bake the build machine's
         // home directory into every shipped binary.
-        if let Ok(exe) = std::env::current_exe() {
-            for dir in exe.ancestors().skip(1).take(3) {
-                let candidate = dir.join("extension");
-                if candidate.join("manifest.json").is_file() {
-                    return candidate;
-                }
-            }
-        }
-        PathBuf::from("extension")
+        let exe = std::env::current_exe().ok()?;
+        exe.ancestors()
+            .skip(1)
+            .take(3)
+            .map(|dir| dir.join("extension"))
+            .find(|candidate| candidate.join("manifest.json").is_file())
     }
 
     fn pick_download_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -616,38 +615,72 @@ impl SettingsView {
     ) {
         let ext_id = self.ext_id_input.read(cx).text().trim().to_string();
         let host_exe = Self::host_exe_path();
-        let _ = native_host_reg::register_native_host(&ext_id, &host_exe);
+        let name = browser.display_name();
+
+        // The extension is useless without the native host, so a failed registration (for example
+        // the standalone exe without `leanget-host.exe`) must be shown, not swallowed.
+        let registered = native_host_reg::register_native_host(&ext_id, &host_exe);
         self.registration_cache.invalidate();
+        if let Err(err) = registered {
+            self.bridge_feedback = Some((
+                false,
+                format!(
+                    "Browser bridge not registered: {err}. The portable ZIP ships `leanget-host.exe` and the `extension` folder next to `leanget.exe`."
+                ),
+            ));
+            cx.notify();
+            return;
+        }
+        self.shared.update_config(|cfg| cfg.extension_id = ext_id.clone());
 
         match native_host_reg::offer_extension(browser, &ext_id) {
             Ok(true) => {
                 self.bridge_feedback = Some((
                     true,
-                    format!(
-                        "{}: extension offer written. Restart {} and click Enable when prompted.",
-                        browser.display_name(),
-                        browser.display_name()
-                    ),
+                    format!("{name}: extension offer written. Restart {name} and click Enable when prompted."),
                 ));
             }
-            Ok(false) => {
-                let ext_url = browser.extensions_url();
-                cx.write_to_clipboard(gpui::ClipboardItem::new_string(ext_url.to_string()));
-                let dir = Self::extension_folder_path();
-                let revealed = win32_shell::reveal_in_explorer(&dir).is_ok();
-                self.bridge_feedback = Some((
-                    revealed,
-                    format!(
-                        "Copied `{ext_url}` to clipboard and highlighted the `extension` folder. Paste (Ctrl+V) in {}'s address bar -> turn on Developer mode -> drag the `extension` folder onto the page (or click Load unpacked).",
-                        browser.display_name()
-                    ),
-                ));
-            }
-            Err(err) => {
-                self.bridge_feedback = Some((false, err.to_string()));
-            }
+            Ok(false) => self.sideload_extension(browser, cx),
+            Err(err) => self.bridge_feedback = Some((false, err.to_string())),
         }
         cx.notify();
+    }
+
+    /// Manual (developer-mode) install. Browsers refuse to open their `extensions` page from
+    /// another program, so LeanGet does the parts it can: the page address goes to the clipboard,
+    /// the `extension` folder is shown in Explorer for dragging, and a new browser window is
+    /// opened last so it ends up in front with the address bar ready for Ctrl+V.
+    fn sideload_extension(&mut self, browser: native_host_reg::ChromiumBrowser, cx: &mut Context<Self>) {
+        let name = browser.display_name();
+        let url = browser.extensions_url();
+        let Some(dir) = Self::extension_folder_path() else {
+            self.bridge_feedback = Some((
+                false,
+                "The `extension` folder was not found next to leanget.exe. Use the portable ZIP from the release page, which includes it."
+                    .to_string(),
+            ));
+            return;
+        };
+
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string(url.to_string()));
+        if win32_shell::reveal_in_explorer(&dir).is_err() {
+            let _ = win32_shell::open_folder_in_explorer(&dir);
+        }
+        self.bridge_feedback = Some(match browser.open_new_window() {
+            Ok(()) => (
+                true,
+                format!(
+                    "Copied `{url}`. In the new {name} window press Ctrl+V and Enter, turn on Developer mode, then drag the highlighted `extension` folder onto the page (or click Load unpacked and choose {})."
+                    , dir.display()
+                ),
+            ),
+            Err(err) => (
+                false,
+                format!(
+                    "{err}. Open {name} yourself and paste `{url}` (copied) into its address bar, turn on Developer mode, then drag the highlighted `extension` folder onto the page."
+                ),
+            ),
+        });
     }
 
     fn toggle_autostart(&mut self, cx: &mut Context<Self>) {

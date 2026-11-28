@@ -50,7 +50,7 @@ impl SettingsView {
                                     browser.display_name().to_ascii_lowercase()
                                 ));
                                 let label = format!(
-                                    "Add to {}",
+                                    "Set up in {}",
                                     browser.display_name()
                                 );
                                 self.focusable_chip(
@@ -71,7 +71,7 @@ impl SettingsView {
                     div()
                         .text_size(px(12.0))
                         .text_color(theme.text_muted)
-                        .child("1. Click a browser above to copy its extensions URL & locate the extension folder. 2. Paste (Ctrl+V) in browser, turn on Developer mode. 3. Drag the folder in or click Load unpacked."),
+                        .child("Click your browser: LeanGet registers the bridge, copies the extensions address, shows the extension folder and opens a new browser window. Paste the address (Ctrl+V) and press Enter, turn on Developer mode, then drag the folder onto the page (or click Load unpacked)."),
                 )
                 .child(self.ext_id_input.clone())
                 .child(
@@ -105,14 +105,17 @@ impl SettingsView {
                             window,
                             cx,
                             |this, _, cx| {
-                                let dir = Self::extension_folder_path();
-                                if let Err(err) =
-                                    win32_shell::open_folder_in_explorer(&dir)
-                                {
-                                    this.bridge_feedback =
-                                        Some((false, err.to_string()));
-                                    cx.notify();
-                                }
+                                this.bridge_feedback = match Self::extension_folder_path() {
+                                    Some(dir) => win32_shell::open_folder_in_explorer(&dir)
+                                        .err()
+                                        .map(|err| (false, err.to_string())),
+                                    None => Some((
+                                        false,
+                                        "The `extension` folder was not found next to leanget.exe. Use the portable ZIP from the release page, which includes it."
+                                            .to_string(),
+                                    )),
+                                };
+                                cx.notify();
                             },
                         )),
                 )
