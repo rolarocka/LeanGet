@@ -292,6 +292,33 @@ fn looks_like_zip_url(url: &str) -> bool {
     path.to_ascii_lowercase().ends_with(".zip")
 }
 
+/// Whether a failed row should offer "Re-auth" (reopen the page to refresh login/cookies).
+///
+/// Explicit auth statuses always qualify. A row that carried cookies only qualifies for other
+/// errors that a fresh login could plausibly fix, not for transient server-side failures such as
+/// `429 Too Many Requests` or `5xx`, where re-authenticating changes nothing.
+fn offers_reauth(error: &str, had_cookies: bool) -> bool {
+    let lower = error.to_ascii_lowercase();
+    if error.contains("401")
+        || error.contains("403")
+        || error.contains("410")
+        || lower.contains("cookie")
+        || lower.contains("web page")
+    {
+        return true;
+    }
+    if !had_cookies {
+        return false;
+    }
+    let transient_status = ["408", "429", "500", "502", "503", "504"]
+        .iter()
+        .any(|code| error.contains(&format!("HTTP {code}")))
+        || lower.contains("too many requests")
+        || lower.contains("timeout")
+        || lower.contains("timed out");
+    !transient_status
+}
+
 /// Selected entries, in archive order, limited to entries the extractor can handle.
 fn selected_zip_entries(state: &ZipPreviewState) -> Vec<RemoteZipEntry> {
     state
@@ -1135,13 +1162,7 @@ impl MainView {
         };
         let is_auth_failure = matches!(
             &item.status,
-            DownloadStatus::Failed { error }
-                if item.had_cookies
-                    || error.contains("401")
-                    || error.contains("403")
-                    || error.contains("410")
-                    || error.to_ascii_lowercase().contains("cookie")
-                    || error.to_ascii_lowercase().contains("web page")
+            DownloadStatus::Failed { error } if offers_reauth(error, item.had_cookies)
         );
         let reauth_target = item
             .referrer
@@ -2884,6 +2905,24 @@ mod tests {
 
     const HASH_A: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
     const HASH_B: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+
+    #[test]
+    fn reauth_is_not_offered_for_rate_limits_or_server_errors() {
+        assert!(!offers_reauth("HTTP 429 Too Many Requests", true));
+        assert!(!offers_reauth("HTTP 503 Service Unavailable", true));
+        assert!(!offers_reauth("request header timeout after 30s", true));
+        assert!(!offers_reauth("HTTP 429 Too Many Requests", false));
+    }
+
+    #[test]
+    fn reauth_is_offered_for_auth_failures_and_cookie_rows() {
+        assert!(offers_reauth("HTTP 403 Forbidden", false));
+        assert!(offers_reauth("HTTP 401 Unauthorized", true));
+        assert!(offers_reauth("HTTP 410 Gone", false));
+        assert!(offers_reauth("server returned a web page", false));
+        assert!(offers_reauth("HTTP 404 Not Found", true));
+        assert!(!offers_reauth("HTTP 404 Not Found", false));
+    }
 
     fn zip_entry(name: &str, method: u16, flags: u16, is_dir: bool) -> RemoteZipEntry {
         RemoteZipEntry {
