@@ -1,5 +1,8 @@
 # Bugfix Handoff — 2026-11-26
 
+> **Historical snapshot.** Written during an earlier session and not updated since. For the current
+> state, release process and known traps read [docs/RUNBOOK.md](docs/RUNBOOK.md) first.
+
 Branch: `fix/leanget-bughunt-20261126`
 Base: `8b766b5` (`main`)
 Fix commit: `01f2079` — `fix: harden redirect auth, timeouts, state persistence, and finalization`

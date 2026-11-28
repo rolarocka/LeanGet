@@ -4,6 +4,7 @@
 - **Read [`./INDEX.md`](./INDEX.md) first** before running broad searches across the repository.
 - **Environment:** Windows 11 with PowerShell 7 (`pwsh`). Use native Windows paths and PowerShell-safe commands.
 - **Language Policy:** All code, identifiers, comments, and commit messages are in English.
+- **Read [`docs/RUNBOOK.md`](docs/RUNBOOK.md) before releasing, publishing, or running test copies of the app.** It holds the release process, the personal-data audit, current status, open items and the traps that already happened (for example test copies re-registering the browser bridge in `HKCU`).
 
 ## 2. Architecture Overview
 LeanGet is a minimalist, native Windows 11 HTTP/HTTPS download manager built with **Rust**, **GPUI `0.2.2`**, **Tokio**, and a **Manifest V3 Chromium extension**:
@@ -35,7 +36,8 @@ LeanGet is a minimalist, native Windows 11 HTTP/HTTPS download manager built wit
 - `src/io/win32_tray.rs` — Win32 notification icon, context menu, balloon notifications.
 - `src/io/win32_shell.rs` — `open_file`, `open_url_in_browser`, `open_folder_in_explorer`, `recycle_file` (`SHFileOperationW`), and `SHOpenFolderAndSelectItems` Explorer reveal.
 - `src/io/native_host_reg.rs` — HKCU Native Messaging & Run-key autostart registration.
-- `src/ui/` — `mod.rs` (`SharedAppContext`, shortcut parsing, formatters), `theme.rs`, `text_input.rs`, `main_view.rs`, `mini_view.rs` (snap, Dynamic Pill auto-collapse, `.url` dropzone, resize/drag), `settings_view.rs`.
+- `src/ui/legal.rs` — Embedded `LICENSE`, `THIRD_PARTY_LICENSES.txt` and `PRIVACY.md`, copyright/no-warranty notice, `open_embedded_text` (Settings → About).
+- `src/ui/` — `mod.rs` (`SharedAppContext`, `TextTooltip`/`text_tooltip`, shortcut parsing, formatters), `theme.rs`, `text_input.rs`, `main_view.rs`, `mini_view.rs` (snap, Dynamic Pill auto-collapse, `.url` dropzone, resize/drag), `settings_view.rs`.
 - `extension/`, `packaging/leanget.iss`, `.github/workflows/release.yml` — MV3 extension (Batch Grabber + `Alt+Click`), Inno Setup & GitHub release packaging.
 
 ## 4. Build & Verification Commands (`pwsh`)
@@ -47,6 +49,7 @@ cargo build --release
 .\target\release\leanget.exe --smoke-exit-ms 1200
 ```
 - `cargo clippy --all-targets -- -D warnings` must pass with **0 warnings**.
+- **Local release (while GitHub Actions is unavailable):** `pwsh -File packaging\release-local.ps1` builds with the home directory remapped out of the binaries, scans them for the user profile path and computer name, and writes the ZIP, exe and `SHA256SUMS.txt`. Publishing steps and approvals: `docs/RUNBOOK.md` section 4.
 - If `leanget.exe` is currently running in the system tray, `cargo build --release` will fail with `os error 5` when overwriting `target\release\leanget.exe`; ask the user to close the running instance before rebuilding release.
 
 ## 5. Critical GPUI `0.2.2` & Win32 Invariants
@@ -70,4 +73,5 @@ Do **not** violate these constraints:
 - **No `unwrap()` / `expect()`** on OS, filesystem, network, parsing, or UI code paths (tests excluded).
 - **`unsafe` Containment**: Keep all `unsafe` Win32/COM calls inside `src/io/` with an explicit `// SAFETY:` comment explaining the upheld invariants.
 - **Sanitization & Atomicity**: Always route filenames through `src/core/filename.rs` and config/state/meta writes through `src/io/atomic_fs::write_atomic`.
+- **No build-path leaks**: never use `env!("CARGO_MANIFEST_DIR")` or similar macros in shipped code, and never write local absolute paths (user profile, computer name) into docs or the repo.
 - **Git Gate**: Stage explicit file paths only (`git add <paths>`); never `git add .`, `git add -A`, `--no-verify`, or `--force`.

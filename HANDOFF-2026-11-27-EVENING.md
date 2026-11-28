@@ -1,5 +1,8 @@
 # Handoff — Runtime ZIP Picker, Icons, Anti-Bot Hints (2026-11-27, evening)
 
+> **Historical snapshot.** Written during an earlier session and not updated since. For the current
+> state, release process and known traps read [docs/RUNBOOK.md](docs/RUNBOOK.md) first.
+
 ## Goal & phase
 
 LeanGet (Rust + GPUI 0.2.2, Windows 11). This session finished the pending

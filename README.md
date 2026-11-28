@@ -127,6 +127,8 @@ cargo build --release                       # leanget.exe + leanget-host.exe in 
 .\target\release\leanget.exe --smoke-exit-ms 1200   # headless smoke test
 ```
 
+No GitHub Actions? `pwsh -File packaging\release-local.ps1` builds a clean local release (see [docs/RUNBOOK.md](docs/RUNBOOK.md), which also documents the release process and project status).
+
 Packaging lives in [packaging/leanget.iss](packaging/leanget.iss) (Inno Setup) and [.github/workflows/release.yml](.github/workflows/release.yml) (portable `.zip`, binaries and checksums).
 
 ## Where your data lives

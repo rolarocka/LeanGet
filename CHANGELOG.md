@@ -2,6 +2,15 @@
 
 All notable changes to **LeanGet** are documented in this file.
 
+## [Unreleased]
+
+### Added
+- **`docs/RUNBOOK.md`:** current status, release process, personal-data audit, extension setup facts, screenshot method, known traps and open items, written for handing the work to other agents.
+- **`packaging/release-local.ps1`:** local release build (home directory remapped out of the binaries), scan of both executables for the user profile path and computer name, ZIP + standalone exe + `SHA256SUMS.txt`, smoke test. Used while GitHub Actions is unavailable.
+
+### Changed
+- Historical handoff and plan documents are marked as such; `AGENTS.md` and `INDEX.md` point to the runbook.
+
 ## [0.1.0] - 2026-11-28
 
 ### Added

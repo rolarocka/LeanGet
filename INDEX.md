@@ -24,7 +24,13 @@ LeanGet is a native Windows 11 HTTP/HTTPS download manager built with Rust, GPUI
 | GPUI Full Window (filters, search, right-click row context menu, remote-ZIP picker, duplicate guard, countdown power hooks, Re-auth, stats), Mini-View (edge snap, Dynamic Pill auto-collapse, `.url` dropzone), Settings (`SiteRule`, Schedule, Backdrop, Browser onboarding, Portable badge, Updates), `TextInput`, embedded SVG icon assets, and Theme (`primary_*` CTA + soft-tinted chips) | [ui/mod.rs](src/ui/mod.rs), [main_view.rs](src/ui/main_view.rs), [mini_view.rs](src/ui/mini_view.rs), [settings_view.rs](src/ui/settings_view.rs), [text_input.rs](src/ui/text_input.rs), [theme.rs](src/ui/theme.rs), [assets.rs](src/ui/assets.rs) |
 | Manifest V3 Chromium extension (pinned ID, download interception, `Alt+Click` bypass, popup Batch Link Grabber, cookies) | [manifest.json](extension/manifest.json), [background.js](extension/background.js), [batch.js](extension/batch.js), [content.js](extension/content.js), [popup.html](extension/popup.html), [popup.js](extension/popup.js) |
 | Windows `PerMonitorV2` manifest, icon resources, Inno Setup & GitHub Release workflow | [build.rs](build.rs), [leanget.rc](resources/leanget.rc), [leanget.iss](packaging/leanget.iss), [release.yml](.github/workflows/release.yml) |
-| Changelog, License (GNU GPL v3.0), Privacy Policy, Third-Party Notices & Handoff | [CHANGELOG.md](CHANGELOG.md), [LICENSE](LICENSE), [PRIVACY.md](PRIVACY.md), [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md), [HANDOFF.md](HANDOFF.md) |
+| Changelog, License (GNU GPL v3.0), Privacy Policy, Third-Party Notices & full license texts | [CHANGELOG.md](CHANGELOG.md), [LICENSE](LICENSE), [PRIVACY.md](PRIVACY.md), [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md), [THIRD_PARTY_LICENSES.txt](THIRD_PARTY_LICENSES.txt) |
+| **Runbook for humans and agents**: status, release process (local, Actions blocked), personal-data audit, traps, open items | [docs/RUNBOOK.md](docs/RUNBOOK.md) |
+| Local release build + packaging, license-text generator, Inno Setup | [release-local.ps1](packaging/release-local.ps1), [gen-third-party-licenses.js](packaging/gen-third-party-licenses.js), [leanget.iss](packaging/leanget.iss) |
+| About card (version, copyright, GPL notice, embedded license/privacy texts) | [legal.rs](src/ui/legal.rs), [updates.rs](src/ui/settings_view/cards/updates.rs) |
+| Extension setup flow (register host, clipboard address, Explorer folder, new browser window via `App Paths`) | [settings_view.rs](src/ui/settings_view.rs) (`add_extension_for_browser`, `sideload_extension`), [native_host_reg.rs](src/io/native_host_reg.rs) |
+| README screenshots | [docs/screenshots/](docs/screenshots/) |
+| Historical handoffs and plans (not current) | [HANDOFF.md](HANDOFF.md), [HANDOFF-2026-11-27-EVENING.md](HANDOFF-2026-11-27-EVENING.md), [BUGFIX-HANDOFF.md](BUGFIX-HANDOFF.md), [PLAN.md](PLAN.md) |
 
 ## Module & Directory Map
 
