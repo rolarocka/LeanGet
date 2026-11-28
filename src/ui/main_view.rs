@@ -1725,6 +1725,8 @@ impl Render for MainView {
                             ),
                     )
                     .when(!self.snapshot.items.is_empty(), |el| {
+                        let seg_active_bg =
+                            if theme.is_dark { theme.surface_hover } else { theme.bg };
                         let filter_chips = [
                             ("All", StatusFilter::All),
                             ("Active", StatusFilter::Active),
@@ -1739,7 +1741,15 @@ impl Render for MainView {
                                 .justify_between()
                                 .gap_2()
                                 .child(
-                                    div().flex().items_center().gap_1().children(
+                                    // Segmented control: one track, the active filter is a raised segment.
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(2.0))
+                                        .p(px(3.0))
+                                        .rounded(metrics::RADIUS_LG)
+                                        .bg(if theme.is_dark { theme.bg } else { theme.surface_hover })
+                                        .children(
                                         filter_chips.into_iter().enumerate().map(
                                             |(ix, (label, filter))| {
                                             let active = self.status_filter == filter;
@@ -1756,12 +1766,12 @@ impl Render for MainView {
                                                 .track_focus(&chip_handle)
                                                 .tab_stop(true)
                                                 .bg(if active {
-                                                    theme.selection_bg
+                                                    seg_active_bg
                                                 } else {
-                                                    theme.surface
+                                                    gpui::transparent_black()
                                                 })
                                                 .text_color(if active {
-                                                    theme.accent_text
+                                                    theme.text_primary
                                                 } else {
                                                     theme.text_muted
                                                 })
@@ -1771,23 +1781,12 @@ impl Render for MainView {
                                                 .border_1()
                                                 .border_color(if chip_focused {
                                                     theme.text_primary
-                                                } else if active {
-                                                    theme.accent
                                                 } else {
-                                                    theme.control_border
+                                                    gpui::transparent_black()
                                                 })
                                                 .hover(move |s| {
-                                                    s.bg(if active {
-                                                        theme.accent.opacity(if theme.is_dark {
-                                                            0.34
-                                                        } else {
-                                                            0.28
-                                                        })
-                                                    } else {
-                                                        theme.surface_hover
-                                                    })
+                                                    s.bg(seg_active_bg).text_color(theme.text_primary)
                                                 })
-                                                .active(|s| s.border_color(theme.accent))
                                                 .on_key_down(cx.listener(
                                                     move |this, ev: &gpui::KeyDownEvent, _, cx| {
                                                         if is_activation_key(ev) {
@@ -2827,14 +2826,14 @@ fn row_button(
         .px_2()
         .py_1()
         .rounded(metrics::RADIUS_MD)
-        .bg(theme.surface_alt)
+        // Ghost style: no resting fill or edge; the transparent border carries the focus ring.
         .border_1()
-        .border_color(theme.hairline)
+        .border_color(gpui::transparent_black())
         .text_size(px(13.0))
         .text_color(theme.text_primary)
         .cursor_pointer()
         .hover(|s| s.bg(theme.surface_hover))
-        .active(|s| s.bg(theme.surface_hover).border_color(theme.accent))
+        .active(|s| s.bg(theme.surface_hover))
         .child(label.into())
 }
 
@@ -2850,12 +2849,11 @@ fn row_icon_button(
         .px_2()
         .py_1()
         .rounded(metrics::RADIUS_MD)
-        .bg(theme.surface_alt)
         .border_1()
-        .border_color(theme.hairline)
+        .border_color(gpui::transparent_black())
         .cursor_pointer()
         .hover(|s| s.bg(theme.surface_hover))
-        .active(|s| s.bg(theme.surface_hover).border_color(theme.accent))
+        .active(|s| s.bg(theme.surface_hover))
         .child(icon(path, color))
 }
 
