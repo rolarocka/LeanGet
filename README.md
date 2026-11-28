@@ -1,85 +1,145 @@
+<div align="center">
+
 # LeanGet
 
-Minimalist, native Windows 11 HTTP/HTTPS download manager written in **Rust** with **GPUI (`0.2.2`)**, paired with a lightweight **Manifest V3 Chromium extension** via Native Messaging. Licensed under the **GNU General Public License v3.0**.
+**The download manager that stays out of your way, until you need it to go fast.**
 
-## Features
+A native Windows 11 download manager with multi-segment turbo, a floating mini bar, and a tray mode that uses about zero GPU memory.<br>
+Built with Rust, GPUI and Tokio. No Electron, no telemetry, no nonsense.
 
-- **Resilient Multi-Segment HTTP/HTTPS Engine (`reqwest` + `rustls-tls`)**
-  - Probes `HEAD` (with `Range: bytes=0-0` fallback) and splits supported downloads into `1–8` concurrent range segments (default `4`) with **dynamic work-stealing** (fast workers split lagging tail segments in half lock-safely), writing through 256 KiB buffers into `<filename>.leanget.part` + atomic `<filename>.leanget.meta`.
-  - True crash-safe resume with strict RFC 9110 `If-Range` strong-validator checks, cooperative segment retries honoring `Retry-After`, redirect-expiry fallback on `401`/`403`/`404`/`410`, per-host adaptive `429`/`503` concurrency backoff, and cookie-authenticated restart protection (`had_cookies`).
-  - **Night Mode / Bandwidth Schedule**: Optional time window (supports overnight spans such as `23:00–07:00`) governing automatic queued starts.
-  - **Per-Domain Site Rules**: Custom destination subfolder, connection cap (`1–8`), and automatic Mini-View surfacing per domain.
-  - Atomic finalization with retry backoff for Windows Defender / indexer locks, plus strict Windows filename resolution and collision deduplication.
-- **Universal Archives, Security & Privacy**
-  - **Proxy & Auto-Extraction**: Live HTTP proxy setting plus optional safe extraction of `.zip`, `.tar.gz`, `.tgz`, and `.tar` archives (path-traversal & symlink sanitized), with optional **Recycle Bin** cleanup of the source archive (`SHFileOperationW`).
-  - **Mark of the Web (`Zone.Identifier`)**: Optional NTFS `:Zone.Identifier` stream (`ZoneId=3`) written with redacted referrer/host URLs.
-  - **Automatic SHA-256 Verification**: Captures SHA-256 digests pasted with links and automatically displays `✓ Verified` / `✗ Mismatch` on completion.
-  - **Credential Hygiene**: Signed query parameters (`token`, `sig`, `x-amz-*`, `x-goog-*`, Azure SAS, `auth`, `key`, `hdnea`) are redacted in stored/UI logs; browser cookies stay strictly in memory (`skip_serializing`).
-- **Live Global Speed Limiter & Focus Mode**
-  - Shared `AtomicU64` token bucket (`Unlimited`, `2 MB/s`, `5 MB/s`, `10 MB/s`, custom MB/s) plus a 1-click **Focus 2M** toggle in Full Window & Tray that restores your prior speed limit.
-- **Three Window Modes**
-  - **Full Window**: URL intake bar (`Enter`, `Ctrl+V`, `.url` drag-and-drop), right-click row context menu, duplicate-download guard (*Open existing* / *Download again*), clipboard URL sniffer, status filter pills (`All`, `Active`, `Paused`, `Done`, `Failed`), live filename search, **Retry failed**, **Re-auth** button for expired browser auth, **Open** & **Reveal in Explorer**, `Shift+Click` delete with file, **Clear completed**, local lifetime stats, and session **After-Completion Hooks** (*Open Folder*, *Sleep*, or *Shutdown* with a 15 s cancelable countdown).
-  - **Fullscreen Do-Not-Disturb**: Automatically suppresses intrusive intake popups and window surfacing during fullscreen games, presentations, or lockscreen sessions (`SHQueryUserNotificationState`).
-  - **Floating Mini-View**: Rounded Windows 11 HUD (`HWND_TOPMOST`, `WS_EX_TOOLWINDOW`, `DWMWCP_ROUND`, optional **Acrylic / Mica** backdrop), magnetic screen-edge snapping (`18 px`), draggable and resizable (`280–760 × 64–520` px) with `◢` corner grip, optional **Dynamic Pill** idle auto-collapse (`168×34`), adjustable transparency (`35%–100%`), scrollable per-download detail mode (`>= 120 px` tall), and `.url` drag-and-drop dropzone.
-  - **Zero-VRAM Tray**: Minimizing or closing to tray drops DirectX surfaces (`~0 VRAM`) while the 2-thread Tokio engine and native Win32 tray thread (`Shell_NotifyIconW`, `SleepInhibitor`) stay running.
-- **Appearance, Portable Mode & Opt-In Updates**
-  - **System / Light / OLED Dark** themes, **Default / Strong** contrast, **7 curated presets** (including **Graphite Dark** and **Soft Paper**), **10 accent presets** with WCAG-AA primary CTA tokens and soft-tinted active chips, plus custom `#RRGGBB` hex colors for accent and background.
-  - **Portable Mode**: Place `portable.flag` (or `leanget.portable`) beside `leanget.exe` to store `config.toml` and `state.toml` inside `<exe_dir>\data\`.
-  - **Opt-In Update Check**: Manual **Check for updates** button in Settings (no startup network pings).
-- **Chromium Extension 2.0 (`extension/`)**: MV3 extension with a pinned Extension ID (`dkkgnfiiopeaacamdenhhjpgglpgohfc`) and self-healing Native Messaging registration on launch for Chrome, Brave, and Edge, featuring size-threshold interception, `Alt+Click` bypass (`content.js`), per-site pause toggle, incognito-isolated cookies, and a **Batch Page-Link Grabber** (`AddBatch`, up to 200 links filtered by Archives/Setup/Media/Docs or pattern).
+[![License: GPL v3](https://img.shields.io/badge/license-GPL%20v3-blue.svg)](LICENSE)
+![Platform: Windows 11](https://img.shields.io/badge/platform-Windows%2011-0078D4)
+![Rust 2024](https://img.shields.io/badge/rust-2024%20edition-orange)
+![Telemetry: none](https://img.shields.io/badge/telemetry-none-brightgreen)
 
-## Architecture
+<img src="docs/screenshots/main-dark.png" alt="LeanGet main window in the Carbon dark theme with active, completed and failed downloads" width="780">
+
+</div>
+
+---
+
+## Why LeanGet?
+
+| | |
+|---|---|
+| **Fast** | Every file is split into up to 8 range segments. Fast workers steal the tail of slow ones, so the last 5% does not crawl. |
+| **Tough** | Crash-safe resume with strict `If-Range` validation. Pull the plug mid-download, pick up where you left off. |
+| **Tiny** | One ~10 MB executable plus a ~270 KB browser bridge. Closing to tray frees the GPU surfaces entirely. |
+| **Private** | Zero telemetry, no startup pings, signed URLs and tokens redacted from every log. Updates are a button you press, not a service that phones home. |
+| **Pretty** | Windows 11 Mica, rounded corners, 7 curated themes, 10 accents, and theme tokens that are unit-tested for readable contrast. |
+
+## A quick look
+
+<table>
+  <tr>
+    <td width="50%"><img src="docs/screenshots/main-light.png" alt="LeanGet main window in the Off-White light theme"></td>
+    <td width="50%"><img src="docs/screenshots/settings-dark.png" alt="LeanGet settings with theme presets and accent colors"></td>
+  </tr>
+  <tr>
+    <td align="center"><sub><b>Light or dark.</b> Per-segment progress bars show where the work is happening.</sub></td>
+    <td align="center"><sub><b>Make it yours.</b> Presets, accents, custom hex colors, Mica or Acrylic.</sub></td>
+  </tr>
+</table>
+
+### The Mini View: downloads without the window
+
+An always-on-top floating bar that snaps to screen edges, shrinks to a tiny pill when idle, and accepts dropped `.url` files. Drag it, resize it, make it translucent.
+
+<div align="center">
+  <img src="docs/screenshots/mini-dark.png" alt="LeanGet Mini View in the dark theme showing three active downloads" width="460">
+  <img src="docs/screenshots/mini-light.png" alt="LeanGet Mini View in the light theme" width="460">
+</div>
+
+## Highlights
+
+### Speed and reliability
+- **Multi-segment engine** (`reqwest` + `rustls`): probes with `HEAD` (and a `Range: bytes=0-0` fallback), then runs 1 to 8 concurrent segments, 4 by default, with dynamic work-stealing.
+- **Crash-safe resume**: data lands in `<name>.leanget.part` with an atomic `.leanget.meta`. Resume uses strict RFC 9110 `If-Range` strong validators.
+- **Polite to servers**: cooperative retries honoring `Retry-After`, per-host adaptive backoff on `429`/`503`, and a redirect-expiry fallback for `401`/`403`/`404`/`410`.
+- **Live speed limiter**: Unlimited, 2, 5, 10 MB/s or any custom value. **Focus mode** caps you at 2 MB/s while you work and restores your previous limit with one click.
+- **Night Mode schedule**: let queued downloads start only inside a time window, including overnight spans such as `23:00` to `07:00`.
+- **Per-domain site rules**: custom subfolder, connection cap and Mini View surfacing per site.
+
+### Smart about files
+- **Automatic SHA-256**: paste a hash along with the link and LeanGet shows `✓ Verified` or `✗ Mismatch` when the download finishes.
+- **Remote ZIP inspector**: peek into a `.zip` on a server and download only the entries you pick, using a couple of tiny range requests.
+- **Auto-extract** `.zip`, `.tar.gz`, `.tgz` and `.tar` (path-traversal and symlink safe), with optional Recycle Bin cleanup of the archive.
+- **Mark of the Web**: optional NTFS `Zone.Identifier` stream (`ZoneId=3`) with redacted referrer and host URLs.
+- **Filename sanity**: RFC 5987 / `Content-Disposition` parsing, reserved-name and traversal protection, automatic de-duplication.
+
+### Made for Windows 11
+- **Three window modes**: Full window, floating Mini View, and a Zero-VRAM tray mode where the engine keeps running with no GPU surfaces alive.
+- **Native touches**: taskbar progress and flash, a sleep inhibitor while downloading, Explorer reveal, and an automatic Do-Not-Disturb guard that stays quiet during fullscreen games and presentations.
+- **After-completion hooks**: open the folder, sleep, or shut down, with a 15 second cancelable countdown.
+- **Clipboard sniffer, duplicate guard, retry failed, re-auth for expired browser sessions**, and a right-click menu on every row.
+- **Keyboard first**: everything is reachable with `Tab`, `Enter` and `Space`, with visible focus rings. Icon-only buttons explain themselves in a tooltip.
+
+### Browser integration
+A small Manifest V3 extension for Chrome, Brave and Edge hands downloads to LeanGet through Native Messaging.
+
+- Intercepts downloads above a size threshold (default 1 MB), or use the context menu entry **Download with LeanGet**.
+- `Alt+Click` bypasses the hand-off when you want the browser to handle a file.
+- **Batch Link Grabber**: collect up to 200 links from a page, filtered by Archives, Setup, Media, Docs or your own pattern.
+- Cookies and headers travel with the request so logged-in downloads just work. They stay in memory and are never written to disk.
+
+## Getting started
+
+### Install
+Grab the latest portable `.zip` and its `SHA256SUMS.txt` from the [Releases page](https://github.com/rolarocka/LeanGet/releases), unpack it anywhere and run `leanget.exe`. An Inno Setup script for a classic installer is included in [packaging/leanget.iss](packaging/leanget.iss).
+
+**Portable mode:** put an empty file named `portable.flag` next to `leanget.exe` and everything (config, state) lives in `<exe_dir>\data\`.
+
+### Connect your browser
+1. Launch `leanget.exe`, open **Settings** and click **Add to Chrome** (or **Edge** / **Brave**). LeanGet copies the extensions URL to your clipboard and highlights the `extension/` folder.
+2. Paste the URL into the address bar and switch on **Developer mode**.
+3. Drag the highlighted `extension/` folder onto the page, or use **Load unpacked**.
+
+The native host registers itself on every launch using the extension's pinned ID (`dkkgnfiiopeaacamdenhhjpgglpgohfc`), so there is nothing to configure by hand.
+
+### Or just paste a link
+Press `Ctrl+V` anywhere in the window, drop a `.url` file on it, or run `leanget.exe <url>` from a terminal.
+
+## Under the hood
 
 ```mermaid
 flowchart LR
-    EXT["Chromium Extension 2.0 (MV3)\nextension/background.js + content.js + popup.js"] -->|"Native Messaging\n(4-byte LE JSON)"| HOST["leanget-host.exe\nsrc/bin/leanget_host.rs"]
-    HOST -->|"Named Pipe\nper-user IPC name"| IPC["IpcServer (Single + AddBatch)\nsrc/io/ipc.rs"]
-    IPC --> ENG["DownloadEngine (Tokio 2 threads)\nsrc/core/engine.rs"]
-    ENG -->|"20 Hz watch::Receiver"| UI["GPUI Full / Mini / Dropped (0 VRAM)\nsrc/ui/"]
-    ENG -->|"~1 Hz Tooltip + SleepInhibitor"| TRAY["Win32 Tray Thread\nsrc/io/win32_tray.rs"]
+    EXT["Chromium Extension (MV3)\nextension/"] -->|"Native Messaging\n(4-byte LE JSON)"| HOST["leanget-host.exe\nsrc/bin/leanget_host.rs"]
+    HOST -->|"Named Pipe\nper-user, current-user DACL"| IPC["IpcServer\nsrc/io/ipc.rs"]
+    IPC --> ENG["DownloadEngine (Tokio)\nsrc/core/engine.rs"]
+    ENG -->|"20 Hz watch::Receiver"| UI["GPUI Full / Mini / Tray (0 VRAM)\nsrc/ui/"]
+    ENG -->|"~1 Hz tooltip + SleepInhibitor"| TRAY["Win32 Tray Thread\nsrc/io/win32_tray.rs"]
 ```
 
-For a complete file and intent map, see [INDEX.md](INDEX.md).
+- The engine is headless and knows nothing about the UI. It publishes immutable snapshots, and the views render them.
+- All `unsafe` Win32 and COM code is contained in `src/io/`, each call with a `// SAFETY:` comment.
+- Config, state and meta files are always written atomically (temp file, then replace).
 
-## Building from Source
+For a complete file and intent map, see [INDEX.md](INDEX.md). Contributors and coding agents should start with [AGENTS.md](AGENTS.md).
 
-### Prerequisites
-- Windows 11 (x64)
-- Rust toolchain (`rustc` / `cargo`, Edition 2024)
-- Windows 10/11 SDK (provides `rc.exe` and `fxc.exe` for GPUI release shader compilation)
+## Building from source
 
-### Commands
+**You need:** Windows 11 (x64), a Rust toolchain (Edition 2024), and the Windows 10/11 SDK (`rc.exe` and `fxc.exe` for GPUI shader compilation).
 
 ```powershell
-# Lint & unit/integration tests
-cargo clippy --all-targets -- -D warnings
-cargo test
-
-# Optimized release build (produces target\release\leanget.exe and target\release\leanget-host.exe)
-cargo build --release
-
-# Headless smoke verification
-.\target\release\leanget.exe --smoke-exit-ms 1200
+cargo clippy --all-targets -- -D warnings   # lint, zero warnings allowed
+cargo test                                  # unit and integration tests
+cargo build --release                       # leanget.exe + leanget-host.exe in target\release
+.\target\release\leanget.exe --smoke-exit-ms 1200   # headless smoke test
 ```
 
-Packaging & Releases: see [packaging/leanget.iss](packaging/leanget.iss) (Inno Setup) and [.github/workflows/release.yml](.github/workflows/release.yml) (automated portable `.zip` + binaries + `SHA256SUMS.txt`).
+Packaging lives in [packaging/leanget.iss](packaging/leanget.iss) (Inno Setup) and [.github/workflows/release.yml](.github/workflows/release.yml) (portable `.zip`, binaries and checksums).
 
-## Chromium Extension Setup (Chrome / Brave / Edge)
+## Where your data lives
 
-`leanget.exe` automatically registers its Native Messaging host on launch using the extension's pinned ID (`dkkgnfiiopeaacamdenhhjpgglpgohfc`).
+| What | Where |
+|---|---|
+| Config and state | `%APPDATA%\LeanGet\{config.toml, state.toml, leanget-host.json}` |
+| Portable mode | `<exe_dir>\data\` (when `portable.flag` exists next to `leanget.exe`) |
+| IPC pipe | `\\.\pipe\LeanGet.IPC.<random>`, published in `%LOCALAPPDATA%\LeanGet\ipc-pipe` |
 
-1. Launch `leanget.exe` → **Settings** → click **Add to Chrome** (or **Edge** / **Brave**). This copies the browser's extensions URL to your clipboard and highlights the `extension/` folder in Explorer.
-2. Paste (`Ctrl+V`) into your browser's address bar and enable **Developer mode**.
-3. Drag the highlighted `extension/` folder onto the extensions page (or click **Load unpacked** and select it).
+## License, privacy and third parties
 
-## Configuration & Data Paths
-
-- Standard mode: `%APPDATA%\LeanGet\{config.toml,state.toml,leanget-host.json}`
-- Portable mode (when `portable.flag` exists next to `leanget.exe`): `<exe_dir>\data\`
-- Single-instance & bridge IPC pipe: per-user `\\.\pipe\LeanGet.IPC.<random>`, published in `%LOCALAPPDATA%\LeanGet\ipc-pipe`
-
-## License, Privacy & Third Parties
-
-- **License**: GNU General Public License v3.0 — [LICENSE](LICENSE)
-- **Privacy Policy**: Zero telemetry / local-only data policy — [PRIVACY.md](PRIVACY.md)
-- **Third-Party Notices**: Crate & system dependency licenses — [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)
+- **License:** GNU General Public License v3.0, see [LICENSE](LICENSE)
+- **Privacy:** zero telemetry, local-only data, see [PRIVACY.md](PRIVACY.md)
+- **Third-party notices:** [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)
+- **Changelog:** [CHANGELOG.md](CHANGELOG.md)

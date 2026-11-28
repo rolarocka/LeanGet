@@ -18,6 +18,15 @@ All notable changes to **LeanGet** are documented in this file.
 - **New Theme Presets (`src/ui/settings_view.rs`):** Added **Graphite Dark** (`#16181d`) and **Soft Paper** (`#f4f6f8`) presets alongside the existing OLED/Light themes.
 
 ### Changed
+- **UI Review Pass (`src/ui/`, `src/main.rs`, `src/config.rs`):**
+  - Main window now has a `640×400` minimum size (config clamp raised to match) and the filter toolbar wraps instead of clipping `Clear completed` / the filter box.
+  - Long filenames end in a real `…` (`.line_clamp(1).text_ellipsis()`; GPUI `0.2.2` never draws the ellipsis with `.truncate()`).
+  - Hover tooltips (`TextTooltip` / `text_tooltip`) on icon-only controls: row remove, Mini-View opacity/pause/expand/hide, `After:` hook and speed pill.
+  - **Focus mode** moved from the status bar into the speed menu (it is a speed preset), and the speed pill shows `Focus · 2.0 MB/s` while active. The status bar reads `N active · speed · N done (size)`.
+  - Download rows are a hairline list on the window surface instead of a card per row, are tighter, and completed rows no longer draw a full green bar.
+  - Mini-View backdrop alpha raised from `0.78` to `0.92` so the window behind no longer shows through the speed/ETA text.
+  - Schedule card explains the hour window; Site Rules fields have visible labels instead of placeholder-only labels. `11 px` text raised to `12 px`.
+- **README:** rewritten with screenshots (`docs/screenshots/`).
 - **Embedded SVG Icons (`src/ui/assets.rs`, `resources/icons/`):** The Mini-View opacity/expand/hide buttons and the row dismiss/delete controls render 14 px monochrome SVGs (tinted by the theme text colour) instead of `◐ ↗ ×` glyphs; `Application::new().with_assets(...)` serves them from the binary (no external files).
 - **Theme Contrast & Chip Styling (`src/ui/theme.rs`, `src/ui/settings_view.rs`, `src/ui/main_view.rs`):**
   - Replaced dark solid active chips with soft-tinted `selection_bg` pills (`accent` border, `accent_text` label) that brighten smoothly on hover instead of darkening.

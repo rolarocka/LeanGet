@@ -55,6 +55,9 @@ Do **not** violate these constraints:
 2. **`reqwest` TLS**: Keep `reqwest = "0.12"` with `default-features = false, features = ["rustls-tls", "stream", "gzip"]`. Do not upgrade to `0.13` (pulls `aws-lc-rs`, requiring CMake/NASM).
 3. **Mini-View Dragging & Resizing**: `window.start_window_move()` is a no-op on Windows in GPUI `0.2.2`, and calling `SendMessageW(WM_NCLBUTTONDOWN, HTCAPTION)` inside a GPUI `on_mouse_down` handler causes a `RefCell` re-entrancy panic (`abort`). Keep the `SetCapture` + `GetCursorPos` + `SetWindowPos` + `ReleaseCapture` move pattern and register window-wide capture-phase `MouseMoveEvent`/`MouseUpEvent` resize listeners inside `canvas` (`DrawPhase::Paint`) driving `window.resize()` in `src/ui/mini_view.rs`.
 4. **Scrollable Containers**: GPUI `overflow_y_scroll()` requires `.id(...)` (`Stateful<Div>`).
+   - **Ellipsis**: use `.line_clamp(1).text_ellipsis()`, not `.truncate()` (it caches the unbounded measurement under `white-space: nowrap` and never draws `…`).
+   - **`uniform_list` rows must be equally tall** (download rows keep an invisible 4 px progress slot when completed).
+   - **Tooltips**: `.tooltip(text_tooltip(theme, "…"))` from `src/ui/mod.rs` on any icon-only control.
 5. **Async & Channel Primitives**:
    - Use `tokio::task::JoinSet::join_next()` in `select!` loops (cancel-safe; never `Vec::remove(0)`).
    - Use `watch::Sender::send_replace()` (not `.send()`, which is a no-op when 0 receivers are attached).
