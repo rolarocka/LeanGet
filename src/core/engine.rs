@@ -77,10 +77,34 @@ pub(in crate::core) struct ActiveControl {
     pub(in crate::core) last_sample_bytes: u64,
     pub(in crate::core) last_sample_at: Instant,
     pub(in crate::core) smoothed_speed: f64,
+    /// Slowly-averaged speed used only for the ETA, so the remaining time does not jitter with
+    /// bursty network/write throughput. Zero until the first non-zero sample.
+    pub(in crate::core) eta_speed: f64,
     pub(in crate::core) resume_after_stop: bool,
     /// Set by `cancel_remove(.., true)`: also delete the target if the task finishes anyway.
     pub(in crate::core) delete_target_on_remove: bool,
     pub(in crate::core) segment_counters: SegmentCounterList,
+}
+
+/// Time constant of the ETA speed average: long enough to ride out throughput bursts.
+const ETA_SPEED_TAU_SECS: f64 = 8.0;
+
+/// One step of a time-based exponential moving average, independent of the sampling interval.
+/// The first non-zero sample seeds the average.
+fn ema_step(prev: f64, sample: f64, dt_secs: f64, tau_secs: f64) -> f64 {
+    if prev <= 0.0 {
+        return sample.max(0.0);
+    }
+    let alpha = 1.0 - (-dt_secs.max(0.0) / tau_secs).exp();
+    prev + (sample - prev) * alpha
+}
+
+/// Remaining seconds for `total - downloaded` at `speed_bps`; `None` when the speed is unknown.
+fn eta_from_speed(total: u64, downloaded: u64, speed_bps: u64) -> Option<u64> {
+    if downloaded >= total {
+        return Some(0);
+    }
+    (total - downloaded).checked_div(speed_bps)
 }
 
 pub(in crate::core) const HOST_BACKOFF_SECS: u64 = 120;
@@ -806,6 +830,7 @@ impl DownloadEngine {
                 last_sample_bytes: initial_bytes,
                 last_sample_at: Instant::now(),
                 smoothed_speed: 0.0,
+                eta_speed: 0.0,
                 resume_after_stop: false,
                 delete_target_on_remove: false,
                 segment_counters: Arc::new(Mutex::new(Vec::new())),
@@ -932,7 +957,7 @@ impl DownloadEngine {
             return false;
         }
         let now = Instant::now();
-        let mut updates: Vec<(DownloadId, u64, u64, Vec<f32>)> = Vec::new();
+        let mut updates: Vec<(DownloadId, u64, u64, u64, Vec<f32>)> = Vec::new();
         for (id, ctrl) in &mut guard.active {
             let current = ctrl.live_bytes.load(Ordering::Relaxed);
             let elapsed = now
@@ -946,6 +971,7 @@ impl DownloadEngine {
                 } else {
                     ctrl.smoothed_speed * 0.7 + instant_bps * 0.3
                 };
+                ctrl.eta_speed = ema_step(ctrl.eta_speed, instant_bps, elapsed, ETA_SPEED_TAU_SECS);
                 ctrl.last_sample_bytes = current;
                 ctrl.last_sample_at = now;
             }
@@ -966,25 +992,25 @@ impl DownloadEngine {
                         .collect()
                 })
                 .unwrap_or_default();
-            updates.push((*id, current, ctrl.smoothed_speed.max(0.0) as u64, seg_fracs));
+            updates.push((
+                *id,
+                current,
+                ctrl.smoothed_speed.max(0.0) as u64,
+                ctrl.eta_speed.max(0.0) as u64,
+                seg_fracs,
+            ));
         }
 
         let mut total_sample_speed = 0u64;
-        for (id, downloaded, speed_bps, seg_fracs) in updates {
+        for (id, downloaded, speed_bps, eta_bps, seg_fracs) in updates {
             total_sample_speed = total_sample_speed.saturating_add(speed_bps);
             if let Some(item) = guard.items.iter_mut().find(|i| i.id == id) {
                 item.downloaded_bytes = downloaded;
                 item.speed_bps = speed_bps;
                 item.segment_progress = seg_fracs;
-                item.eta_secs = item.total_bytes.and_then(|total| {
-                    if speed_bps > 0 && total > downloaded {
-                        Some((total - downloaded) / speed_bps)
-                    } else if downloaded >= total {
-                        Some(0)
-                    } else {
-                        None
-                    }
-                });
+                item.eta_secs = item
+                    .total_bytes
+                    .and_then(|total| eta_from_speed(total, downloaded, eta_bps));
             }
         }
         guard.stats.peak_speed_bps = guard.stats.peak_speed_bps.max(total_sample_speed);
@@ -1147,6 +1173,48 @@ mod tests {
     use crate::core::test_support::*;
     use std::fs;
     use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn eta_average_ignores_short_throughput_bursts() {
+        // Steady 1 MB/s for a while, then one very bursty 50 ms sample at 10 MB/s.
+        let mut avg = 0.0;
+        for _ in 0..200 {
+            avg = ema_step(avg, 1_000_000.0, 0.1, ETA_SPEED_TAU_SECS);
+        }
+        let before = avg;
+        avg = ema_step(avg, 10_000_000.0, 0.05, ETA_SPEED_TAU_SECS);
+        assert!((avg - before) / before < 0.07, "burst moved the average too much: {avg}");
+    }
+
+    #[test]
+    fn eta_average_is_independent_of_sampling_interval() {
+        let (mut fine, mut coarse) = (1_000_000.0, 1_000_000.0);
+        for _ in 0..100 {
+            fine = ema_step(fine, 2_000_000.0, 0.1, ETA_SPEED_TAU_SECS);
+        }
+        for _ in 0..10 {
+            coarse = ema_step(coarse, 2_000_000.0, 1.0, ETA_SPEED_TAU_SECS);
+        }
+        assert!((fine - coarse).abs() / fine < 1e-6);
+    }
+
+    #[test]
+    fn eta_average_seeds_from_first_sample_and_converges() {
+        assert_eq!(ema_step(0.0, 500.0, 0.1, ETA_SPEED_TAU_SECS), 500.0);
+        let mut avg = 100.0;
+        for _ in 0..600 {
+            avg = ema_step(avg, 1000.0, 0.1, ETA_SPEED_TAU_SECS);
+        }
+        assert!((avg - 1000.0).abs() < 1.0);
+    }
+
+    #[test]
+    fn eta_from_speed_handles_unknown_speed_and_completion() {
+        assert_eq!(eta_from_speed(1000, 0, 100), Some(10));
+        assert_eq!(eta_from_speed(1000, 500, 0), None);
+        assert_eq!(eta_from_speed(1000, 1000, 0), Some(0));
+        assert_eq!(eta_from_speed(1000, 1200, 5), Some(0));
+    }
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
     use crate::config::*;
