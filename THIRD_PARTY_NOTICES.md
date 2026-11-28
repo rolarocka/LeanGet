@@ -27,7 +27,7 @@ This document lists the third-party software components resolved in `Cargo.lock`
 | `windows` | `0.61.3` | `MIT OR Apache-2.0` | <https://github.com/microsoft/windows-rs> |
 | `zip` | `2.6.1` | `MIT` | <https://github.com/zip-rs/zip2.git> |
 
-Note: `leanget-host` (`src/bin/leanget_host.rs`) compiles with zero third-party crate dependencies at runtime logic level beyond workspace linkage (`std` Win32/JSON framing).
+Note: `leanget-host` (`src/bin/leanget_host.rs`) uses only `std` plus the `windows` crate (Win32 pipe-server identity check); its JSON framing is hand-written. Both executables are linked with `/DEPENDENTLOADFLAG:0x800` (`build.rs`), which adds no third-party component.
 
 ## 2. Transitive Rust Crate License Summary (`Cargo.lock`, 617 Packages)
 
