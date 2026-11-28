@@ -46,8 +46,8 @@ Run all checks from the repository root:
 ```pwsh
 cargo clippy --all-targets -- -D warnings
 cargo test
-node extensionatch.test.js
-node extensionsender.test.js
+node extension\batch.test.js
+node extension\sender.test.js
 cargo build --release
 .\target\release\leanget.exe --smoke-exit-ms 1200
 ```
