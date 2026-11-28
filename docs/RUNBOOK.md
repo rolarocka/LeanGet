@@ -197,6 +197,10 @@ Source review is not visual verification. The method used for the 2026-11-28 UI 
   packs the same files as `release-local.ps1`; the tag/version check is now in `release.yml`);
   decide on provenance of icons; make the repository public when the owner says so (run section 5
   again first); after that, verify the in-app update check finds the newest release.
+- Installer with browser integration: decided for later, planned in
+  [INSTALLER-PLAN.md](INSTALLER-PLAN.md). Until then releases ship the portable ZIP (recommended)
+  plus the standalone exe, whose release notes say it cannot set up the browser bridge.
+- Latest session handoff: [HANDOFF-2026-11-28.md](../HANDOFF-2026-11-28.md).
 
 ## 11. Security review (2026-11-28, fixed in 0.1.1)
 
