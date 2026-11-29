@@ -205,6 +205,17 @@ Source review is not visual verification. The method used for the 2026-11-28 UI 
   decided for later, planned in
   [INSTALLER-PLAN.md](INSTALLER-PLAN.md). Until then releases ship the portable ZIP (recommended)
   plus the standalone exe, whose release notes say it cannot set up the browser bridge.
+  Velopack spike passed in Windows Sandbox on 2026-11-29 (results in INSTALLER-PLAN.md).
+- **Fixed after 0.1.2 (not released yet): exes needed the VC++ runtime.** `leanget.exe` and
+  `leanget-host.exe` (0.1.0 to 0.1.2) imported `VCRUNTIME140.dll`; on a clean Windows without the
+  Visual C++ Redistributable they failed with "VCRUNTIME140.dll not found" (seen in Windows
+  Sandbox, 2026-11-29). Now `.cargo/config.toml` links the static C runtime; `release-local.ps1`
+  repeats the flag (its `RUSTFLAGS` replaces the config) and fails the release when an exe still
+  imports `VCRUNTIME140.dll`, `VCRUNTIME140_1.dll` or `MSVCP140.dll`; `release.yml` has the same
+  check. Users of 0.1.x without the redistributable need the next release. Evidence (2026-11-29,
+  fresh Sandbox without `vcruntime140.dll`): old 0.1.2 build shows the loader error dialog, the
+  static build passes `--smoke-exit-ms 1200` with exit 0; the DLL planting check (fake `dwmapi.dll`
+  and `dxgi.dll` next to the static build) still exits 0.
 - Latest session handoff: [HANDOFF-2026-11-28-EVENING.md](../HANDOFF-2026-11-28-EVENING.md) (R2-R4 audit
   state); the release handoff before it is [HANDOFF-2026-11-28.md](../HANDOFF-2026-11-28.md).
 - Doc archive (2026-11-28): the four historical snapshots from the repository root (`HANDOFF.md`,
@@ -225,7 +236,7 @@ registry calls, update check and the release pipeline. A separate reviewer valid
 | S3 | Bidi controls (U+202E ...) kept in filenames, extension spoofing | P3 | replaced with `_` (`filename.rs`) | `bidi_controls_cannot_spoof_the_extension`; red without the fix |
 | S4 | Extension background accepted `add_batch` / `ping` from any sender (content scripts in web renderers) | P3 | `extension/sender.js` check | `node extension/sender.test.js`; not tested in a live browser |
 | S5 | Extraction overwrote files in an existing folder of the same name | P3 | unique `<name> (n)` folder, `name (n).ext` for Remote ZIP | `extraction_never_overwrites_an_existing_folder`, `tests/remote_zip_ranges.rs` |
-| S6 | DLL planting from the exe folder (static imports of non-KnownDLLs) | P3 | `/DEPENDENTLOADFLAG:0x800` | fake `dwmapi.dll` next to the exe: loader failure before, exit 0 after (also with fake `dxgi.dll`, `VCRUNTIME140.dll`) |
+| S6 | DLL planting from the exe folder (static imports of non-KnownDLLs) | P3 | `/DEPENDENTLOADFLAG:0x800` | fake `dwmapi.dll` next to the exe: loader failure before, exit 0 after (also with fake `dxgi.dll`, `VCRUNTIME140.dll`; since the static C runtime the exes no longer import `VCRUNTIME140.dll` at all) |
 | S7 | Release workflow: actions on mutable tags with `contents: write`, no `--locked` | P3 | SHAs pinned, `--locked`, tag check | workflow not run (Actions blocked) |
 
 Checked and found sound: named pipe (DACL current user + SYSTEM + Administrators,

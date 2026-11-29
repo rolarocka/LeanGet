@@ -52,7 +52,8 @@ if (-not $SkipChecks) {
 # (`trim-paths` is not stable in current Cargo, and env!("CARGO_MANIFEST_DIR") must stay unused.)
 $profileDir = $env:USERPROFILE
 $remap = @("--remap-path-prefix=$profileDir=C:\build", "--remap-path-prefix=$($profileDir -replace '\\', '/')=C:/build")
-$env:RUSTFLAGS = $remap -join ' '
+# RUSTFLAGS replaces .cargo/config.toml, so the static C runtime flag must be repeated here.
+$env:RUSTFLAGS = (@('-C', 'target-feature=+crt-static') + $remap) -join ' '
 $env:CARGO_TARGET_DIR = $TargetDir
 cargo build --locked --release
 if ($LASTEXITCODE -ne 0) { throw 'release build failed' }
@@ -79,6 +80,15 @@ foreach ($exe in 'leanget.exe', 'leanget-host.exe') {
     }
 }
 Write-Host 'Binary scan clean.'
+
+# Runtime scan: a clean Windows has no Visual C++ Redistributable, so the exes must not import it.
+foreach ($exe in 'leanget.exe', 'leanget-host.exe') {
+    $bytes = [IO.File]::ReadAllBytes((Join-Path $rel $exe))
+    foreach ($dll in 'VCRUNTIME140.dll', 'VCRUNTIME140_1.dll', 'MSVCP140.dll') {
+        if (Find-Bytes $bytes $dll) { throw "$exe imports ${dll}: build with -C target-feature=+crt-static" }
+    }
+}
+Write-Host 'Runtime scan clean (static C runtime).'
 
 # Package exactly like release.yml.
 $stage = Join-Path $OutDir "stage\LeanGet-$Tag-win64-portable"

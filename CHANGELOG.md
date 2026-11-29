@@ -4,6 +4,12 @@ All notable changes to **LeanGet** are documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+- **App did not start on a clean Windows (`.cargo/config.toml`, `packaging/release-local.ps1`, `.github/workflows/release.yml`):** `leanget.exe` and `leanget-host.exe` (0.1.0–0.1.2) imported `VCRUNTIME140.dll`, so on a PC without the Visual C++ Redistributable they failed with "VCRUNTIME140.dll was not found" (found in Windows Sandbox). Both are now linked with the static C runtime (`-C target-feature=+crt-static`), and the release script and workflow fail when a built exe still imports `VCRUNTIME140.dll`, `VCRUNTIME140_1.dll` or `MSVCP140.dll`.
+
+### Added
+- **Velopack installer spike (`packaging/velopack-spike/`, `docs/INSTALLER-PLAN.md`):** throwaway crate plus Sandbox scripts that proved install, native-host registration, update and uninstall with Velopack 1.2.161; not part of the shipped app.
+
 ### Changed
 - **Docs archive:** the four historical snapshots in the repository root (`HANDOFF.md`, `HANDOFF-2026-11-27-EVENING.md`, `BUGFIX-HANDOFF.md`, `PLAN.md`) moved to `docs/archive/2026-11/` with `git mv`; links in `INDEX.md` and the moved files rewritten; `.ignore` hides the archive from searches. `docs/RUNBOOK.md` points to the latest handoff and records the archive rule.
 

@@ -80,6 +80,7 @@ Do **not** violate these constraints:
 - **`unsafe` Containment**: Keep all `unsafe` Win32/COM calls inside `src/io/` with an explicit `// SAFETY:` comment explaining the upheld invariants.
 - **Mark of the Web**: every file LeanGet writes from the network (downloads, auto-extracted archive entries, Remote ZIP entries) gets the `Zone.Identifier` stream when `write_zone_identifier` is on (`archive::ZoneMark`). Never add a write path that skips it.
 - **DLL search order**: keep `cargo:rustc-link-arg-bins=/DEPENDENTLOADFLAG:0x800` in `build.rs`; it stops DLL planting from the exe folder (`docs/RUNBOOK.md` section 11).
+- **Static C runtime**: keep `target-feature=+crt-static` in `.cargo/config.toml` and in every `RUSTFLAGS` a script sets (`RUSTFLAGS` replaces the config); a clean Windows has no `VCRUNTIME140.dll` (`docs/RUNBOOK.md` section 10).
 - **Sanitization & Atomicity**: Always route filenames through `src/core/filename.rs` and config/state/meta writes through `src/io/atomic_fs::write_atomic`.
 - **No build-path leaks**: never use `env!("CARGO_MANIFEST_DIR")` or similar macros in shipped code, and never write local absolute paths (user profile, computer name) into docs or the repo.
 - **Git Gate**: Stage explicit file paths only (`git add <paths>`); never `git add .`, `git add -A`, `--no-verify`, or `--force`.
