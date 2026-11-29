@@ -11,7 +11,7 @@ _Last updated: 2026-11-29 (release `v0.1.3`: static C runtime; Velopack spike)._
 
 | Item | State |
 |---|---|
-| Version | `0.1.3` (`Cargo.toml`, extension `manifest.json`, `packaging/leanget.iss`), tag `v0.1.3`, to be published as GitHub Release (Latest) with the owner's OK. `v0.1.0` to `v0.1.2` stay published as earlier releases (they need the VC++ runtime, see section 10). |
+| Version | `0.1.3` (`Cargo.toml`, extension `manifest.json`, `packaging/leanget.iss`), tag `v0.1.3`, published as GitHub Release (marked Latest) on 2026-11-29; asset digests match `SHA256SUMS.txt` (ZIP `bdbbe28b…d142`, exe `b80bdfe1…fac0`). `v0.1.0` to `v0.1.2` stay published as earlier releases (they need the VC++ runtime, see section 10). |
 | Repository | GitHub `rolarocka/LeanGet`, **private**. The owner decided (2026-11-28) to keep it private until the Actions quota returns at the start of the next month and will say when to make it public. |
 | GitHub Actions | **Blocked**: the account's Actions quota/billing is exhausted until the next billing month. Every pushed tag starts a run that fails immediately with a billing message. Releases are therefore built locally (section 4). |
 | Release assets | `LeanGet-v<version>-win64-portable.zip`, `leanget-v<version>-win64.exe`, `SHA256SUMS.txt`, built by `packaging/release-local.ps1` |
