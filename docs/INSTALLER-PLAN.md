@@ -1,11 +1,79 @@
 # Plan: Windows installer with browser integration and auto-update
 
-_Status: planned, not started (2026-11-28). Owner decision: build it later, preferably with
+_Status: step 1 (fact check) done 2026-11-29, spike not started. Owner decision: build it later, preferably with
 **Velopack**; Inno Setup stays the fallback. Until then releases ship the portable ZIP (recommended)
 plus the standalone exe._
 
-> Velopack facts below come from prior knowledge and are **not yet verified** against the current
-> Velopack documentation and crate. Step 1 verifies them before anything is built.
+> Step 1 (fact check) was done on 2026-11-29 from docs.rs, crates.io and docs.velopack.io; see
+> "Verified facts" below. Points still marked _open_ are checked in the spike.
+
+## Verified facts (2026-11-29)
+
+| Topic | Fact | Source |
+|---|---|---|
+| Crate | `velopack` **1.2.161** is the latest stable (2026-09-29); `1.3.39-g8d2844f` is a pre-release. MIT, MSRV 1.75, no default features. Pin `=1.2.161`. | crates.io API, docs.rs |
+| Crate deps | `ureq ^3.4` (second HTTP stack next to `reqwest`), `zip`, `windows ^0.62`, `semver`, `regex`, … TLS backend of `ureq` _open_: must not pull `aws-lc-rs`/CMake (AGENTS.md section 5, item 2); check with `cargo tree -i aws-lc-sys`. | docs.rs |
+| Startup | `VelopackApp::build().run()` must be the first call in `main`; it may exit or restart the process. Rust only exposes `on_first_run` and `on_restarted`; `set_auto_apply_on_startup` is **on** by default. | docs.rs `VelopackApp` |
+| Hooks | Velopack starts the main exe with `--veloapp-install` (30 s), `--veloapp-obsolete` (15 s), `--veloapp-updated` (15 s), `--veloapp-uninstall` (30 s); no UI, cannot cancel. The crate maps them to `on_after_install_fast_callback`, `on_before_update_fast_callback`, `on_after_update_fast_callback`, `on_before_uninstall_fast_callback` (Windows only); `run()` calls the hook, then `exit(0)`. When the app is not installed, `run()` just returns (dev and smoke runs unaffected). | docs.velopack.io/integrating/hooks; crate source `src/app.rs` 1.2.161 (docs.rs page omits them) |
+| Deps check | `cargo tree` with `velopack =1.2.161`: `ureq 3.5.2` with `rustls` + `ring` + `webpki-roots`; no `aws-lc-*`, `cmake`, `native-tls` or `openssl`. | local `cargo tree`, 2026-11-29 |
+| Updates | `UpdateManager::new(source, options, locator)` fails when not installed; `check_for_updates` → `download_updates(&info, progress)` → `apply_updates_and_restart` (exits immediately). `wait_exit_then_apply_updates` waits max. 60 s. | docs.rs `UpdateManager` |
+| GitHub source | `GithubSource::new(repo_url, access_token: Option<String>, prerelease)`; unauthenticated = 60 requests/h per IP. Proxy support _open_ (`UpdateOptions`/`HttpOptions` not read yet). | docs.rs `GithubSource` |
+| Layout | Per-user, no elevation: `%LocalAppData%\{packId}\` holds `Update.exe`, a root stub `{App}.exe` for shortcuts, and `current\` (replaced completely on update). Updater kills processes that lock `current\`. Shortcuts default `Desktop,StartMenuRoot`. Uninstall registry key _open_. | docs.velopack.io/packaging/operating-systems/windows |
+| `vpk` | `dotnet tool update -g vpk`, needs the **.NET 8 SDK**. `vpk pack -u <id> -v <ver> -p <dir> -e leanget.exe --icon … --packTitle … --shortcuts … --noPortable --signParams …`; output in `Releases\`. `vpk upload github --repoUrl --token [--publish] [--merge]`. Exact output file names _open_. | docs.velopack.io/reference/cli |
+| Caveats | Unsigned packages "may be flagged as a virus" (docs). Setup.exe is one-click (splash only). One `--mainExe`; extra exes like `leanget-host.exe` are just files in the package. | docs.velopack.io |
+
+### Consequences for the design
+
+1. **Hooks via the crate's fast callbacks.** `VelopackApp::build()...run()` goes first in `main`,
+   before `claim_single_instance`; the callbacks call `register_native_host` /
+   `unregister_native_host` and must not touch GPUI, the pipe or the config UI.
+2. **Pack id must not be `LeanGet`.** `%LocalAppData%\LeanGet\ipc-pipe` already holds the pipe
+   discovery file, and Velopack installs into `%LocalAppData%\{packId}\`. Use a distinct id such as
+   `LeanGet.App` (to be decided), or the uninstaller could wipe the discovery folder.
+3. **Native host path:** point the manifest at `%LocalAppData%\{packId}\current\leanget-host.exe`;
+   the path is stable, the files behind it change on update. Spike checks that Chrome keeps the
+   unpacked extension in `current\extension` working after `current\` was replaced.
+4. **Auto-apply on startup off** (`set_auto_apply_on_startup(false)`): LeanGet may be mid-download in
+   the tray; updates apply only after the user clicks "Restart to update".
+5. **Private repository:** an access token must never ship in the binary, so in-app updates work only
+   once the repository is public (or via `HttpSource` on another host). Until then: installer only,
+   update check stays as today.
+6. **Portable mode:** an installed copy must never honour `portable.flag`; build with `--noPortable`
+   and keep our own portable ZIP.
+7. **Build machine:** only .NET runtimes 8/9/10 are installed, no SDK; Windows Sandbox is not enabled.
+   Both are prerequisites for the spike (owner runs the install and enables the feature).
+
+### Spike prepared (2026-11-29)
+
+`packaging/velopack-spike/`: own crate `velospike` (own workspace, never shipped; clippy clean) that
+registers the native host in the install/update hooks, removes it before uninstall, and updates from
+a local feed. `spike.ps1` builds releases 0.0.1 and 0.0.2 with pack id `LeanGet.Spike` and writes a
+network-less `out\spike.wsb`; `CHECKLIST.md` holds the seven pass/kill checks.
+
+Build tools: .NET SDK 8.0.428 per user in `%LOCALAPPDATA%\Microsoft\dotnet` (not on PATH; the
+script sets `DOTNET_ROOT`), `vpk` 1.2.161 as a global dotnet tool (the fresh SDK has no NuGet
+source; install with `--add-source https://api.nuget.org/v3/index.json`; `vpk` has no `--version`).
+Packages built 2026-11-29: `Setup.exe` ≈ 10 MB, full `.nupkg` ≈ 2.9 MB, delta 0.0.1 → 0.0.2 5 KB;
+the feed is `releases.win.json` (plus a legacy `RELEASES`).
+
+### Spike result (Windows Sandbox, 2026-11-29): keep Velopack
+
+Driven from the host with `wsb exec` and `sandbox-test.ps1` (phases `install`, `edge`, `update`,
+`uninstall`); reports land in the writable mapped `results\` folder.
+
+| # | Check | Result |
+|---|---|---|
+| 0 | First run with default build | **FAIL → fixed:** `VCRUNTIME140.dll` missing on clean Windows, every hook failed, Setup said "partially successful". Spike now builds with `+crt-static`. Same defect in the released LeanGet exes (RUNBOOK section 10). |
+| 1 | Install 0.0.1 | PASS: no UAC, `%LocalAppData%\LeanGet.Spike\{current,packages,Update.exe,LeanGet Spike.exe}`, Start menu `LeanGet Spike.lnk`, uninstall entry `HKCU\…\Uninstall\LeanGet.Spike` → `Update.exe --uninstall`; log `after-install 0.0.1 … Ok`, `first run 0.0.1`. |
+| 2 | Native-host keys | PASS: all three keys → `%APPDATA%\LeanGet\leanget-host.json`, `path` = `…\LeanGet.Spike\current\leanget-host.exe`. |
+| 3 | Edge loads `current\extension` | PASS (via `--load-extension`, not the "Load unpacked" button): id `dkkgnfiiopeaacamdenhhjpgglpgohfc`, path in `current\`, no disable reasons. |
+| 4 | Update 0.0.1 → 0.0.2 | PASS: `update available` → `before-update 0.0.1` → `after-update 0.0.2 … Ok` → `restarted after update 0.0.2`; uninstall entry shows 0.0.2. Restart drops the original args. |
+| 5 | After update | PASS: keys and manifest unchanged; Edge kept running during the update (8 processes, not killed); extension still loads from the same path. "Load unpacked" persistence across an update not tested directly (same path, so expected fine). |
+| 6 | Uninstall | PASS: hook deleted the three keys and `leanget-host.json`; app folder, uninstall entry and shortcut gone. |
+| 7 | Defender / SmartScreen | **UNVERIFIED:** Defender is inactive inside the Sandbox (engine 0.0.0.0) and on the host; files ran from a mapped folder without Mark of the Web, so SmartScreen was not triggered. |
+
+Decision input: no kill criterion hit. Next: product integration (steps 3–7), with `+crt-static`
+first, and an AV check of the signed or unsigned Setup on a machine with active Defender.
 
 ## Why
 
@@ -109,3 +177,6 @@ Run in Windows Sandbox or a clean VM, never on the owner's machine (RUNBOOK trap
 - Keep publishing the standalone exe once the setup exists?
 - Code signing: worth paying for before the repository is public?
 - Auto-update: only notify, or download and install automatically after confirmation?
+- Pack id (install folder `%LocalAppData%\<id>`): `LeanGet.App` or another name (not `LeanGet`)?
+- Go-ahead to install the .NET 8 SDK and `vpk` (pinned) and to enable Windows Sandbox (needs admin
+  and a reboot)?
