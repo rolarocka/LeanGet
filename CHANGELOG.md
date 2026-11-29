@@ -4,6 +4,8 @@ All notable changes to **LeanGet** are documented in this file.
 
 ## [Unreleased]
 
+## [0.1.3] - 2026-11-29
+
 ### Fixed
 - **App did not start on a clean Windows (`.cargo/config.toml`, `packaging/release-local.ps1`, `.github/workflows/release.yml`):** `leanget.exe` and `leanget-host.exe` (0.1.0–0.1.2) imported `VCRUNTIME140.dll`, so on a PC without the Visual C++ Redistributable they failed with "VCRUNTIME140.dll was not found" (found in Windows Sandbox). Both are now linked with the static C runtime (`-C target-feature=+crt-static`), and the release script and workflow fail when a built exe still imports `VCRUNTIME140.dll`, `VCRUNTIME140_1.dll` or `MSVCP140.dll`.
 

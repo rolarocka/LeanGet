@@ -5,13 +5,13 @@ checked for personal data, what went wrong before, and what is still open. Read 
 [AGENTS.md](../AGENTS.md) (coding rules) and [INDEX.md](../INDEX.md) (file map). Keep this file
 current: when you change a process or learn a trap, update it in the same commit.
 
-_Last updated: 2026-11-28 (release `v0.1.2`; docs archive)._
+_Last updated: 2026-11-29 (release `v0.1.3`: static C runtime; Velopack spike)._
 
 ## 1. Status snapshot
 
 | Item | State |
 |---|---|
-| Version | `0.1.2` (`Cargo.toml`, extension `manifest.json`, `packaging/leanget.iss`), tag `v0.1.2`, published as GitHub Release (marked Latest). `v0.1.0` and `v0.1.1` stay published as earlier releases. |
+| Version | `0.1.3` (`Cargo.toml`, extension `manifest.json`, `packaging/leanget.iss`), tag `v0.1.3`, to be published as GitHub Release (Latest) with the owner's OK. `v0.1.0` to `v0.1.2` stay published as earlier releases (they need the VC++ runtime, see section 10). |
 | Repository | GitHub `rolarocka/LeanGet`, **private**. The owner decided (2026-11-28) to keep it private until the Actions quota returns at the start of the next month and will say when to make it public. |
 | GitHub Actions | **Blocked**: the account's Actions quota/billing is exhausted until the next billing month. Every pushed tag starts a run that fails immediately with a billing message. Releases are therefore built locally (section 4). |
 | Release assets | `LeanGet-v<version>-win64-portable.zip`, `leanget-v<version>-win64.exe`, `SHA256SUMS.txt`, built by `packaging/release-local.ps1` |
@@ -206,13 +206,13 @@ Source review is not visual verification. The method used for the 2026-11-28 UI 
   [INSTALLER-PLAN.md](INSTALLER-PLAN.md). Until then releases ship the portable ZIP (recommended)
   plus the standalone exe, whose release notes say it cannot set up the browser bridge.
   Velopack spike passed in Windows Sandbox on 2026-11-29 (results in INSTALLER-PLAN.md).
-- **Fixed after 0.1.2 (not released yet): exes needed the VC++ runtime.** `leanget.exe` and
+- **Fixed in 0.1.3: exes needed the VC++ runtime.** `leanget.exe` and
   `leanget-host.exe` (0.1.0 to 0.1.2) imported `VCRUNTIME140.dll`; on a clean Windows without the
   Visual C++ Redistributable they failed with "VCRUNTIME140.dll not found" (seen in Windows
   Sandbox, 2026-11-29). Now `.cargo/config.toml` links the static C runtime; `release-local.ps1`
   repeats the flag (its `RUSTFLAGS` replaces the config) and fails the release when an exe still
   imports `VCRUNTIME140.dll`, `VCRUNTIME140_1.dll` or `MSVCP140.dll`; `release.yml` has the same
-  check. Users of 0.1.x without the redistributable need the next release. Evidence (2026-11-29,
+  check. Users of 0.1.0–0.1.2 without the redistributable need 0.1.3. Evidence (2026-11-29,
   fresh Sandbox without `vcruntime140.dll`): old 0.1.2 build shows the loader error dialog, the
   static build passes `--smoke-exit-ms 1200` with exit 0; the DLL planting check (fake `dwmapi.dll`
   and `dxgi.dll` next to the static build) still exits 0.
