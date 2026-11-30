@@ -3,7 +3,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use reqwest::header::{ACCEPT_ENCODING, CONTENT_RANGE, HeaderMap, RANGE};
+use reqwest::header::{ACCEPT_ENCODING, CONTENT_LENGTH, CONTENT_RANGE, HeaderMap, RANGE};
 use reqwest::{Client, Response};
 use tokio::sync::watch;
 
@@ -369,15 +369,45 @@ async fn send_range_request(
     .await
 }
 
+/// Reads a response body, refusing to buffer more than `expected_len` bytes. An over-long
+/// `Content-Length` is rejected from the header before any payload is read, and the streamed body
+/// is hard-capped so a lying/chunked server cannot make us buffer an unbounded response.
 async fn read_response_body(
     response: Response,
+    expected_len: u64,
     body_timeout: Duration,
     cancel: &watch::Receiver<()>,
 ) -> Result<Vec<u8>, RemoteZipError> {
+    if let Some(declared) = response
+        .headers()
+        .get(CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        && declared > expected_len
+    {
+        return Err(RemoteZipError::BodyLengthMismatch {
+            expected: expected_len,
+            actual: declared,
+        });
+    }
+
+    let mut response = response;
     with_cancel(cancel, async {
-        match tokio::time::timeout(body_timeout, response.bytes()).await {
-            Ok(Ok(bytes)) => Ok(bytes.to_vec()),
-            Ok(Err(err)) => Err(err.into()),
+        let read = async {
+            let mut body: Vec<u8> = Vec::new();
+            while let Some(chunk) = response.chunk().await? {
+                body.extend_from_slice(&chunk);
+                if body.len() as u64 > expected_len {
+                    return Err(RemoteZipError::BodyLengthMismatch {
+                        expected: expected_len,
+                        actual: body.len() as u64,
+                    });
+                }
+            }
+            Ok::<Vec<u8>, RemoteZipError>(body)
+        };
+        match tokio::time::timeout(body_timeout, read).await {
+            Ok(result) => result,
             Err(_) => Err(RemoteZipError::Timeout("HTTP response body")),
         }
     })
@@ -444,11 +474,9 @@ pub async fn inspect_remote_zip(
         .ok_or(RemoteZipError::InvalidContentRange)?;
     let (tail_offset, tail_end, _total_size) =
         parse_content_range_bounds(cr1).ok_or(RemoteZipError::InvalidContentRange)?;
-    let tail_bytes = read_response_body(resp1, ZIP_BODY_TIMEOUT, cancel).await?;
-    ensure_body_len(
-        tail_end.saturating_sub(tail_offset).saturating_add(1),
-        tail_bytes.len(),
-    )?;
+    let tail_expected = tail_end.saturating_sub(tail_offset).saturating_add(1);
+    let tail_bytes = read_response_body(resp1, tail_expected, ZIP_BODY_TIMEOUT, cancel).await?;
+    ensure_body_len(tail_expected, tail_bytes.len())?;
 
     let (cd_offset, cd_size) = parse_central_dir_bounds(&tail_bytes, tail_offset)?;
     if cd_size == 0 {
@@ -479,7 +507,7 @@ pub async fn inspect_remote_zip(
         .and_then(|v| v.to_str().ok())
         .ok_or(RemoteZipError::InvalidContentRange)?;
     validate_content_range(cr2, cd_offset, expected_end)?;
-    let cd_bytes = read_response_body(resp2, ZIP_BODY_TIMEOUT, cancel).await?;
+    let cd_bytes = read_response_body(resp2, cd_size, ZIP_BODY_TIMEOUT, cancel).await?;
     ensure_body_len(cd_size, cd_bytes.len())?;
     parse_entries_from_central_dir(&cd_bytes)
 }
@@ -583,11 +611,9 @@ async fn fetch_range(
         .and_then(|v| v.to_str().ok())
         .ok_or(RemoteZipError::InvalidContentRange)?;
     validate_content_range(header, start, end_inclusive)?;
-    let body = read_response_body(resp, ZIP_BODY_TIMEOUT, cancel).await?;
-    ensure_body_len(
-        end_inclusive.saturating_sub(start).saturating_add(1),
-        body.len(),
-    )?;
+    let expected = end_inclusive.saturating_sub(start).saturating_add(1);
+    let body = read_response_body(resp, expected, ZIP_BODY_TIMEOUT, cancel).await?;
+    ensure_body_len(expected, body.len())?;
     Ok(body)
 }
 
@@ -1022,10 +1048,157 @@ mod tests {
         )
         .await
         .expect("headers arrive");
-        let err = read_response_body(response, Duration::from_millis(200), &cancel)
+        let err = read_response_body(response, 10, Duration::from_millis(200), &cancel)
             .await
             .unwrap_err();
         assert!(matches!(err, RemoteZipError::Timeout("HTTP response body")));
+        server.abort();
+    }
+
+    /// Spawns a one-shot server that answers the first request with `response_bytes` and then
+    /// holds the connection open, returning its `127.0.0.1` address.
+    async fn spawn_one_shot_server(
+        response_bytes: Vec<u8>,
+    ) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = [0u8; 1024];
+            let _ = stream.read(&mut request).await;
+            let _ = stream.write_all(&response_bytes).await;
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        });
+        (addr, handle)
+    }
+
+    #[tokio::test]
+    async fn content_length_over_expected_is_rejected_before_buffering_the_body() {
+        // 32 MiB payload advertised with a 100-byte Content-Range span. The early Content-Length
+        // check must reject it without reading (and buffering) the whole body.
+        let mut response = format!(
+            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-99/1000000\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            32 * 1024 * 1024
+        )
+        .into_bytes();
+        response.extend(std::iter::repeat_n(0u8, 32 * 1024 * 1024));
+        let (addr, server) = spawn_one_shot_server(response).await;
+
+        let client = Client::new();
+        let (_cancel_tx, cancel) = watch::channel(());
+        let resp = send_range_request(
+            &client,
+            &format!("http://{addr}/big.zip"),
+            &HeaderMap::new(),
+            "bytes=0-99".to_string(),
+            Duration::from_secs(2),
+            &cancel,
+        )
+        .await
+        .expect("headers arrive");
+        let err = read_response_body(resp, 100, Duration::from_secs(2), &cancel)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, RemoteZipError::BodyLengthMismatch { expected: 100, actual } if actual > 100),
+            "{err}"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn streamed_body_without_content_length_is_hard_capped() {
+        // No Content-Length: only the streaming cap can stop an over-long body. 200 bytes are
+        // sent for a 100-byte span, so the first excess byte must abort the read.
+        let mut response = b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-99/1000000\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+            .to_vec();
+        response.extend_from_slice(b"C8\r\n");
+        response.extend(std::iter::repeat_n(b'x', 200));
+        response.extend_from_slice(b"\r\n0\r\n\r\n");
+        let (addr, server) = spawn_one_shot_server(response).await;
+
+        let client = Client::new();
+        let (_cancel_tx, cancel) = watch::channel(());
+        let resp = send_range_request(
+            &client,
+            &format!("http://{addr}/big.zip"),
+            &HeaderMap::new(),
+            "bytes=0-99".to_string(),
+            Duration::from_secs(2),
+            &cancel,
+        )
+        .await
+        .expect("headers arrive");
+        let err = read_response_body(resp, 100, Duration::from_secs(2), &cancel)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, RemoteZipError::BodyLengthMismatch { expected: 100, actual } if actual > 100),
+            "{err}"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn valid_206_body_of_expected_length_is_accepted() {
+        let (addr, server) = spawn_one_shot_server(
+            b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-9/10\r\nContent-Length: 10\r\nConnection: close\r\n\r\n0123456789"
+                .to_vec(),
+        )
+        .await;
+
+        let client = Client::new();
+        let (_cancel_tx, cancel) = watch::channel(());
+        let resp = send_range_request(
+            &client,
+            &format!("http://{addr}/ok.zip"),
+            &HeaderMap::new(),
+            "bytes=0-9".to_string(),
+            Duration::from_secs(2),
+            &cancel,
+        )
+        .await
+        .expect("headers arrive");
+        let body = read_response_body(resp, 10, Duration::from_secs(2), &cancel)
+            .await
+            .expect("valid body");
+        assert_eq!(body, b"0123456789");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn short_206_body_is_rejected_by_the_length_check() {
+        let (addr, server) = spawn_one_shot_server(
+            b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-9/10\r\nContent-Length: 5\r\nConnection: close\r\n\r\n01234"
+                .to_vec(),
+        )
+        .await;
+
+        let client = Client::new();
+        let (_cancel_tx, cancel) = watch::channel(());
+        let resp = send_range_request(
+            &client,
+            &format!("http://{addr}/short.zip"),
+            &HeaderMap::new(),
+            "bytes=0-9".to_string(),
+            Duration::from_secs(2),
+            &cancel,
+        )
+        .await
+        .expect("headers arrive");
+        let body = read_response_body(resp, 10, Duration::from_secs(2), &cancel)
+            .await
+            .expect("short body is read");
+        assert!(matches!(
+            ensure_body_len(10, body.len()),
+            Err(RemoteZipError::BodyLengthMismatch {
+                expected: 10,
+                actual: 5
+            })
+        ));
         server.abort();
     }
 }

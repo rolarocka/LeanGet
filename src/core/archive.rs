@@ -76,23 +76,58 @@ pub(in crate::core) const DEFAULT_EXTRACT_LIMITS: ExtractLimits = ExtractLimits 
 };
 
 pub(in crate::core) fn archive_dest_root(archive_path: &Path) -> PathBuf {
-    let lower = archive_path
+    let file_name = archive_path
         .file_name()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let stem = if let Some(stripped) = lower
-        .strip_suffix(".tar.gz")
-        .or_else(|| lower.strip_suffix(".TAR.GZ"))
-    {
-        stripped.to_string()
-    } else {
-        archive_path
-            .file_stem()
-            .map(|s| s.to_string_lossy().into_owned())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "extracted".to_string())
+    // Match the supported suffixes case-insensitively (like `is_supported_archive`) but slice the
+    // original name so the user's casing is preserved. `.tar.gz` must win over `.tar`/`.gz`.
+    let lower = file_name.to_ascii_lowercase();
+    let stem = [".tar.gz", ".tgz", ".tar", ".zip"]
+        .iter()
+        .find_map(|suffix| {
+            lower
+                .strip_suffix(suffix)
+                .map(|base| file_name[..base.len()].to_string())
+        })
+        .unwrap_or_else(|| {
+            archive_path
+                .file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "extracted".to_string())
+        });
+    unique_dir(
+        archive_path.parent().unwrap_or_else(|| Path::new(".")),
+        &stem,
+    )
+}
+
+/// Returns `path`, or the first `name (n).ext` sibling that does not exist yet. Extraction uses
+/// this before creating a file so two archive entries that sanitize to the same Windows name
+/// (for example `CON` and `_CON`, or `a:b` and `a_b`) land under distinct targets instead of the
+/// second silently overwriting the first.
+fn unique_extracted_target(path: &Path) -> Option<PathBuf> {
+    if !path.exists() {
+        return Some(path.to_path_buf());
+    }
+    let file_name = path.file_name()?.to_string_lossy().into_owned();
+    let (stem, ext) = match file_name.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() => (stem.to_string(), Some(ext.to_string())),
+        _ => (file_name, None),
     };
-    unique_dir(archive_path.parent().unwrap_or_else(|| Path::new(".")), &stem)
+    let parent = path.parent()?;
+    for idx in 1..10_000u32 {
+        let candidate_name = match &ext {
+            Some(ext) => format!("{stem} ({idx}).{ext}"),
+            None => format!("{stem} ({idx})"),
+        };
+        let candidate = parent.join(candidate_name);
+        if !candidate.exists() {
+            return Some(candidate);
+        }
+    }
+    None
 }
 
 pub(in crate::core) fn safe_relative_archive_path(rel: &Path) -> Option<PathBuf> {
@@ -179,7 +214,13 @@ pub(in crate::core) fn extract_tar_reader<R: std::io::Read>(
             if let Some(parent) = out_path.parent() {
                 fs::create_dir_all(parent).map_err(|e| e.to_string())?;
             }
-            let mut out_file = create_extracted_file(&out_path, zone)?;
+            let target = unique_extracted_target(&out_path).ok_or_else(|| {
+                format!(
+                    "archive entry '{}' has no free target name",
+                    rel.to_string_lossy()
+                )
+            })?;
+            let mut out_file = create_extracted_file(&target, zone)?;
             copy_entry_bounded(
                 &mut entry,
                 &mut out_file,
@@ -243,7 +284,13 @@ pub(in crate::core) fn extract_archive_with_limits(
             if let Some(parent) = out_path.parent() {
                 fs::create_dir_all(parent).map_err(|e| e.to_string())?;
             }
-            let mut out_file = create_extracted_file(&out_path, zone)?;
+            let target = unique_extracted_target(&out_path).ok_or_else(|| {
+                format!(
+                    "archive entry '{}' has no free target name",
+                    rel.to_string_lossy()
+                )
+            })?;
+            let mut out_file = create_extracted_file(&target, zone)?;
             copy_entry_bounded(
                 &mut entry,
                 &mut out_file,
@@ -478,6 +525,71 @@ mod tests {
             fs::read(dir.join("photos (1)").join("a.txt")).expect("extracted copy"),
             b"from archive"
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // R-01: two entries that sanitize to the same Windows name must not overwrite each other.
+    // A single-letter colon name (`a:b`) is a Windows drive prefix and is rejected before
+    // sanitizing, so a two-letter colon name exercises the `:` -> `_` collision instead.
+    #[test]
+    fn colliding_sanitized_entry_names_land_under_distinct_targets() {
+        let dir = fresh_dir("archive_name_collision");
+        let zip_path = dir.join("collide.zip");
+        write_test_zip(
+            &zip_path,
+            &[
+                ("CON", b"device-con"),
+                ("_CON", b"device-underscore"),
+                ("ab:cd", b"colon"),
+                ("ab_cd", b"underscore"),
+            ],
+            &[],
+        );
+
+        assert!(extract_archive_safely(&zip_path, None).expect("extract"));
+        let root = dir.join("collide");
+        assert_eq!(
+            fs::read(root.join("_CON")).expect("CON target"),
+            b"device-con"
+        );
+        assert_eq!(
+            fs::read(root.join("_CON (1)")).expect("_CON target"),
+            b"device-underscore"
+        );
+        assert_eq!(
+            fs::read(root.join("ab_cd")).expect("colon target"),
+            b"colon"
+        );
+        assert_eq!(
+            fs::read(root.join("ab_cd (1)")).expect("underscore target"),
+            b"underscore"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // R-04: archive extension stripping must be case-insensitive for every supported format.
+    #[test]
+    fn archive_dest_root_strips_supported_extensions_case_insensitively() {
+        let dir = fresh_dir("archive_root_case");
+        for (name, expected) in [
+            ("bundle.zip", "bundle"),
+            ("bundle.ZIP", "bundle"),
+            ("bundle.tar.gz", "bundle"),
+            ("bundle.TAR.GZ", "bundle"),
+            ("bundle.Tar.Gz", "bundle"),
+            ("bundle.tgz", "bundle"),
+            ("bundle.TGZ", "bundle"),
+            ("bundle.tar", "bundle"),
+            ("bundle", "bundle"),
+            ("bundle.txt", "bundle"),
+        ] {
+            let root = archive_dest_root(&dir.join(name));
+            assert_eq!(
+                root.file_name().and_then(|n| n.to_str()),
+                Some(expected),
+                "name {name:?}"
+            );
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 }

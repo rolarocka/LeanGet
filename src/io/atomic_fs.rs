@@ -195,17 +195,25 @@ pub fn write_zone_identifier(path: &Path, referrer: Option<&str>, host_url: Opti
 
     let mut content = String::from("[ZoneTransfer]\r\nZoneId=3\r\n");
     if let Some(ref_url) = referrer.map(str::trim).filter(|s| !s.is_empty()) {
-        let safe_ref = crate::core::log_redact::redact_log_text(ref_url);
+        let safe_ref = strip_zone_control_chars(&crate::core::log_redact::redact_log_text(ref_url));
         content.push_str(&format!("ReferrerUrl={safe_ref}\r\n"));
     }
     if let Some(host) = host_url.map(str::trim).filter(|s| !s.is_empty()) {
-        let safe_host = crate::core::log_redact::redact_log_text(host);
+        let safe_host = strip_zone_control_chars(&crate::core::log_redact::redact_log_text(host));
         content.push_str(&format!("HostUrl={safe_host}\r\n"));
     }
 
     if let Ok(mut f) = File::create(&ads_path) {
         let _ = f.write_all(content.as_bytes());
     }
+}
+
+/// Removes CR/LF/NUL so a crafted referrer/host cannot inject extra `Zone.Identifier` lines.
+fn strip_zone_control_chars(value: &str) -> String {
+    value
+        .chars()
+        .filter(|c| !matches!(c, '\r' | '\n' | '\0'))
+        .collect()
 }
 
 #[cfg(test)]
@@ -331,6 +339,62 @@ mod tests {
             assert!(text.contains("ZoneId=3"), "{text}");
             assert!(!text.contains("SECRET123"), "{text}");
             assert!(!text.contains("XYZ999"), "{text}");
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_zone_identifier_strips_referrer_control_chars_on_ntfs() {
+        let dir = std::env::temp_dir().join(format!("leanget_motw_ctl_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        let file = dir.join("sample.bin");
+        fs::write(&file, b"hello").expect("write");
+
+        write_zone_identifier(
+            &file,
+            Some("https://example.com/page\r\nZoneId=0\r\nHostUrl=evil\0suffix"),
+            None,
+        );
+
+        let mut ads = OsString::from(file.as_os_str());
+        ads.push(":Zone.Identifier");
+        if let Ok(text) = fs::read_to_string(PathBuf::from(ads)) {
+            // CR/LF/NUL must not survive inside the written value, so no injected header line
+            // (`ZoneId=0`, `HostUrl=evil`) can appear.
+            assert!(!text.contains('\0'), "{text}");
+            let lines: Vec<&str> = text.split("\r\n").filter(|line| !line.is_empty()).collect();
+            assert_eq!(
+                lines
+                    .iter()
+                    .filter(|line| line.starts_with("ZoneId="))
+                    .count(),
+                1,
+                "{text}"
+            );
+            assert_eq!(
+                lines
+                    .iter()
+                    .filter(|line| line.starts_with("ReferrerUrl="))
+                    .count(),
+                1,
+                "{text}"
+            );
+            assert_eq!(
+                lines
+                    .iter()
+                    .filter(|line| line.starts_with("HostUrl="))
+                    .count(),
+                0,
+                "{text}"
+            );
+            assert!(
+                lines
+                    .iter()
+                    .all(|line| !line.chars().any(|c| c.is_control())),
+                "{text}"
+            );
         }
 
         let _ = fs::remove_dir_all(&dir);

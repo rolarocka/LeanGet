@@ -1,5 +1,5 @@
-/// Masks sensitive query parameter values (signed URLs, SAS tokens, auth keys) and
-/// inline credential headers before text is written to stderr or logs.
+/// Masks sensitive query parameter values (signed URLs, SAS tokens, auth keys), URL userinfo, and
+/// control characters before text is written to stderr or logs.
 pub fn redact_log_text(input: &str) -> String {
     const SENSITIVE_PARAMS: [&str; 24] = [
         "token",
@@ -28,8 +28,13 @@ pub fn redact_log_text(input: &str) -> String {
         "ticket",
     ];
 
-    let mut out = String::with_capacity(input.len());
-    let mut rest = input;
+    // CR/LF/NUL and other control characters could forge extra log lines, and URL userinfo
+    // (`https://user:pass@host/`) is a credential leak, so clean both before token masking.
+    let cleaned = strip_control_chars(input);
+    let cleaned = redact_url_userinfo(&cleaned);
+
+    let mut out = String::with_capacity(cleaned.len());
+    let mut rest = cleaned.as_str();
     while !rest.is_empty() {
         let mut matched_prefix: Option<&str> = None;
         for param in SENSITIVE_PARAMS {
@@ -72,6 +77,37 @@ pub fn redact_log_text(input: &str) -> String {
     out
 }
 
+/// Removes C0/C1 control characters (including CR, LF, tab, and NUL) from log text.
+fn strip_control_chars(input: &str) -> String {
+    input.chars().filter(|c| !c.is_control()).collect()
+}
+
+/// Replaces the `user:pass@` userinfo of every `scheme://` URL with `***`, leaving the host, path,
+/// query, and non-URL text untouched.
+fn redact_url_userinfo(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(scheme) = rest.find("://") {
+        let after = scheme + 3;
+        out.push_str(&rest[..after]);
+        let remainder = &rest[after..];
+        let authority_end = remainder
+            .find(|c: char| matches!(c, '/' | '?' | '#') || c.is_whitespace())
+            .unwrap_or(remainder.len());
+        let authority = &remainder[..authority_end];
+        match authority.rfind('@') {
+            Some(at) => {
+                out.push_str("***");
+                out.push_str(&authority[at..]);
+            }
+            None => out.push_str(authority),
+        }
+        rest = &remainder[authority_end..];
+    }
+    out.push_str(rest);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -97,5 +133,56 @@ mod tests {
         }
         assert!(redacted.contains("access_token=***"));
         assert!(redacted.contains("#token=***"));
+    }
+
+    #[test]
+    fn redacts_userinfo_queries_control_chars_and_plain_text() {
+        let cases: &[(&str, &[&str], &[&str])] = &[
+            (
+                "GET https://alice:s3cret@example.com/file.zip failed",
+                &["alice", "s3cret"],
+                &["https://***@example.com/file.zip"],
+            ),
+            (
+                "https://cdn.example.com/a.zip?X-Amz-Signature=deadbeef&foo=bar",
+                &["deadbeef"],
+                &[
+                    "X-Amz-Signature=***",
+                    "foo=bar",
+                    "https://cdn.example.com/a.zip",
+                ],
+            ),
+            (
+                "line1\r\nline2\n\0end",
+                &["\r", "\n", "\0"],
+                &["line1line2end"],
+            ),
+            (
+                "https://user:pw@host.example/p?token=SECRET\r\n",
+                &["pw", "SECRET", "\r", "\n"],
+                &["https://***@host.example/p?token=***"],
+            ),
+            (
+                "plain message without any url",
+                &[],
+                &["plain message without any url"],
+            ),
+        ];
+
+        for (input, forbidden, required) in cases {
+            let out = redact_log_text(input);
+            for needle in *forbidden {
+                assert!(
+                    !out.contains(needle),
+                    "input {input:?} leaked {needle:?}: {out}"
+                );
+            }
+            for needle in *required {
+                assert!(
+                    out.contains(needle),
+                    "input {input:?} missing {needle:?}: {out}"
+                );
+            }
+        }
     }
 }

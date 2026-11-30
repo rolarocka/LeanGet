@@ -319,10 +319,14 @@ fn dedup_with(dir: &Path, safe_name: &str, is_taken: impl Fn(&Path) -> bool) -> 
         _ => (safe_name, None),
     };
 
-    for idx in 1..10_000u32 {
+    // Continue an existing ` (n)` counter instead of nesting it: a taken `datei (1).ext`
+    // becomes `datei (2).ext`, never `datei (1) (1).ext`.
+    let (base_stem, first_idx) = split_existing_suffix(stem);
+
+    for idx in first_idx..first_idx.saturating_add(10_000) {
         let next_name = match ext {
-            Some(e) => format!("{stem} ({idx}).{e}"),
-            None => format!("{stem} ({idx})"),
+            Some(e) => format!("{base_stem} ({idx}).{e}"),
+            None => format!("{base_stem} ({idx})"),
         };
         let next_path = dir.join(next_name);
         if !is_taken(&next_path) {
@@ -344,6 +348,25 @@ fn dedup_with(dir: &Path, safe_name: &str, is_taken: impl Fn(&Path) -> bool) -> 
     }
     // WHY: Unreachable in practice (>10k collisions per pid); the caller still gets a valid path.
     first
+}
+
+/// Splits a trailing ` (n)` counter off a filename stem and returns the base stem plus the next
+/// counter to try. A stem without a numeric suffix keeps its full name and starts at 1.
+fn split_existing_suffix(stem: &str) -> (&str, u32) {
+    if let Some(open) = stem.rfind(" (")
+        && open > 0
+        && stem.ends_with(')')
+    {
+        let digits = &stem[open + 2..stem.len() - 1];
+        if !digits.is_empty()
+            && digits.bytes().all(|b| b.is_ascii_digit())
+            && let Ok(n) = digits.parse::<u32>()
+            && n < u32::MAX
+        {
+            return (&stem[..open], n + 1);
+        }
+    }
+    (stem, 1)
 }
 
 pub fn part_path_for(target: &Path) -> PathBuf {
@@ -566,6 +589,51 @@ mod tests {
             s.contains(" (") || s.ends_with("x.zip")
         });
         assert_eq!(found, dir.join(format!("x.zip.{pid}")));
+    }
+
+    // R-06: re-dedup continues an existing ` (n)` counter instead of nesting a new one.
+    #[test]
+    fn re_dedup_continues_existing_counter() {
+        fn next(safe_name: &str, taken: &[&str]) -> String {
+            let dir = Path::new(r"C:\leanget_dedup_table");
+            let taken: Vec<PathBuf> = taken.iter().map(|name| dir.join(name)).collect();
+            dedup_with(dir, safe_name, |path| taken.iter().any(|t| t == path))
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .expect("file name")
+        }
+
+        for (safe_name, taken, expected) in [
+            ("datei.ext", &[][..], "datei.ext"),
+            ("datei (1).ext", &[][..], "datei (1).ext"),
+            ("datei.ext", &["datei.ext"][..], "datei (1).ext"),
+            ("datei (1).ext", &["datei (1).ext"][..], "datei (2).ext"),
+            ("datei (2).ext", &["datei (2).ext"][..], "datei (3).ext"),
+            (
+                "datei (1).ext",
+                &["datei (1).ext", "datei (2).ext"][..],
+                "datei (3).ext",
+            ),
+            (
+                "report (final).ext",
+                &["report (final).ext"][..],
+                "report (final) (1).ext",
+            ),
+            (
+                "report (final) (1).ext",
+                &["report (final) (1).ext"][..],
+                "report (final) (2).ext",
+            ),
+            ("noext", &["noext"][..], "noext (1)"),
+            (
+                "archive.tar.gz",
+                &["archive.tar.gz"][..],
+                "archive.tar (1).gz",
+            ),
+            ("photo.JPG", &["photo.JPG"][..], "photo (1).JPG"),
+        ] {
+            assert_eq!(next(safe_name, taken), expected, "name {safe_name:?}");
+        }
     }
 
     #[test]

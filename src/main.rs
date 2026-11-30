@@ -38,13 +38,19 @@ struct CliArgs {
     smoke_exit_ms: Option<u64>,
     initial_url: Option<String>,
     start_in_tray: bool,
+    /// Opt-in: (re)write the HKCU native-messaging registration for this executable.
+    register_native_host: bool,
 }
 
 fn parse_cli_args() -> CliArgs {
+    parse_cli_args_from(std::env::args().skip(1))
+}
+
+fn parse_cli_args_from(mut args: impl Iterator<Item = String>) -> CliArgs {
     let mut smoke_exit_ms = None;
     let mut initial_url = None;
     let mut start_in_tray = false;
-    let mut args = std::env::args().skip(1);
+    let mut register_native_host = false;
 
     while let Some(arg) = args.next() {
         if arg == "--smoke-exit-ms" {
@@ -55,6 +61,8 @@ fn parse_cli_args() -> CliArgs {
             }
         } else if arg == "--tray" {
             start_in_tray = true;
+        } else if arg == "--register-native-host" {
+            register_native_host = true;
         } else if (arg.starts_with("http://") || arg.starts_with("https://"))
             && initial_url.is_none()
         {
@@ -66,6 +74,7 @@ fn parse_cli_args() -> CliArgs {
         smoke_exit_ms,
         initial_url,
         start_in_tray,
+        register_native_host,
     }
 }
 
@@ -207,9 +216,45 @@ fn install_panic_hook() {
 /// Discovery-file name claimed by this process, removed on panic as well as on normal shutdown.
 static OWNED_PIPE: OnceLock<String> = OnceLock::new();
 
+/// Registers the browser native-messaging host and exits, so the installer can opt in without
+/// opening the UI or leaving a running process behind.
+fn register_native_host_and_exit() -> ExitCode {
+    let config = Config::load_from(&config_path());
+    let host_exe = match std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join("leanget-host.exe")))
+    {
+        Some(path) => path,
+        None => {
+            eprintln!("[leanget] native host registration failed: cannot locate executable folder");
+            return ExitCode::from(1);
+        }
+    };
+    match leanget::io::native_host_reg::register_native_host(&config.extension_id, &host_exe) {
+        Ok(path) => {
+            println!(
+                "Registered browser native messaging host manifest at {}",
+                path.display()
+            );
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("[leanget] native host registration failed: {err}");
+            ExitCode::from(1)
+        }
+    }
+}
+
 fn main() -> ExitCode {
     install_panic_hook();
     let cli = parse_cli_args();
+
+    // Native-messaging registration is opt-in. A normal start must never overwrite the user's
+    // HKCU registration or repoint it at a moved/test copy; only the installer (or an explicit
+    // `--register-native-host`) activates it, and that mode registers and exits without the UI.
+    if cli.register_native_host {
+        return register_native_host_and_exit();
+    }
 
     // Single-instance gate (skipped for smoke runs, which never touch the real pipe).
     let mut ipc_server = None;
@@ -251,19 +296,6 @@ fn main() -> ExitCode {
         eprintln!("[leanget] failed to initialize DownloadEngine");
         return ExitCode::from(1);
     };
-
-    if cli.smoke_exit_ms.is_none()
-        && let Ok(exe) = std::env::current_exe()
-        && let Some(dir) = exe.parent()
-    {
-        let host_exe = dir.join("leanget-host.exe");
-        if host_exe.is_file() {
-            let _ = leanget::io::native_host_reg::register_native_host(
-                &config.extension_id,
-                &host_exe,
-            );
-        }
-    }
 
     if let Some(url) = cli.initial_url {
         let _ = engine.add_download(AddDownloadRequest {
@@ -696,4 +728,38 @@ fn main() -> ExitCode {
     drop(ipc_server);
 
     ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> CliArgs {
+        parse_cli_args_from(args.iter().map(|s| s.to_string()))
+    }
+
+    // S-04: native-host registration is opt-in; a normal start must not touch HKCU.
+    #[test]
+    fn native_host_registration_is_off_by_default_and_on_with_the_flag() {
+        assert!(!parse(&[]).register_native_host);
+        assert!(!parse(&["--tray"]).register_native_host);
+        assert!(parse(&["--register-native-host"]).register_native_host);
+    }
+
+    #[test]
+    fn cli_parsing_keeps_existing_flags() {
+        let cli = parse(&[
+            "--smoke-exit-ms",
+            "1200",
+            "--tray",
+            "https://example.com/a.zip",
+        ]);
+        assert_eq!(cli.smoke_exit_ms, Some(1200));
+        assert!(cli.start_in_tray);
+        assert_eq!(
+            cli.initial_url.as_deref(),
+            Some("https://example.com/a.zip")
+        );
+        assert!(!cli.register_native_host);
+    }
 }
