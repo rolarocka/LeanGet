@@ -1,8 +1,9 @@
 # Plan: Windows installer with browser integration and auto-update
 
-_Status: step 1 (fact check) done 2026-11-29, spike not started. Owner decision: build it later, preferably with
-**Velopack**; Inno Setup stays the fallback. Until then releases ship the portable ZIP (recommended)
-plus the standalone exe._
+_Status: steps 1–2 done (fact check and Windows Sandbox spike, 2026-11-29); spike verdict: keep
+**Velopack**. Product integration (steps 3–7) is not started. Owner decision: build it later,
+preferably with Velopack; Inno Setup stays the fallback. Until then releases ship the portable ZIP
+(recommended) plus the standalone exe._
 
 > Step 1 (fact check) was done on 2026-11-29 from docs.rs, crates.io and docs.velopack.io; see
 > "Verified facts" below. Points still marked _open_ are checked in the spike.
@@ -114,11 +115,11 @@ survive updates.
 
 ## Steps (Velopack)
 
-1. **Verify the facts** (timeboxed, read-only): current `velopack` crate version and API (startup
+1. **Verify the facts** (timeboxed, read-only) — **done 2026-11-29:** current `velopack` crate version and API (startup
    builder, install/uninstall/update hooks and their time limits), `vpk pack` options for Windows
    (pack id, main exe, icon, signing), GitHub Releases as update source, behaviour with a private
    repository, and the licence. Record versions and links in this file.
-2. **Spike in Windows Sandbox** (keep or kill): build a minimal LeanGet package with `vpk`, install,
+2. **Spike in Windows Sandbox** (keep or kill) — **done 2026-11-29; verdict: keep Velopack:** build a minimal LeanGet package with `vpk`, install,
    check the three native-host keys point into `current\`, update 0.1.x → 0.1.x+1, uninstall.
    Kill criteria: hooks cannot do the registry work, updates break the unpacked extension or the
    native host path, or the setup triggers antivirus false positives. Then fall back to Inno Setup.
