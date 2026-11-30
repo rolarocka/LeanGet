@@ -38,7 +38,7 @@ The companion Chromium MV3 extension (`LeanGet`) requests the following permissi
 - **Cookies stay in memory**: Forwarded session cookies are tagged `#[serde(skip_serializing)]` in `src/core/model.rs` and are **never written to disk** (`state.toml`, `config.toml`, or `.leanget.meta`). Only a boolean `had_cookies` flag is saved so expired cookie-gated downloads do not wipe partial data after restart.
 - **Cookies only from the extension itself**: the extension's background worker hands out cookies (and queues batch downloads) only for requests from its own popup; web pages and the content script cannot ask for them. LeanGet sends cookies only to the origin they were collected for, never to a redirect target on another host.
 - **Referrer scope**: the full page address is sent only to the same site. Requests that may be redirected (the size probe) and requests to other sites receive only the page origin (`https://host`), and redirect hops never receive the download URL as referrer.
-- **URL token redaction**: Error messages, persisted failure strings, and optional NTFS `:Zone.Identifier` (`Mark of the Web`) `HostUrl`/`ReferrerUrl` metadata run through `src/core/log_redact.rs` (`redact_log_text`) to mask signed query parameters and tokens (`token`, `sig`, `signature`, `x-amz-*`, `x-goog-*`, Azure SAS parameters `sv`/`se`/`sp`/`sr`/`st`, `auth`, `key`, `hdnea`).
+- **URL token redaction**: Error messages, persisted failure strings, and optional NTFS `:Zone.Identifier` (`Mark of the Web`) `HostUrl`/`ReferrerUrl` metadata run through `src/core/log_redact.rs` (`redact_log_text`) to mask signed query parameters and tokens (`token`, `sig`, `signature`, `x-amz-*`, `x-goog-*`, Azure SAS parameters `sv`/`se`/`sp`/`sr`/`st`, `auth`, `key`, `hdnea`), URL userinfo (`https://user:pass@host/`), and C0/C1 control characters.
 
 ## 5. Local Files, Clipboard, and Registry Storage
 
@@ -47,7 +47,7 @@ Everything LeanGet persists stays locally under your Windows user profile (or `<
 - **Settings**: `%APPDATA%\LeanGet\config.toml` (download folder, theme/appearance, proxy URL, mini-view position/transparency/backdrop/auto-collapse, archive/Recycle Bin/MOTW options, site rules, schedule, limits).
 - **Transfer queue & local stats**: `%APPDATA%\LeanGet\state.toml` (queue items, filenames, source URLs, byte counts, failure reasons, timestamps, cumulative byte/count/peak-speed counters; corrupted files are rotated to `.corrupt` backups locally).
 - **In-progress download artifacts**: `<target>.leanget.part` and `<target>.leanget.meta` inside your chosen download folder until finalized.
-- **Native Messaging registration**: When `leanget-host.exe` sits next to `leanget.exe`, every launch (and the **Register Native Host** button in Settings) writes `%APPDATA%\LeanGet\leanget-host.json` and `HKCU\Software\{Google\Chrome,BraveSoftware\Brave-Browser,Microsoft\Edge}\NativeMessagingHosts\dev.rolarocka.leanget`. Nothing is written outside your user profile (`HKCU`).
+- **Native Messaging registration**: The **Set up in Chrome / Edge / Brave** buttons in Settings (and the Inno Setup installer during installation) write `%APPDATA%\LeanGet\leanget-host.json` and `HKCU\Software\{Google\Chrome,BraveSoftware\Brave-Browser,Microsoft\Edge}\NativeMessagingHosts\dev.rolarocka.leanget`. A normal launch does not change this registration. Nothing is written outside your user profile (`HKCU`).
 - **Autostart (optional)**: Toggling **Start with Windows** manages `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\LeanGet`.
 - **Legal notices (optional)**: Opening the license, third-party or privacy text from **Settings → About** unpacks the embedded document to `%TEMP%\LeanGet-notices\` and opens it in your default text viewer.
 - **Clipboard monitor (Full Window only)**: While the main window is open, LeanGet checks clipboard text locally to pre-fill direct HTTP/HTTPS download URLs or match SHA-256 digests during hash verification. Clipboard contents are never transmitted anywhere.
@@ -57,5 +57,5 @@ Everything LeanGet persists stays locally under your Windows user profile (or `<
 You can remove all locally stored LeanGet data at any time by:
 
 1. Removing individual items or deleting downloaded files from the UI (`Shift+Click` delete removes the file from disk as well).
-2. Unregistering the extension host / autostart from **Settings** (or removing `%APPDATA%\LeanGet\`).
+2. Turning off **Start with Windows** in Settings for the autostart entry, and removing `%APPDATA%\LeanGet\leanget-host.json` plus the `HKCU\Software\{Google\Chrome,BraveSoftware\Brave-Browser,Microsoft\Edge}\NativeMessagingHosts\dev.rolarocka.leanget` keys to remove the extension host registration (or removing `%APPDATA%\LeanGet\` entirely).
 3. Removing the browser extension from `chrome://extensions` (`brave://extensions`, `edge://extensions`), which clears `chrome.storage.local`.

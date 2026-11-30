@@ -4,7 +4,7 @@
 - **Read [`./INDEX.md`](./INDEX.md) first** before running broad searches across the repository.
 - **Environment:** Windows 11 with PowerShell 7 (`pwsh`). Use native Windows paths and PowerShell-safe commands.
 - **Language Policy:** All code, identifiers, comments, and commit messages are in English.
-- **Read [`docs/RUNBOOK.md`](docs/RUNBOOK.md) before releasing, publishing, or running test copies of the app.** It holds the release process, the personal-data audit, current status, open items and the traps that already happened (for example test copies re-registering the browser bridge in `HKCU`).
+- **Read [`docs/RUNBOOK.md`](docs/RUNBOOK.md) before releasing, publishing, or running test copies of the app.** It holds the release process, the personal-data audit, current status, open items and the traps that already happened (for example a test copy repointing the browser bridge in `HKCU` through its **Set up in Chrome** button).
 
 ## 2. Architecture Overview
 LeanGet is a minimalist, native Windows 11 HTTP/HTTPS download manager built with **Rust**, **GPUI `0.2.2`**, **Tokio**, and a **Manifest V3 Chromium extension**:
@@ -21,7 +21,7 @@ LeanGet is a minimalist, native Windows 11 HTTP/HTTPS download manager built wit
   - MV3 extension (`manifest.json`, `background.js`, `batch.js`, `sender.js`, `content.js`, `popup.html`, `popup.js`) that intercepts downloads above `minSizeMB` (default 1 MB) or via context menu (*"Download with LeanGet"*), supports `Alt+Click` bypass (`content.js`), forwards URLs + cookies/headers to `dev.rolarocka.leanget`, splits oversized Batch Grabber messages under the 256 KiB native cap (`batch.js`, tested by `node extension/batch.test.js`), accepts cookie/batch requests only from its own popup (`sender.js`, tested by `node extension/sender.test.js`), and flashes a cyan `↓` badge.
 
 ## 3. Module Map
-- `src/main.rs` — Entry point, CLI flags (`--tray`, `--smoke-exit-ms`, URL forwarding), early single-instance IPC claim (`start_early`/`HandlerSlot`), tray/IPC wiring (`AddDownload` / `AddBatch`), `OpenFolder` & schedule tick monitor, `AppMode` UI loop.
+- `src/main.rs` — Entry point, CLI flags (`--tray`, `--smoke-exit-ms`, `--register-native-host`, URL forwarding), early single-instance IPC claim (`start_early`/`HandlerSlot`), tray/IPC wiring (`AddDownload` / `AddBatch`), `OpenFolder` & schedule tick monitor, `AppMode` UI loop.
 - `src/config.rs` — `Config` and `PersistedState` (`%APPDATA%\LeanGet\` or `<exe_dir>\data\` in Portable Mode), normalization, `.corrupt` backup recovery, custom Appearance hex/presets, proxy, archive/MOTW flags, `MiniBackdrop`, `SiteRule`, `ScheduleConfig`.
 - `src/core/model.rs` — `DownloadItem` (`expected_sha256`, `sha256_verified`), `DownloadStatus`, `EngineSnapshot`, `PersistedStats`, `AddDownloadRequest`.
 - `src/core/engine.rs` — `DownloadEngine`, queue scheduler (`schedule_queue`, `start_now`, `retry_failed`, `ScheduleConfig`), HTTP probing, dynamic work-stealing, cooperative retries, per-host `429`/`503` cap, strict `If-Range`, runtime HTTP proxy, `.zip`/`.tar.gz`/`.tar` auto-extract + Recycle Bin, auto-SHA-256, duplicate lookup, site rules.

@@ -5,7 +5,7 @@ checked for personal data, what went wrong before, and what is still open. Read 
 [AGENTS.md](../AGENTS.md) (coding rules) and [INDEX.md](../INDEX.md) (file map). Keep this file
 current: when you change a process or learn a trap, update it in the same commit.
 
-_Last updated: 2026-11-29 (release `v0.1.3`: static C runtime; Velopack spike)._
+_Last updated: 2026-11-30 (audit fixes S-01..S-04, R-01/R-04/R-06; opt-in native-host registration)._
 
 ## 1. Status snapshot
 
@@ -29,11 +29,11 @@ _Last updated: 2026-11-29 (release `v0.1.3`: static C runtime; Velopack spike)._
 
 ### Traps that already bit us
 
-1. **Test copies of the app rewrite the browser bridge registration.** On every launch
-   `leanget.exe` registers the native messaging host in `HKCU` (Chrome, Edge, Brave) if
-   `leanget-host.exe` sits next to it. A portable test copy therefore redirects the owner's real
-   registration to the copy. Either do not put `leanget-host.exe` next to test copies, or restore
-   the three keys afterwards: each key's default value must be the owner's
+1. **Test copies and the browser bridge registration.** Since 2026-11-30 registration is opt-in:
+   a normal launch no longer writes `HKCU`, so a test copy only repoints the owner's real
+   registration if someone clicks **Set up in Chrome / Edge / Brave** in it or runs it with
+   `--register-native-host`. Do not use those buttons in a test copy. If a registration was
+   repointed, restore the three keys: each key's default value must be the owner's
    `%APPDATA%\LeanGet\leanget-host.json`
    (`HKCU\Software\{Google\Chrome,BraveSoftware\Brave-Browser,Microsoft\Edge}\NativeMessagingHosts\dev.rolarocka.leanget`).
 2. **Test downloads land in the configured `download_dir`.** A portable copy that inherits the
@@ -139,8 +139,9 @@ no paths. The extension's `manifest.json` `key` is a public key (safe).
   under Settings → About; opening one unpacks it to `%TEMP%\LeanGet-notices\`. GPL-3.0 section 5(d)
   asks interactive programs for a copyright and no-warranty notice, which the About card provides.
 - Verified facts that `PRIVACY.md` states: TLS uses the bundled Mozilla roots (`webpki-roots`), not
-  the Windows certificate store; the native messaging host is registered on every launch; the
-  update check runs only on the "Check for updates" button.
+  the Windows certificate store; the native messaging host is registered by the installer or the
+  Settings buttons, not on every launch; the update check runs only on the "Check for updates"
+  button.
 - The copyright line "Copyright © 2026 rolarocka" uses the GitHub handle because no real name is in
   the repository. The owner may want to change it (`src/ui/legal.rs`, `README.md`).
 - Open question for the owner: provenance of `resources/leanget.ico` and `extension/icons/*`
@@ -151,8 +152,9 @@ no paths. The extension's `manifest.json` `key` is a public key (safe).
 "Set up in Chrome / Edge / Brave" (`src/ui/settings_view.rs`: `add_extension_for_browser`,
 `sideload_extension`):
 
-1. `register_native_host` (HKCU manifest + keys for all three browsers). Failure is shown to the
-   user (typical cause: standalone exe without `leanget-host.exe`).
+1. `register_native_host` (HKCU manifest + keys for all three browsers; the installer does the same
+   through `--register-native-host`, which registers and exits). Failure is shown to the user
+   (typical cause: standalone exe without `leanget-host.exe`).
 2. Copies the page address (`chrome://extensions` etc.) to the clipboard.
 3. Shows the `extension` folder in Explorer for drag and drop.
 4. Opens a new window of the chosen browser (`ChromiumBrowser::open_new_window`, executable from
@@ -217,7 +219,8 @@ Source review is not visual verification. The method used for the 2026-11-28 UI 
   static build passes `--smoke-exit-ms 1200` with exit 0; the DLL planting check (fake `dwmapi.dll`
   and `dxgi.dll` next to the static build) still exits 0.
 - Latest session handoff: [HANDOFF-2026-11-28-EVENING.md](../HANDOFF-2026-11-28-EVENING.md) (R2-R4 audit
-  state); the release handoff before it is [HANDOFF-2026-11-28.md](../HANDOFF-2026-11-28.md).
+  state); the release handoff before it is [HANDOFF-2026-11-28.md](../HANDOFF-2026-11-28.md). The
+  2026-11-30 audit fixes are in section 14.
 - Doc archive (2026-11-28): the four historical snapshots from the repository root (`HANDOFF.md`,
   `HANDOFF-2026-11-27-EVENING.md`, `BUGFIX-HANDOFF.md`, `PLAN.md`) moved with `git mv` to
   [archive/2026-11/](archive/2026-11/); `.ignore` keeps `docs/archive/` out of agent searches. When a
@@ -324,3 +327,37 @@ Open gaps (not fixed in R2-R4):
 - Remote-ZIP has an `exists()` -> rename TOCTOU window.
 - A `Completed` row whose target file was deleted is not reconciled.
 - Select-all over ~10k entries is not bounded/cancellable yet.
+
+## 14. Audit fixes S-01..S-04 / R-01/R-04/R-06 (2026-11-30)
+
+Commit `b08514e` on `main` (pushed) closes the follow-up audit findings. No version bump and no
+release; the `Unreleased` section of `CHANGELOG.md` has the user-facing summary. The docs were
+reconciled in this pass because the registration change invalidated older statements.
+
+| ID | Fix | Test |
+|---|---|---|
+| S-01 | Remote ZIP rejects an over-long `Content-Length` before reading and hard-caps a streamed body | `core::remote_zip::tests::content_length_over_expected_is_rejected_before_buffering_the_body`, `core::remote_zip::tests::streamed_body_without_content_length_is_hard_capped` |
+| S-02 | `Zone.Identifier` values lose CR/LF/NUL, so no extra header line can be forged | `io::atomic_fs::tests::write_zone_identifier_strips_referrer_control_chars_on_ntfs` |
+| S-03 | Log redaction masks URL userinfo and strips control characters | `core::log_redact::tests::redacts_userinfo_queries_control_chars_and_plain_text` |
+| S-04 | Native-host registration is opt-in (`--register-native-host`; the Inno Setup installer uses it) | `tests::native_host_registration_is_off_by_default_and_on_with_the_flag` (`src/main.rs`) |
+| R-01 | Colliding sanitized archive entries get distinct `name (n).ext` targets | `core::archive::tests::colliding_sanitized_entry_names_land_under_distinct_targets` |
+| R-04 | Archive extension stripping is case-insensitive | `core::archive::tests::archive_dest_root_strips_supported_extensions_case_insensitively` |
+| R-06 | Re-deduplication continues an existing ` (n)` counter instead of nesting it | `core::filename::tests::re_dedup_continues_existing_counter` |
+
+Behaviour change to remember: a normal start no longer registers the native host (traps 1 and
+section 7 updated). The standalone exe therefore has no browser bridge until the installer or a
+Settings button registers one.
+
+Gates on 2026-11-30 (Windows, native `x86_64-pc-windows-msvc`):
+
+| Gate | Result |
+|---|---|
+| `cargo test` | PASS: 239 lib + 2 main + 6 host + 1 integration |
+| `cargo clippy --all-targets -- -D warnings` | PASS (0 warnings) |
+| `node extension/batch.test.js` | PASS |
+| `node extension/sender.test.js` | PASS |
+| `git grep -nI -E '[[:blank:]]+$'` | PASS (exit 1, no trailing whitespace) |
+| `git diff --check` | PASS |
+
+Open gaps are unchanged from section 13; the live UI, IPC and browser-bridge pass is still
+outstanding.

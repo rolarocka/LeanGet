@@ -94,7 +94,7 @@ Grab the latest portable `.zip` and its `SHA256SUMS.txt` from the [Releases page
 2. In that window press `Ctrl+V` and `Enter`, then switch on **Developer mode**. (Browsers do not allow other programs to open their extensions page directly.)
 3. Drag the highlighted `extension/` folder onto the page, or use **Load unpacked**.
 
-The native host registers itself on every launch using the extension's pinned ID (`dkkgnfiiopeaacamdenhhjpgglpgohfc`), so there is nothing to configure by hand.
+The bridge is registered by the **Set up in Chrome** button (or by the Inno Setup installer); a normal launch does not rewrite the registration, so a moved copy cannot repoint it. The extension uses the pinned ID `dkkgnfiiopeaacamdenhhjpgglpgohfc`.
 
 ### Or just paste a link
 Press `Ctrl+V` anywhere in the window, drop a `.url` file on it, or run `leanget.exe <url>` from a terminal.

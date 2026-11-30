@@ -100,9 +100,10 @@ survive updates.
 
 ## Starting point (verified in the repository)
 
-- `leanget.exe` registers the native host on **every launch** when `leanget-host.exe` sits next to it
-  (`src/main.rs` → `register_native_host` in `src/io/native_host_reg.rs`): it writes
-  `%APPDATA%\LeanGet\leanget-host.json` and the
+- Native-host registration is opt-in since 2026-11-30: `leanget.exe --register-native-host`
+  registers and exits (`src/main.rs` → `register_native_host` in `src/io/native_host_reg.rs`), the
+  Settings buttons register on demand, and a normal launch does not touch `HKCU`. Registration
+  writes `%APPDATA%\LeanGet\leanget-host.json` and the
   `HKCU\Software\{Google\Chrome,Microsoft\Edge,BraveSoftware\Brave-Browser}\NativeMessagingHosts\dev.rolarocka.leanget` keys.
 - Autostart: `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` (`set_autostart`).
 - Update check: `src/core/update.rs` (manual, GitHub `releases/latest`, unauthenticated, so it
@@ -132,8 +133,9 @@ survive updates.
 5. **Updates in the app:** replace the "Check for updates" link flow with Velopack's update manager
    (check → download → "Restart to update"), opt-in as today, proxy-aware if the API allows it. Keep
    `update.rs` semver tests or move them.
-6. **Portable vs installed:** both copies re-register the host on launch and overwrite each other.
-   Recommendation: a portable copy skips registration when an installed copy exists; document it.
+6. **Portable vs installed:** registration is opt-in, so a portable copy no longer overwrites the
+   installed registration on launch. They still conflict if both are registered (installer or
+   Settings button); document that the last registration wins.
 7. **Packaging:** extend `release-local.ps1`: after the remapped build and binary scan, run
    `vpk pack` (pinned `vpk` version) with the same binaries, the `extension` folder and the legal
    files (including `THIRD_PARTY_LICENSES.txt`); add `Setup.exe`, the Velopack release files and the
@@ -154,8 +156,9 @@ If the spike fails, finish `packaging/leanget.iss` instead:
 - take binaries from the `release-local.ps1` target dir (`/DBinDir=...`), never plain `target\release`
   (RUNBOOK trap 4); pass `/DMyAppVersion=` from `Cargo.toml`;
 - add `THIRD_PARTY_LICENSES.txt`; never install `portable.flag`;
-- add CLI flags `--register-host` / `--unregister` and call them from `[Run]` (`runhidden`) and
-  `[UninstallRun]`, so silent installs and uninstalls handle the bridge;
+- `packaging/leanget.iss` already calls `--register-native-host` from `[Run]` (`runhidden`); add a
+  matching `--unregister-native-host` for `[UninstallRun]`, so silent installs and uninstalls handle
+  the bridge;
 - close a running instance (`CloseApplications=yes`, or a named mutex for `AppMutex`, or `[Code]`);
 - install Inno Setup 6 (pinned, hash-checked) on the build machine and in the workflow.
 

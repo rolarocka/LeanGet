@@ -4,6 +4,18 @@ All notable changes to **LeanGet** are documented in this file.
 
 ## [Unreleased]
 
+### Security
+- **Remote ZIP response bounds (`src/core/remote_zip.rs`):** a ranged fetch now rejects a `Content-Length` larger than the requested span before reading, and a streamed body without `Content-Length` is hard-capped. A lying or chunked server can no longer make the inspector buffer an unbounded response.
+- **`Zone.Identifier` line injection (`src/io/atomic_fs.rs`):** CR/LF/NUL are stripped from the referrer and host values, so a crafted page URL cannot forge extra Mark-of-the-Web lines such as `ZoneId=0` or `HostUrl=…`.
+- **Log redaction (`src/core/log_redact.rs`):** URL userinfo (`https://user:pass@host/`) is masked and C0/C1 control characters are removed, so credentials and forged log lines cannot reach stderr, persisted failure text or the Mark-of-the-Web metadata.
+
+### Changed
+- **Native-host registration is opt-in (`src/main.rs`, `packaging/leanget.iss`):** a normal launch no longer rewrites the HKCU registration, so a moved or portable test copy cannot repoint the user's browser bridge. The Inno Setup installer passes `--register-native-host` (registers and exits), and **Settings → Browser** still registers on demand.
+
+### Fixed
+- **Extraction collisions (`src/core/archive.rs`):** two entries whose sanitized names collide (`CON` / `_CON`, `a:b` / `a_b`) now land under distinct `name (n).ext` targets instead of the second overwriting the first; supported archive extensions are stripped case-insensitively (`.ZIP`, `.Tar.Gz`).
+- **Deduplication (`src/core/filename.rs`):** re-deduplicating an existing `name (1).ext` continues with `name (2).ext` instead of nesting `name (1) (1).ext`.
+
 ## [0.1.3] - 2026-11-29
 
 ### Fixed
