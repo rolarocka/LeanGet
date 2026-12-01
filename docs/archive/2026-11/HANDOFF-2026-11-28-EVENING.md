@@ -1,6 +1,6 @@
 # Handoff: LeanGet R2-R4 audit state (2026-11-28, evening)
 
-Read [docs/RUNBOOK.md](docs/RUNBOOK.md) first (rules, release process, traps, security review in
+Read [docs/RUNBOOK.md](../../RUNBOOK.md) first (rules, release process, traps, security review in
 section 11, stability review R4 in section 12, R2-R4 audit state in section 13). The previous
 release handoff is [HANDOFF-2026-11-28.md](HANDOFF-2026-11-28.md). This file records the committed
 audit state and what comes next.

@@ -5,7 +5,8 @@ checked for personal data, what went wrong before, and what is still open. Read 
 [AGENTS.md](../AGENTS.md) (coding rules) and [INDEX.md](../INDEX.md) (file map). Keep this file
 current: when you change a process or learn a trap, update it in the same commit.
 
-_Last updated: 2026-12-01 (Velopack installer packaging, diagnostics log, composition fallback)._
+_Last updated: 2026-12-01 (Velopack installer packaging, diagnostics log, composition fallback,
+Ko-fi support link, installer copied to Downloads, host update to 0.1.4)._
 
 ## 1. Status snapshot
 
@@ -277,9 +278,10 @@ attempt's error is kept in the log only (`a_successful_window_retry_is_not_repor
   fresh Sandbox without `vcruntime140.dll`): old 0.1.2 build shows the loader error dialog, the
   static build passes `--smoke-exit-ms 1200` with exit 0; the DLL planting check (fake `dwmapi.dll`
   and `dxgi.dll` next to the static build) still exits 0.
-- Latest session handoff: [HANDOFF-2026-11-28-EVENING.md](../HANDOFF-2026-11-28-EVENING.md) (R2-R4 audit
-  state); the release handoff before it is [HANDOFF-2026-11-28.md](../HANDOFF-2026-11-28.md). The
-  2026-11-30 audit fixes are in section 14.
+- Latest session handoff: [HANDOFF-2026-12-01.md](../HANDOFF-2026-12-01.md) (0.1.4 package, Ko-fi
+  link, installer to Downloads, open sandbox checks); the earlier ones are in
+  [archive/2026-11/](archive/2026-11/) (`HANDOFF-2026-11-30.md` release/hook state,
+  `HANDOFF-2026-11-28*` R2-R4 audit state). The 2026-11-30 audit fixes are in section 14.
 - Doc archive (2026-11-28): the four historical snapshots from the repository root (`HANDOFF.md`,
   `HANDOFF-2026-11-27-EVENING.md`, `BUGFIX-HANDOFF.md`, `PLAN.md`) moved with `git mv` to
   [archive/2026-11/](archive/2026-11/); `.ignore` keeps `docs/archive/` out of agent searches. When a
