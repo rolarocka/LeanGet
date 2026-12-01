@@ -4,6 +4,10 @@ All notable changes to **LeanGet** are documented in this file.
 
 ## [Unreleased]
 
+### Added
+- **Velopack installer and update feed (`src/io/velopack_hooks.rs`, `packaging/release-local.ps1`, `.github/workflows/release.yml`):** `leanget.exe` runs Velopack's `--veloapp-*` startup hooks before the IPC claim, registers the browser bridge against `%LOCALAPPDATA%\LeanGet.App\current\leanget-host.exe` after install and update, and removes the bridge keys, manifest and Run entry before uninstall. Releases now also ship `LeanGet.App-win-Setup.exe`, the full `.nupkg`, `releases.win.json`, `assets.win.json` and `RELEASES`; `vpk` is pinned to 1.2.161. Updates are applied only after the user confirms.
+- **Diagnostics log (`src/io/diag.rs`):** every start, window mode change, exit and panic (thread, file:line, message) is appended to `%APPDATA%\LeanGet\leanget.log` (Portable Mode: `<exe>\data\`), rotated at 256 KiB, and never uploaded. A panic before the first window or a failed `open_window` also shows a message box, because the release build has no console.
+
 ### Security
 - **Remote ZIP response bounds (`src/core/remote_zip.rs`):** a ranged fetch now rejects a `Content-Length` larger than the requested span before reading, and a streamed body without `Content-Length` is hard-capped. A lying or chunked server can no longer make the inspector buffer an unbounded response.
 - **`Zone.Identifier` line injection (`src/io/atomic_fs.rs`):** CR/LF/NUL are stripped from the referrer and host values, so a crafted page URL cannot forge extra Mark-of-the-Web lines such as `ZoneId=0` or `HostUrl=…`.
@@ -13,6 +17,7 @@ All notable changes to **LeanGet** are documented in this file.
 - **Native-host registration is opt-in (`src/main.rs`, `packaging/leanget.iss`):** a normal launch no longer rewrites the HKCU registration, so a moved or portable test copy cannot repoint the user's browser bridge. The Inno Setup installer passes `--register-native-host` (registers and exits), and **Settings → Browser** still registers on demand.
 
 ### Fixed
+- **Silent exit when the main window cannot be created (`src/main.rs`):** `open_window` failures (DirectX, DirectComposition, swap chain) were only `.is_err()`-checked and quit without a trace. They are now logged, retried once with `GPUI_DISABLE_DIRECT_COMPOSITION=1` for Windows Sandbox, RDP and VDI, and otherwise shown in one dialog after GPUI has unwound; the process then exits with code 1 (a smoke run fails without showing the dialog). A retry that succeeds is not reported as a fatal error.
 - **Extraction collisions (`src/core/archive.rs`):** two entries whose sanitized names collide (`CON` / `_CON`, `a:b` / `a_b`) now land under distinct `name (n).ext` targets instead of the second overwriting the first; supported archive extensions are stripped case-insensitively (`.ZIP`, `.Tar.Gz`).
 - **Deduplication (`src/core/filename.rs`):** re-deduplicating an existing `name (1).ext` continues with `name (2).ext` instead of nesting `name (1) (1).ext`.
 

@@ -1,9 +1,17 @@
 # Plan: Windows installer with browser integration and auto-update
 
-_Status: steps 1–2 done (fact check and Windows Sandbox spike, 2026-11-29); spike verdict: keep
-**Velopack**. Product integration (steps 3–7) is not started. Owner decision: build it later,
-preferably with Velopack; Inno Setup stays the fallback. Until then releases ship the portable ZIP
-(recommended) plus the standalone exe._
+_Status: steps 1–4 and 7 are done (fact check and Windows Sandbox spike 2026-11-29, product integration
+and packaging 2026-11-30), and the real package was verified by the owner in Windows Sandbox on
+2026-12-01 (install, run, uninstall). Spike verdict: keep **Velopack**. Pack id decided:
+**`LeanGet.App`**. Step 5 (in-app update flow) and the update-hook check (needs a second build) are
+next; Inno Setup stays the fallback. Until then releases ship the portable ZIP (recommended) plus the
+standalone exe._
+
+> 2026-12-01: the earlier silent exit in Windows Sandbox was a failed `open_window`. `src/io/diag.rs`
+> now logs it, and the window retries without DirectComposition (RUNBOOK section 9). The owner then
+> installed, ran and uninstalled the real package in Windows Sandbox successfully. The log line that
+> shows whether the retry was needed was not captured, and the update hook still needs a second
+> version to test.
 
 > Step 1 (fact check) was done on 2026-11-29 from docs.rs, crates.io and docs.velopack.io; see
 > "Verified facts" below. Points still marked _open_ are checked in the spike.
@@ -29,8 +37,9 @@ preferably with Velopack; Inno Setup stays the fallback. Until then releases shi
    before `claim_single_instance`; the callbacks call `register_native_host` /
    `unregister_native_host` and must not touch GPUI, the pipe or the config UI.
 2. **Pack id must not be `LeanGet`.** `%LocalAppData%\LeanGet\ipc-pipe` already holds the pipe
-   discovery file, and Velopack installs into `%LocalAppData%\{packId}\`. Use a distinct id such as
-   `LeanGet.App` (to be decided), or the uninstaller could wipe the discovery folder.
+   discovery file, and Velopack installs into `%LocalAppData%\{packId}\`; using `LeanGet` would let
+   the uninstaller wipe the discovery folder. Decided 2026-11-30: **`LeanGet.App`**
+   (`velopack_hooks::PACK_ID`).
 3. **Native host path:** point the manifest at `%LocalAppData%\{packId}\current\leanget-host.exe`;
    the path is stable, the files behind it change on update. Spike checks that Chrome keeps the
    unpacked extension in `current\extension` working after `current\` was replaced.
@@ -125,12 +134,18 @@ survive updates.
    native host path, or the setup triggers antivirus false positives. Then fall back to Inno Setup.
 3. **Startup hook in `main.rs`:** run the Velopack startup handler first, before the single-instance
    IPC claim (`start_early`), so install/update/uninstall invocations never open the UI or the pipe.
+   **Done 2026-11-30:** `src/io/velopack_hooks.rs`; `run_startup_hooks()` (with
+   `set_auto_apply_on_startup(false)`) is the first statement in `main`.
 4. **Hooks:**
    - after install and after update: `register_native_host` with `current\leanget-host.exe`;
    - before uninstall: remove the three native-host keys, `%APPDATA%\LeanGet\leanget-host.json` and
      the `Run` value (new `unregister_native_host` + `set_autostart(false, ..)` in
      `native_host_reg.rs`, unit-tested behind a registry seam). Keep user data by default.
    - Hooks must stay fast and must not show UI.
+
+   **Done 2026-11-30:** `native_host_reg::unregister_native_host` deletes the keys, the manifest and
+   the `Run` value best-effort (first error returned) behind the `RegistrationBackend` seam;
+   install/update hooks register `DEFAULT_EXTENSION_ID` against the host beside the running exe.
 5. **Updates in the app:** replace the "Check for updates" link flow with Velopack's update manager
    (check → download → "Restart to update"), opt-in as today, proxy-aware if the API allows it. Keep
    `update.rs` semver tests or move them.
@@ -142,6 +157,13 @@ survive updates.
    files (including `THIRD_PARTY_LICENSES.txt`); add `Setup.exe`, the Velopack release files and the
    portable ZIP to the assets and to `SHA256SUMS.txt`. Mirror it in `release.yml` (pinned .NET and
    `vpk`).
+
+   **Done 2026-11-30:** `release-local.ps1` stages the same binaries without `portable.flag`, runs
+   `vpk pack -u LeanGet.App -v <version> --runtime win-x64 --noPortable` (pinned `vpk` 1.2.161,
+   checked from the tool's file version) and adds `LeanGet.App-win-Setup.exe`, the full `.nupkg`,
+   `releases.win.json`, `assets.win.json` and `RELEASES` to the assets and `SHA256SUMS.txt`.
+   `release.yml` mirrors it with pinned .NET 8 and `vpk`. Delta packages need the previous
+   release's `.nupkg` in the output folder.
 8. **Release assets and README:** Setup (recommended) → portable ZIP → standalone exe (no browser
    bridge). Decide whether the standalone exe keeps being published.
 9. **Signing (later, optional):** unsigned Setup and exe trigger SmartScreen "unknown publisher".
@@ -167,6 +189,10 @@ If the spike fails, finish `packaging/leanget.iss` instead:
 
 Run in Windows Sandbox or a clean VM, never on the owner's machine (RUNBOOK traps 1, 2 and 7):
 
+> Status 2026-12-01: fresh install, app start and uninstall of the real package were verified by the
+> owner in Windows Sandbox. Still open: update from the previous version (needs a second build) and
+> the browser handoff from the installed `current\extension`.
+
 - Fresh install: Start menu entry, app starts, native-host keys point into the install folder, the
   extension loads unpacked from there and hands a download to LeanGet.
 - Update from the previous version while LeanGet runs in the tray: update applies, settings kept,
@@ -181,6 +207,7 @@ Run in Windows Sandbox or a clean VM, never on the owner's machine (RUNBOOK trap
 - Keep publishing the standalone exe once the setup exists?
 - Code signing: worth paying for before the repository is public?
 - Auto-update: only notify, or download and install automatically after confirmation?
-- Pack id (install folder `%LocalAppData%\<id>`): `LeanGet.App` or another name (not `LeanGet`)?
+- ~~Pack id (install folder `%LocalAppData%\<id>`): `LeanGet.App` or another name (not
+  `LeanGet`)?~~ Decided 2026-11-30: `LeanGet.App`.
 - Go-ahead to install the .NET 8 SDK and `vpk` (pinned) and to enable Windows Sandbox (needs admin
   and a reboot)?

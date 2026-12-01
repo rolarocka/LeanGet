@@ -6,7 +6,8 @@
   Mirrors .github/workflows/release.yml for the case that Actions is unavailable (for example the
   account's Actions quota is used up). Steps: lint + test (unless -SkipChecks), release build with
   the home directory remapped out of every embedded path, a scan of both executables for the
-  build machine's user profile path and computer name, packaging, checksums and a smoke test.
+  build machine's user profile path and computer name, packaging (portable ZIP plus Velopack
+  installer and update feed), checksums and a smoke test.
   It does NOT publish anything; the final lines print the `gh` commands (see docs/RUNBOOK.md).
 
 .EXAMPLE
@@ -17,6 +18,8 @@ param(
     [string]$Tag = '',
     [string]$TargetDir = (Join-Path $env:TEMP 'leanget-release-target'),
     [string]$OutDir = (Join-Path $env:TEMP 'leanget-release-assets'),
+    [string]$Vpk = (Join-Path $env:USERPROFILE '.dotnet\tools\vpk.exe'),
+    [string]$VpkVersion = '1.2.161',
     [switch]$SkipChecks
 )
 
@@ -91,24 +94,82 @@ foreach ($exe in 'leanget.exe', 'leanget-host.exe') {
 Write-Host 'Runtime scan clean (static C runtime).'
 
 # Package exactly like release.yml.
-$stage = Join-Path $OutDir "stage\LeanGet-$Tag-win64-portable"
+$assets = Join-Path $OutDir 'assets'
 Remove-Item $OutDir -Recurse -Force -ErrorAction SilentlyContinue
+New-Item -ItemType Directory -Force -Path $assets | Out-Null
+
+# Portable ZIP (recommended download until the installer is verified).
+$stage = Join-Path $OutDir "stage\LeanGet-$Tag-win64-portable"
 New-Item -ItemType Directory -Force -Path $stage | Out-Null
 Copy-Item (Join-Path $rel 'leanget.exe'), (Join-Path $rel 'leanget-host.exe') $stage
 Copy-Item -Recurse 'extension' (Join-Path $stage 'extension')
 Copy-Item 'LICENSE', 'PRIVACY.md', 'THIRD_PARTY_NOTICES.md', 'THIRD_PARTY_LICENSES.txt', 'README.md' $stage
 Set-Content -Path (Join-Path $stage 'portable.flag') -Value 'portable=1' -NoNewline
-$assets = Join-Path $OutDir 'assets'
-New-Item -ItemType Directory -Force -Path $assets | Out-Null
 Compress-Archive -Path "$stage\*" -DestinationPath (Join-Path $assets "LeanGet-$Tag-win64-portable.zip") -Force
 Copy-Item (Join-Path $rel 'leanget.exe') (Join-Path $assets "leanget-$Tag-win64.exe")
+
+# Velopack installer and update feed (docs/INSTALLER-PLAN.md step 7). The pack id is read from
+# PACK_ID in src/io/velopack_hooks.rs so the installer and the hooks cannot drift apart; it
+# installs into %LocalAppData%\<packId>\.
+$packIdLine = Select-String -Path 'src\io\velopack_hooks.rs' -Pattern 'pub const PACK_ID: &str = "([^"]+)"' | Select-Object -First 1
+if (-not $packIdLine) { throw 'PACK_ID not found in src\io\velopack_hooks.rs' }
+$packId = $packIdLine.Matches[0].Groups[1].Value
+$packVersion = $Tag -replace '^v', ''
+if (-not (Test-Path $Vpk)) {
+    throw "vpk not found at $Vpk; install it with: dotnet tool install -g vpk --version $VpkVersion"
+}
+# A framework-dependent dotnet tool needs a runtime; the SDK may be installed per user only.
+$userDotnet = Join-Path $env:LOCALAPPDATA 'Microsoft\dotnet'
+if (-not $env:DOTNET_ROOT -and (Test-Path (Join-Path $userDotnet 'dotnet.exe'))) {
+    $env:DOTNET_ROOT = $userDotnet
+}
+# vpk has no --version; the tool's file version carries it. Refuse a different build.
+$foundVpk = (Get-Item $Vpk).VersionInfo.FileVersion
+if ($foundVpk -ne $VpkVersion -and $foundVpk -notlike "$VpkVersion.*") {
+    throw "vpk $VpkVersion required, found $foundVpk at $Vpk"
+}
+
+$packDir = Join-Path $OutDir 'velopack\stage'
+New-Item -ItemType Directory -Force -Path $packDir | Out-Null
+Copy-Item (Join-Path $rel 'leanget.exe'), (Join-Path $rel 'leanget-host.exe') $packDir
+Copy-Item -Recurse 'extension' (Join-Path $packDir 'extension')
+Remove-Item (Join-Path $packDir 'extension\*.test.js') -ErrorAction SilentlyContinue
+Copy-Item 'LICENSE', 'PRIVACY.md', 'THIRD_PARTY_NOTICES.md', 'THIRD_PARTY_LICENSES.txt', 'README.md' $packDir
+# No portable.flag here: an installed copy must never run in portable mode.
+
+$velopackOut = Join-Path $OutDir 'velopack\Releases'
+& $Vpk pack -u $packId -v $packVersion -p $packDir -e 'leanget.exe' `
+    --packTitle 'LeanGet' --packAuthors 'rolarocka' --icon (Join-Path $repo 'resources\leanget.ico') `
+    --runtime win-x64 --noPortable -o $velopackOut
+if ($LASTEXITCODE -ne 0) { throw "vpk pack failed with exit code $LASTEXITCODE" }
+if (-not (Test-Path (Join-Path $velopackOut "$packId-win-Setup.exe"))) {
+    throw "vpk did not produce $packId-win-Setup.exe"
+}
+# Setup.exe plus the update feed: full package, releases.win.json, assets.win.json, RELEASES.
+Copy-Item (Join-Path $velopackOut '*') $assets
+
 Get-FileHash "$assets\*" -Algorithm SHA256 | ForEach-Object {
     "$($_.Hash.ToLowerInvariant())  $(Split-Path $_.Path -Leaf)"
 } | Set-Content (Join-Path $assets 'SHA256SUMS.txt') -Encoding utf8
 
-# Smoke test (the GUI exe returns its exit code only when awaited).
-$smoke = Start-Process (Join-Path $assets "leanget-$Tag-win64.exe") -ArgumentList '--smoke-exit-ms', '1200' -Wait -PassThru
+# Smoke test (the GUI exe returns its exit code only when awaited). Run a copy from a scratch
+# folder with portable.flag: without it the app writes config, state and the diagnostic log into
+# the build machine's real %APPDATA%\LeanGet\, and a release script must not touch that.
+$smokeDir = Join-Path $OutDir 'smoke'
+New-Item -ItemType Directory -Force -Path $smokeDir | Out-Null
+Copy-Item (Join-Path $assets "leanget-$Tag-win64.exe") $smokeDir -Force
+Set-Content -Path (Join-Path $smokeDir 'portable.flag') -Value 'portable=1' -NoNewline
+$smoke = Start-Process (Join-Path $smokeDir "leanget-$Tag-win64.exe") -ArgumentList '--smoke-exit-ms', '1200' -Wait -PassThru
 if ($smoke.ExitCode -ne 0) { throw "smoke test exit code $($smoke.ExitCode)" }
+# Portable mode keeps its data next to the exe; the log is also proof that a window opened
+# (`main` exits 1 when no window could be created, but a smoke run shows no dialog to explain it).
+$smokeLog = Join-Path $smokeDir 'data\leanget.log'
+if (-not (Test-Path $smokeLog)) {
+    throw 'smoke test did not run in portable mode (no data\leanget.log)'
+}
+if (-not (Select-String -Path $smokeLog -Pattern 'full view open' -Quiet)) {
+    throw "smoke test did not open the main window:`n$(Get-Content $smokeLog -Raw)"
+}
 
 Get-ChildItem $assets | Select-Object Name, Length | Format-Table -AutoSize
 Write-Host "Assets in: $assets"

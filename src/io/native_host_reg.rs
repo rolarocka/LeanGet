@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
-use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
+use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS};
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ, RRF_RT_REG_SZ,
     RegCloseKey, RegCreateKeyExW, RegDeleteKeyW, RegDeleteValueW, RegGetValueW, RegOpenKeyExW, RegSetValueExW,
@@ -64,7 +64,7 @@ impl ChromiumBrowser {
         [HKEY_LOCAL_MACHINE, HKEY_CURRENT_USER]
             .into_iter()
             .find_map(|root| match read_default_sz(root, &subkey) {
-                PreviousKeyState::Value(value) => {
+                KeyState::Value(value) => {
                     let path = PathBuf::from(value.trim().trim_matches('"'));
                     path.is_file().then_some(path)
                 }
@@ -192,46 +192,147 @@ pub fn build_manifest_json(extension_id: &str, host_exe_path: &Path) -> Result<V
     Ok(serde_json::to_vec_pretty(&manifest)?)
 }
 
+/// HKCU and manifest-file operations behind the native-host registration, so install and
+/// uninstall cleanup can be unit-tested without writing the real registry or `%APPDATA%`.
+trait RegistrationBackend {
+    fn read_default(&self, subkey: &str) -> KeyState;
+    fn write_default(&self, subkey: &str, value: &str) -> Result<(), RegError>;
+    fn delete_key(&self, subkey: &str) -> Result<(), RegError>;
+    fn delete_value(&self, subkey: &str, value_name: &str) -> Result<(), RegError>;
+    fn read_manifest(&self, path: &Path) -> Option<Vec<u8>>;
+    fn write_manifest(&self, path: &Path, bytes: &[u8]) -> Result<(), RegError>;
+    fn remove_manifest(&self, path: &Path) -> Result<(), RegError>;
+}
+
+struct WindowsBackend;
+
+impl RegistrationBackend for WindowsBackend {
+    fn read_default(&self, subkey: &str) -> KeyState {
+        read_hkcu_default_sz(subkey)
+    }
+
+    fn write_default(&self, subkey: &str, value: &str) -> Result<(), RegError> {
+        write_hkcu_default_sz(subkey, value)
+    }
+
+    fn delete_key(&self, subkey: &str) -> Result<(), RegError> {
+        delete_hkcu_key(subkey)
+    }
+
+    fn delete_value(&self, subkey: &str, value_name: &str) -> Result<(), RegError> {
+        delete_hkcu_value(subkey, value_name)
+    }
+
+    fn read_manifest(&self, path: &Path) -> Option<Vec<u8>> {
+        std::fs::read(path).ok()
+    }
+
+    fn write_manifest(&self, path: &Path, bytes: &[u8]) -> Result<(), RegError> {
+        atomic_fs::write_atomic(path, bytes).map_err(RegError::from)
+    }
+
+    fn remove_manifest(&self, path: &Path) -> Result<(), RegError> {
+        match std::fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(source) => Err(FsError::Io {
+                path: path.to_path_buf(),
+                source,
+            }
+            .into()),
+        }
+    }
+}
+
 /// Writes `%APPDATA%\LeanGet\leanget-host.json` and registers it under `HKCU`
 /// for Chrome, Brave, and Edge without requiring admin/UAC.
 ///
 /// All-or-nothing: the host executable must exist, and if any registry key fails to write, the
 /// keys written so far and the manifest file are restored to their previous state.
 pub fn register_native_host(extension_id: &str, host_exe_path: &Path) -> Result<PathBuf, RegError> {
+    register_native_host_with(
+        &WindowsBackend,
+        extension_id,
+        host_exe_path,
+        &host_manifest_path(),
+    )
+}
+
+fn register_native_host_with(
+    backend: &impl RegistrationBackend,
+    extension_id: &str,
+    host_exe_path: &Path,
+    manifest_path: &Path,
+) -> Result<PathBuf, RegError> {
     let json_bytes = build_manifest_json(extension_id, host_exe_path)?;
     ensure_host_exe_exists(host_exe_path)?;
 
-    let manifest_path = host_manifest_path();
-    let previous_manifest = std::fs::read(&manifest_path).ok();
-    atomic_fs::write_atomic(&manifest_path, &json_bytes)?;
+    let previous_manifest = backend.read_manifest(manifest_path);
+    backend.write_manifest(manifest_path, &json_bytes)?;
 
     let manifest_str = manifest_path.to_string_lossy().into_owned();
     let registered = apply_all_or_rollback(
         &BROWSER_KEY_PATHS,
-        read_hkcu_default_sz,
-        |subkey| write_hkcu_default_sz(subkey, &manifest_str),
+        |subkey| backend.read_default(subkey),
+        |subkey| backend.write_default(subkey, &manifest_str),
         |subkey, previous| match previous {
-            PreviousKeyState::Value(value) => {
-                let _ = write_hkcu_default_sz(subkey, &value);
+            KeyState::Value(value) => {
+                let _ = backend.write_default(subkey, &value);
             }
-            PreviousKeyState::NotFound => delete_hkcu_key(subkey),
-            PreviousKeyState::Unreadable => {}
+            KeyState::NotFound => {
+                let _ = backend.delete_key(subkey);
+            }
+            KeyState::Unreadable => {}
         },
     );
 
     if let Err(err) = registered {
         match previous_manifest {
             Some(bytes) => {
-                let _ = atomic_fs::write_atomic(&manifest_path, &bytes);
+                let _ = backend.write_manifest(manifest_path, &bytes);
             }
             None => {
-                let _ = std::fs::remove_file(&manifest_path);
+                let _ = backend.remove_manifest(manifest_path);
             }
         }
         return Err(err);
     }
 
-    Ok(manifest_path)
+    Ok(manifest_path.to_path_buf())
+}
+
+/// Removes the browser-bridge registration and the login autostart value for the Velopack
+/// uninstall hook: the three native-messaging keys, `%APPDATA%\LeanGet\leanget-host.json` and the
+/// `Run` value that `set_autostart(false, ..)` deletes. User data (`config.toml`, `state.toml`,
+/// downloads) is kept.
+///
+/// Best-effort: every step runs even when an earlier one fails, and the first error is returned.
+pub fn unregister_native_host() -> Result<(), RegError> {
+    unregister_native_host_with(&WindowsBackend, &host_manifest_path())
+}
+
+fn unregister_native_host_with(
+    backend: &impl RegistrationBackend,
+    manifest_path: &Path,
+) -> Result<(), RegError> {
+    let mut first_err = None;
+    for &subkey in &BROWSER_KEY_PATHS {
+        keep_first_error(&mut first_err, backend.delete_key(subkey));
+    }
+    keep_first_error(&mut first_err, backend.remove_manifest(manifest_path));
+    keep_first_error(
+        &mut first_err,
+        backend.delete_value(RUN_SUBKEY, RUN_VALUE_NAME),
+    );
+    first_err.map_or(Ok(()), Err)
+}
+
+fn keep_first_error(first: &mut Option<RegError>, result: Result<(), RegError>) {
+    if let Err(err) = result
+        && first.is_none()
+    {
+        *first = Some(err);
+    }
 }
 
 fn ensure_host_exe_exists(host_exe_path: &Path) -> Result<(), RegError> {
@@ -272,15 +373,15 @@ pub fn registration_status(host_exe_path: &Path) -> RegistrationStatus {
         host_exe_exists: host_exe_path.exists(),
         chrome_registered: matches!(
             read_hkcu_default_sz(BROWSER_KEY_PATHS[0]),
-            PreviousKeyState::Value(v) if v.eq_ignore_ascii_case(&expected)
+            KeyState::Value(v) if v.eq_ignore_ascii_case(&expected)
         ),
         brave_registered: matches!(
             read_hkcu_default_sz(BROWSER_KEY_PATHS[1]),
-            PreviousKeyState::Value(v) if v.eq_ignore_ascii_case(&expected)
+            KeyState::Value(v) if v.eq_ignore_ascii_case(&expected)
         ),
         edge_registered: matches!(
             read_hkcu_default_sz(BROWSER_KEY_PATHS[2]),
-            PreviousKeyState::Value(v) if v.eq_ignore_ascii_case(&expected)
+            KeyState::Value(v) if v.eq_ignore_ascii_case(&expected)
         ),
         manifest_path,
     }
@@ -360,12 +461,19 @@ fn write_hkcu_named_sz(
     Ok(())
 }
 
-/// Best-effort removal of a key this module created (used only for rollback).
-fn delete_hkcu_key(subkey: &str) {
+/// Best-effort removal of a key this module created (used by rollback and uninstall). A missing
+/// key or parent is not an error.
+fn delete_hkcu_key(subkey: &str) -> Result<(), RegError> {
     let wide_subkey = HSTRING::from(subkey);
     // SAFETY: `wide_subkey` is a null-terminated UTF-16 key path; the key has no subkeys.
-    unsafe {
-        let _ = RegDeleteKeyW(HKEY_CURRENT_USER, &wide_subkey);
+    let status = unsafe { RegDeleteKeyW(HKEY_CURRENT_USER, &wide_subkey) };
+    if status == ERROR_SUCCESS
+        || status == ERROR_FILE_NOT_FOUND
+        || status == ERROR_PATH_NOT_FOUND
+    {
+        Ok(())
+    } else {
+        Err(RegError::Registry(status.0))
     }
 }
 
@@ -405,17 +513,17 @@ fn delete_hkcu_value(subkey: &str, value_name: &str) -> Result<(), RegError> {
     }
 }
 
-enum PreviousKeyState {
+enum KeyState {
     NotFound,
     Value(String),
     Unreadable,
 }
 
-fn read_hkcu_default_sz(subkey: &str) -> PreviousKeyState {
+fn read_hkcu_default_sz(subkey: &str) -> KeyState {
     read_default_sz(HKEY_CURRENT_USER, subkey)
 }
 
-fn read_default_sz(root: HKEY, subkey: &str) -> PreviousKeyState {
+fn read_default_sz(root: HKEY, subkey: &str) -> KeyState {
     let wide_subkey = HSTRING::from(subkey);
     let mut bytes_len: u32 = 0;
 
@@ -432,13 +540,13 @@ fn read_default_sz(root: HKEY, subkey: &str) -> PreviousKeyState {
         )
     };
     if status == ERROR_FILE_NOT_FOUND {
-        return PreviousKeyState::NotFound;
+        return KeyState::NotFound;
     }
     if status != ERROR_SUCCESS {
-        return PreviousKeyState::Unreadable;
+        return KeyState::Unreadable;
     }
     if bytes_len < 2 {
-        return PreviousKeyState::Value(String::new());
+        return KeyState::Value(String::new());
     }
 
     let mut buf = vec![0u16; (bytes_len as usize).div_ceil(2)];
@@ -456,21 +564,197 @@ fn read_default_sz(root: HKEY, subkey: &str) -> PreviousKeyState {
         )
     };
     if status == ERROR_FILE_NOT_FOUND {
-        return PreviousKeyState::NotFound;
+        return KeyState::NotFound;
     }
     if status != ERROR_SUCCESS {
-        return PreviousKeyState::Unreadable;
+        return KeyState::Unreadable;
     }
 
     let len_u16 = (actual_bytes as usize / 2).min(buf.len());
     let slice = &buf[..len_u16];
     let trimmed = slice.strip_suffix(&[0]).unwrap_or(slice);
-    PreviousKeyState::Value(String::from_utf16_lossy(trimmed))
+    KeyState::Value(String::from_utf16_lossy(trimmed))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::{Cell, RefCell};
+    use std::collections::BTreeMap;
+
+    const MANIFEST: &str = r"C:\Users\Test\AppData\Roaming\LeanGet\leanget-host.json";
+
+    /// In-memory HKCU + manifest file so registration and uninstall tests never touch the real
+    /// user registry or `%APPDATA%`.
+    #[derive(Default)]
+    struct FakeBackend {
+        keys: RefCell<BTreeMap<String, String>>,
+        manifest: RefCell<Option<Vec<u8>>>,
+        run_value: RefCell<Option<String>>,
+        fail_write_subkey: RefCell<Option<String>>,
+        fail_remove_manifest: Cell<bool>,
+    }
+
+    impl FakeBackend {
+        /// A complete registration for `manifest` plus a `Run` value, as an installed copy leaves
+        /// it behind.
+        fn with_registration(manifest: &Path) -> Self {
+            let backend = Self::default();
+            for subkey in BROWSER_KEY_PATHS {
+                backend
+                    .keys
+                    .borrow_mut()
+                    .insert(subkey.to_string(), manifest.to_string_lossy().into_owned());
+            }
+            *backend.manifest.borrow_mut() = Some(b"previous manifest".to_vec());
+            *backend.run_value.borrow_mut() =
+                Some(r#""C:\Apps\leanget.exe" --tray"#.to_string());
+            backend
+        }
+    }
+
+    impl RegistrationBackend for FakeBackend {
+        fn read_default(&self, subkey: &str) -> KeyState {
+            match self.keys.borrow().get(subkey) {
+                Some(value) => KeyState::Value(value.clone()),
+                None => KeyState::NotFound,
+            }
+        }
+
+        fn write_default(&self, subkey: &str, value: &str) -> Result<(), RegError> {
+            if self.fail_write_subkey.borrow().as_deref() == Some(subkey) {
+                return Err(RegError::Registry(5));
+            }
+            self.keys
+                .borrow_mut()
+                .insert(subkey.to_string(), value.to_string());
+            Ok(())
+        }
+
+        fn delete_key(&self, subkey: &str) -> Result<(), RegError> {
+            self.keys.borrow_mut().remove(subkey);
+            Ok(())
+        }
+
+        fn delete_value(&self, subkey: &str, value_name: &str) -> Result<(), RegError> {
+            assert_eq!((subkey, value_name), (RUN_SUBKEY, RUN_VALUE_NAME));
+            *self.run_value.borrow_mut() = None;
+            Ok(())
+        }
+
+        fn read_manifest(&self, _path: &Path) -> Option<Vec<u8>> {
+            self.manifest.borrow().clone()
+        }
+
+        fn write_manifest(&self, _path: &Path, bytes: &[u8]) -> Result<(), RegError> {
+            *self.manifest.borrow_mut() = Some(bytes.to_vec());
+            Ok(())
+        }
+
+        fn remove_manifest(&self, _path: &Path) -> Result<(), RegError> {
+            if self.fail_remove_manifest.get() {
+                return Err(RegError::Registry(5));
+            }
+            *self.manifest.borrow_mut() = None;
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn unregister_removes_browser_keys_manifest_and_autostart_value() {
+        let manifest = Path::new(MANIFEST);
+        let backend = FakeBackend::with_registration(manifest);
+
+        unregister_native_host_with(&backend, manifest).expect("unregister");
+
+        assert!(backend.keys.borrow().is_empty());
+        assert!(backend.manifest.borrow().is_none());
+        assert!(backend.run_value.borrow().is_none());
+    }
+
+    #[test]
+    fn unregister_is_ok_when_nothing_is_registered() {
+        let backend = FakeBackend::default();
+        assert!(unregister_native_host_with(&backend, Path::new(MANIFEST)).is_ok());
+    }
+
+    #[test]
+    fn unregister_keeps_going_after_a_failed_step_and_returns_the_first_error() {
+        let manifest = Path::new(MANIFEST);
+        let backend = FakeBackend::with_registration(manifest);
+        backend.fail_remove_manifest.set(true);
+
+        let result = unregister_native_host_with(&backend, manifest);
+
+        assert!(matches!(result, Err(RegError::Registry(5))));
+        assert!(
+            backend.keys.borrow().is_empty(),
+            "the browser keys must still be removed"
+        );
+        assert!(
+            backend.run_value.borrow().is_none(),
+            "the autostart value must still be removed"
+        );
+    }
+
+    #[test]
+    fn registration_points_all_browsers_at_the_manifest_and_writes_the_host_path() {
+        let backend = FakeBackend::default();
+        let manifest = Path::new(MANIFEST);
+        let host_exe = std::env::current_exe().expect("current exe");
+
+        register_native_host_with(&backend, DEFAULT_EXTENSION_ID, &host_exe, manifest)
+            .expect("register");
+
+        let keys = backend.keys.borrow();
+        assert_eq!(keys.len(), BROWSER_KEY_PATHS.len());
+        for subkey in BROWSER_KEY_PATHS {
+            assert_eq!(keys.get(subkey).map(String::as_str), Some(MANIFEST));
+        }
+        drop(keys);
+
+        let bytes = backend.manifest.borrow().clone().expect("manifest written");
+        let parsed: serde_json::Value = serde_json::from_slice(&bytes).expect("manifest json");
+        assert_eq!(parsed["path"], host_exe.to_string_lossy().as_ref());
+    }
+
+    #[test]
+    fn failed_registration_restores_previous_keys_and_manifest() {
+        let backend = FakeBackend::with_registration(Path::new(MANIFEST));
+        backend
+            .keys
+            .borrow_mut()
+            .insert(BROWSER_KEY_PATHS[1].to_string(), "old-brave".to_string());
+        *backend.fail_write_subkey.borrow_mut() = Some(BROWSER_KEY_PATHS[2].to_string());
+
+        let result = register_native_host_with(
+            &backend,
+            DEFAULT_EXTENSION_ID,
+            &std::env::current_exe().expect("current exe"),
+            Path::new(MANIFEST),
+        );
+
+        assert!(matches!(result, Err(RegError::Registry(5))));
+        let keys = backend.keys.borrow();
+        assert_eq!(
+            keys.get(BROWSER_KEY_PATHS[0]).map(String::as_str),
+            Some(MANIFEST)
+        );
+        assert_eq!(
+            keys.get(BROWSER_KEY_PATHS[1]).map(String::as_str),
+            Some("old-brave")
+        );
+        assert_eq!(
+            keys.get(BROWSER_KEY_PATHS[2]).map(String::as_str),
+            Some(MANIFEST),
+            "the failing key must be restored to its previous value"
+        );
+        drop(keys);
+        assert_eq!(
+            backend.manifest.borrow().as_deref(),
+            Some(b"previous manifest".as_slice())
+        );
+    }
 
     #[test]
     fn validates_chromium_extension_ids() {

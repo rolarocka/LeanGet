@@ -18,6 +18,11 @@ jobs:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
+      - name: Install .NET 8 SDK
+        uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4
+        with:
+          dotnet-version: 8.0.x
+
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
@@ -75,10 +80,19 @@ jobs:
         shell: pwsh
         run: .\target\release\leanget.exe --smoke-exit-ms 1200
 
-      - name: Package Portable ZIP and SHA-256 checksums
+      - name: Install pinned Velopack CLI
+        shell: pwsh
+        run: dotnet tool install --global vpk --version 1.2.161
+
+      - name: Package portable ZIP, Velopack installer and SHA-256 checksums
         shell: pwsh
         run: |
           $tag = if ($env:GITHUB_REF_NAME) { $env:GITHUB_REF_NAME } else { "v0.1.0" }
+          $version = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' |
+            Select-Object -First 1).Matches[0].Groups[1].Value
+          New-Item -ItemType Directory -Force -Path "release-assets" | Out-Null
+
+          # Portable ZIP (recommended download until the installer is verified).
           $stage = "dist\LeanGet-$tag-win64-portable"
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
           Copy-Item "target\release\leanget.exe" "$stage\"
@@ -86,11 +100,33 @@ jobs:
           Copy-Item -Recurse "extension" "$stage\extension"
           Copy-Item "LICENSE", "PRIVACY.md", "THIRD_PARTY_NOTICES.md", "THIRD_PARTY_LICENSES.txt", "README.md" "$stage\"
           Set-Content -Path "$stage\portable.flag" -Value "portable=1" -NoNewline
-
-          New-Item -ItemType Directory -Force -Path "release-assets" | Out-Null
-          $zipPath = "release-assets\LeanGet-$tag-win64-portable.zip"
-          Compress-Archive -Path "$stage\*" -DestinationPath $zipPath -Force
+          Compress-Archive -Path "$stage\*" -DestinationPath "release-assets\LeanGet-$tag-win64-portable.zip" -Force
           Copy-Item "target\release\leanget.exe" "release-assets\leanget-$tag-win64.exe"
+
+          # Velopack installer; the pack id comes from PACK_ID in src/io/velopack_hooks.rs.
+          $packIdLine = Select-String -Path src\io\velopack_hooks.rs -Pattern 'pub const PACK_ID: &str = "([^"]+)"' |
+            Select-Object -First 1
+          if (-not $packIdLine) { throw "PACK_ID not found in src/io/velopack_hooks.rs" }
+          $packId = $packIdLine.Matches[0].Groups[1].Value
+          $packDir = "dist\velopack-stage"
+          New-Item -ItemType Directory -Force -Path $packDir | Out-Null
+          Copy-Item "target\release\leanget.exe" "$packDir\"
+          Copy-Item "target\release\leanget-host.exe" "$packDir\"
+          Copy-Item -Recurse "extension" "$packDir\extension"
+          Remove-Item "$packDir\extension\*.test.js" -ErrorAction SilentlyContinue
+          Copy-Item "LICENSE", "PRIVACY.md", "THIRD_PARTY_NOTICES.md", "THIRD_PARTY_LICENSES.txt", "README.md" "$packDir\"
+
+          $vpk = Join-Path $env:USERPROFILE ".dotnet\tools\vpk.exe"
+          & $vpk pack -u $packId -v $version -p $packDir -e leanget.exe `
+            --packTitle LeanGet --packAuthors rolarocka --icon resources\leanget.ico `
+            --runtime win-x64 --noPortable -o "dist\Releases"
+          if ($LASTEXITCODE) { throw "vpk pack failed with exit code $LASTEXITCODE" }
+          if (-not (Test-Path "dist\Releases\$packId-win-Setup.exe")) {
+            throw "vpk did not produce $packId-win-Setup.exe"
+          }
+          # Setup.exe plus the update feed: full package, releases.win.json, assets.win.json, RELEASES.
+          Copy-Item "dist\Releases\*" "release-assets\"
+
           Get-FileHash "release-assets\*" -Algorithm SHA256 | ForEach-Object {
             "$($_.Hash.ToLowerInvariant())  $(Split-Path $_.Path -Leaf)"
           } | Set-Content -Path "release-assets\SHA256SUMS.txt" -Encoding utf8
@@ -100,6 +136,4 @@ jobs:
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           files: |
-            release-assets/*.zip
-            release-assets/*.exe
-            release-assets/SHA256SUMS.txt
+            release-assets/*

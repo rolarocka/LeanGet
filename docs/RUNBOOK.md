@@ -5,7 +5,7 @@ checked for personal data, what went wrong before, and what is still open. Read 
 [AGENTS.md](../AGENTS.md) (coding rules) and [INDEX.md](../INDEX.md) (file map). Keep this file
 current: when you change a process or learn a trap, update it in the same commit.
 
-_Last updated: 2026-11-30 (audit fixes S-01..S-04, R-01/R-04/R-06; opt-in native-host registration)._
+_Last updated: 2026-12-01 (Velopack installer packaging, diagnostics log, composition fallback)._
 
 ## 1. Status snapshot
 
@@ -14,7 +14,7 @@ _Last updated: 2026-11-30 (audit fixes S-01..S-04, R-01/R-04/R-06; opt-in native
 | Version | `0.1.3` (`Cargo.toml`, extension `manifest.json`, `packaging/leanget.iss`), tag `v0.1.3`, published as GitHub Release (marked Latest) on 2026-11-29; asset digests match `SHA256SUMS.txt` (ZIP `bdbbe28b…d142`, exe `b80bdfe1…fac0`). `v0.1.0` to `v0.1.2` stay published as earlier releases (they need the VC++ runtime, see section 10). |
 | Repository | GitHub `rolarocka/LeanGet`, **private**. The owner decided (2026-11-28) to keep it private until the Actions quota returns at the start of the next month and will say when to make it public. |
 | GitHub Actions | **Blocked**: the account's Actions quota/billing is exhausted until the next billing month. Every pushed tag starts a run that fails immediately with a billing message. Releases are therefore built locally (section 4). |
-| Release assets | `LeanGet-v<version>-win64-portable.zip`, `leanget-v<version>-win64.exe`, `SHA256SUMS.txt`, built by `packaging/release-local.ps1` |
+| Release assets | `LeanGet-v<version>-win64-portable.zip`, `leanget-v<version>-win64.exe`, `LeanGet.App-win-Setup.exe`, `LeanGet.App-<version>-full.nupkg` (plus delta when present), `releases.win.json`, `assets.win.json`, `RELEASES`, `SHA256SUMS.txt`, built by `packaging/release-local.ps1` |
 | In-app update check | Calls `api.github.com/repos/rolarocka/LeanGet/releases/latest` without auth, so it returns 404 until the repository is public. Not a bug. |
 
 ## 2. Rules for agents working on this repo
@@ -56,6 +56,15 @@ _Last updated: 2026-11-30 (audit fixes S-01..S-04, R-01/R-04/R-06; opt-in native
    copy; the computer-use grant is bound to `target\release\leanget.exe`, so stage the copy there
    (with `portable.flag`, a temp `dataconfig.toml` and `leanget-host.exe` moved away, see trap 1)
    and restore the folder afterwards. Close the owner's running instance only with their OK.
+8. **The Velopack install on the host owns the real bridge.** On 2026-12-01 a `LeanGet.App` test
+   install ran on the owner's machine (install hook): the three `HKCU` keys now point at
+   `%APPDATA%\LeanGet\leanget-host.json`, whose `path` is
+   `%LOCALAPPDATA%\LeanGet.App\current\leanget-host.exe`, and the installed copy runs in the tray.
+   That is right for a real install, but the computer-use grant is *not* bound to that path and the
+   test build now serves the browser. Do not install Setup builds on the host; map them into
+   Windows Sandbox instead. To undo: stop the installed copy (tray → Quit), run
+   `%LOCALAPPDATA%\LeanGet.App\Update.exe --uninstall` (its hook removes the bridge keys), then use
+   **Set up in Chrome / Edge / Brave** from the copy that should own the bridge - owner's OK first.
 
 ## 3. Everyday checks (run from the repository root, PowerShell 7)
 
@@ -79,10 +88,11 @@ If `leanget.exe` is running (tray), `cargo build --release` fails with `os error
 1. Bump `version` in `Cargo.toml`, add a section to `CHANGELOG.md`, commit, push `main`.
 2. Build and package:
    ```powershell
-   pwsh -File packaging\release-local.ps1            # lint, tests, clean build, scan, ZIP, checksums, smoke test
+   pwsh -File packaging\release-local.ps1            # lint, tests, clean build, scan, portable ZIP, Velopack Setup, checksums, smoke test
    ```
    The script writes to `%TEMP%\leanget-release-assets\assets\`. It aborts if either exe contains
-   the user profile path or computer name. Use `-SkipChecks` only when clippy and tests just ran.
+   the user profile path or computer name, if `vpk` 1.2.161 is missing, or if the pack does not
+   produce `LeanGet.App-win-Setup.exe`. Use `-SkipChecks` only when clippy and tests just ran.
 3. Tag the commit that was built (annotated tag, `v` + `Cargo.toml` version):
    ```powershell
    git tag -a v0.1.1 -m "LeanGet 0.1.1" <commit>; git push origin v0.1.1
@@ -93,13 +103,16 @@ If `leanget.exe` is running (tray), `cargo build --release` fails with `os error
    is expected.
 4. **Publish the release** (needs the owner's explicit OK; assets path from step 2):
    ```powershell
-   gh release create v0.1.1 <assets>\*.zip <assets>\*.exe <assets>\SHA256SUMS.txt `
+   gh release create v0.1.1 <assets>\*.zip <assets>\*.exe <assets>\*.nupkg <assets>\*.json `
+     <assets>\RELEASES <assets>\SHA256SUMS.txt `
      --title "LeanGet 0.1.1" --notes-file <notes.md> --latest --verify-tag
    gh api repos/rolarocka/LeanGet/releases/tags/v0.1.1 --jq '.assets[] | "\(.name) \(.digest)"'
    ```
    Compare the printed digests with `SHA256SUMS.txt`. Release notes should say the binaries were
-   built locally, and that the standalone exe has no browser extension or `leanget-host.exe`
-   (the ZIP has both).
+   built locally, that `LeanGet.App-win-Setup.exe` is the recommended installer (per-user, no
+   elevation), that the portable ZIP has both exes, and that the standalone exe has no browser
+   extension or `leanget-host.exe`. Keep `releases.win.json`, `assets.win.json`, `RELEASES` and the
+   `.nupkg` assets: the in-app update flow and `vpk upload github` read them.
 5. **Replacing a published release** (for example after a fix before anyone used it):
    `gh release delete v0.1.0 --yes`, `git push origin :refs/tags/v0.1.0`, `git tag -d v0.1.0`,
    re-tag the new commit, push the tag, `gh release create ...` again. Owner approval required.
@@ -193,6 +206,42 @@ Source review is not visual verification. The method used for the 2026-11-28 UI 
 `.tooltip(text_tooltip(theme, "..."))` from `src/ui/mod.rs`. Windows have a minimum size
 (`window_min_size` in `main.rs`, clamp in `config.rs`).
 
+**Silent panics and silent window failures.** The release profile pairs
+`windows_subsystem = "windows"` with `panic = "abort"`, so a panic prints nothing and shows no
+dialog. `src/io/diag.rs` therefore appends every start, mode change, exit and panic (thread,
+file:line, message) to `leanget.log` next to the config (`%APPDATA%\LeanGet\`; Portable Mode:
+`<exe>\data\`), shows a message box for a panic that happens before the first window is up, and
+shows one when `open_window` fails (then exits 1, so a `--smoke-exit-ms` run in CI fails as well).
+Ask for that file first when a release "does not start".
+
+`open_window` returns DirectX / DirectComposition / swap-chain failures as a `Result`; the loop
+used to only `.is_err()`-check it and quit, which looks exactly like a crash: tray icon up, then
+gone, no dialog. GPUI shows its own "Failed to launch" dialog only when `WindowsPlatform::new()`
+fails, so a *silent* exit points at the window/renderer step, not at the GPU adapter. GPUI can
+skip DirectComposition with `GPUI_DISABLE_DIRECT_COMPOSITION=1` (`platform.rs:138`), which is the
+first lever for VMs, Windows Sandbox and VDI sessions.
+
+**Composition fallback (2026-12-01).** In Windows Sandbox the window fails with
+`Creating DirectX renderer: Creating DirectX resources: … 0x8007000E` (`E_OUTOFMEMORY`, German:
+"nicht genügend Speicherressourcen"). The device is created fine; the *composition swap chain* is
+what fails on the virtual display. `main.rs` therefore retries the window once with
+`GPUI_DISABLE_DIRECT_COMPOSITION=1`, which makes GPUI use a plain HWND swap chain. The switch is
+read in `WindowsPlatform::new`, so the retry starts a fresh `Application` (the platform is not
+cached). If both attempts fail, the dialog lists both errors, labelled `with DirectComposition`
+and `without DirectComposition`. A retry that succeeds is **not** reported as fatal: the first
+attempt's error is kept in the log only (`a_successful_window_retry_is_not_reported_as_fatal` in
+`src/main.rs`).
+
+> Verified on the host 2026-12-01: a portable smoke run with `GPUI_DISABLE_DIRECT_COMPOSITION=1`
+> opens the window and exits 0, as does the normal path without it. The switch therefore reaches
+> GPUI. In Windows Sandbox the owner verified on 2026-12-01 that the real package installs, starts
+> and uninstalls; the log line that shows whether the retry was needed was not captured.
+
+> Reproducing this on a normal host does **not** work: the Microsoft Basic Render Driver
+> (`vendor 0x1414`) creates the composition swap chain without complaint there. A probe that
+> mirrors GPUI's calls is in `%TEMP%\dxprobe` (`dxprobe.exe`); run it inside the sandbox to see
+> which single call fails.
+
 ## 10. Decisions and open items
 
 - UI review (2026-11-28) was applied except: the "two blues" finding was withdrawn (primary button
@@ -204,10 +253,12 @@ Source review is not visual verification. The method used for the 2026-11-28 UI 
   decide on provenance of icons; make the repository public when the owner says so (run section 5
   again first); after that, verify the in-app update check finds the newest release.
 - Installer with browser integration and auto-update (Velopack preferred, Inno Setup fallback):
-  decided for later, planned in
-  [INSTALLER-PLAN.md](INSTALLER-PLAN.md). Until then releases ship the portable ZIP (recommended)
-  plus the standalone exe, whose release notes say it cannot set up the browser bridge.
-  Velopack spike passed in Windows Sandbox on 2026-11-29 (results in INSTALLER-PLAN.md).
+  packaging is wired in `release-local.ps1` and `release.yml` (step 7, 2026-11-30), and the owner
+  verified install, run and uninstall of the real package in Windows Sandbox on 2026-12-01 (see
+  [INSTALLER-PLAN.md](INSTALLER-PLAN.md)). Still open: the update hook (needs a second build) and the
+  in-app update flow, step 5. Until those land, releases still ship the portable ZIP (recommended)
+  plus the standalone exe, whose release notes say it cannot set up the browser bridge. Velopack
+  spike passed in Windows Sandbox on 2026-11-29 (results in INSTALLER-PLAN.md).
 - **Fixed in 0.1.3: exes needed the VC++ runtime.** `leanget.exe` and
   `leanget-host.exe` (0.1.0 to 0.1.2) imported `VCRUNTIME140.dll`; on a clean Windows without the
   Visual C++ Redistributable they failed with "VCRUNTIME140.dll not found" (seen in Windows
