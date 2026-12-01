@@ -5,6 +5,27 @@
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const MIT_TEXT = `MIT License
+
+Copyright (c) the authors listed for the crate above
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.`;
 const m = JSON.parse(fs.readFileSync(0, 'utf8'));
 const byId = Object.fromEntries(m.packages.map((p) => [p.id, p]));
 const nodes = Object.fromEntries(m.resolve.nodes.map((n) => [n.id, n]));
@@ -43,7 +64,12 @@ for (const p of pkgs) {
     if (!groups.has(h)) groups.set(h, { text, pkgs: [] });
     groups.get(h).pkgs.push(`${p.name} ${p.version}`);
   }
-  if (!found) missing.push(`${p.name} ${p.version} (${p.license || 'unknown'})`);
+  if (!found) {
+    // WHY: MIT/BSD-style licenses require the copyright notice even when a crate ships no license
+    // file, so keep the declared authors as the copyright holders next to the SPDX expression.
+    const authors = (p.authors || []).map((a) => a.replace(/\s*<[^>]*>/g, '').trim()).filter(Boolean);
+    missing.push(`${p.name} ${p.version} (${p.license || 'unknown'})${authors.length ? ` - Copyright (c) ${authors.join(', ')}` : ''}`);
+  }
 }
 let out = '';
 out += 'LeanGet third-party license texts\n';
@@ -59,8 +85,12 @@ for (const g of sorted) {
   out += '-'.repeat(78) + '\n\n' + g.text + '\n\n';
 }
 if (missing.length) {
-  out += '-'.repeat(78) + '\nCrates without a bundled license file (declared SPDX expression only)\n' + '-'.repeat(78) + '\n\n';
-  out += missing.join('\n') + '\n';
+  out += '-'.repeat(78) + '\nCrates without a bundled license file (declared license and package authors)\n' + '-'.repeat(78) + '\n\n';
+  out += missing.join('\n') + '\n\n';
+  out += 'These crates are used under the license terms named above; the copyright holders are the\n';
+  out += 'authors declared in their package manifests. The full Apache-2.0 text appears above. For\n';
+  out += 'crates used under the MIT license, the license text is:\n\n';
+  out += MIT_TEXT + '\n';
 }
 fs.writeFileSync(process.argv[2], out);
 console.log(`${pkgs.length} crates, ${groups.size} distinct texts, ${missing.length} without file, ${(out.length / 1024).toFixed(0)} KiB`);

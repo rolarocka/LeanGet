@@ -4,6 +4,11 @@ All notable changes to **LeanGet** are documented in this file.
 
 ## [Unreleased]
 
+### Documentation
+- **Third-party licenses:** `THIRD_PARTY_LICENSES.txt` regenerated from the current `Cargo.lock` (473 crates in the Windows build, previously 452); it now includes `velopack` and its dependencies. `packaging/gen-third-party-licenses.js` lists crates without a bundled license file with their package authors as copyright holders and appends the MIT license text. `THIRD_PARTY_NOTICES.md` adds `velopack`, the Velopack installer runtime, and corrects the MPL-2.0 note (those crates are not compiled into the Windows binaries).
+- **Privacy policy:** documents the installer (install folder, what uninstall removes), the exact update-check request, and that links in Settings open in the default browser.
+- **README:** Rust and performance design up front, installer vs. portable ZIP, current file locations.
+
 ### Prepared (not user-visible)
 - **Ko-fi support link (`src/ui/settings_view/cards/updates.rs`):** the optional *Support on Ko-fi* chip and its note are implemented behind `KOFI_ENABLED` and stay hidden (`KOFI_ENABLED = false`) for the current release. Flipping the constant to `true` restores them; the app sends nothing and the link opens `https://ko-fi.com/rraivibe` in the default browser.
 

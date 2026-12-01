@@ -1,6 +1,6 @@
 # Privacy Policy for LeanGet
 
-_Last updated: 2026-11-28_
+_Last updated: 2026-12-01_
 
 LeanGet is an open-source, local-first Windows 11 download manager and companion Chromium Manifest V3 extension. It is built to perform transfers directly on your machine without accounts, telemetry, or third-party tracking.
 
@@ -14,7 +14,8 @@ LeanGet is an open-source, local-first Windows 11 download manager and companion
 - **`leanget.exe`** connects only to:
   - The download URLs you explicitly submit (via the UI, drag-and-drop `.url` shortcuts, CLI/single-instance launch, or the browser extension).
   - An **HTTP proxy** only if you explicitly configure one in **Settings → HTTP Proxy**.
-  - The GitHub Releases API (`api.github.com/repos/rolarocka/LeanGet/releases/latest`) **only** when you manually click **Check for updates** in Settings — never automatically on startup or in the background.
+  - The GitHub Releases API (`api.github.com/repos/rolarocka/LeanGet/releases/latest`) **only** when you manually click **Check for updates** in Settings — never automatically on startup or in the background. The request carries only the header `User-Agent: LeanGet/<version>`, no identifier, and uses your configured proxy. Like every web server, GitHub sees your IP address; see GitHub's own privacy statement.
+- **Links in Settings** (*Source code*, the release page after an update check) open in your **default browser**. LeanGet hands the address to Windows and does not contact the site itself.
 - **`leanget-host.exe`** makes **no network connections**; it bridges JSON messages locally between your browser and `leanget.exe` over a per-user Windows Named Pipe (`\\.\pipe\LeanGet.IPC.<random>`, discovered via `%LOCALAPPDATA%\LeanGet\ipc-pipe`).
 - TLS connections use `rustls` with the bundled Mozilla root certificates (`webpki-roots`). The Windows certificate store is not consulted, so certificates that are only trusted through a corporate or locally installed root will not validate.
 
@@ -49,6 +50,7 @@ Everything LeanGet persists stays locally under your Windows user profile (or `<
 - **Diagnostics log**: `%APPDATA%\LeanGet\leanget.log` (start time, executable path, window mode changes, exit, and panic messages with thread and source location; rotated to `leanget.log.old` at 256 KiB). A release build has no console, so this local log is how a failed start can be explained. It is never uploaded.
 - **In-progress download artifacts**: `<target>.leanget.part` and `<target>.leanget.meta` inside your chosen download folder until finalized.
 - **Native Messaging registration**: The **Set up in Chrome / Edge / Brave** buttons in Settings (and the installer during installation or update) write `%APPDATA%\LeanGet\leanget-host.json` and `HKCU\Software\{Google\Chrome,BraveSoftware\Brave-Browser,Microsoft\Edge}\NativeMessagingHosts\dev.rolarocka.leanget`. A normal launch does not change this registration. Nothing is written outside your user profile (`HKCU`).
+- **Installer (optional)**: The `LeanGet.App-win-Setup.exe` installer (Velopack) installs into `%LOCALAPPDATA%\LeanGet.App\` without administrator rights and registers the browser bridge for that folder. Uninstalling through **Windows Settings → Apps** removes the program folder, the bridge registration, its manifest and the autostart entry; your settings and queue in `%APPDATA%\LeanGet\` stay unless you delete them. The portable ZIP installs nothing.
 - **Autostart (optional)**: Toggling **Start with Windows** manages `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\LeanGet`.
 - **Legal notices (optional)**: Opening the license, third-party or privacy text from **Settings → About** unpacks the embedded document to `%TEMP%\LeanGet-notices\` and opens it in your default text viewer.
 - **Clipboard monitor (Full Window only)**: While the main window is open, LeanGet checks clipboard text locally to pre-fill direct HTTP/HTTPS download URLs or match SHA-256 digests during hash verification. Clipboard contents are never transmitted anywhere.
@@ -59,4 +61,5 @@ You can remove all locally stored LeanGet data at any time by:
 
 1. Removing individual items or deleting downloaded files from the UI (`Shift+Click` delete removes the file from disk as well).
 2. Turning off **Start with Windows** in Settings for the autostart entry, and removing `%APPDATA%\LeanGet\leanget-host.json` plus the `HKCU\Software\{Google\Chrome,BraveSoftware\Brave-Browser,Microsoft\Edge}\NativeMessagingHosts\dev.rolarocka.leanget` keys to remove the extension host registration (or removing `%APPDATA%\LeanGet\` entirely).
-3. Removing the browser extension from `chrome://extensions` (`brave://extensions`, `edge://extensions`), which clears `chrome.storage.local`.
+3. If you used the installer: uninstall **LeanGet** in **Windows Settings → Apps**, then delete `%APPDATA%\LeanGet\` if you also want your settings, queue and log gone.
+4. Removing the browser extension from `chrome://extensions` (`brave://extensions`, `edge://extensions`), which clears `chrome.storage.local`.

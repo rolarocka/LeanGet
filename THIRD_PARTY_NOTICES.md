@@ -2,7 +2,7 @@
 
 LeanGet (`leanget` and `leanget-host`) is licensed under the **GNU General Public License v3.0** (`GPL-3.0-only`). See [LICENSE](LICENSE) for the full license text.
 
-This document lists the third-party software components resolved in `Cargo.lock` (`cargo metadata`, 617 packages across all targets; **452 of them are compiled into the Windows binaries**) together with their declared SPDX license expressions and upstream repositories.
+This document lists the third-party software components resolved in `Cargo.lock` (`cargo metadata`, 639 packages across all targets; **473 of them are compiled into the Windows binaries**) together with their declared SPDX license expressions and upstream repositories.
 
 **Full license and copyright texts** of every crate that is compiled into `leanget.exe` / `leanget-host.exe` are reproduced in [THIRD_PARTY_LICENSES.txt](THIRD_PARTY_LICENSES.txt). The same text is embedded in `leanget.exe` and can be opened from **Settings → About → Third-party licenses**, so a standalone executable always carries its notices. Regenerate it with [packaging/gen-third-party-licenses.js](packaging/gen-third-party-licenses.js) whenever `Cargo.lock` changes.
 
@@ -24,12 +24,13 @@ This document lists the third-party software components resolved in `Cargo.lock`
 | `tokio` | `1.54.1` | `MIT` | <https://github.com/tokio-rs/tokio> |
 | `toml` | `0.8.23` | `MIT OR Apache-2.0` | <https://github.com/toml-rs/toml> |
 | `url` | `2.5.9` | `MIT OR Apache-2.0` | <https://github.com/servo/rust-url> |
+| `velopack` | `1.2.161` | `MIT` | <https://github.com/velopack/velopack> |
 | `windows` | `0.61.3` | `MIT OR Apache-2.0` | <https://github.com/microsoft/windows-rs> |
 | `zip` | `2.6.1` | `MIT` | <https://github.com/zip-rs/zip2.git> |
 
 Note: `leanget-host` (`src/bin/leanget_host.rs`) uses only `std` plus the `windows` crate (Win32 pipe-server identity check); its JSON framing is hand-written. Both executables are linked with `/DEPENDENTLOADFLAG:0x800` (`build.rs`), which adds no third-party component.
 
-## 2. Transitive Rust Crate License Summary (`Cargo.lock`, 617 Packages)
+## 2. Transitive Rust Crate License Summary (`Cargo.lock`, 639 Packages)
 
 All resolved crates in the dependency graph carry licenses that are compatible with `GPL-3.0-only` (permissive licenses, Apache-2.0 which is one-way compatible with GPLv3, and MPL-2.0). The license families present are:
 
@@ -41,7 +42,10 @@ All resolved crates in the dependency graph carry licenses that are compatible w
 - Multi-licensed crates that offer a choice: for example `r-efi` (`MIT OR Apache-2.0 OR LGPL-2.1-or-later`) is used under `MIT`/`Apache-2.0`.
 
 Notice on file-level copyleft dependencies:
-- **Mozilla Public License 2.0 (`MPL-2.0`)**: `cbindgen 0.28.0` (build), `dwrote 0.11.5`, `option-ext 0.2.0`. Source files of those crates remain subject to `MPL-2.0`, while LeanGet as a larger work is distributed under `GPL-3.0-only` (compatible under MPL-2.0 Section 3.3).
+- **Mozilla Public License 2.0 (`MPL-2.0`)**: `cbindgen 0.28.0`, `dwrote 0.11.5` and `option-ext 0.2.0` appear in `Cargo.lock`, but none of them is compiled into the Windows binaries (they belong to other target platforms of the GPUI dependency graph). Should one of them enter the Windows build, its source files stay under `MPL-2.0` while LeanGet as a larger work is distributed under `GPL-3.0-only` (compatible under MPL-2.0 Section 3.3).
+- **No GPL/LGPL-only or proprietary crate** is part of the Windows build (checked with `cargo metadata --filter-platform x86_64-pc-windows-msvc`, 2026-12-01).
+
+Crates without a license file in their package (for example `velopack`, `taffy`, `lyon`) are listed at the end of [THIRD_PARTY_LICENSES.txt](THIRD_PARTY_LICENSES.txt) with their declared license, their package authors as copyright holders, and the MIT license text.
 
 To inspect the exact resolved list locally at any time, run:
 
@@ -52,4 +56,6 @@ cargo metadata --format-version 1 | ConvertFrom-Json | Select-Object -ExpandProp
 ## 3. Chromium Extension (`extension/`) & Windows Platform Components
 
 - **Browser Extension (`extension/`)**: Written with zero external JavaScript or CSS libraries; relies strictly on standard Chromium Manifest V3 WebExtension APIs.
+- **Velopack installer runtime**: `LeanGet.App-win-Setup.exe` and the installed `Update.exe` come from the Velopack project (`vpk` 1.2.161, `MIT`, <https://github.com/velopack/velopack>). They are only part of the installer package, not of the portable ZIP.
+- **Icons**: the UI icons in `resources/icons/*.svg` are simple hand-written SVG paths made for LeanGet.
 - **Windows Runtime & SDK**: Dynamically links against standard Windows 11 system libraries (Win32 User/Shell/COM/Registry/Power/Shutdown/DWM, Direct3D 11 / DirectWrite) provided by Microsoft Windows.

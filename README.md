@@ -4,12 +4,13 @@
 
 **The download manager that stays out of your way, until you need it to go fast.**
 
-A native Windows 11 download manager with multi-segment turbo, a floating mini bar, and a tray mode that uses about zero GPU memory.<br>
-Built with Rust, GPUI and Tokio. No Electron, no telemetry, no nonsense.
+A native Windows 11 download manager written in **Rust**: multi-segment turbo downloads, a floating mini bar,<br>
+and a tray mode that releases every GPU surface. No Electron, no WebView, no runtime to install, no telemetry.
 
 [![License: GPL v3](https://img.shields.io/badge/license-GPL%20v3-blue.svg)](LICENSE)
+![Written in Rust](https://img.shields.io/badge/written%20in-Rust-orange?logo=rust)
 ![Platform: Windows 11](https://img.shields.io/badge/platform-Windows%2011-0078D4)
-![Rust 2024](https://img.shields.io/badge/rust-2024%20edition-orange)
+![No Electron](https://img.shields.io/badge/Electron-none-lightgrey)
 ![Telemetry: none](https://img.shields.io/badge/telemetry-none-brightgreen)
 
 <img src="docs/screenshots/main-dark.png" alt="LeanGet main window in the Carbon dark theme with active, completed and failed downloads" width="780">
@@ -22,11 +23,23 @@ Built with Rust, GPUI and Tokio. No Electron, no telemetry, no nonsense.
 
 | | |
 |---|---|
-| **Fast** | Every file is split into up to 8 range segments. Fast workers steal the tail of slow ones, so the last 5% does not crawl. |
+| **Fast** | Every file is split into up to 8 parallel range segments. Fast workers steal the tail of slow ones, so the last 5% does not crawl. |
+| **Native** | Rust from engine to pixels. The UI is GPU-rendered with [GPUI](https://github.com/zed-industries/zed) (the framework behind the Zed editor), not a browser in disguise. |
+| **Light** | One self-contained ~10 MB executable plus a ~370 KB browser bridge. No .NET, no VC++ redistributable, no background service. |
 | **Tough** | Crash-safe resume with strict `If-Range` validation. Pull the plug mid-download, pick up where you left off. |
-| **Tiny** | One ~10 MB executable plus a ~270 KB browser bridge. Closing to tray frees the GPU surfaces entirely. |
 | **Private** | Zero telemetry, no startup pings, signed URLs and tokens redacted from every log. Updates are a button you press, not a service that phones home. |
 | **Pretty** | Windows 11 Mica, rounded corners, 7 curated themes, 10 accents, and theme tokens that are unit-tested for readable contrast. |
+
+## Built for speed, all the way down
+
+The app and its browser bridge are written in **Rust** (2024 edition) on top of **Tokio** for networking and **GPUI** for the interface. Speed is not one trick, it is a series of decisions that keep the network busy and the rest of your PC quiet:
+
+- **Parallel segments with work-stealing.** A file is cut into 1 to 8 HTTP `Range` segments (4 by default). When a segment finishes early, its worker splits the largest remaining one and takes the back half, so all connections stay busy until the tail is too small to be worth splitting.
+- **Small, fixed engine.** The download engine runs on a dedicated two-thread Tokio runtime. Disk writes are buffered in 256 KiB chunks and run on Tokio's blocking pool, so a slow disk never stalls the network loop or the UI.
+- **No garbage collector, no web runtime.** Rust's ownership model means no GC pauses and no hidden runtime. The UI reads immutable engine snapshots 20 times per second; the download list is shared by reference (`Arc`), so a refresh copies no rows, and only the rows you can see are rendered.
+- **GPU-rendered, then gone.** The window is drawn by the GPU through DirectX. Close it to the tray and LeanGet destroys every window and its GPU device, so a running download costs roughly zero video memory.
+- **Global speed limiter.** A lock-free token bucket (`AtomicU64`) throttles all downloads together, live, without restarting a single transfer.
+- **Static build.** Both executables link the C runtime statically and load system DLLs from `System32` only: copy them anywhere and they start.
 
 ## A quick look
 
@@ -53,7 +66,7 @@ An always-on-top floating bar that snaps to screen edges, shrinks to a tiny pill
 ## Highlights
 
 ### Speed and reliability
-- **Multi-segment engine** (`reqwest` + `rustls`): probes with `HEAD` (and a `Range: bytes=0-0` fallback), then runs 1 to 8 concurrent segments, 4 by default, with dynamic work-stealing.
+- **Multi-segment engine** (`reqwest` + `rustls`, pure Rust TLS): probes with `HEAD` (and a `Range: bytes=0-0` fallback), then runs 1 to 8 concurrent segments, 4 by default, with dynamic work-stealing.
 - **Crash-safe resume**: data lands in `<name>.leanget.part` with an atomic `.leanget.meta`. Resume uses strict RFC 9110 `If-Range` strong validators.
 - **Polite to servers**: cooperative retries honoring `Retry-After`, per-host adaptive backoff on `429`/`503`, and a redirect-expiry fallback for `401`/`403`/`404`/`410`.
 - **Live speed limiter**: Unlimited, 2, 5, 10 MB/s or any custom value. **Focus mode** caps you at 2 MB/s while you work and restores your previous limit with one click.
@@ -85,16 +98,19 @@ A small Manifest V3 extension for Chrome, Brave and Edge hands downloads to Lean
 ## Getting started
 
 ### Install
-Grab the latest portable `.zip` and its `SHA256SUMS.txt` from the [Releases page](https://github.com/rolarocka/LeanGet/releases), unpack it anywhere and run `leanget.exe`. An Inno Setup script for a classic installer is included in [packaging/leanget.iss](packaging/leanget.iss).
+Everything is on the [Releases page](https://github.com/rolarocka/LeanGet/releases), with a `SHA256SUMS.txt` to verify each file.
 
-**Portable mode:** put an empty file named `portable.flag` next to `leanget.exe` and everything (config, state) lives in `<exe_dir>\data\`.
+- **Portable ZIP** (`LeanGet-v<version>-win64-portable.zip`): unpack anywhere and run `leanget.exe`. Nothing is installed.
+- **Installer** (`LeanGet.App-win-Setup.exe`, from 0.1.4): installs per user without administrator rights, sets up the browser bridge for you and removes it cleanly on uninstall.
+
+**Portable mode:** put an empty file named `portable.flag` next to `leanget.exe` and everything (config, state, log) lives in `<exe_dir>\data\`.
 
 ### Connect your browser
-1. Launch `leanget.exe` from the portable ZIP (it ships the `extension/` folder and `leanget-host.exe`), open **Settings → Browser** and click **Set up in Chrome** (or **Edge** / **Brave**). LeanGet registers the bridge, copies the extensions address, shows the `extension/` folder in Explorer and opens a new browser window.
+1. Launch `leanget.exe` from the portable ZIP (it ships the `extension/` folder and `leanget-host.exe`), open **Settings → Browser** and click **Set up in Chrome** (or **Edge** / **Brave**). LeanGet registers the bridge, copies the extensions page address, shows the `extension/` folder in Explorer and opens a new browser window.
 2. In that window press `Ctrl+V` and `Enter`, then switch on **Developer mode**. (Browsers do not allow other programs to open their extensions page directly.)
 3. Drag the highlighted `extension/` folder onto the page, or use **Load unpacked**.
 
-The bridge is registered by the **Set up in Chrome** button (or by the Inno Setup installer); a normal launch does not rewrite the registration, so a moved copy cannot repoint it. The extension uses the pinned ID `dkkgnfiiopeaacamdenhhjpgglpgohfc`.
+The bridge is registered by the **Set up in Chrome** button (or by the installer); a normal launch does not rewrite the registration, so a moved copy cannot repoint it. The extension uses the pinned ID `dkkgnfiiopeaacamdenhhjpgglpgohfc`.
 
 ### Or just paste a link
 Press `Ctrl+V` anywhere in the window, drop a `.url` file on it, or run `leanget.exe <url>` from a terminal.
@@ -118,24 +134,27 @@ For a complete file and intent map, see [INDEX.md](INDEX.md). Contributors and c
 
 ## Building from source
 
-**You need:** Windows 11 (x64), a Rust toolchain (Edition 2024), and the Windows 10/11 SDK (`rc.exe` and `fxc.exe` for GPUI shader compilation).
+**You need:** Windows 11 (x64), a stable Rust toolchain (Edition 2024, MSVC target), and the Windows 10/11 SDK (`rc.exe` and `fxc.exe` for GPUI shader compilation).
 
 ```powershell
 cargo clippy --all-targets -- -D warnings   # lint, zero warnings allowed
 cargo test                                  # unit and integration tests
+node extension\batch.test.js               # extension tests (no npm install needed)
+node extension\sender.test.js
 cargo build --release                       # leanget.exe + leanget-host.exe in target\release
 .\target\release\leanget.exe --smoke-exit-ms 1200   # headless smoke test
 ```
 
 No GitHub Actions? `pwsh -File packaging\release-local.ps1` builds a clean local release (see [docs/RUNBOOK.md](docs/RUNBOOK.md), which also documents the release process and project status).
 
-Packaging lives in [packaging/leanget.iss](packaging/leanget.iss) (Inno Setup) and [.github/workflows/release.yml](.github/workflows/release.yml) (portable `.zip`, binaries and checksums).
+Packaging lives in [packaging/release-local.ps1](packaging/release-local.ps1) and [.github/workflows/release.yml](.github/workflows/release.yml) (portable ZIP, Velopack installer, binaries and checksums), with an Inno Setup fallback in [packaging/leanget.iss](packaging/leanget.iss).
 
 ## Where your data lives
 
 | What | Where |
 |---|---|
-| Config and state | `%APPDATA%\LeanGet\{config.toml, state.toml, leanget-host.json}` |
+| Config, state and log | `%APPDATA%\LeanGet\{config.toml, state.toml, leanget.log, leanget-host.json}` |
+| Installed program | `%LOCALAPPDATA%\LeanGet.App\` (installer only) |
 | Portable mode | `<exe_dir>\data\` (when `portable.flag` exists next to `leanget.exe`) |
 | IPC pipe | `\\.\pipe\LeanGet.IPC.<random>`, published in `%LOCALAPPDATA%\LeanGet\ipc-pipe` |
 
@@ -147,5 +166,6 @@ Copyright © 2026 rolarocka. LeanGet is free software and comes with **absolutel
 - **Privacy:** zero telemetry, local-only data, see [PRIVACY.md](PRIVACY.md)
 - **Third-party notices:** [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md), with the full license texts in [THIRD_PARTY_LICENSES.txt](THIRD_PARTY_LICENSES.txt)
 
-All three documents are also embedded in `leanget.exe`: open **Settings → About** to read them offline.
 - **Changelog:** [CHANGELOG.md](CHANGELOG.md)
+
+License, privacy policy and third-party licenses are also embedded in `leanget.exe`: open **Settings → About** to read them offline.
