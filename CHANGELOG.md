@@ -12,6 +12,8 @@ All notable changes to **LeanGet** are documented in this file.
 - **Store-ready browser bridge (`src/io/native_host_reg.rs`):** the native host manifest allows a list of extension IDs (pinned, Chrome Web Store and Edge Add-ons once listed, and the configured one); the browser offer uses each store's own ID and update URL. Listing guide: `docs/STORE-LISTING.md`.
 - **Releases** no longer include the standalone exe (it could not set up the browser bridge) and build delta update packages from the previous release.
 
+- **Website (`site/`):** dark single-page site for Cloudflare Pages with a strict Content-Security-Policy, no trackers and no third-party requests; see `docs/RUNBOOK.md` section 17 for the Pages settings.
+
 ### Fixed
 - **Velopack install/update hook (`src/io/velopack_hooks.rs`):** an update no longer resets a custom extension ID from Settings → Browser to the default; the hook reads it from `config.toml` without changing the file.
 

@@ -13,266 +13,7 @@
 <meta property="og:type" content="website">
 <link rel="icon" href="assets/icon-128.png">
 <!-- No analytics, no trackers, no third-party fonts or scripts. The page practices what the app promises. -->
-<style>
-  :root {
-    --bg: #07090d;
-    --bg-2: #0c1017;
-    --surface: rgba(255, 255, 255, 0.035);
-    --surface-2: rgba(255, 255, 255, 0.06);
-    --line: rgba(255, 255, 255, 0.08);
-    --line-2: rgba(255, 255, 255, 0.14);
-    --text: #e8edf5;
-    --muted: #93a0b4;
-    --dim: #5f6b7d;
-    --accent: #38bdf8;
-    --accent-2: #818cf8;
-    --accent-3: #22d3ee;
-    --ok: #34d399;
-    --glow: rgba(56, 189, 248, 0.35);
-    --radius: 18px;
-    --max: 1160px;
-    --font: "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, "Helvetica Neue", Arial, sans-serif;
-    --font-display: "Segoe UI Variable Display", "Segoe UI", system-ui, -apple-system, "Helvetica Neue", Arial, sans-serif;
-    --mono: "Cascadia Code", "Cascadia Mono", ui-monospace, "SF Mono", Consolas, monospace;
-  }
-  * { box-sizing: border-box; }
-  html { scroll-behavior: smooth; -webkit-text-size-adjust: 100%; }
-  body {
-    margin: 0;
-    background: var(--bg);
-    color: var(--text);
-    font: 16px/1.6 var(--font);
-    -webkit-font-smoothing: antialiased;
-    overflow-x: hidden;
-  }
-  a { color: inherit; text-decoration: none; }
-  img { max-width: 100%; display: block; }
-  ::selection { background: rgba(56, 189, 248, 0.3); }
-  .wrap { width: min(var(--max), 100% - 32px); margin-inline: auto; }
-
-  /* Background: soft aurora plus a fading grid */
-  .bg {
-    position: fixed; inset: 0; z-index: -1; pointer-events: none;
-    background:
-      radial-gradient(60rem 40rem at 15% -10%, rgba(56, 189, 248, 0.16), transparent 60%),
-      radial-gradient(50rem 36rem at 95% 5%, rgba(129, 140, 248, 0.14), transparent 60%),
-      radial-gradient(40rem 30rem at 50% 110%, rgba(34, 211, 238, 0.08), transparent 60%),
-      var(--bg);
-  }
-  .bg::after {
-    content: ""; position: absolute; inset: 0;
-    background-image:
-      linear-gradient(var(--line) 1px, transparent 1px),
-      linear-gradient(90deg, var(--line) 1px, transparent 1px);
-    background-size: 64px 64px;
-    mask-image: radial-gradient(ellipse 80% 60% at 50% 0%, #000 30%, transparent 75%);
-    opacity: 0.55;
-  }
-
-  /* Nav */
-  header.nav {
-    position: sticky; top: 0; z-index: 50;
-    backdrop-filter: saturate(160%) blur(14px);
-    -webkit-backdrop-filter: saturate(160%) blur(14px);
-    background: rgba(7, 9, 13, 0.62);
-    border-bottom: 1px solid var(--line);
-  }
-  .nav-in { display: flex; align-items: center; gap: 24px; height: 64px; }
-  .brand { display: flex; align-items: center; gap: 10px; font-weight: 650; letter-spacing: -0.01em; }
-  .brand img { width: 26px; height: 26px; border-radius: 7px; }
-  .nav-links { display: flex; gap: 22px; margin-left: auto; color: var(--muted); font-size: 14.5px; }
-  .nav-links a:hover { color: var(--text); }
-  .btn {
-    display: inline-flex; align-items: center; justify-content: center; gap: 10px;
-    height: 44px; padding: 0 20px; border-radius: 12px;
-    font-weight: 600; font-size: 15px; white-space: nowrap;
-    transition: transform .15s ease, box-shadow .2s ease, background .2s ease, border-color .2s ease;
-  }
-  .btn:focus-visible, .nav-links a:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
-  .btn-primary {
-    color: #04111c;
-    background: linear-gradient(135deg, #7dd3fc, var(--accent) 45%, var(--accent-2));
-    box-shadow: 0 8px 30px -8px var(--glow), inset 0 1px 0 rgba(255, 255, 255, .45);
-  }
-  .btn-primary:hover { transform: translateY(-1px); box-shadow: 0 14px 40px -10px var(--glow), inset 0 1px 0 rgba(255, 255, 255, .5); }
-  .btn-ghost { border: 1px solid var(--line-2); background: var(--surface); color: var(--text); }
-  .btn-ghost:hover { background: var(--surface-2); border-color: rgba(255, 255, 255, .22); }
-  .btn-sm { height: 36px; padding: 0 14px; font-size: 14px; border-radius: 10px; }
-  .btn svg { width: 18px; height: 18px; flex: none; }
-
-  /* Hero */
-  .hero { padding: 88px 0 40px; text-align: center; overflow-x: clip; }
-  .pill {
-    display: inline-flex; align-items: center; gap: 8px;
-    padding: 6px 14px 6px 8px; border-radius: 999px;
-    border: 1px solid var(--line-2); background: var(--surface);
-    color: var(--muted); font-size: 13.5px;
-  }
-  .pill b { color: #04111c; background: var(--accent); border-radius: 999px; padding: 2px 8px; font-size: 12px; font-weight: 700; }
-  h1 {
-    font-family: var(--font-display);
-    font-size: clamp(42px, 7.4vw, 84px); line-height: 1.02; letter-spacing: -0.035em;
-    margin: 22px auto 18px; max-width: 14ch; font-weight: 700;
-  }
-  .grad {
-    background: linear-gradient(100deg, #e0f2fe 0%, var(--accent) 35%, var(--accent-2) 70%, #c4b5fd 100%);
-    -webkit-background-clip: text; background-clip: text; color: transparent;
-    white-space: nowrap;
-  }
-  .lede { color: var(--muted); font-size: clamp(17px, 2.1vw, 20px); max-width: 640px; margin: 0 auto 32px; }
-  .cta { display: flex; gap: 12px; justify-content: center; flex-wrap: wrap; }
-  .meta { margin-top: 18px; color: var(--dim); font-size: 13.5px; display: flex; gap: 8px 18px; justify-content: center; flex-wrap: wrap; }
-  .meta span::before { content: "•"; margin-right: 8px; color: var(--accent); }
-  .meta span:first-child::before { content: none; }
-
-  .shot {
-    position: relative; margin: 64px auto 0; max-width: 980px;
-    border-radius: 22px; padding: 1px;
-    background: linear-gradient(160deg, rgba(125, 211, 252, .5), rgba(255, 255, 255, .06) 35%, rgba(129, 140, 248, .35));
-    box-shadow: 0 40px 120px -40px rgba(56, 189, 248, .45), 0 20px 60px -30px rgba(0, 0, 0, .9);
-  }
-  .shot::before {
-    content: ""; position: absolute; inset: -60px -40px auto; height: 70%;
-    background: radial-gradient(closest-side, rgba(56, 189, 248, .25), transparent);
-    filter: blur(30px); z-index: -1;
-  }
-  .shot img { border-radius: 21px; width: 100%; height: auto; background: var(--bg-2); }
-
-  /* Sections */
-  section { padding: 96px 0; }
-  .eyebrow { color: var(--accent); font: 600 13px/1 var(--mono); letter-spacing: .12em; text-transform: uppercase; }
-  h2 {
-    font-family: var(--font-display);
-    font-size: clamp(32px, 4.6vw, 52px); line-height: 1.08; letter-spacing: -0.03em;
-    margin: 14px 0 16px; font-weight: 700; max-width: 18ch;
-  }
-  .sub { color: var(--muted); font-size: 18px; max-width: 620px; margin: 0; }
-  .head { margin-bottom: 48px; }
-  .center { text-align: center; }
-  .center h2, .center .sub { margin-inline: auto; }
-
-  /* Bento */
-  .bento { display: grid; grid-template-columns: repeat(6, 1fr); gap: 16px; }
-  .card {
-    position: relative; overflow: hidden;
-    grid-column: span 2; padding: 26px;
-    border-radius: var(--radius); border: 1px solid var(--line);
-    background: linear-gradient(180deg, rgba(255, 255, 255, .045), rgba(255, 255, 255, .015));
-    transition: border-color .25s ease, transform .25s ease;
-  }
-  .card:hover { border-color: rgba(125, 211, 252, .28); transform: translateY(-2px); }
-  .card.wide { grid-column: span 3; }
-  .card.full { grid-column: span 6; }
-  .card h3 { margin: 14px 0 8px; font-size: 19px; letter-spacing: -0.01em; }
-  .card p { margin: 0; color: var(--muted); font-size: 15px; }
-  .ico {
-    width: 42px; height: 42px; border-radius: 12px; display: grid; place-items: center;
-    background: rgba(56, 189, 248, .1); border: 1px solid rgba(56, 189, 248, .22); color: var(--accent);
-  }
-  .ico svg { width: 22px; height: 22px; }
-  .card .stat { font: 700 40px/1 var(--font-display); letter-spacing: -0.03em; margin-top: 18px; }
-  .card .stat small { font-size: 15px; color: var(--muted); font-weight: 500; letter-spacing: 0; margin-left: 6px; }
-
-  /* Segment visual */
-  .speed { display: grid; grid-template-columns: 1.05fr 1fr; gap: 56px; align-items: center; }
-  /* Grid children may shrink below their content (long file names ellipsize instead of widening the page). */
-  .speed > *, .gallery > *, .privacy > *, .bento > *, .steps > * { min-width: 0; }
-  .panel {
-    border-radius: 22px; border: 1px solid var(--line-2);
-    background: linear-gradient(180deg, #0e131c, #0a0d13);
-    padding: 26px; box-shadow: 0 30px 80px -40px rgba(56, 189, 248, .35);
-  }
-  .panel-top { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; margin-bottom: 18px; }
-  .file { font-weight: 600; font-size: 15px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .rate { font: 600 14px var(--mono); color: var(--ok); white-space: nowrap; }
-  .segs { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; }
-  .seg { height: 10px; border-radius: 99px; background: rgba(255, 255, 255, .07); overflow: hidden; }
-  .seg i {
-    display: block; height: 100%; width: 0; border-radius: inherit;
-    background: linear-gradient(90deg, var(--accent-3), var(--accent), var(--accent-2));
-    box-shadow: 0 0 12px rgba(56, 189, 248, .6);
-    animation: fill var(--d, 4s) cubic-bezier(.4, .1, .3, 1) var(--delay, 0s) infinite;
-  }
-  @keyframes fill { 0% { width: 0; } 78% { width: 100%; } 100% { width: 100%; } }
-  .panel-foot { display: flex; justify-content: space-between; margin-top: 16px; color: var(--dim); font: 13px var(--mono); }
-  .points { list-style: none; padding: 0; margin: 28px 0 0; display: grid; gap: 18px; }
-  .points li { display: grid; grid-template-columns: 28px 1fr; gap: 12px; }
-  .points svg { width: 22px; height: 22px; color: var(--accent); margin-top: 2px; }
-  .points b { display: block; font-size: 16px; margin-bottom: 2px; }
-  .points span { color: var(--muted); font-size: 15px; }
-
-  /* Gallery */
-  .gallery { display: grid; grid-template-columns: 1.4fr 1fr; gap: 20px; align-items: start; }
-  .frame { border-radius: 18px; overflow: hidden; border: 1px solid var(--line-2); background: var(--bg-2); }
-  .frame img { width: 100%; height: auto; }
-  .cap { color: var(--muted); font-size: 14.5px; margin-top: 12px; }
-  .stack { display: grid; gap: 20px; }
-
-  /* Privacy */
-  .privacy {
-    border-radius: 26px; border: 1px solid var(--line-2); padding: clamp(28px, 5vw, 56px);
-    background:
-      radial-gradient(40rem 20rem at 100% 0%, rgba(52, 211, 153, .10), transparent 60%),
-      linear-gradient(180deg, rgba(255, 255, 255, .04), rgba(255, 255, 255, .01));
-    display: grid; grid-template-columns: 1fr 1fr; gap: 40px; align-items: center;
-  }
-  .checks { list-style: none; margin: 0; padding: 0; display: grid; gap: 14px; }
-  .checks li { display: flex; gap: 12px; align-items: flex-start; font-size: 16px; }
-  .checks svg { width: 20px; height: 20px; color: var(--ok); flex: none; margin-top: 3px; }
-
-  /* Install */
-  .steps { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; counter-reset: s; }
-  .step { padding: 26px; border-radius: var(--radius); border: 1px solid var(--line); background: var(--surface); }
-  .step::before {
-    counter-increment: s; content: counter(s, decimal-leading-zero);
-    font: 600 13px var(--mono); color: var(--accent); letter-spacing: .1em;
-  }
-  .step h3 { margin: 10px 0 6px; font-size: 18px; }
-  .step p { margin: 0; color: var(--muted); font-size: 15px; }
-  code { font: 13.5px var(--mono); background: rgba(255, 255, 255, .06); border: 1px solid var(--line); padding: 1px 6px; border-radius: 6px; color: #cfe8ff; }
-  .note {
-    margin-top: 20px; padding: 18px 20px; border-radius: 14px;
-    border: 1px solid rgba(251, 191, 36, .25); background: rgba(251, 191, 36, .06);
-    color: #e9dcb8; font-size: 15px; display: flex; gap: 12px;
-  }
-  .note svg { width: 20px; height: 20px; flex: none; color: #fbbf24; margin-top: 2px; }
-
-  /* Final CTA + footer */
-  .final { text-align: center; padding: 110px 0 120px; }
-  .final h2 { margin-inline: auto; }
-  footer { border-top: 1px solid var(--line); padding: 34px 0 48px; color: var(--dim); font-size: 14px; }
-  .foot { display: flex; justify-content: space-between; gap: 18px; flex-wrap: wrap; }
-  .foot nav { display: flex; gap: 18px; flex-wrap: wrap; }
-  .foot a:hover { color: var(--text); }
-
-  /* Reveal on scroll */
-  .reveal { opacity: 0; transform: translateY(18px); transition: opacity .7s ease, transform .7s ease; }
-  .reveal.in { opacity: 1; transform: none; }
-
-  @media (max-width: 960px) {
-    .bento { grid-template-columns: repeat(2, 1fr); }
-    .card, .card.wide { grid-column: span 1; }
-    .card.full { grid-column: span 2; }
-    .speed, .gallery, .privacy { grid-template-columns: 1fr; }
-    .steps { grid-template-columns: 1fr; }
-  }
-  @media (max-width: 640px) {
-    .nav-links { display: none; }
-    .nav-in .btn-sm { margin-left: auto; }
-    .hero { padding-top: 56px; }
-    section { padding: 72px 0; }
-    .bento { grid-template-columns: 1fr; }
-    .card, .card.wide, .card.full { grid-column: span 1; }
-    .segs { grid-template-columns: repeat(2, 1fr); }
-    .cta .btn { width: 100%; }
-  }
-  @media (prefers-reduced-motion: reduce) {
-    html { scroll-behavior: auto; }
-    .seg i { animation: none; width: 70%; }
-    .reveal { opacity: 1; transform: none; transition: none; }
-    .btn, .card { transition: none; }
-  }
-</style>
+<link rel="stylesheet" href="styles.css">
 </head>
 <body>
 <div class="bg" aria-hidden="true"></div>
@@ -386,18 +127,18 @@
         </ul>
       </div>
       <div class="panel reveal" role="img" aria-label="Illustration: one download split into eight segments filling in parallel">
-        <div class="panel-top"><span class="file">ubuntu-24.04.3-desktop-amd64.iso</span><span class="rate">8 segments</span></div>
+        <div class="panel-top"><span class="file">ubuntu-24.04.3-desktop-amd64.iso</span><span class="rate"><span id="live-rate">94.2</span> MB/s</span></div>
         <div class="segs">
-          <div class="seg"><i style="--d:3.6s"></i></div>
-          <div class="seg"><i style="--d:4.4s;--delay:.2s"></i></div>
-          <div class="seg"><i style="--d:3.9s;--delay:.1s"></i></div>
-          <div class="seg"><i style="--d:4.8s;--delay:.3s"></i></div>
-          <div class="seg"><i style="--d:4.1s;--delay:.15s"></i></div>
-          <div class="seg"><i style="--d:3.7s;--delay:.25s"></i></div>
-          <div class="seg"><i style="--d:4.6s;--delay:.05s"></i></div>
-          <div class="seg"><i style="--d:4.2s;--delay:.35s"></i></div>
+          <div class="seg s1"><i></i></div>
+          <div class="seg s2"><i></i></div>
+          <div class="seg s3"><i></i></div>
+          <div class="seg s4"><i></i></div>
+          <div class="seg s5"><i></i></div>
+          <div class="seg s6"><i></i></div>
+          <div class="seg s7"><i></i></div>
+          <div class="seg s8"><i></i></div>
         </div>
-        <div class="panel-foot"><span>Range: bytes=…</span><span>If-Range ✓</span></div>
+        <div class="panel-foot"><span>illustration · 8 segments</span><span>If-Range ✓</span></div>
       </div>
     </div>
   </section>
@@ -410,16 +151,16 @@
         <p class="sub">Mica and Acrylic, rounded corners, seven curated themes, ten accents and your own colors. Keyboard first, with visible focus everywhere.</p>
       </div>
       <div class="gallery">
-        <figure class="reveal" style="margin:0">
+        <figure class="reveal shot-fig">
           <div class="frame"><img src="assets/settings-dark.png" width="1080" height="968" loading="lazy" alt="LeanGet settings with theme presets, theme modes and accent colors"></div>
           <figcaption class="cap">Presets, accents, custom hex colors, contrast modes.</figcaption>
         </figure>
         <div class="stack">
-          <figure class="reveal" style="margin:0">
+          <figure class="reveal shot-fig">
             <div class="frame"><img src="assets/mini-dark.png" width="584" height="156" loading="lazy" alt="LeanGet Mini View showing three active downloads"></div>
             <figcaption class="cap">The Mini View: your downloads without the window.</figcaption>
           </figure>
-          <figure class="reveal" style="margin:0">
+          <figure class="reveal shot-fig">
             <div class="frame"><img src="assets/main-light.png" width="1080" height="968" loading="lazy" alt="LeanGet main window in the light theme"></div>
             <figcaption class="cap">Light, if that is your thing.</figcaption>
           </figure>
@@ -432,7 +173,7 @@
     <div class="wrap">
       <div class="privacy reveal">
         <div>
-          <div class="eyebrow" style="color:var(--ok)">Privacy</div>
+          <div class="eyebrow eyebrow-ok">Privacy</div>
           <h2>Nothing phones home.</h2>
           <p class="sub">LeanGet talks to the servers you download from, and to GitHub only when you click <em>Check for updates</em>. That is the whole list.</p>
         </div>
@@ -477,7 +218,7 @@
   <section class="final">
     <div class="wrap reveal">
       <h2>Your downloads deserve <span class="grad">better.</span></h2>
-      <p class="sub" style="margin:0 auto 32px">Free forever. No ads, no tracking, no catch.</p>
+      <p class="sub final-sub">Free forever. No ads, no tracking, no catch.</p>
       <div class="cta">
         <a class="btn btn-primary" href="https://github.com/rolarocka/LeanGet/releases/latest">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12m0 0-5-5m5 5 5-5M4 19h16"/></svg>
@@ -501,25 +242,6 @@
   </div>
 </footer>
 
-<script>
-  // Fade sections in once; without IntersectionObserver (or with reduced motion) everything shows.
-  (function () {
-    var items = document.querySelectorAll(".reveal");
-    var reduce = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-    if (reduce || !("IntersectionObserver" in window)) {
-      items.forEach(function (el) { el.classList.add("in"); });
-      return;
-    }
-    var io = new IntersectionObserver(function (entries) {
-      entries.forEach(function (entry) {
-        if (entry.isIntersecting) {
-          entry.target.classList.add("in");
-          io.unobserve(entry.target);
-        }
-      });
-    }, { rootMargin: "0px 0px -8% 0px", threshold: 0.08 });
-    items.forEach(function (el) { io.observe(el); });
-  })();
-</script>
+<script src="app.js" defer></script>
 </body>
 </html>
