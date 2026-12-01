@@ -11,7 +11,7 @@ _Last updated: 2026-12-01 (Velopack installer packaging, diagnostics log, compos
 
 | Item | State |
 |---|---|
-| Version | `0.1.3` (`Cargo.toml`, extension `manifest.json`, `packaging/leanget.iss`), tag `v0.1.3`, published as GitHub Release (marked Latest) on 2026-11-29; asset digests match `SHA256SUMS.txt` (ZIP `bdbbe28b…d142`, exe `b80bdfe1…fac0`). `v0.1.0` to `v0.1.2` stay published as earlier releases (they need the VC++ runtime, see section 10). |
+| Version | Working tree at `0.1.4` (`Cargo.toml`, extension `manifest.json`, `packaging/leanget.iss`); that build exists only locally (2026-12-01: local update-hook check plus the Ko-fi link on the About page) and is **not published**. Last published: `0.1.3`, tag `v0.1.3`, GitHub Release (marked Latest) on 2026-11-29; asset digests match `SHA256SUMS.txt` (ZIP `bdbbe28b…d142`, exe `b80bdfe1…fac0`). `v0.1.0` to `v0.1.2` stay published as earlier releases (they need the VC++ runtime, see section 10). |
 | Repository | GitHub `rolarocka/LeanGet`, **private**. The owner decided (2026-11-28) to keep it private until the Actions quota returns at the start of the next month and will say when to make it public. |
 | GitHub Actions | **Blocked**: the account's Actions quota/billing is exhausted until the next billing month. Every pushed tag starts a run that fails immediately with a billing message. Releases are therefore built locally (section 4). |
 | Release assets | `LeanGet-v<version>-win64-portable.zip`, `leanget-v<version>-win64.exe`, `LeanGet.App-win-Setup.exe`, `LeanGet.App-<version>-full.nupkg` (plus delta when present), `releases.win.json`, `assets.win.json`, `RELEASES`, `SHA256SUMS.txt`, built by `packaging/release-local.ps1` |
@@ -56,15 +56,21 @@ _Last updated: 2026-12-01 (Velopack installer packaging, diagnostics log, compos
    copy; the computer-use grant is bound to `target\release\leanget.exe`, so stage the copy there
    (with `portable.flag`, a temp `dataconfig.toml` and `leanget-host.exe` moved away, see trap 1)
    and restore the folder afterwards. Close the owner's running instance only with their OK.
-8. **The Velopack install on the host owns the real bridge.** On 2026-12-01 a `LeanGet.App` test
-   install ran on the owner's machine (install hook): the three `HKCU` keys now point at
+8. **A Velopack install owns the real bridge and the extension path.** On 2026-12-01 a
+   `LeanGet.App` install ran on the owner's machine (install hook): the three `HKCU` keys point at
    `%APPDATA%\LeanGet\leanget-host.json`, whose `path` is
-   `%LOCALAPPDATA%\LeanGet.App\current\leanget-host.exe`, and the installed copy runs in the tray.
-   That is right for a real install, but the computer-use grant is *not* bound to that path and the
-   test build now serves the browser. Do not install Setup builds on the host; map them into
-   Windows Sandbox instead. To undo: stop the installed copy (tray → Quit), run
-   `%LOCALAPPDATA%\LeanGet.App\Update.exe --uninstall` (its hook removes the bridge keys), then use
-   **Set up in Chrome / Edge / Brave** from the copy that should own the bridge - owner's OK first.
+   `%LOCALAPPDATA%\LeanGet.App\current\leanget-host.exe`, and Chrome loads the unpacked extension
+   from `%LOCALAPPDATA%\LeanGet.App\current\extension` (verified in Chrome's *Secure Preferences*).
+   That is right for a real install, but the computer-use grant is *not* bound to that path, and
+   **uninstalling deletes the folder the browser extension is loaded from**. Before uninstalling,
+   reload the unpacked extension from the copy that should own it; then run
+   `%LOCALAPPDATA%\LeanGet.App\Update.exe --uninstall` (its hook removes the bridge keys) and use
+   **Set up in Chrome / Edge / Brave** from that copy - owner's OK first. Test installs belong in
+   Windows Sandbox. The host install moved to 0.1.4 on 2026-12-01 09:41 when the 0.1.4 Setup ran
+   over the 0.1.3 install: `leanget.log` shows `velopack: after-install 0.1.4` and
+   `velopack: bridge -> ...\current\leanget-host.exe`, and the three keys plus the manifest were
+   re-read afterwards and point at `current\leanget-host.exe`. A Setup over an install takes the
+   install hook, not `after-update`; the in-app update path is still unproven.
 
 ## 3. Everyday checks (run from the repository root, PowerShell 7)
 
@@ -92,7 +98,9 @@ If `leanget.exe` is running (tray), `cargo build --release` fails with `os error
    ```
    The script writes to `%TEMP%\leanget-release-assets\assets\`. It aborts if either exe contains
    the user profile path or computer name, if `vpk` 1.2.161 is missing, or if the pack does not
-   produce `LeanGet.App-win-Setup.exe`. Use `-SkipChecks` only when clippy and tests just ran.
+   produce `LeanGet.App-win-Setup.exe`. On success it also copies the installer to the shell's
+   Downloads folder as `LeanGet.App-<version>-win-Setup.exe` (versioned, so earlier installers
+   stay put). Use `-SkipChecks` only when clippy and tests just ran.
 3. Tag the commit that was built (annotated tag, `v` + `Cargo.toml` version):
    ```powershell
    git tag -a v0.1.1 -m "LeanGet 0.1.1" <commit>; git push origin v0.1.1

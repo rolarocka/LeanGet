@@ -173,4 +173,21 @@ if (-not (Select-String -Path $smokeLog -Pattern 'full view open' -Quiet)) {
 
 Get-ChildItem $assets | Select-Object Name, Length | Format-Table -AutoSize
 Write-Host "Assets in: $assets"
+
+# Always hand the installer to whoever ran the build: the asset folder sits under %TEMP% and is
+# easy to lose. The Downloads folder is read from the shell, never hardcoded here.
+$downloads = (Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders' -ErrorAction SilentlyContinue).'{374DE290-123F-4565-9164-39C4925E467B}'
+$downloads = if ($downloads) { [Environment]::ExpandEnvironmentVariables($downloads) } else { Join-Path $env:USERPROFILE 'Downloads' }
+if (Test-Path $downloads) {
+    $setup = Join-Path $assets "$packId-win-Setup.exe"
+    # Versioned name so a new build never overwrites the previous installer in Downloads. The
+    # release asset keeps the plain name that the update feed expects.
+    $downloadCopy = Join-Path $downloads "$packId-$packVersion-win-Setup.exe"
+    Copy-Item $setup $downloadCopy -Force
+    Write-Host "Installer in Downloads: $downloadCopy"
+    Write-Host "Installer SHA256: $((Get-FileHash $setup -Algorithm SHA256).Hash.ToLowerInvariant())"
+} else {
+    Write-Warning "Downloads folder not found ($downloads); copy $packId-win-Setup.exe by hand"
+}
+
 Write-Host "Publish (needs the user's explicit OK): see docs/RUNBOOK.md, section 'Publish the release'."

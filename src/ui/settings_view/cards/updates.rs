@@ -2,6 +2,13 @@ use super::*;
 use crate::ui::legal;
 use crate::ui::theme::metrics;
 
+/// Optional donation link. LeanGet only hands the URL to the default browser; the app itself
+/// sends nothing (see `PRIVACY.md`).
+const KOFI_URL: &str = "https://ko-fi.com/rraivibe";
+/// Shown above the Ko-fi chip. Honest and optional: donating changes nothing about the app.
+const SUPPORT_NOTE: &str =
+    "LeanGet is free, has no ads and no telemetry. If it saves you time, you can support development on Ko-fi.";
+
 impl SettingsView {
     /// About card: identity, the GPL-3.0 section 5(d) notices, links to the embedded legal
     /// texts, and the opt-in update check.
@@ -120,6 +127,27 @@ impl SettingsView {
                     .child(
                         div()
                             .flex()
+                            .flex_col()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_size(metrics::TEXT_CAPTION)
+                                    .text_color(theme.text_muted)
+                                    .child(SUPPORT_NOTE),
+                            )
+                            .child(self.focusable_chip(
+                                "about-kofi",
+                                action_chip(theme, "about-kofi", "Support on Ko-fi", false),
+                                false,
+                                theme,
+                                window,
+                                cx,
+                                |_, _, _| shell::open_url(KOFI_URL.to_string()),
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
                             .items_center()
                             .justify_between()
                             .flex_wrap()
@@ -194,5 +222,22 @@ impl SettingsView {
                             ),
                     ),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `shell::open_url` silently rejects anything but http(s), so a mistyped link would do
+    /// nothing at all. Keep the constant a direct, scheme-qualified Ko-fi URL with a handle.
+    #[test]
+    fn support_link_is_an_https_ko_fi_url_with_a_handle() {
+        assert!(KOFI_URL.starts_with("https://ko-fi.com/"), "{KOFI_URL}");
+        assert!(
+            KOFI_URL.len() > "https://ko-fi.com/".len(),
+            "handle missing: {KOFI_URL}"
+        );
+        assert!(!SUPPORT_NOTE.is_empty());
     }
 }

@@ -3,15 +3,24 @@
 _Status: steps 1–4 and 7 are done (fact check and Windows Sandbox spike 2026-11-29, product integration
 and packaging 2026-11-30), and the real package was verified by the owner in Windows Sandbox on
 2026-12-01 (install, run, uninstall). Spike verdict: keep **Velopack**. Pack id decided:
-**`LeanGet.App`**. Step 5 (in-app update flow) and the update-hook check (needs a second build) are
-next; Inno Setup stays the fallback. Until then releases ship the portable ZIP (recommended) plus the
-standalone exe._
+**`LeanGet.App`**. Step 5 (in-app update flow) is next; the hook check got its second version
+(0.1.4) and a sandbox `update` phase, see the notes below. Inno Setup stays the fallback. Until
+then releases ship the portable ZIP (recommended) plus the standalone exe._
 
 > 2026-12-01: the earlier silent exit in Windows Sandbox was a failed `open_window`. `src/io/diag.rs`
 > now logs it, and the window retries without DirectComposition (RUNBOOK section 9). The owner then
 > installed, ran and uninstalled the real package in Windows Sandbox successfully. The log line that
-> shows whether the retry was needed was not captured, and the update hook still needs a second
-> version to test.
+> shows whether the retry was needed was not captured, and the update hook still needed a second
+> version at that point.
+
+> 2026-12-01, second pass: the 0.1.4 Setup exists (`packaging\release-local.ps1` now also copies it
+> to the user's Downloads as `LeanGet.App-<version>-win-Setup.exe`). Running it over the 0.1.3
+> install on the host replaced the app folder, and `leanget.log` proved the hook:
+> `velopack: after-install 0.1.4` followed by `bridge -> ...\current\leanget-host.exe`, with all
+> three `HKCU` keys and the manifest checked afterwards. A Setup run over an install fires the
+> install hook, not `after-update`, so the update hook itself (the in-app path) stays unproven. The
+> sandbox kit carries a `update` phase that installs 0.1.3, breaks one key and the manifest path,
+> runs the 0.1.4 Setup and asserts the repair (`%TEMP%\opencode\leanget-sandbox`).
 
 > Step 1 (fact check) was done on 2026-11-29 from docs.rs, crates.io and docs.velopack.io; see
 > "Verified facts" below. Points still marked _open_ are checked in the spike.
@@ -190,8 +199,10 @@ If the spike fails, finish `packaging/leanget.iss` instead:
 Run in Windows Sandbox or a clean VM, never on the owner's machine (RUNBOOK traps 1, 2 and 7):
 
 > Status 2026-12-01: fresh install, app start and uninstall of the real package were verified by the
-> owner in Windows Sandbox. Still open: update from the previous version (needs a second build) and
-> the browser handoff from the installed `current\extension`.
+> owner in Windows Sandbox. Chrome on the host loads the unpacked extension from the install folder
+> (`%LocalAppData%\LeanGet.App\current\extension`, seen in Chrome's *Secure Preferences*). Still
+> open: the update check in the sandbox `update` phase (0.1.4 Setup vs install) and the browser
+> handoff through the installed `current\leanget-host.exe`.
 
 - Fresh install: Start menu entry, app starts, native-host keys point into the install folder, the
   extension loads unpacked from there and hands a download to LeanGet.

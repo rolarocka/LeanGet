@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 
 use velopack::VelopackApp;
 
+use crate::io::diag;
 use crate::io::native_host_reg::{self, DEFAULT_EXTENSION_ID};
 
 /// Pack id used by `vpk pack -u`; installs into `%LocalAppData%\LeanGet.App\`.
@@ -22,9 +23,18 @@ pub fn run_startup_hooks() {
     VelopackApp::build()
         // LeanGet may be mid-download in the tray; never apply an update without the user.
         .set_auto_apply_on_startup(false)
-        .on_after_install_fast_callback(|_| register_bridge())
-        .on_after_update_fast_callback(|_| register_bridge())
-        .on_before_uninstall_fast_callback(|_| unregister_bridge())
+        .on_after_install_fast_callback(|version| {
+            diag::note(&format!("velopack: after-install {version}"));
+            register_bridge();
+        })
+        .on_after_update_fast_callback(|version| {
+            diag::note(&format!("velopack: after-update {version}"));
+            register_bridge();
+        })
+        .on_before_uninstall_fast_callback(|version| {
+            diag::note(&format!("velopack: before-uninstall {version}"));
+            unregister_bridge();
+        })
         .run();
 }
 
@@ -35,15 +45,22 @@ fn register_bridge() {
         .ok()
         .and_then(|exe| host_exe_beside(&exe))
     else {
+        diag::note("velopack: bridge skipped, leanget-host.exe not resolvable");
         return;
     };
-    let _ = native_host_reg::register_native_host(DEFAULT_EXTENSION_ID, &host_exe);
+    match native_host_reg::register_native_host(DEFAULT_EXTENSION_ID, &host_exe) {
+        Ok(_) => diag::note(&format!("velopack: bridge -> {}", host_exe.display())),
+        Err(err) => diag::note(&format!("velopack: bridge registration failed: {err}")),
+    }
 }
 
 /// Removes the bridge keys, the manifest and the `Run` autostart value before the pack folder is
 /// deleted. User data (`%APPDATA%\LeanGet\`) is kept.
 fn unregister_bridge() {
-    let _ = native_host_reg::unregister_native_host();
+    match native_host_reg::unregister_native_host() {
+        Ok(()) => diag::note("velopack: bridge removed"),
+        Err(err) => diag::note(&format!("velopack: bridge removal failed: {err}")),
+    }
 }
 
 /// The native-messaging host that ships next to the main executable.
