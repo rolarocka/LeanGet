@@ -1,6 +1,7 @@
 <#
 .SYNOPSIS
-  Builds a clean local release (portable ZIP, standalone exe, SHA256SUMS.txt) without GitHub Actions.
+  Builds a clean local release (Velopack installer + update feed, portable ZIP, SHA256SUMS.txt)
+  without GitHub Actions.
 
 .DESCRIPTION
   Mirrors .github/workflows/release.yml for the case that Actions is unavailable (for example the
@@ -38,9 +39,9 @@ if (-not $SkipChecks) {
     if ($LASTEXITCODE -ne 0) { throw 'clippy failed' }
     cargo test --locked
     if ($LASTEXITCODE -ne 0) { throw 'tests failed' }
-    foreach ($jsTest in 'extension\batch.test.js', 'extension\sender.test.js') {
-        node $jsTest
-        if ($LASTEXITCODE -ne 0) { throw "$jsTest failed" }
+    foreach ($jsTest in Get-ChildItem 'extension\*.test.js') {
+        node $jsTest.FullName
+        if ($LASTEXITCODE -ne 0) { throw "$($jsTest.Name) failed" }
     }
     cargo fmt --check
     if ($LASTEXITCODE -ne 0) {
@@ -98,15 +99,16 @@ $assets = Join-Path $OutDir 'assets'
 Remove-Item $OutDir -Recurse -Force -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force -Path $assets | Out-Null
 
-# Portable ZIP (recommended download until the installer is verified).
+# Portable ZIP. No standalone exe any more: without leanget-host.exe and the extension folder it
+# could not set up the browser bridge and only confused people.
 $stage = Join-Path $OutDir "stage\LeanGet-$Tag-win64-portable"
 New-Item -ItemType Directory -Force -Path $stage | Out-Null
 Copy-Item (Join-Path $rel 'leanget.exe'), (Join-Path $rel 'leanget-host.exe') $stage
 Copy-Item -Recurse 'extension' (Join-Path $stage 'extension')
+Remove-Item (Join-Path $stage 'extension\*.test.js') -ErrorAction SilentlyContinue
 Copy-Item 'LICENSE', 'PRIVACY.md', 'THIRD_PARTY_NOTICES.md', 'THIRD_PARTY_LICENSES.txt', 'README.md' $stage
 Set-Content -Path (Join-Path $stage 'portable.flag') -Value 'portable=1' -NoNewline
 Compress-Archive -Path "$stage\*" -DestinationPath (Join-Path $assets "LeanGet-$Tag-win64-portable.zip") -Force
-Copy-Item (Join-Path $rel 'leanget.exe') (Join-Path $assets "leanget-$Tag-win64.exe")
 
 # Velopack installer and update feed (docs/INSTALLER-PLAN.md step 7). The pack id is read from
 # PACK_ID in src/io/velopack_hooks.rs so the installer and the hooks cannot drift apart; it
@@ -138,6 +140,15 @@ Copy-Item 'LICENSE', 'PRIVACY.md', 'THIRD_PARTY_NOTICES.md', 'THIRD_PARTY_LICENS
 # No portable.flag here: an installed copy must never run in portable mode.
 
 $velopackOut = Join-Path $OutDir 'velopack\Releases'
+New-Item -ItemType Directory -Force -Path $velopackOut | Out-Null
+# Delta updates: vpk builds a delta only when the previous release's full package and feed sit in
+# the output folder. Fetch them from the latest GitHub release (needs a public repository or
+# GITHUB_TOKEN); the first Velopack release has no predecessor, so a failure only skips the delta.
+$downloadArgs = @('download', 'github', '--repoUrl', 'https://github.com/rolarocka/LeanGet', '-o', $velopackOut)
+if ($env:GITHUB_TOKEN) { $downloadArgs += @('--token', $env:GITHUB_TOKEN) }
+& $Vpk @downloadArgs
+if ($LASTEXITCODE -ne 0) { Write-Warning 'No previous Velopack release downloaded; this release ships without a delta package.' }
+$previousFiles = @(Get-ChildItem $velopackOut -File | Select-Object -ExpandProperty Name)
 & $Vpk pack -u $packId -v $packVersion -p $packDir -e 'leanget.exe' `
     --packTitle 'LeanGet' --packAuthors 'rolarocka' --icon (Join-Path $repo 'resources\leanget.ico') `
     --runtime win-x64 --noPortable -o $velopackOut
@@ -145,8 +156,13 @@ if ($LASTEXITCODE -ne 0) { throw "vpk pack failed with exit code $LASTEXITCODE" 
 if (-not (Test-Path (Join-Path $velopackOut "$packId-win-Setup.exe"))) {
     throw "vpk did not produce $packId-win-Setup.exe"
 }
-# Setup.exe plus the update feed: full package, releases.win.json, assets.win.json, RELEASES.
-Copy-Item (Join-Path $velopackOut '*') $assets
+# Setup.exe plus the update feed: full (and delta) package, releases.win.json, assets.win.json,
+# RELEASES. The previous release's package stays where it was published; the feed files are
+# rewritten by vpk and always belong to the new release.
+$feedFiles = @('releases.win.json', 'assets.win.json', 'RELEASES')
+Get-ChildItem $velopackOut -File |
+    Where-Object { $previousFiles -notcontains $_.Name -or $feedFiles -contains $_.Name } |
+    Copy-Item -Destination $assets
 
 Get-FileHash "$assets\*" -Algorithm SHA256 | ForEach-Object {
     "$($_.Hash.ToLowerInvariant())  $(Split-Path $_.Path -Leaf)"
@@ -157,9 +173,9 @@ Get-FileHash "$assets\*" -Algorithm SHA256 | ForEach-Object {
 # the build machine's real %APPDATA%\LeanGet\, and a release script must not touch that.
 $smokeDir = Join-Path $OutDir 'smoke'
 New-Item -ItemType Directory -Force -Path $smokeDir | Out-Null
-Copy-Item (Join-Path $assets "leanget-$Tag-win64.exe") $smokeDir -Force
+Copy-Item (Join-Path $stage 'leanget.exe') $smokeDir -Force
 Set-Content -Path (Join-Path $smokeDir 'portable.flag') -Value 'portable=1' -NoNewline
-$smoke = Start-Process (Join-Path $smokeDir "leanget-$Tag-win64.exe") -ArgumentList '--smoke-exit-ms', '1200' -Wait -PassThru
+$smoke = Start-Process (Join-Path $smokeDir 'leanget.exe') -ArgumentList '--smoke-exit-ms', '1200' -Wait -PassThru
 if ($smoke.ExitCode -ne 0) { throw "smoke test exit code $($smoke.ExitCode)" }
 # Portable mode keeps its data next to the exe; the log is also proof that a window opened
 # (`main` exits 1 when no window could be created, but a smoke run shows no dialog to explain it).

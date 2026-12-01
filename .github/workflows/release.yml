@@ -59,8 +59,10 @@ jobs:
         run: |
           cargo clippy --locked --all-targets -- -D warnings
           cargo test --locked
-          node extension/batch.test.js
-          node extension/sender.test.js
+          Get-ChildItem extension\*.test.js | ForEach-Object {
+            node $_.FullName
+            if ($LASTEXITCODE) { throw "$($_.Name) failed" }
+          }
 
       - name: Build release binaries
         shell: pwsh
@@ -86,22 +88,24 @@ jobs:
 
       - name: Package portable ZIP, Velopack installer and SHA-256 checksums
         shell: pwsh
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           $tag = if ($env:GITHUB_REF_NAME) { $env:GITHUB_REF_NAME } else { "v0.1.0" }
           $version = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' |
             Select-Object -First 1).Matches[0].Groups[1].Value
           New-Item -ItemType Directory -Force -Path "release-assets" | Out-Null
 
-          # Portable ZIP (recommended download until the installer is verified).
+          # Portable ZIP (no standalone exe: it cannot set up the browser bridge).
           $stage = "dist\LeanGet-$tag-win64-portable"
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
           Copy-Item "target\release\leanget.exe" "$stage\"
           Copy-Item "target\release\leanget-host.exe" "$stage\"
           Copy-Item -Recurse "extension" "$stage\extension"
+          Remove-Item "$stage\extension\*.test.js" -ErrorAction SilentlyContinue
           Copy-Item "LICENSE", "PRIVACY.md", "THIRD_PARTY_NOTICES.md", "THIRD_PARTY_LICENSES.txt", "README.md" "$stage\"
           Set-Content -Path "$stage\portable.flag" -Value "portable=1" -NoNewline
           Compress-Archive -Path "$stage\*" -DestinationPath "release-assets\LeanGet-$tag-win64-portable.zip" -Force
-          Copy-Item "target\release\leanget.exe" "release-assets\leanget-$tag-win64.exe"
 
           # Velopack installer; the pack id comes from PACK_ID in src/io/velopack_hooks.rs.
           $packIdLine = Select-String -Path src\io\velopack_hooks.rs -Pattern 'pub const PACK_ID: &str = "([^"]+)"' |
@@ -117,6 +121,11 @@ jobs:
           Copy-Item "LICENSE", "PRIVACY.md", "THIRD_PARTY_NOTICES.md", "THIRD_PARTY_LICENSES.txt", "README.md" "$packDir\"
 
           $vpk = Join-Path $env:USERPROFILE ".dotnet\tools\vpk.exe"
+          # Previous release's package + feed enable a delta; the first Velopack release has none.
+          New-Item -ItemType Directory -Force -Path "dist\Releases" | Out-Null
+          & $vpk download github --repoUrl "https://github.com/$env:GITHUB_REPOSITORY" --token $env:GITHUB_TOKEN -o "dist\Releases"
+          if ($LASTEXITCODE) { Write-Warning "No previous Velopack release; no delta package." }
+          $previousFiles = @(Get-ChildItem "dist\Releases" -File | Select-Object -ExpandProperty Name)
           & $vpk pack -u $packId -v $version -p $packDir -e leanget.exe `
             --packTitle LeanGet --packAuthors rolarocka --icon resources\leanget.ico `
             --runtime win-x64 --noPortable -o "dist\Releases"
@@ -124,8 +133,11 @@ jobs:
           if (-not (Test-Path "dist\Releases\$packId-win-Setup.exe")) {
             throw "vpk did not produce $packId-win-Setup.exe"
           }
-          # Setup.exe plus the update feed: full package, releases.win.json, assets.win.json, RELEASES.
-          Copy-Item "dist\Releases\*" "release-assets\"
+          # Setup.exe plus the update feed; the previous release's package stays in its release.
+          $feedFiles = @("releases.win.json", "assets.win.json", "RELEASES")
+          Get-ChildItem "dist\Releases" -File |
+            Where-Object { $previousFiles -notcontains $_.Name -or $feedFiles -contains $_.Name } |
+            Copy-Item -Destination "release-assets\"
 
           Get-FileHash "release-assets\*" -Algorithm SHA256 | ForEach-Object {
             "$($_.Hash.ToLowerInvariant())  $(Split-Path $_.Path -Leaf)"
