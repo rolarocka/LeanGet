@@ -472,3 +472,40 @@ Intentionally open:
 - **S-03 (extraction TOCTOU):** already `accepted-risk` (requires local same-user access); the
   `create_new` refactor is a separate change; remains open.
 - **A-01..A-04:** product/architecture decisions with no implementation in this run.
+
+## 16. Performance pass P-01..P-06 (2026-12-01)
+
+Committed on top of `e96dc45`; no tag or release yet. Goal: cut the
+per-tick and per-frame allocations on the 20 Hz snapshot path and the download hot loop. The
+Windows runtime and the live perf numbers are **UNVERIFIED** (only cross-compiled on the Linux host).
+
+| Area | Change |
+|---|---|
+| Snapshot rows | `EngineState.items` / `EngineSnapshot.items` are `Arc<VecDeque<DownloadItem>>`; `build_snapshot` shares one `Arc` (O(1) clone) and writes go through `Arc::make_mut`. `push_front` replaces `insert(0, …)`. |
+| Snapshot revision | New `EngineSnapshot.ids_revision` (bumped only on insert/remove, including `clear_completed`) and `has_completed`; the UI and tray id-set rebuilds are gated on the revision, and `has_error`/`has_completed` replace per-frame scans. |
+| Progress sampling (P-04) | `sample_active_progress` indexes active updates in a `HashMap` and applies them in one pass over the rows instead of an O(active×items) `find` every 50 ms. |
+| Blocking fs (P-02) | Resume-meta load/save, file/dir create/remove and the 256 KiB positional write run on `tokio::task::spawn_blocking` via new async helpers in `src/core/part_file.rs`; `flush_segment_buf` is async and keeps the segment-bounds lock inside the blocking closure. The final target claim (`claim_final_target_on_disk`) also runs on the blocking pool, so finalization no longer blocks the 2-worker runtime. |
+| Row rendering (P-03) | `MainView::render` collects row indices and clones only the visible rows inside the `uniform_list` processor; the full list stays behind the snapshot `Arc`. Search uses `contains_ascii_case_insensitive` so matching no longer allocates a lowercase `String` per row. Filtered-list memoization stays out by design (Arc-keyed caching has an ABA/staleness hazard). |
+| Theme/config (P-06) | `theme` and `cfg` are captured once per render for the `uniform_list` processor instead of re-resolving `config_snapshot`/`ThemeTokens::from_config` on every paint. |
+
+Gates on 2026-12-01 (Linux host, cross-target `x86_64-pc-windows-gnu`):
+
+| Gate | Result |
+|---|---|
+| `cargo check --all-targets --target x86_64-pc-windows-gnu` | PASS (exit 0) |
+| `cargo clippy --all-targets --target x86_64-pc-windows-gnu -- -D warnings` | PASS (exit 0; only the `proc-macro-error2` future-incompat note) |
+| `cargo test --no-run --target x86_64-pc-windows-gnu` | PASS (4 test binaries built) |
+| `node extension/batch.test.js` | PASS |
+| `node extension/sender.test.js` | PASS |
+| `git grep -nI -E '[[:blank:]]+$'` | PASS (exit 1, no matches) |
+| `git diff --check` | PASS |
+
+Unit tests added for the new invariants: COW isolation + insert revision, status changes not
+bumping the revision, `clear_completed` + `has_completed`, the single-pass `sample_active_progress`,
+the async part-file helpers, and the allocation-free search. They are compile-verified only (the
+`.exe` suites need Windows).
+
+UNVERIFIED: running the built `.exe` tests (`cargo test`) needs Windows; a Windows smoke run and
+real throughput/CPU/memory measurements were not taken. Deliberately dropped: a
+`content_revision`-memoized `uniform_list` (Arc-pointer keying has an ABA/staleness hazard) and an
+`EngineState::items_mut()` helper (borrow conflict with `state.active`/`state.stats`).

@@ -509,13 +509,18 @@ fn main() -> ExitCode {
                 .filter(|i| matches!(i.status, DownloadStatus::Completed))
                 .map(|i| i.id)
                 .collect();
+            let mut pruned_ids_revision = rx.borrow().ids_revision;
 
             loop {
                 let snap = rx.borrow().clone();
                 // Downloads are never re-added under the same id, so forgetting ids that left
-                // the list keeps this set bounded across a long session.
-                let live_ids: HashSet<DownloadId> = snap.items.iter().map(|i| i.id).collect();
-                seen_completed.retain(|id| live_ids.contains(id));
+                // the list keeps this set bounded across a long session. The id set only changes
+                // when rows are inserted or removed, not on the 20 Hz progress updates.
+                if snap.ids_revision != pruned_ids_revision {
+                    let live_ids: HashSet<DownloadId> = snap.items.iter().map(|i| i.id).collect();
+                    seen_completed.retain(|id| live_ids.contains(id));
+                    pruned_ids_revision = snap.ids_revision;
+                }
                 let inhibit = snap.active_count > 0;
                 let focus_mode = snap.speed_limit_bps == 2 * 1024 * 1024;
                 if let Some(ref t) = tray_monitor
@@ -536,7 +541,7 @@ fn main() -> ExitCode {
                 }
                 let notify_enabled = shared_monitor.config_snapshot().notify_on_complete;
                 let mut completed_now = 0usize;
-                for item in &snap.items {
+                for item in snap.items.iter() {
                     if matches!(item.status, DownloadStatus::Completed)
                         && seen_completed.insert(item.id)
                     {

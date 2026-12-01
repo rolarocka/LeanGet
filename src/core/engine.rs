@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -168,7 +168,11 @@ pub(in crate::core) const HOST_BACKOFF_SECS: u64 = 120;
 pub(in crate::core) const HOST_CAP_LIMIT: usize = 64;
 
 pub(in crate::core) struct EngineState {
-    pub(in crate::core) items: Vec<DownloadItem>,
+    /// Copy-on-write download rows. `Arc::make_mut` clones only when a published snapshot still
+    /// holds the previous list, so a 20 Hz snapshot does not copy the rows a second time.
+    pub(in crate::core) items: Arc<VecDeque<DownloadItem>>,
+    /// Bumped only when rows are inserted or removed (not on progress updates).
+    pub(in crate::core) ids_revision: u64,
     pub(in crate::core) next_id: u64,
     pub(in crate::core) max_concurrent: usize,
     pub(in crate::core) segments_per_download: u8,
@@ -294,7 +298,8 @@ impl DownloadEngine {
         let throttle = Arc::new(GlobalThrottle::new(config.global_speed_limit_bps));
 
         let initial_state = EngineState {
-            items: persisted.items,
+            items: Arc::new(persisted.items.into()),
+            ids_revision: 0,
             next_id: max_id.saturating_add(1),
             max_concurrent: config.max_concurrent_downloads.clamp(1, 6),
             segments_per_download: config.segments_per_download.clamp(1, 8),
@@ -661,7 +666,8 @@ impl DownloadEngine {
                 sha256_verified: None,
             };
 
-            guard.items.insert(0, item);
+            Arc::make_mut(&mut guard.items).push_front(item);
+            guard.ids_revision = guard.ids_revision.wrapping_add(1);
             id
         };
 
@@ -677,7 +683,9 @@ impl DownloadEngine {
             if let Some(ctrl) = guard.active.get_mut(&id) {
                 ctrl.resume_after_stop = false;
                 let _ = ctrl.cancel_tx.send(StopReason::Pause);
-            } else if let Some(item) = guard.items.iter_mut().find(|i| i.id == id)
+            } else if let Some(item) = Arc::make_mut(&mut guard.items)
+                .iter_mut()
+                .find(|i| i.id == id)
                 && matches!(item.status, DownloadStatus::Queued)
             {
                 item.status = DownloadStatus::Paused;
@@ -700,7 +708,9 @@ impl DownloadEngine {
                 if *ctrl.cancel_tx.borrow() == StopReason::Pause {
                     ctrl.resume_after_stop = true;
                 }
-            } else if let Some(item) = guard.items.iter_mut().find(|i| i.id == id)
+            } else if let Some(item) = Arc::make_mut(&mut guard.items)
+                .iter_mut()
+                .find(|i| i.id == id)
                 && matches!(
                     item.status,
                     DownloadStatus::Paused | DownloadStatus::Failed { .. }
@@ -736,8 +746,11 @@ impl DownloadEngine {
                     DownloadStatus::Queued | DownloadStatus::Paused | DownloadStatus::Failed { .. }
                 )
             {
-                guard.items[idx].speed_bps = 0;
-                guard.items[idx].eta_secs = None;
+                {
+                    let items = Arc::make_mut(&mut guard.items);
+                    items[idx].speed_bps = 0;
+                    items[idx].eta_secs = None;
+                }
                 spawned = Some(Self::activate_item(&mut guard, &self.host_caps, idx));
             }
         }
@@ -760,7 +773,9 @@ impl DownloadEngine {
     pub fn download_next(self: &Arc<Self>, id: DownloadId) -> bool {
         let mut changed = false;
         if let Ok(mut guard) = self.state.lock()
-            && let Some(item) = guard.items.iter_mut().find(|i| i.id == id)
+            && let Some(item) = Arc::make_mut(&mut guard.items)
+                .iter_mut()
+                .find(|i| i.id == id)
             && matches!(
                 item.status,
                 DownloadStatus::Queued | DownloadStatus::Paused | DownloadStatus::Failed { .. }
@@ -804,7 +819,10 @@ impl DownloadEngine {
                     "pause the download before updating its URL".to_string(),
                 ));
             }
-            let Some(item) = guard.items.iter_mut().find(|i| i.id == id) else {
+            let Some(item) = Arc::make_mut(&mut guard.items)
+                .iter_mut()
+                .find(|i| i.id == id)
+            else {
                 return Err(EngineError::NotFound(id));
             };
             if item.status.is_terminal() {
@@ -877,7 +895,7 @@ impl DownloadEngine {
                 ctrl.resume_after_stop = false;
                 let _ = ctrl.cancel_tx.send(StopReason::Pause);
             }
-            for item in &mut guard.items {
+            for item in Arc::make_mut(&mut guard.items).iter_mut() {
                 if matches!(item.status, DownloadStatus::Queued) {
                     item.status = DownloadStatus::Paused;
                     item.speed_bps = 0;
@@ -896,7 +914,7 @@ impl DownloadEngine {
     pub fn retry_failed(self: &Arc<Self>) -> usize {
         let mut count = 0usize;
         if let Ok(mut guard) = self.state.lock() {
-            for item in &mut guard.items {
+            for item in Arc::make_mut(&mut guard.items).iter_mut() {
                 if matches!(item.status, DownloadStatus::Failed { .. }) {
                     item.status = DownloadStatus::Queued;
                     item.speed_bps = 0;
@@ -921,7 +939,7 @@ impl DownloadEngine {
                     ctrl.resume_after_stop = true;
                 }
             }
-            for item in &mut guard.items {
+            for item in Arc::make_mut(&mut guard.items).iter_mut() {
                 if matches!(
                     item.status,
                     DownloadStatus::Paused | DownloadStatus::Failed { .. }
@@ -948,11 +966,10 @@ impl DownloadEngine {
             } else {
                 false
             };
-            let removed = guard
-                .items
-                .iter()
-                .position(|i| i.id == id)
-                .map(|pos| guard.items.remove(pos));
+            let removed = guard.items.iter().position(|i| i.id == id).and_then(|pos| {
+                guard.ids_revision = guard.ids_revision.wrapping_add(1);
+                Arc::make_mut(&mut guard.items).remove(pos)
+            });
             (removed, was_active)
         } else {
             (None, false)
@@ -977,8 +994,12 @@ impl DownloadEngine {
         let mut changed = false;
         if let Ok(mut guard) = self.state.lock() {
             let before = guard.items.len();
-            guard.items.retain(|item| !item.status.is_terminal());
-            changed = guard.items.len() != before;
+            let items = Arc::make_mut(&mut guard.items);
+            items.retain(|item| !item.status.is_terminal());
+            changed = items.len() != before;
+            if changed {
+                guard.ids_revision = guard.ids_revision.wrapping_add(1);
+            }
         }
         if changed {
             self.request_persist_state();
@@ -1006,11 +1027,13 @@ impl DownloadEngine {
                 segments = segments.min(host_cap.clamp(1, 8));
             }
         }
-        let id = guard.items[idx].id;
-        let initial_bytes = guard.items[idx].downloaded_bytes;
+        let items = Arc::make_mut(&mut guard.items);
+        let id = items[idx].id;
+        let initial_bytes = items[idx].downloaded_bytes;
         let (cancel_tx, cancel_rx) = watch::channel(StopReason::Running);
         let live_bytes = Arc::new(AtomicU64::new(initial_bytes));
-        guard.items[idx].status = DownloadStatus::Probing;
+        items[idx].status = DownloadStatus::Probing;
+        let item = items[idx].clone();
         guard.active.insert(
             id,
             ActiveControl {
@@ -1028,7 +1051,7 @@ impl DownloadEngine {
                 segment_counters: Arc::new(Mutex::new(Vec::new())),
             },
         );
-        (guard.items[idx].clone(), segments, cancel_rx, live_bytes)
+        (item, segments, cancel_rx, live_bytes)
     }
 
     /// Schedules queued downloads up to `max_concurrent` and ensures the 20 Hz snapshot ticker runs.
@@ -1156,7 +1179,9 @@ impl DownloadEngine {
             return false;
         }
         let now = Instant::now();
-        let mut updates: Vec<(DownloadId, u64, u64, u64, Vec<f32>)> = Vec::new();
+        // Index the active updates once, then apply them in a single pass over the rows instead
+        // of an O(active × items) `find` per active download every 50 ms.
+        let mut updates: HashMap<DownloadId, (u64, u64, u64, Vec<f32>)> = HashMap::new();
         for (id, ctrl) in &mut guard.active {
             let current = ctrl.live_bytes.load(Ordering::Relaxed);
             let elapsed = now
@@ -1192,32 +1217,36 @@ impl DownloadEngine {
                         .collect()
                 })
                 .unwrap_or_default();
-            updates.push((
+            updates.insert(
                 *id,
-                current,
-                ctrl.smoothed_speed.max(0.0) as u64,
-                ctrl.eta_speed.max(0.0) as u64,
-                seg_fracs,
-            ));
+                (
+                    current,
+                    ctrl.smoothed_speed.max(0.0) as u64,
+                    ctrl.eta_speed.max(0.0) as u64,
+                    seg_fracs,
+                ),
+            );
         }
 
+        let state = &mut *guard;
         let mut total_sample_speed = 0u64;
-        for (id, downloaded, speed_bps, eta_bps, seg_fracs) in updates {
+        let items = Arc::make_mut(&mut state.items);
+        for item in items.iter_mut() {
+            let Some((downloaded, speed_bps, eta_bps, seg_fracs)) = updates.remove(&item.id) else {
+                continue;
+            };
             total_sample_speed = total_sample_speed.saturating_add(speed_bps);
-            let state = &mut *guard;
-            if let Some(item) = state.items.iter_mut().find(|i| i.id == id) {
-                item.downloaded_bytes = downloaded;
-                item.speed_bps = speed_bps;
-                item.segment_progress = seg_fracs;
-                item.eta_secs = match (item.total_bytes, state.active.get_mut(&id)) {
-                    (Some(total), Some(ctrl)) => {
-                        stable_eta_secs(ctrl, total, downloaded, eta_bps, now)
-                    }
-                    _ => None,
-                };
-            }
+            item.downloaded_bytes = downloaded;
+            item.speed_bps = speed_bps;
+            item.segment_progress = seg_fracs;
+            item.eta_secs = match (item.total_bytes, state.active.get_mut(&item.id)) {
+                (Some(total), Some(ctrl)) => {
+                    stable_eta_secs(ctrl, total, downloaded, eta_bps, now)
+                }
+                _ => None,
+            };
         }
-        guard.stats.peak_speed_bps = guard.stats.peak_speed_bps.max(total_sample_speed);
+        state.stats.peak_speed_bps = state.stats.peak_speed_bps.max(total_sample_speed);
         true
     }
 
@@ -1274,8 +1303,9 @@ fn build_snapshot(state: &EngineState, speed_limit_bps: u64) -> EngineSnapshot {
     let mut any_paused = false;
     let mut any_running = false;
     let mut has_error = false;
+    let mut has_completed = false;
 
-    for item in &state.items {
+    for item in state.items.iter() {
         if item.status.is_active() {
             active_count += 1;
             any_running = true;
@@ -1288,6 +1318,8 @@ fn build_snapshot(state: &EngineState, speed_limit_bps: u64) -> EngineSnapshot {
             any_paused = true;
         } else if matches!(item.status, DownloadStatus::Failed { .. }) {
             has_error = true;
+        } else if matches!(item.status, DownloadStatus::Completed) {
+            has_completed = true;
         }
     }
 
@@ -1298,13 +1330,15 @@ fn build_snapshot(state: &EngineState, speed_limit_bps: u64) -> EngineSnapshot {
     };
 
     EngineSnapshot {
-        items: state.items.clone(),
+        items: Arc::clone(&state.items),
         total_speed_bps,
         active_count,
         aggregate_progress,
         speed_limit_bps,
         all_paused: !any_running && any_paused,
         has_error,
+        has_completed,
+        ids_revision: state.ids_revision,
         stats: state.stats,
     }
 }
@@ -1794,7 +1828,7 @@ mod tests {
                 200 - canceled.len(),
                 "a removed row came back"
             );
-            for item in &snap.items {
+            for item in snap.items.iter() {
                 if terminal_seen
                     .get(&item.id)
                     .is_some_and(|previous| matches!(previous, DownloadStatus::Completed))
@@ -2097,5 +2131,176 @@ mod tests {
 
         server.abort();
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn snapshot_rows_are_copy_on_write_and_insert_bumps_the_membership_revision() {
+        let dir = fresh_dir("snapshot_cow");
+        let (url, _log, server) = spawn_script_server(ranged_handler(payload(2048), "")).await;
+        let engine = engine_for(&dir, |_| {});
+
+        let id_one = engine
+            .add_download(AddDownloadRequest {
+                url: url.clone(),
+                filename: Some("one.bin".to_string()),
+                ..Default::default()
+            })
+            .expect("add first");
+        let snap_one = engine.snapshot();
+        assert_eq!(snap_one.items.len(), 1);
+        let revision_one = snap_one.ids_revision;
+
+        let id_two = engine
+            .add_download(AddDownloadRequest {
+                url: url.clone(),
+                filename: Some("two.bin".to_string()),
+                ..Default::default()
+            })
+            .expect("add second");
+        let snap_two = engine.snapshot();
+
+        assert_eq!(snap_two.items.len(), 2);
+        assert_eq!(snap_two.ids_revision, revision_one.wrapping_add(1));
+        assert!(snap_two.items.iter().any(|i| i.id == id_two));
+        // The previously published snapshot is a point-in-time view: `Arc::make_mut` must have
+        // cloned the rows instead of mutating the list the old snapshot still shares.
+        assert_eq!(
+            snap_one.items.len(),
+            1,
+            "a published snapshot was mutated through COW"
+        );
+        assert_eq!(snap_one.items[0].id, id_one);
+        assert_eq!(snap_one.ids_revision, revision_one);
+
+        server.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn status_transitions_do_not_bump_the_membership_revision() {
+        let dir = fresh_dir("revision_status");
+        let body = payload(2048);
+        let handler: Handler = Arc::new(move |req: &ParsedReq| {
+            if req.method.eq_ignore_ascii_case("HEAD") {
+                return vec![Step::Write(head_ok(body.len(), ""))];
+            }
+            vec![
+                Step::Write(head_ok(body.len(), "")),
+                Step::Sleep(Duration::from_millis(400)),
+                Step::Write(body.clone()),
+            ]
+        });
+        let (url, _log, server) = spawn_script_server(handler).await;
+        let engine = engine_for(&dir, |cfg| cfg.max_concurrent_downloads = 1);
+        let mut rx = engine.subscribe();
+        let id = add_url(&engine, &url);
+        wait_within(&mut rx, id, |s| s.is_active(), 5)
+            .await
+            .expect("download active");
+        let revision = engine.snapshot().ids_revision;
+
+        engine.pause(id);
+        wait_within(&mut rx, id, |s| matches!(s, DownloadStatus::Paused), 5)
+            .await
+            .expect("download paused");
+
+        assert_eq!(
+            engine.snapshot().ids_revision,
+            revision,
+            "a status-only change must not look like a membership change"
+        );
+
+        server.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn clear_completed_removes_only_completed_rows_and_bumps_the_revision_once() {
+        let dir = fresh_dir("clear_completed_revision");
+        let body = payload(2048);
+        let handler: Handler = Arc::new(move |req: &ParsedReq| {
+            if req.method.eq_ignore_ascii_case("HEAD") {
+                return vec![Step::Write(head_ok(body.len(), ""))];
+            }
+            vec![
+                Step::Write(head_ok(body.len(), "")),
+                Step::Sleep(Duration::from_millis(500)),
+                Step::Write(body.clone()),
+            ]
+        });
+        let (url, _log, server) = spawn_script_server(handler).await;
+        let engine = engine_for(&dir, |cfg| cfg.max_concurrent_downloads = 1);
+        let mut rx = engine.subscribe();
+
+        // The first download sleeps in its body; the second stays queued behind the limit and is
+        // paused, so it is not terminal and must survive `clear_completed`.
+        let done_id = add_url(&engine, &url);
+        wait_within(&mut rx, done_id, |s| s.is_active(), 5)
+            .await
+            .expect("first active");
+        let held_id = add_url(&engine, &url);
+        engine.pause(held_id);
+        let done = wait_within(&mut rx, done_id, is_final, 5)
+            .await
+            .expect("first final");
+        assert!(matches!(done.status, DownloadStatus::Completed), "{:?}", done.status);
+
+        let before = engine.snapshot();
+        assert!(before.has_completed);
+        assert_eq!(before.items.len(), 2);
+        let revision = before.ids_revision;
+
+        engine.clear_completed();
+        let after = engine.snapshot();
+        assert_eq!(after.items.len(), 1, "only the completed row may be removed");
+        assert_eq!(after.items[0].id, held_id);
+        assert!(!after.has_completed);
+        assert_eq!(after.ids_revision, revision.wrapping_add(1));
+
+        // Nothing left to clear: a second call is a no-op, not another revision bump.
+        engine.clear_completed();
+        assert_eq!(engine.snapshot().ids_revision, revision.wrapping_add(1));
+
+        server.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn sample_active_progress_updates_every_active_row_in_one_pass() {
+        let dir = fresh_dir("sample_single_pass");
+        let engine = engine_for(&dir, |cfg| cfg.max_concurrent_downloads = 1);
+        // Rows only: with one concurrency slot and no awaited task, only `first` is auto-started
+        // and the spawned transfer tasks never get polled before the synchronous sample below.
+        let first = add_url(&engine, "https://example.com/first.bin");
+        let second = add_url(&engine, "https://example.com/second.bin");
+        let idle = add_url(&engine, "https://example.com/idle.bin");
+
+        {
+            let mut guard = engine.state.lock().expect("state lock");
+            for id in [first, second] {
+                let mut ctrl = test_control();
+                ctrl.live_bytes = Arc::new(AtomicU64::new(4_096));
+                ctrl.last_sample_bytes = 0;
+                ctrl.last_sample_at = Instant::now() - Duration::from_secs(1);
+                guard.active.insert(id, ctrl);
+            }
+        }
+
+        assert!(engine.sample_active_progress());
+
+        let guard = engine.state.lock().expect("state lock");
+        for id in [first, second] {
+            let item = guard.items.iter().find(|i| i.id == id).expect("active row");
+            assert_eq!(
+                item.downloaded_bytes, 4_096,
+                "active row {id:?} was skipped by the single pass"
+            );
+            assert!(item.speed_bps > 0, "active row {id:?} kept a zero speed");
+        }
+        let idle_row = guard.items.iter().find(|i| i.id == idle).expect("idle row");
+        assert_eq!(
+            idle_row.downloaded_bytes, 0,
+            "a row without an active control must stay untouched"
+        );
     }
 }

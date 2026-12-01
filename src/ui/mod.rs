@@ -499,7 +499,7 @@ impl SpeedDisplay {
     pub fn ingest(&mut self, now: Instant, snap: &EngineSnapshot) -> bool {
         let live: HashSet<DownloadId> = snap.items.iter().map(|item| item.id).collect();
         self.rows.retain(|id, _| live.contains(id));
-        for item in &snap.items {
+        for item in snap.items.iter() {
             let raw = if item.status.is_active() { item.speed_bps } else { 0 };
             self.rows.entry(item.id).or_default().update(now, raw);
         }
@@ -593,10 +593,48 @@ pub fn detect_direct_download_url(text: &str) -> Option<(String, String)> {
     }
 }
 
+/// Case-insensitive substring match that avoids allocating a lowercase copy of `haystack`.
+/// `needle_lower` must already be ASCII-lowercased; non-ASCII bytes match exactly, so this is
+/// equivalent to the old `haystack.to_ascii_lowercase().contains(needle_lower)`.
+pub(crate) fn contains_ascii_case_insensitive(haystack: &str, needle_lower: &str) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    let needle = needle_lower.as_bytes();
+    haystack
+        .as_bytes()
+        .windows(needle.len())
+        .any(|window| window.iter().zip(needle).all(|(h, n)| h.to_ascii_lowercase() == *n))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::core::model::{DownloadItem, DownloadStatus};
+
+    #[test]
+    fn case_insensitive_search_matches_the_old_lowercase_contains() {
+        let cases = [
+            ("Movie.MKV", "movie"),
+            ("Movie.MKV", "MKV"),
+            ("archive.tar.gz", "tar"),
+            ("no-match", "zip"),
+            ("Ärger.zip", "rger"),
+            ("ärger.zip", "ÄRGER"),
+            ("plain", ""),
+            ("ab", "abc"),
+        ];
+        for (haystack, needle) in cases {
+            let needle_lower = needle.to_ascii_lowercase();
+            let expected = haystack.to_ascii_lowercase().contains(&needle_lower);
+            assert_eq!(
+                contains_ascii_case_insensitive(haystack, &needle_lower),
+                expected,
+                "mismatch for {haystack:?} / {needle:?}"
+            );
+        }
+        assert!(contains_ascii_case_insensitive("anything", ""));
+    }
 
     #[test]
     fn power_countdown_rounds_up_and_reports_expiry() {
@@ -894,7 +932,7 @@ mod tests {
         EngineSnapshot {
             total_speed_bps: items.iter().map(|i| i.speed_bps).sum(),
             active_count: active,
-            items,
+            items: Arc::new(items.into()),
             ..EngineSnapshot::default()
         }
     }

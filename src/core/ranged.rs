@@ -1,6 +1,6 @@
 //! Multi-segment ranged transfers, single-stream fallback and segment work-stealing.
 
-use std::fs::{self, File, OpenOptions};
+use std::fs::{File, OpenOptions};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -253,30 +253,73 @@ pub(in crate::core) fn claim_or_steal_segment(
     Some((Arc::clone(&stolen), b.pos, b.end))
 }
 
-pub(in crate::core) fn flush_segment_buf(
-    file: &File,
-    seg: &ActiveSegment,
+/// Flushes one segment's coalescing buffer through the blocking pool. The segment bounds lock is
+/// taken *inside* the blocking closure, so work-stealing keeps the exact same ordering guarantee
+/// as the old synchronous write while the async worker is free to drive other bodies. Each worker
+/// awaits its own flush, so per-segment writes stay strictly ordered.
+pub(in crate::core) async fn flush_segment_buf(
+    file: &Arc<File>,
+    seg: &Arc<ActiveSegment>,
     buf: &mut Vec<u8>,
-    total_live: &AtomicU64,
+    total_live: &Arc<AtomicU64>,
 ) -> Result<bool, SegmentErr> {
-    let mut b = seg
-        .bounds
-        .lock()
-        .map_err(|_| SegmentErr::Failed("segment lock poisoned".to_string()))?;
-    if !buf.is_empty() {
-        let avail = (b.end.saturating_add(1)).saturating_sub(b.pos);
-        let n = buf.len().min(avail as usize);
-        if n > 0 {
-            write_all_at(file, &buf[..n], b.pos)
-                .map_err(|e| SegmentErr::Failed(e.to_string()))?;
-            b.pos = b.pos.saturating_add(n as u64);
-            seg.downloaded
-                .store(b.pos.saturating_sub(b.start), Ordering::Relaxed);
-            total_live.fetch_add(n as u64, Ordering::Relaxed);
+    let file = Arc::clone(file);
+    let seg = Arc::clone(seg);
+    let total_live = Arc::clone(total_live);
+    let bytes = std::mem::take(buf);
+    let res = tokio::task::spawn_blocking(move || {
+        let mut b = match seg.bounds.lock() {
+            Ok(b) => b,
+            Err(_) => {
+                return (
+                    Err(SegmentErr::Failed("segment lock poisoned".to_string())),
+                    bytes,
+                );
+            }
+        };
+        if !bytes.is_empty() {
+            let avail = (b.end.saturating_add(1)).saturating_sub(b.pos);
+            let n = bytes.len().min(avail as usize);
+            if n > 0 {
+                if let Err(err) = write_all_at(&file, &bytes[..n], b.pos) {
+                    return (Err(SegmentErr::Failed(err.to_string())), bytes);
+                }
+                b.pos = b.pos.saturating_add(n as u64);
+                seg.downloaded
+                    .store(b.pos.saturating_sub(b.start), Ordering::Relaxed);
+                total_live.fetch_add(n as u64, Ordering::Relaxed);
+            }
         }
-        buf.clear();
+        (Ok(b.pos > b.end), bytes)
+    })
+    .await;
+    match res {
+        Ok((result, mut returned)) => {
+            returned.clear();
+            *buf = returned;
+            result
+        }
+        Err(join_err) => Err(SegmentErr::Failed(join_err.to_string())),
     }
-    Ok(b.pos > b.end)
+}
+
+/// Flushes the single-stream write buffer through the blocking pool and advances the offset.
+async fn flush_single_stream(
+    file: &Arc<File>,
+    buf: &mut Vec<u8>,
+    offset: &mut u64,
+    live_bytes: &Arc<AtomicU64>,
+) -> Result<(), TaskAbort> {
+    if buf.is_empty() {
+        return Ok(());
+    }
+    let written = buf.len() as u64;
+    write_buf_at_async(file, buf, *offset)
+        .await
+        .map_err(|err| TaskAbort::Failed(err.to_string()))?;
+    *offset = offset.saturating_add(written);
+    live_bytes.store(*offset, Ordering::Relaxed);
+    Ok(())
 }
 
 impl DownloadEngine {
@@ -385,7 +428,8 @@ impl DownloadEngine {
                             &redirect_url
                         };
 
-                        match *seg_cancel.borrow() {
+                        let stop_reason = *seg_cancel.borrow();
+                        match stop_reason {
                             StopReason::Pause => {
                                 return Err(SegmentErr::Paused);
                             }
@@ -620,9 +664,11 @@ impl DownloadEngine {
                                 tokio::select! {
                                     biased;
                                     _ = seg_cancel.changed() => {
-                                        match *seg_cancel.borrow() {
+                                        let stop_reason = *seg_cancel.borrow();
+                                        match stop_reason {
                                             StopReason::Pause => {
                                                 flush_segment_buf(&file, &seg, &mut write_buf, &total_live)
+                                                    .await
                                                     .map_err(AttemptFailure::Fatal)?;
                                                 return Err(AttemptFailure::Fatal(SegmentErr::Paused));
                                             }
@@ -647,6 +693,7 @@ impl DownloadEngine {
                                                 // otherwise a trickling server makes no progress and
                                                 // the same bytes are downloaded forever.
                                                 flush_segment_buf(&file, &seg, &mut write_buf, &total_live)
+                                                    .await
                                                     .map_err(AttemptFailure::Fatal)?;
                                                 return Err(AttemptFailure::Retry {
                                                     msg: "read idle timeout".to_string(),
@@ -661,6 +708,7 @@ impl DownloadEngine {
                                             Ok(c) => c,
                                             Err(e) => {
                                                 flush_segment_buf(&file, &seg, &mut write_buf, &total_live)
+                                                    .await
                                                     .map_err(AttemptFailure::Fatal)?;
                                                 if bytes_this_attempt >= MIN_EOF_RETRY_BYTES {
                                                     return Err(AttemptFailure::Retry {
@@ -692,9 +740,11 @@ impl DownloadEngine {
                                             .await;
                                         // A user stop always wins over a sibling restart: flush the
                                         // buffered bytes so a pause keeps every received byte.
-                                        match *seg_cancel.borrow() {
+                                        let stop_reason = *seg_cancel.borrow();
+                                        match stop_reason {
                                             StopReason::Pause => {
                                                 flush_segment_buf(&file, &seg, &mut write_buf, &total_live)
+                                                    .await
                                                     .map_err(AttemptFailure::Fatal)?;
                                                 return Err(AttemptFailure::Fatal(SegmentErr::Paused));
                                             }
@@ -726,6 +776,7 @@ impl DownloadEngine {
                                                 &mut write_buf,
                                                 &total_live,
                                             )
+                                            .await
                                             .map_err(AttemptFailure::Fatal)?;
                                         }
                                         if seg_done {
@@ -738,6 +789,7 @@ impl DownloadEngine {
                             if !seg_done {
                                 seg_done =
                                     flush_segment_buf(&file, &seg, &mut write_buf, &total_live)
+                                        .await
                                         .map_err(AttemptFailure::Fatal)?;
                             }
                             if !seg_done {
@@ -780,7 +832,8 @@ impl DownloadEngine {
                                 tokio::select! {
                                     biased;
                                     _ = seg_cancel.changed() => {
-                                        match *seg_cancel.borrow() {
+                                        let stop_reason = *seg_cancel.borrow();
+                                        match stop_reason {
                                             StopReason::Pause => return Err(SegmentErr::Paused),
                                             StopReason::CancelRemove => return Err(SegmentErr::Removed),
                                             StopReason::Running => {}
@@ -815,7 +868,7 @@ impl DownloadEngine {
                     // then persist the meta: it must never claim bytes the disk may not hold.
                     sync_meta_from_work(&work_table, meta);
                     if sync_part_file(&shared_file).await {
-                        let _ = save_part_meta(&item.meta_path, meta);
+                        let _ = save_part_meta_async(item.meta_path.clone(), meta.clone()).await;
                     }
                 }
                 _ = restart_rx.changed() => {}
@@ -902,42 +955,35 @@ impl DownloadEngine {
             self.sync_item_metadata(item);
         }
 
-        let file = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(&item.part_path)
-            .map_err(|e| TaskAbort::Failed(e.to_string()))?;
+        let file = Arc::new(
+            OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&item.part_path)
+                .map_err(|e| TaskAbort::Failed(e.to_string()))?,
+        );
 
         let mut offset = 0u64;
         let mut stream = resp.bytes_stream();
         let mut cancel_watch = cancel_rx.clone();
         let mut write_buf = Vec::with_capacity(WRITE_BUF_BYTES);
 
-        let flush_buf = |buf: &mut Vec<u8>, off: &mut u64| -> Result<(), TaskAbort> {
-            if buf.is_empty() {
-                return Ok(());
-            }
-            write_all_at(&file, buf, *off).map_err(|e| TaskAbort::Failed(e.to_string()))?;
-            *off = off.saturating_add(buf.len() as u64);
-            live_bytes.store(*off, Ordering::Relaxed);
-            buf.clear();
-            Ok(())
-        };
-
         loop {
             tokio::select! {
                 biased;
                 _ = cancel_watch.changed() => {
-                    match *cancel_watch.borrow() {
+                    let stop_reason = *cancel_watch.borrow();
+                    match stop_reason {
                         StopReason::Pause => {
-                            flush_buf(&mut write_buf, &mut offset)?;
+                            flush_single_stream(&file, &mut write_buf, &mut offset, live_bytes)
+                                .await?;
                             item.downloaded_bytes = offset;
                             return Err(TaskAbort::Paused);
                         }
                         StopReason::CancelRemove => {
                             drop(file);
-                            let _ = fs::remove_file(&item.part_path);
+                            remove_file_async(item.part_path.clone()).await;
                             return Err(TaskAbort::Removed);
                         }
                         StopReason::Running => {}
@@ -957,28 +1003,31 @@ impl DownloadEngine {
                         .throttle
                         .acquire_unless(chunk.len(), stop_requested(&mut cancel_watch))
                         .await;
-                    match *cancel_watch.borrow() {
+                    let stop_reason = *cancel_watch.borrow();
+                    match stop_reason {
                         StopReason::Pause => {
-                            flush_buf(&mut write_buf, &mut offset)?;
+                            flush_single_stream(&file, &mut write_buf, &mut offset, live_bytes)
+                                .await?;
                             item.downloaded_bytes = offset;
                             return Err(TaskAbort::Paused);
                         }
                         StopReason::CancelRemove => {
                             drop(file);
-                            let _ = fs::remove_file(&item.part_path);
+                            remove_file_async(item.part_path.clone()).await;
                             return Err(TaskAbort::Removed);
                         }
                         StopReason::Running => {}
                     }
                     write_buf.extend_from_slice(&chunk);
                     if write_buf.len() >= WRITE_BUF_BYTES {
-                        flush_buf(&mut write_buf, &mut offset)?;
+                        flush_single_stream(&file, &mut write_buf, &mut offset, live_bytes)
+                            .await?;
                     }
                 }
             }
         }
 
-        flush_buf(&mut write_buf, &mut offset)?;
+        flush_single_stream(&file, &mut write_buf, &mut offset, live_bytes).await?;
         item.downloaded_bytes = offset;
         if let Some(total) = item.total_bytes
             && offset != total

@@ -4,7 +4,7 @@ use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use reqwest::header::{ACCEPT_ENCODING, CONTENT_TYPE};
 use tokio::sync::watch;
@@ -58,8 +58,13 @@ impl DownloadEngine {
                 .is_some_and(|c| c.delete_target_on_remove);
 
             if is_removed {
-                guard.items.retain(|i| i.id != item.id);
-            } else if let Some(entry) = guard.items.iter_mut().find(|i| i.id == item.id) {
+                let items = Arc::make_mut(&mut guard.items);
+                items.retain(|i| i.id != item.id);
+                guard.ids_revision = guard.ids_revision.wrapping_add(1);
+            } else if let Some(entry) = Arc::make_mut(&mut guard.items)
+                .iter_mut()
+                .find(|i| i.id == item.id)
+            {
                 *entry = item.clone();
                 match outcome {
                     Ok(()) => {
@@ -99,12 +104,12 @@ impl DownloadEngine {
         };
 
         if is_removed {
-            let _ = fs::remove_file(&item.part_path);
-            let _ = fs::remove_file(&item.meta_path);
+            remove_file_async(item.part_path.clone()).await;
+            remove_file_async(item.meta_path.clone()).await;
             // The download finished in the instant before the removal was observed: honour the
             // caller's request to delete the finished file too.
             if finished_ok && delete_target {
-                let _ = fs::remove_file(&item.target_path);
+                remove_file_async(item.target_path.clone()).await;
             }
         }
 
@@ -128,9 +133,15 @@ impl DownloadEngine {
             StopReason::Running => {}
         }
 
-        let existing_meta = load_part_meta(&item.meta_path).filter(|m| {
-            m.url == item.url && item.part_path.exists()
-        });
+        let part_exists = {
+            let part_path = item.part_path.clone();
+            tokio::task::spawn_blocking(move || part_path.exists())
+                .await
+                .unwrap_or(false)
+        };
+        let existing_meta = load_part_meta_async(item.meta_path.clone())
+            .await
+            .filter(|m| m.url == item.url && part_exists);
 
         if item.had_cookies && item.cookies.is_none() {
             return Err(TaskAbort::Failed(
@@ -184,7 +195,10 @@ impl DownloadEngine {
                                 .file_name()
                                 .map(|n| n.to_string_lossy().into_owned())
                                 .unwrap_or_else(|| sanitized.clone());
-                            if let Some(entry) = guard.items.iter_mut().find(|i| i.id == item.id) {
+                            if let Some(entry) = Arc::make_mut(&mut guard.items)
+                                .iter_mut()
+                                .find(|i| i.id == item.id)
+                            {
                                 entry.filename = new_name;
                                 entry.part_path = part_path_for(&candidate);
                                 entry.meta_path = meta_path_for(&candidate);
@@ -207,10 +221,10 @@ impl DownloadEngine {
                     // under the previous name is unrecoverable and must not linger on disk or
                     // inflate the deduplication reservation set.
                     if item.part_path != previous_part_path {
-                        let _ = fs::remove_file(&previous_part_path);
+                        remove_file_async(previous_part_path.clone()).await;
                     }
                     if item.meta_path != previous_meta_path {
-                        let _ = fs::remove_file(&previous_meta_path);
+                        remove_file_async(previous_meta_path.clone()).await;
                     }
                 }
             }
@@ -231,8 +245,8 @@ impl DownloadEngine {
             }
             _ => {
                 // Fresh start or server file changed before resume.
-                let _ = fs::remove_file(&item.part_path);
-                let _ = fs::remove_file(&item.meta_path);
+                remove_file_async(item.part_path.clone()).await;
+                remove_file_async(item.meta_path.clone()).await;
                 let segments = build_segments(
                     probe.total_bytes,
                     probe.supports_ranges,
@@ -263,7 +277,9 @@ impl DownloadEngine {
         if let Some(parent) = item.part_path.parent()
             && !parent.as_os_str().is_empty()
         {
-            fs::create_dir_all(parent).map_err(|e| TaskAbort::Failed(e.to_string()))?;
+            create_dir_all_async(parent.to_path_buf())
+                .await
+                .map_err(|e| TaskAbort::Failed(e.to_string()))?;
         }
 
         if meta.supports_ranges && !meta.segments.is_empty() {
@@ -279,7 +295,7 @@ impl DownloadEngine {
                 .map_err(|e| TaskAbort::Failed(e.to_string()))?;
             let shared_file = Arc::new(file);
 
-            if !save_part_meta(&item.meta_path, &meta) {
+            if !save_part_meta_async(item.meta_path.clone(), meta.clone()).await {
                 return Err(TaskAbort::Failed(
                     "failed to write resume metadata (.leanget.meta)".to_string(),
                 ));
@@ -313,8 +329,8 @@ impl DownloadEngine {
                         ));
                     }
                     // Server returned 200 OK instead of 206 Partial Content (If-Range mismatch).
-                    let _ = fs::remove_file(&item.meta_path);
-                    let _ = fs::remove_file(&item.part_path);
+                    remove_file_async(item.meta_path.clone()).await;
+                    remove_file_async(item.part_path.clone()).await;
                     item.downloaded_bytes = 0;
                     // The file changed on the server: the old total no longer applies.
                     item.total_bytes = None;
@@ -326,13 +342,13 @@ impl DownloadEngine {
                     abort: TaskAbort::Removed,
                     ..
                 }) => {
-                    let _ = fs::remove_file(&item.part_path);
-                    let _ = fs::remove_file(&item.meta_path);
+                    remove_file_async(item.part_path.clone()).await;
+                    remove_file_async(item.meta_path.clone()).await;
                     return Err(TaskAbort::Removed);
                 }
                 Err(RangedOutcome::Abort { abort, part_synced }) => {
                     if part_synced {
-                        let _ = save_part_meta(&item.meta_path, &meta);
+                        let _ = save_part_meta_async(item.meta_path.clone(), meta.clone()).await;
                         item.downloaded_bytes = meta.segments.iter().map(|s| s.downloaded).sum();
                     }
                     return Err(abort);
@@ -340,7 +356,7 @@ impl DownloadEngine {
             }
         } else {
             // Single-stream fallback (ranges unsupported or unknown total length).
-            let _ = fs::remove_file(&item.meta_path);
+            remove_file_async(item.meta_path.clone()).await;
             item.downloaded_bytes = 0;
             live_bytes.store(0, Ordering::Relaxed);
             let request = self
@@ -363,22 +379,27 @@ impl DownloadEngine {
         }
 
         if *cancel_rx.borrow() == StopReason::CancelRemove {
-            let _ = fs::remove_file(&item.part_path);
-            let _ = fs::remove_file(&item.meta_path);
+            remove_file_async(item.part_path.clone()).await;
+            remove_file_async(item.meta_path.clone()).await;
             return Err(TaskAbort::Removed);
         }
 
-        // Atomic finalization: claim a free target name, rename `.part` over our own placeholder,
-        // then remove `.meta`. A file that appeared at the target meanwhile is never replaced.
-        self.claim_final_target(item)?;
+        // Atomic finalization: claim a free target name on the blocking pool, then rename the
+        // `.part` over our own placeholder and remove `.meta`. A file that appeared at the target
+        // meanwhile is never replaced.
+        let state = Arc::clone(&self.state);
+        let owned = item.clone();
+        *item = tokio::task::spawn_blocking(move || claim_final_target_on_disk(&state, owned))
+            .await
+            .map_err(|err| TaskAbort::Failed(err.to_string()))??;
         if let Err(e) = atomic_fs::rename_with_retry(&item.part_path, &item.target_path) {
             // The placeholder is the empty file `claim_final_target` just created.
-            let _ = fs::remove_file(&item.target_path);
-            let _ = fs::remove_file(Self::claim_marker_for(&item.target_path));
+            remove_file_async(item.target_path.clone()).await;
+            remove_file_async(Self::claim_marker_for(&item.target_path)).await;
             return Err(TaskAbort::Failed(e.to_string()));
         }
-        let _ = fs::remove_file(&item.meta_path);
-        let _ = fs::remove_file(Self::claim_marker_for(&item.target_path));
+        remove_file_async(item.meta_path.clone()).await;
+        remove_file_async(Self::claim_marker_for(&item.target_path)).await;
 
         item.downloaded_bytes = live_bytes.load(Ordering::Relaxed);
         if item.total_bytes.is_none() {
@@ -452,19 +473,6 @@ impl DownloadEngine {
         Ok(())
     }
 
-    pub(in crate::core) fn reserved_target_names(&self, except: DownloadId) -> HashSet<String> {
-        self.state
-            .lock()
-            .map(|g| {
-                g.items
-                    .iter()
-                    .filter(|i| i.id != except)
-                    .map(|i| i.target_path.to_string_lossy().to_lowercase())
-                    .collect()
-            })
-            .unwrap_or_default()
-    }
-
     /// Sidecar proving that a 0-byte target is LeanGet's own claim placeholder, not a foreign
     /// file that happened to be empty. Removed after a successful rename.
     pub(in crate::core) fn claim_marker_for(target: &Path) -> PathBuf {
@@ -475,65 +483,11 @@ impl DownloadEngine {
         target.with_file_name(format!("{name}.leanget.claim"))
     }
 
-    /// Atomically claims a free final path by creating an empty placeholder with `create_new`.
-    /// If the planned target already exists (a foreign file appeared), a deduplicated name is
-    /// claimed instead and `item` is updated. The caller renames the `.part` over the placeholder.
-    pub(in crate::core) fn claim_final_target(&self, item: &mut DownloadItem) -> Result<(), TaskAbort> {
-        let mut candidate = item.target_path.clone();
-        for _ in 0..1000 {
-            match OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&candidate)
-            {
-                Ok(_) => {
-                    if candidate != item.target_path {
-                        item.filename = candidate
-                            .file_name()
-                            .map(|n| n.to_string_lossy().into_owned())
-                            .unwrap_or_else(|| item.filename.clone());
-                        item.target_path = candidate;
-                    }
-                    let marker = Self::claim_marker_for(&item.target_path);
-                    if let Err(err) = fs::write(&marker, b"") {
-                        let _ = fs::remove_file(&item.target_path);
-                        return Err(TaskAbort::Failed(format!(
-                            "failed to create finalization marker: {err}"
-                        )));
-                    }
-                    return Ok(());
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    // Only reuse a 0-byte target when our own marker proves it is a crash
-                    // placeholder; a foreign empty file must be deduplicated instead.
-                    if candidate == item.target_path
-                        && Self::claim_marker_for(&candidate).is_file()
-                        && fs::metadata(&candidate).is_ok_and(|m| m.is_file() && m.len() == 0)
-                    {
-                        return Ok(());
-                    }
-                    let name = candidate
-                        .file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| item.filename.clone());
-                    let dir = candidate
-                        .parent()
-                        .map(Path::to_path_buf)
-                        .unwrap_or_default();
-                    let reserved = self.reserved_target_names(item.id);
-                    candidate = deduplicate_path_avoiding(&dir, &name, &reserved);
-                }
-                Err(e) => return Err(TaskAbort::Failed(e.to_string())),
-            }
-        }
-        Err(TaskAbort::Failed(
-            "could not find a free file name for the finished download".to_string(),
-        ))
-    }
-
     pub(in crate::core) fn sync_item_metadata(&self, item: &DownloadItem) {
         if let Ok(mut guard) = self.state.lock()
-            && let Some(entry) = guard.items.iter_mut().find(|i| i.id == item.id)
+            && let Some(entry) = Arc::make_mut(&mut guard.items)
+                .iter_mut()
+                .find(|i| i.id == item.id)
         {
             entry.filename = item.filename.clone();
             entry.target_path = item.target_path.clone();
@@ -548,6 +502,78 @@ impl DownloadEngine {
         }
         self.publish_snapshot();
     }
+}
+
+/// Blocking half of finalization: atomically claim a free final path by creating an empty
+/// placeholder with `create_new`, write the claim marker, and deduplicate when needed. Runs on
+/// the blocking pool so the 2-worker network runtime keeps servicing other bodies.
+fn claim_final_target_on_disk(
+    state: &Mutex<EngineState>,
+    mut item: DownloadItem,
+) -> Result<DownloadItem, TaskAbort> {
+    let mut candidate = item.target_path.clone();
+    for _ in 0..1000 {
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(_) => {
+                if candidate != item.target_path {
+                    item.filename = candidate
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| item.filename.clone());
+                    item.target_path = candidate;
+                }
+                let marker = DownloadEngine::claim_marker_for(&item.target_path);
+                if let Err(err) = fs::write(&marker, b"") {
+                    let _ = fs::remove_file(&item.target_path);
+                    return Err(TaskAbort::Failed(format!(
+                        "failed to create finalization marker: {err}"
+                    )));
+                }
+                return Ok(item);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                // Only reuse a 0-byte target when our own marker proves it is a crash
+                // placeholder; a foreign empty file must be deduplicated instead.
+                if candidate == item.target_path
+                    && DownloadEngine::claim_marker_for(&candidate).is_file()
+                    && fs::metadata(&candidate).is_ok_and(|m| m.is_file() && m.len() == 0)
+                {
+                    return Ok(item);
+                }
+                let name = candidate
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| item.filename.clone());
+                let dir = candidate
+                    .parent()
+                    .map(Path::to_path_buf)
+                    .unwrap_or_default();
+                let reserved = reserved_target_names_in(state, item.id);
+                candidate = deduplicate_path_avoiding(&dir, &name, &reserved);
+            }
+            Err(e) => return Err(TaskAbort::Failed(e.to_string())),
+        }
+    }
+    Err(TaskAbort::Failed(
+        "could not find a free file name for the finished download".to_string(),
+    ))
+}
+
+fn reserved_target_names_in(state: &Mutex<EngineState>, except: DownloadId) -> HashSet<String> {
+    state
+        .lock()
+        .map(|g| {
+            g.items
+                .iter()
+                .filter(|i| i.id != except)
+                .map(|i| i.target_path.to_string_lossy().to_lowercase())
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 #[cfg(test)]

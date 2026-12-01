@@ -1,4 +1,6 @@
+use std::collections::VecDeque;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
@@ -130,13 +132,21 @@ pub struct AddDownloadRequest {
 
 #[derive(Debug, Clone, Default)]
 pub struct EngineSnapshot {
-    pub items: Vec<DownloadItem>,
+    /// Download rows shared copy-on-write with the engine. Cloning a snapshot is O(1): the UI,
+    /// the tray monitor and `build_snapshot` all clone this `Arc` instead of the whole list.
+    /// Newest rows sit at the front; `VecDeque` keeps insertion at index 0 O(1).
+    pub items: Arc<VecDeque<DownloadItem>>,
     pub total_speed_bps: u64,
     pub active_count: usize,
     pub aggregate_progress: Option<f32>,
     pub speed_limit_bps: u64,
     pub all_paused: bool,
     pub has_error: bool,
+    /// True when at least one row is `Completed` (cheap summary for the toolbar actions).
+    pub has_completed: bool,
+    /// Monotonic counter bumped only when rows are inserted or removed, so consumers can skip
+    /// rebuilding id sets while the membership is unchanged.
+    pub ids_revision: u64,
     pub stats: PersistedStats,
 }
 

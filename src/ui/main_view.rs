@@ -240,6 +240,10 @@ pub struct MainView {
     show_speed_menu: bool,
     status_error: Option<String>,
     taskbar: Option<TaskbarProgress>,
+    /// A new row arrived since the last frame; the next render flashes the taskbar icon.
+    pending_taskbar_flash: bool,
+    /// `EngineSnapshot::ids_revision` of the last `prune_removed_rows` pass.
+    pruned_ids_revision: u64,
     /// Tokens used for the previous frame; child inputs are re-themed when they change.
     last_theme: ThemeTokens,
     /// Backdrop material and dark-frame flag last pushed to DWM for this window.
@@ -399,7 +403,10 @@ impl MainView {
                         this.push_speed_sample(shown);
                     }
                     let mut newly_completed = false;
-                    for item in &next_snap.items {
+                    for item in next_snap.items.iter() {
+                        if this.seen_ids.insert(item.id) {
+                            this.pending_taskbar_flash = true;
+                        }
                         if matches!(item.status, DownloadStatus::Completed)
                             && this.seen_completed.insert(item.id)
                         {
@@ -430,7 +437,10 @@ impl MainView {
                             Some((countdown.action, countdown.remaining_secs()));
                     }
                     this.snapshot = next_snap;
-                    this.prune_removed_rows();
+                    if this.snapshot.ids_revision != this.pruned_ids_revision {
+                        this.prune_removed_rows();
+                        this.pruned_ids_revision = this.snapshot.ids_revision;
+                    }
                     cx.notify();
                 });
                 if updated.is_err() {
@@ -504,6 +514,7 @@ impl MainView {
             .filter(|i| matches!(i.status, DownloadStatus::Completed))
             .map(|i| i.id)
             .collect();
+        let pruned_ids_revision = snapshot.ids_revision;
 
         let mut this = Self {
             shared,
@@ -518,6 +529,8 @@ impl MainView {
             show_speed_menu: false,
             status_error: None,
             taskbar,
+            pending_taskbar_flash: false,
+            pruned_ids_revision,
             last_theme: theme,
             applied_frame: None,
             density: crate::config::Density::default(),
@@ -727,13 +740,7 @@ impl MainView {
             return;
         };
 
-        let mut added_new = false;
-        for item in &self.snapshot.items {
-            if self.seen_ids.insert(item.id) {
-                added_new = true;
-            }
-        }
-        if added_new {
+        if std::mem::take(&mut self.pending_taskbar_flash) {
             flash_taskbar_icon(hwnd);
         }
 
@@ -1665,33 +1672,37 @@ impl Render for MainView {
                 .collect();
 
         let search_query = self.search_input.read(cx).text().trim().to_ascii_lowercase();
-        let has_failed = self
+        let has_failed = self.snapshot.has_error;
+        // Collect matching row indices instead of cloning every item: the row data stays behind
+        // the snapshot `Arc` and only the visible rows are cloned in the list processor below.
+        let list_indices: Vec<usize> = self
             .snapshot
             .items
             .iter()
-            .any(|i| matches!(i.status, DownloadStatus::Failed { .. }));
-        let list_items: Vec<DownloadItem> = self
-            .snapshot
-            .items
-            .iter()
-            .filter(|item| {
+            .enumerate()
+            .filter(|(_, item)| {
                 self.status_filter.matches(&item.status)
                     && (search_query.is_empty()
-                        || item.filename.to_ascii_lowercase().contains(&search_query))
+                        || crate::ui::contains_ascii_case_insensitive(&item.filename, &search_query))
             })
-            .cloned()
+            .map(|(ix, _)| ix)
             .collect();
-        let has_rows = !list_items.is_empty();
+        let has_rows = !list_indices.is_empty();
+        // Reuse the theme and config already resolved for this frame instead of rebuilding them
+        // inside the list processor on every paint.
+        let row_theme = theme;
+        let row_cfg = cfg.clone();
         let download_list = uniform_list(
             "download-rows",
-            list_items.len(),
+            list_indices.len(),
             cx.processor(
                 move |this, range: std::ops::Range<usize>, window, cx| {
-                    let this_cfg = this.shared.config_snapshot();
-                    let row_theme = ThemeTokens::from_config(&this_cfg);
                     range
                         .filter_map(|ix| {
-                            let item = list_items.get(ix)?;
+                            let row_ix = *list_indices.get(ix)?;
+                            // Only the visible rows are cloned (bounded by the viewport); the
+                            // full list stays shared behind the snapshot `Arc`.
+                            let item = this.snapshot.items.get(row_ix)?.clone();
                             let hash_state = this.hash_states.get(&item.id).cloned();
                             let delete_armed = this
                                 .armed_delete
@@ -1700,10 +1711,10 @@ impl Render for MainView {
                                 div()
                                     .w_full()
                                     .child(this.render_download_row(
-                                        item,
+                                        &item,
                                         RowView {
                                             shown_speed_bps: this.speed_display.row(item.id),
-                                            show_segments: this_cfg.show_segment_progress,
+                                            show_segments: row_cfg.show_segment_progress,
                                             hash_state: hash_state.as_ref(),
                                             delete_armed,
                                         },
@@ -1755,7 +1766,7 @@ impl Render for MainView {
             .collect();
 
         let focus_active = self.snapshot.speed_limit_bps == FOCUS_MODE_BPS;
-        let has_completed = self.snapshot.items.iter().any(|i| i.status.is_terminal());
+        let has_completed = self.snapshot.has_completed;
         let speed_label = if self.snapshot.speed_limit_bps == 0 {
             "Unlimited".to_string()
         } else if focus_active {

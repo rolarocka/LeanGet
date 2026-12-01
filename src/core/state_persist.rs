@@ -149,7 +149,7 @@ fn persist_snapshot(
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         PersistedState {
-            items: guard.items.clone(),
+            items: guard.items.iter().cloned().collect(),
             stats: guard.stats,
         }
     };
