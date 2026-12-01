@@ -6,13 +6,14 @@ checked for personal data, what went wrong before, and what is still open. Read 
 current: when you change a process or learn a trap, update it in the same commit.
 
 _Last updated: 2026-12-01 (Velopack installer packaging, diagnostics log, composition fallback,
-Ko-fi support link, installer copied to Downloads, host update to 0.1.4)._
+Ko-fi support link hidden behind `KOFI_ENABLED`, installer copied to Downloads, host update to
+0.1.4)._
 
 ## 1. Status snapshot
 
 | Item | State |
 |---|---|
-| Version | Working tree at `0.1.4` (`Cargo.toml`, extension `manifest.json`, `packaging/leanget.iss`); that build exists only locally (2026-12-01: local update-hook check plus the Ko-fi link on the About page) and is **not published**. Last published: `0.1.3`, tag `v0.1.3`, GitHub Release (marked Latest) on 2026-11-29; asset digests match `SHA256SUMS.txt` (ZIP `bdbbe28b…d142`, exe `b80bdfe1…fac0`). `v0.1.0` to `v0.1.2` stay published as earlier releases (they need the VC++ runtime, see section 10). |
+| Version | Working tree at `0.1.4` (`Cargo.toml`, extension `manifest.json`, `packaging/leanget.iss`); that build exists only locally (2026-12-01: local update-hook check; the Ko-fi link stays hidden behind `KOFI_ENABLED = false`) and is **not published**. The local 0.1.4 Setup still contains the old visible Ko-fi link and must be rebuilt. Last published: `0.1.3`, tag `v0.1.3`, GitHub Release (marked Latest) on 2026-11-29; asset digests match `SHA256SUMS.txt` (ZIP `bdbbe28b…d142`, exe `b80bdfe1…fac0`). `v0.1.0` to `v0.1.2` stay published as earlier releases (they need the VC++ runtime, see section 10). |
 | Repository | GitHub `rolarocka/LeanGet`, **private**. The owner decided (2026-11-28) to keep it private until the Actions quota returns at the start of the next month and will say when to make it public. |
 | GitHub Actions | **Blocked**: the account's Actions quota/billing is exhausted until the next billing month. Every pushed tag starts a run that fails immediately with a billing message. Releases are therefore built locally (section 4). |
 | Release assets | `LeanGet-v<version>-win64-portable.zip`, `leanget-v<version>-win64.exe`, `LeanGet.App-win-Setup.exe`, `LeanGet.App-<version>-full.nupkg` (plus delta when present), `releases.win.json`, `assets.win.json`, `RELEASES`, `SHA256SUMS.txt`, built by `packaging/release-local.ps1` |
@@ -91,6 +92,12 @@ repo-wide formatting cleanup lands; do not mix that mechanical cleanup into func
 If `leanget.exe` is running (tray), `cargo build --release` fails with `os error 5`: close it first.
 
 ## 4. Release process (local, while Actions is unavailable)
+
+> **Ko-fi link stays off for this release.** `KOFI_ENABLED` in
+> `src/ui/settings_view/cards/updates.rs` is `false`, so the About card shows no support note and no
+> chip. Leave it off until the owner confirms the licensing update. The existing local 0.1.4 Setup
+> was built while the link was still visible, so it must be rebuilt before it is shipped or
+> installed; a rebuild with `KOFI_ENABLED = false` removes the link.
 
 1. Bump `version` in `Cargo.toml`, add a section to `CHANGELOG.md`, commit, push `main`.
 2. Build and package:
@@ -279,7 +286,8 @@ attempt's error is kept in the log only (`a_successful_window_retry_is_not_repor
   static build passes `--smoke-exit-ms 1200` with exit 0; the DLL planting check (fake `dwmapi.dll`
   and `dxgi.dll` next to the static build) still exits 0.
 - Latest session handoff: [HANDOFF-2026-12-01.md](../HANDOFF-2026-12-01.md) (0.1.4 package, Ko-fi
-  link, installer to Downloads, R5 P3 follow-up, open sandbox checks); the earlier ones are in
+  link hidden behind `KOFI_ENABLED`, installer to Downloads, R5 P3 follow-up, open sandbox checks);
+  the earlier ones are in
   [archive/2026-11/](archive/2026-11/) (`HANDOFF-2026-11-30.md` release/hook state,
   `HANDOFF-2026-11-28*` R2-R4 audit state). The 2026-11-30 audit fixes are in section 14 and the
   2026-12-01 R5 fixes in section 15.

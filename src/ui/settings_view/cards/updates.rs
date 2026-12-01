@@ -5,6 +5,9 @@ use crate::ui::theme::metrics;
 /// Optional donation link. LeanGet only hands the URL to the default browser; the app itself
 /// sends nothing (see `PRIVACY.md`).
 const KOFI_URL: &str = "https://ko-fi.com/rraivibe";
+/// Master switch for the About-card support note and Ko-fi chip. Disabled for the current
+/// release; flip to `true` to restore the visible link.
+const KOFI_ENABLED: bool = false;
 /// Shown above the Ko-fi chip. Honest and optional: donating changes nothing about the app.
 const SUPPORT_NOTE: &str =
     "LeanGet is free, has no ads and no telemetry. If it saves you time, you can support development on Ko-fi.";
@@ -124,27 +127,29 @@ impl SettingsView {
                                 },
                             )),
                     )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .text_size(metrics::TEXT_CAPTION)
-                                    .text_color(theme.text_muted)
-                                    .child(SUPPORT_NOTE),
-                            )
-                            .child(self.focusable_chip(
-                                "about-kofi",
-                                action_chip(theme, "about-kofi", "Support on Ko-fi", false),
-                                false,
-                                theme,
-                                window,
-                                cx,
-                                |_, _, _| shell::open_url(KOFI_URL.to_string()),
-                            )),
-                    )
+                    .when(KOFI_ENABLED, |el| {
+                        el.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_size(metrics::TEXT_CAPTION)
+                                        .text_color(theme.text_muted)
+                                        .child(SUPPORT_NOTE),
+                                )
+                                .child(self.focusable_chip(
+                                    "about-kofi",
+                                    action_chip(theme, "about-kofi", "Support on Ko-fi", false),
+                                    false,
+                                    theme,
+                                    window,
+                                    cx,
+                                    |_, _, _| shell::open_url(KOFI_URL.to_string()),
+                                )),
+                        )
+                    })
                     .child(
                         div()
                             .flex()

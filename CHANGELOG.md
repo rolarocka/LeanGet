@@ -4,10 +4,12 @@ All notable changes to **LeanGet** are documented in this file.
 
 ## [Unreleased]
 
+### Prepared (not user-visible)
+- **Ko-fi support link (`src/ui/settings_view/cards/updates.rs`):** the optional *Support on Ko-fi* chip and its note are implemented behind `KOFI_ENABLED` and stay hidden (`KOFI_ENABLED = false`) for the current release. Flipping the constant to `true` restores them; the app sends nothing and the link opens `https://ko-fi.com/rraivibe` in the default browser.
+
 ## [0.1.4] - 2026-12-01
 
 ### Added
-- **Support link on the About page (`src/ui/settings_view/cards/updates.rs`):** an optional *Support on Ko-fi* chip opens `https://ko-fi.com/rraivibe` in the default browser. The app itself sends nothing, and the note above the chip says so.
 - **Velopack installer and update feed (`src/io/velopack_hooks.rs`, `packaging/release-local.ps1`, `.github/workflows/release.yml`):** `leanget.exe` runs Velopack's `--veloapp-*` startup hooks before the IPC claim, registers the browser bridge against `%LOCALAPPDATA%\LeanGet.App\current\leanget-host.exe` after install and update, and removes the bridge keys, manifest and Run entry before uninstall. Each hook writes a `velopack:` line to `leanget.log`, so a real update can be verified from the log. Releases now also ship `LeanGet.App-win-Setup.exe`, the full `.nupkg`, `releases.win.json`, `assets.win.json` and `RELEASES`; `vpk` is pinned to 1.2.161. Updates are applied only after the user confirms.
 - **Diagnostics log (`src/io/diag.rs`):** every start, window mode change, exit and panic (thread, file:line, message) is appended to `%APPDATA%\LeanGet\leanget.log` (Portable Mode: `<exe>\data\`), rotated at 256 KiB, and never uploaded. A panic before the first window or a failed `open_window` also shows a message box, because the release build has no console.
 
