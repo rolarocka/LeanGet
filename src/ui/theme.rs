@@ -2,9 +2,6 @@ use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use gpui::{Hsla, rgb};
-use windows::Win32::Foundation::ERROR_SUCCESS;
-use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
-use windows::core::w;
 
 use crate::config::{AccentColor, Config, ContrastMode, MiniBackdrop, ThemeMode, parse_hex_rgb};
 use crate::ui::TtlCache;
@@ -395,34 +392,10 @@ pub fn detect_system_dark_mode() -> bool {
     let mut cache = SYSTEM_DARK_MODE_CACHE
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
-    cache.get_or_refresh(Instant::now(), read_system_dark_mode)
-}
-
-/// Reads Windows `AppsUseLightTheme` from `HKCU` and returns `true` when Dark Mode is active.
-// NOTE: this unsafe registry read predates the `src/io/` containment rule (AGENTS.md section 6);
-// moving it requires editing `src/io/*`, which is outside the UI owner's scope.
-fn read_system_dark_mode() -> bool {
-    let mut value: u32 = 0;
-    let mut size_bytes: u32 = std::mem::size_of::<u32>() as u32;
-
-    // SAFETY: `value` and `size_bytes` are valid stack locals sized for `REG_DWORD`.
-    let status = unsafe {
-        RegGetValueW(
-            HKEY_CURRENT_USER,
-            w!(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"),
-            w!("AppsUseLightTheme"),
-            RRF_RT_REG_DWORD,
-            None,
-            Some((&mut value as *mut u32).cast()),
-            Some(&mut size_bytes),
-        )
-    };
-
-    if status == ERROR_SUCCESS {
-        value == 0
-    } else {
-        true
-    }
+    cache.get_or_refresh(
+        Instant::now(),
+        crate::io::win32_window::read_system_dark_mode,
+    )
 }
 
 #[cfg(test)]

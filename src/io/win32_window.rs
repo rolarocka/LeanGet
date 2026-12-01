@@ -319,6 +319,35 @@ pub fn read_windows_accent_rgb() -> Option<u32> {
     (status == ERROR_SUCCESS).then(|| dwm_accent_abgr_to_rgb(value))
 }
 
+/// Reads Windows `AppsUseLightTheme` from `HKCU` and returns `true` when Dark Mode is active.
+/// `true` is also returned when the value cannot be read, matching the previous UI default.
+pub fn read_system_dark_mode() -> bool {
+    use windows::Win32::Foundation::ERROR_SUCCESS;
+    use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
+    use windows::core::w;
+
+    let mut value: u32 = 0;
+    let mut size_bytes: u32 = size_of::<u32>() as u32;
+    // SAFETY: `value` and `size_bytes` are valid stack locals sized for `REG_DWORD`.
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"),
+            w!("AppsUseLightTheme"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some((&mut value as *mut u32).cast()),
+            Some(&mut size_bytes),
+        )
+    };
+
+    if status == ERROR_SUCCESS {
+        value == 0
+    } else {
+        true
+    }
+}
+
 /// Returns current local wall-clock hour (`0..=23`) using Windows `GetLocalTime`.
 pub fn current_local_hour() -> u8 {
     // SAFETY: `GetLocalTime` returns a populated `SYSTEMTIME` value.

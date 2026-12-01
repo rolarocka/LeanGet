@@ -4,9 +4,9 @@ use std::path::Path;
 use std::time::Duration;
 
 use reqwest::header::{
-    ACCEPT_ENCODING, ACCEPT_RANGES, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE,
-    CONTENT_TYPE, COOKIE, DATE, ETAG, LAST_MODIFIED, LOCATION, RANGE, REFERER, RETRY_AFTER,
-    USER_AGENT,
+    ACCEPT_ENCODING, ACCEPT_RANGES, AUTHORIZATION, CONTENT_DISPOSITION, CONTENT_LENGTH,
+    CONTENT_RANGE, CONTENT_TYPE, COOKIE, DATE, ETAG, LAST_MODIFIED, LOCATION, RANGE, REFERER,
+    RETRY_AFTER, USER_AGENT,
 };
 use reqwest::{Client, Proxy, Response, StatusCode};
 use tokio::sync::watch;
@@ -70,8 +70,9 @@ fn build_http_client_with_redirects(
 }
 
 /// Manually follows redirects for a client built with [`build_redirectless_http_client`].
-/// `Referer` and `Cookie` are dropped as soon as a hop changes origin, so a full same-origin
-/// referrer cannot follow a cross-origin redirect of the already-resolved download URL.
+/// `Referer`, `Cookie` and `Authorization` are dropped as soon as a hop changes origin, so a full
+/// same-origin referrer or credentials cannot follow a cross-origin redirect of the already-resolved
+/// download URL.
 pub(in crate::core) async fn send_with_origin_guarded_redirects(
     client: &Client,
     request: reqwest::RequestBuilder,
@@ -105,6 +106,7 @@ pub(in crate::core) async fn send_with_origin_guarded_redirects(
         if next_url.origin() != url.origin() {
             headers.remove(REFERER);
             headers.remove(COOKIE);
+            headers.remove(AUTHORIZATION);
         }
         // RFC 9110: 301/302 only rewrite POST to GET; 303 rewrites anything but HEAD. A HEAD
         // must never turn into a GET, or probing a redirect would start a full body transfer.
@@ -1444,6 +1446,48 @@ mod tests {
             log[0].method.eq_ignore_ascii_case("HEAD"),
             "a 302 must not turn HEAD into GET: {}",
             log[0].method
+        );
+
+        source_server.abort();
+        target_server.abort();
+    }
+
+    // S-02: a cross-origin redirect must not forward an `Authorization` header either.
+    #[tokio::test]
+    async fn cross_origin_redirect_strips_authorization() {
+        let (target_url, target_log, target_server) =
+            spawn_script_server(Arc::new(|_req: &ParsedReq| {
+                vec![Step::Write(head_ok(10, ""))]
+            }))
+            .await;
+
+        let location = target_url.clone();
+        let (source_url, _source_log, source_server) =
+            spawn_script_server(Arc::new(move |_req: &ParsedReq| {
+                vec![Step::Write(
+                    format!(
+                        "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    )
+                    .into_bytes(),
+                )]
+            }))
+            .await;
+
+        let client = build_redirectless_http_client(None).expect("client");
+        let request = client
+            .get(&source_url)
+            .header(AUTHORIZATION, "Bearer SECRET");
+        let response = send_with_origin_guarded_redirects(&client, request)
+            .await
+            .expect("follow redirect");
+        assert_eq!(response.url().as_str(), target_url);
+
+        let log = target_log.lock().expect("target log");
+        assert_eq!(log.len(), 1, "exactly one redirected request");
+        assert_eq!(
+            log[0].header("authorization"),
+            None,
+            "authorization leaked to the cross-origin redirect target"
         );
 
         source_server.abort();

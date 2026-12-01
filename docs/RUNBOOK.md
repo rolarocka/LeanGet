@@ -338,10 +338,10 @@ Set-Content dwmapi.dll 'not a dll'
   `:Zone.Identifier` alternate data stream. On FAT/exFAT, some SMB shares, or when the stream
   write is denied, it silently does nothing and the download/extraction still succeeds. Treat
   SmartScreen / Protected View propagation as defense-in-depth, not a guarantee.
-- **Open after R4 (not fixed):** `Authorization` is not stripped on a cross-origin redirect of an
-  already resolved URL, and 307/308 request-body forwarding is not implemented (LeanGet only
-  issues GET/HEAD, which carry no body). The Windows runtime gate (test execution, live
-  UI/IPC/browser, release smoke) was not run in the R4 environment.
+- **Open after R4 (not fixed):** 307/308 request-body forwarding is not implemented (LeanGet only
+  issues GET/HEAD, which carry no body). `Authorization` stripping on cross-origin redirects was
+  closed in R5 (section 15). The Windows runtime gate (test execution, live UI/IPC/browser,
+  release smoke) was not run in the R4 environment.
 
 ## 13. R2-R4 audit handoff (2026-11-28)
 
@@ -381,8 +381,8 @@ Still outstanding on Windows: live UI, IPC and browser-bridge pass.
 
 Open gaps (not fixed in R2-R4):
 
-- `Authorization` is not stripped on a cross-origin redirect of an already resolved URL, and
-  307/308 request-body forwarding semantics are unimplemented (GET/HEAD only today).
+- 307/308 request-body forwarding semantics are unimplemented (GET/HEAD only today).
+  (`Authorization` stripping on cross-origin redirects was closed in R5, section 15.)
 - Blocking file I/O runs on the 2-worker network runtime.
 - The persister can hang on exit when an `fsync` is wedged.
 - Remote-ZIP has an `exists()` -> rename TOCTOU window.
@@ -422,3 +422,44 @@ Gates on 2026-11-30 (Windows, native `x86_64-pc-windows-msvc`):
 
 Open gaps are unchanged from section 13; the live UI, IPC and browser-bridge pass is still
 outstanding.
+
+## 15. R5 review/security audit follow-up (2026-12-01)
+
+Six safe P3 measures from the R5 review landed; the remaining items stay open on purpose.
+
+Implemented:
+
+- **R-01 (unsafe containment):** `read_system_dark_mode` moved from `src/ui/theme.rs` into
+  `src/io/win32_window.rs` (next to `read_windows_accent_rgb`), so the HKCU registry read no longer
+  lives in the UI layer. Signature and behavior are unchanged (`true` = Dark Mode, also `true` on
+  read error); `theme.rs` now only calls the `src/io/` function.
+- **R-04 (poison recovery):** `run_download_task` no longer returns early when `self.state` is
+  poisoned; it clears the poison flag (`Mutex::clear_poison`) and recovers the guard with
+  `PoisonError::into_inner`, so subsequent state locks, state persistence, snapshot publishing and
+  queue scheduling work again.
+- **R-05 (documented exception):** `AGENTS.md` §6 records `src/bin/leanget_host.rs` as a narrowly
+  scoped exception to the `src/io/` `unsafe` rule (standalone Native Messaging host without
+  `gpui`/engine linkage), requiring `// SAFETY:` comments like `src/io/` code.
+- **S-01 (accepted risk):** `state.toml` persists `url` and `referrer`, and `.leanget.meta`
+  persists the `url` only (`PartMeta` has no referrer field); cookies stay excluded from both. A URL
+  may contain a signed-URL token; a local same-user process or a sync/backup copy can read it.
+  Decision: `accepted-risk` for a single-user desktop app. Optional future hardening:
+  DPAPI-encrypt the sensitive fields (small effort, needs a state/meta migration and a real Windows
+  runtime pass to verify).
+- **S-02 (redirect hardening):** the manual redirect follower in `src/core/http.rs` now strips
+  `Authorization` in addition to `Referer` and `Cookie` on a cross-origin hop; same-origin
+  behavior is unchanged. Covered by `cross_origin_redirect_strips_authorization`.
+- **S-04 (bounded IPC workers):** `src/io/ipc.rs` caps concurrently active connection workers at
+  `MAX_ACTIVE_WORKERS` (8) with an RAII permit; beyond the cap a new connection is closed and
+  logged instead of blocking the accept loop. Re-arming and shutdown behavior are unchanged.
+  Covered by `worker_budget_bounds_active_workers_and_releases_on_drop`.
+
+Intentionally open:
+
+- **R-02 (Stats card 1 behind):** existing documented behavior; the R4 Windows test depends on it;
+  no change in this run.
+- **R-03 (blocking `fs` calls on the 2-worker runtime):** structural refactor that cannot be
+  sufficiently verified without a Windows runtime; remains open.
+- **S-03 (extraction TOCTOU):** already `accepted-risk` (requires local same-user access); the
+  `create_new` refactor is a separate change; remains open.
+- **A-01..A-04:** product/architecture decisions with no implementation in this run.

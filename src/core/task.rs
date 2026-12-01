@@ -41,8 +41,15 @@ impl DownloadEngine {
         let finished_ok = outcome.is_ok();
         let delete_target;
         let should_persist = {
-            let Ok(mut guard) = self.state.lock() else {
-                return;
+            let mut guard = match self.state.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => {
+                    // Clear the poison flag only when the lock was actually poisoned, so
+                    // later `publish_snapshot()`/`schedule_queue()` state locks proceed
+                    // instead of returning early.
+                    self.state.clear_poison();
+                    poisoned.into_inner()
+                }
             };
             let removed_ctrl = guard.active.remove(&item.id);
             let resume_after_stop = removed_ctrl.as_ref().is_some_and(|c| c.resume_after_stop);

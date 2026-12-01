@@ -39,6 +39,10 @@ const MAX_PIPE_REQUEST_BYTES: usize = 256 * 1024;
 
 /// Upper bound on simultaneously connected clients (one pipe instance + one worker thread each).
 const MAX_PIPE_INSTANCES: u32 = 16;
+/// Hard upper bound on concurrently active connection workers. When reached, a newly accepted
+/// connection is closed immediately instead of spawning another thread (never blocks the accept
+/// loop).
+const MAX_ACTIVE_WORKERS: usize = 8;
 /// A client must deliver its request line within this window or the connection is dropped.
 const REQUEST_READ_TIMEOUT: Duration = Duration::from_secs(5);
 /// After answering, wait at most this long for the client to read the reply and close.
@@ -546,6 +550,47 @@ impl Drop for IpcServer {
     }
 }
 
+/// Tracks how many connection workers are currently active. A worker holds a [`WorkerPermit`]
+/// for its whole lifetime; dropping the permit (when the thread exits) releases the slot.
+struct WorkerBudget {
+    active: Mutex<usize>,
+}
+
+impl WorkerBudget {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            active: Mutex::new(0),
+        })
+    }
+
+    /// Reserves a worker slot, or `None` when `MAX_ACTIVE_WORKERS` is already reached.
+    fn try_acquire(self: &Arc<Self>) -> Option<WorkerPermit> {
+        let mut active = self.active.lock().unwrap_or_else(PoisonError::into_inner);
+        if *active >= MAX_ACTIVE_WORKERS {
+            return None;
+        }
+        *active += 1;
+        Some(WorkerPermit {
+            budget: Arc::clone(self),
+        })
+    }
+}
+
+struct WorkerPermit {
+    budget: Arc<WorkerBudget>,
+}
+
+impl Drop for WorkerPermit {
+    fn drop(&mut self) {
+        let mut active = self
+            .budget
+            .active
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *active = active.saturating_sub(1);
+    }
+}
+
 fn accept_loop(
     pipe_name: String,
     first_pipe: OwnedPipeHandle,
@@ -553,6 +598,7 @@ fn accept_loop(
     shutdown: Arc<AtomicBool>,
     security: PipeSecurity,
 ) {
+    let budget = WorkerBudget::new();
     let mut listener = Some(first_pipe);
     let mut backoff = ACCEPT_BACKOFF_MIN;
 
@@ -604,9 +650,19 @@ fn accept_loop(
 
         let worker_dispatch = Arc::clone(&dispatch);
         let worker_shutdown = Arc::clone(&shutdown);
+        // Refuse the connection instead of spawning unbounded worker threads. The permit is moved
+        // into the worker and released on drop, so a slot frees exactly when the thread exits.
+        let Some(permit) = budget.try_acquire() else {
+            log_ipc("too many active IPC workers; closing new connection");
+            disconnect(&pipe);
+            continue;
+        };
         let spawned = thread::Builder::new()
             .name("leanget-ipc-conn".to_string())
-            .spawn(move || serve_connection(pipe, &*worker_dispatch, &worker_shutdown));
+            .spawn(move || {
+                let _permit = permit;
+                serve_connection(pipe, &*worker_dispatch, &worker_shutdown);
+            });
         if let Err(err) = spawned {
             // The closure (and with it the connected pipe handle) is dropped, closing the client.
             log_ipc(&format!("cannot spawn connection worker: {err}"));
@@ -925,6 +981,23 @@ mod tests {
 
     fn ok_handler(_cmd: IpcCommand) -> IpcResponse {
         IpcResponse::ok()
+    }
+
+    #[test]
+    fn worker_budget_bounds_active_workers_and_releases_on_drop() {
+        let budget = WorkerBudget::new();
+        let permits: Vec<WorkerPermit> = (0..MAX_ACTIVE_WORKERS)
+            .map(|_| budget.try_acquire().expect("slot within the bound"))
+            .collect();
+        assert!(
+            budget.try_acquire().is_none(),
+            "the bound must reject an extra worker"
+        );
+        drop(permits);
+        assert!(
+            budget.try_acquire().is_some(),
+            "dropping permits must free slots"
+        );
     }
 
     #[test]
