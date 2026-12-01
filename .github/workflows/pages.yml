@@ -1,0 +1,54 @@
+name: Website
+
+# Publishes site/ to GitHub Pages. One-time setup: Settings -> Pages -> Source: "GitHub Actions".
+# The screenshots and the icon are copied from docs/ and extension/ so they exist only once.
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'site/**'
+      - 'docs/screenshots/**'
+      - 'extension/icons/icon-128.png'
+      - '.github/workflows/pages.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      # TODO before the first run: pin these official actions to full commit SHAs like release.yml
+      # does (the tag in the comment); they were added without network access to resolve them.
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Assemble site
+        run: |
+          mkdir -p _site/assets
+          cp site/index.html _site/
+          cp docs/screenshots/*.png _site/assets/
+          cp extension/icons/icon-128.png _site/assets/
+          touch _site/.nojekyll
+
+      - name: Configure Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload site
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+
+      - name: Deploy
+        id: deployment
+        uses: actions/deploy-pages@v4

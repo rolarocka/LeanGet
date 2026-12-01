@@ -100,17 +100,21 @@ A small Manifest V3 extension for Chrome, Brave and Edge hands downloads to Lean
 ### Install
 Everything is on the [Releases page](https://github.com/rolarocka/LeanGet/releases), with a `SHA256SUMS.txt` to verify each file.
 
-- **Portable ZIP** (`LeanGet-v<version>-win64-portable.zip`): unpack anywhere and run `leanget.exe`. Nothing is installed.
-- **Installer** (`LeanGet.App-win-Setup.exe`, from 0.1.4): installs per user without administrator rights, sets up the browser bridge for you and removes it cleanly on uninstall.
+- **Installer** (`LeanGet.App-win-Setup.exe`, recommended): installs per user without administrator rights, sets up the browser bridge for you, **updates itself** when you ask (small delta downloads) and removes everything cleanly on uninstall.
+- **Portable ZIP** (`LeanGet-v<version>-win64-portable.zip`): unpack anywhere and run `leanget.exe`. Nothing is installed; **Check for updates** links to the newest release.
+
+> **"Windows protected your PC"?** LeanGet is not code-signed (certificates cost money every year, and LeanGet is free). On the first start, Microsoft Defender SmartScreen may show this dialog for a new download. Click **More info → Run anyway**. If you want to be sure the file is the one that was published, compare its SHA-256 with `SHA256SUMS.txt` (`Get-FileHash .\LeanGet.App-win-Setup.exe`), or build LeanGet yourself from this source.
 
 **Portable mode:** put an empty file named `portable.flag` next to `leanget.exe` and everything (config, state, log) lives in `<exe_dir>\data\`.
 
 ### Connect your browser
-1. Launch `leanget.exe` from the portable ZIP (it ships the `extension/` folder and `leanget-host.exe`), open **Settings → Browser** and click **Set up in Chrome** (or **Edge** / **Brave**). LeanGet registers the bridge, copies the extensions page address, shows the `extension/` folder in Explorer and opens a new browser window.
+The installer registers the bridge for you; with the portable ZIP, click **Set up in Chrome** once. Until the extension is listed in the Chrome Web Store and Edge Add-ons, it is loaded as an unpacked extension:
+
+1. Open **Settings → Browser** and click **Set up in Chrome** (or **Edge** / **Brave**). LeanGet registers the bridge, copies the extensions page address, shows the `extension/` folder in Explorer and opens a new browser window.
 2. In that window press `Ctrl+V` and `Enter`, then switch on **Developer mode**. (Browsers do not allow other programs to open their extensions page directly.)
 3. Drag the highlighted `extension/` folder onto the page, or use **Load unpacked**.
 
-The bridge is registered by the **Set up in Chrome** button (or by the installer); a normal launch does not rewrite the registration, so a moved copy cannot repoint it. The extension uses the pinned ID `dkkgnfiiopeaacamdenhhjpgglpgohfc`.
+The bridge is registered by the **Set up in Chrome** button (or by the installer); a normal launch does not rewrite the registration, so a moved copy cannot repoint it. The extension uses the pinned ID `dkkgnfiiopeaacamdenhhjpgglpgohfc`. Its popup shows the connected LeanGet version and tells you when the app is older than the extension.
 
 ### Or just paste a link
 Press `Ctrl+V` anywhere in the window, drop a `.url` file on it, or run `leanget.exe <url>` from a terminal.
@@ -139,15 +143,14 @@ For a complete file and intent map, see [INDEX.md](INDEX.md). Contributors and c
 ```powershell
 cargo clippy --all-targets -- -D warnings   # lint, zero warnings allowed
 cargo test                                  # unit and integration tests
-node extension\batch.test.js               # extension tests (no npm install needed)
-node extension\sender.test.js
+Get-ChildItem extension\*.test.js | % { node $_ }   # extension tests (no npm install needed)
 cargo build --release                       # leanget.exe + leanget-host.exe in target\release
 .\target\release\leanget.exe --smoke-exit-ms 1200   # headless smoke test
 ```
 
 No GitHub Actions? `pwsh -File packaging\release-local.ps1` builds a clean local release (see [docs/RUNBOOK.md](docs/RUNBOOK.md), which also documents the release process and project status).
 
-Packaging lives in [packaging/release-local.ps1](packaging/release-local.ps1) and [.github/workflows/release.yml](.github/workflows/release.yml) (portable ZIP, Velopack installer, binaries and checksums), with an Inno Setup fallback in [packaging/leanget.iss](packaging/leanget.iss).
+Packaging lives in [packaging/release-local.ps1](packaging/release-local.ps1) and [.github/workflows/release.yml](.github/workflows/release.yml) (Velopack installer and update feed with delta packages, portable ZIP and checksums), with an Inno Setup fallback in [packaging/leanget.iss](packaging/leanget.iss).
 
 ## Where your data lives
 

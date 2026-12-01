@@ -4,6 +4,17 @@ All notable changes to **LeanGet** are documented in this file.
 
 ## [Unreleased]
 
+### Added
+- **In-app updates for installed copies (`src/core/app_update.rs`):** Settings → About checks the Velopack feed of the newest GitHub release, downloads the (delta) package with progress and offers **Restart to update**; otherwise the downloaded update installs when LeanGet quits. Requests use LeanGet's own HTTP client (proxy from Settings, bundled TLS roots, timeouts) and only run when you click. The portable ZIP keeps the link to the release page.
+- **Protocol version between extension and app (`src/io/ipc.rs`, `extension/protocol.js`):** messages carry a protocol number and replies the app version. The popup shows *Connected · <version>* and warns when LeanGet is older than the extension; a request from a newer extension is refused with "Update LeanGet" instead of being misread.
+
+### Changed
+- **Store-ready browser bridge (`src/io/native_host_reg.rs`):** the native host manifest allows a list of extension IDs (pinned, Chrome Web Store and Edge Add-ons once listed, and the configured one); the browser offer uses each store's own ID and update URL. Listing guide: `docs/STORE-LISTING.md`.
+- **Releases** no longer include the standalone exe (it could not set up the browser bridge) and build delta update packages from the previous release.
+
+### Fixed
+- **Velopack install/update hook (`src/io/velopack_hooks.rs`):** an update no longer resets a custom extension ID from Settings → Browser to the default; the hook reads it from `config.toml` without changing the file.
+
 ### Documentation
 - **Third-party licenses:** `THIRD_PARTY_LICENSES.txt` regenerated from the current `Cargo.lock` (473 crates in the Windows build, previously 452); it now includes `velopack` and its dependencies. `packaging/gen-third-party-licenses.js` lists crates without a bundled license file with their package authors as copyright holders and appends the MIT license text. `THIRD_PARTY_NOTICES.md` adds `velopack`, the Velopack installer runtime, and corrects the MPL-2.0 note (those crates are not compiled into the Windows binaries).
 - **Privacy policy:** documents the installer (install folder, what uninstall removes), the exact update-check request, and that links in Settings open in the default browser.

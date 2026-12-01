@@ -16,8 +16,9 @@ Ko-fi support link hidden behind `KOFI_ENABLED`, installer copied to Downloads, 
 | Version | Working tree at `0.1.4` (`Cargo.toml`, extension `manifest.json`, `packaging/leanget.iss`); that build exists only locally (2026-12-01: local update-hook check; the Ko-fi link stays hidden behind `KOFI_ENABLED = false`) and is **not published**. The local 0.1.4 Setup still contains the old visible Ko-fi link and must be rebuilt. Last published: `0.1.3`, tag `v0.1.3`, GitHub Release (marked Latest) on 2026-11-29; asset digests match `SHA256SUMS.txt` (ZIP `bdbbe28b…d142`, exe `b80bdfe1…fac0`). `v0.1.0` to `v0.1.2` stay published as earlier releases (they need the VC++ runtime, see section 10). |
 | Repository | GitHub `rolarocka/LeanGet`, **private**. The owner decided (2026-11-28) to keep it private until the Actions quota returns at the start of the next month and will say when to make it public. |
 | GitHub Actions | **Blocked**: the account's Actions quota/billing is exhausted until the next billing month. Every pushed tag starts a run that fails immediately with a billing message. Releases are therefore built locally (section 4). |
-| Release assets | `LeanGet-v<version>-win64-portable.zip`, `leanget-v<version>-win64.exe`, `LeanGet.App-win-Setup.exe`, `LeanGet.App-<version>-full.nupkg` (plus delta when present), `releases.win.json`, `assets.win.json`, `RELEASES`, `SHA256SUMS.txt`, built by `packaging/release-local.ps1` |
-| In-app update check | Calls `api.github.com/repos/rolarocka/LeanGet/releases/latest` without auth, so it returns 404 until the repository is public. Not a bug. |
+| Release assets | `LeanGet.App-win-Setup.exe`, `LeanGet.App-<version>-full.nupkg` (plus `-delta.nupkg` when the previous Velopack release could be downloaded), `releases.win.json`, `assets.win.json`, `RELEASES`, `LeanGet-v<version>-win64-portable.zip`, `SHA256SUMS.txt`, built by `packaging/release-local.ps1`. The standalone exe is no longer published (decided 2026-12-01). |
+| In-app update | Installed copies: Velopack via `github.com/rolarocka/LeanGet/releases/latest/download/releases.win.json` (`src/core/app_update.rs`); portable/dev: `api.github.com/.../releases/latest`. Both fail (404) until the repository is public. Not a bug. **Every release must carry the Velopack feed files**, or installed copies stop seeing updates. |
+| Code signing | **Decided 2026-12-01: no signing.** The README explains the SmartScreen dialog and the `SHA256SUMS.txt` check. A later Microsoft Store listing would be signed by the Store. |
 
 ## 2. Rules for agents working on this repo
 
@@ -203,8 +204,9 @@ link is enabled, but it is a second handle next to `rolarocka`; the owner decide
 Verified on current Chrome and Edge: **a `chrome://` or `edge://` URL on the command line is
 ignored** (new-tab page opens, also in a clean profile, with `--new-window`, `--app=` and `--`
 variants), and the default-browser shell verb only accepts http(s). Hence the paste step.
-`STORE_PUBLISHED` in `native_host_reg.rs` is `false`; the registry-offer branch is dead until the
-extension is on the Web Store. The extension folder is searched next to the exe and in two parent
+`CHROME_STORE_EXTENSION_ID` / `EDGE_STORE_EXTENSION_ID` in `native_host_reg.rs` are `None`; the
+registry-offer branch stays off until the listings are live ([STORE-LISTING.md](STORE-LISTING.md)
+says how to switch over). The extension folder is searched next to the exe and in two parent
 folders (repository checkout layout); it is absent in the standalone exe.
 
 ## 8. UI verification and screenshots
@@ -520,3 +522,34 @@ UNVERIFIED: running the built `.exe` tests (`cargo test`) needs Windows; a Windo
 real throughput/CPU/memory measurements were not taken. Deliberately dropped: a
 `content_revision`-memoized `uniform_list` (Arc-pointer keying has an ABA/staleness hazard) and an
 `EngineState::items_mut()` helper (borrow conflict with `state.active`/`state.stats`).
+
+## 17. Store-ready bridge, protocol version, in-app updates (2026-12-01)
+
+Plan agreed with the owner on 2026-12-01 (no code signing; everything else from the installer
+review). Landed on the session branch, **not released, not run on Windows**:
+
+| Area | Change |
+|---|---|
+| Native host manifest | `allowed_origins` is a list: pinned ID, Chrome Web Store / Edge Add-ons IDs once set, and the configured ID (`allowed_extension_ids`). `offer_extension(browser)` uses the per-browser store ID and update URL. |
+| Velopack hook | After install/update the bridge keeps the configured extension ID (`config::peek_extension_id`, read-only, never backs up or rewrites `config.toml`); before, every update reset it to the pinned ID. |
+| Protocol | Requests carry `"v"`, replies carry `"protocol"` and `"app_version"` (`IPC_PROTOCOL_VERSION` = `PROTOCOL_VERSION` in `extension/protocol.js`). A newer request is refused with "Update LeanGet"; the popup shows the app version or a warning. |
+| In-app updates | `src/core/app_update.rs`: own `UpdateSource` on the engine's `reqwest` client (proxy, `rustls`, timeouts, file-name check), feed from `releases/latest/download/` (no API rate limit). About card: Check → Download (progress) → Restart to update; otherwise the package installs silently when LeanGet quits (`apply_pending_on_exit` at the end of `main`). Requires `velopack` feature `public-utils` (no new dependency). |
+| Release | No standalone exe; `vpk download github` before `vpk pack` for delta packages; only new files plus the rewritten feed become assets; all `extension/*.test.js` run. |
+| Docs | README (SmartScreen note), PRIVACY (update traffic, protocol), [STORE-LISTING.md](STORE-LISTING.md), website in `site/`. |
+
+Gates on 2026-12-01 (Linux container, cross-target `x86_64-pc-windows-gnu`): `cargo clippy
+--all-targets -- -D warnings` PASS, `cargo test --no-run` PASS (4 test binaries), all three
+`node extension/*.test.js` PASS. Running the Rust tests failed only because Wine does not start in
+that container.
+
+UNVERIFIED, to do on Windows before the next release:
+
+1. `cargo test` (new tests: allowed IDs, hook ID fallback, `peek_extension_id`, `decode_request`,
+   reply fields, update URLs, progress).
+2. Windows Sandbox: install 0.1.4 Setup, publish 0.1.5 to a test feed (or a public repo), then
+   About → Check → Download → Restart to update; check `leanget.log` for `velopack: after-update`,
+   the bridge keys, and that the unpacked extension still loads.
+3. Same with "Download", then quit from the tray: the update must apply without a restart.
+4. `vpk download github` flags against the pinned `vpk` 1.2.161 (`vpk download github --help`).
+5. Extension popup against 0.1.3 (no `protocol` field): shows "Connected · update LeanGet".
+

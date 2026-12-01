@@ -155,7 +155,9 @@ survive updates.
    **Done 2026-11-30:** `native_host_reg::unregister_native_host` deletes the keys, the manifest and
    the `Run` value best-effort (first error returned) behind the `RegistrationBackend` seam;
    install/update hooks register `DEFAULT_EXTENSION_ID` against the host beside the running exe.
-5. **Updates in the app:** replace the "Check for updates" link flow with Velopack's update manager
+5. **Done 2026-12-01 (code; Windows run pending, RUNBOOK section 17):** `src/core/app_update.rs`
+   with an own proxy-aware source on `releases/latest/download/`; Check → Download → Restart to
+   update, or apply silently on quit. Original plan: **Updates in the app:** replace the "Check for updates" link flow with Velopack's update manager
    (check → download → "Restart to update"), opt-in as today, proxy-aware if the API allows it. Keep
    `update.rs` semver tests or move them.
 6. **Portable vs installed:** registration is opt-in, so a portable copy no longer overwrites the
@@ -173,9 +175,10 @@ survive updates.
    `releases.win.json`, `assets.win.json` and `RELEASES` to the assets and `SHA256SUMS.txt`.
    `release.yml` mirrors it with pinned .NET 8 and `vpk`. Delta packages need the previous
    release's `.nupkg` in the output folder.
-8. **Release assets and README:** Setup (recommended) → portable ZIP → standalone exe (no browser
-   bridge). Decide whether the standalone exe keeps being published.
-9. **Signing (later, optional):** unsigned Setup and exe trigger SmartScreen "unknown publisher".
+8. **Release assets and README:** Setup (recommended) → portable ZIP. **Decided 2026-12-01:** the
+   standalone exe is no longer published.
+9. **Signing: decided 2026-12-01 — no signing.** The README explains the SmartScreen dialog; a
+   possible Microsoft Store listing later would be signed by the Store. Earlier notes: unsigned Setup and exe trigger SmartScreen "unknown publisher".
    Options: Azure Trusted Signing, an OV certificate, or SignPath for open source once the
    repository is public. `vpk` can call the signing tool.
 10. **Later:** winget manifest; Chrome Web Store / Edge Add-ons listing (then `STORE_PUBLISHED` and the
@@ -215,9 +218,10 @@ Run in Windows Sandbox or a clean VM, never on the owner's machine (RUNBOOK trap
 ## Open questions for the owner
 
 - Remove settings and history on uninstall, or keep them (default: keep)?
-- Keep publishing the standalone exe once the setup exists?
-- Code signing: worth paying for before the repository is public?
-- Auto-update: only notify, or download and install automatically after confirmation?
+- ~~Keep publishing the standalone exe once the setup exists?~~ Decided 2026-12-01: no.
+- ~~Code signing: worth paying for before the repository is public?~~ Decided 2026-12-01: no.
+- ~~Auto-update: only notify, or download and install automatically after confirmation?~~
+  Decided 2026-12-01: check on click, download on click, install on restart or quit.
 - ~~Pack id (install folder `%LocalAppData%\<id>`): `LeanGet.App` or another name (not
   `LeanGet`)?~~ Decided 2026-11-30: `LeanGet.App`.
 - Go-ahead to install the .NET 8 SDK and `vpk` (pinned) and to enable Windows Sandbox (needs admin

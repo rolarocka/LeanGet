@@ -18,7 +18,7 @@ LeanGet is a minimalist, native Windows 11 HTTP/HTTPS download manager built wit
   - Minimal Chromium Native Messaging host (~370 KB with the static C runtime) with `#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]`.
   - Reads 4-byte little-endian length-prefixed JSON from `stdin`, discovers the per-user pipe via `%LOCALAPPDATA%\LeanGet\ipc-pipe`, forwards the message (auto-launching `leanget.exe` if not running), and writes the length-prefixed JSON response to `stdout`.
 - **Browser Extension (`extension/`)**:
-  - MV3 extension (`manifest.json`, `background.js`, `batch.js`, `sender.js`, `content.js`, `popup.html`, `popup.js`) that intercepts downloads above `minSizeMB` (default 1 MB) or via context menu (*"Download with LeanGet"*), supports `Alt+Click` bypass (`content.js`), forwards URLs + cookies/headers to `dev.rolarocka.leanget`, splits oversized Batch Grabber messages under the 256 KiB native cap (`batch.js`, tested by `node extension/batch.test.js`), accepts cookie/batch requests only from its own popup (`sender.js`, tested by `node extension/sender.test.js`), and flashes a cyan `↓` badge.
+  - MV3 extension (`manifest.json`, `background.js`, `batch.js`, `sender.js`, `protocol.js`, `content.js`, `popup.html`, `popup.js`) that intercepts downloads above `minSizeMB` (default 1 MB) or via context menu (*"Download with LeanGet"*), supports `Alt+Click` bypass (`content.js`), forwards URLs + cookies/headers to `dev.rolarocka.leanget`, splits oversized Batch Grabber messages under the 256 KiB native cap (`batch.js`, tested by `node extension/batch.test.js`), accepts cookie/batch requests only from its own popup (`sender.js`, tested by `node extension/sender.test.js`), stamps every message with the protocol version (`protocol.js`, must equal `IPC_PROTOCOL_VERSION` in `src/io/ipc.rs`, tested by `node extension/protocol.test.js`), and flashes a cyan `↓` badge.
 
 ## 3. Module Map
 - `src/main.rs` — Entry point, CLI flags (`--tray`, `--smoke-exit-ms`, `--register-native-host`, URL forwarding), early single-instance IPC claim (`start_early`/`HandlerSlot`), tray/IPC wiring (`AddDownload` / `AddBatch`), `OpenFolder` & schedule tick monitor, `AppMode` UI loop.
@@ -26,17 +26,18 @@ LeanGet is a minimalist, native Windows 11 HTTP/HTTPS download manager built wit
 - `src/core/model.rs` — `DownloadItem` (`expected_sha256`, `sha256_verified`), `DownloadStatus`, `EngineSnapshot`, `PersistedStats`, `AddDownloadRequest`.
 - `src/core/engine.rs` — `DownloadEngine`, queue scheduler (`schedule_queue`, `start_now`, `retry_failed`, `ScheduleConfig`), HTTP probing, dynamic work-stealing, cooperative retries, per-host `429`/`503` cap, strict `If-Range`, runtime HTTP proxy, `.zip`/`.tar.gz`/`.tar` auto-extract + Recycle Bin, auto-SHA-256, duplicate lookup, site rules.
 - `src/core/archive.rs` — Bounded, traversal-safe `.zip`/`.tar.gz`/`.tar` extraction into a unique `<archive> (n)` folder; `ZoneMark` copies Mark of the Web onto every extracted file (also used by `remote_zip.rs`).
-- `src/core/update.rs` — Opt-in manual GitHub Releases update checker & semver comparison.
+- `src/core/update.rs` — Opt-in manual GitHub Releases update checker & semver comparison (portable and dev builds).
+- `src/core/app_update.rs` — In-app updates for installed copies: Velopack `UpdateManager` with a proxy-aware `reqwest` source on `releases/latest/download/`, download with progress, `restart_to_apply`, `apply_pending_on_exit`. Blocking: call from a plain background thread, never a Tokio worker.
 - `src/core/log_redact.rs` — Signed query token & credential redaction for stored/UI failure text and `:Zone.Identifier`.
 - `src/core/filename.rs` — RFC 5987 / `Content-Disposition` / URL filename resolution, path traversal & Windows reserved-name sanitization, file-type subfolder categorization, in-memory & disk deduplication.
 - `src/core/throttle.rs` — Global token-bucket rate limiter (`GlobalThrottle`).
 - `src/core/hash.rs` — Streaming SHA-256 computation and clipboard hash extraction.
 - `src/io/atomic_fs.rs` — Atomic temp-file write + replace (`write_atomic`) and NTFS `:Zone.Identifier` writer.
-- `src/io/ipc.rs` — Named Pipe server & client (`IpcCommand`, `IpcResponse`, `start_early`/`HandlerSlot`, `AddBatch` cap).
+- `src/io/ipc.rs` — Named Pipe server & client (`IpcCommand`, `IpcResponse` with `protocol`/`app_version`, `decode_request` and `IPC_PROTOCOL_VERSION`, `start_early`/`HandlerSlot`, `AddBatch` cap).
 - `src/io/win32_window.rs` — HWND extraction, `DWMWCP_ROUND` + Acrylic/Mica backdrop (`DWMWA_SYSTEMBACKDROP_TYPE`), edge snap, `TaskbarProgress` (`ITaskbarList3`), `flash_taskbar_icon`, `is_window_minimized`, `SleepInhibitor`, local clock & sleep/shutdown hooks.
 - `src/io/win32_tray.rs` — Win32 notification icon, context menu, balloon notifications.
 - `src/io/win32_shell.rs` — `open_file`, `open_url_in_browser`, `open_folder_in_explorer`, `recycle_file` (`SHFileOperationW`), and `SHOpenFolderAndSelectItems` Explorer reveal.
-- `src/io/native_host_reg.rs` — HKCU Native Messaging & Run-key autostart registration.
+- `src/io/native_host_reg.rs` — HKCU Native Messaging & Run-key autostart registration; `allowed_extension_ids` (pinned, store and configured IDs), `CHROME_STORE_EXTENSION_ID` / `EDGE_STORE_EXTENSION_ID` (set once the listings are live).
 - `src/io/velopack_hooks.rs` — Velopack startup hooks (`--veloapp-*`), pack id `LeanGet.App`, bridge registration after install/update and cleanup before uninstall.
 - `src/ui/legal.rs` — Embedded `LICENSE`, `THIRD_PARTY_LICENSES.txt` and `PRIVACY.md`, copyright/no-warranty notice, `open_embedded_text` (Settings → About).
 - `src/ui/` — `mod.rs` (`SharedAppContext`, `TextTooltip`/`text_tooltip`, shortcut parsing, formatters), `theme.rs`, `text_input.rs`, `main_view.rs`, `mini_view.rs` (snap, Dynamic Pill auto-collapse, `.url` dropzone, resize/drag), `settings_view.rs`.
@@ -49,6 +50,7 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 node extension\batch.test.js
 node extension\sender.test.js
+node extension\protocol.test.js
 git grep -nI -E '[[:blank:]]+$'
 cargo build --release
 .\target\release\leanget.exe --smoke-exit-ms 1200
