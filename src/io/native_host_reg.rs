@@ -14,9 +14,14 @@ use crate::io::atomic_fs::{self, FsError};
 pub const NATIVE_HOST_NAME: &str = "dev.rolarocka.leanget";
 /// Derived from the pinned RSA public key in `extension/manifest.json`.
 pub const DEFAULT_EXTENSION_ID: &str = "dkkgnfiiopeaacamdenhhjpgglpgohfc";
-/// Flip to `true` once the extension is published on the Chrome Web Store.
-pub const STORE_PUBLISHED: bool = false;
+/// Chrome Web Store ID of the published extension (also used by Brave). `None` until the listing
+/// is live; set it then, and the browser offer plus the extra allowed origin switch on by themselves.
+pub const CHROME_STORE_EXTENSION_ID: Option<&str> = None;
+/// Microsoft Edge Add-ons ID. Edge Add-ons always assigns its own ID, so it differs from the
+/// Chrome Web Store ID and from `DEFAULT_EXTENSION_ID`. `None` until the listing is live.
+pub const EDGE_STORE_EXTENSION_ID: Option<&str> = None;
 const CHROME_UPDATE_URL: &str = "https://clients2.google.com/service/update2/crx";
+const EDGE_UPDATE_URL: &str = "https://edge.microsoft.com/extensionwebstorebase/v1/crx";
 const RUN_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const RUN_VALUE_NAME: &str = "LeanGet";
 
@@ -89,6 +94,21 @@ impl ChromiumBrowser {
             .map_err(|err| RegError::BrowserLaunch(format!("{}: {err}", self.display_name())))
     }
 
+    /// Store ID of the published extension for this browser, if it is listed in its store.
+    pub fn store_extension_id(self) -> Option<&'static str> {
+        match self {
+            Self::Chrome | Self::Brave => CHROME_STORE_EXTENSION_ID,
+            Self::Edge => EDGE_STORE_EXTENSION_ID,
+        }
+    }
+
+    fn store_update_url(self) -> &'static str {
+        match self {
+            Self::Chrome | Self::Brave => CHROME_UPDATE_URL,
+            Self::Edge => EDGE_UPDATE_URL,
+        }
+    }
+
     pub fn external_extension_subkey(self, extension_id: &str) -> String {
         let base = match self {
             Self::Chrome => r"Software\Google\Chrome\Extensions",
@@ -99,19 +119,38 @@ impl ChromiumBrowser {
     }
 }
 
-/// Registers the external-extension `update_url` in HKCU so the browser prompts to enable it on
-/// next launch. Only active when `STORE_PUBLISHED` is `true`; returns `Ok(false)` otherwise.
-pub fn offer_extension(browser: ChromiumBrowser, extension_id: &str) -> Result<bool, RegError> {
-    let trimmed = extension_id.trim();
-    if !validate_extension_id(trimmed) {
+/// Registers the store extension's external-extension `update_url` in HKCU so the browser prompts
+/// to enable it on next launch. Returns `Ok(false)` while the browser has no store listing
+/// (`ChromiumBrowser::store_extension_id`), so the caller falls back to the manual install.
+pub fn offer_extension(browser: ChromiumBrowser) -> Result<bool, RegError> {
+    let Some(store_id) = browser.store_extension_id() else {
+        return Ok(false);
+    };
+    if !validate_extension_id(store_id) {
         return Err(RegError::InvalidExtensionId);
     }
-    if !STORE_PUBLISHED {
-        return Ok(false);
-    }
-    let subkey = browser.external_extension_subkey(trimmed);
-    write_hkcu_named_sz(&subkey, Some("update_url"), CHROME_UPDATE_URL)?;
+    let subkey = browser.external_extension_subkey(store_id);
+    write_hkcu_named_sz(&subkey, Some("update_url"), browser.store_update_url())?;
     Ok(true)
+}
+
+/// Every extension ID the native host must accept: the pinned unpacked ID, the store IDs that are
+/// live, and the user's configured ID (Settings → Browser) when it is valid. Order is stable and
+/// duplicates are dropped, so the manifest only changes when the set changes.
+pub fn allowed_extension_ids(configured_id: &str) -> Vec<String> {
+    let candidates = [
+        Some(DEFAULT_EXTENSION_ID),
+        CHROME_STORE_EXTENSION_ID,
+        EDGE_STORE_EXTENSION_ID,
+        Some(configured_id.trim()),
+    ];
+    let mut ids: Vec<String> = Vec::with_capacity(candidates.len());
+    for id in candidates.into_iter().flatten() {
+        if validate_extension_id(id) && !ids.iter().any(|known| known == id) {
+            ids.push(id.to_string());
+        }
+    }
+    ids
 }
 
 const BROWSER_KEY_PATHS: [&str; 3] = [
@@ -163,7 +202,7 @@ struct NativeHostManifest<'a> {
     path: String,
     #[serde(rename = "type")]
     host_type: &'a str,
-    allowed_origins: [String; 1],
+    allowed_origins: Vec<String>,
 }
 
 /// Validates a Chromium unpacked/store extension ID (32 characters in `a..=p`).
@@ -176,9 +215,10 @@ pub fn host_manifest_path() -> PathBuf {
     app_data_dir().join("leanget-host.json")
 }
 
+/// Builds the host manifest. `extension_id` is the user's configured ID: it must be valid, and it
+/// is allowed next to the pinned and store IDs (`allowed_extension_ids`).
 pub fn build_manifest_json(extension_id: &str, host_exe_path: &Path) -> Result<Vec<u8>, RegError> {
-    let trimmed = extension_id.trim();
-    if !validate_extension_id(trimmed) {
+    if !validate_extension_id(extension_id) {
         return Err(RegError::InvalidExtensionId);
     }
 
@@ -187,7 +227,10 @@ pub fn build_manifest_json(extension_id: &str, host_exe_path: &Path) -> Result<V
         description: "LeanGet Native Messaging Host",
         path: host_exe_path.to_string_lossy().into_owned(),
         host_type: "stdio",
-        allowed_origins: [format!("chrome-extension://{trimmed}/")],
+        allowed_origins: allowed_extension_ids(extension_id)
+            .into_iter()
+            .map(|id| format!("chrome-extension://{id}/"))
+            .collect(),
     };
     Ok(serde_json::to_vec_pretty(&manifest)?)
 }
@@ -783,12 +826,17 @@ mod tests {
     }
 
     #[test]
-    fn offer_extension_respects_store_gate_and_validates_id() {
-        assert!(offer_extension(ChromiumBrowser::Chrome, "bad").is_err());
-        assert_eq!(
-            offer_extension(ChromiumBrowser::Chrome, DEFAULT_EXTENSION_ID).unwrap(),
-            STORE_PUBLISHED
-        );
+    fn offer_extension_is_off_without_a_store_listing() {
+        for browser in ChromiumBrowser::ALL {
+            if browser.store_extension_id().is_none() {
+                assert!(!offer_extension(browser).expect("no store listing, nothing written"));
+            }
+        }
+        for id in [CHROME_STORE_EXTENSION_ID, EDGE_STORE_EXTENSION_ID].into_iter().flatten() {
+            assert!(validate_extension_id(id), "store ID {id} must be a valid extension ID");
+        }
+        assert_eq!(ChromiumBrowser::Brave.store_update_url(), CHROME_UPDATE_URL);
+        assert_eq!(ChromiumBrowser::Edge.store_update_url(), EDGE_UPDATE_URL);
         assert_eq!(
             ChromiumBrowser::Edge.external_extension_subkey(DEFAULT_EXTENSION_ID),
             format!(r"Software\Microsoft\Edge\Extensions\{DEFAULT_EXTENSION_ID}")
@@ -805,10 +853,32 @@ mod tests {
         let parsed: serde_json::Value = serde_json::from_slice(&json).expect("parse json");
         assert_eq!(parsed["name"], NATIVE_HOST_NAME);
         assert_eq!(parsed["type"], "stdio");
+        let origins: Vec<&str> = parsed["allowed_origins"]
+            .as_array()
+            .expect("origin list")
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .collect();
+        assert_eq!(origins[0], format!("chrome-extension://{DEFAULT_EXTENSION_ID}/"));
+        assert!(origins.contains(&"chrome-extension://abcdefghijklmnopabcdefghijklmnop/"));
+    }
+
+    #[test]
+    fn allowed_ids_keep_the_pinned_id_and_add_a_valid_configured_one_once() {
+        let base = allowed_extension_ids(DEFAULT_EXTENSION_ID);
+        assert_eq!(base[0], DEFAULT_EXTENSION_ID);
         assert_eq!(
-            parsed["allowed_origins"][0],
-            "chrome-extension://abcdefghijklmnopabcdefghijklmnop/"
+            base.iter().filter(|id| id.as_str() == DEFAULT_EXTENSION_ID).count(),
+            1,
+            "the default ID must not be listed twice"
         );
+
+        let custom = allowed_extension_ids(" abcdefghijklmnopabcdefghijklmnop ");
+        assert_eq!(custom.len(), base.len() + 1);
+        assert_eq!(custom.last().map(String::as_str), Some("abcdefghijklmnopabcdefghijklmnop"));
+
+        assert_eq!(allowed_extension_ids("not-an-id"), base, "an invalid ID is ignored");
+        assert!(build_manifest_json("not-an-id", Path::new("x.exe")).is_err());
     }
 
     #[test]

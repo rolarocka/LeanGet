@@ -79,13 +79,10 @@ async function initPopup() {
   });
 
   const ping = await chrome.runtime.sendMessage({ type: "ping" });
-  if (ping && ping.ok === true) {
-    hostStatusEl.textContent = "Connected";
-    hostStatusEl.className = "status ok";
-  } else {
-    hostStatusEl.textContent = "Host offline";
-    hostStatusEl.className = "status err";
-  }
+  const hostState = LeanGetProtocol.describeHost(ping);
+  hostStatusEl.textContent = hostState.text;
+  hostStatusEl.className = hostState.cls;
+  hostStatusEl.title = hostState.title;
 }
 
 const EXT_CATS = {

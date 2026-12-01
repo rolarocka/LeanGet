@@ -22,7 +22,8 @@ impl SettingsView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         self.current_card = "card-updates";
-        let update_result = self.update_result.clone();
+        let update_ui = self.update_ui.clone();
+        let active_downloads = self.shared.engine.snapshot().active_count;
         section_card(theme, "About LeanGet", "card-updates")
             .anchor_scroll(Some(self.card_anchor("card-updates")))
             .child(
@@ -164,69 +165,99 @@ impl SettingsView {
                                 div()
                                     .text_size(px(13.0))
                                     .text_color(theme.text_muted)
-                                    .child("Updates are checked only when you ask."),
+                                    .child(update_hint(&update_ui, active_downloads)),
                             )
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
+                                    .flex_wrap()
                                     .gap_2()
-                                    .when_some(update_result.as_ref(), |el, res| match res {
-                                        Ok(info) if info.is_newer => {
-                                            let rel_url = info.html_url.clone();
-                                            el.child(self.focusable_chip(
-                                                "open-update-url",
-                                                action_chip(
-                                                    theme,
-                                                    "open-update-url",
-                                                    &format!("New: {} (Open)", info.latest_tag),
-                                                    true,
-                                                ),
-                                                true,
-                                                theme,
-                                                window,
-                                                cx,
-                                                move |_, _, _| {
-                                                    shell::open_url(
-                                                        rel_url.clone(),
-                                                    );
-                                                },
-                                            ))
-                                        }
-                                        Ok(info) => el.child(
-                                            div()
-                                                .text_size(px(13.0))
-                                                .text_color(theme.success)
-                                                .child(format!("Up to date ({})", info.latest_tag)),
-                                        ),
-                                        Err(err) => el.child(
-                                            div()
-                                                .text_size(px(13.0))
-                                                .text_color(theme.danger)
-                                                .child(err.clone()),
-                                        ),
+                                    .when_some(update_status(&update_ui, theme), |el, (text, color)| {
+                                        el.child(div().text_size(px(13.0)).text_color(color).child(text))
                                     })
-                                    .child(self.focusable_chip(
-                                        "check-updates",
-                                        action_chip(
-                                            theme,
-                                            "check-updates",
-                                            if self.update_checking {
-                                                "Checking…"
-                                            } else {
-                                                "Check for updates"
-                                            },
-                                            false,
-                                        ),
-                                        false,
-                                        theme,
-                                        window,
-                                        cx,
-                                        |this, _, cx| this.check_updates(cx),
-                                    )),
+                                    .child(self.update_action_chip(&update_ui, theme, window, cx)),
                             ),
                     ),
             )
+    }
+}
+
+/// The one action the update row offers in each state.
+#[derive(Clone)]
+enum UpdateAction {
+    Check,
+    Download,
+    Restart,
+    OpenRelease(String),
+}
+
+impl SettingsView {
+    fn update_action_chip(
+        &mut self,
+        state: &UpdateUi,
+        theme: ThemeTokens,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let (label, primary, action) = match state {
+            UpdateUi::Checking => ("Checking…".to_string(), false, UpdateAction::Check),
+            UpdateUi::Available { version, .. } => {
+                (format!("Download {version}"), true, UpdateAction::Download)
+            }
+            UpdateUi::Downloading { percent, .. } => {
+                (format!("Downloading… {percent}%"), false, UpdateAction::Download)
+            }
+            UpdateUi::Ready { .. } => ("Restart to update".to_string(), true, UpdateAction::Restart),
+            UpdateUi::Restarting => ("Restarting…".to_string(), false, UpdateAction::Restart),
+            UpdateUi::Release(info) => (
+                format!("New: {} (Open)", info.latest_tag),
+                true,
+                UpdateAction::OpenRelease(info.html_url.clone()),
+            ),
+            UpdateUi::Idle | UpdateUi::UpToDate(_) | UpdateUi::Failed(_) => {
+                ("Check for updates".to_string(), false, UpdateAction::Check)
+            }
+        };
+        self.focusable_chip(
+            "update-action",
+            action_chip(theme, "update-action", &label, primary),
+            primary,
+            theme,
+            window,
+            cx,
+            move |this, _, cx| match &action {
+                UpdateAction::Check => this.check_updates(cx),
+                UpdateAction::Download => this.download_update(cx),
+                UpdateAction::Restart => this.restart_to_update(cx),
+                UpdateAction::OpenRelease(url) => shell::open_url(url.clone()),
+            },
+        )
+    }
+}
+
+/// Muted line on the left of the update row.
+fn update_hint(state: &UpdateUi, active_downloads: usize) -> String {
+    match state {
+        UpdateUi::Available { .. } => "A new version is ready to download.".to_string(),
+        UpdateUi::Downloading { version, .. } => format!("Downloading {version}…"),
+        UpdateUi::Ready { version, .. } if active_downloads > 0 => format!(
+            "{version} is ready. Restarting pauses {active_downloads} download(s); they resume afterwards. Otherwise it installs when you quit LeanGet."
+        ),
+        UpdateUi::Ready { version, .. } => {
+            format!("{version} is ready. It installs on restart, or when you quit LeanGet.")
+        }
+        UpdateUi::Release(_) => "A newer release is available on GitHub.".to_string(),
+        _ => "Updates are checked only when you ask.".to_string(),
+    }
+}
+
+/// Colored result next to the action chip, if the state has one.
+fn update_status(state: &UpdateUi, theme: ThemeTokens) -> Option<(String, gpui::Hsla)> {
+    match state {
+        UpdateUi::UpToDate(version) => Some((format!("Up to date ({version})"), theme.success)),
+        UpdateUi::Failed(err) => Some((err.clone(), theme.danger)),
+        _ => None,
     }
 }
 

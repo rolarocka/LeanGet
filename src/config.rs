@@ -633,6 +633,19 @@ pub fn state_path() -> PathBuf {
     app_data_dir().join("state.toml")
 }
 
+/// Reads only `extension_id` from a config file, without normalizing, backing up or writing
+/// anything. Installer hooks use it: they run unattended and must never touch user data.
+pub fn peek_extension_id(path: &Path) -> Option<String> {
+    #[derive(Deserialize)]
+    struct ExtensionIdOnly {
+        extension_id: Option<String>,
+    }
+    let raw = fs::read_to_string(path).ok()?;
+    let id = toml::from_str::<ExtensionIdOnly>(&raw).ok()?.extension_id?;
+    let id = id.trim();
+    (!id.is_empty()).then(|| id.to_string())
+}
+
 fn default_download_dir() -> PathBuf {
     if let Some(profile) = std::env::var_os("USERPROFILE") {
         let base = PathBuf::from(profile);
@@ -1120,5 +1133,28 @@ mod tests {
         };
         cfg.normalize();
         assert_eq!(cfg.proxy_url.as_deref(), Some("http://"));
+    }
+
+    #[test]
+    fn peek_extension_id_reads_only_that_field_and_never_writes() {
+        let dir = std::env::temp_dir().join(format!("leanget-peek-{}", std::process::id()));
+        fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("config.toml");
+
+        assert_eq!(peek_extension_id(&path), None, "missing file");
+
+        fs::write(&path, "theme = \"dark\"\nextension_id = \" abcdefghijklmnopabcdefghijklmnop \"\n")
+            .expect("write");
+        assert_eq!(
+            peek_extension_id(&path).as_deref(),
+            Some("abcdefghijklmnopabcdefghijklmnop")
+        );
+
+        fs::write(&path, "this is [not toml").expect("write corrupt");
+        assert_eq!(peek_extension_id(&path), None);
+        assert!(path.exists(), "a corrupt config must not be moved away");
+        assert!(!dir.join("config.toml.corrupt").exists());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -1,3 +1,4 @@
+pub mod app_update;
 pub mod engine;
 pub(crate) mod archive;
 pub(crate) mod http;

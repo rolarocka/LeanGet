@@ -1,4 +1,4 @@
-importScripts("batch.js", "sender.js");
+importScripts("batch.js", "sender.js", "protocol.js");
 
 const NATIVE_HOST_NAME = "dev.rolarocka.leanget";
 const CONTEXT_MENU_ID = "leanget-download-link";
@@ -97,7 +97,7 @@ async function sendNative(payload, timeoutMs = NATIVE_TIMEOUT_MS) {
       timer = setTimeout(() => reject(new Error("Timed out waiting for LeanGet")), timeoutMs);
     });
     const response = await Promise.race([
-      chrome.runtime.sendNativeMessage(NATIVE_HOST_NAME, payload),
+      chrome.runtime.sendNativeMessage(NATIVE_HOST_NAME, LeanGetProtocol.withVersion(payload)),
       timeout,
     ]);
     return response ?? { ok: false, error: "Empty response from native host" };

@@ -22,13 +22,15 @@ use crate::config::{
     AccentColor, BrowserDownloadBehavior, CloseBehavior, ContrastMode, MiniBackdrop, SiteRule,
     ThemeMode, format_hex_rgb, is_portable_mode, normalize_site_domain, parse_hex_rgb,
 };
+use crate::core::app_update::{self, InstalledCheck, PackageUpdate};
+use crate::core::engine::DownloadEngine;
 use crate::core::update::UpdateInfo;
 use crate::io::native_host_reg::RegistrationStatus;
 use crate::io::native_host_reg;
 use crate::ui::shell;
 use crate::ui::text_input::TextInput;
 use crate::ui::theme::ThemeTokens;
-use crate::ui::{SharedAppContext, TtlCache, hwnd_from_window, is_activation_key};
+use crate::ui::{AppMode, SharedAppContext, TtlCache, hwnd_from_window, is_activation_key};
 
 /// Registration status touches the registry and filesystem; refresh it at most this often.
 const REGISTRATION_STATUS_TTL: Duration = Duration::from_secs(2);
@@ -66,13 +68,76 @@ pub struct SettingsView {
     rule_error: Option<String>,
     schedule_error: Option<String>,
     bridge_feedback: Option<(bool, String)>,
-    update_checking: bool,
-    update_result: Option<Result<UpdateInfo, String>>,
+    update_ui: UpdateUi,
     registration_cache: TtlCache<RegistrationStatus>,
     autostart_error: Option<String>,
     /// True while the folder picker dialog is open (it runs on its own thread).
     picking_folder: bool,
     folder_error: Option<String>,
+}
+
+/// About-card update state. An installed copy (Velopack) checks, downloads and applies updates in
+/// place; the portable ZIP and development builds only learn about a newer release and link to it.
+#[derive(Clone)]
+pub(crate) enum UpdateUi {
+    Idle,
+    Checking,
+    /// Portable or development build: result of the GitHub release check.
+    Release(UpdateInfo),
+    UpToDate(String),
+    Available {
+        version: String,
+        manager: velopack::UpdateManager,
+        update: Arc<PackageUpdate>,
+    },
+    Downloading {
+        version: String,
+        percent: i16,
+    },
+    /// Downloaded and verified; applies on restart or, at the latest, when LeanGet quits.
+    Ready {
+        version: String,
+        manager: velopack::UpdateManager,
+    },
+    Restarting,
+    Failed(String),
+}
+
+impl UpdateUi {
+    fn is_busy(&self) -> bool {
+        matches!(
+            self,
+            Self::Checking | Self::Downloading { .. } | Self::Restarting
+        )
+    }
+}
+
+/// Runs the whole check off the UI thread: installed copies ask the Velopack feed, everything else
+/// the GitHub release API.
+fn check_updates_blocking(engine: &DownloadEngine) -> UpdateUi {
+    match engine.installed_update_manager() {
+        Err(err) => UpdateUi::Failed(err),
+        Ok(Some(manager)) => match app_update::check(&manager) {
+            Ok(InstalledCheck::UpToDate { current }) => UpdateUi::UpToDate(current),
+            Ok(InstalledCheck::Ready { version }) => UpdateUi::Ready { version, manager },
+            Ok(InstalledCheck::Available { version, update }) => UpdateUi::Available {
+                version,
+                manager,
+                update: Arc::from(update),
+            },
+            Err(err) => UpdateUi::Failed(err),
+        },
+        Ok(None) => {
+            let checked = tokio::runtime::Runtime::new()
+                .map_err(|e| e.to_string())
+                .and_then(|rt| rt.block_on(engine.check_for_updates()));
+            match checked {
+                Ok(info) if info.is_newer => UpdateUi::Release(info),
+                Ok(info) => UpdateUi::UpToDate(info.latest_tag),
+                Err(err) => UpdateUi::Failed(err),
+            }
+        }
+    }
 }
 
 /// Applies the Windows login-autostart entry and reports failure as user-facing text.
@@ -196,8 +261,7 @@ impl SettingsView {
             rule_error: None,
             schedule_error: None,
             bridge_feedback: None,
-            update_checking: false,
-            update_result: None,
+            update_ui: UpdateUi::Idle,
             registration_cache: TtlCache::new(REGISTRATION_STATUS_TTL),
             autostart_error: None,
             picking_folder: false,
@@ -463,29 +527,114 @@ impl SettingsView {
     }
 
     fn check_updates(&mut self, cx: &mut Context<Self>) {
-        if self.update_checking {
+        if self.update_ui.is_busy() {
             return;
         }
-        self.update_checking = true;
-        self.update_result = None;
+        self.update_ui = UpdateUi::Checking;
         cx.notify();
 
         let engine = Arc::clone(&self.shared.engine);
         cx.spawn(async move |weak_self, cx| {
-            let res = cx
+            let next = cx
                 .background_executor()
-                .spawn(async move {
-                    let rt = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
-                    rt.block_on(engine.check_for_updates())
-                })
+                .spawn(async move { check_updates_blocking(&engine) })
                 .await;
             let _ = weak_self.update(cx, |this, cx| {
-                this.update_checking = false;
-                this.update_result = Some(res);
+                this.update_ui = next;
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    /// Downloads the offered package on its own thread (the transfer can take a while on a slow
+    /// line) and polls its progress four times a second.
+    fn download_update(&mut self, cx: &mut Context<Self>) {
+        let UpdateUi::Available {
+            version,
+            manager,
+            update,
+        } = self.update_ui.clone()
+        else {
+            return;
+        };
+        self.update_ui = UpdateUi::Downloading {
+            version: version.clone(),
+            percent: 0,
+        };
+        cx.notify();
+
+        let (progress_tx, progress_rx) = std::sync::mpsc::channel::<i16>();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<Result<(), String>>();
+        let worker_manager = manager.clone();
+        let spawned = std::thread::Builder::new()
+            .name("leanget-update".to_string())
+            .spawn(move || {
+                let _ = done_tx.send(app_update::download(&worker_manager, &update, progress_tx));
+            });
+        if let Err(err) = spawned {
+            self.update_ui = UpdateUi::Failed(format!("Could not start the update download: {err}"));
+            return;
+        }
+
+        cx.spawn(async move |weak_self, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(250))
+                    .await;
+                let percent = progress_rx.try_iter().last();
+                let finished = match done_rx.try_recv() {
+                    Ok(result) => Some(result),
+                    Err(std::sync::mpsc::TryRecvError::Empty) => None,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        Some(Err("The update download stopped unexpectedly.".to_string()))
+                    }
+                };
+                let done = finished.is_some();
+                let alive = weak_self.update(cx, |this, cx| {
+                    match finished {
+                        Some(Ok(())) => {
+                            this.update_ui = UpdateUi::Ready {
+                                version: version.clone(),
+                                manager: manager.clone(),
+                            };
+                        }
+                        Some(Err(err)) => this.update_ui = UpdateUi::Failed(err),
+                        None => {
+                            if let (UpdateUi::Downloading { percent: shown, .. }, Some(p)) =
+                                (&mut this.update_ui, percent)
+                            {
+                                *shown = p;
+                            }
+                        }
+                    }
+                    cx.notify();
+                });
+                // A closed Settings view stops polling; the download itself finishes and the next
+                // check finds the package on disk (`InstalledCheck::Ready`).
+                if done || alive.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Hands the downloaded package to the Velopack updater and quits normally (queue and config
+    /// are flushed); the updater waits for the exit, applies the package and starts LeanGet again.
+    /// Interrupted transfers resume from their `.leanget.part` files after the restart.
+    fn restart_to_update(&mut self, cx: &mut Context<Self>) {
+        let UpdateUi::Ready { manager, .. } = self.update_ui.clone() else {
+            return;
+        };
+        match app_update::restart_to_apply(&manager) {
+            Ok(()) => {
+                self.update_ui = UpdateUi::Restarting;
+                self.shared.request_mode(AppMode::Quit);
+            }
+            Err(err) => self.update_ui = UpdateUi::Failed(err),
+        }
+        cx.notify();
     }
 
     fn apply_proxy_input(&mut self, cx: &mut Context<Self>) {
@@ -668,7 +817,7 @@ impl SettingsView {
         }
         self.shared.update_config(|cfg| cfg.extension_id = ext_id.clone());
 
-        match native_host_reg::offer_extension(browser, &ext_id) {
+        match native_host_reg::offer_extension(browser) {
             Ok(true) => {
                 self.bridge_feedback = Some((
                     true,

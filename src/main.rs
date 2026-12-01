@@ -858,6 +858,12 @@ fn main() -> ExitCode {
     runtime.shutdown_timeout(Duration::from_secs(2));
     drop(ipc_server);
 
+    // A downloaded update that was not applied through "Restart to update" installs once this
+    // process has exited (installed copies only; offline, never blocks or fails the exit).
+    if let Some(note) = leanget::core::app_update::apply_pending_on_exit() {
+        diag::note(&format!("velopack: {note}"));
+    }
+
     diag::note("exit");
     if window_failure {
         return ExitCode::from(1);

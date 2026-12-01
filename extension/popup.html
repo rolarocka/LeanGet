@@ -14,6 +14,7 @@
       --accent: #38bdf8;
       --ok: #34d399;
       --err: #f87171;
+      --warn: #fbbf24;
     }
     * { box-sizing: border-box; }
     body {
@@ -71,6 +72,7 @@
     }
     .status.ok { color: var(--ok); }
     .status.err { color: var(--err); }
+    .status.warn { color: var(--warn); }
     button {
       padding: 4px 8px;
       border-radius: 5px;
@@ -186,6 +188,7 @@
     <div id="ext-id" class="ext-id" style="margin-top:4px;"></div>
   </div>
 
+  <script src="protocol.js"></script>
   <script src="popup.js"></script>
 </body>
 </html>

@@ -76,6 +76,12 @@ pub enum IpcError {
 
 const MAX_BATCH_IPC_ITEMS: usize = 200;
 
+/// Version of the extension <-> app message protocol. Requests carry it as `"v"` and every reply
+/// carries it as `"protocol"`, so the browser extension (which updates on its own once it is in a
+/// store) and the app can tell each other apart. Bump it only for an incompatible change; additive
+/// fields keep the number. A request without `"v"` is treated as version 1.
+pub const IPC_PROTOCOL_VERSION: u32 = 1;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum IpcCommand {
@@ -90,6 +96,12 @@ pub enum IpcCommand {
 pub struct IpcResponse {
     pub ok: bool,
     pub error: Option<String>,
+    /// Protocol spoken by the answering app; `None` when an app older than 0.1.5 answered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol: Option<u32>,
+    /// Version of the answering app (`Cargo.toml`), shown by the extension popup.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_version: Option<String>,
 }
 
 impl IpcResponse {
@@ -97,15 +109,34 @@ impl IpcResponse {
         Self {
             ok: true,
             error: None,
+            protocol: Some(IPC_PROTOCOL_VERSION),
+            app_version: Some(env!("CARGO_PKG_VERSION").to_string()),
         }
     }
 
     pub fn err(msg: impl Into<String>) -> Self {
         Self {
-            ok: false,
             error: Some(msg.into()),
+            ok: false,
+            ..Self::ok()
         }
     }
+}
+
+/// Decodes one request line. A request that asks for a newer protocol than this app speaks is
+/// refused with a message the extension can show, instead of being half-understood.
+pub fn decode_request(line: &str) -> Result<IpcCommand, IpcResponse> {
+    let value: serde_json::Value = serde_json::from_str(line.trim())
+        .map_err(|e| IpcResponse::err(format!("invalid command JSON: {e}")))?;
+    let requested = value.get("v").and_then(serde_json::Value::as_u64).unwrap_or(1);
+    if requested > u64::from(IPC_PROTOCOL_VERSION) {
+        return Err(IpcResponse::err(format!(
+            "The browser extension needs a newer LeanGet (protocol {requested}, this LeanGet {} speaks {IPC_PROTOCOL_VERSION}). Update LeanGet.",
+            env!("CARGO_PKG_VERSION")
+        )));
+    }
+    serde_json::from_value::<IpcCommand>(value)
+        .map_err(|e| IpcResponse::err(format!("invalid command JSON: {e}")))
 }
 
 fn log_ipc(msg: &str) {
@@ -704,9 +735,9 @@ fn sanitize_remote_command(cmd: IpcCommand) -> IpcCommand {
 
 fn serve_connection(pipe: OwnedPipeHandle, dispatch: &IpcDispatch, shutdown: &AtomicBool) {
     let response = match read_pipe_line(&pipe, Instant::now() + REQUEST_READ_TIMEOUT, shutdown) {
-        Ok(line) => match serde_json::from_str::<IpcCommand>(line.trim()) {
+        Ok(line) => match decode_request(&line) {
             Ok(cmd) => dispatch(sanitize_remote_command(cmd)),
-            Err(e) => IpcResponse::err(format!("invalid command JSON: {e}")),
+            Err(refused) => refused,
         },
         Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
             disconnect(&pipe);
@@ -1393,5 +1424,32 @@ mod tests {
         assert_eq!(log.len(), 2);
         assert!(matches!(log[0], IpcCommand::Ping));
         assert!(matches!(log[1], IpcCommand::AddDownload(_)));
+    }
+
+    #[test]
+    fn requests_accept_the_version_field_and_refuse_a_newer_protocol() {
+        assert!(matches!(decode_request(r#"{"cmd":"ping"}"#), Ok(IpcCommand::Ping)));
+        assert!(matches!(decode_request(r#"{"cmd":"ping","v":1}"#), Ok(IpcCommand::Ping)));
+        match decode_request(r#"{"cmd":"add_download","v":1,"url":"https://example.com/a.zip"}"#) {
+            Ok(IpcCommand::AddDownload(req)) => assert_eq!(req.url, "https://example.com/a.zip"),
+            other => panic!("unexpected {other:?}"),
+        }
+
+        let refused = decode_request(r#"{"cmd":"ping","v":99}"#).expect_err("newer protocol");
+        assert!(!refused.ok);
+        assert!(refused.error.as_deref().unwrap_or_default().contains("Update LeanGet"));
+        assert!(decode_request("not json").is_err());
+    }
+
+    #[test]
+    fn replies_carry_protocol_and_version_and_old_replies_still_parse() {
+        let json = serde_json::to_value(IpcResponse::ok()).expect("encode");
+        assert_eq!(json["protocol"], IPC_PROTOCOL_VERSION);
+        assert_eq!(json["app_version"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(IpcResponse::err("x").protocol, Some(IPC_PROTOCOL_VERSION));
+
+        let old: IpcResponse = serde_json::from_str(r#"{"ok":true,"error":null}"#).expect("old reply");
+        assert!(old.ok);
+        assert_eq!(old.protocol, None);
     }
 }

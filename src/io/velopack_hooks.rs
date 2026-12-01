@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 
 use velopack::VelopackApp;
 
+use crate::config::{config_path, peek_extension_id};
 use crate::io::diag;
 use crate::io::native_host_reg::{self, DEFAULT_EXTENSION_ID};
 
@@ -39,7 +40,9 @@ pub fn run_startup_hooks() {
 }
 
 /// Points the browser bridge at `<install>\current\leanget-host.exe`. Runs after install and after
-/// every update, so the manifest never references a replaced folder.
+/// every update, so the manifest never references a replaced folder. The manifest keeps the
+/// extension ID the user configured in Settings (read-only peek, falling back to the pinned ID), so
+/// an update never cuts off a custom or store-installed extension.
 fn register_bridge() {
     let Some(host_exe) = std::env::current_exe()
         .ok()
@@ -48,7 +51,8 @@ fn register_bridge() {
         diag::note("velopack: bridge skipped, leanget-host.exe not resolvable");
         return;
     };
-    match native_host_reg::register_native_host(DEFAULT_EXTENSION_ID, &host_exe) {
+    let extension_id = configured_extension_id(peek_extension_id(&config_path()));
+    match native_host_reg::register_native_host(&extension_id, &host_exe) {
         Ok(_) => diag::note(&format!("velopack: bridge -> {}", host_exe.display())),
         Err(err) => diag::note(&format!("velopack: bridge registration failed: {err}")),
     }
@@ -63,6 +67,14 @@ fn unregister_bridge() {
     }
 }
 
+/// The configured extension ID when it is valid, otherwise the pinned default. A bad value in the
+/// config must not make the hook fail: the bridge would then point at a replaced folder.
+fn configured_extension_id(configured: Option<String>) -> String {
+    configured
+        .filter(|id| native_host_reg::validate_extension_id(id))
+        .unwrap_or_else(|| DEFAULT_EXTENSION_ID.to_string())
+}
+
 /// The native-messaging host that ships next to the main executable.
 fn host_exe_beside(exe: &Path) -> Option<PathBuf> {
     let dir = exe.parent()?;
@@ -72,6 +84,14 @@ fn host_exe_beside(exe: &Path) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hook_keeps_a_valid_configured_id_and_falls_back_otherwise() {
+        let custom = "abcdefghijklmnopabcdefghijklmnop".to_string();
+        assert_eq!(configured_extension_id(Some(custom.clone())), custom);
+        assert_eq!(configured_extension_id(Some("bogus".into())), DEFAULT_EXTENSION_ID);
+        assert_eq!(configured_extension_id(None), DEFAULT_EXTENSION_ID);
+    }
 
     #[test]
     fn pack_id_does_not_collide_with_the_user_data_folder() {

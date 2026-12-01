@@ -438,6 +438,21 @@ impl DownloadEngine {
         check_latest_release(&client, env!("CARGO_PKG_VERSION")).await
     }
 
+    /// Velopack update manager for an installed copy (`None` for portable and development
+    /// builds), wired to the engine's proxy-aware client and runtime. Blocking: call it from a
+    /// background thread.
+    pub fn installed_update_manager(&self) -> Result<Option<velopack::UpdateManager>, String> {
+        if let Some(message) = self.proxy_config_error() {
+            return Err(format!(
+                "Downloads and network requests are blocked until the proxy configuration is fixed: {message}"
+            ));
+        }
+        Ok(crate::core::app_update::installed_manager(
+            self.http_client(),
+            self.runtime.clone(),
+        ))
+    }
+
     /// Handle to the engine's Tokio runtime for UI-initiated HTTP work (Remote-ZIP inspection).
     pub fn runtime_handle(&self) -> tokio::runtime::Handle {
         self.runtime.clone()
