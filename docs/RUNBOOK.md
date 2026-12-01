@@ -279,9 +279,10 @@ attempt's error is kept in the log only (`a_successful_window_retry_is_not_repor
   static build passes `--smoke-exit-ms 1200` with exit 0; the DLL planting check (fake `dwmapi.dll`
   and `dxgi.dll` next to the static build) still exits 0.
 - Latest session handoff: [HANDOFF-2026-12-01.md](../HANDOFF-2026-12-01.md) (0.1.4 package, Ko-fi
-  link, installer to Downloads, open sandbox checks); the earlier ones are in
+  link, installer to Downloads, R5 P3 follow-up, open sandbox checks); the earlier ones are in
   [archive/2026-11/](archive/2026-11/) (`HANDOFF-2026-11-30.md` release/hook state,
-  `HANDOFF-2026-11-28*` R2-R4 audit state). The 2026-11-30 audit fixes are in section 14.
+  `HANDOFF-2026-11-28*` R2-R4 audit state). The 2026-11-30 audit fixes are in section 14 and the
+  2026-12-01 R5 fixes in section 15.
 - Doc archive (2026-11-28): the four historical snapshots from the repository root (`HANDOFF.md`,
   `HANDOFF-2026-11-27-EVENING.md`, `BUGFIX-HANDOFF.md`, `PLAN.md`) moved with `git mv` to
   [archive/2026-11/](archive/2026-11/); `.ignore` keeps `docs/archive/` out of agent searches. When a
