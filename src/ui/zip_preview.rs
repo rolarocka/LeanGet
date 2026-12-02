@@ -18,6 +18,8 @@ pub(crate) struct ZipPreview {
     pub(crate) headers: HeaderMap,
     pub(crate) request_id: ZipRequestId,
     pub(crate) entries: Vec<RemoteZipEntry>,
+    /// `If-Range` value of the inspected archive, forwarded to extraction.
+    pub(crate) validator: Option<String>,
     pub(crate) selected: HashSet<usize>,
     pub(crate) loading: bool,
     pub(crate) extracting: bool,
@@ -43,6 +45,7 @@ impl ZipPreview {
             headers,
             request_id,
             entries: Vec::new(),
+            validator: None,
             selected: HashSet::new(),
             loading: true,
             extracting: false,
@@ -159,6 +162,7 @@ mod tests {
             method: if selectable { 0 } else { 14 },
             local_header_offset: 0,
             flags: 0,
+            crc32: 0,
         }
     }
 

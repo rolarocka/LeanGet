@@ -36,6 +36,12 @@ actions!(leanget_main, [MainPaste, FocusSearch, CloseOverlay, FocusNext, FocusPr
 const SPARKLINE_SAMPLES: usize = 24;
 /// Clipboard is polled on a timer instead of on every render (~20 Hz).
 const CLIPBOARD_POLL_INTERVAL: Duration = Duration::from_millis(500);
+/// Slower clipboard poll while another window is active; activating LeanGet polls at once.
+const CLIPBOARD_IDLE_POLL_INTERVAL: Duration = Duration::from_secs(2);
+/// How often the native Minimize button is looked for while LeanGet is the active window, and
+/// while it is not (minimizing then happens through the taskbar or Win+D).
+const MINIMIZE_POLL_INTERVAL: Duration = Duration::from_millis(250);
+const MINIMIZE_IDLE_POLL_INTERVAL: Duration = Duration::from_secs(1);
 /// How many dismissed/added clipboard URLs are remembered before the oldest is forgotten.
 const DISMISSED_CLIPBOARD_CAP: usize = 64;
 /// An armed shift-click delete disarms itself after this long.
@@ -218,7 +224,10 @@ impl StatusFilter {
             Self::All => true,
             Self::Active => matches!(
                 status,
-                DownloadStatus::Queued | DownloadStatus::Probing | DownloadStatus::Downloading
+                DownloadStatus::Queued
+                    | DownloadStatus::Probing
+                    | DownloadStatus::Downloading
+                    | DownloadStatus::Finalizing
             ),
             Self::Paused => matches!(status, DownloadStatus::Paused),
             Self::Completed => matches!(status, DownloadStatus::Completed),
@@ -257,6 +266,8 @@ pub struct MainView {
     speed_display: SpeedDisplay,
     /// URLs the user dismissed or already added from the clipboard chip (bounded).
     dismissed_clipboard: RecentSet,
+    /// Whether this window is the active one; slows the clipboard poll while it is not.
+    window_active: bool,
     /// Last clipboard text seen by the poller; detection reruns only when it changes.
     last_clipboard_text: Option<String>,
     /// Direct-download URL (url, file name) detected in `last_clipboard_text`.
@@ -377,6 +388,13 @@ impl MainView {
 
         cx.observe_window_bounds(window, |this, window, cx| this.remember_window_size(window, cx))
             .detach();
+        cx.observe_window_activation(window, |this, window, cx| {
+            this.window_active = window.is_window_active();
+            if this.window_active {
+                this.poll_clipboard(cx);
+            }
+        })
+        .detach();
 
         let shared_close = Arc::clone(&shared);
         window.on_window_should_close(cx, move |_window, _cx| {
@@ -470,13 +488,17 @@ impl MainView {
         // Watch for native titlebar Minimize (`_`) -> Zero-VRAM Tray.
         let shared_min = Arc::clone(&shared);
         cx.spawn_in(window, async move |_, window_cx| {
+            let mut wait = MINIMIZE_POLL_INTERVAL;
             loop {
-                window_cx
-                    .background_executor()
-                    .timer(Duration::from_millis(150))
-                    .await;
-                let minimized = window_cx
-                    .update(|window, _| hwnd_from_window(window).is_some_and(is_window_minimized));
+                window_cx.background_executor().timer(wait).await;
+                let minimized = window_cx.update(|window, _| {
+                    wait = if window.is_window_active() {
+                        MINIMIZE_POLL_INTERVAL
+                    } else {
+                        MINIMIZE_IDLE_POLL_INTERVAL
+                    };
+                    hwnd_from_window(window).is_some_and(is_window_minimized)
+                });
                 match minimized {
                     Ok(true) => {
                         shared_min.request_mode(AppMode::Tray);
@@ -489,19 +511,21 @@ impl MainView {
         })
         .detach();
 
-        // Clipboard sniffer: poll a few times per second instead of reading the clipboard on every
+        // Clipboard sniffer: poll on a timer instead of reading the clipboard on every
         // render. The loop ends when the view is dropped (window closed / Tray mode).
         cx.spawn(async move |weak_self, cx| {
             loop {
-                if weak_self
-                    .update(cx, |this, cx| this.poll_clipboard(cx))
-                    .is_err()
-                {
+                let Ok(wait) = weak_self.update(cx, |this, cx| {
+                    this.poll_clipboard(cx);
+                    if this.window_active {
+                        CLIPBOARD_POLL_INTERVAL
+                    } else {
+                        CLIPBOARD_IDLE_POLL_INTERVAL
+                    }
+                }) else {
                     break;
-                }
-                cx.background_executor()
-                    .timer(CLIPBOARD_POLL_INTERVAL)
-                    .await;
+                };
+                cx.background_executor().timer(wait).await;
             }
         })
         .detach();
@@ -539,6 +563,7 @@ impl MainView {
             speed_history: VecDeque::from(vec![0; SPARKLINE_SAMPLES]),
             speed_display,
             dismissed_clipboard: RecentSet::new(DISMISSED_CLIPBOARD_CAP),
+            window_active: true,
             last_clipboard_text: None,
             clipboard_candidate: None,
             last_copied_hash: None,
@@ -942,14 +967,16 @@ impl MainView {
                 if let Some(state) = this.zip_preview.current_mut() {
                     state.loading = false;
                     match result {
-                        Ok(entries) => {
-                            state.selected = entries
+                        Ok(index) => {
+                            state.selected = index
+                                .entries
                                 .iter()
                                 .enumerate()
                                 .filter(|(_, entry)| entry.is_selectable())
                                 .map(|(index, _)| index)
                                 .collect();
-                            state.entries = entries;
+                            state.entries = index.entries;
+                            state.validator = index.validator;
                         }
                         Err(err) => state.error = Some(err),
                     }
@@ -1000,6 +1027,7 @@ impl MainView {
 
         let url = state.url.clone();
         let headers = state.headers.clone();
+        let validator = state.validator.clone();
         let request_id = state.request_id;
         let cancel_rx = state.cancel_receiver();
         let zip_name = if state.display_name.trim().is_empty() {
@@ -1032,6 +1060,7 @@ impl MainView {
                                 &headers,
                                 &cancel_rx,
                                 &entries,
+                                validator.as_deref(),
                                 dest_root,
                             )
                             .await
@@ -1125,16 +1154,30 @@ impl MainView {
             cx.notify();
             return;
         }
-        match self.shared.engine.update_url(id, raw) {
-            Ok(()) => {
-                self.url_input
-                    .update(cx, |input, cx| input.set_text(String::new(), cx));
-                self.status_error = None;
-            }
-            Err(err) => {
-                self.status_error = Some(err.to_string());
-            }
-        }
+        // Relinking rewrites the resume metadata (with fsync), so it stays off the UI thread.
+        let engine = Arc::clone(&self.shared.engine);
+        let submitted = raw.clone();
+        cx.spawn(async move |weak, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { engine.update_url(id, raw) })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                match result {
+                    Ok(()) => {
+                        // Keep whatever the user typed in the meantime.
+                        if this.url_input.read(cx).text().trim() == submitted {
+                            this.url_input
+                                .update(cx, |input, cx| input.set_text(String::new(), cx));
+                        }
+                        this.status_error = None;
+                    }
+                    Err(err) => this.status_error = Some(err.to_string()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
         cx.notify();
     }
 
@@ -1205,6 +1248,7 @@ impl MainView {
                 ),
                 theme.warning,
             ),
+            DownloadStatus::Finalizing => ("Finalizing…".to_string(), theme.accent),
             DownloadStatus::Completed => (
                 format!(
                     "Completed · {}",
@@ -1218,6 +1262,8 @@ impl MainView {
         let is_completed = item.status.is_terminal();
         let is_running = item.status.is_active();
         let is_queued = matches!(item.status, DownloadStatus::Queued);
+        // Post-processing cannot be paused, relinked or cancelled, so no such control is shown.
+        let is_finalizing = matches!(item.status, DownloadStatus::Finalizing);
         let target_path = item.target_path.clone();
 
         let show_copy_hash = matches!(hash_state, Some(HashVerifyState::Computed(_)));
@@ -1410,7 +1456,7 @@ impl MainView {
                                     },
                                 ))
                             })
-                            .when(!is_completed, |el| {
+                            .when(!is_completed && !is_finalizing, |el| {
                                 let shared_start = Arc::clone(&shared);
                                 let shared_pause = Arc::clone(&shared);
                                 let shared_pause_key = Arc::clone(&shared);
@@ -1525,7 +1571,7 @@ impl MainView {
                                     },
                                 ))
                             })
-                            .child(focus_button(
+                            .when(!is_finalizing, |el| el.child(focus_button(
                                 {
                                     let delete_id = SharedString::from(format!("del-{}", id.0));
                                     if delete_armed {
@@ -1569,7 +1615,7 @@ impl MainView {
                                 theme,
                                 cx,
                                 move |this, cx| this.on_delete_click(id, is_completed, false, cx),
-                            )),
+                            ))),
                     ),
             )
             .child(progress_bar)
@@ -2457,6 +2503,7 @@ impl Render for MainView {
                     let is_completed = item.status.is_terminal();
                     let is_running = item.status.is_active();
                     let is_queued = matches!(item.status, DownloadStatus::Queued);
+                    let is_finalizing = matches!(item.status, DownloadStatus::Finalizing);
                     let target_path = item.target_path.clone();
                     let item_url = item.url.clone();
                     let has_computed_hash = matches!(
@@ -2557,8 +2604,7 @@ impl Render for MainView {
                                             ))
                                         })
                                     })
-                                    .when(!is_completed, |m| {
-                                        let rev_path = target_path.clone();
+                                    .when(!is_completed && !is_finalizing, |m| {
                                         let toggle = toggle_action(is_running, is_queued);
                                         m.child(context_menu_item(
                                             theme,
@@ -2594,18 +2640,24 @@ impl Render for MainView {
                                                 }),
                                             ))
                                         })
-                                        .child(context_menu_item(
-                                            theme,
-                                            "ctx-update-url",
-                                            "Update URL",
-                                            theme.text_primary,
-                                            cx.listener(move |this, _, _, cx| {
-                                                this.update_row_url(id, cx);
-                                                this.context_menu = None;
-                                                cx.notify();
-                                            }),
-                                        ))
-                                        .child(context_menu_item(
+                                        // Like the row buttons: only a stopped download can be relinked.
+                                        .when(!is_running && !is_queued, |m| {
+                                            m.child(context_menu_item(
+                                                theme,
+                                                "ctx-update-url",
+                                                "Update URL",
+                                                theme.text_primary,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    this.update_row_url(id, cx);
+                                                    this.context_menu = None;
+                                                    cx.notify();
+                                                }),
+                                            ))
+                                        })
+                                    })
+                                    .when(!is_completed, |m| {
+                                        let rev_path = target_path.clone();
+                                        m.child(context_menu_item(
                                             theme,
                                             "ctx-reveal-part",
                                             "Reveal in Explorer",
@@ -2644,20 +2696,20 @@ impl Render for MainView {
                                             cx.notify();
                                         }),
                                     ))
-                                    .child(
-                                        div().h(px(1.0)).my_0p5().bg(theme.border),
-                                    )
-                                    .child(context_menu_item(
-                                        theme,
-                                        "ctx-remove",
-                                        "Remove",
-                                        theme.danger,
-                                        cx.listener(move |this, _, _, cx| {
-                                            this.shared.engine.cancel_remove(id, false);
-                                            this.context_menu = None;
-                                            cx.notify();
-                                        }),
-                                    )),
+                                    .when(!is_finalizing, |m| {
+                                        m.child(div().h(px(1.0)).my_0p5().bg(theme.border))
+                                            .child(context_menu_item(
+                                                theme,
+                                                "ctx-remove",
+                                                "Remove",
+                                                theme.danger,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    this.shared.engine.cancel_remove(id, false);
+                                                    this.context_menu = None;
+                                                    cx.notify();
+                                                }),
+                                            ))
+                                    }),
                             ),
                     )
                 },
@@ -3054,6 +3106,7 @@ mod tests {
             method,
             local_header_offset: 0,
             flags,
+            crc32: 0,
         }
     }
 

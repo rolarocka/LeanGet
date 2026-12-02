@@ -389,7 +389,16 @@ impl Render for MiniView {
             .filter_map(|i| i.eta_secs)
             .max();
 
-        let subtitle = if self.snapshot.active_count > 0 {
+        let only_finalizing = self.snapshot.active_count > 0
+            && self
+                .snapshot
+                .items
+                .iter()
+                .filter(|i| i.status.is_active())
+                .all(|i| matches!(i.status, DownloadStatus::Finalizing));
+        let subtitle = if only_finalizing {
+            "Finalizing…".to_string()
+        } else if self.snapshot.active_count > 0 {
             format!(
                 "{} · ETA {}",
                 format_speed(self.speed_display.total()),
@@ -430,6 +439,7 @@ impl Render for MiniView {
                         i.status,
                         DownloadStatus::Downloading
                             | DownloadStatus::Probing
+                            | DownloadStatus::Finalizing
                             | DownloadStatus::Queued
                             | DownloadStatus::Paused
                     )
@@ -904,6 +914,7 @@ fn render_mini_detail_row(
         DownloadStatus::Probing => "Probing…".to_string(),
         DownloadStatus::Queued => "Queued".to_string(),
         DownloadStatus::Paused => format!("Paused · {size_text}"),
+        DownloadStatus::Finalizing => format!("Finalizing… · {size_text}"),
         DownloadStatus::Completed => format!("Done · {size_text}"),
         DownloadStatus::Failed { error } => format!("Failed: {error}"),
     };

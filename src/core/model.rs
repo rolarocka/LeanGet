@@ -14,13 +14,18 @@ pub enum DownloadStatus {
     Probing,
     Downloading,
     Paused,
+    /// The finished file is in place; SHA-256 and extraction are still running. Saved as
+    /// `Completed`, so an older build can read the state file;
+    /// `PersistedState::post_processing` remembers the unfinished work.
+    #[serde(rename(serialize = "Completed"))]
+    Finalizing,
     Completed,
     Failed { error: String },
 }
 
 impl DownloadStatus {
     pub fn is_active(&self) -> bool {
-        matches!(self, Self::Probing | Self::Downloading)
+        matches!(self, Self::Probing | Self::Downloading | Self::Finalizing)
     }
 
     pub fn is_terminal(&self) -> bool {
@@ -106,7 +111,10 @@ impl DownloadItem {
     pub fn progress_fraction(&self) -> Option<f32> {
         let total = self.total_bytes?;
         if total == 0 {
-            return Some(if matches!(self.status, DownloadStatus::Completed) {
+            return Some(if matches!(
+                self.status,
+                DownloadStatus::Finalizing | DownloadStatus::Completed
+            ) {
                 1.0
             } else {
                 0.0
@@ -148,6 +156,14 @@ pub struct EngineSnapshot {
     /// rebuilding id sets while the membership is unchanged.
     pub ids_revision: u64,
     pub stats: PersistedStats,
+}
+
+/// A finished download whose post-processing had not ended when the state file was written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingPostProcessing {
+    pub id: DownloadId,
+    /// How often a later start already tried to finish it.
+    pub resumes: u8,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]

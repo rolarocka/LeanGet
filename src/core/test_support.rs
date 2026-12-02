@@ -312,9 +312,8 @@ pub(crate) async fn wait_within(
     wait_for_item_within(rx, id, |item| pred(&item.status), secs).await
 }
 
-/// Waits for a snapshot whose item matches `pred`, not just its status. Completion is
-/// published before post-processing (SHA-256/extraction) for crash safety, so tests that
-/// assert on post-processing results must wait for the later snapshot that carries them.
+/// Waits for a snapshot whose item matches `pred`, not just its status. A finished transfer is
+/// `Finalizing` during post-processing (SHA-256/extraction) and `Completed` afterwards.
 pub(crate) async fn wait_for_item_within(
     rx: &mut watch::Receiver<EngineSnapshot>,
     id: DownloadId,

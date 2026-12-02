@@ -148,6 +148,9 @@ pub(in crate::core) struct ProbeResult {
     pub(in crate::core) content_type: Option<String>,
 }
 
+pub(in crate::core) const WEB_PAGE_INSTEAD_OF_FILE: &str =
+    "Server returned a web page instead of a file (login or confirmation may be required)";
+
 pub(in crate::core) fn is_html_interstitial(content_type: Option<&str>, filename: &str) -> bool {
     let Some(ct) = content_type else {
         return false;
@@ -205,6 +208,15 @@ pub(in crate::core) fn parse_imf_date_unix(raw: &str) -> Option<i64> {
     let hour: i64 = hms[0].parse().ok()?;
     let min: i64 = hms[1].parse().ok()?;
     let sec: i64 = hms[2].parse().ok()?;
+    // Server input: bounding the fields also keeps the arithmetic below from overflowing.
+    if !(1..=31).contains(&day)
+        || !(1601..=9999).contains(&year)
+        || !(0..=23).contains(&hour)
+        || !(0..=59).contains(&min)
+        || !(0..=60).contains(&sec)
+    {
+        return None;
+    }
 
     // Howard Hinnant's civil-from-days inverse for UTC unix seconds.
     let y = year - if month <= 2 { 1 } else { 0 };
@@ -219,12 +231,21 @@ pub(in crate::core) fn parse_imf_date_unix(raw: &str) -> Option<i64> {
 /// Weak ETags (`W/`) are not valid in `If-Range`; fall back to a strong `Last-Modified`
 /// validator when available (`Date` at least 1 second newer, or `Date` absent).
 pub(in crate::core) fn if_range_validator(meta: &PartMeta, response_date: Option<&str>) -> Option<String> {
-    if let Some(etag) = meta.etag.as_deref()
+    strong_validator(meta.etag.as_deref(), meta.last_modified.as_deref(), response_date)
+}
+
+/// The `If-Range` value for one representation: a strong `ETag`, else a strong `Last-Modified`.
+pub(in crate::core) fn strong_validator(
+    etag: Option<&str>,
+    last_modified: Option<&str>,
+    response_date: Option<&str>,
+) -> Option<String> {
+    if let Some(etag) = etag
         && is_strong_etag(etag)
     {
         return Some(etag.to_string());
     }
-    let lm = meta.last_modified.as_deref()?;
+    let lm = last_modified?;
     if let (Some(lm_ts), Some(date_ts)) = (
         parse_imf_date_unix(lm),
         response_date.and_then(parse_imf_date_unix),
@@ -431,10 +452,7 @@ impl DownloadEngine {
                 .as_deref()
                 .is_some_and(|d| d.to_ascii_lowercase().contains("attachment"));
             if !has_attachment && is_html_interstitial(ct.as_deref(), &effective_name) {
-                return Err(TaskAbort::Failed(
-                    "Server returned a web page instead of a file (login or confirmation may be required)"
-                        .to_string(),
-                ));
+                return Err(TaskAbort::Failed(WEB_PAGE_INSTEAD_OF_FILE.to_string()));
             }
             let total_bytes = headers
                 .get(CONTENT_LENGTH)
@@ -507,10 +525,7 @@ impl DownloadEngine {
                 .as_deref()
                 .is_some_and(|d| d.to_ascii_lowercase().contains("attachment"));
             if !has_attachment && is_html_interstitial(ct.as_deref(), &effective_name) {
-                return Err(TaskAbort::Failed(
-                    "Server returned a web page instead of a file (login or confirmation may be required)"
-                        .to_string(),
-                ));
+                return Err(TaskAbort::Failed(WEB_PAGE_INSTEAD_OF_FILE.to_string()));
             }
             let total_from_range = headers
                 .get(CONTENT_RANGE)
@@ -596,6 +611,22 @@ mod tests {
     use std::sync::Arc;
     use std::time::{Duration, Instant};
     use crate::core::model::*;
+
+    #[test]
+    fn http_dates_outside_the_calendar_are_rejected_without_overflow() {
+        assert_eq!(parse_imf_date_unix("Thu, 01 Jan 1970 00:00:00 GMT"), Some(0));
+        assert!(parse_imf_date_unix("Tue, 31 Dec 9999 23:59:60 GMT").is_some());
+        for raw in [
+            "Thu, 01 Jan 9223372036854775807 00:00:00 GMT",
+            "Thu, 9223372036854775807 Jan 1970 00:00:00 GMT",
+            "Thu, 00 Jan 1970 00:00:00 GMT",
+            "Thu, 01 Jan 1970 9223372036854775807:00:00 GMT",
+            "Thu, 01 Jan 1970 00:60:00 GMT",
+            "Thu, 01 Jan 1970 00:00:-1 GMT",
+        ] {
+            assert_eq!(parse_imf_date_unix(raw), None, "{raw}");
+        }
+    }
 
     #[test]
     fn rate_limit_delay_backs_off_and_honors_retry_after() {

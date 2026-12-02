@@ -1,5 +1,5 @@
 //! Debounced, latest-wins persistence for `state.toml`. UI-triggered mutations mark the state
-//! dirty; critical completion paths still call `persist_now` synchronously before proceeding.
+//! dirty; critical completion paths write immediately and wait before proceeding.
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use crate::config::PersistedState;
 use crate::core::engine::EngineState;
 use crate::core::log_redact::redact_log_text;
+use crate::core::model::{DownloadStatus, PendingPostProcessing};
 
 const DEBOUNCE: Duration = Duration::from_millis(300);
 const FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
@@ -69,9 +70,20 @@ impl StatePersister {
         &self.save_lock
     }
 
-    /// Snapshot and fsync immediately. Used by critical completion/finalization paths.
+    /// Snapshot and fsync immediately.
     pub(in crate::core) fn persist_now(&self) -> Result<(), String> {
         persist_snapshot(&self.state, &self.path, &self.save_lock)
+    }
+
+    /// The same write as [`Self::persist_now`], detached so async code can run it on the
+    /// blocking pool.
+    pub(in crate::core) fn persist_job(
+        &self,
+    ) -> impl FnOnce() -> Result<(), String> + Send + 'static {
+        let state = Arc::clone(&self.state);
+        let path = self.path.clone();
+        let save_lock = Arc::clone(&self.save_lock);
+        move || persist_snapshot(&state, &path, &save_lock)
     }
 }
 
@@ -136,6 +148,24 @@ fn run_worker(
     }
 }
 
+/// Running post-processing plus the loaded entries nobody picked up whose row still exists.
+fn pending_post_processing(state: &EngineState) -> Vec<PendingPostProcessing> {
+    let running = state
+        .items
+        .iter()
+        .filter(|item| matches!(item.status, DownloadStatus::Finalizing))
+        .map(|item| PendingPostProcessing {
+            id: item.id,
+            resumes: state.post_resumes.get(&item.id).copied().unwrap_or(0),
+        });
+    let deferred = state
+        .deferred_post_processing
+        .iter()
+        .filter(|entry| state.items.iter().any(|item| item.id == entry.id))
+        .copied();
+    running.chain(deferred).collect()
+}
+
 fn persist_snapshot(
     state: &Mutex<EngineState>,
     path: &Path,
@@ -151,6 +181,7 @@ fn persist_snapshot(
         PersistedState {
             items: guard.items.iter().cloned().collect(),
             stats: guard.stats,
+            post_processing: pending_post_processing(&guard),
         }
     };
     let result = persisted.save_to(path).map_err(|err| err.to_string());

@@ -322,6 +322,11 @@ async fn flush_single_stream(
     Ok(())
 }
 
+/// How often running segments force their bytes and resume metadata to disk. Each round flushes
+/// the disk cache once per download; pause, abort and completion flush on their own, so this only
+/// bounds what a crash or power loss has to fetch again.
+const META_FLUSH_INTERVAL: Duration = Duration::from_secs(5);
+
 impl DownloadEngine {
     pub(in crate::core) async fn run_ranged_segments(
         &self,
@@ -854,7 +859,7 @@ impl DownloadEngine {
         }
 
         // Periodically flush `.leanget.meta` while segments are running (skip immediate t=0 tick).
-        let mut meta_interval = tokio::time::interval(Duration::from_secs(1));
+        let mut meta_interval = tokio::time::interval(META_FLUSH_INTERVAL);
         meta_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         meta_interval.tick().await;
         let mut first_error: Option<SegmentErr> = None;

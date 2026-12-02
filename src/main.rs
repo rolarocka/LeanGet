@@ -16,6 +16,7 @@ use leanget::config::{
     PersistedState, config_path, state_path,
 };
 use leanget::core::engine::{DownloadEngine, build_engine_runtime};
+use leanget::core::log_redact::redact_log_text;
 use leanget::core::filename::resolve_filename;
 use leanget::core::model::{AddDownloadRequest, DownloadId, DownloadStatus};
 use leanget::io::diag;
@@ -28,12 +29,16 @@ use leanget::io::persist::ConfigPersister;
 use leanget::io::win32_shell;
 use leanget::io::win32_tray::{TrayController, TrayEvent};
 use leanget::io::win32_window::{
-    clamp_to_nearest_monitor, get_window_rect, set_window_bounds, shutdown_system, sleep_system,
+    clamp_to_nearest_monitor, disable_direct_composition, get_window_rect, set_window_bounds,
+    shutdown_system, sleep_system,
 };
 use leanget::ui::main_view::{MainView, bind_main_keys};
 use leanget::ui::mini_view::{MINI_HEIGHT_PX, MINI_WIDTH_PX, MiniView};
 use leanget::ui::text_input::bind_text_input_keys;
 use leanget::ui::{AppMode, SharedAppContext, format_tray_tooltip, hwnd_from_window};
+
+/// How long a quit waits for running post-processing, and then for blocking work.
+const QUIT_GRACE: Duration = Duration::from_secs(2);
 
 struct CliArgs {
     smoke_exit_ms: Option<u64>,
@@ -308,18 +313,27 @@ fn main() -> ExitCode {
     let config = Config::load_from(&cfg_path);
     let persisted = PersistedState::load_from(&st_path);
 
-    let Ok(runtime) = build_engine_runtime() else {
-        #[cfg(debug_assertions)]
-        eprintln!("[leanget] failed to create Tokio runtime");
-        return ExitCode::from(1);
+    let show_dialog = cli.smoke_exit_ms.is_none();
+    let runtime = match build_engine_runtime() {
+        Ok(runtime) => runtime,
+        Err(err) => return startup_failed("failed to create the network runtime", &err, show_dialog),
     };
 
-    let Ok(engine) = DownloadEngine::new(runtime.handle().clone(), &config, persisted, st_path)
-    else {
-        #[cfg(debug_assertions)]
-        eprintln!("[leanget] failed to initialize DownloadEngine");
-        return ExitCode::from(1);
+    let engine = match DownloadEngine::new(runtime.handle().clone(), &config, persisted, st_path) {
+        Ok(engine) => engine,
+        Err(err) => return startup_failed("failed to start the download engine", &err, show_dialog),
     };
+
+    // Only the single-instance owner picks up interrupted post-processing: smoke runs and
+    // instances without IPC share the same state file.
+    if ipc_server.is_some() {
+        let given_up = engine.resume_interrupted_post_processing();
+        if given_up > 0 {
+            diag::note(&format!(
+                "post-processing given up for {given_up} download(s) after repeated interruptions"
+            ));
+        }
+    }
 
     if let Some(url) = cli.initial_url {
         let _ = engine.add_download(AddDownloadRequest {
@@ -340,10 +354,7 @@ fn main() -> ExitCode {
     let config = Arc::new(Mutex::new(config));
     let config_persister = match ConfigPersister::new(Arc::clone(&config), cfg_path) {
         Ok(persister) => persister,
-        Err(err) => {
-            eprintln!("[leanget] failed to start the config writer: {err}");
-            return ExitCode::from(1);
-        }
+        Err(err) => return startup_failed("failed to start the config writer", &err, show_dialog),
     };
     let shared = Arc::new(SharedAppContext {
         engine: Arc::clone(&engine),
@@ -613,132 +624,11 @@ fn main() -> ExitCode {
         match shared.current_mode() {
             AppMode::Full => {
                 let smoke_ms = cli.smoke_exit_ms;
-                // `open_window` reports failures (DirectX, DirectComposition, swap chain) as a
-                // `Result`. Handing the text back to the loop lets us tell the user after GPUI
-                // has unwound instead of vanishing silently inside the callback.
-                //
-                // Some sessions reject the composition swap chain with E_OUTOFMEMORY: Windows
-                // Sandbox, RDP and VDI run on a virtual display where
-                // `CreateSwapChainForComposition` fails while a plain HWND swap chain works.
-                // GPUI can build the window without DirectComposition, but it reads that switch
-                // when the platform is created, so the retry has to start a fresh one.
-                let mut failures: Vec<String> = Vec::new();
-                // A retry that succeeds must clear the earlier failure: only a loop that ran out
-                // of attempts is fatal.
-                let mut window_opened = false;
-                for attempt in 0..2 {
-                    if attempt > 0 {
-                        diag::note("window failed, retrying with DirectComposition disabled");
-                        // SAFETY: `WindowsPlatform::new` reads this variable on the UI thread
-                        // immediately after, and no other thread reads the process environment.
-                        unsafe {
-                            std::env::set_var("GPUI_DISABLE_DIRECT_COMPOSITION", "1");
-                        }
-                        // The failed attempt asked for Quit; the retry has to run the UI again.
-                        shared.request_mode(AppMode::Full);
-                    }
-                    let window_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
-                    let window_error_slot = Arc::clone(&window_error);
-                    let shared_ui = Arc::clone(&shared);
-
-                    Application::new()
-                        .with_assets(leanget::ui::assets::EmbeddedAssets)
-                        .run(move |cx: &mut App| {
-                            bind_text_input_keys(cx);
-                            bind_main_keys(cx);
-
-                            let saved = shared_ui.config_snapshot().main_window_size;
-                            let (win_w, win_h) = saved.map_or(
-                                (MainWindowSize::DEFAULT_WIDTH, MainWindowSize::DEFAULT_HEIGHT),
-                                |s| (s.width, s.height),
-                            );
-                            let bounds = Bounds::centered(
-                                None,
-                                size(px(win_w as f32), px(win_h as f32)),
-                                cx,
-                            );
-                            let options = WindowOptions {
-                                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                                // Below this width the toolbar and status bar clip their controls.
-                                window_min_size: Some(size(px(640.0), px(400.0))),
-                                titlebar: Some(TitlebarOptions {
-                                    title: Some("LeanGet".into()),
-                                    ..Default::default()
-                                }),
-                                ..Default::default()
-                            };
-
-                            let shared_view = Arc::clone(&shared_ui);
-                            let opened = cx.open_window(options, |window, cx| {
-                                let view = cx.new(|cx| MainView::new(shared_view, window, cx));
-                                // A 760x520 window at 200% DPI is taller than a 1080p work area;
-                                // clamp before the first paint so the footer stays reachable.
-                                if let Some(hwnd) = hwnd_from_window(window)
-                                    && let Some(rect) = get_window_rect(hwnd)
-                                {
-                                    let clamped = clamp_to_nearest_monitor(rect);
-                                    if clamped != rect {
-                                        set_window_bounds(hwnd, clamped);
-                                    }
-                                }
-                                view
-                            });
-                            if let Err(err) = opened {
-                                diag::note(&format!("open_window failed: {err:#}"));
-                                *window_error_slot
-                                    .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                                    Some(format!("The main window could not be opened.\n\n{err:#}"));
-                                shared_ui.request_mode(AppMode::Quit);
-                                cx.quit();
-                                return;
-                            }
-                            // The window is up: later panics are logged but no longer block the UI.
-                            diag::mark_ui_ready();
-                            diag::note("full view open");
-
-                            cx.activate(true);
-
-                            if let Some(ms) = smoke_ms {
-                                let shared_smoke = Arc::clone(&shared_ui);
-                                cx.spawn(async move |cx| {
-                                    cx.background_executor()
-                                        .timer(Duration::from_millis(ms))
-                                        .await;
-                                    shared_smoke.request_mode(AppMode::Quit);
-                                    let _ = cx.update(|cx| cx.quit());
-                                })
-                                .detach();
-                            }
-                        });
-
-                    diag::note(&format!(
-                        "gpui loop returned (full), mode={:?}",
-                        shared.current_mode()
-                    ));
-                    match window_error
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .take()
-                    {
-                        Some(detail) => {
-                            // Label the attempt so a log from a user machine says which path
-                            // failed without needing the source.
-                            let path = if attempt == 0 {
-                                "with DirectComposition"
-                            } else {
-                                "without DirectComposition"
-                            };
-                            failures.push(format!("{path}: {detail}"));
-                        }
-                        None => {
-                            window_opened = true;
-                            break;
-                        }
-                    }
-                }
-
-                if let Some(detail) = fatal_window_message(window_opened, &failures) {
+                let failure = open_window_with_fallback(
+                    || prepare_composition_retry(&shared, AppMode::Full),
+                    || run_full_window(&shared, smoke_ms),
+                );
+                if let Some(detail) = failure {
                     window_failure = true;
                     // A smoke run must fail without a modal box: nothing would click it.
                     if smoke_ms.is_none() {
@@ -757,53 +647,10 @@ fn main() -> ExitCode {
                 }
             }
             AppMode::Mini => {
-                let shared_ui = Arc::clone(&shared);
-                let window_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
-                let window_error_slot = Arc::clone(&window_error);
-
-                Application::new().with_assets(leanget::ui::assets::EmbeddedAssets).run(move |cx: &mut App| {
-                    let bounds = Bounds::centered(
-                        None,
-                        size(px(MINI_WIDTH_PX), px(MINI_HEIGHT_PX)),
-                        cx,
-                    );
-                    let options = WindowOptions {
-                        window_bounds: Some(WindowBounds::Windowed(bounds)),
-                        titlebar: None,
-                        kind: WindowKind::PopUp,
-                        window_background: WindowBackgroundAppearance::Transparent,
-                        is_movable: true,
-                        ..Default::default()
-                    };
-
-                    let shared_view = Arc::clone(&shared_ui);
-                    let opened = cx.open_window(options, |window, cx| {
-                        cx.new(|cx| MiniView::new(shared_view, window, cx))
-                    });
-                    if let Err(err) = opened {
-                        diag::note(&format!("open_window failed (mini): {err:#}"));
-                        *window_error_slot
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                            Some(format!("The mini window could not be opened.\n\n{err:#}"));
-                        shared_ui.request_mode(AppMode::Quit);
-                        cx.quit();
-                        return;
-                    }
-                    diag::mark_ui_ready();
-                    diag::note("mini view open");
-
-                    cx.activate(true);
-                });
-
-                diag::note(&format!(
-                    "gpui loop returned (mini), mode={:?}",
-                    shared.current_mode()
-                ));
-                let failure = window_error
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .take();
+                let failure = open_window_with_fallback(
+                    || prepare_composition_retry(&shared, AppMode::Mini),
+                    || run_mini_window(&shared),
+                );
                 if let Some(detail) = failure {
                     window_failure = true;
                     // Deliberately outside the GPUI callback (see the Full branch).
@@ -845,6 +692,8 @@ fn main() -> ExitCode {
     if let Err(err) = shared.flush_config() {
         eprintln!("[leanget] final config save failed: {err}");
     }
+    engine.wait_for_post_processing(QUIT_GRACE);
+    engine.forgive_interrupted_post_processing();
     if let Err(err) = engine.flush_state() {
         eprintln!("[leanget] final state save failed: {err}");
     }
@@ -855,7 +704,7 @@ fn main() -> ExitCode {
     drop(tray_cell);
     drop(shared);
     drop(engine);
-    runtime.shutdown_timeout(Duration::from_secs(2));
+    runtime.shutdown_timeout(QUIT_GRACE);
     drop(ipc_server);
 
     // A downloaded update that was not applied through "Restart to update" installs once this
@@ -869,6 +718,197 @@ fn main() -> ExitCode {
         return ExitCode::from(1);
     }
     ExitCode::SUCCESS
+}
+
+/// Runs one window session and, when it could not create its window, a second one without
+/// DirectComposition. `session` returns the error text of a failed attempt. `Some` is the text
+/// for the fatal dialog.
+///
+/// Some sessions reject the composition swap chain with E_OUTOFMEMORY: Windows Sandbox, RDP and
+/// VDI run on a virtual display where `CreateSwapChainForComposition` fails while a plain HWND
+/// swap chain works. GPUI can build the window without DirectComposition, but it reads that
+/// switch when the platform is created, so the retry has to start a fresh one.
+fn open_window_with_fallback(
+    prepare_retry: impl FnOnce(),
+    mut session: impl FnMut() -> Option<String>,
+) -> Option<String> {
+    let mut failures: Vec<String> = Vec::new();
+    let mut prepare_retry = Some(prepare_retry);
+    let mut window_opened = false;
+    for path in ["first attempt", "without DirectComposition"] {
+        if !failures.is_empty()
+            && let Some(prepare) = prepare_retry.take()
+        {
+            prepare();
+        }
+        match session() {
+            // Label the attempts so a log from a user machine says which path failed.
+            Some(detail) => failures.push(format!("{path}: {detail}")),
+            None => {
+                window_opened = true;
+                break;
+            }
+        }
+    }
+    fatal_window_message(window_opened, &failures)
+}
+
+fn prepare_composition_retry(shared: &SharedAppContext, mode: AppMode) {
+    diag::note("window failed, retrying with DirectComposition disabled");
+    disable_direct_composition();
+    // The failed attempt asked for Quit; the retry has to run the UI again.
+    shared.request_mode(mode);
+}
+
+/// One main-window GPUI session. `open_window` reports failures (DirectX, DirectComposition,
+/// swap chain) as a `Result`; handing the text back lets the caller tell the user after GPUI has
+/// unwound instead of vanishing silently inside the callback.
+fn run_full_window(shared: &Arc<SharedAppContext>, smoke_ms: Option<u64>) -> Option<String> {
+    let window_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let window_error_slot = Arc::clone(&window_error);
+    let shared_ui = Arc::clone(shared);
+
+    Application::new()
+        .with_assets(leanget::ui::assets::EmbeddedAssets)
+        .run(move |cx: &mut App| {
+            bind_text_input_keys(cx);
+            bind_main_keys(cx);
+
+            let saved = shared_ui.config_snapshot().main_window_size;
+            let (win_w, win_h) = saved.map_or(
+                (MainWindowSize::DEFAULT_WIDTH, MainWindowSize::DEFAULT_HEIGHT),
+                |s| (s.width, s.height),
+            );
+            let bounds = Bounds::centered(
+                None,
+                size(px(win_w as f32), px(win_h as f32)),
+                cx,
+            );
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                // Below this width the toolbar and status bar clip their controls.
+                window_min_size: Some(size(px(640.0), px(400.0))),
+                titlebar: Some(TitlebarOptions {
+                    title: Some("LeanGet".into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+
+            let shared_view = Arc::clone(&shared_ui);
+            let opened = cx.open_window(options, |window, cx| {
+                let view = cx.new(|cx| MainView::new(shared_view, window, cx));
+                // A 760x520 window at 200% DPI is taller than a 1080p work area;
+                // clamp before the first paint so the footer stays reachable.
+                if let Some(hwnd) = hwnd_from_window(window)
+                    && let Some(rect) = get_window_rect(hwnd)
+                {
+                    let clamped = clamp_to_nearest_monitor(rect);
+                    if clamped != rect {
+                        set_window_bounds(hwnd, clamped);
+                    }
+                }
+                view
+            });
+            if let Err(err) = opened {
+                diag::note(&format!("open_window failed: {err:#}"));
+                *window_error_slot
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                    Some(format!("The main window could not be opened.\n\n{err:#}"));
+                shared_ui.request_mode(AppMode::Quit);
+                cx.quit();
+                return;
+            }
+            // The window is up: later panics are logged but no longer block the UI.
+            diag::mark_ui_ready();
+            diag::note("full view open");
+
+            cx.activate(true);
+
+            if let Some(ms) = smoke_ms {
+                let shared_smoke = Arc::clone(&shared_ui);
+                cx.spawn(async move |cx| {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(ms))
+                        .await;
+                    shared_smoke.request_mode(AppMode::Quit);
+                    let _ = cx.update(|cx| cx.quit());
+                })
+                .detach();
+            }
+        });
+
+    diag::note(&format!(
+        "gpui loop returned (full), mode={:?}",
+        shared.current_mode()
+    ));
+    window_error
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take()
+}
+
+/// One Mini-View GPUI session; reports a window failure like [`run_full_window`].
+fn run_mini_window(shared: &Arc<SharedAppContext>) -> Option<String> {
+    let window_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let window_error_slot = Arc::clone(&window_error);
+    let shared_ui = Arc::clone(shared);
+
+    Application::new().with_assets(leanget::ui::assets::EmbeddedAssets).run(move |cx: &mut App| {
+        let bounds = Bounds::centered(
+            None,
+            size(px(MINI_WIDTH_PX), px(MINI_HEIGHT_PX)),
+            cx,
+        );
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            titlebar: None,
+            kind: WindowKind::PopUp,
+            window_background: WindowBackgroundAppearance::Transparent,
+            is_movable: true,
+            ..Default::default()
+        };
+
+        let shared_view = Arc::clone(&shared_ui);
+        let opened = cx.open_window(options, |window, cx| {
+            cx.new(|cx| MiniView::new(shared_view, window, cx))
+        });
+        if let Err(err) = opened {
+            diag::note(&format!("open_window failed (mini): {err:#}"));
+            *window_error_slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                Some(format!("The mini window could not be opened.\n\n{err:#}"));
+            shared_ui.request_mode(AppMode::Quit);
+            cx.quit();
+            return;
+        }
+        diag::mark_ui_ready();
+        diag::note("mini view open");
+
+        cx.activate(true);
+    });
+
+    diag::note(&format!(
+        "gpui loop returned (mini), mode={:?}",
+        shared.current_mode()
+    ));
+    window_error
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take()
+}
+
+/// A windowless release build has no console: a failed start has to reach the log and the user.
+fn startup_failed(step: &str, error: &dyn std::fmt::Display, show_dialog: bool) -> ExitCode {
+    let detail = redact_log_text(&format!("{step}: {error}"));
+    diag::note(&detail);
+    eprintln!("[leanget] {detail}");
+    if show_dialog {
+        diag::show_fatal(&detail);
+    }
+    ExitCode::from(1)
 }
 
 /// Text for the fatal dialog after the main-window attempts, or `None` when one of them opened a
@@ -891,6 +931,25 @@ mod tests {
 
     // The composition retry succeeds in Sandbox/VDI; showing the first attempt's error afterwards
     // would pop "LeanGet stopped" on exit even though the window is up.
+    #[test]
+    fn a_failed_window_is_retried_once_and_only_two_failures_are_fatal() {
+        let mut retries = 0;
+        let mut attempts = vec![None, Some("0x8007000E".to_string())];
+        let message = open_window_with_fallback(|| retries += 1, || attempts.pop().flatten());
+        assert_eq!((message, retries), (None, 1));
+
+        let mut retries = 0;
+        let message = open_window_with_fallback(|| retries += 1, || Some("boom".to_string()));
+        assert_eq!(retries, 1);
+        let message = message.expect("both attempts failed");
+        assert!(message.contains("first attempt: boom"), "{message}");
+        assert!(message.contains("without DirectComposition: boom"), "{message}");
+
+        let mut retries = 0;
+        assert_eq!(open_window_with_fallback(|| retries += 1, || None), None);
+        assert_eq!(retries, 0);
+    }
+
     #[test]
     fn a_successful_window_retry_is_not_reported_as_fatal() {
         let failures = vec!["with DirectComposition: 0x8007000E".to_string()];

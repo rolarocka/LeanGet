@@ -1,6 +1,9 @@
 use std::mem::size_of;
 
-use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LUID, POINT, RECT, S_FALSE, S_OK};
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_NOT_ALL_ASSIGNED, GetLastError, HANDLE, HWND, LUID, POINT, RECT, S_FALSE,
+    S_OK,
+};
 use windows::Win32::Graphics::Dwm::{
     DWMSBT_MAINWINDOW, DWMSBT_NONE, DWMSBT_TRANSIENTWINDOW, DWMWA_SYSTEMBACKDROP_TYPE,
     DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute,
@@ -368,6 +371,17 @@ impl Drop for OwnedTokenHandle {
     }
 }
 
+/// Tells GPUI to build its next platform without DirectComposition (it reads this variable in
+/// `WindowsPlatform::new`).
+pub fn disable_direct_composition() {
+    // SAFETY: `set_var` is only unsound where another thread can read the environment without
+    // synchronization. LeanGet builds for Windows only, where the standard library documents it
+    // as safe in multithreaded programs: reads and writes go through the Win32 environment API.
+    unsafe {
+        std::env::set_var("GPUI_DISABLE_DIRECT_COMPOSITION", "1");
+    }
+}
+
 /// Enables `SeShutdownPrivilege` on the current process token. Windows requires it for
 /// `ExitWindowsEx`, and some configurations also require it for `SetSuspendState`.
 fn enable_shutdown_privilege() -> Result<(), Win32WindowError> {
@@ -392,6 +406,10 @@ fn enable_shutdown_privilege() -> Result<(), Win32WindowError> {
             }],
         };
         AdjustTokenPrivileges(token.0, false, Some(&tp), 0, None, None)?;
+        // The call also succeeds when the token does not hold the privilege at all.
+        if GetLastError() == ERROR_NOT_ALL_ASSIGNED {
+            return Err(Win32WindowError::Win32(windows::core::Error::from_win32()));
+        }
         Ok(())
     }
 }

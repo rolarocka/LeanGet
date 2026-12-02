@@ -37,6 +37,8 @@ const REGISTRATION_STATUS_TTL: Duration = Duration::from_secs(2);
 
 pub struct SettingsView {
     shared: Arc<SharedAppContext>,
+    /// Theme the text inputs currently carry.
+    input_theme: ThemeTokens,
     focus_handle: gpui::FocusHandle,
     back_handle: gpui::FocusHandle,
     /// Stable per-control focus handles, keyed by element id, so Tab order and the focus ring
@@ -128,9 +130,9 @@ fn check_updates_blocking(engine: &DownloadEngine) -> UpdateUi {
             Err(err) => UpdateUi::Failed(err),
         },
         Ok(None) => {
-            let checked = tokio::runtime::Runtime::new()
-                .map_err(|e| e.to_string())
-                .and_then(|rt| rt.block_on(engine.check_for_updates()));
+            let checked = engine
+                .runtime_handle()
+                .block_on(engine.check_for_updates());
             match checked {
                 Ok(info) if info.is_newer => UpdateUi::Release(info),
                 Ok(info) => UpdateUi::UpToDate(info.latest_tag),
@@ -237,6 +239,7 @@ impl SettingsView {
 
         Self {
             shared,
+            input_theme: theme,
             focus_handle: cx.focus_handle(),
             back_handle: cx.focus_handle().tab_stop(true),
             focus_handles: HashMap::new(),
@@ -438,7 +441,13 @@ impl SettingsView {
             )
     }
 
-    pub fn sync_theme(&mut self, theme: ThemeTokens, cx: &mut Context<Self>) {        self.ext_id_input.update(cx, |input, cx| input.set_theme(theme, cx));
+    pub fn sync_theme(&mut self, theme: ThemeTokens, cx: &mut Context<Self>) {
+        // Rendering calls this every frame; the inputs only need an update after a change.
+        if self.input_theme == theme {
+            return;
+        }
+        self.input_theme = theme;
+        self.ext_id_input.update(cx, |input, cx| input.set_theme(theme, cx));
         self.custom_accent_input
             .update(cx, |input, cx| input.set_theme(theme, cx));
         self.custom_bg_input
@@ -931,8 +940,7 @@ impl SettingsView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let cfg = self.shared.config_snapshot();
-        // Keep the extension-ID input in step with the resolved theme (e.g. a System dark/light
-        // flip); `set_theme` is a no-op when nothing changed, so this cannot cause a redraw loop.
+        // Keep the text inputs in step with the resolved theme (e.g. a System dark/light flip).
         self.sync_theme(theme, cx);
         self.track_input_cards(cx);
         let save_error = SharedAppContext::last_config_error();

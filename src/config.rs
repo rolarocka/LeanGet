@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use url::Url;
 
-use crate::core::model::{DownloadItem, DownloadStatus, PersistedStats};
+use crate::core::model::{DownloadItem, DownloadStatus, PendingPostProcessing, PersistedStats};
 use crate::io::atomic_fs::{self, FsError};
 
 #[derive(Debug, thiserror::Error)]
@@ -463,6 +463,9 @@ impl Config {
 pub struct PersistedState {
     pub items: Vec<DownloadItem>,
     pub stats: PersistedStats,
+    /// Rows to finish post-processing for at the next start.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub post_processing: Vec<PendingPostProcessing>,
 }
 
 impl PersistedState {
@@ -482,6 +485,18 @@ impl PersistedState {
                     }
                     item.speed_bps = 0;
                     item.eta_secs = None;
+                    // The final rename already happened, so only post-processing was cut off.
+                    // Treating it as unfinished would download the file a second time.
+                    if matches!(item.status, DownloadStatus::Finalizing) {
+                        item.status = DownloadStatus::Completed;
+                        item.eta_secs = Some(0);
+                        if !state.post_processing.iter().any(|p| p.id == item.id) {
+                            state.post_processing.push(PendingPostProcessing {
+                                id: item.id,
+                                resumes: 0,
+                            });
+                        }
+                    }
                 }
                 state
             }
@@ -885,6 +900,7 @@ mod tests {
                 sha256_verified: None,
             }],
             stats: PersistedStats::default(),
+            ..Default::default()
         };
         state.save_to(&path).expect("save state");
 
@@ -893,6 +909,32 @@ mod tests {
         assert_eq!(loaded.items[0].status, DownloadStatus::Paused);
         assert_eq!(loaded.items[0].speed_bps, 0);
         assert_eq!(loaded.items[0].eta_secs, None);
+
+        // A quit or crash during post-processing: the file is already in place, so the row must
+        // come back as finished instead of being downloaded again. On disk it reads as
+        // `Completed`, which older builds understand, plus the pending entry.
+        let mut finalizing = state.clone();
+        finalizing.items[0].status = DownloadStatus::Finalizing;
+        finalizing.post_processing = vec![PendingPostProcessing {
+            id: DownloadId(1),
+            resumes: 1,
+        }];
+        finalizing.save_to(&path).expect("save finalizing state");
+        let saved = fs::read_to_string(&path).expect("saved text");
+        assert!(!saved.contains("Finalizing"), "{saved}");
+        let loaded = PersistedState::load_from(&path);
+        assert_eq!(loaded.items.len(), 1);
+        assert_eq!(loaded.items[0].status, DownloadStatus::Completed);
+        assert_eq!(loaded.items[0].speed_bps, 0);
+        assert_eq!(loaded.post_processing, finalizing.post_processing);
+
+        // A file that carries the variant name itself is normalized the same way.
+        fs::write(&path, saved.replace("\"Completed\"", "\"Finalizing\"")).expect("rewrite");
+        let loaded = PersistedState::load_from(&path);
+        assert_eq!(loaded.items[0].status, DownloadStatus::Completed);
+        assert_eq!(loaded.items[0].speed_bps, 0);
+        assert_eq!(loaded.items[0].eta_secs, Some(0));
+        assert_eq!(loaded.post_processing.len(), 1);
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
@@ -20,11 +20,12 @@ use crate::core::http::{
     ProbeResult, build_http_client, build_redirectless_http_client, referer_for_request, same_origin,
 };
 use crate::core::model::{
-    AddDownloadRequest, DownloadId, DownloadItem, DownloadStatus, EngineSnapshot, PersistedStats,
+    AddDownloadRequest, DownloadId, DownloadItem, DownloadStatus, EngineSnapshot,
+    PendingPostProcessing, PersistedStats,
 };
 use crate::core::part_file::{load_part_meta, save_part_meta, unix_now};
 use crate::core::archive::ZoneMark;
-use crate::core::remote_zip::{self, RemoteZipEntry};
+use crate::core::remote_zip::{self, ExtractDestination, RemoteZipEntry, RemoteZipIndex};
 use crate::core::state_persist::StatePersister;
 use crate::core::throttle::GlobalThrottle;
 use crate::core::update::{UpdateInfo, check_latest_release};
@@ -165,6 +166,9 @@ fn stable_eta_secs(
 }
 
 pub(in crate::core) const HOST_BACKOFF_SECS: u64 = 120;
+/// Starts that may pick up the same interrupted post-processing again. Bounded so a file that
+/// takes the process down cannot do so on every start.
+pub(in crate::core) const MAX_POST_PROCESSING_RESUMES: u8 = 2;
 pub(in crate::core) const HOST_CAP_LIMIT: usize = 64;
 
 pub(in crate::core) struct EngineState {
@@ -187,6 +191,13 @@ pub(in crate::core) struct EngineState {
     pub(in crate::core) active: HashMap<DownloadId, ActiveControl>,
     /// Queue-ordered priority IDs requested via `download_next` (started ahead of regular FIFO).
     pub(in crate::core) priority_ids: Vec<DownloadId>,
+    /// Rows whose post-processing this run picked up again, with the attempt count.
+    pub(in crate::core) post_resumes: HashMap<DownloadId, u8>,
+    /// Interrupted post-processing loaded from disk and not picked up (yet). Saved back, so an
+    /// instance that never resumes does not lose it.
+    pub(in crate::core) deferred_post_processing: Vec<PendingPostProcessing>,
+    /// Rows whose resume metadata is being rewritten for a new URL; they must not start.
+    pub(in crate::core) relinking: HashSet<DownloadId>,
 }
 
 pub struct DownloadEngine {
@@ -206,6 +217,16 @@ pub struct DownloadEngine {
     pub(in crate::core) state_persister: StatePersister,
     pub(in crate::core) snapshot_tx: watch::Sender<EngineSnapshot>,
     pub(in crate::core) ticker_running: AtomicBool,
+    /// Lets a test hold a task between the final rename and its post-processing.
+    #[cfg(test)]
+    pub(in crate::core) post_processing_gate: Mutex<Option<Arc<PostProcessingGate>>>,
+}
+
+#[cfg(test)]
+#[derive(Default)]
+pub(in crate::core) struct PostProcessingGate {
+    pub(in crate::core) reached: tokio::sync::Notify,
+    pub(in crate::core) release: tokio::sync::Notify,
 }
 
 
@@ -313,6 +334,9 @@ impl DownloadEngine {
             stats: persisted.stats,
             active: HashMap::new(),
             priority_ids: Vec::new(),
+            post_resumes: HashMap::new(),
+            deferred_post_processing: persisted.post_processing,
+            relinking: HashSet::new(),
         };
 
         let initial_snapshot = build_snapshot(&initial_state, throttle.limit_bps());
@@ -338,7 +362,118 @@ impl DownloadEngine {
             state_persister,
             snapshot_tx,
             ticker_running: AtomicBool::new(false),
+            #[cfg(test)]
+            post_processing_gate: Mutex::new(None),
         }))
+    }
+
+    /// Finishes SHA-256 and extraction for downloads that a quit or crash interrupted after the
+    /// final rename. Only the instance that owns the state file may call this: smoke runs and
+    /// instances without IPC share it. The attempt is saved before any work starts. Returns how
+    /// many downloads were given up after [`MAX_POST_PROCESSING_RESUMES`] interrupted attempts.
+    pub fn resume_interrupted_post_processing(self: &Arc<Self>) -> usize {
+        let mut started = Vec::new();
+        let mut given_up = 0usize;
+        let mut taken = false;
+        if let Ok(mut guard) = self.state.lock() {
+            let pending = std::mem::take(&mut guard.deferred_post_processing);
+            taken = !pending.is_empty();
+            for entry in &pending {
+                let Some(idx) = guard.items.iter().position(|item| {
+                    item.id == entry.id
+                        && matches!(item.status, DownloadStatus::Completed)
+                        && item.target_path.is_file()
+                }) else {
+                    continue;
+                };
+                if entry.resumes >= MAX_POST_PROCESSING_RESUMES {
+                    given_up += 1;
+                    continue;
+                }
+                guard.post_resumes.insert(entry.id, entry.resumes + 1);
+                let items = Arc::make_mut(&mut guard.items);
+                items[idx].status = DownloadStatus::Finalizing;
+                items[idx].eta_secs = Some(0);
+                let item = items[idx].clone();
+                let (cancel_rx, live_bytes) =
+                    Self::register_task(&mut guard, item.id, item.downloaded_bytes);
+                started.push((item, cancel_rx, live_bytes));
+            }
+        }
+        if taken {
+            self.persist_state();
+        }
+        if started.is_empty() {
+            return given_up;
+        }
+        self.publish_snapshot();
+        self.ensure_ticker();
+        for (item, cancel_rx, live_bytes) in started {
+            let engine = Arc::clone(self);
+            self.runtime.spawn(async move {
+                engine
+                    .run_download_task(item, 1, cancel_rx, live_bytes)
+                    .await;
+            });
+        }
+        given_up
+    }
+
+    /// Blocks until no post-processing is running, at most for `limit`. Called on quit while the
+    /// runtime is still alive: work that ends during the grace period gets recorded as done
+    /// instead of being repeated at the next start. Not for use on a runtime thread.
+    pub fn wait_for_post_processing(&self, limit: Duration) {
+        let deadline = Instant::now() + limit;
+        while Instant::now() < deadline {
+            let running = self.state.lock().is_ok_and(|guard| {
+                guard.items.iter().any(|item| {
+                    matches!(item.status, DownloadStatus::Finalizing)
+                        && guard.active.contains_key(&item.id)
+                })
+            });
+            if !running {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    /// Call on an orderly quit before the final state write: being asked to quit is not the
+    /// crash that the resume limit protects against.
+    pub fn forgive_interrupted_post_processing(&self) {
+        if let Ok(mut guard) = self.state.lock() {
+            for resumes in guard.post_resumes.values_mut() {
+                *resumes = 0;
+            }
+        }
+    }
+
+    /// Takes a concurrency slot for `id` and returns what its task needs to observe.
+    fn register_task(
+        guard: &mut EngineState,
+        id: DownloadId,
+        initial_bytes: u64,
+    ) -> (watch::Receiver<StopReason>, Arc<AtomicU64>) {
+        let (cancel_tx, cancel_rx) = watch::channel(StopReason::Running);
+        let live_bytes = Arc::new(AtomicU64::new(initial_bytes));
+        guard.active.insert(
+            id,
+            ActiveControl {
+                cancel_tx,
+                live_bytes: Arc::clone(&live_bytes),
+                last_sample_bytes: initial_bytes,
+                last_sample_at: Instant::now(),
+                smoothed_speed: 0.0,
+                eta_speed: 0.0,
+                eta_warm_secs: 0.0,
+                eta_shown: None,
+                eta_shown_at: None,
+                resume_after_stop: false,
+                delete_target_on_remove: false,
+                segment_counters: Arc::new(Mutex::new(Vec::new())),
+            },
+        );
+        (cancel_rx, live_bytes)
     }
 
     pub(in crate::core) fn http_client(&self) -> Client {
@@ -464,7 +599,7 @@ impl DownloadEngine {
         url: &str,
         headers: &HeaderMap,
         cancel: &tokio::sync::watch::Receiver<()>,
-    ) -> Result<Vec<RemoteZipEntry>, String> {
+    ) -> Result<RemoteZipIndex, String> {
         if let Some(message) = self.proxy_config_error() {
             return Err(format!(
                 "Remote-ZIP access is blocked until the proxy configuration is fixed: {message}"
@@ -483,6 +618,7 @@ impl DownloadEngine {
         headers: &HeaderMap,
         cancel: &tokio::sync::watch::Receiver<()>,
         entries: &[RemoteZipEntry],
+        validator: Option<&str>,
         dest_root: PathBuf,
     ) -> Result<Vec<PathBuf>, String> {
         if let Some(message) = self.proxy_config_error() {
@@ -505,7 +641,11 @@ impl DownloadEngine {
             referrer,
             host_url: Some(url.to_string()),
         });
-        remote_zip::extract_entries(&client, url, headers, entries, &dest_root, zone.as_ref(), cancel)
+        let destination = ExtractDestination {
+            root: &dest_root,
+            zone: zone.as_ref(),
+        };
+        remote_zip::extract_entries(&client, url, headers, entries, destination, validator, cancel)
             .await
             .map_err(|err| err.to_string())
     }
@@ -518,8 +658,10 @@ impl DownloadEngine {
             .items
             .iter()
             .find(|item| {
-                matches!(item.status, DownloadStatus::Completed)
-                    && item.url == normalized
+                matches!(
+                    item.status,
+                    DownloadStatus::Finalizing | DownloadStatus::Completed
+                ) && item.url == normalized
                     && item.target_path.is_file()
             })
             .cloned()
@@ -607,84 +749,77 @@ impl DownloadEngine {
             return Err(EngineError::UnsupportedScheme);
         }
 
-        let id = {
-            let mut guard = self.state.lock().map_err(|_| {
-                EngineError::Io(std::io::Error::other("engine state mutex poisoned"))
-            })?;
-            let id = DownloadId(guard.next_id);
-            guard.next_id = guard.next_id.saturating_add(1);
-
-            let base_dir = req
-                .target_dir
-                .clone()
-                .unwrap_or_else(|| guard.download_dir.clone());
-            let initial_name = resolve_filename(None, parsed.as_str(), req.filename.as_deref());
-            let matched_sub = if req.target_dir.is_none() {
-                matching_site_rule(&guard.site_rules, &parsed)
-                    .and_then(|r| r.subfolder.as_deref())
-                    .map(sanitize_windows_filename)
-                    .filter(|s| !s.is_empty())
-            } else {
-                None
+        let initial_name = resolve_filename(None, parsed.as_str(), req.filename.as_deref());
+        let poisoned =
+            || EngineError::Io(std::io::Error::other("engine state mutex poisoned"));
+        // Name deduplication probes the disk, so it runs outside the state lock: snapshot the
+        // reserved names, probe, then commit only if the name is still free.
+        let (mut guard, target_path) = loop {
+            let (dir, reserved) = {
+                let guard = self.state.lock().map_err(|_| poisoned())?;
+                let reserved: HashSet<String> = guard
+                    .items
+                    .iter()
+                    .map(|i| i.target_path.to_string_lossy().to_lowercase())
+                    .collect();
+                let dir = new_download_dir(&guard, req.target_dir.as_deref(), &parsed, &initial_name);
+                (dir, reserved)
             };
-            let dir = if let Some(sub) = matched_sub {
-                base_dir.join(sub)
-            } else if guard.organize_by_file_type
-                && let Some(sub) = category_subfolder_for(&initial_name)
-            {
-                base_dir.join(sub)
-            } else {
-                base_dir
-            };
-            let reserved: HashSet<String> = guard
+            let candidate = deduplicate_path_avoiding(&dir, &initial_name, &reserved);
+            let key = candidate.to_string_lossy().to_lowercase();
+            let guard = self.state.lock().map_err(|_| poisoned())?;
+            if !guard
                 .items
                 .iter()
-                .map(|i| i.target_path.to_string_lossy().to_lowercase())
-                .collect();
-            let target_path = deduplicate_path_avoiding(&dir, &initial_name, &reserved);
-            let filename = target_path
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or(initial_name);
-            let part_path = part_path_for(&target_path);
-            let meta_path = meta_path_for(&target_path);
-
-            let cookies = req.cookies.filter(|s| !s.trim().is_empty());
-            let had_cookies = cookies.is_some();
-            let expected_sha256 = req
-                .expected_sha256
-                .as_deref()
-                .and_then(extract_sha256_from_text);
-
-            let item = DownloadItem {
-                id,
-                url: parsed.to_string(),
-                filename,
-                target_path,
-                part_path,
-                meta_path,
-                status: DownloadStatus::Queued,
-                total_bytes: None,
-                downloaded_bytes: 0,
-                speed_bps: 0,
-                eta_secs: None,
-                supports_ranges: false,
-                etag: None,
-                last_modified: None,
-                referrer: req.referrer.filter(|s| !s.trim().is_empty()),
-                user_agent: req.user_agent.filter(|s| !s.trim().is_empty()),
-                cookies,
-                had_cookies,
-                created_at_unix: unix_now(),
-                segment_progress: Vec::new(),
-                expected_sha256,
-                sha256_verified: None,
-            };
-
-            Arc::make_mut(&mut guard.items).push_front(item);
-            guard.ids_revision = guard.ids_revision.wrapping_add(1);
-            id
+                .any(|i| i.target_path.to_string_lossy().to_lowercase() == key)
+            {
+                break (guard, candidate);
+            }
         };
+        let id = DownloadId(guard.next_id);
+        guard.next_id = guard.next_id.saturating_add(1);
+        let filename = target_path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or(initial_name);
+        let part_path = part_path_for(&target_path);
+        let meta_path = meta_path_for(&target_path);
+
+        let cookies = req.cookies.filter(|s| !s.trim().is_empty());
+        let had_cookies = cookies.is_some();
+        let expected_sha256 = req
+            .expected_sha256
+            .as_deref()
+            .and_then(extract_sha256_from_text);
+
+        let item = DownloadItem {
+            id,
+            url: parsed.to_string(),
+            filename,
+            target_path,
+            part_path,
+            meta_path,
+            status: DownloadStatus::Queued,
+            total_bytes: None,
+            downloaded_bytes: 0,
+            speed_bps: 0,
+            eta_secs: None,
+            supports_ranges: false,
+            etag: None,
+            last_modified: None,
+            referrer: req.referrer.filter(|s| !s.trim().is_empty()),
+            user_agent: req.user_agent.filter(|s| !s.trim().is_empty()),
+            cookies,
+            had_cookies,
+            created_at_unix: unix_now(),
+            segment_progress: Vec::new(),
+            expected_sha256,
+            sha256_verified: None,
+        };
+
+        Arc::make_mut(&mut guard.items).push_front(item);
+        guard.ids_revision = guard.ids_revision.wrapping_add(1);
+        drop(guard);
 
         self.request_persist_state();
         self.publish_snapshot();
@@ -755,7 +890,8 @@ impl DownloadEngine {
                 if *ctrl.cancel_tx.borrow() == StopReason::Pause {
                     ctrl.resume_after_stop = true;
                 }
-            } else if let Some(idx) = guard.items.iter().position(|i| i.id == id)
+            } else if !guard.relinking.contains(&id)
+                && let Some(idx) = guard.items.iter().position(|i| i.id == id)
                 && matches!(
                     guard.items[idx].status,
                     DownloadStatus::Queued | DownloadStatus::Paused | DownloadStatus::Failed { .. }
@@ -834,6 +970,11 @@ impl DownloadEngine {
                     "pause the download before updating its URL".to_string(),
                 ));
             }
+            if guard.relinking.contains(&id) {
+                return Err(EngineError::InvalidUrl(
+                    "the URL of this download is already being updated".to_string(),
+                ));
+            }
             let Some(item) = Arc::make_mut(&mut guard.items)
                 .iter_mut()
                 .find(|i| i.id == id)
@@ -857,16 +998,30 @@ impl DownloadEngine {
             if let Some(c) = new_cookies.filter(|s| !s.trim().is_empty()) {
                 item.cookies = Some(c);
             }
-            item.status = DownloadStatus::Queued;
+            // Not startable until the resume metadata carries the new URL as well; a task
+            // started in between would treat the partial data as foreign and delete it.
+            item.status = DownloadStatus::Paused;
             item.speed_bps = 0;
             item.eta_secs = None;
             item.had_cookies = item.cookies.is_some();
-            item.meta_path.clone()
+            let meta_path = item.meta_path.clone();
+            guard.relinking.insert(id);
+            meta_path
         };
 
         if let Some(mut meta) = load_part_meta(&meta_path) {
-            meta.url = next_url;
+            meta.url = next_url.clone();
             let _ = save_part_meta(&meta_path, &meta);
+        }
+        if let Ok(mut guard) = self.state.lock() {
+            guard.relinking.remove(&id);
+            if let Some(item) = Arc::make_mut(&mut guard.items)
+                .iter_mut()
+                .find(|i| i.id == id)
+                && matches!(item.status, DownloadStatus::Paused)
+            {
+                item.status = DownloadStatus::Queued;
+            }
         }
 
         self.request_persist_state();
@@ -1008,9 +1163,11 @@ impl DownloadEngine {
     pub fn clear_completed(self: &Arc<Self>) {
         let mut changed = false;
         if let Ok(mut guard) = self.state.lock() {
-            let before = guard.items.len();
-            let items = Arc::make_mut(&mut guard.items);
-            items.retain(|item| !item.status.is_terminal());
+            let state = &mut *guard;
+            let before = state.items.len();
+            let items = Arc::make_mut(&mut state.items);
+            // Defensive: a row whose task is still registered is never cleared.
+            items.retain(|item| !item.status.is_terminal() || state.active.contains_key(&item.id));
             changed = items.len() != before;
             if changed {
                 guard.ids_revision = guard.ids_revision.wrapping_add(1);
@@ -1045,27 +1202,9 @@ impl DownloadEngine {
         let items = Arc::make_mut(&mut guard.items);
         let id = items[idx].id;
         let initial_bytes = items[idx].downloaded_bytes;
-        let (cancel_tx, cancel_rx) = watch::channel(StopReason::Running);
-        let live_bytes = Arc::new(AtomicU64::new(initial_bytes));
         items[idx].status = DownloadStatus::Probing;
         let item = items[idx].clone();
-        guard.active.insert(
-            id,
-            ActiveControl {
-                cancel_tx,
-                live_bytes: Arc::clone(&live_bytes),
-                last_sample_bytes: initial_bytes,
-                last_sample_at: Instant::now(),
-                smoothed_speed: 0.0,
-                eta_speed: 0.0,
-                eta_warm_secs: 0.0,
-                eta_shown: None,
-                eta_shown_at: None,
-                resume_after_stop: false,
-                delete_target_on_remove: false,
-                segment_counters: Arc::new(Mutex::new(Vec::new())),
-            },
-        );
+        let (cancel_rx, live_bytes) = Self::register_task(guard, id, initial_bytes);
         (item, segments, cancel_rx, live_bytes)
     }
 
@@ -1096,6 +1235,7 @@ impl DownloadEngine {
             for pid in priority_snapshot {
                 if let Some(idx) = guard.items.iter().position(|i| i.id == pid)
                     && matches!(guard.items[idx].status, DownloadStatus::Queued)
+                    && !guard.relinking.contains(&pid)
                 {
                     if guard.active.len() + selected_indices.len() < max_concurrent {
                         selected_indices.push(idx);
@@ -1114,6 +1254,7 @@ impl DownloadEngine {
                 .rev()
                 .filter_map(|(idx, item)| {
                     (matches!(item.status, DownloadStatus::Queued)
+                        && !guard.relinking.contains(&item.id)
                         && !selected_indices.contains(&idx))
                     .then_some(idx)
                 })
@@ -1250,6 +1391,10 @@ impl DownloadEngine {
             let Some((downloaded, speed_bps, eta_bps, seg_fracs)) = updates.remove(&item.id) else {
                 continue;
             };
+            // Nothing is transferred any more; a decaying speed average must not show up.
+            if matches!(item.status, DownloadStatus::Finalizing) {
+                continue;
+            }
             total_sample_speed = total_sample_speed.saturating_add(speed_bps);
             item.downloaded_bytes = downloaded;
             item.speed_bps = speed_bps;
@@ -1286,9 +1431,15 @@ impl DownloadEngine {
         self.snapshot_tx.send_replace(snap);
     }
 
-    /// Critical transitions (completion/finalization) still write immediately.
+    /// Writes immediately on the calling thread (startup).
     pub(in crate::core) fn persist_state(&self) {
         let _ = self.state_persister.persist_now();
+    }
+
+    /// Critical transitions (completion/finalization) still write immediately, on the blocking
+    /// pool so the 2-worker network runtime keeps servicing other bodies.
+    pub(in crate::core) async fn persist_state_off_runtime(&self) {
+        let _ = tokio::task::spawn_blocking(self.state_persister.persist_job()).await;
     }
 
     /// UI-triggered mutations mark the state dirty; the worker debounces and coalesces writes.
@@ -1309,6 +1460,33 @@ impl DownloadEngine {
 
 
 
+
+/// Folder for a new download: the caller's, else a matching site rule's subfolder, else the
+/// file-type category, else the download folder.
+fn new_download_dir(
+    state: &EngineState,
+    requested: Option<&Path>,
+    url: &Url,
+    name: &str,
+) -> PathBuf {
+    if let Some(dir) = requested {
+        return dir.to_path_buf();
+    }
+    let base = state.download_dir.clone();
+    if let Some(sub) = matching_site_rule(&state.site_rules, url)
+        .and_then(|r| r.subfolder.as_deref())
+        .map(sanitize_windows_filename)
+        .filter(|s| !s.is_empty())
+    {
+        base.join(sub)
+    } else if state.organize_by_file_type
+        && let Some(sub) = category_subfolder_for(name)
+    {
+        base.join(sub)
+    } else {
+        base
+    }
+}
 
 fn build_snapshot(state: &EngineState, speed_limit_bps: u64) -> EngineSnapshot {
     let mut total_speed_bps = 0u64;
@@ -1768,18 +1946,96 @@ mod tests {
         let _ = wait_for_status(&mut rx, id2, |s| {
             matches!(
                 s,
-                DownloadStatus::Probing | DownloadStatus::Downloading | DownloadStatus::Completed
+                DownloadStatus::Probing
+                    | DownloadStatus::Downloading
+                    | DownloadStatus::Finalizing
+                    | DownloadStatus::Completed
             )
         })
         .await;
         let snap_after = engine.snapshot();
         assert!(snap_after.active_count >= 2 || matches!(
             snap_after.items.iter().find(|i| i.id == id2).expect("item 2").status,
-            DownloadStatus::Downloading | DownloadStatus::Completed
+            DownloadStatus::Downloading | DownloadStatus::Finalizing | DownloadStatus::Completed
         ));
 
         engine.cancel_remove(id1, false);
         engine.cancel_remove(id2, false);
+        server.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // While the resume metadata is rewritten for a new URL, nothing may start the row: the task
+    // would read the old metadata and discard the partial data.
+    #[tokio::test]
+    async fn a_row_being_relinked_cannot_be_started_or_relinked_again() {
+        let dir = fresh_dir("relink_guard");
+        let engine = engine_for(&dir, |_| {});
+        let (url, _log, server) =
+            spawn_script_server(Arc::new(|_req| vec![Step::Hang])).await;
+        let mut rx = engine.subscribe();
+        let id = add_url(&engine, &url);
+        engine.pause(id);
+        wait_within(&mut rx, id, |s| matches!(s, DownloadStatus::Paused), 5)
+            .await
+            .expect("paused");
+        engine.state.lock().expect("state").relinking.insert(id);
+
+        engine.resume(id);
+        engine.start_now(id);
+        assert!(engine.download_next(id));
+        assert!(engine.state.lock().expect("state").active.is_empty());
+        assert!(engine.update_url(id, url.clone()).is_err());
+
+        engine.state.lock().expect("state").relinking.clear();
+        engine.pause(id);
+        engine.update_url(id, url).expect("relink");
+        let state = engine.state.lock().expect("state");
+        assert!(state.relinking.is_empty());
+        assert!(state.active.contains_key(&id), "a relinked row starts again");
+        drop(state);
+
+        server.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // Naming probes the disk outside the state lock; parallel adds must still never share a target.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn parallel_adds_of_one_name_get_distinct_targets() {
+        let dir = fresh_dir("parallel_names");
+        let engine = engine_for(&dir, |cfg| cfg.max_concurrent_downloads = 1);
+        let (url, _log, server) =
+            spawn_script_server(Arc::new(|_req| vec![Step::Hang])).await;
+        let workers: Vec<_> = (0..8)
+            .map(|_| {
+                let engine = Arc::clone(&engine);
+                let url = url.clone();
+                std::thread::spawn(move || {
+                    for _ in 0..8 {
+                        engine
+                            .add_download(AddDownloadRequest {
+                                url: url.clone(),
+                                filename: Some("same.bin".to_string()),
+                                ..Default::default()
+                            })
+                            .expect("add");
+                    }
+                })
+            })
+            .collect();
+        for worker in workers {
+            worker.join().expect("worker");
+        }
+
+        let snap = engine.snapshot();
+        let targets: std::collections::HashSet<String> = snap
+            .items
+            .iter()
+            .map(|i| i.target_path.to_string_lossy().to_lowercase())
+            .collect();
+        let ids: std::collections::HashSet<DownloadId> = snap.items.iter().map(|i| i.id).collect();
+        assert_eq!((snap.items.len(), targets.len(), ids.len()), (64, 64, 64));
+
         server.abort();
         let _ = fs::remove_dir_all(&dir);
     }
@@ -2039,6 +2295,7 @@ mod tests {
                 total_completed_count: 50,
                 peak_speed_bps: 1_000_000,
             },
+            ..Default::default()
         }
         .save_to(&state_file)
         .expect("write 200-item state");

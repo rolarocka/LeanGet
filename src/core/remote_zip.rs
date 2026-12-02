@@ -3,14 +3,17 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use reqwest::header::{ACCEPT_ENCODING, CONTENT_LENGTH, CONTENT_RANGE, HeaderMap, RANGE};
+use reqwest::header::{
+    ACCEPT_ENCODING, CONTENT_LENGTH, CONTENT_RANGE, DATE, ETAG, HeaderMap, IF_RANGE, LAST_MODIFIED,
+    RANGE,
+};
 use reqwest::{Client, Response};
 use tokio::sync::watch;
 
 use crate::core::archive::safe_archive_target;
 pub use crate::core::archive::ZoneMark;
 use crate::core::filename::deduplicate_path;
-use crate::core::http::send_with_origin_guarded_redirects;
+use crate::core::http::{header_str, send_with_origin_guarded_redirects, strong_validator};
 use crate::io::atomic_fs::write_atomic_with;
 
 /// Maximum tail window fetched to locate EOCD + optional ZIP64 locator/EOCD.
@@ -49,6 +52,17 @@ pub struct RemoteZipEntry {
     pub local_header_offset: u64,
     /// General-purpose bit flags from the Central Directory (bit 0 = encrypted).
     pub flags: u16,
+    /// CRC-32 of the uncompressed data, from the Central Directory.
+    pub crc32: u32,
+}
+
+/// The file list of a remote archive plus what identifies the version it was read from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteZipIndex {
+    pub entries: Vec<RemoteZipEntry>,
+    /// Strong `ETag` or `Last-Modified` of the inspected archive, sent as `If-Range` while
+    /// extracting. `None` when the server offers neither; CRC-32 is then the only check.
+    pub validator: Option<String>,
 }
 
 impl RemoteZipEntry {
@@ -104,6 +118,20 @@ pub enum RemoteZipError {
     UnsafeEntryPath(String),
     #[error("ZIP entry '{0}' size mismatch (expected {1}, got {2})")]
     EntrySizeMismatch(String, u64, u64),
+    #[error("ZIP entry '{name}' is corrupt (CRC-32 expected {expected:08x}, got {actual:08x})")]
+    CrcMismatch {
+        name: String,
+        expected: u32,
+        actual: u32,
+    },
+    #[error("the remote archive changed since it was inspected - inspect it again")]
+    ArchiveChanged,
+    #[error("{cause} - {kept} file(s) extracted before that were kept in {}", folder.display())]
+    PartialExtraction {
+        kept: usize,
+        folder: PathBuf,
+        cause: Box<RemoteZipError>,
+    },
     #[error("failed to write {0}: {1}")]
     Write(PathBuf, String),
     #[error("I/O error: {0}")]
@@ -198,6 +226,8 @@ fn parse_entries_from_central_dir_with_limit(
             .ok_or(RemoteZipError::MalformedCentralDirectory)?;
         let method = read_u16_le(cd_bytes, pos + 10)
             .ok_or(RemoteZipError::MalformedCentralDirectory)?;
+        let crc32 = read_u32_le(cd_bytes, pos + 16)
+            .ok_or(RemoteZipError::MalformedCentralDirectory)?;
         let compressed_32 = read_u32_le(cd_bytes, pos + 20)
             .ok_or(RemoteZipError::MalformedCentralDirectory)?;
         let uncompressed_32 = read_u32_le(cd_bytes, pos + 24)
@@ -238,6 +268,7 @@ fn parse_entries_from_central_dir_with_limit(
             method,
             local_header_offset,
             flags,
+            crc32,
         });
         pos = next_pos;
     }
@@ -346,14 +377,18 @@ async fn send_range_request(
     url: &str,
     extra_headers: &HeaderMap,
     range: String,
+    validator: Option<&str>,
     header_timeout: Duration,
     cancel: &watch::Receiver<()>,
 ) -> Result<Response, RemoteZipError> {
-    let req = client
+    let mut req = client
         .get(url)
         .headers(extra_headers.clone())
         .header(RANGE, range)
         .header(ACCEPT_ENCODING, "identity");
+    if let Some(validator) = validator {
+        req = req.header(IF_RANGE, validator);
+    }
     with_cancel(cancel, async {
         match tokio::time::timeout(
             header_timeout,
@@ -423,6 +458,17 @@ fn ensure_partial_content(response: &Response) -> Result<(), RemoteZipError> {
     }
 }
 
+/// `200` in answer to `If-Range` means the validator no longer matches the remote file.
+fn ensure_same_archive(
+    response: &Response,
+    validator: Option<&str>,
+) -> Result<(), RemoteZipError> {
+    if validator.is_some() && response.status().as_u16() == 200 {
+        return Err(RemoteZipError::ArchiveChanged);
+    }
+    ensure_partial_content(response)
+}
+
 fn validate_content_range(
     value: &str,
     expected_start: u64,
@@ -450,44 +496,127 @@ fn ensure_body_len(expected: u64, actual: usize) -> Result<(), RemoteZipError> {
     }
 }
 
-/// Inspects a remote ZIP archive's file list using at most two small HTTP Range requests.
+/// The last bytes of a remote archive and what identifies the version they came from.
+struct ArchiveTail {
+    offset: u64,
+    bytes: Vec<u8>,
+    validator: Option<String>,
+}
+
+/// Statuses of a server that serves ranges but not the suffix form `bytes=-N`. The storage
+/// behind GitHub release assets (Azure Blob) answers `501 Unsupported client range`.
+fn is_suffix_range_refusal(status: u16) -> bool {
+    matches!(status, 400 | 416 | 501)
+}
+
+fn response_validator(response: &Response) -> Option<String> {
+    strong_validator(
+        header_str(response.headers(), ETAG).as_deref(),
+        header_str(response.headers(), LAST_MODIFIED).as_deref(),
+        header_str(response.headers(), DATE).as_deref(),
+    )
+}
+
+fn content_range_of(response: &Response) -> Result<(u64, u64, u64), RemoteZipError> {
+    response
+        .headers()
+        .get(CONTENT_RANGE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(parse_content_range_bounds)
+        .ok_or(RemoteZipError::InvalidContentRange)
+}
+
+/// Fetches the tail window: with one suffix request, or, where the server refuses that form,
+/// by learning the size from a one-byte range and naming the window explicitly.
+async fn fetch_tail(
+    client: &reqwest::Client,
+    url: &str,
+    extra_headers: &HeaderMap,
+    cancel: &watch::Receiver<()>,
+) -> Result<ArchiveTail, RemoteZipError> {
+    let request = |range: String, validator: Option<String>| async move {
+        send_range_request(
+            client,
+            url,
+            extra_headers,
+            range,
+            validator.as_deref(),
+            ZIP_HEADER_TIMEOUT,
+            cancel,
+        )
+        .await
+    };
+
+    let suffix = request(format!("bytes=-{TAIL_FETCH_BYTES}"), None).await?;
+    let (response, offset, end, validator) =
+        if is_suffix_range_refusal(suffix.status().as_u16()) {
+            let probe = request("bytes=0-0".to_string(), None).await?;
+            ensure_partial_content(&probe)?;
+            let validator = response_validator(&probe);
+            let (_, _, total) = content_range_of(&probe)?;
+            drop(probe);
+
+            // `parse_content_range_bounds` guarantees `total > 0`.
+            let offset = total.saturating_sub(TAIL_FETCH_BYTES);
+            let end = total.saturating_sub(1);
+            let tail = request(format!("bytes={offset}-{end}"), validator.clone()).await?;
+            ensure_same_archive(&tail, validator.as_deref())?;
+            let (got_offset, got_end, got_total) = content_range_of(&tail)?;
+            // Azure Blob ignores a stale `If-Range`, so the size is checked as well.
+            if got_total != total {
+                return Err(RemoteZipError::ArchiveChanged);
+            }
+            if (got_offset, got_end) != (offset, end) {
+                return Err(RemoteZipError::ContentRangeMismatch {
+                    expected_start: offset,
+                    expected_end: end,
+                });
+            }
+            (tail, offset, end, validator)
+        } else {
+            ensure_partial_content(&suffix)?;
+            let validator = response_validator(&suffix);
+            let (offset, end, _) = content_range_of(&suffix)?;
+            (suffix, offset, end, validator)
+        };
+
+    let expected = end.saturating_sub(offset).saturating_add(1);
+    let bytes = read_response_body(response, expected, ZIP_BODY_TIMEOUT, cancel).await?;
+    ensure_body_len(expected, bytes.len())?;
+    Ok(ArchiveTail {
+        offset,
+        bytes,
+        validator,
+    })
+}
+
+/// Inspects a remote ZIP archive's file list using a few small HTTP Range requests.
 pub async fn inspect_remote_zip(
     client: &reqwest::Client,
     url: &str,
     extra_headers: &HeaderMap,
     cancel: &watch::Receiver<()>,
-) -> Result<Vec<RemoteZipEntry>, RemoteZipError> {
-    let resp1 = send_range_request(
-        client,
-        url,
-        extra_headers,
-        format!("bytes=-{TAIL_FETCH_BYTES}"),
-        ZIP_HEADER_TIMEOUT,
-        cancel,
-    )
-    .await?;
-    ensure_partial_content(&resp1)?;
-    let cr1 = resp1
-        .headers()
-        .get(CONTENT_RANGE)
-        .and_then(|v| v.to_str().ok())
-        .ok_or(RemoteZipError::InvalidContentRange)?;
-    let (tail_offset, tail_end, _total_size) =
-        parse_content_range_bounds(cr1).ok_or(RemoteZipError::InvalidContentRange)?;
-    let tail_expected = tail_end.saturating_sub(tail_offset).saturating_add(1);
-    let tail_bytes = read_response_body(resp1, tail_expected, ZIP_BODY_TIMEOUT, cancel).await?;
-    ensure_body_len(tail_expected, tail_bytes.len())?;
+) -> Result<RemoteZipIndex, RemoteZipError> {
+    let ArchiveTail {
+        offset: tail_offset,
+        bytes: tail_bytes,
+        validator,
+    } = fetch_tail(client, url, extra_headers, cancel).await?;
 
     let (cd_offset, cd_size) = parse_central_dir_bounds(&tail_bytes, tail_offset)?;
     if cd_size == 0 {
-        return Ok(Vec::new());
+        return Ok(RemoteZipIndex {
+            entries: Vec::new(),
+            validator,
+        });
     }
     let cd_end = cd_offset.saturating_add(cd_size);
 
     if cd_offset >= tail_offset && cd_end <= tail_offset.saturating_add(tail_bytes.len() as u64) {
         let rel_start = (cd_offset - tail_offset) as usize;
         let rel_end = rel_start + cd_size as usize;
-        return parse_entries_from_central_dir(&tail_bytes[rel_start..rel_end]);
+        let entries = parse_entries_from_central_dir(&tail_bytes[rel_start..rel_end])?;
+        return Ok(RemoteZipIndex { entries, validator });
     }
 
     let expected_end = cd_end.saturating_sub(1);
@@ -496,11 +625,12 @@ pub async fn inspect_remote_zip(
         url,
         extra_headers,
         format!("bytes={cd_offset}-{expected_end}"),
+        validator.as_deref(),
         ZIP_HEADER_TIMEOUT,
         cancel,
     )
     .await?;
-    ensure_partial_content(&resp2)?;
+    ensure_same_archive(&resp2, validator.as_deref())?;
     let cr2 = resp2
         .headers()
         .get(CONTENT_RANGE)
@@ -509,7 +639,8 @@ pub async fn inspect_remote_zip(
     validate_content_range(cr2, cd_offset, expected_end)?;
     let cd_bytes = read_response_body(resp2, cd_size, ZIP_BODY_TIMEOUT, cancel).await?;
     ensure_body_len(cd_size, cd_bytes.len())?;
-    parse_entries_from_central_dir(&cd_bytes)
+    let entries = parse_entries_from_central_dir(&cd_bytes)?;
+    Ok(RemoteZipIndex { entries, validator })
 }
 
 /// Byte offset of the entry payload relative to the start of its Local File Header.
@@ -584,6 +715,15 @@ pub fn decompress_entry(
             out.len() as u64,
         ));
     }
+    let mut crc = flate2::Crc::new();
+    crc.update(&out);
+    if crc.sum() != entry.crc32 {
+        return Err(RemoteZipError::CrcMismatch {
+            name: entry.name.clone(),
+            expected: entry.crc32,
+            actual: crc.sum(),
+        });
+    }
     Ok(out)
 }
 
@@ -593,6 +733,7 @@ async fn fetch_range(
     extra_headers: &HeaderMap,
     start: u64,
     end_inclusive: u64,
+    validator: Option<&str>,
     cancel: &watch::Receiver<()>,
 ) -> Result<Vec<u8>, RemoteZipError> {
     let resp = send_range_request(
@@ -600,11 +741,12 @@ async fn fetch_range(
         url,
         extra_headers,
         format!("bytes={start}-{end_inclusive}"),
+        validator,
         ZIP_HEADER_TIMEOUT,
         cancel,
     )
     .await?;
-    ensure_partial_content(&resp)?;
+    ensure_same_archive(&resp, validator)?;
     let header = resp
         .headers()
         .get(CONTENT_RANGE)
@@ -623,6 +765,7 @@ pub async fn fetch_entry_compressed(
     url: &str,
     extra_headers: &HeaderMap,
     entry: &RemoteZipEntry,
+    validator: Option<&str>,
     cancel: &watch::Receiver<()>,
 ) -> Result<Vec<u8>, RemoteZipError> {
     if entry.flags & FLAG_ENCRYPTED != 0 {
@@ -648,6 +791,7 @@ pub async fn fetch_entry_compressed(
         extra_headers,
         entry.local_header_offset,
         header_end,
+        validator,
         cancel,
     )
     .await?;
@@ -664,22 +808,31 @@ pub async fn fetch_entry_compressed(
     let end = start
         .checked_add(entry.compressed_size - 1)
         .ok_or_else(|| RemoteZipError::MalformedLocalHeader(entry.name.clone()))?;
-    fetch_range(client, url, extra_headers, start, end, cancel).await
+    fetch_range(client, url, extra_headers, start, end, validator, cancel).await
 }
 
-/// Extracts one selected entry into `dest_root`, sanitizing its relative path for Windows.
+/// Where selected entries are written, and the Mark-of-the-Web each of them receives.
+#[derive(Debug, Clone, Copy)]
+pub struct ExtractDestination<'a> {
+    pub root: &'a Path,
+    pub zone: Option<&'a ZoneMark>,
+}
+
+/// Extracts one selected entry into `destination`, sanitizing its relative path for Windows.
 pub async fn extract_entry(
     client: &reqwest::Client,
     url: &str,
     extra_headers: &HeaderMap,
     entry: &RemoteZipEntry,
-    dest_root: &Path,
-    zone: Option<&ZoneMark>,
+    destination: ExtractDestination<'_>,
+    validator: Option<&str>,
     cancel: &watch::Receiver<()>,
 ) -> Result<PathBuf, RemoteZipError> {
+    let ExtractDestination { root: dest_root, zone } = destination;
     let target = safe_archive_target(dest_root, Path::new(&entry.name))
         .ok_or_else(|| RemoteZipError::UnsafeEntryPath(entry.name.clone()))?;
-    let compressed = fetch_entry_compressed(client, url, extra_headers, entry, cancel).await?;
+    let compressed =
+        fetch_entry_compressed(client, url, extra_headers, entry, validator, cancel).await?;
     let data = decompress_entry(entry, &compressed)?;
     // Never replace an existing file (an earlier extraction or the user's own file).
     let target = match (target.parent(), target.file_name()) {
@@ -720,25 +873,35 @@ pub async fn extract_entries(
     url: &str,
     extra_headers: &HeaderMap,
     entries: &[RemoteZipEntry],
-    dest_root: &Path,
-    zone: Option<&ZoneMark>,
+    destination: ExtractDestination<'_>,
+    validator: Option<&str>,
     cancel: &watch::Receiver<()>,
 ) -> Result<Vec<PathBuf>, RemoteZipError> {
     check_extraction_budget(entries, MAX_SELECTIVE_TOTAL_BYTES)?;
     let mut written = Vec::new();
     for entry in entries.iter().filter(|entry| !entry.is_dir) {
-        written.push(
-            extract_entry(
-                client,
-                url,
-                extra_headers,
-                entry,
-                dest_root,
-                zone,
-                cancel,
-            )
-            .await?,
-        );
+        let extracted = extract_entry(
+            client,
+            url,
+            extra_headers,
+            entry,
+            destination,
+            validator,
+            cancel,
+        )
+        .await;
+        match extracted {
+            Ok(path) => written.push(path),
+            Err(cause) if written.is_empty() => return Err(cause),
+            // Earlier files passed their checks and stay; the caller has to hear about them.
+            Err(cause) => {
+                return Err(RemoteZipError::PartialExtraction {
+                    kept: written.len(),
+                    folder: destination.root.to_path_buf(),
+                    cause: Box::new(cause),
+                });
+            }
+        }
     }
     Ok(written)
 }
@@ -869,6 +1032,44 @@ mod tests {
         assert!(matches!(
             local_payload_offset(b"not a local header", "x"),
             Err(RemoteZipError::MalformedLocalHeader(_))
+        ));
+    }
+
+    #[test]
+    fn a_flipped_byte_fails_the_crc_check_for_stored_and_deflated_entries() {
+        let stored = sample_entries(&build_sample_zip()).remove(2);
+        let mut payload = vec![0xABu8; 4096];
+        assert_eq!(decompress_entry(&stored, &payload).unwrap(), payload);
+        payload[100] ^= 0x01;
+        assert!(matches!(
+            decompress_entry(&stored, &payload),
+            Err(RemoteZipError::CrcMismatch { .. })
+        ));
+
+        // Level 0 emits a literal deflate block, so a flipped payload byte still inflates.
+        let plain = b"literal deflate block payload";
+        let mut encoder =
+            flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::none());
+        encoder.write_all(plain).unwrap();
+        let mut compressed = encoder.finish().unwrap();
+        let mut crc = flate2::Crc::new();
+        crc.update(plain);
+        let deflated = RemoteZipEntry {
+            method: METHOD_DEFLATE,
+            compressed_size: compressed.len() as u64,
+            uncompressed_size: plain.len() as u64,
+            crc32: crc.sum(),
+            ..stored
+        };
+        assert_eq!(decompress_entry(&deflated, &compressed).unwrap(), plain);
+        let at = compressed
+            .windows(7)
+            .position(|window| window == b"literal")
+            .expect("literal bytes");
+        compressed[at] ^= 0x01;
+        assert!(matches!(
+            decompress_entry(&deflated, &compressed),
+            Err(RemoteZipError::CrcMismatch { .. })
         ));
     }
 
@@ -1007,6 +1208,7 @@ mod tests {
             &format!("http://{addr}/stall.zip"),
             &HeaderMap::new(),
             "bytes=0-9".to_string(),
+            None,
             Duration::from_millis(200),
             &cancel,
         )
@@ -1043,6 +1245,7 @@ mod tests {
             &url,
             &HeaderMap::new(),
             "bytes=0-9".to_string(),
+            None,
             Duration::from_millis(500),
             &cancel,
         )
@@ -1094,6 +1297,7 @@ mod tests {
             &format!("http://{addr}/big.zip"),
             &HeaderMap::new(),
             "bytes=0-99".to_string(),
+            None,
             Duration::from_secs(2),
             &cancel,
         )
@@ -1127,6 +1331,7 @@ mod tests {
             &format!("http://{addr}/big.zip"),
             &HeaderMap::new(),
             "bytes=0-99".to_string(),
+            None,
             Duration::from_secs(2),
             &cancel,
         )
@@ -1157,6 +1362,7 @@ mod tests {
             &format!("http://{addr}/ok.zip"),
             &HeaderMap::new(),
             "bytes=0-9".to_string(),
+            None,
             Duration::from_secs(2),
             &cancel,
         )
@@ -1184,6 +1390,7 @@ mod tests {
             &format!("http://{addr}/short.zip"),
             &HeaderMap::new(),
             "bytes=0-9".to_string(),
+            None,
             Duration::from_secs(2),
             &cancel,
         )

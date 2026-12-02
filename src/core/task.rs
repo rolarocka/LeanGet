@@ -6,7 +6,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use reqwest::header::{ACCEPT_ENCODING, CONTENT_TYPE};
+use reqwest::StatusCode;
+use reqwest::header::{ACCEPT_ENCODING, CONTENT_DISPOSITION, CONTENT_TYPE};
 use tokio::sync::watch;
 
 use crate::core::archive::{ZoneMark, extract_archive_safely, is_supported_archive};
@@ -114,7 +115,7 @@ impl DownloadEngine {
         }
 
         if should_persist {
-            self.persist_state();
+            self.persist_state_off_runtime().await;
         }
         self.publish_snapshot();
         self.schedule_queue();
@@ -127,6 +128,12 @@ impl DownloadEngine {
         cancel_rx: &watch::Receiver<StopReason>,
         live_bytes: &Arc<AtomicU64>,
     ) -> Result<(), TaskAbort> {
+        // Picked up again after a restart: the file is already in place, so nothing is
+        // transferred and a pause or removal cannot turn it back into a download.
+        if matches!(item.status, DownloadStatus::Finalizing) {
+            self.post_process(item).await;
+            return Ok(());
+        }
         match *cancel_rx.borrow() {
             StopReason::Pause => return Err(TaskAbort::Paused),
             StopReason::CancelRemove => return Err(TaskAbort::Removed),
@@ -284,15 +291,21 @@ impl DownloadEngine {
 
         if meta.supports_ranges && !meta.segments.is_empty() {
             let total_bytes = meta.total_bytes.unwrap_or(0);
-            let file = OpenOptions::new()
-                .create(true)
-                .read(true)
-                .write(true)
-                .truncate(false)
-                .open(&item.part_path)
-                .map_err(|e| TaskAbort::Failed(e.to_string()))?;
-            file.set_len(total_bytes)
-                .map_err(|e| TaskAbort::Failed(e.to_string()))?;
+            // Reserving a multi-gigabyte file can take a while: keep it off the runtime.
+            let part_path = item.part_path.clone();
+            let file = tokio::task::spawn_blocking(move || {
+                let file = OpenOptions::new()
+                    .create(true)
+                    .read(true)
+                    .write(true)
+                    .truncate(false)
+                    .open(part_path)?;
+                file.set_len(total_bytes)?;
+                Ok::<_, std::io::Error>(file)
+            })
+            .await
+            .map_err(|e| TaskAbort::Failed(e.to_string()))?
+            .map_err(|e| TaskAbort::Failed(e.to_string()))?;
             let shared_file = Arc::new(file);
 
             if !save_part_meta_async(item.meta_path.clone(), meta.clone()).await {
@@ -365,8 +378,27 @@ impl DownloadEngine {
             let resp = self
                 .send_with_cancel_redirectless(request, cancel_rx)
                 .await?;
-            if !resp.status().is_success() {
-                return Err(TaskAbort::Failed(format!("HTTP {}", resp.status())));
+            let status = resp.status();
+            if !status.is_success() {
+                if matches!(
+                    status,
+                    StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE
+                ) {
+                    self.record_host_throttle(&probe.final_url, 1);
+                }
+                return Err(TaskAbort::Failed(describe_status(status, resp.headers())));
+            }
+            // The probe may have seen no `Content-Type` at all; the body that would actually be
+            // saved gets the same web-page check.
+            let has_attachment = header_str(resp.headers(), CONTENT_DISPOSITION)
+                .is_some_and(|d| d.to_ascii_lowercase().contains("attachment"));
+            if !has_attachment
+                && is_html_interstitial(
+                    header_str(resp.headers(), CONTENT_TYPE).as_deref(),
+                    &item.filename,
+                )
+            {
+                return Err(TaskAbort::Failed(WEB_PAGE_INSTEAD_OF_FILE.to_string()));
             }
             if item.total_bytes.is_none()
                 && let Some(len) = resp.content_length()
@@ -384,34 +416,55 @@ impl DownloadEngine {
             return Err(TaskAbort::Removed);
         }
 
-        // Atomic finalization: claim a free target name on the blocking pool, then rename the
-        // `.part` over our own placeholder and remove `.meta`. A file that appeared at the target
-        // meanwhile is never replaced.
+        // Atomic finalization on the blocking pool: claim a free target name, mark the `.part`
+        // and rename it over our own placeholder. A file that appeared at the target meanwhile
+        // is never replaced, and the finished file never exists without its Mark-of-the-Web.
+        let write_motw = self
+            .state
+            .lock()
+            .map(|g| g.write_zone_identifier)
+            .unwrap_or(true);
         let state = Arc::clone(&self.state);
         let owned = item.clone();
-        *item = tokio::task::spawn_blocking(move || claim_final_target_on_disk(&state, owned))
-            .await
-            .map_err(|err| TaskAbort::Failed(err.to_string()))??;
-        if let Err(e) = atomic_fs::rename_with_retry(&item.part_path, &item.target_path) {
-            // The placeholder is the empty file `claim_final_target` just created.
-            remove_file_async(item.target_path.clone()).await;
-            remove_file_async(Self::claim_marker_for(&item.target_path)).await;
-            return Err(TaskAbort::Failed(e.to_string()));
-        }
-        remove_file_async(item.meta_path.clone()).await;
-        remove_file_async(Self::claim_marker_for(&item.target_path)).await;
+        let (finalized, outcome) =
+            tokio::task::spawn_blocking(move || finalize_on_disk(&state, owned, write_motw))
+                .await
+                .map_err(|err| TaskAbort::Failed(err.to_string()))?;
+        *item = finalized;
+        outcome?;
 
         item.downloaded_bytes = live_bytes.load(Ordering::Relaxed);
         if item.total_bytes.is_none() {
             item.total_bytes = Some(item.downloaded_bytes);
         }
 
-        // The target is already atomically in place. Persist completion before SHA-256/extraction
-        // so a quit or crash during post-processing cannot make the next session re-download it.
-        // `run_download_task` still increments the completion stats once when it observes `Ok(())`.
-        item.status = DownloadStatus::Completed;
+        // The target is already atomically in place. Persist that before SHA-256/extraction so a
+        // quit or crash during post-processing cannot make the next session re-download it; the
+        // next session finishes the post-processing instead. The row stays active until
+        // `run_download_task` marks it `Completed` and counts it.
+        item.status = DownloadStatus::Finalizing;
         self.sync_item_metadata(item);
-        self.persist_state();
+        self.persist_state_off_runtime().await;
+
+        self.post_process(item).await;
+        Ok(())
+    }
+
+    /// SHA-256 verification and auto-extraction of a finished file. Failures are reported on the
+    /// row (hash) or logged (extraction); neither turns the download into a failed one.
+    async fn post_process(&self, item: &mut DownloadItem) {
+        #[cfg(test)]
+        {
+            let gate = self
+                .post_processing_gate
+                .lock()
+                .ok()
+                .and_then(|gate| gate.clone());
+            if let Some(gate) = gate {
+                gate.reached.notify_one();
+                gate.release.notified().await;
+            }
+        }
 
         let (write_motw, should_extract, recycle_archive) = self
             .state
@@ -424,14 +477,6 @@ impl DownloadEngine {
                 )
             })
             .unwrap_or((true, false, false));
-
-        if write_motw {
-            atomic_fs::write_zone_identifier(
-                &item.target_path,
-                item.referrer.as_deref(),
-                Some(&item.url),
-            );
-        }
 
         if let Some(expected) = item.expected_sha256.clone() {
             let verify_path = item.target_path.clone();
@@ -470,7 +515,6 @@ impl DownloadEngine {
             })
             .await;
         }
-        Ok(())
     }
 
     /// Sidecar proving that a 0-byte target is LeanGet's own claim placeholder, not a foreign
@@ -499,9 +543,43 @@ impl DownloadEngine {
             entry.last_modified = item.last_modified.clone();
             entry.status = item.status.clone();
             entry.downloaded_bytes = item.downloaded_bytes;
+            if matches!(entry.status, DownloadStatus::Finalizing) {
+                entry.speed_bps = 0;
+                entry.eta_secs = Some(0);
+                // The ticker skips this row from now on, so its last sample must not stick.
+                entry.segment_progress.fill(1.0);
+            }
         }
         self.publish_snapshot();
     }
+}
+
+/// Claims the target, writes the Mark-of-the-Web onto the `.part` file (the stream moves with
+/// the rename) and publishes it. The item is returned in every case because claiming may have
+/// moved it to another name.
+fn finalize_on_disk(
+    state: &Mutex<EngineState>,
+    item: DownloadItem,
+    write_motw: bool,
+) -> (DownloadItem, Result<(), TaskAbort>) {
+    let item = match claim_final_target_on_disk(state, item.clone()) {
+        Ok(claimed) => claimed,
+        Err(abort) => return (item, Err(abort)),
+    };
+    if write_motw {
+        atomic_fs::write_zone_identifier(&item.part_path, item.referrer.as_deref(), Some(&item.url));
+    }
+    let marker = DownloadEngine::claim_marker_for(&item.target_path);
+    if let Err(err) = atomic_fs::rename_with_retry(&item.part_path, &item.target_path) {
+        // The placeholder is the empty file claiming just created.
+        let _ = fs::remove_file(&item.target_path);
+        let _ = fs::remove_file(marker);
+        let message = err.to_string();
+        return (item, Err(TaskAbort::Failed(message)));
+    }
+    let _ = fs::remove_file(&item.meta_path);
+    let _ = fs::remove_file(marker);
+    (item, Ok(()))
 }
 
 /// Blocking half of finalization: atomically claim a free final path by creating an empty
@@ -804,6 +882,435 @@ mod tests {
         finals.sort();
         finals.dedup();
         assert_eq!(finals.len(), 6);
+
+        server.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// HEAD without `Accept-Ranges`/`Content-Type`, so the transfer takes the single-stream path;
+    /// the GET answer is whatever the test scripts.
+    async fn single_stream_outcome(
+        tag: &str,
+        filename: &str,
+        get_head: &'static str,
+        body: &'static [u8],
+    ) -> (DownloadItem, Arc<DownloadEngine>, std::path::PathBuf) {
+        let dir = fresh_dir(tag);
+        let handler: Handler = Arc::new(move |req: &ParsedReq| {
+            if req.method.eq_ignore_ascii_case("HEAD") {
+                return vec![Step::Write(head_ok(body.len(), ""))];
+            }
+            let head = format!(
+                "HTTP/1.1 {get_head}Content-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            vec![Step::Write(head.into_bytes()), Step::Write(body.to_vec())]
+        });
+        let (url, _log, server) = spawn_script_server(handler).await;
+        let engine = engine_for(&dir, |_| {});
+        let mut rx = engine.subscribe();
+        let id = engine
+            .add_download(AddDownloadRequest {
+                url,
+                filename: Some(filename.to_string()),
+                ..Default::default()
+            })
+            .expect("add");
+        let done = wait_within(&mut rx, id, is_final, 10).await.expect("final");
+        server.abort();
+        (done, engine, dir)
+    }
+
+    fn failure_text(item: &DownloadItem) -> &str {
+        match &item.status {
+            DownloadStatus::Failed { error } => error,
+            other => panic!("expected a failure, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn single_stream_html_page_is_not_saved_under_a_binary_name() {
+        let (done, _engine, dir) = single_stream_outcome(
+            "single_html",
+            "archive.zip",
+            "200 OK\r\nContent-Type: text/html; charset=utf-8\r\n",
+            b"<html>please log in</html>",
+        )
+        .await;
+        assert!(
+            failure_text(&done).contains("web page instead of a file"),
+            "{:?}",
+            done.status
+        );
+        assert!(!done.target_path.exists(), "HTML must not be published as the file");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn single_stream_cloudflare_challenge_keeps_the_hint() {
+        let (done, _engine, dir) = single_stream_outcome(
+            "single_cf",
+            "archive.zip",
+            "403 Forbidden\r\ncf-mitigated: challenge\r\n",
+            b"blocked",
+        )
+        .await;
+        assert!(
+            failure_text(&done).contains("Cloudflare browser challenge"),
+            "{:?}",
+            done.status
+        );
+        assert!(!done.target_path.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn single_stream_rate_limit_caps_the_host() {
+        let (done, engine, dir) = single_stream_outcome(
+            "single_429",
+            "archive.zip",
+            "429 Too Many Requests\r\n",
+            b"slow down",
+        )
+        .await;
+        assert!(failure_text(&done).contains("429"), "{:?}", done.status);
+        let cap = engine
+            .host_caps
+            .lock()
+            .expect("host caps")
+            .get("127.0.0.1")
+            .map(|(cap, _)| *cap);
+        assert_eq!(cap, Some(1));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn single_stream_html_is_accepted_for_pages_and_attachments() {
+        const PAGE: &[u8] = b"<html>real content</html>";
+        for (tag, filename, head) in [
+            ("single_page", "page.html", "200 OK\r\nContent-Type: text/html\r\n"),
+            (
+                "single_attach",
+                "export.dat",
+                "200 OK\r\nContent-Type: text/html\r\nContent-Disposition: attachment\r\n",
+            ),
+        ] {
+            let (done, _engine, dir) = single_stream_outcome(tag, filename, head, PAGE).await;
+            assert!(
+                matches!(done.status, DownloadStatus::Completed),
+                "{filename}: {:?}",
+                done.status
+            );
+            assert_eq!(fs::read(&done.target_path).expect("read target"), PAGE);
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+
+    // Hashing and extraction run after the final rename. Until they finish the download must
+    // still count as active (sleep inhibitor, "after completion" actions) and stay in the list.
+    #[tokio::test]
+    async fn post_processing_keeps_the_download_active_until_it_finishes() {
+        let dir = fresh_dir("finalizing");
+        let body = payload(4096);
+        let (url, _log, server) = spawn_script_server(ranged_handler(body.clone(), "")).await;
+        let engine = engine_for(&dir, |_| {});
+        let gate = Arc::new(PostProcessingGate::default());
+        *engine.post_processing_gate.lock().expect("gate") = Some(Arc::clone(&gate));
+        let mut rx = engine.subscribe();
+        let id = add_url(&engine, &url);
+        tokio::time::timeout(Duration::from_secs(10), gate.reached.notified())
+            .await
+            .expect("post-processing reached");
+
+        // Let the 20 Hz ticker run a few times while the task is held.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let held = engine.snapshot();
+        assert_eq!(held.active_count, 1, "post-processing must keep the engine busy");
+        assert!(!held.has_completed, "nothing is clearable yet");
+        assert_eq!(held.total_speed_bps, 0);
+        assert_eq!(held.items[0].speed_bps, 0);
+        assert_eq!(held.items[0].eta_secs, Some(0));
+        assert!(held.items[0].target_path.exists());
+        let saved = PersistedState::load_from(&dir.join("state.toml"));
+        assert!(
+            matches!(saved.items[0].status, DownloadStatus::Completed),
+            "a restart now must not download again: {:?}",
+            saved.items[0].status
+        );
+
+        engine.clear_completed();
+        engine.pause(id);
+        assert_eq!(engine.snapshot().items.len(), 1, "the row stays until the task is done");
+
+        gate.release.notify_one();
+        let done = wait_within(&mut rx, id, |s| matches!(s, DownloadStatus::Completed), 10)
+            .await
+            .expect("completed");
+        assert_eq!(fs::read(&done.target_path).expect("read target"), body);
+        let after = engine.snapshot();
+        assert_eq!(after.active_count, 0);
+        assert!(after.has_completed);
+        assert_eq!(after.stats.total_completed_count, 1);
+        assert_eq!(after.stats.total_bytes_downloaded, 4096);
+
+        server.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // The UI offers no removal while finalizing, but a click can race the status change: the
+    // existing `cancel_remove` contract still holds once the task finishes.
+    #[tokio::test]
+    async fn removal_during_post_processing_deletes_the_file_when_asked() {
+        let dir = fresh_dir("finalizing_remove");
+        let body = payload(4096);
+        let (url, _log, server) = spawn_script_server(ranged_handler(body, "")).await;
+        let engine = engine_for(&dir, |_| {});
+        let gate = Arc::new(PostProcessingGate::default());
+        *engine.post_processing_gate.lock().expect("gate") = Some(Arc::clone(&gate));
+        let id = add_url(&engine, &url);
+        tokio::time::timeout(Duration::from_secs(10), gate.reached.notified())
+            .await
+            .expect("post-processing reached");
+        let target = engine.snapshot().items[0].target_path.clone();
+
+        engine.cancel_remove(id, true);
+        assert!(engine.snapshot().items.is_empty());
+        gate.release.notify_one();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while target.exists() || !engine.state.lock().expect("state").active.is_empty() {
+            assert!(std::time::Instant::now() < deadline, "removal did not finish");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(engine.snapshot().stats.total_completed_count, 0);
+
+        server.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // The last progress sample can predate the final bytes; the rows must not keep showing
+    // half-filled segment bars (or a speed) for as long as hashing and extraction take.
+    #[tokio::test]
+    async fn entering_finalizing_fills_the_segment_bars() {
+        let dir = fresh_dir("finalizing_bars");
+        let engine = engine_for(&dir, |_| {});
+        let (url, _log, server) =
+            spawn_script_server(Arc::new(|_req| vec![Step::Hang])).await;
+        add_url(&engine, &url);
+        let item = {
+            let mut guard = engine.state.lock().expect("state");
+            let entry = &mut Arc::make_mut(&mut guard.items)[0];
+            entry.status = DownloadStatus::Finalizing;
+            entry.segment_progress = vec![0.4, 0.9];
+            entry.speed_bps = 5;
+            entry.clone()
+        };
+
+        engine.sync_item_metadata(&item);
+
+        let row = engine.snapshot().items[0].clone();
+        assert_eq!(row.segment_progress, vec![1.0, 1.0]);
+        assert_eq!(row.speed_bps, 0);
+
+        server.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Runs a ZIP download until post-processing is reached and holds it there, as a quit or a
+    /// crash would. Returns the directory, the held engine and the archive bytes.
+    async fn interrupted_in_post_processing(
+        tag: &str,
+        expected_sha: bool,
+    ) -> (std::path::PathBuf, Arc<DownloadEngine>, Vec<u8>) {
+        let dir = fresh_dir(tag);
+        let source = dir.join("source.bin");
+        write_test_zip(&source, &[("inner.txt", b"inner payload")], &[]);
+        let body = fs::read(&source).expect("zip bytes");
+        let digest = expected_sha
+            .then(|| crate::core::hash::compute_sha256_hex(&source).expect("digest"));
+        let (url, _log, _server) = spawn_script_server(ranged_handler(body.clone(), "")).await;
+        let engine = engine_for(&dir, |cfg| cfg.auto_extract_zip = true);
+        let gate = Arc::new(PostProcessingGate::default());
+        *engine.post_processing_gate.lock().expect("gate") = Some(Arc::clone(&gate));
+        engine
+            .add_download(AddDownloadRequest {
+                url,
+                filename: Some("bundle.zip".to_string()),
+                expected_sha256: digest,
+                ..Default::default()
+            })
+            .expect("add");
+        tokio::time::timeout(Duration::from_secs(10), gate.reached.notified())
+            .await
+            .expect("post-processing reached");
+        (dir, engine, body)
+    }
+
+    /// The next start, before anything asked it to resume.
+    fn restart(dir: &std::path::Path, persisted: PersistedState) -> Arc<DownloadEngine> {
+        DownloadEngine::new(
+            tokio::runtime::Handle::current(),
+            &Config {
+                auto_extract_zip: true,
+                ..test_config(dir)
+            },
+            persisted,
+            dir.join("state-restarted.toml"),
+        )
+        .expect("restarted engine")
+    }
+
+    // Quitting right after the rename must never leave an unmarked file, and the state file has
+    // to stay readable for a build that does not know `Finalizing`.
+    #[tokio::test]
+    async fn the_finished_file_is_marked_and_saved_compatibly_before_post_processing() {
+        let (dir, engine, _body) = interrupted_in_post_processing("motw_first", false).await;
+        let target = engine.snapshot().items[0].target_path.clone();
+
+        let mut ads = target.as_os_str().to_os_string();
+        ads.push(":Zone.Identifier");
+        let zone = fs::read_to_string(std::path::PathBuf::from(ads)).expect("zone stream");
+        assert!(zone.contains("ZoneId=3"), "{zone}");
+        let saved = fs::read_to_string(dir.join("state.toml")).expect("state file");
+        assert!(saved.contains("\"Completed\""), "{saved}");
+        assert!(!saved.contains("\"Finalizing\""), "{saved}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn interrupted_post_processing_is_finished_after_a_restart() {
+        let (dir, held, body) = interrupted_in_post_processing("resume_post", true).await;
+        let persisted = PersistedState::load_from(&dir.join("state.toml"));
+
+        let engine = restart(&dir, persisted);
+        let mut rx = engine.subscribe();
+        assert_eq!(engine.resume_interrupted_post_processing(), 0);
+        let id = engine.snapshot().items[0].id;
+        let done = wait_for_item_within(
+            &mut rx,
+            id,
+            |item| item.status == DownloadStatus::Completed && item.sha256_verified.is_some(),
+            10,
+        )
+        .await
+        .expect("post-processing finished after the restart");
+        assert_eq!(done.sha256_verified, Some(true));
+        assert_eq!(
+            fs::read(dir.join("bundle").join("inner.txt")).expect("extracted"),
+            b"inner payload"
+        );
+        assert_eq!(fs::read(&done.target_path).expect("archive untouched"), body);
+        let stats = engine.snapshot().stats;
+        assert_eq!(stats.total_completed_count, 1);
+        assert_eq!(stats.total_bytes_downloaded, body.len() as u64);
+        drop(held);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // A file that takes the process down during post-processing must not do so on every start.
+    #[tokio::test]
+    async fn post_processing_is_not_resumed_forever() {
+        let (dir, held, _body) = interrupted_in_post_processing("resume_limit", false).await;
+        let mut persisted = PersistedState::load_from(&dir.join("state.toml"));
+        assert_eq!(persisted.post_processing.len(), 1);
+        persisted.post_processing[0].resumes = MAX_POST_PROCESSING_RESUMES;
+
+        let engine = restart(&dir, persisted);
+        assert_eq!(engine.resume_interrupted_post_processing(), 1);
+        let snap = engine.snapshot();
+        assert_eq!(snap.active_count, 0);
+        assert_eq!(snap.items[0].status, DownloadStatus::Completed);
+        assert!(!dir.join("bundle").exists(), "nothing may be extracted any more");
+        drop(held);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // Smoke runs and instances without IPC share the state file with the real app: merely
+    // starting an engine must not start work, and saving its state must not lose the entry.
+    #[tokio::test]
+    async fn an_engine_that_is_not_asked_to_resume_keeps_the_pending_work() {
+        let (dir, held, _body) = interrupted_in_post_processing("resume_deferred", false).await;
+        let persisted = PersistedState::load_from(&dir.join("state.toml"));
+
+        let engine = restart(&dir, persisted);
+        assert_eq!(engine.snapshot().active_count, 0);
+        engine.flush_state().expect("flush");
+        let saved = PersistedState::load_from(&dir.join("state-restarted.toml"));
+        assert_eq!(saved.post_processing.len(), 1);
+        assert_eq!(saved.post_processing[0].resumes, 0);
+        assert!(!dir.join("bundle").exists());
+        drop(held);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // The limit only holds if the attempt is on disk before the work starts, and it must count
+    // crashes, not the user quitting.
+    #[tokio::test]
+    async fn a_resume_attempt_is_saved_before_the_work_and_forgiven_on_an_orderly_quit() {
+        let (dir, held, _body) = interrupted_in_post_processing("resume_count", false).await;
+        let persisted = PersistedState::load_from(&dir.join("state.toml"));
+        let engine = restart(&dir, persisted);
+        let gate = Arc::new(PostProcessingGate::default());
+        *engine.post_processing_gate.lock().expect("gate") = Some(Arc::clone(&gate));
+        let state_file = dir.join("state-restarted.toml");
+
+        engine.resume_interrupted_post_processing();
+        assert_eq!(PersistedState::load_from(&state_file).post_processing[0].resumes, 1);
+        tokio::time::timeout(Duration::from_secs(10), gate.reached.notified())
+            .await
+            .expect("resumed work reached");
+
+        engine.forgive_interrupted_post_processing();
+        engine.flush_state().expect("flush");
+        assert_eq!(PersistedState::load_from(&state_file).post_processing[0].resumes, 0);
+        drop(held);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // Work that finishes while the app is quitting must be recorded, not repeated next start.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_quit_waits_for_post_processing_that_is_about_to_end() {
+        let (dir, engine, _body) = interrupted_in_post_processing("quit_grace", false).await;
+        let gate = engine.post_processing_gate.lock().expect("gate").clone().expect("held");
+        let waiter = {
+            let engine = Arc::clone(&engine);
+            tokio::task::spawn_blocking(move || {
+                engine.wait_for_post_processing(Duration::from_secs(20))
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!waiter.is_finished(), "the quit must wait while the work runs");
+
+        gate.release.notify_one();
+        tokio::time::timeout(Duration::from_secs(10), waiter)
+            .await
+            .expect("returns as soon as the work ends")
+            .expect("waiter");
+        engine.flush_state().expect("flush");
+        let saved = PersistedState::load_from(&dir.join("state.toml"));
+        assert!(saved.post_processing.is_empty(), "nothing is left to repeat");
+        assert_eq!(saved.items[0].status, DownloadStatus::Completed);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // A `Finalizing` row counts as active by its status alone.
+    #[tokio::test]
+    async fn finalizing_row_counts_as_active_and_survives_clear_completed() {
+        let dir = fresh_dir("finalizing_row");
+        let engine = engine_for(&dir, |_| {});
+        let (url, _log, server) =
+            spawn_script_server(Arc::new(|_req| vec![Step::Hang])).await;
+        let id = add_url(&engine, &url);
+        if let Ok(mut guard) = engine.state.lock() {
+            Arc::make_mut(&mut guard.items)[0].status = DownloadStatus::Finalizing;
+        }
+        engine.publish_snapshot();
+
+        let snap = engine.snapshot();
+        assert_eq!(snap.active_count, 1);
+        assert!(!snap.has_completed);
+        engine.clear_completed();
+        assert!(engine.snapshot().items.iter().any(|i| i.id == id));
 
         server.abort();
         let _ = fs::remove_dir_all(&dir);
