@@ -7,7 +7,7 @@ current: when you change a process or learn a trap, update it in the same commit
 
 _Last updated: 2026-12-01 (Velopack installer packaging, diagnostics log, composition fallback,
 Ko-fi support link hidden behind `KOFI_ENABLED`, installer copied to Downloads, host update to
-0.1.4)._
+0.1.4, Windows gate run and sandbox `update` phase for sections 16 and 17)._
 
 ## 1. Status snapshot
 
@@ -82,6 +82,7 @@ cargo clippy --all-targets -- -D warnings   # must be clean
 cargo test
 node extension\batch.test.js
 node extension\sender.test.js
+node extension\protocol.test.js
 git grep -nI -E '[[:blank:]]+$'              # must return no matches
 cargo build --release
 .\target\release\leanget.exe --smoke-exit-ms 1200
@@ -490,7 +491,8 @@ Intentionally open:
 
 Committed on top of `e96dc45`; no tag or release yet. Goal: cut the
 per-tick and per-frame allocations on the 20 Hz snapshot path and the download hot loop. The
-Windows runtime and the live perf numbers are **UNVERIFIED** (only cross-compiled on the Linux host).
+Windows tests and smoke run passed later (2026-12-01, section 17); the live perf numbers are still
+**UNVERIFIED**.
 
 | Area | Change |
 |---|---|
@@ -518,15 +520,16 @@ bumping the revision, `clear_completed` + `has_completed`, the single-pass `samp
 the async part-file helpers, and the allocation-free search. They are compile-verified only (the
 `.exe` suites need Windows).
 
-UNVERIFIED: running the built `.exe` tests (`cargo test`) needs Windows; a Windows smoke run and
-real throughput/CPU/memory measurements were not taken. Deliberately dropped: a
+Windows update (2026-12-01): `cargo test` and the smoke run PASS on Windows (section 17, "Windows
+run"). Still UNVERIFIED: real throughput/CPU/memory measurements and a UI/tray look under load. Deliberately dropped: a
 `content_revision`-memoized `uniform_list` (Arc-pointer keying has an ABA/staleness hazard) and an
 `EngineState::items_mut()` helper (borrow conflict with `state.active`/`state.stats`).
 
 ## 17. Store-ready bridge, protocol version, in-app updates (2026-12-01)
 
 Plan agreed with the owner on 2026-12-01 (no code signing; everything else from the installer
-review). Landed on the session branch, **not released, not run on Windows**:
+review). Landed on the session branch, **not released**; the Windows gates ran on 2026-12-01
+(see "Windows run" below), the in-app update flow is still open:
 
 | Area | Change |
 |---|---|
@@ -543,14 +546,53 @@ Gates on 2026-12-01 (Linux container, cross-target `x86_64-pc-windows-gnu`): `ca
 `node extension/*.test.js` PASS. Running the Rust tests failed only because Wine does not start in
 that container.
 
-UNVERIFIED, to do on Windows before the next release:
+Windows run on 2026-12-01 (Windows 11, branch at `2b6c4c5`):
 
-1. `cargo test` (new tests: allowed IDs, hook ID fallback, `peek_extension_id`, `decode_request`,
-   reply fields, update URLs, progress).
-2. Windows Sandbox: install 0.1.4 Setup, publish 0.1.5 to a test feed (or a public repo), then
+- PASS `cargo test` (266 lib, 3 main, 6 host, 1 integration, 0 failed), `cargo clippy
+  --all-targets -- -D warnings`, all three `node extension\*.test.js`, the whitespace gate,
+  `cargo build --release` and the smoke run (`--smoke-exit-ms 1200`, log `full view open`). This
+  also covers the R5 commit `b0886b7` and the perf pass (section 16) on Windows.
+- PASS sandbox `update` phase (`results\update.txt`, `failures: 0`): 0.1.3 Setup, Chrome key and
+  manifest path broken on purpose, 0.1.4 Setup repaired all three HKCU keys and the manifest,
+  `velopack: after-install 0.1.4` plus `bridge -> ...\current\leanget-host.exe`, updated app opens
+  a window. Note: this used the kit's older local 0.1.4 Setup, not a build of this branch. In the
+  Sandbox the first window attempt fails with `0x8007000E` and the DirectComposition-off retry opens
+  it (expected, see the kit README).
+- PASS `vpk download github` flags against the installed `vpk` 1.2.161: `--repoUrl`, `--token`,
+  `-o` exist as used in `release.yml`.
+- PASS About card in the release build: v0.1.4, no Ko-fi chip (`KOFI_ENABLED = false`),
+  "Check for updates" present. The check itself was not clicked.
+
+Still UNVERIFIED before the next release:
+
+1. Windows Sandbox: install 0.1.4 Setup, publish 0.1.5 to a test feed (or a public repo), then
    About → Check → Download → Restart to update; check `leanget.log` for `velopack: after-update`,
    the bridge keys, and that the unpacked extension still loads.
-3. Same with "Download", then quit from the tray: the update must apply without a restart.
-4. `vpk download github` flags against the pinned `vpk` 1.2.161 (`vpk download github --help`).
-5. Extension popup against 0.1.3 (no `protocol` field): shows "Connected · update LeanGet".
+2. Same with "Download", then quit from the tray: the update must apply without a restart.
+3. Extension popup against 0.1.3 (no `protocol` field): shows "Connected · update LeanGet".
 
+## 18. Integrity and lifecycle fixes after the external review (2026-12-02)
+
+Source: an external review of `2b6c4c5`. **Not committed or released** when this was written.
+
+| Area | Change |
+|---|---|
+| Post-processing | `DownloadStatus::Finalizing` counts as active until hashing and extraction end. `state.toml` stores it as `Completed` plus a `[[post_processing]]` entry, so older builds can read the file; the next start finishes the work. Only the single-instance primary resumes (`resume_interrupted_post_processing` in `main`): smoke runs and NoIpc instances share the state file and just keep the entry. After `MAX_POST_PROCESSING_RESUMES` (2) attempts without an orderly quit it is dropped with a log line. |
+| Mark of the Web | Written on the `.part` before the final rename. |
+| Remote ZIP | CRC-32 from the Central Directory, `If-Range` between inspect and extract, `PartialExtraction` when a later entry fails. |
+| Single stream | Same status and web-page checks as the probe. |
+| Blocking work | `set_len`, final rename and state writes on the blocking pool; naming outside the state lock; resume metadata flushed every 5 s. |
+| Startup | DirectComposition retry for Full and Mini (`io::win32_window::disable_direct_composition`); init errors go to the log and a dialog. |
+
+Open:
+
+- A quit waits up to 2 s for running post-processing (`wait_for_post_processing`). A longer
+  extraction is cut off, repeated at the next start and leaves the incomplete folder behind.
+- The storage behind GitHub release assets answers a suffix request (`Range: bytes=-N`) with
+  `501`, so "Inspect ZIP…" never worked there; `fetch_tail` now falls back to a one-byte size
+  probe plus an explicit range. The same storage ignores a stale `If-Range`: a replaced asset
+  shows up there through a changed size or a CRC-32 mismatch only.
+- Removing a row in the moment it turns `Finalizing` (the UI hides the control) lets the engine
+  report idle while that post-processing still runs.
+- `If-Range` on mirrors that report different validators for one file yields `ArchiveChanged`.
+- Remote ZIP still buffers one entry's compressed and plain bytes in memory (up to about 1 GiB).

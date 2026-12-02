@@ -5,16 +5,28 @@ All notable changes to **LeanGet** are documented in this file.
 ## [Unreleased]
 
 ### Added
+- **Finalizing state (`src/core/task.rs`):** a finished download shows *Finalizing…* while its SHA-256 check and auto-extract run. It still counts as active, so sleep stays blocked, *After: Sleep / Shut down / Open folder* waits, and *Clear completed* leaves the row alone.
+- **Interrupted post-processing is finished at the next start:** after a quit or crash during hashing or extraction, LeanGet runs it again; after two attempts that did not end in an orderly quit it gives up and logs that. An incomplete extraction folder from the interrupted run stays next to the new one.
 - **In-app updates for installed copies (`src/core/app_update.rs`):** Settings → About checks the Velopack feed of the newest GitHub release, downloads the (delta) package with progress and offers **Restart to update**; otherwise the downloaded update installs when LeanGet quits. Requests use LeanGet's own HTTP client (proxy from Settings, bundled TLS roots, timeouts) and only run when you click. The portable ZIP keeps the link to the release page.
 - **Protocol version between extension and app (`src/io/ipc.rs`, `extension/protocol.js`):** messages carry a protocol number and replies the app version. The popup shows *Connected · <version>* and warns when LeanGet is older than the extension; a request from a newer extension is refused with "Update LeanGet" instead of being misread.
 
 ### Changed
 - **Store-ready browser bridge (`src/io/native_host_reg.rs`):** the native host manifest allows a list of extension IDs (pinned, Chrome Web Store and Edge Add-ons once listed, and the configured one); the browser offer uses each store's own ID and update URL. Listing guide: `docs/STORE-LISTING.md`.
+- **Resume metadata** is flushed to disk every 5 seconds instead of every second; pause, abort and completion still flush immediately. File reservation, the final rename and state writes no longer run on the network threads, and *Update URL* no longer writes on the UI thread.
+- **Idle wakeups:** the minimize and clipboard watchers poll less often while LeanGet is not the active window.
 - **Releases** no longer include the standalone exe (it could not set up the browser bridge) and build delta update packages from the previous release.
 
 - **Website (`site/`):** dark single-page site for Cloudflare Pages with a strict Content-Security-Policy, no trackers and no third-party requests; see `docs/RUNBOOK.md` section 17 for the Pages settings.
 
 ### Fixed
+- **Inspect ZIP on GitHub release assets:** their storage refuses suffix range requests; LeanGet now learns the size first and asks for the end of the archive explicitly.
+- **Remote ZIP integrity:** extracted entries are checked against their CRC-32, and an archive that changed on the server since *Inspect ZIP…* is reported instead of read at stale offsets. If a later entry fails, the message says how many files were already extracted and where.
+- **Downloads without range support** now reject an HTML login or confirmation page, keep the Cloudflare hint and honour `429`/`503` like ranged downloads.
+- **Mark of the Web** is written before the finished file appears under its name.
+- **DirectComposition fallback** also covers a start straight into the mini bar; a failed start of the engine or config writer is logged and shown instead of exiting silently.
+- **Batch Grabber:** after a partial failure the popup reports how many links were queued and keeps only the rest selected.
+- **Smaller fixes:** *Update URL* is no longer offered on running or queued rows, out-of-range HTTP dates are ignored, and a missing shutdown privilege is reported.
+- **Website:** the page is fully visible without JavaScript; the speed limiter is no longer described as lock-free.
 - **Velopack install/update hook (`src/io/velopack_hooks.rs`):** an update no longer resets a custom extension ID from Settings → Browser to the default; the hook reads it from `config.toml` without changing the file.
 
 ### Documentation
