@@ -93,14 +93,14 @@ A small Manifest V3 extension for Chrome, Brave and Edge hands downloads to Lean
 - Intercepts downloads above a size threshold (default 1 MB), or use the context menu entry **Download with LeanGet**.
 - `Alt+Click` bypasses the hand-off when you want the browser to handle a file.
 - **Batch Link Grabber**: collect up to 200 links from a page, filtered by Archives, Setup, Media, Docs or your own pattern.
-- Cookies and headers travel with the request so logged-in downloads just work. They stay in memory and are never written to disk.
+- Cookies, the referrer and the user-agent travel with the request so logged-in downloads just work. Cookies stay in memory and are never written to disk; the referrer and user-agent are stored with the queue row in `state.toml` so a restart can resume the same request.
 
 ## Getting started
 
 ### Install
 Everything is on the [Releases page](https://github.com/rolarocka/LeanGet/releases), with a `SHA256SUMS.txt` to verify each file.
 
-- **Installer** (`LeanGet.App-win-Setup.exe`, recommended): installs per user without administrator rights, sets up the browser bridge for you, **updates itself** when you ask (small delta downloads) and removes everything cleanly on uninstall.
+- **Installer** (`LeanGet.App-win-Setup.exe`, recommended): installs per user without administrator rights, sets up the browser bridge for you, **updates itself** when you ask (delta packages when the release feed provides them) and removes the program and bridge registration on uninstall. Your settings and queue stay in `%APPDATA%\LeanGet\` unless you delete them.
 - **Portable ZIP** (`LeanGet-v<version>-win64-portable.zip`): unpack anywhere and run `leanget.exe`. Nothing is installed; **Check for updates** links to the newest release.
 
 > **"Windows protected your PC"?** LeanGet is not code-signed (certificates cost money every year, and LeanGet is free). On the first start, Microsoft Defender SmartScreen may show this dialog for a new download. Click **More info → Run anyway**. If you want to be sure the file is the one that was published, compare its SHA-256 with `SHA256SUMS.txt` (`Get-FileHash .\LeanGet.App-win-Setup.exe`), or build LeanGet yourself from this source.

@@ -4,6 +4,8 @@ LeanGet (`leanget` and `leanget-host`) is licensed under the **GNU General Publi
 
 This document lists the third-party software components resolved in `Cargo.lock` (`cargo metadata`, 639 packages across all targets; **473 of them are compiled into the Windows binaries**) together with their declared SPDX license expressions and upstream repositories.
 
+_Last verified: 2026-12-02 against `Cargo.lock`; `THIRD_PARTY_LICENSES.txt` matches a fresh run of the generator._
+
 **Full license and copyright texts** of every crate that is compiled into `leanget.exe` / `leanget-host.exe` are reproduced in [THIRD_PARTY_LICENSES.txt](THIRD_PARTY_LICENSES.txt). The same text is embedded in `leanget.exe` and can be opened from **Settings → About → Third-party licenses**, so a standalone executable always carries its notices. Regenerate it with [packaging/gen-third-party-licenses.js](packaging/gen-third-party-licenses.js) whenever `Cargo.lock` changes.
 
 ## 1. Direct Rust Dependencies (`Cargo.toml`)
@@ -43,7 +45,7 @@ All resolved crates in the dependency graph carry licenses that are compatible w
 
 Notice on file-level copyleft dependencies:
 - **Mozilla Public License 2.0 (`MPL-2.0`)**: `cbindgen 0.28.0`, `dwrote 0.11.5` and `option-ext 0.2.0` appear in `Cargo.lock`, but none of them is compiled into the Windows binaries (they belong to other target platforms of the GPUI dependency graph). Should one of them enter the Windows build, its source files stay under `MPL-2.0` while LeanGet as a larger work is distributed under `GPL-3.0-only` (compatible under MPL-2.0 Section 3.3).
-- **No GPL/LGPL-only or proprietary crate** is part of the Windows build (checked with `cargo metadata --filter-platform x86_64-pc-windows-msvc`, 2026-12-01).
+- **No GPL/LGPL-only or proprietary crate** is part of the Windows build (checked with `cargo metadata --filter-platform x86_64-pc-windows-msvc`, 2026-12-02).
 
 Crates without a license file in their package (for example `velopack`, `taffy`, `lyon`) are listed at the end of [THIRD_PARTY_LICENSES.txt](THIRD_PARTY_LICENSES.txt) with their declared license, their package authors as copyright holders, and the MIT license text.
 

@@ -1,6 +1,6 @@
 # Privacy Policy for LeanGet
 
-_Last updated: 2026-12-01_
+_Last updated: 2026-12-02_
 
 LeanGet is an open-source, local-first Windows 11 download manager and companion Chromium Manifest V3 extension. It is built to perform transfers directly on your machine without accounts, telemetry, or third-party tracking.
 
@@ -13,7 +13,7 @@ LeanGet is an open-source, local-first Windows 11 download manager and companion
 
 - **`leanget.exe`** connects only to:
   - The download URLs you explicitly submit (via the UI, drag-and-drop `.url` shortcuts, CLI/single-instance launch, or the browser extension).
-  - An **HTTP proxy** only if you explicitly configure one in **Settings → HTTP Proxy**.
+  - An **HTTP proxy** only if you configure one in **Settings → HTTP Proxy**, or if the standard `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` environment variables are set (the HTTP client's normal system-proxy handling).
   - GitHub, **only** when you click **Check for updates** (and then **Download**) in Settings — never automatically on startup or in the background:
     - **Installed copy:** the update feed `github.com/rolarocka/LeanGet/releases/latest/download/releases.win.json` and, after you click **Download**, the update package from the same address. GitHub redirects these downloads to its file servers.
     - **Portable ZIP:** the GitHub Releases API (`api.github.com/repos/rolarocka/LeanGet/releases/latest`).
@@ -37,23 +37,23 @@ The companion Chromium MV3 extension (`LeanGet`) requests the following permissi
 | `storage` | Store extension settings (`enabled`, `minSizeMB`, `disabledSites`) locally in `chrome.storage.local`. |
 | `alarms` | Clear the temporary extension badge indicator (`↓` / `ERR`). |
 | `tabs` | Identify the active tab's hostname for the per-site pause toggle and pass active tab URLs/context for the popup Batch Link Grabber. |
-| Content script (`extension/content.js`) | Listens locally for `Alt+Click` bypass on download links and, **only when you click Grab Links in the popup**, reads visible `<a href>`, `<video src>`, `<audio src>`, and `<source src>` URLs on the active tab so you can choose which files to download. No page content is stored or sent unless you submit selected links. |
+| Content script (`extension/content.js`) | Listens locally for `Alt+Click` bypass on download links and, **only when you click Grab Links in the popup**, reads visible `<a href>`, `<area href>`, `<video src>`, `<audio src>`, and `<source src>` URLs on the active tab so you can choose which files to download. The list stays in the extension popup; only the links you select are sent to LeanGet. No page content is stored or sent anywhere else. |
 
 ## 4. Credential & Token Hygiene
 
 - **Cookies stay in memory**: Forwarded session cookies are tagged `#[serde(skip_serializing)]` in `src/core/model.rs` and are **never written to disk** (`state.toml`, `config.toml`, or `.leanget.meta`). Only a boolean `had_cookies` flag is saved so expired cookie-gated downloads do not wipe partial data after restart.
 - **Cookies only from the extension itself**: the extension's background worker hands out cookies (and queues batch downloads) only for requests from its own popup; web pages and the content script cannot ask for them. LeanGet sends cookies only to the origin they were collected for, never to a redirect target on another host.
 - **Referrer scope**: the full page address is sent only to the same site. Requests that may be redirected (the size probe) and requests to other sites receive only the page origin (`https://host`), and redirect hops never receive the download URL as referrer.
-- **URL token redaction**: Error messages, persisted failure strings, and optional NTFS `:Zone.Identifier` (`Mark of the Web`) `HostUrl`/`ReferrerUrl` metadata run through `src/core/log_redact.rs` (`redact_log_text`) to mask signed query parameters and tokens (`token`, `sig`, `signature`, `x-amz-*`, `x-goog-*`, Azure SAS parameters `sv`/`se`/`sp`/`sr`/`st`, `auth`, `key`, `hdnea`), URL userinfo (`https://user:pass@host/`), and C0/C1 control characters.
+- **URL token redaction**: Error messages, persisted failure strings, and optional NTFS `:Zone.Identifier` (`Mark of the Web`) `HostUrl`/`ReferrerUrl` metadata run through `src/core/log_redact.rs` (`redact_log_text`) to mask signed query parameters and tokens (`token`, `access_token`, `refresh_token`, `id_token`, `sig`, `signature`, `x-amz-*`, `x-goog-*`, Azure SAS parameters `sv`/`se`/`sp`/`sr`/`st`, `client_secret`, `password`, `code`, `auth`, `key`, `hdnea`, `session`, `ticket`), URL userinfo (`https://user:pass@host/`), and C0/C1 control characters.
 
 ## 5. Local Files, Clipboard, and Registry Storage
 
 Everything LeanGet persists stays locally under your Windows user profile (or `<exe_dir>\data\` in Portable Mode when `portable.flag` is present):
 
 - **Settings**: `%APPDATA%\LeanGet\config.toml` (download folder, theme/appearance, proxy URL, mini-view position/transparency/backdrop/auto-collapse, archive/Recycle Bin/MOTW options, site rules, schedule, limits).
-- **Transfer queue & local stats**: `%APPDATA%\LeanGet\state.toml` (queue items, filenames, source URLs, byte counts, failure reasons, timestamps, cumulative byte/count/peak-speed counters; corrupted files are rotated to `.corrupt` backups locally).
+- **Transfer queue & local stats**: `%APPDATA%\LeanGet\state.toml` (queue items, filenames, source URLs, referrer and user-agent strings, ETag/Last-Modified validators, byte counts, segment progress, expected/verified SHA-256, failure reasons, timestamps, cumulative byte/count/peak-speed counters; cookies are never included; corrupted files are rotated to `.corrupt` backups locally). Source URLs and referrers can contain signed query parameters, so treat the file as private: error text and Mark-of-the-Web metadata are redacted, but the queue file itself is stored as-is.
 - **Diagnostics log**: `%APPDATA%\LeanGet\leanget.log` (start time, executable path, window mode changes, exit, and panic messages with thread and source location; rotated to `leanget.log.old` at 256 KiB). A release build has no console, so this local log is how a failed start can be explained. It is never uploaded.
-- **In-progress download artifacts**: `<target>.leanget.part` and `<target>.leanget.meta` inside your chosen download folder until finalized.
+- **In-progress download artifacts**: `<target>.leanget.part` and `<target>.leanget.meta` inside your chosen download folder until finalized. The `.meta` file stores the URL, ETag/Last-Modified validators, sizes and segment offsets; cookies are never included.
 - **Native Messaging registration**: The **Set up in Chrome / Edge / Brave** buttons in Settings (and the installer during installation or update) write `%APPDATA%\LeanGet\leanget-host.json` and `HKCU\Software\{Google\Chrome,BraveSoftware\Brave-Browser,Microsoft\Edge}\NativeMessagingHosts\dev.rolarocka.leanget`. A normal launch does not change this registration. Nothing is written outside your user profile (`HKCU`).
 - **Installer (optional)**: The `LeanGet.App-win-Setup.exe` installer (Velopack) installs into `%LOCALAPPDATA%\LeanGet.App\` without administrator rights and registers the browser bridge for that folder. Downloaded updates wait in `%LOCALAPPDATA%\LeanGet.App\packages\` until they are applied. Uninstalling through **Windows Settings → Apps** removes the program folder, the bridge registration, its manifest and the autostart entry; your settings and queue in `%APPDATA%\LeanGet\` stay unless you delete them. The portable ZIP installs nothing.
 - **Autostart (optional)**: Toggling **Start with Windows** manages `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\LeanGet`.
