@@ -5,20 +5,20 @@ checked for personal data, what went wrong before, and what is still open. Read 
 [AGENTS.md](../AGENTS.md) (coding rules) and [INDEX.md](../INDEX.md) (file map). Keep this file
 current: when you change a process or learn a trap, update it in the same commit.
 
-_Last updated: 2026-12-01 (Velopack installer packaging, diagnostics log, composition fallback,
-Ko-fi support link hidden behind `KOFI_ENABLED`, installer copied to Downloads, host update to
-0.1.4, Windows gate run and sandbox `update` phase for sections 16 and 17)._
+_Last updated: 2026-12-02 (external review fixes on `main`, direct-to-`main` rule, rebuilt and
+installed 0.1.4 Setup, smoke-run and build-cache traps, sections 18 and 19)._
 
 ## 1. Status snapshot
 
 | Item | State |
 |---|---|
-| Version | Working tree at `0.1.4` (`Cargo.toml`, extension `manifest.json`, `packaging/leanget.iss`); that build exists only locally (2026-12-01: local update-hook check; the Ko-fi link stays hidden behind `KOFI_ENABLED = false`) and is **not published**. The local 0.1.4 Setup still contains the old visible Ko-fi link and must be rebuilt. Last published: `0.1.3`, tag `v0.1.3`, GitHub Release (marked Latest) on 2026-11-29; asset digests match `SHA256SUMS.txt` (ZIP `bdbbe28b…d142`, exe `b80bdfe1…fac0`). `v0.1.0` to `v0.1.2` stay published as earlier releases (they need the VC++ runtime, see section 10). |
-| Repository | GitHub `rolarocka/LeanGet`, **private**. The owner decided (2026-11-28) to keep it private until the Actions quota returns at the start of the next month and will say when to make it public. |
-| GitHub Actions | **Blocked**: the account's Actions quota/billing is exhausted until the next billing month. Every pushed tag starts a run that fails immediately with a billing message. Releases are therefore built locally (section 4). |
+| Version | `main` is at `0.1.4` (`Cargo.toml`, extension `manifest.json`, `packaging/leanget.iss`), **not published**. The 0.1.4 Setup was rebuilt from `df10d84` on 2026-12-02 (Ko-fi link hidden behind `KOFI_ENABLED = false`) and installed on the owner's machine; older 0.1.4 builds differ in content although the version is the same. Last published: `0.1.3`, tag `v0.1.3`, GitHub Release (marked Latest) on 2026-11-29; asset digests match `SHA256SUMS.txt` (ZIP `bdbbe28b…d142`, exe `b80bdfe1…fac0`). `v0.1.0` to `v0.1.2` stay published as earlier releases (they need the VC++ runtime, see section 10). |
+| Repository | GitHub `rolarocka/LeanGet`, **private**. The owner decided (2026-11-28) to keep it private until the Actions quota returns and will say when to make it public. Only `main` exists; work lands there directly (section 2). |
+| GitHub Actions | Last seen **blocked** (2026-11-29: the account's Actions quota/billing was exhausted; every pushed tag started a run that failed with a billing message). Not re-checked in December. Releases are built locally (section 4). |
 | Release assets | `LeanGet.App-win-Setup.exe`, `LeanGet.App-<version>-full.nupkg` (plus `-delta.nupkg` when the previous Velopack release could be downloaded), `releases.win.json`, `assets.win.json`, `RELEASES`, `LeanGet-v<version>-win64-portable.zip`, `SHA256SUMS.txt`, built by `packaging/release-local.ps1`. The standalone exe is no longer published (decided 2026-12-01). |
 | In-app update | Installed copies: Velopack via `github.com/rolarocka/LeanGet/releases/latest/download/releases.win.json` (`src/core/app_update.rs`); portable/dev: `api.github.com/.../releases/latest`. Both fail (404) until the repository is public. Not a bug. **Every release must carry the Velopack feed files**, or installed copies stop seeing updates. |
 | Code signing | **Decided 2026-12-01: no signing.** The README explains the SmartScreen dialog and the `SHA256SUMS.txt` check. A later Microsoft Store listing would be signed by the Store. |
+| Website | `site/` is on `main`. GitHub showed no deployment or check for `df10d84` (2026-12-02), so the Cloudflare Pages project is probably not connected yet (unverified). Its links point at the private repository. |
 
 ## 2. Rules for agents working on this repo
 
@@ -27,6 +27,8 @@ Ko-fi support link hidden behind `KOFI_ENABLED`, installer copied to Downloads, 
   does not carry over to new changes. Stage explicit paths only (no `git add .`, no `--no-verify`).
 - **Never write personal data into the repo, docs, screenshots or binaries** (user profile paths,
   computer name, real e-mail). Use "repository root" instead of absolute local paths.
+- **Work goes straight onto `main`** (owner, 2026-12-02): no pull requests, no leftover branches.
+  Fast-forward `main` when the owner asks for commit and push, and delete a session branch.
 - Language: code, comments, commit messages and docs in English. The owner chats in German.
 - Commit trailer used so far: `Co-Authored-By: <agent name> <noreply@anthropic.com>`.
 
@@ -73,7 +75,16 @@ Ko-fi support link hidden behind `KOFI_ENABLED`, installer copied to Downloads, 
    over the 0.1.3 install: `leanget.log` shows `velopack: after-install 0.1.4` and
    `velopack: bridge -> ...\current\leanget-host.exe`, and the three keys plus the manifest were
    re-read afterwards and point at `current\leanget-host.exe`. A Setup over an install takes the
-   install hook, not `after-update`; the in-app update path is still unproven.
+   install hook, not `after-update`; the in-app update path is still unproven. On 2026-12-02 a
+   rebuilt 0.1.4 Setup installed over 0.1.4 the same way (`after-install 0.1.4`). Chrome's
+   *Secure Preferences* then named both the installed extension folder and the repository's
+   `extension\`; check in `chrome://extensions` which one is enabled before moving either.
+9. **A smoke run outside a portable folder uses the real profile.** On 2026-12-02
+   `target\release\leanget.exe --smoke-exit-ms 1200` was run without `portable.flag`: it rewrote
+   `config.toml` and `state.toml` in `%APPDATA%\LeanGet`. Smoke-test a copy (section 3).
+10. **Starting an engine must not start work.** Smoke runs and instances without IPC load the same
+   `state.toml` as the real app. Interrupted post-processing is therefore resumed only by an
+   explicit `resume_interrupted_post_processing` call from the single-instance primary.
 
 ## 3. Everyday checks (run from the repository root, PowerShell 7)
 
@@ -85,7 +96,10 @@ node extension\sender.test.js
 node extension\protocol.test.js
 git grep -nI -E '[[:blank:]]+$'              # must return no matches
 cargo build --release
-.\target\release\leanget.exe --smoke-exit-ms 1200
+# Smoke-test a portable copy, never the exe in target\ (trap 9).
+$smoke = "$env:TEMP\leanget-smoke"; New-Item -ItemType Directory -Force $smoke | Out-Null
+Copy-Item target\release\leanget.exe $smoke -Force; Set-Content "$smoke\portable.flag" 'portable=1'
+(Start-Process "$smoke\leanget.exe" -ArgumentList '--smoke-exit-ms','1200' -Wait -PassThru).ExitCode   # 0
 ```
 
 `cargo fmt --check` is part of the release workflow but is currently advisory until the pending
@@ -93,13 +107,16 @@ repo-wide formatting cleanup lands; do not mix that mechanical cleanup into func
 
 If `leanget.exe` is running (tray), `cargo build --release` fails with `os error 5`: close it first.
 
+`target\` grows without bound (about 40 GB on 2026-12-02, most of it `target\debug`). Deleting it,
+or running `cargo clean`, is safe; the next build compiles everything again.
+
 ## 4. Release process (local, while Actions is unavailable)
 
 > **Ko-fi link stays off for this release.** `KOFI_ENABLED` in
 > `src/ui/settings_view/cards/updates.rs` is `false`, so the About card shows no support note and no
-> chip. Leave it off until the owner confirms the licensing update. The existing local 0.1.4 Setup
-> was built while the link was still visible, so it must be rebuilt before it is shipped or
-> installed; a rebuild with `KOFI_ENABLED = false` removes the link.
+> chip. Leave it off until the owner confirms the licensing update. The 0.1.4 Setup was rebuilt on
+> 2026-12-02 with the link hidden; a copy of an older 0.1.4 Setup still shows it and must not be
+> shipped.
 
 1. Bump `version` in `Cargo.toml`, add a section to `CHANGELOG.md`, commit, push `main`.
 2. Build and package:
@@ -110,7 +127,8 @@ If `leanget.exe` is running (tray), `cargo build --release` fails with `os error
    the user profile path or computer name, if `vpk` 1.2.161 is missing, or if the pack does not
    produce `LeanGet.App-win-Setup.exe`. On success it also copies the installer to the shell's
    Downloads folder as `LeanGet.App-<version>-win-Setup.exe` (versioned, so earlier installers
-   stay put). Use `-SkipChecks` only when clippy and tests just ran.
+   stay put; a rebuild with an unchanged version overwrites that version's file, so copy it first
+   if it must survive). Use `-SkipChecks` only when clippy and tests just ran.
 3. Tag the commit that was built (annotated tag, `v` + `Cargo.toml` version):
    ```powershell
    git tag -a v0.1.1 -m "LeanGet 0.1.1" <commit>; git push origin v0.1.1
@@ -166,7 +184,7 @@ all commits use the GitHub noreply address; no deleted files; PNGs carry no text
 Still in history only: the generic local user name `Admin` inside `C:\Users\Admin\...` paths in
 old revisions of `AGENTS.md`, `HANDOFF.md` and `HANDOFF-2026-11-27-EVENING.md` (75 hits, no real
 name). New since the last audit: the Ko-fi handle in `KOFI_URL` (`src/ui/settings_view/cards/updates.rs`),
-`CHANGELOG.md`, `HANDOFF-2026-12-01.md` and one commit message. It is public by nature once the
+`CHANGELOG.md`, `docs/archive/2026-12/HANDOFF-2026-12-01.md` and one commit message. It is public by nature once the
 link is enabled, but it is a second handle next to `rolarocka`; the owner decides whether it stays.
 
 ## 6. Legal documents
@@ -286,8 +304,8 @@ attempt's error is kept in the log only (`a_successful_window_retry_is_not_repor
   packaging is wired in `release-local.ps1` and `release.yml` (step 7, 2026-11-30), and the owner
   verified install, run and uninstall of the real package in Windows Sandbox on 2026-12-01 (see
   [INSTALLER-PLAN.md](INSTALLER-PLAN.md)). Still open: the update hook (needs a second build) and the
-  in-app update flow, step 5. Until those land, releases still ship the portable ZIP (recommended)
-  plus the standalone exe, whose release notes say it cannot set up the browser bridge. Velopack
+  in-app update flow, step 5. Releases ship the Setup and the portable ZIP; the standalone exe was
+  dropped on 2026-12-01. Velopack
   spike passed in Windows Sandbox on 2026-11-29 (results in INSTALLER-PLAN.md).
 - **Fixed in 0.1.3: exes needed the VC++ runtime.** `leanget.exe` and
   `leanget-host.exe` (0.1.0 to 0.1.2) imported `VCRUNTIME140.dll`; on a clean Windows without the
@@ -299,12 +317,12 @@ attempt's error is kept in the log only (`a_successful_window_retry_is_not_repor
   fresh Sandbox without `vcruntime140.dll`): old 0.1.2 build shows the loader error dialog, the
   static build passes `--smoke-exit-ms 1200` with exit 0; the DLL planting check (fake `dwmapi.dll`
   and `dxgi.dll` next to the static build) still exits 0.
-- Latest session handoff: [HANDOFF-2026-12-01.md](../HANDOFF-2026-12-01.md) (0.1.4 package, Ko-fi
-  link hidden behind `KOFI_ENABLED`, installer to Downloads, R5 P3 follow-up, open sandbox checks);
-  the earlier ones are in
-  [archive/2026-11/](archive/2026-11/) (`HANDOFF-2026-11-30.md` release/hook state,
-  `HANDOFF-2026-11-28*` R2-R4 audit state). The 2026-11-30 audit fixes are in section 14 and the
-  2026-12-01 R5 fixes in section 15.
+- Latest session handoff: [HANDOFF-2026-12-02.md](../HANDOFF-2026-12-02.md) (review fixes on
+  `main`, rebuilt 0.1.4 Setup, next steps); the previous one is in
+  [archive/2026-12/](archive/2026-12/), older ones in [archive/2026-11/](archive/2026-11/)
+  (`HANDOFF-2026-11-30.md` release/hook state, `HANDOFF-2026-11-28*` R2-R4 audit state). The
+  2026-11-30 audit fixes are in section 14, the 2026-12-01 R5 fixes in section 15 and the
+  2026-12-02 review fixes in section 18.
 - Doc archive (2026-11-28): the four historical snapshots from the repository root (`HANDOFF.md`,
   `HANDOFF-2026-11-27-EVENING.md`, `BUGFIX-HANDOFF.md`, `PLAN.md`) moved with `git mv` to
   [archive/2026-11/](archive/2026-11/); `.ignore` keeps `docs/archive/` out of agent searches. When a
@@ -528,7 +546,7 @@ run"). Still UNVERIFIED: real throughput/CPU/memory measurements and a UI/tray l
 ## 17. Store-ready bridge, protocol version, in-app updates (2026-12-01)
 
 Plan agreed with the owner on 2026-12-01 (no code signing; everything else from the installer
-review). Landed on the session branch, **not released**; the Windows gates ran on 2026-12-01
+review). On `main` since 2026-12-02, **not released**; the Windows gates ran on 2026-12-01
 (see "Windows run" below), the in-app update flow is still open:
 
 | Area | Change |
@@ -573,7 +591,8 @@ Still UNVERIFIED before the next release:
 
 ## 18. Integrity and lifecycle fixes after the external review (2026-12-02)
 
-Source: an external review of `2b6c4c5`. **Not committed or released** when this was written.
+Source: an external review of `2b6c4c5`. On `main` since 2026-12-02 (`7c6f9ca`..`df10d84`),
+**not released**.
 
 | Area | Change |
 |---|---|
@@ -583,6 +602,13 @@ Source: an external review of `2b6c4c5`. **Not committed or released** when this
 | Single stream | Same status and web-page checks as the probe. |
 | Blocking work | `set_len`, final rename and state writes on the blocking pool; naming outside the state lock; resume metadata flushed every 5 s. |
 | Startup | DirectComposition retry for Full and Mini (`io::win32_window::disable_direct_composition`); init errors go to the log and a dialog. |
+| App, extension, site | Adaptive minimize/clipboard polling, *Update URL* only on stopped rows, batch popup keeps unqueued links, HTTP date bounds, shutdown-privilege check, website visible without JavaScript. |
+
+Verified on `df10d84` (Windows 11): clippy with `-D warnings`, `cargo test` (284 lib, 4 main, 6
+host, 9 Remote ZIP integration), the three extension tests, the whitespace gate and a full
+`release-local.ps1` run. Live: a portable copy killed mid-extraction finished at the next normal
+start (a smoke run left it alone), and *Inspect ZIP* listed a public GitHub release asset. The
+owner installed the rebuilt Setup; log, bridge and installed files show the new build.
 
 Open:
 
@@ -596,3 +622,14 @@ Open:
   report idle while that post-processing still runs.
 - `If-Range` on mirrors that report different validators for one file yields `ArchiveChanged`.
 - Remote ZIP still buffers one entry's compressed and plain bytes in memory (up to about 1 GiB).
+- Unverified: in-app update flow, batch popup partial failure in a live browser, DirectComposition
+  fallback, startup error dialog, sleep/shutdown actions, extraction straight from a GitHub asset.
+
+## 19. Repository housekeeping (2026-12-02)
+
+- The only pull request (number 1) was completed by fast-forwarding `main`; the session branch was
+  deleted locally and on GitHub.
+- Deleted with the owner's OK, all regenerable: `target\`, `packaging\velopack-spike\target\` and
+  `out\`, and the three `%TEMP%\leanget-release-*` folders (45.5 GB freed on the drive). The
+  untracked spike reports in `packaging\velopack-spike\results\` were kept. Before deleting build
+  folders, check that no HKCU native-host key, `Run` value or loaded extension points into them.

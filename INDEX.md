@@ -7,14 +7,15 @@ LeanGet is a native Windows 11 HTTP/HTTPS download manager built with Rust, GPUI
 | Intent / Task | Location |
 |---|---|
 | Multi-segment HTTP/HTTPS engine, `If-Range` validators, work-stealing, relink validation, `429`/`503` host backoff, site rules, schedule, proxy, archive auto-extract (`.zip`/`.tar.gz`/`.tar`), auto-SHA-256, 20 Hz snapshots | [engine.rs](src/core/engine.rs) |
-| Remote ZIP Central Directory / ZIP64 inspector over HTTP Range requests, plus selective ranged extraction (`stored`/`deflate`, never overwrites, Mark of the Web) | [remote_zip.rs](src/core/remote_zip.rs) |
+| Remote ZIP Central Directory / ZIP64 inspector over HTTP Range requests (suffix-range fallback for GitHub release assets), plus selective ranged extraction (`stored`/`deflate`, `If-Range`, CRC-32, never overwrites, Mark of the Web) | [remote_zip.rs](src/core/remote_zip.rs) |
+| One download task: finalization, `Finalizing` post-processing (SHA-256, auto-extract) and its resume after a restart, single-stream fallback | [task.rs](src/core/task.rs), [ranged.rs](src/core/ranged.rs), [http.rs](src/core/http.rs), [state_persist.rs](src/core/state_persist.rs) |
 | Archive auto-extract: traversal/link/device-name safe, size and entry caps, unique destination folder, Mark of the Web per file (`ZoneMark`) | [archive.rs](src/core/archive.rs) |
-| Domain types (`DownloadItem`, `DownloadStatus`, `EngineSnapshot`, `PartMeta`, `PersistedStats`) | [model.rs](src/core/model.rs) |
+| Domain types (`DownloadItem`, `DownloadStatus`, `EngineSnapshot`, `PartMeta`, `PersistedStats`, `PendingPostProcessing`) | [model.rs](src/core/model.rs) |
 | Signed query token & credential redaction for persisted/UI logs & MOTW | [log_redact.rs](src/core/log_redact.rs) |
 | Opt-in GitHub Releases manual update check & semver comparison (portable/dev) | [update.rs](src/core/update.rs) |
 | In-app updates for installed copies (Velopack, proxy-aware `reqwest` source, download, restart/apply on exit) | [app_update.rs](src/core/app_update.rs) |
 | RFC 5987 `Content-Disposition`, Windows filename sanitizer, deduplication | [filename.rs](src/core/filename.rs) |
-| Live global speed limiter (`GlobalThrottle`, `AtomicU64` token bucket) | [throttle.rs](src/core/throttle.rs) |
+| Live global speed limiter (`GlobalThrottle`, shared token bucket) | [throttle.rs](src/core/throttle.rs) |
 | Typed `Config` (`config.toml`), `PersistedState` (`state.toml`), Portable Mode (`portable.flag`), `SiteRule`, `ScheduleConfig`, `.corrupt` backups | [config.rs](src/config.rs) |
 | Atomic `.tmp` writes, Windows Defender retry rename & NTFS `:Zone.Identifier` | [atomic_fs.rs](src/io/atomic_fs.rs) |
 | Per-user Named Pipe IPC server/client (`\\.\pipe\LeanGet.IPC.<random>` via `%LOCALAPPDATA%\LeanGet\ipc-pipe`, `AddDownload`, `AddBatch`, `start_early`/`HandlerSlot`) | [ipc.rs](src/io/ipc.rs) |
@@ -29,13 +30,13 @@ LeanGet is a native Windows 11 HTTP/HTTPS download manager built with Rust, GPUI
 | Project website (static, dark, Cloudflare Pages: build `bash site/build.sh`, output `site`; strict CSP in `_headers`) | [site/index.html](site/index.html), [styles.css](site/styles.css), [app.js](site/app.js), [_headers](site/_headers), [build.sh](site/build.sh) |
 | Windows `PerMonitorV2` manifest, icon resources, `/DEPENDENTLOADFLAG` DLL-planting guard, Inno Setup & GitHub Release workflow (SHA-pinned actions, tag check) | [build.rs](build.rs), [leanget.rc](resources/leanget.rc), [leanget.iss](packaging/leanget.iss), [release.yml](.github/workflows/release.yml) |
 | Changelog, License (GNU GPL v3.0), Privacy Policy, Third-Party Notices & full license texts | [CHANGELOG.md](CHANGELOG.md), [LICENSE](LICENSE), [PRIVACY.md](PRIVACY.md), [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md), [THIRD_PARTY_LICENSES.txt](THIRD_PARTY_LICENSES.txt) |
-| **Runbook for humans and agents**: status, release process (local, Actions blocked), personal-data audit, traps, open items, security review (section 11), 2026-11-30 audit fixes (section 14) | [docs/RUNBOOK.md](docs/RUNBOOK.md) |
-| **Latest handoff** (0.1.4 package, Ko-fi link currently disabled, installer to Downloads, R5 P3 follow-up, open sandbox checks) and the **installer plan** | [HANDOFF-2026-12-01.md](HANDOFF-2026-12-01.md), [docs/INSTALLER-PLAN.md](docs/INSTALLER-PLAN.md) |
+| **Runbook for humans and agents**: status, release process (local), personal-data audit, traps, open items, security review (section 11), 2026-12-02 review fixes (section 18) and housekeeping (section 19) | [docs/RUNBOOK.md](docs/RUNBOOK.md) |
+| **Latest handoff** (review fixes on `main`, rebuilt 0.1.4 Setup, next steps) and the **installer plan** | [HANDOFF-2026-12-02.md](HANDOFF-2026-12-02.md), [docs/INSTALLER-PLAN.md](docs/INSTALLER-PLAN.md) |
 | Local release build + packaging, license-text generator, Inno Setup | [release-local.ps1](packaging/release-local.ps1), [gen-third-party-licenses.js](packaging/gen-third-party-licenses.js), [leanget.iss](packaging/leanget.iss) |
 | About card (version, copyright, GPL notice, embedded license/privacy texts, optional Ko-fi support link, currently disabled) | [legal.rs](src/ui/legal.rs), [updates.rs](src/ui/settings_view/cards/updates.rs) |
 | Extension setup flow (register host, clipboard address, Explorer folder, new browser window via `App Paths`) | [settings_view.rs](src/ui/settings_view.rs) (`add_extension_for_browser`, `sideload_extension`), [native_host_reg.rs](src/io/native_host_reg.rs) |
 | README screenshots | [docs/screenshots/](docs/screenshots/) |
-| Historical handoffs and plans (not current) | [HANDOFF-2026-11-30.md](docs/archive/2026-11/HANDOFF-2026-11-30.md), [HANDOFF-2026-11-28-EVENING.md](docs/archive/2026-11/HANDOFF-2026-11-28-EVENING.md), [HANDOFF-2026-11-28.md](docs/archive/2026-11/HANDOFF-2026-11-28.md), [HANDOFF.md](docs/archive/2026-11/HANDOFF.md), [HANDOFF-2026-11-27-EVENING.md](docs/archive/2026-11/HANDOFF-2026-11-27-EVENING.md), [BUGFIX-HANDOFF.md](docs/archive/2026-11/BUGFIX-HANDOFF.md), [PLAN.md](docs/archive/2026-11/PLAN.md) |
+| Historical handoffs and plans (not current) | [HANDOFF-2026-12-01.md](docs/archive/2026-12/HANDOFF-2026-12-01.md), [HANDOFF-2026-11-30.md](docs/archive/2026-11/HANDOFF-2026-11-30.md), [HANDOFF-2026-11-28-EVENING.md](docs/archive/2026-11/HANDOFF-2026-11-28-EVENING.md), [HANDOFF-2026-11-28.md](docs/archive/2026-11/HANDOFF-2026-11-28.md), [HANDOFF.md](docs/archive/2026-11/HANDOFF.md), [HANDOFF-2026-11-27-EVENING.md](docs/archive/2026-11/HANDOFF-2026-11-27-EVENING.md), [BUGFIX-HANDOFF.md](docs/archive/2026-11/BUGFIX-HANDOFF.md), [PLAN.md](docs/archive/2026-11/PLAN.md) |
 
 ## Module & Directory Map
 
@@ -50,5 +51,5 @@ LeanGet is a native Windows 11 HTTP/HTTPS download manager built with Rust, GPUI
 
 - [src/main.rs](src/main.rs) — Single-instance IPC check, 2-worker Tokio runtime (`DownloadEngine`), `IpcServer`, `TrayController`, and main-thread `AppMode` loop (`Full` / `Mini` / Zero-VRAM `Tray` / `Quit`).
 - [src/bin/leanget_host.rs](src/bin/leanget_host.rs) — Invoked by Chromium browsers; forwards 4-byte LE framed JSON to the pipe published in `%LOCALAPPDATA%\LeanGet\ipc-pipe` and launches `leanget.exe` if needed.
-- [extension/background.js](extension/background.js) — Intercepts `chrome.downloads.onCreated` (pauses before async handoff, resumes on fallback) and context-menu clicks, forwarding URL, referrer, user-agent, and cookies to `dev.rolarocka.leanget`; splits oversized Batch Grabber messages via [batch.js](extension/batch.js) (`node extension/batch.test.js`); accepts cookie/batch requests only from its own popup via [sender.js](extension/sender.js) (`node extension/sender.test.js`).
+- [extension/background.js](extension/background.js) — Intercepts `chrome.downloads.onCreated` (pauses before async handoff, resumes on fallback) and context-menu clicks, forwarding URL, referrer, user-agent, and cookies to `dev.rolarocka.leanget`; splits and sends oversized Batch Grabber messages via [batch.js](extension/batch.js) (`node extension/batch.test.js`); accepts cookie/batch requests only from its own popup via [sender.js](extension/sender.js) (`node extension/sender.test.js`).
 - Dependency flow: `extension/` -> `leanget-host.exe` -> `io::ipc` -> `core::engine` -> `tokio::sync::watch` -> `ui/` & `io::win32_tray`.

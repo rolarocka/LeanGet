@@ -33,6 +33,10 @@ LeanGet is a minimalist, native Windows 11 HTTP/HTTPS download manager built wit
 - `src/core/throttle.rs` — Global token-bucket rate limiter (`GlobalThrottle`).
 - `src/core/hash.rs` — Streaming SHA-256 computation and clipboard hash extraction.
 - `src/io/atomic_fs.rs` — Atomic temp-file write + replace (`write_atomic`) and NTFS `:Zone.Identifier` writer.
+- `src/core/task.rs` — One download from probe to `Completed`: finalization (claim target, Mark of the Web on the `.part`, rename), `Finalizing` post-processing (SHA-256, auto-extract), single-stream fallback checks.
+- `src/core/http.rs`, `src/core/ranged.rs`, `src/core/part_file.rs` — Probing, redirects and validators; ranged segments and the single-stream writer; resume metadata (`META_FLUSH_INTERVAL`).
+- `src/core/remote_zip.rs` — Remote ZIP listing and selective extraction over HTTP Range: suffix-range fallback (`fetch_tail`), `If-Range`, CRC-32, `PartialExtraction`.
+- `src/core/state_persist.rs` — Debounced `state.toml` writer, including the pending post-processing entries.
 - `src/io/ipc.rs` — Named Pipe server & client (`IpcCommand`, `IpcResponse` with `protocol`/`app_version`, `decode_request` and `IPC_PROTOCOL_VERSION`, `start_early`/`HandlerSlot`, `AddBatch` cap).
 - `src/io/win32_window.rs` — HWND extraction, `DWMWCP_ROUND` + Acrylic/Mica backdrop (`DWMWA_SYSTEMBACKDROP_TYPE`), edge snap, `TaskbarProgress` (`ITaskbarList3`), `flash_taskbar_icon`, `is_window_minimized`, `SleepInhibitor`, local clock & sleep/shutdown hooks.
 - `src/io/win32_tray.rs` — Win32 notification icon, context menu, balloon notifications.
@@ -53,8 +57,11 @@ node extension\sender.test.js
 node extension\protocol.test.js
 git grep -nI -E '[[:blank:]]+$'
 cargo build --release
-.\target\release\leanget.exe --smoke-exit-ms 1200
+$smoke = "$env:TEMP\leanget-smoke"; New-Item -ItemType Directory -Force $smoke | Out-Null
+Copy-Item target\release\leanget.exe $smoke -Force; Set-Content "$smoke\portable.flag" 'portable=1'
+(Start-Process "$smoke\leanget.exe" -ArgumentList '--smoke-exit-ms','1200' -Wait -PassThru).ExitCode
 ```
+- The smoke run **must** use the portable copy: the exe in `target\` would load and rewrite the real profile in `%APPDATA%\LeanGet`. The exit code must be `0`.
 - `cargo clippy --all-targets -- -D warnings` must pass with **0 warnings**.
 - `git grep -nI -E '[[:blank:]]+$'` must return no matches. `cargo fmt --check` is advisory until the repo-wide formatting cleanup lands; keep that cleanup isolated from functional changes.
 - **Local release (while GitHub Actions is unavailable):** `pwsh -File packaging\release-local.ps1` builds with the home directory remapped out of the binaries, scans them for the user profile path and computer name, and writes the ZIP, exe and `SHA256SUMS.txt`. Publishing steps and approvals: `docs/RUNBOOK.md` section 4.
@@ -82,9 +89,10 @@ Do **not** violate these constraints:
 - **No `unwrap()` / `expect()`** on OS, filesystem, network, parsing, or UI code paths (tests excluded).
 - **`unsafe` Containment**: Keep all `unsafe` Win32/COM calls inside `src/io/` with an explicit `// SAFETY:` comment explaining the upheld invariants.
   - **Exception — `src/bin/leanget_host.rs`**: this small Native Messaging host intentionally calls Win32 directly instead of linking `gpui`/the download engine (it must stay a ~370 KB standalone exe with the static C runtime). Its `unsafe` blocks are a narrowly scoped exception to the `src/io/` rule and must keep an explicit `// SAFETY:` comment like `src/io/` code.
-- **Mark of the Web**: every file LeanGet writes from the network (downloads, auto-extracted archive entries, Remote ZIP entries) gets the `Zone.Identifier` stream when `write_zone_identifier` is on (`archive::ZoneMark`). Never add a write path that skips it.
+- **Mark of the Web**: every file LeanGet writes from the network (downloads, auto-extracted archive entries, Remote ZIP entries) gets the `Zone.Identifier` stream when `write_zone_identifier` is on (`archive::ZoneMark`). Never add a write path that skips it. Downloads are marked on the `.part` before the final rename.
+- **Post-processing lifecycle**: a finished file is `DownloadStatus::Finalizing` (active, not terminal) until SHA-256 and extraction end; it is saved as `Completed` plus a `PersistedState::post_processing` entry. `DownloadEngine::new` must not start work; only the single-instance primary calls `resume_interrupted_post_processing`. `cancel_remove` always removes the row.
 - **DLL search order**: keep `cargo:rustc-link-arg-bins=/DEPENDENTLOADFLAG:0x800` in `build.rs`; it stops DLL planting from the exe folder (`docs/RUNBOOK.md` section 11).
 - **Static C runtime**: keep `target-feature=+crt-static` in `.cargo/config.toml` and in every `RUSTFLAGS` a script sets (`RUSTFLAGS` replaces the config); a clean Windows has no `VCRUNTIME140.dll` (`docs/RUNBOOK.md` section 10).
 - **Sanitization & Atomicity**: Always route filenames through `src/core/filename.rs` and config/state/meta writes through `src/io/atomic_fs::write_atomic`.
 - **No build-path leaks**: never use `env!("CARGO_MANIFEST_DIR")` or similar macros in shipped code, and never write local absolute paths (user profile, computer name) into docs or the repo.
-- **Git Gate**: Stage explicit file paths only (`git add <paths>`); never `git add .`, `git add -A`, `--no-verify`, or `--force`.
+- **Git Gate**: Stage explicit file paths only (`git add <paths>`); never `git add .`, `git add -A`, `--no-verify`, or `--force`. Commit and push only on request; the owner wants the work directly on `main`, without pull requests.

@@ -4,8 +4,13 @@ _Status: steps 1–4 and 7 are done (fact check and Windows Sandbox spike 2026-1
 and packaging 2026-11-30), and the real package was verified by the owner in Windows Sandbox on
 2026-12-01 (install, run, uninstall). Spike verdict: keep **Velopack**. Pack id decided:
 **`LeanGet.App`**. Step 5 (in-app update flow) is next; the hook check got its second version
-(0.1.4) and a sandbox `update` phase, see the notes below. Inno Setup stays the fallback. Until
-then releases ship the portable ZIP (recommended) plus the standalone exe._
+(0.1.4) and a sandbox `update` phase, see the notes below. Inno Setup stays the fallback.
+Releases ship the Setup and the portable ZIP; the standalone exe was dropped on 2026-12-01._
+
+> 2026-12-02: a rebuilt 0.1.4 Setup installed over 0.1.4 on the host (`velopack: after-install
+> 0.1.4`, bridge pointing at `current\leanget-host.exe`). The in-app update path (step 5) is still
+> unproven. The spike's generated `target\` and `out\` folders were deleted; `spike.ps1` rebuilds
+> them.
 
 > 2026-12-01: the earlier silent exit in Windows Sandbox was a failed `open_window`. `src/io/diag.rs`
 > now logs it, and the window retries without DirectComposition (RUNBOOK section 9). The owner then

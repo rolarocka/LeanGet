@@ -145,7 +145,7 @@ cargo clippy --all-targets -- -D warnings   # lint, zero warnings allowed
 cargo test                                  # unit and integration tests
 Get-ChildItem extension\*.test.js | % { node $_ }   # extension tests (no npm install needed)
 cargo build --release                       # leanget.exe + leanget-host.exe in target\release
-.\target\release\leanget.exe --smoke-exit-ms 1200   # headless smoke test
+.\target\release\leanget.exe --smoke-exit-ms 1200   # smoke test; put portable.flag next to a copy to keep your profile untouched
 ```
 
 No GitHub Actions? `pwsh -File packaging\release-local.ps1` builds a clean local release (see [docs/RUNBOOK.md](docs/RUNBOOK.md), which also documents the release process and project status).
