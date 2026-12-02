@@ -14,6 +14,39 @@ const PIPE_NAME_PREFIX: &str = r"\\.\pipe\LeanGet.IPC.";
 /// Must exceed LeanGet's own startup-hold window (10 s) and stay below the extension's timeout.
 const PIPE_EXCHANGE_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// Why a forward attempt did not produce a response.
+#[derive(Debug)]
+enum ForwardError {
+    /// No server is listening yet (or the pipe name is not published): safe to launch/retry.
+    NotRunning(String),
+    /// We connected, but the server is not trustworthy or the exchange failed: retrying is futile.
+    Fatal(String),
+}
+
+impl ForwardError {
+    fn into_message(self) -> String {
+        match self {
+            ForwardError::NotRunning(message) | ForwardError::Fatal(message) => message,
+        }
+    }
+}
+
+/// What the discovery loop should do with one forward attempt.
+#[derive(Debug)]
+enum ProbeOutcome {
+    Done(String),
+    Retry,
+    Abort(String),
+}
+
+fn classify_probe(result: Result<String, ForwardError>) -> ProbeOutcome {
+    match result {
+        Ok(response) => ProbeOutcome::Done(response),
+        Err(ForwardError::NotRunning(_)) => ProbeOutcome::Retry,
+        Err(ForwardError::Fatal(message)) => ProbeOutcome::Abort(message),
+    }
+}
+
 fn main() {
     if let Err(err) = run() {
         let escaped = escape_json_str(&err);
@@ -26,7 +59,7 @@ fn main() {
 fn run() -> Result<(), String> {
     let mut stdin = std::io::stdin().lock();
     let payload = read_native_message(&mut stdin)?;
-    let response = forward_with_discovery(&payload)?;
+    let response = forward_with_discovery(&payload).map_err(ForwardError::into_message)?;
     write_native_message(response.as_bytes())
 }
 
@@ -82,24 +115,42 @@ fn valid_pipe_name(name: &str) -> bool {
     })
 }
 
-/// Connects to the published pipe, launching LeanGet if no instance is running yet.
-fn forward_with_discovery(payload: &[u8]) -> Result<String, String> {
-    if let Some(name) = published_pipe_name()
-        && let Ok(response) = forward_to_pipe(&name, payload, Duration::from_secs(3))
-    {
-        return Ok(response);
+/// Connects to the published pipe, launching LeanGet if no instance is running yet. Only a
+/// `NotRunning` outcome triggers the launch/retry path; a `Fatal` outcome (bad server identity or
+/// a failed exchange after connecting) is reported straight back to the browser.
+fn forward_with_discovery(payload: &[u8]) -> Result<String, ForwardError> {
+    if let Some(name) = published_pipe_name() {
+        match classify_probe(forward_to_pipe(
+            &name,
+            payload,
+            Duration::from_secs(3),
+            false,
+        )) {
+            ProbeOutcome::Done(response) => return Ok(response),
+            ProbeOutcome::Abort(message) => return Err(ForwardError::Fatal(message)),
+            ProbeOutcome::Retry => {}
+        }
     }
 
-    launch_leanget_if_needed()?;
+    launch_leanget_if_needed().map_err(ForwardError::Fatal)?;
     let deadline = Instant::now() + Duration::from_secs(8);
     loop {
-        if let Some(name) = published_pipe_name()
-            && let Ok(response) = forward_to_pipe(&name, payload, Duration::from_millis(300))
-        {
-            return Ok(response);
+        if let Some(name) = published_pipe_name() {
+            match classify_probe(forward_to_pipe(
+                &name,
+                payload,
+                Duration::from_millis(300),
+                true,
+            )) {
+                ProbeOutcome::Done(response) => return Ok(response),
+                ProbeOutcome::Abort(message) => return Err(ForwardError::Fatal(message)),
+                ProbeOutcome::Retry => {}
+            }
         }
         if Instant::now() >= deadline {
-            return Err("LeanGet did not publish an IPC pipe".to_string());
+            return Err(ForwardError::NotRunning(
+                "LeanGet did not publish an IPC pipe".to_string(),
+            ));
         }
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -193,9 +244,10 @@ fn forward_to_pipe(
     pipe_name: &str,
     payload: &[u8],
     open_timeout: Duration,
-) -> Result<String, String> {
-    let mut pipe = open_pipe_with_retry(pipe_name, open_timeout)?;
-    verify_pipe_server(&pipe)?;
+    retry_not_found: bool,
+) -> Result<String, ForwardError> {
+    let mut pipe = open_pipe_with_retry(pipe_name, open_timeout, retry_not_found)?;
+    verify_pipe_server(&pipe).map_err(ForwardError::Fatal)?;
 
     // Blocking pipe I/O has no timeout in std: bound the whole exchange so a wedged LeanGet can
     // never leave the browser extension waiting forever (the process exits right after).
@@ -222,6 +274,7 @@ fn forward_to_pipe(
         }
         Ok(trimmed.to_string())
     })
+    .map_err(ForwardError::Fatal)
 }
 
 /// Runs `work` on a helper thread and waits at most `timeout` for its result.
@@ -242,14 +295,29 @@ fn run_with_timeout<T: Send + 'static>(
     }
 }
 
-fn open_pipe_with_retry(pipe_name: &str, timeout: Duration) -> Result<std::fs::File, String> {
+/// Opens the pipe, retrying while it is busy. On the initial probe (`retry_not_found == false`) a
+/// missing pipe is reported immediately as `NotRunning` instead of waiting out the timeout; after
+/// launching LeanGet, the pipe may simply not exist yet, so that case keeps retrying.
+fn open_pipe_with_retry(
+    pipe_name: &str,
+    timeout: Duration,
+    retry_not_found: bool,
+) -> Result<std::fs::File, ForwardError> {
     let deadline = Instant::now() + timeout;
     loop {
         match OpenOptions::new().read(true).write(true).open(pipe_name) {
             Ok(file) => return Ok(file),
             Err(err) => {
+                let not_found = err.raw_os_error() == Some(2);
+                if !retry_not_found && not_found {
+                    return Err(ForwardError::NotRunning(format!(
+                        "could not connect to {pipe_name}: {err}"
+                    )));
+                }
                 if Instant::now() >= deadline {
-                    return Err(format!("could not connect to {pipe_name}: {err}"));
+                    return Err(ForwardError::NotRunning(format!(
+                        "could not connect to {pipe_name}: {err}"
+                    )));
                 }
                 std::thread::sleep(Duration::from_millis(50));
             }
@@ -352,6 +420,39 @@ mod tests {
         assert_eq!(
             escape_json_str("bad \"path\" C:\\temp\nline"),
             r#"bad \"path\" C:\\temp\nline"#
+        );
+    }
+
+    #[test]
+    fn fatal_bridge_errors_abort_while_not_running_falls_back() {
+        // A server that verified the wrong user or a failed exchange must not be retried.
+        let fatal = classify_probe(Err(ForwardError::Fatal("bad pipe owner".to_string())));
+        assert!(
+            matches!(fatal, ProbeOutcome::Abort(ref message) if message == "bad pipe owner"),
+            "{fatal:?}"
+        );
+        // A missing pipe is the only case that may launch/retry LeanGet.
+        let not_running = classify_probe(Err(ForwardError::NotRunning(
+            "pipe not published".to_string(),
+        )));
+        assert!(matches!(not_running, ProbeOutcome::Retry), "{not_running:?}");
+        // A normal response ends the discovery loop.
+        let done = classify_probe(Ok("{\"ok\":true}".to_string()));
+        assert!(
+            matches!(done, ProbeOutcome::Done(ref response) if response.contains("\"ok\":true")),
+            "{done:?}"
+        );
+    }
+
+    #[test]
+    fn forward_error_messages_keep_their_detail() {
+        assert_eq!(
+            ForwardError::NotRunning("missing".to_string()).into_message(),
+            "missing"
+        );
+        assert_eq!(
+            ForwardError::Fatal("malformed".to_string()).into_message(),
+            "malformed"
         );
     }
 }

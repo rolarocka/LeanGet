@@ -14,15 +14,34 @@ document.addEventListener(
   true
 );
 
+// Buckets used by the Batch Link Grabber: download-attributed or known file links come first so a
+// page with hundreds of navigation links still surfaces its actual files.
+const DOWNLOAD_EXTS = new Set([
+  "zip", "7z", "rar", "tar", "gz", "tgz", "xz", "bz2", "zst",
+  "exe", "msi", "msix", "iso", "img", "dmg", "deb", "rpm", "appimage",
+  "mp4", "mkv", "webm", "mov", "mp3", "flac", "wav", "ogg", "m4a",
+  "pdf", "epub", "docx", "xlsx", "pptx", "csv", "txt", "md",
+  "png", "jpg", "jpeg", "webp", "gif", "svg",
+]);
+const MAX_SCAN_ELEMENTS = 2000;
+const MAX_RESULT_LINKS = 200;
+
+function isDownloadLink(el, ext) {
+  return (el.hasAttribute && el.hasAttribute("download")) || DOWNLOAD_EXTS.has(ext);
+}
+
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   if (!message || message.type !== "collect_links") {
     return false;
   }
   const seen = new Set();
-  const links = [];
+  const priority = [];
+  const plain = [];
   const elements = document.querySelectorAll("a[href], area[href], video[src], audio[src], source[src]");
+  let scanned = 0;
   for (const el of elements) {
-    if (links.length >= 200) break;
+    if (scanned >= MAX_SCAN_ELEMENTS) break;
+    scanned += 1;
     const rawUrl = el.href || el.src || "";
     if (!rawUrl.startsWith("http://") && !rawUrl.startsWith("https://")) continue;
     let parsed;
@@ -43,8 +62,14 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       .replace(/\s+/g, " ")
       .trim()
       .slice(0, 72);
-    links.push({ url: normalized, label, ext, name: lastSeg });
+    const entry = { url: normalized, label, ext, name: lastSeg };
+    if (isDownloadLink(el, ext)) {
+      priority.push(entry);
+    } else {
+      plain.push(entry);
+    }
   }
+  const links = priority.concat(plain).slice(0, MAX_RESULT_LINKS);
   sendResponse({ links });
   return false;
 });

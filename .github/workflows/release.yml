@@ -80,7 +80,22 @@ jobs:
 
       - name: Smoke test
         shell: pwsh
-        run: .\target\release\leanget.exe --smoke-exit-ms 1200
+        run: |
+          # Portable copy only: running the exe in target\ would rewrite the runner's real
+          # %APPDATA%\LeanGet profile. Mirrors packaging/release-local.ps1.
+          $smokeDir = Join-Path $env:RUNNER_TEMP 'leanget-smoke'
+          New-Item -ItemType Directory -Force -Path $smokeDir | Out-Null
+          Copy-Item '.\target\release\leanget.exe' $smokeDir -Force
+          Set-Content -Path (Join-Path $smokeDir 'portable.flag') -Value 'portable=1' -NoNewline
+          $smoke = Start-Process (Join-Path $smokeDir 'leanget.exe') -ArgumentList '--smoke-exit-ms', '1200' -Wait -PassThru
+          if ($smoke.ExitCode -ne 0) { throw "smoke test exit code $($smoke.ExitCode)" }
+          $smokeLog = Join-Path $smokeDir 'data\leanget.log'
+          if (-not (Test-Path $smokeLog)) {
+            throw 'smoke test did not run in portable mode (no data\leanget.log)'
+          }
+          if (-not (Select-String -Path $smokeLog -Pattern 'full view open' -Quiet)) {
+            throw "smoke test did not open the main window:`n$(Get-Content $smokeLog -Raw)"
+          }
 
       - name: Install pinned Velopack CLI
         shell: pwsh

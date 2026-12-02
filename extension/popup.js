@@ -122,6 +122,7 @@ async function initBatchGrabber(activeTab) {
   let collected = [];
   let selected = new Set();
   let activeCat = "all";
+  let sending = false;
 
   function visibleLinks() {
     const q = filterEl.value || "";
@@ -183,6 +184,7 @@ async function initBatchGrabber(activeTab) {
       statusEl.textContent = "Open an HTTP/HTTPS page to scan.";
       return;
     }
+    statusEl.className = "status";
     statusEl.textContent = "Scanning page…";
     try {
       const resp = await chrome.tabs.sendMessage(activeTab.id, { type: "collect_links" });
@@ -204,32 +206,40 @@ async function initBatchGrabber(activeTab) {
   });
 
   sendBtn.addEventListener("click", async () => {
-    if (selected.size === 0) return;
-    const chosen = collected
-      .filter((l) => selected.has(l.url))
-      .map((l) => ({ url: l.url, filename: l.name || null }));
-    statusEl.textContent = `Queueing ${chosen.length} downloads…`;
-    const resp = await chrome.runtime.sendMessage({
-      type: "add_batch",
-      items: chosen,
-      tabId: activeTab?.id,
-      incognito: activeTab?.incognito,
-      referrer: activeTab?.url || null,
-    });
-    if (resp && resp.ok === true) {
-      statusEl.className = "status ok";
-      statusEl.textContent = `Queued ${resp.count ?? chosen.length} downloads in LeanGet.`;
-    } else {
-      statusEl.className = "status err";
-      const queued = Array.isArray(resp?.queuedUrls) ? resp.queuedUrls : [];
-      if (queued.length > 0) {
-        // Leave only the missing links selected, so "Send" again completes the batch.
-        for (const url of queued) selected.delete(url);
-        renderLinks();
-        statusEl.textContent = `Queued ${queued.length} of ${resp.count}. ${resp.error} The rest stays selected.`;
+    if (sending || selected.size === 0) return;
+    sending = true;
+    sendBtn.disabled = true;
+    statusEl.className = "status";
+    try {
+      const chosen = collected
+        .filter((l) => selected.has(l.url))
+        .map((l) => ({ url: l.url, filename: l.name || null }));
+      statusEl.textContent = `Queueing ${chosen.length} downloads…`;
+      const resp = await chrome.runtime.sendMessage({
+        type: "add_batch",
+        items: chosen,
+        tabId: activeTab?.id,
+        incognito: activeTab?.incognito,
+        referrer: activeTab?.url || null,
+      });
+      if (resp && resp.ok === true) {
+        statusEl.className = "status ok";
+        statusEl.textContent = `Queued ${resp.count ?? chosen.length} downloads in LeanGet.`;
       } else {
-        statusEl.textContent = resp?.error || "Batch send failed.";
+        statusEl.className = "status err";
+        const queued = Array.isArray(resp?.queuedUrls) ? resp.queuedUrls : [];
+        if (queued.length > 0) {
+          // Leave only the missing links selected, so "Send" again completes the batch.
+          for (const url of queued) selected.delete(url);
+          renderLinks();
+          statusEl.textContent = `Queued ${queued.length} of ${resp.count}. ${resp.error} The rest stays selected.`;
+        } else {
+          statusEl.textContent = resp?.error || "Batch send failed.";
+        }
       }
+    } finally {
+      sending = false;
+      sendBtn.disabled = false;
     }
   });
 }

@@ -57,10 +57,10 @@ async function resolveCookieStoreId({ tabId, incognito }) {
           try {
             const tab = await chrome.tabs.get(id);
             if (tab.incognito === incognito) return store.id;
+            break; // One live tab is enough to classify a store.
           } catch {
-            // Tab closed meanwhile.
+            // Tab closed meanwhile: try the next tab of this store.
           }
-          break; // One live tab is enough to classify a store.
         }
       }
     }
@@ -191,8 +191,14 @@ chrome.downloads.onCreated.addListener(async (item) => {
       return;
     }
 
-    const siteHost = normalizeHost(item.referrer || targetUrl);
-    if (siteHost && settings.disabledSites.includes(siteHost)) {
+    // A disabled site must block the handoff whether the download's referrer or its target URL
+    // names it (direct links have no usable referrer, redirects can change the final host).
+    const referrerHost = normalizeHost(item.referrer);
+    const targetHost = normalizeHost(targetUrl);
+    if (
+      (referrerHost && settings.disabledSites.includes(referrerHost)) ||
+      (targetHost && settings.disabledSites.includes(targetHost))
+    ) {
       return;
     }
 
