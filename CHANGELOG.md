@@ -2,13 +2,16 @@
 
 All notable changes to **LeanGet** are documented in this file.
 
-## [Unreleased]
+## [0.1.4] - 2026-12-02
 
 ### Added
 - **Finalizing state (`src/core/task.rs`):** a finished download shows *Finalizing…* while its SHA-256 check and auto-extract run. It still counts as active, so sleep stays blocked, *After: Sleep / Shut down / Open folder* waits, and *Clear completed* leaves the row alone.
-- **Interrupted post-processing is finished at the next start:** a quit waits up to 2 s for running hashing or extraction; after a longer or crashed run LeanGet repeats it at the next start; after two attempts that did not end in an orderly quit it gives up and logs that. An incomplete extraction folder from the interrupted run stays next to the new one.
+- **Interrupted post-processing is finished at the next start:** a quit waits up to 2 s for running hashing or extraction; after a longer or crashed run LeanGet repeats it at the next start; after two attempts that did not end in an orderly quit it gives up and logs that. An interrupted extraction leaves only a `.leanget-extracting` staging folder, which the next start discards.
 - **In-app updates for installed copies (`src/core/app_update.rs`):** Settings → About checks the Velopack feed of the newest GitHub release, downloads the (delta) package with progress and offers **Restart to update**; otherwise the downloaded update installs when LeanGet quits. Requests use LeanGet's own HTTP client (proxy from Settings, bundled TLS roots, timeouts) and only run when you click. The portable ZIP keeps the link to the release page.
 - **Protocol version between extension and app (`src/io/ipc.rs`, `extension/protocol.js`):** messages carry a protocol number and replies the app version. The popup shows *Connected · <version>* and warns when LeanGet is older than the extension; a request from a newer extension is refused with "Update LeanGet" instead of being misread.
+
+- **Velopack installer and update feed (`src/io/velopack_hooks.rs`, `packaging/release-local.ps1`, `.github/workflows/release.yml`):** `leanget.exe` runs Velopack's `--veloapp-*` startup hooks before the IPC claim, registers the browser bridge against `%LOCALAPPDATA%\LeanGet.App\current\leanget-host.exe` after install and update, and removes the bridge keys, manifest and Run entry before uninstall. Each hook writes a `velopack:` line to `leanget.log`, so a real update can be verified from the log. Releases now also ship `LeanGet.App-win-Setup.exe`, the full `.nupkg`, `releases.win.json`, `assets.win.json` and `RELEASES`; `vpk` is pinned to 1.2.161. Updates are applied only after the user confirms.
+- **Diagnostics log (`src/io/diag.rs`):** every start, window mode change, exit and panic (thread, file:line, message) is appended to `%APPDATA%\LeanGet\leanget.log` (Portable Mode: `<exe>\data\`), rotated at 256 KiB, and never uploaded. A panic before the first window or a failed `open_window` also shows a message box, because the release build has no console.
 
 ### Changed
 - **Store-ready browser bridge (`src/io/native_host_reg.rs`):** the native host manifest allows a list of extension IDs (pinned, Chrome Web Store and Edge Add-ons once listed, and the configured one); the browser offer uses each store's own ID and update URL. Listing guide: `docs/STORE-LISTING.md`.
@@ -17,6 +20,7 @@ All notable changes to **LeanGet** are documented in this file.
 - **Releases** no longer include the standalone exe (it could not set up the browser bridge) and build delta update packages from the previous release.
 
 - **Website (`site/`):** dark single-page site for Cloudflare Pages with a strict Content-Security-Policy, no trackers and no third-party requests; see `docs/RUNBOOK.md` section 17 for the Pages settings.
+- **Native-host registration is opt-in (`src/main.rs`, `packaging/leanget.iss`):** a normal launch no longer rewrites the HKCU registration, so a moved or portable test copy cannot repoint the user's browser bridge. The Inno Setup installer passes `--register-native-host` (registers and exits), and **Settings → Browser** still registers on demand.
 
 ### Fixed
 - **Quit during archive extraction:** extraction writes into a `<destination>.leanget-extracting`
@@ -35,6 +39,14 @@ All notable changes to **LeanGet** are documented in this file.
 - **Smaller fixes:** *Update URL* is no longer offered on running or queued rows, out-of-range HTTP dates are ignored, and a missing shutdown privilege is reported.
 - **Website:** the page is fully visible without JavaScript; the speed limiter is no longer described as lock-free.
 - **Velopack install/update hook (`src/io/velopack_hooks.rs`):** an update no longer resets a custom extension ID from Settings → Browser to the default; the hook reads it from `config.toml` without changing the file.
+- **Silent exit when the main window cannot be created (`src/main.rs`):** `open_window` failures (DirectX, DirectComposition, swap chain) were only `.is_err()`-checked and quit without a trace. They are now logged, retried once with `GPUI_DISABLE_DIRECT_COMPOSITION=1` for Windows Sandbox, RDP and VDI, and otherwise shown in one dialog after GPUI has unwound; the process then exits with code 1 (a smoke run fails without showing the dialog). A retry that succeeds is not reported as a fatal error.
+- **Extraction collisions (`src/core/archive.rs`):** two entries whose sanitized names collide (`CON` / `_CON`, `a:b` / `a_b`) now land under distinct `name (n).ext` targets instead of the second overwriting the first; supported archive extensions are stripped case-insensitively (`.ZIP`, `.Tar.Gz`).
+- **Deduplication (`src/core/filename.rs`):** re-deduplicating an existing `name (1).ext` continues with `name (2).ext` instead of nesting `name (1) (1).ext`.
+
+### Security
+- **Remote ZIP response bounds (`src/core/remote_zip.rs`):** a ranged fetch now rejects a `Content-Length` larger than the requested span before reading, and a streamed body without `Content-Length` is hard-capped. A lying or chunked server can no longer make the inspector buffer an unbounded response.
+- **`Zone.Identifier` line injection (`src/io/atomic_fs.rs`):** CR/LF/NUL are stripped from the referrer and host values, so a crafted page URL cannot forge extra Mark-of-the-Web lines such as `ZoneId=0` or `HostUrl=…`.
+- **Log redaction (`src/core/log_redact.rs`):** URL userinfo (`https://user:pass@host/`) is masked and C0/C1 control characters are removed, so credentials and forged log lines cannot reach stderr, persisted failure text or the Mark-of-the-Web metadata.
 
 ### Documentation
 - **Docs freshness pass (2026-12-02):** README corrected for the installer's uninstall scope and for the referrer/user-agent data kept in `state.toml` (cookies remain memory-only); privacy policy now names the system proxy environment variables, the queue/meta fields, the `area` link scan and the full redaction parameter list; `THIRD_PARTY_NOTICES.md` re-verified against `Cargo.lock` (639 packages, 473 in the Windows build) with `THIRD_PARTY_LICENSES.txt` unchanged.
@@ -44,25 +56,6 @@ All notable changes to **LeanGet** are documented in this file.
 
 ### Prepared (not user-visible)
 - **Ko-fi support link (`src/ui/settings_view/cards/updates.rs`):** the optional *Support on Ko-fi* chip and its note are implemented behind `KOFI_ENABLED` and stay hidden (`KOFI_ENABLED = false`) for the current release. Flipping the constant to `true` restores them; the app sends nothing and the link opens `https://ko-fi.com/rraivibe` in the default browser.
-
-## [0.1.4] - 2026-12-01
-
-### Added
-- **Velopack installer and update feed (`src/io/velopack_hooks.rs`, `packaging/release-local.ps1`, `.github/workflows/release.yml`):** `leanget.exe` runs Velopack's `--veloapp-*` startup hooks before the IPC claim, registers the browser bridge against `%LOCALAPPDATA%\LeanGet.App\current\leanget-host.exe` after install and update, and removes the bridge keys, manifest and Run entry before uninstall. Each hook writes a `velopack:` line to `leanget.log`, so a real update can be verified from the log. Releases now also ship `LeanGet.App-win-Setup.exe`, the full `.nupkg`, `releases.win.json`, `assets.win.json` and `RELEASES`; `vpk` is pinned to 1.2.161. Updates are applied only after the user confirms.
-- **Diagnostics log (`src/io/diag.rs`):** every start, window mode change, exit and panic (thread, file:line, message) is appended to `%APPDATA%\LeanGet\leanget.log` (Portable Mode: `<exe>\data\`), rotated at 256 KiB, and never uploaded. A panic before the first window or a failed `open_window` also shows a message box, because the release build has no console.
-
-### Security
-- **Remote ZIP response bounds (`src/core/remote_zip.rs`):** a ranged fetch now rejects a `Content-Length` larger than the requested span before reading, and a streamed body without `Content-Length` is hard-capped. A lying or chunked server can no longer make the inspector buffer an unbounded response.
-- **`Zone.Identifier` line injection (`src/io/atomic_fs.rs`):** CR/LF/NUL are stripped from the referrer and host values, so a crafted page URL cannot forge extra Mark-of-the-Web lines such as `ZoneId=0` or `HostUrl=…`.
-- **Log redaction (`src/core/log_redact.rs`):** URL userinfo (`https://user:pass@host/`) is masked and C0/C1 control characters are removed, so credentials and forged log lines cannot reach stderr, persisted failure text or the Mark-of-the-Web metadata.
-
-### Changed
-- **Native-host registration is opt-in (`src/main.rs`, `packaging/leanget.iss`):** a normal launch no longer rewrites the HKCU registration, so a moved or portable test copy cannot repoint the user's browser bridge. The Inno Setup installer passes `--register-native-host` (registers and exits), and **Settings → Browser** still registers on demand.
-
-### Fixed
-- **Silent exit when the main window cannot be created (`src/main.rs`):** `open_window` failures (DirectX, DirectComposition, swap chain) were only `.is_err()`-checked and quit without a trace. They are now logged, retried once with `GPUI_DISABLE_DIRECT_COMPOSITION=1` for Windows Sandbox, RDP and VDI, and otherwise shown in one dialog after GPUI has unwound; the process then exits with code 1 (a smoke run fails without showing the dialog). A retry that succeeds is not reported as a fatal error.
-- **Extraction collisions (`src/core/archive.rs`):** two entries whose sanitized names collide (`CON` / `_CON`, `a:b` / `a_b`) now land under distinct `name (n).ext` targets instead of the second overwriting the first; supported archive extensions are stripped case-insensitively (`.ZIP`, `.Tar.Gz`).
-- **Deduplication (`src/core/filename.rs`):** re-deduplicating an existing `name (1).ext` continues with `name (2).ext` instead of nesting `name (1) (1).ext`.
 
 ## [0.1.3] - 2026-11-29
 
