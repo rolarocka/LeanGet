@@ -2505,6 +2505,7 @@ impl Render for MainView {
                     let is_queued = matches!(item.status, DownloadStatus::Queued);
                     let is_finalizing = matches!(item.status, DownloadStatus::Finalizing);
                     let target_path = item.target_path.clone();
+                    let part_path = item.part_path.clone();
                     let item_url = item.url.clone();
                     let has_computed_hash = matches!(
                         self.hash_states.get(&id),
@@ -2656,7 +2657,9 @@ impl Render for MainView {
                                         })
                                     })
                                     .when(!is_completed, |m| {
-                                        let rev_path = target_path.clone();
+                                        // The partial file exists while the download runs; if it
+                                        // does not, the async reveal falls back to the parent folder.
+                                        let rev_path = part_path.clone();
                                         m.child(context_menu_item(
                                             theme,
                                             "ctx-reveal-part",

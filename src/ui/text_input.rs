@@ -59,6 +59,8 @@ pub struct TextInput {
     marked_range: Option<Range<usize>>,
     last_layout: Option<ShapedLine>,
     last_bounds: Option<Bounds<Pixels>>,
+    /// Horizontal scroll in pixels so the caret stays visible in a single-line field.
+    scroll_x: Pixels,
     is_selecting: bool,
     theme: ThemeTokens,
     on_submit: Option<SubmitCallback>,
@@ -79,6 +81,7 @@ impl TextInput {
             marked_range: None,
             last_layout: None,
             last_bounds: None,
+            scroll_x: px(0.),
             is_selecting: false,
             theme,
             on_submit: None,
@@ -107,12 +110,14 @@ impl TextInput {
     }
 
     pub fn set_text(&mut self, text: impl Into<SharedString>, cx: &mut Context<Self>) {
-        let s: SharedString = text.into();
+        let text: SharedString = text.into();
+        let s: SharedString = single_line(&text).into();
         let len = s.len();
         self.content = s;
         self.selected_range = len..len;
         self.selection_reversed = false;
         self.marked_range = None;
+        self.last_layout = None;
         cx.notify();
     }
 
@@ -121,6 +126,8 @@ impl TextInput {
         self.selected_range = 0..0;
         self.selection_reversed = false;
         self.marked_range = None;
+        self.last_layout = None;
+        self.scroll_x = px(0.);
         cx.notify();
     }
 
@@ -177,8 +184,8 @@ impl TextInput {
 
     fn paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-            let single_line = text.replace(['\r', '\n'], " ");
-            self.replace_text_in_range(None, &single_line, window, cx);
+            let text = single_line(&text);
+            self.replace_text_in_range(None, &text, window, cx);
         }
     }
 
@@ -230,9 +237,10 @@ impl TextInput {
     }
 
     fn move_to(&mut self, offset: usize, cx: &mut Context<Self>) {
-        let clamped = offset.min(self.content.len());
+        let clamped = clamp_to_char_boundary(&self.content, offset);
         self.selected_range = clamped..clamped;
         self.selection_reversed = false;
+        self.last_layout = None;
         cx.notify();
     }
 
@@ -258,11 +266,11 @@ impl TextInput {
         if position.y > bounds.bottom() {
             return self.content.len();
         }
-        line.closest_index_for_x(position.x - bounds.left())
+        line.closest_index_for_x(position.x - bounds.left() + self.scroll_x)
     }
 
     fn select_to(&mut self, offset: usize, cx: &mut Context<Self>) {
-        let clamped = offset.min(self.content.len());
+        let clamped = clamp_to_char_boundary(&self.content, offset);
         if self.selection_reversed {
             self.selected_range.start = clamped;
         } else {
@@ -272,6 +280,7 @@ impl TextInput {
             self.selection_reversed = !self.selection_reversed;
             self.selected_range = self.selected_range.end..self.selected_range.start;
         }
+        self.last_layout = None;
         cx.notify();
     }
 
@@ -306,7 +315,8 @@ impl TextInput {
     }
 
     fn range_from_utf16(&self, range_utf16: &Range<usize>) -> Range<usize> {
-        self.offset_from_utf16(range_utf16.start)..self.offset_from_utf16(range_utf16.end)
+        let range = normalized_utf16_range(range_utf16);
+        self.offset_from_utf16(range.start)..self.offset_from_utf16(range.end)
     }
 
     fn previous_boundary(&self, offset: usize) -> usize {
@@ -459,12 +469,13 @@ impl EntityInputHandler for TextInput {
             .or_else(|| self.marked_range.clone())
             .unwrap_or_else(|| self.selected_range.clone());
 
-        let start = range.start.min(self.content.len());
-        let end = range.end.min(self.content.len()).max(start);
+        let start = clamp_to_char_boundary(&self.content, range.start);
+        let end = clamp_to_char_boundary(&self.content, range.end.max(start));
+        let new_text = single_line(new_text);
 
         let mut next = String::with_capacity(self.content.len() + new_text.len());
         next.push_str(&self.content[..start]);
-        next.push_str(new_text);
+        next.push_str(&new_text);
         next.push_str(&self.content[end..]);
 
         self.content = next.into();
@@ -472,6 +483,7 @@ impl EntityInputHandler for TextInput {
         self.selected_range = cursor..cursor;
         self.selection_reversed = false;
         self.marked_range = None;
+        self.last_layout = None;
         cx.notify();
     }
 
@@ -489,12 +501,13 @@ impl EntityInputHandler for TextInput {
             .or_else(|| self.marked_range.clone())
             .unwrap_or_else(|| self.selected_range.clone());
 
-        let start = range.start.min(self.content.len());
-        let end = range.end.min(self.content.len()).max(start);
+        let start = clamp_to_char_boundary(&self.content, range.start);
+        let end = clamp_to_char_boundary(&self.content, range.end.max(start));
+        let new_text = single_line(new_text);
 
         let mut next = String::with_capacity(self.content.len() + new_text.len());
         next.push_str(&self.content[..start]);
-        next.push_str(new_text);
+        next.push_str(&new_text);
         next.push_str(&self.content[end..]);
 
         self.content = next.into();
@@ -506,14 +519,17 @@ impl EntityInputHandler for TextInput {
         self.selected_range = new_selected_range_utf16
             .as_ref()
             .map(|r| {
-                let s = utf16_offset_to_utf8_in_str(new_text, r.start);
-                let e = utf16_offset_to_utf8_in_str(new_text, r.end);
+                let s = utf16_offset_to_utf8_in_str(&new_text, r.start.min(r.end));
+                let e = utf16_offset_to_utf8_in_str(&new_text, r.start.max(r.end));
+                let (s, e) = (s.min(e), s.max(e));
                 (start + s).min(self.content.len())..(start + e).min(self.content.len())
             })
             .unwrap_or_else(|| {
                 let cursor = start + new_text.len();
                 cursor..cursor
             });
+        self.selection_reversed = false;
+        self.last_layout = None;
         cx.notify();
     }
 
@@ -527,8 +543,14 @@ impl EntityInputHandler for TextInput {
         let last_layout = self.last_layout.as_ref()?;
         let range = self.range_from_utf16(&range_utf16);
         Some(Bounds::from_corners(
-            point(bounds.left() + last_layout.x_for_index(range.start), bounds.top()),
-            point(bounds.left() + last_layout.x_for_index(range.end), bounds.bottom()),
+            point(
+                bounds.left() - self.scroll_x + last_layout.x_for_index(range.start),
+                bounds.top(),
+            ),
+            point(
+                bounds.left() - self.scroll_x + last_layout.x_for_index(range.end),
+                bounds.bottom(),
+            ),
         ))
     }
 
@@ -540,7 +562,7 @@ impl EntityInputHandler for TextInput {
     ) -> Option<usize> {
         let line_point = self.last_bounds?.localize(&point)?;
         let last_layout = self.last_layout.as_ref()?;
-        let utf8_index = last_layout.index_for_x(line_point.x)?;
+        let utf8_index = last_layout.index_for_x(line_point.x + self.scroll_x)?;
         Some(self.offset_to_utf16(utf8_index))
     }
 }
@@ -558,6 +580,30 @@ fn utf16_offset_to_utf8_in_str(s: &str, utf16_offset: usize) -> usize {
     utf8_count
 }
 
+/// Collapses every line break and tab to a space so a single-line input never accepts them.
+fn single_line(text: &str) -> String {
+    text.chars()
+        .map(|c| match c {
+            '\r' | '\n' | '\t' => ' ',
+            other => other,
+        })
+        .collect()
+}
+
+/// Snaps `offset` down to the nearest UTF-8 character boundary of `text` (clamped to its length).
+fn clamp_to_char_boundary(text: &str, offset: usize) -> usize {
+    let mut offset = offset.min(text.len());
+    while offset > 0 && !text.is_char_boundary(offset) {
+        offset -= 1;
+    }
+    offset
+}
+
+/// Order-insensitive UTF-16 range: platforms may hand over `end..start` for a backwards selection.
+fn normalized_utf16_range(range: &Range<usize>) -> Range<usize> {
+    range.start.min(range.end)..range.start.max(range.end)
+}
+
 struct TextElement {
     input: Entity<TextInput>,
 }
@@ -566,6 +612,7 @@ struct PrepaintState {
     line: Option<ShapedLine>,
     cursor: Option<PaintQuad>,
     selection: Option<PaintQuad>,
+    scroll_x: Pixels,
 }
 
 impl IntoElement for TextElement {
@@ -667,12 +714,24 @@ impl Element for TextElement {
             .shape_line(display_text, font_size, &runs, None);
 
         let cursor_pos = line.x_for_index(cursor);
+        // Keep the caret visible: scroll only as far as needed, with a 2 px right margin, and
+        // never past the end of the shaped line.
+        let visible_width = bounds.size.width;
+        let mut scroll_x = input.scroll_x;
+        if cursor_pos - scroll_x > visible_width - px(2.) {
+            scroll_x = cursor_pos - visible_width + px(2.);
+        } else if cursor_pos < scroll_x {
+            scroll_x = cursor_pos;
+        }
+        let max_scroll = (line.width - visible_width + px(2.)).max(px(0.));
+        let scroll_x = scroll_x.max(px(0.)).min(max_scroll);
+
         let (selection, cursor_quad) = if selected_range.is_empty() {
             (
                 None,
                 Some(fill(
                     Bounds::new(
-                        point(bounds.left() + cursor_pos, bounds.top()),
+                        point(bounds.left() - scroll_x + cursor_pos, bounds.top()),
                         size(px(1.5), bounds.bottom() - bounds.top()),
                     ),
                     theme.accent,
@@ -682,8 +741,14 @@ impl Element for TextElement {
             (
                 Some(fill(
                     Bounds::from_corners(
-                        point(bounds.left() + line.x_for_index(selected_range.start), bounds.top()),
-                        point(bounds.left() + line.x_for_index(selected_range.end), bounds.bottom()),
+                        point(
+                            bounds.left() - scroll_x + line.x_for_index(selected_range.start),
+                            bounds.top(),
+                        ),
+                        point(
+                            bounds.left() - scroll_x + line.x_for_index(selected_range.end),
+                            bounds.bottom(),
+                        ),
                     ),
                     theme.selection_bg,
                 )),
@@ -695,6 +760,7 @@ impl Element for TextElement {
             line: Some(line),
             cursor: cursor_quad,
             selection,
+            scroll_x,
         }
     }
 
@@ -722,7 +788,15 @@ impl Element for TextElement {
         let Some(line) = prepaint.line.take() else {
             return;
         };
-        let _ = line.paint(bounds.origin, window.line_height(), window, cx);
+        let scroll_x = prepaint.scroll_x;
+        window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
+            let _ = line.paint(
+                point(bounds.origin.x - scroll_x, bounds.origin.y),
+                window.line_height(),
+                window,
+                cx,
+            );
+        });
 
         if focus_handle.is_focused(window)
             && let Some(cursor) = prepaint.cursor.take()
@@ -733,6 +807,7 @@ impl Element for TextElement {
         self.input.update(cx, |input, _| {
             input.last_layout = Some(line);
             input.last_bounds = Some(bounds);
+            input.scroll_x = scroll_x;
         });
     }
 }
@@ -861,5 +936,37 @@ mod tests {
         assert_eq!(next_cluster_boundary("abc", 0), 1);
         assert_eq!(next_cluster_boundary("abc", 3), 3);
         assert_eq!(previous_cluster_boundary("abc", 3), 2);
+    }
+
+    #[test]
+    fn single_line_replaces_line_breaks_and_tabs() {
+        assert_eq!(single_line("a\r\nb\tc"), "a  b c");
+        assert_eq!(single_line("no breaks"), "no breaks");
+        assert_eq!(single_line("\r\n\t"), "   ");
+        // Non-ASCII characters are preserved unchanged.
+        assert_eq!(single_line("Grüße\n€"), "Grüße €");
+    }
+
+    #[test]
+    fn clamp_to_char_boundary_snaps_inside_multibyte_chars() {
+        let s = "Übung €";
+        // 'Ü' occupies bytes 0..2, so offset 1 is not a boundary.
+        assert_eq!(clamp_to_char_boundary(s, 1), 0);
+        assert_eq!(clamp_to_char_boundary(s, 2), 2);
+        // Past the end clamps to the length; a valid boundary is returned unchanged.
+        assert_eq!(clamp_to_char_boundary(s, 999), s.len());
+        assert_eq!(clamp_to_char_boundary(s, s.len()), s.len());
+        assert_eq!(clamp_to_char_boundary("", 5), 0);
+    }
+
+    #[test]
+    fn inverted_utf16_ranges_are_normalized() {
+        // A backwards selection arrives as an inverted range; use a struct literal so clippy's
+        // `reversed_empty_ranges` lint does not treat the test input as a typo.
+        let inverted = std::ops::Range { start: 5, end: 2 };
+        assert_eq!(normalized_utf16_range(&inverted), 2..5);
+        assert_eq!(normalized_utf16_range(&(2..5)), 2..5);
+        assert_eq!(normalized_utf16_range(&(3..3)), 3..3);
+        assert_eq!(normalized_utf16_range(&(0..4)), 0..4);
     }
 }

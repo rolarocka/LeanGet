@@ -99,7 +99,10 @@ impl SettingsView {
                                 window,
                                 cx,
                                 |_, _, _| {
-                                    let _ = legal::open_embedded_text("LICENSE.txt", legal::LICENSE_TEXT);
+                                    legal::open_embedded_text_async(
+                                        "LICENSE.txt",
+                                        legal::LICENSE_TEXT,
+                                    );
                                 },
                             ))
                             .child(self.focusable_chip(
@@ -110,7 +113,7 @@ impl SettingsView {
                                 window,
                                 cx,
                                 |_, _, _| {
-                                    let _ = legal::open_embedded_text(
+                                    legal::open_embedded_text_async(
                                         "THIRD_PARTY_LICENSES.txt",
                                         legal::THIRD_PARTY_TEXT,
                                     );
@@ -124,7 +127,7 @@ impl SettingsView {
                                 window,
                                 cx,
                                 |_, _, _| {
-                                    let _ = legal::open_embedded_text("PRIVACY.md", legal::PRIVACY_TEXT);
+                                    legal::open_embedded_text_async("PRIVACY.md", legal::PRIVACY_TEXT);
                                 },
                             )),
                     )

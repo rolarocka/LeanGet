@@ -427,8 +427,6 @@ impl Render for MiniView {
             "◐".to_string()
         };
 
-        let has_intake_pulse = self.shared.active_browser_intake().is_some();
-
         let detail_items: Vec<DownloadItem> = if detail_mode {
             let mut list: Vec<DownloadItem> = self
                 .snapshot

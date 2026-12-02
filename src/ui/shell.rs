@@ -37,6 +37,12 @@ pub fn open_folder_blocking(dir: &Path) -> Result<(), String> {
     win32_shell::open_folder_in_explorer(dir).map_err(|err| err.to_string())
 }
 
+/// Opens a file synchronously. **Must only be called from a background worker**, for example a
+/// thread that just wrote the file and now wants to show it.
+pub fn open_file_blocking(target: &Path) -> Result<(), String> {
+    win32_shell::open_file(target).map_err(|err| err.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

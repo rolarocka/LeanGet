@@ -30,6 +30,30 @@ pub fn open_embedded_text(file_name: &str, text: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Same as [`open_embedded_text`] but writes and opens on a dedicated thread, so a slow antivirus
+/// scan of the freshly written temp file cannot stall a GPUI click handler.
+pub fn open_embedded_text_async(file_name: &'static str, text: &'static str) {
+    let _ = std::thread::Builder::new()
+        .name("leanget-legal-open".to_string())
+        .spawn(move || {
+            let path = notices_dir().join(file_name);
+            if let Err(err) = write_atomic(&path, text.as_bytes()) {
+                report_legal_error(&format!("could not write {file_name}: {err}"));
+                return;
+            }
+            if let Err(err) = shell::open_file_blocking(&path) {
+                report_legal_error(&format!("could not open {file_name}: {err}"));
+            }
+        });
+}
+
+/// Legal-file errors are best-effort (the app must not fail because a viewer is missing), but they
+/// should be visible in the log next to the other diagnostics.
+fn report_legal_error(message: &str) {
+    crate::io::diag::note(message);
+    eprintln!("[leanget] {message}");
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
