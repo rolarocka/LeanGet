@@ -11,12 +11,13 @@ the release **unpublished** on purpose.
 
 1. Read `docs/RUNBOOK.md` sections 18–20 (known limits, housekeeping, this pass).
 2. Nothing is half-finished. The working tree is clean; `main` equals `origin/main`.
-3. The next real task is the release the owner wants to time themselves: tag `v0.1.4`, upload the
-   assets from `%TEMP%\leanget-release-assets\assets`, then run the in-app update once.
+3. `v0.1.4` is released on the **private** repository. The next real task is the owner's decision to
+   make the repository public; only then does the in-app updater work. Nothing else is queued.
 
 ## Repo State
 
-- Branch `main`, no tag for 0.1.4, no GitHub release (last published: `v0.1.3`).
+- Branch `main`, tag `v0.1.4` and GitHub Release `v0.1.4` created 2026-12-02 from `45a6bb2`
+  (private repository, seven assets, marked Latest).
 - `Cargo.toml` is `0.1.4`; `CHANGELOG.md` still uses `[Unreleased]`.
 - Removed the stale `lg-feedtest` worktree registration (`git worktree prune`); archive handoff
   moved to `docs/archive/2026-12/HANDOFF-2026-12-02.md`.
@@ -48,7 +49,8 @@ the release **unpublished** on purpose.
   tests only.
 - In-app update flow, batch popup partial failure in a live browser, DirectComposition fallback,
   startup error dialog, sleep/shutdown actions — unchanged from section 18, still unverified.
-- The new Setup was **not** installed, so the installed copy is still the 08:48 build.
+- The installed copy is the new build (installed 20:56; log shows Full → Mini → Tray without
+  warnings). The in-app update path stays untestable while the repository is private.
 
 ## State Outside the Repository
 
@@ -60,6 +62,9 @@ the release **unpublished** on purpose.
 - Velopack logged a 404 for the absent 0.1.4 release and built without a delta package — expected.
 - Installed app: `%LOCALAPPDATA%\LeanGet.App\current` from today 08:48, log clean up to 20:22.
 
+- GitHub Release `v0.1.4` (private repository) carries all seven assets; a re-downloaded Setup
+  matched the local SHA-256.
+
 ## Known Limits
 
 - Remote ZIP still buffers one entry's compressed and plain bytes in memory (about 1 GiB worst
@@ -70,6 +75,6 @@ the release **unpublished** on purpose.
 
 ## Next Step
 
-Publish when the owner says so: `git tag v0.1.4`, push the tag, create the release from the assets
-in `%TEMP%\leanget-release-assets\assets` (`docs/RUNBOOK.md`, section 4), then install the Setup
-from Downloads and exercise the in-app update.
+Nothing is queued. When the owner decides to make the repository public, the in-app update check and
+download start working unchanged; test that flow once, then optionally restore the tag-triggered
+workflow. The local copies under `%TEMP%\leanget-release-assets\` are disposable now.

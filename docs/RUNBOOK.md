@@ -6,13 +6,13 @@ checked for personal data, what went wrong before, and what is still open. Read 
 current: when you change a process or learn a trap, update it in the same commit.
 
 _Last updated: 2026-12-02, evening (post-processing safety pass: staged extraction and
-`running_tasks`, rebuilt 0.1.4 assets locally and left unpublished, sections 18–20)._
+`running_tasks`; 0.1.4 built locally and released on the private repository; sections 18–20)._
 
 ## 1. Status snapshot
 
 | Item | State |
 |---|---|
-| Version | `main` is at `0.1.4` (`Cargo.toml`, extension `manifest.json`, `packaging/leanget.iss`), **not published**. The 0.1.4 Setup was rebuilt from `df10d84` on 2026-12-02 (Ko-fi link hidden behind `KOFI_ENABLED = false`) and installed on the owner's machine; older 0.1.4 builds differ in content although the version is the same. Last published: `0.1.3`, tag `v0.1.3`, GitHub Release (marked Latest) on 2026-11-29; asset digests match `SHA256SUMS.txt` (ZIP `bdbbe28b…d142`, exe `b80bdfe1…fac0`). `v0.1.0` to `v0.1.2` stay published as earlier releases (they need the VC++ runtime, see section 10). |
+| Version | `main` is at `0.1.4` (`Cargo.toml`, extension `manifest.json`, `packaging/leanget.iss`), released as **GitHub Release `v0.1.4`** on 2026-12-02 from `45a6bb2` (private repository). Setup SHA-256 `959a4117…e11baf`; the uploaded assets match `SHA256SUMS.txt`, and a downloaded copy was re-hashed. The Setup is installed on the owner's machine. `v0.1.0`–`v0.1.3` remain as earlier releases (0.1.0–0.1.2 need the VC++ runtime, see section 10). |
 | Repository | GitHub `rolarocka/LeanGet`, **private**. The owner decided (2026-11-28) to keep it private until the Actions quota returns and will say when to make it public. Only `main` exists; work lands there directly (section 2). |
 | GitHub Actions | Last seen **blocked** (2026-11-29: the account's Actions quota/billing was exhausted; every pushed tag started a run that failed with a billing message). Not re-checked in December. Releases are built locally (section 4). |
 | Release assets | `LeanGet.App-win-Setup.exe`, `LeanGet.App-<version>-full.nupkg` (plus `-delta.nupkg` when the previous Velopack release could be downloaded), `releases.win.json`, `assets.win.json`, `RELEASES`, `LeanGet-v<version>-win64-portable.zip`, `SHA256SUMS.txt`, built by `packaging/release-local.ps1`. The standalone exe is no longer published (decided 2026-12-01). |
@@ -658,5 +658,6 @@ Open:
   after the grace period` when it happens.
 - A full `release-local.ps1` run produced the 0.1.4 assets in `%TEMP%\leanget-release-assets\assets`
   (portable ZIP, `LeanGet.App-win-Setup.exe`, `-full.nupkg`, `SHA256SUMS.txt`); the installer was
-  copied to Downloads. **Nothing was published.** Velopack logged a 404 for the missing 0.1.4
-  release and shipped without a delta package, which is expected until a release exists.
+  copied to Downloads. **Published later the same evening as GitHub Release `v0.1.4`** on the private
+  repository, with all seven assets; a re-downloaded Setup matched the local SHA-256. Velopack logged
+  a 404 for the then-missing 0.1.4 release and shipped without a delta package.
