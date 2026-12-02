@@ -26,8 +26,25 @@
     return batches;
   }
 
-  root.LeanGetBatch = { MAX_BATCH_ITEMS, BATCH_BUDGET_BYTES, splitBatchBySize };
+  // Sends every batch, also after a failure, and reports which URLs LeanGet took, so a retry
+  // does not queue them a second time.
+  async function sendBatches(batches, send) {
+    const queuedUrls = [];
+    let error = null;
+    for (const items of batches) {
+      const resp = await send(items);
+      if (resp && resp.ok === true) {
+        for (const item of items) queuedUrls.push(item.url);
+      } else if (error === null) {
+        error = (resp && resp.error) || "LeanGet rejected the batch";
+      }
+    }
+    return { ok: error === null, error, accepted: queuedUrls.length, queuedUrls };
+  }
+
+  const api = { MAX_BATCH_ITEMS, BATCH_BUDGET_BYTES, splitBatchBySize, sendBatches };
+  root.LeanGetBatch = api;
   if (typeof module !== "undefined" && module.exports) {
-    module.exports = { MAX_BATCH_ITEMS, BATCH_BUDGET_BYTES, splitBatchBySize };
+    module.exports = api;
   }
 })(typeof globalThis !== "undefined" ? globalThis : this);

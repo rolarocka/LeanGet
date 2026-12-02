@@ -297,30 +297,16 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         sendResponse({ ok: false, error: "No valid HTTP/HTTPS URLs selected" });
         return;
       }
-      let accepted = 0;
-      let firstError = null;
-      for (const items of LeanGetBatch.splitBatchBySize(
-        payloadItems,
-        LeanGetBatch.BATCH_BUDGET_BYTES
-      )) {
-        const resp = await sendNative({ cmd: "add_batch", items });
-        if (resp && resp.ok === true) {
-          accepted += items.length;
-        } else if (firstError === null) {
-          firstError = (resp && resp.error) || "LeanGet rejected the batch";
-        }
-      }
-      if (firstError === null) {
+      const result = await LeanGetBatch.sendBatches(
+        LeanGetBatch.splitBatchBySize(payloadItems, LeanGetBatch.BATCH_BUDGET_BYTES),
+        (items) => sendNative({ cmd: "add_batch", items })
+      );
+      if (result.ok) {
         await flashBadge("↓", "#0284c7");
       } else {
         await flashBadge("ERR", "#dc2626");
       }
-      sendResponse({
-        ok: firstError === null,
-        error: firstError,
-        accepted,
-        count: payloadItems.length,
-      });
+      sendResponse({ ...result, count: payloadItems.length });
     })();
     return true;
   }

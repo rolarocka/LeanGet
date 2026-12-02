@@ -2,7 +2,7 @@
 
 // Node test for the Batch Grabber size splitter. Run: node extension/batch.test.js
 const assert = require("node:assert");
-const { splitBatchBySize, BATCH_BUDGET_BYTES } = require("./batch.js");
+const { splitBatchBySize, sendBatches, BATCH_BUDGET_BYTES } = require("./batch.js");
 
 const NATIVE_CAP_BYTES = 256 * 1024;
 const cookie = "session=" + "a".repeat(2000);
@@ -35,6 +35,30 @@ for (const batch of batches) {
 
 const small = splitBatchBySize(items.slice(0, 3), BATCH_BUDGET_BYTES);
 assert.strictEqual(small.length, 1, "small batches stay in one message");
+
+// A failing middle batch: the others are still sent and exactly their URLs count as queued.
+(async () => {
+  const parts = [[{ url: "https://a/1" }, { url: "https://a/2" }], [{ url: "https://a/3" }], [{ url: "https://a/4" }]];
+  let calls = 0;
+  const partial = await sendBatches(parts, async () =>
+    ++calls === 2 ? { ok: false, error: "pipe busy" } : { ok: true }
+  );
+  assert.strictEqual(calls, 3);
+  assert.deepStrictEqual(partial, {
+    ok: false,
+    error: "pipe busy",
+    accepted: 3,
+    queuedUrls: ["https://a/1", "https://a/2", "https://a/4"],
+  });
+  const all = await sendBatches(parts, async () => ({ ok: true }));
+  assert.deepStrictEqual([all.ok, all.error, all.accepted], [true, null, 4]);
+  const none = await sendBatches(parts, async () => undefined);
+  assert.deepStrictEqual([none.ok, none.error, none.accepted], [false, "LeanGet rejected the batch", 0]);
+  console.log("batch send test PASS");
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
 
 console.log(
   `batch split test PASS: ${items.length} items -> ${batches.length} messages, all <= ${NATIVE_CAP_BYTES} bytes`

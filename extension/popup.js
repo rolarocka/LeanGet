@@ -221,7 +221,15 @@ async function initBatchGrabber(activeTab) {
       statusEl.textContent = `Queued ${resp.count ?? chosen.length} downloads in LeanGet.`;
     } else {
       statusEl.className = "status err";
-      statusEl.textContent = resp?.error || "Batch send failed.";
+      const queued = Array.isArray(resp?.queuedUrls) ? resp.queuedUrls : [];
+      if (queued.length > 0) {
+        // Leave only the missing links selected, so "Send" again completes the batch.
+        for (const url of queued) selected.delete(url);
+        renderLinks();
+        statusEl.textContent = `Queued ${queued.length} of ${resp.count}. ${resp.error} The rest stays selected.`;
+      } else {
+        statusEl.textContent = resp?.error || "Batch send failed.";
+      }
     }
   });
 }
