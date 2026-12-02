@@ -193,6 +193,12 @@ pub fn parse_central_dir_bounds(
         }
     }
 
+    // A `u32::MAX` sentinel without an in-window ZIP64 EOCD is malformed: the real values are not
+    // available here, and treating the sentinel as a literal would read the wrong directory.
+    if cd_size_32 == u32::MAX || cd_offset_32 == u32::MAX {
+        return Err(RemoteZipError::MalformedCentralDirectory);
+    }
+
     let cd_size = u64::from(cd_size_32);
     if cd_size > MAX_CENTRAL_DIR_BYTES {
         return Err(RemoteZipError::CentralDirectoryTooLarge(cd_size));
@@ -610,7 +616,9 @@ pub async fn inspect_remote_zip(
             validator,
         });
     }
-    let cd_end = cd_offset.saturating_add(cd_size);
+    let cd_end = cd_offset
+        .checked_add(cd_size)
+        .ok_or(RemoteZipError::MalformedCentralDirectory)?;
 
     if cd_offset >= tail_offset && cd_end <= tail_offset.saturating_add(tail_bytes.len() as u64) {
         let rel_start = (cd_offset - tail_offset) as usize;
@@ -1077,6 +1085,20 @@ mod tests {
     fn rejects_missing_eocd() {
         let err = parse_central_dir_bounds(b"not a zip file", 0).unwrap_err();
         assert!(matches!(err, RemoteZipError::EocdNotFound));
+    }
+
+    #[test]
+    fn zip64_sentinel_without_in_window_zip64_eocd_is_malformed() {
+        // Minimal 22-byte EOCD with a `u32::MAX` central-directory offset and no ZIP64 locator.
+        let mut eocd = vec![0u8; 22];
+        eocd[0..4].copy_from_slice(b"PK\x05\x06");
+        eocd[12..16].copy_from_slice(&1u32.to_le_bytes());
+        eocd[16..20].copy_from_slice(&u32::MAX.to_le_bytes());
+
+        assert!(matches!(
+            parse_central_dir_bounds(&eocd, 0).unwrap_err(),
+            RemoteZipError::MalformedCentralDirectory
+        ));
     }
 
     #[test]

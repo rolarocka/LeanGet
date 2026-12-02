@@ -16,7 +16,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     IDI_APPLICATION, KillTimer, LoadIconW, MF_SEPARATOR, MF_STRING, MSG, PostMessageW,
     PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, SetTimer,
     SetWindowLongPtrW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TrackPopupMenu,
-    WINDOW_STYLE, WM_APP, WM_CLOSE, WM_DESTROY, WM_ENDSESSION, WM_LBUTTONUP, WM_NULL,
+    WINDOW_STYLE, WM_APP, WM_CANCELMODE, WM_CLOSE, WM_DESTROY, WM_ENDSESSION, WM_LBUTTONUP, WM_NULL,
     WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_EX_TOOLWINDOW,
 };
 use windows::core::{PCWSTR, w};
@@ -184,8 +184,10 @@ impl Drop for TrayController {
         let raw = self.hwnd_raw.swap(0, Ordering::AcqRel);
         if raw != 0 {
             let hwnd = HWND(raw as *mut _);
-            // SAFETY: Posts `WM_TRAY_SHUTDOWN` to tear down the tray window on its owning thread.
+            // SAFETY: Posts `WM_CANCELMODE` first so a dropdown/tracking mode is cancelled, then
+            // `WM_TRAY_SHUTDOWN` to tear down the tray window on its owning thread.
             unsafe {
+                let _ = PostMessageW(Some(hwnd), WM_CANCELMODE, WPARAM(0), LPARAM(0));
                 let _ = PostMessageW(Some(hwnd), WM_TRAY_SHUTDOWN, WPARAM(0), LPARAM(0));
             }
         }

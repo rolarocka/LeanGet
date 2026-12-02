@@ -53,6 +53,7 @@ impl DownloadEngine {
                 }
             };
             let removed_ctrl = guard.active.remove(&item.id);
+            guard.post_resumes.remove(&item.id);
             let resume_after_stop = removed_ctrl.as_ref().is_some_and(|c| c.resume_after_stop);
             delete_target = removed_ctrl
                 .as_ref()
@@ -1313,6 +1314,110 @@ mod tests {
         assert!(engine.snapshot().items.iter().any(|i| i.id == id));
 
         server.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // On quit, `pause_all` stops an active transfer; `wait_for_active_tasks` must wait until it
+    // flushed its `.leanget.meta` resume metadata. A task already in post-processing is not
+    // cancelled and is allowed to finish within the same deadline.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pause_all_and_wait_for_active_tasks_flushes_a_transfer_and_lets_finalizing_finish() {
+        let dir = fresh_dir("quit_flush");
+        let body = payload(512 * 1024);
+        let (url, slow_server) = spawn_mock_server(MockServerConfig {
+            body: Arc::new(Mutex::new(body.clone())),
+            etag: Arc::new(Mutex::new("\"v1\"".to_string())),
+            accept_ranges: true,
+            chunk_delay: Duration::from_millis(50),
+            range_requests: Arc::new(AtomicUsize::new(0)),
+        })
+        .await;
+        let engine = engine_for(&dir, |_| {});
+        let mut rx = engine.subscribe();
+        let id = add_url(&engine, &url);
+        let running = wait_for_status(&mut rx, id, |s| {
+            matches!(s, DownloadStatus::Downloading)
+        })
+        .await;
+
+        engine.pause_all();
+        {
+            let engine = Arc::clone(&engine);
+            tokio::task::spawn_blocking(move || {
+                engine.wait_for_active_tasks(Duration::from_secs(10))
+            })
+            .await
+            .expect("waiter");
+        }
+
+        let paused = engine
+            .snapshot()
+            .items
+            .iter()
+            .find(|i| i.id == id)
+            .cloned()
+            .expect("row survives a pause");
+        assert!(
+            matches!(paused.status, DownloadStatus::Paused),
+            "{:?}",
+            paused.status
+        );
+        assert!(
+            load_part_meta(&running.meta_path).is_some(),
+            "the paused transfer must leave resume metadata behind"
+        );
+        engine.flush_state().expect("flush state");
+        let saved = PersistedState::load_from(&dir.join("state.toml"));
+        assert!(
+            matches!(saved.items[0].status, DownloadStatus::Paused),
+            "{:?}",
+            saved.items[0].status
+        );
+
+        // Phase 2: a finished file in post-processing must finish instead of being aborted.
+        slow_server.abort();
+        let finished = payload(4096);
+        let (fast_url, _log, fast_server) =
+            spawn_script_server(ranged_handler(finished.clone(), "")).await;
+        let gate = Arc::new(PostProcessingGate::default());
+        *engine.post_processing_gate.lock().expect("gate") = Some(Arc::clone(&gate));
+        let id2 = engine
+            .add_download(AddDownloadRequest {
+                url: fast_url,
+                filename: Some("finishing.bin".to_string()),
+                ..Default::default()
+            })
+            .expect("add second");
+        tokio::time::timeout(Duration::from_secs(10), gate.reached.notified())
+            .await
+            .expect("post-processing reached");
+
+        engine.pause_all();
+        let waiter = {
+            let engine = Arc::clone(&engine);
+            tokio::task::spawn_blocking(move || {
+                engine.wait_for_active_tasks(Duration::from_secs(20))
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!waiter.is_finished(), "post-processing is still running");
+
+        gate.release.notify_one();
+        tokio::time::timeout(Duration::from_secs(10), waiter)
+            .await
+            .expect("returns when post-processing ends")
+            .expect("waiter");
+        let done = engine
+            .snapshot()
+            .items
+            .iter()
+            .find(|i| i.id == id2)
+            .cloned()
+            .expect("second row");
+        assert!(matches!(done.status, DownloadStatus::Completed), "{:?}", done.status);
+        assert_eq!(fs::read(&done.target_path).expect("target"), finished);
+
+        fast_server.abort();
         let _ = fs::remove_dir_all(&dir);
     }
 }

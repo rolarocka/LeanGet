@@ -29,6 +29,10 @@ const MAX_DIALOG_CHARS: usize = 400;
 /// Panics before the first window is up are fatal for the whole app, so they also get a dialog.
 static UI_READY: AtomicBool = AtomicBool::new(false);
 
+/// Serializes appends so two threads cannot interleave directory creation, rotation, and writes
+/// (a rotation racing an open would lose lines).
+static LOG_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// `%APPDATA%\LeanGet\leanget.log`, or `<exe>\data\leanget.log` in Portable Mode.
 pub fn log_path() -> PathBuf {
     app_data_dir().join("leanget.log")
@@ -71,6 +75,12 @@ pub fn note_panic(info: &PanicHookInfo<'_>) {
 /// Appends `message` as one timestamped line, creating the parent directory and rotating a full
 /// log first. Kept separate from [`note`] so tests can drive an arbitrary path.
 fn append_line(path: &Path, message: &str) -> std::io::Result<()> {
+    // Poison recovery: a panic while holding the lock must not disable diagnostics for the rest
+    // of the process. The guarded work has no partially observable state to corrupt.
+    let _lock = match LOG_LOCK.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {

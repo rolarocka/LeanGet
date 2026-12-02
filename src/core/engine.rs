@@ -438,6 +438,27 @@ impl DownloadEngine {
         }
     }
 
+    /// Blocks until no active work (transfers or their post-processing) is running, at most for
+    /// `limit`. Called on quit after `pause_all` while the runtime is still alive: a transfer that
+    /// ends during the grace period flushes its resume metadata instead of being lost. Not for use
+    /// on a runtime thread.
+    pub fn wait_for_active_tasks(&self, limit: Duration) {
+        let deadline = Instant::now() + limit;
+        while Instant::now() < deadline {
+            let running = self.state.lock().is_ok_and(|guard| {
+                !guard.active.is_empty()
+                    || guard
+                        .items
+                        .iter()
+                        .any(|item| matches!(item.status, DownloadStatus::Finalizing))
+            });
+            if !running {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+
     /// Call on an orderly quit before the final state write: being asked to quit is not the
     /// crash that the resume limit protects against.
     pub fn forgive_interrupted_post_processing(&self) {
@@ -1015,12 +1036,17 @@ impl DownloadEngine {
         }
         if let Ok(mut guard) = self.state.lock() {
             guard.relinking.remove(&id);
-            if let Some(item) = Arc::make_mut(&mut guard.items)
+            let found = Arc::make_mut(&mut guard.items)
                 .iter_mut()
-                .find(|i| i.id == id)
-                && matches!(item.status, DownloadStatus::Paused)
-            {
-                item.status = DownloadStatus::Queued;
+                .find(|i| i.id == id);
+            if let Some(item) = found {
+                if matches!(item.status, DownloadStatus::Paused) {
+                    item.status = DownloadStatus::Queued;
+                }
+            } else {
+                // A `cancel_remove` raced with the meta rewrite. Do not leave the freshly
+                // updated `.leanget.meta` behind for a row that no longer exists.
+                let _ = fs::remove_file(&meta_path);
             }
         }
 

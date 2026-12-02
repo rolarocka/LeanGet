@@ -35,7 +35,7 @@ use leanget::io::win32_window::{
 use leanget::ui::main_view::{MainView, bind_main_keys};
 use leanget::ui::mini_view::{MINI_HEIGHT_PX, MINI_WIDTH_PX, MiniView};
 use leanget::ui::text_input::bind_text_input_keys;
-use leanget::ui::{AppMode, SharedAppContext, format_tray_tooltip, hwnd_from_window};
+use leanget::ui::{AppMode, FOCUS_MODE_BPS, SharedAppContext, format_tray_tooltip, hwnd_from_window};
 
 /// How long a quit waits for running post-processing, and then for blocking work.
 const QUIT_GRACE: Duration = Duration::from_secs(2);
@@ -533,7 +533,7 @@ fn main() -> ExitCode {
                     pruned_ids_revision = snap.ids_revision;
                 }
                 let inhibit = snap.active_count > 0;
-                let focus_mode = snap.speed_limit_bps == 2 * 1024 * 1024;
+                let focus_mode = snap.speed_limit_bps == FOCUS_MODE_BPS;
                 if let Some(ref t) = tray_monitor
                     && (inhibit != prev_inhibit
                         || focus_mode != prev_focus
@@ -572,7 +572,7 @@ fn main() -> ExitCode {
                             shared_monitor
                                 .set_after_completion_action(AfterCompletionAction::None);
                             let dir = shared_monitor.config_snapshot().download_dir;
-                            let _ = win32_shell::open_folder_in_explorer(&dir);
+                            win32_shell::open_folder_in_explorer_async(dir);
                         }
                         action @ (AfterCompletionAction::Sleep
                         | AfterCompletionAction::Shutdown) => {
@@ -594,13 +594,25 @@ fn main() -> ExitCode {
                             .iter()
                             .any(|i| matches!(i.status, DownloadStatus::Queued));
                     if !busy {
+                        // Sleep/shutdown block while the OS handles the request: keep them off
+                        // the two-worker network runtime.
                         let outcome = match action {
-                            AfterCompletionAction::Sleep => sleep_system(),
-                            AfterCompletionAction::Shutdown => shutdown_system(),
-                            _ => Ok(()),
+                            AfterCompletionAction::Sleep => {
+                                tokio::task::spawn_blocking(sleep_system).await
+                            }
+                            AfterCompletionAction::Shutdown => {
+                                tokio::task::spawn_blocking(shutdown_system).await
+                            }
+                            _ => Ok(Ok(())),
                         };
-                        if let Err(err) = outcome {
-                            eprintln!("[leanget] power action failed: {err}");
+                        match outcome {
+                            Ok(Ok(())) => {}
+                            Ok(Err(err)) => {
+                                eprintln!("[leanget] power action failed: {err}");
+                            }
+                            Err(err) => {
+                                eprintln!("[leanget] power action task failed: {err}");
+                            }
                         }
                     }
                 }
@@ -686,14 +698,18 @@ fn main() -> ExitCode {
         }
     }
 
+    // Orderly quit: ask transfers to pause and give them a moment to flush their resume metadata
+    // (including `.leanget.meta`), then record the final state. Post-processing that is already
+    // past the transfer stage is allowed to finish within the same deadline.
+    engine.pause_all();
+    engine.wait_for_active_tasks(QUIT_GRACE);
     if shared.config_snapshot().auto_clear_completed_on_exit {
         engine.clear_completed();
     }
+    engine.forgive_interrupted_post_processing();
     if let Err(err) = shared.flush_config() {
         eprintln!("[leanget] final config save failed: {err}");
     }
-    engine.wait_for_post_processing(QUIT_GRACE);
-    engine.forgive_interrupted_post_processing();
     if let Err(err) = engine.flush_state() {
         eprintln!("[leanget] final state save failed: {err}");
     }

@@ -960,13 +960,20 @@ impl DownloadEngine {
             self.sync_item_metadata(item);
         }
 
+        // Opening/truncating the part file is blocking disk I/O: keep it off the runtime just like
+        // the ranged path, which reserves files through `spawn_blocking`.
+        let part_path = item.part_path.clone();
         let file = Arc::new(
-            OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(true)
-                .open(&item.part_path)
-                .map_err(|e| TaskAbort::Failed(e.to_string()))?,
+            tokio::task::spawn_blocking(move || {
+                OpenOptions::new()
+                    .create(true)
+                    .write(true)
+                    .truncate(true)
+                    .open(part_path)
+            })
+            .await
+            .map_err(|e| TaskAbort::Failed(e.to_string()))?
+            .map_err(|e| TaskAbort::Failed(e.to_string()))?,
         );
 
         let mut offset = 0u64;

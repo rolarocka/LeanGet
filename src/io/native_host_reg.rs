@@ -24,6 +24,9 @@ const CHROME_UPDATE_URL: &str = "https://clients2.google.com/service/update2/crx
 const EDGE_UPDATE_URL: &str = "https://edge.microsoft.com/extensionwebstorebase/v1/crx";
 const RUN_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const RUN_VALUE_NAME: &str = "LeanGet";
+/// A native-host manifest path is a few hundred bytes. A `REG_SZ` longer than this is garbage
+/// (or a hostile registry value) and is not worth allocating for.
+const MAX_DEFAULT_SZ_BYTES: u32 = 16 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChromiumBrowser {
@@ -586,6 +589,9 @@ fn read_default_sz(root: HKEY, subkey: &str) -> KeyState {
         return KeyState::NotFound;
     }
     if status != ERROR_SUCCESS {
+        return KeyState::Unreadable;
+    }
+    if bytes_len > MAX_DEFAULT_SZ_BYTES {
         return KeyState::Unreadable;
     }
     if bytes_len < 2 {
