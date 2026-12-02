@@ -1294,6 +1294,33 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    // Removing a `Finalizing` row takes it out of `items`, but its task keeps hashing and
+    // extracting. The engine must still report running work, or a queued sleep/shutdown fires
+    // in the middle of the write.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_removed_finalizing_row_still_counts_as_running_work() {
+        let (dir, engine, _body) = interrupted_in_post_processing("finalizing_removed", false).await;
+        let gate = engine.post_processing_gate.lock().expect("gate").clone().expect("held");
+        let id = engine.snapshot().items[0].id;
+
+        engine.cancel_remove(id, false);
+        engine.publish_snapshot();
+        let snap = engine.snapshot();
+        assert!(!snap.items.iter().any(|item| item.id == id), "row is gone");
+        assert_eq!(snap.active_count, 0, "no row claims to be active");
+        assert_eq!(snap.running_tasks, 1, "the post-processing is still running");
+
+        gate.release.notify_one();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while engine.snapshot().running_tasks > 0 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the task ends");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     // A `Finalizing` row counts as active by its status alone.
     #[tokio::test]
     async fn finalizing_row_counts_as_active_and_survives_clear_completed() {

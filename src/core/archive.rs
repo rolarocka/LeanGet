@@ -232,6 +232,20 @@ pub(in crate::core) fn extract_tar_reader<R: std::io::Read>(
     Ok(())
 }
 
+/// Suffix of the staging folder extraction writes into before it is renamed to the final
+/// destination.
+const EXTRACT_STAGING_SUFFIX: &str = ".leanget-extracting";
+
+/// The staging folder for `dest_root`. A quit or crash during extraction leaves only this folder,
+/// never a half-filled user-visible one.
+fn extract_staging_root(dest_root: &Path) -> PathBuf {
+    let name = dest_root
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "extracted".to_string());
+    dest_root.with_file_name(format!("{name}{EXTRACT_STAGING_SUFFIX}"))
+}
+
 /// Extracts `.zip`, `.tar.gz`, `.tgz`, or `.tar` into `<stem>/`, rejecting traversal or link
 /// entries and enforcing [`DEFAULT_EXTRACT_LIMITS`].
 /// `zone`, when set, is written as Mark-of-the-Web onto every extracted file.
@@ -247,11 +261,39 @@ pub(in crate::core) fn extract_archive_with_limits(
     limits: ExtractLimits,
     zone: Option<&ZoneMark>,
 ) -> Result<bool, String> {
+    if !is_supported_archive(archive_path) {
+        return Ok(false);
+    }
+
+    let dest_root = archive_dest_root(archive_path);
+    let staging = extract_staging_root(&dest_root);
+    // Only this function creates the staging name, so a leftover folder means an extraction was
+    // cut short (quit, crash, power loss). The next attempt starts clean instead of mixing with
+    // half-written files.
+    if staging.exists() {
+        fs::remove_dir_all(&staging).map_err(|e| e.to_string())?;
+    }
+    if let Err(err) = extract_into(archive_path, &staging, limits, zone) {
+        let _ = fs::remove_dir_all(&staging);
+        return Err(err);
+    }
+    if let Err(err) = fs::rename(&staging, &dest_root) {
+        let _ = fs::remove_dir_all(&staging);
+        return Err(err.to_string());
+    }
+    Ok(true)
+}
+
+fn extract_into(
+    archive_path: &Path,
+    dest_root: &Path,
+    limits: ExtractLimits,
+    zone: Option<&ZoneMark>,
+) -> Result<(), String> {
     let lower = archive_path
         .file_name()
         .map(|s| s.to_string_lossy().to_ascii_lowercase())
         .unwrap_or_default();
-    let dest_root = archive_dest_root(archive_path);
 
     if lower.ends_with(".zip") {
         let file = File::open(archive_path).map_err(|e| e.to_string())?;
@@ -263,7 +305,7 @@ pub(in crate::core) fn extract_archive_with_limits(
                 limits.max_entries
             ));
         }
-        fs::create_dir_all(&dest_root).map_err(|e| e.to_string())?;
+        fs::create_dir_all(dest_root).map_err(|e| e.to_string())?;
         let mut remaining = limits.max_total_bytes;
 
         for idx in 0..archive.len() {
@@ -274,7 +316,7 @@ pub(in crate::core) fn extract_archive_with_limits(
             let Some(rel) = entry.enclosed_name() else {
                 continue;
             };
-            let Some(out_path) = safe_archive_target(&dest_root, &rel) else {
+            let Some(out_path) = safe_archive_target(dest_root, &rel) else {
                 continue;
             };
             if entry.is_dir() {
@@ -298,24 +340,24 @@ pub(in crate::core) fn extract_archive_with_limits(
                 &rel.to_string_lossy(),
             )?;
         }
-        return Ok(true);
+        return Ok(());
     }
 
     if lower.ends_with(".tar.gz") || lower.ends_with(".tgz") {
         let file = File::open(archive_path).map_err(|e| e.to_string())?;
-        fs::create_dir_all(&dest_root).map_err(|e| e.to_string())?;
-        extract_tar_reader(GzDecoder::new(file), &dest_root, limits, zone)?;
-        return Ok(true);
+        fs::create_dir_all(dest_root).map_err(|e| e.to_string())?;
+        extract_tar_reader(GzDecoder::new(file), dest_root, limits, zone)?;
+        return Ok(());
     }
 
     if lower.ends_with(".tar") {
         let file = File::open(archive_path).map_err(|e| e.to_string())?;
-        fs::create_dir_all(&dest_root).map_err(|e| e.to_string())?;
-        extract_tar_reader(file, &dest_root, limits, zone)?;
-        return Ok(true);
+        fs::create_dir_all(dest_root).map_err(|e| e.to_string())?;
+        extract_tar_reader(file, dest_root, limits, zone)?;
+        return Ok(());
     }
 
-    Ok(false)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -424,6 +466,49 @@ mod tests {
         );
         assert!(size_limited.is_err(), "size cap must reject the archive");
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // A quit or crash in the middle of an extraction must not leave a half-filled folder next to
+    // the archive: the work happens in a staging folder that the next attempt discards.
+    #[test]
+    fn a_leftover_staging_folder_is_replaced_by_a_clean_extraction() {
+        let dir = fresh_dir("archive_staging");
+        let zip_path = dir.join("bundle.zip");
+        write_test_zip(&zip_path, &[("inner.txt", b"complete payload")], &[]);
+        let staging = dir.join("bundle.leanget-extracting");
+        fs::create_dir_all(&staging).expect("stale staging");
+        fs::write(staging.join("inner.txt"), b"half written").expect("stale file");
+
+        assert!(extract_archive_safely(&zip_path, None).expect("extract"));
+        assert_eq!(
+            fs::read(dir.join("bundle").join("inner.txt")).expect("clean file"),
+            b"complete payload"
+        );
+        assert!(!staging.exists(), "the staging folder must not survive");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_failed_extraction_leaves_neither_a_staging_nor_a_destination_folder() {
+        let dir = fresh_dir("archive_staging_err");
+        let zip_path = dir.join("bundle.zip");
+        write_test_zip(&zip_path, &[("a.txt", b"aaaa")], &[]);
+
+        let failed = extract_archive_with_limits(
+            &zip_path,
+            ExtractLimits {
+                max_entries: 10,
+                max_total_bytes: 2,
+            },
+            None,
+        );
+        assert!(failed.is_err(), "size cap must reject the archive");
+        assert!(!dir.join("bundle").exists(), "no partial destination");
+        assert!(
+            !dir.join("bundle.leanget-extracting").exists(),
+            "no staging folder"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 

@@ -19,6 +19,13 @@ All notable changes to **LeanGet** are documented in this file.
 - **Website (`site/`):** dark single-page site for Cloudflare Pages with a strict Content-Security-Policy, no trackers and no third-party requests; see `docs/RUNBOOK.md` section 17 for the Pages settings.
 
 ### Fixed
+- **Quit during archive extraction:** extraction writes into a `<destination>.leanget-extracting`
+  staging folder and renames it only when every entry is written, so quitting or crashing in the
+  middle no longer leaves a half-filled folder beside the archive; the next start discards the
+  staging folder and extracts cleanly.
+- **Removing a row while it is finalizing** no longer makes the engine look idle: the sleep
+  inhibitor, the completion balloon and a queued sleep/shutdown wait for the hashing and
+  extraction to finish.
 - **Inspect ZIP on GitHub release assets:** their storage refuses suffix range requests; LeanGet now learns the size first and asks for the end of the archive explicitly.
 - **Remote ZIP integrity:** extracted entries are checked against their CRC-32, and an archive that changed on the server since *Inspect ZIP…* is reported instead of read at stale offsets. If a later entry fails, the message says how many files were already extracted and where.
 - **Downloads without range support** now reject an HTML login or confirmation page, keep the Cloudflare hint and honour `429`/`503` like ranged downloads.

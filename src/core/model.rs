@@ -146,6 +146,10 @@ pub struct EngineSnapshot {
     pub items: Arc<VecDeque<DownloadItem>>,
     pub total_speed_bps: u64,
     pub active_count: usize,
+    /// Number of tasks that are still running, including post-processing whose row was already
+    /// removed. `active_count` counts rows by status, so a removed `Finalizing` row is invisible
+    /// there; quit and power decisions must use this instead.
+    pub running_tasks: usize,
     pub aggregate_progress: Option<f32>,
     pub speed_limit_bps: u64,
     pub all_paused: bool,

@@ -5,8 +5,8 @@ checked for personal data, what went wrong before, and what is still open. Read 
 [AGENTS.md](../AGENTS.md) (coding rules) and [INDEX.md](../INDEX.md) (file map). Keep this file
 current: when you change a process or learn a trap, update it in the same commit.
 
-_Last updated: 2026-12-02 (external review fixes on `main`, direct-to-`main` rule, rebuilt and
-installed 0.1.4 Setup, smoke-run and build-cache traps, sections 18 and 19)._
+_Last updated: 2026-12-02, evening (post-processing safety pass: staged extraction and
+`running_tasks`, rebuilt 0.1.4 assets locally and left unpublished, sections 18–20)._
 
 ## 1. Status snapshot
 
@@ -610,16 +610,16 @@ host, 9 Remote ZIP integration), the three extension tests, the whitespace gate 
 start (a smoke run left it alone), and *Inspect ZIP* listed a public GitHub release asset. The
 owner installed the rebuilt Setup; log, bridge and installed files show the new build.
 
+Closed the same evening (section 20): extraction stages into `<dest>.leanget-extracting` and is
+renamed only when complete, and `EngineSnapshot::running_tasks` keeps quit and power decisions
+honest while a removed `Finalizing` row is still hashing or extracting.
+
 Open:
 
-- A quit waits up to 2 s for running post-processing (`wait_for_post_processing`). A longer
-  extraction is cut off, repeated at the next start and leaves the incomplete folder behind.
 - The storage behind GitHub release assets answers a suffix request (`Range: bytes=-N`) with
   `501`, so "Inspect ZIP…" never worked there; `fetch_tail` now falls back to a one-byte size
   probe plus an explicit range. The same storage ignores a stale `If-Range`: a replaced asset
   shows up there through a changed size or a CRC-32 mismatch only.
-- Removing a row in the moment it turns `Finalizing` (the UI hides the control) lets the engine
-  report idle while that post-processing still runs.
 - `If-Range` on mirrors that report different validators for one file yields `ArchiveChanged`.
 - Remote ZIP still buffers one entry's compressed and plain bytes in memory (up to about 1 GiB).
 - Unverified: in-app update flow, batch popup partial failure in a live browser, DirectComposition
@@ -633,3 +633,30 @@ Open:
   `out\`, and the three `%TEMP%\leanget-release-*` folders (45.5 GB freed on the drive). The
   untracked spike reports in `packaging\velopack-spike\results\` were kept. Before deleting build
   folders, check that no HKCU native-host key, `Run` value or loaded extension points into them.
+- Same evening: pruned the stale `lg-feedtest` worktree registration under
+  `%TEMP%\claude\...\scratchpad`, moved `HANDOFF-2026-12-02.md` to `docs/archive/2026-12/`, and
+  rebuilt the 0.1.4 assets locally (unpublished, section 20).
+
+## 20. Post-processing safety pass (2026-12-02, evening)
+
+- **Staged extraction (`src/core/archive.rs`).** `extract_archive_with_limits` writes into
+  `<destination>.leanget-extracting` and renames that folder to its final unique name only after
+  every entry is written. A quit, crash or power loss therefore cannot leave a half-filled folder
+  next to the archive. Only that function creates the staging name, so a leftover folder is always
+  ours: the next attempt deletes it and extracts cleanly instead of mixing with old files, and a
+  failed extraction removes it too. Tests:
+  `a_leftover_staging_folder_is_replaced_by_a_clean_extraction` and
+  `a_failed_extraction_leaves_neither_a_staging_nor_a_destination_folder`.
+- **`running_tasks` (`src/core/model.rs`, `engine.rs`).** `EngineSnapshot::active_count` counts rows
+  by status, so a row removed while its task was `Finalizing` made the snapshot look idle although
+  hashing and extraction kept running. `EngineSnapshot::running_tasks` counts the engine's live
+  task registry instead; the sleep inhibitor (`src/main.rs`), the completion balloon and the
+  queued sleep/shutdown (tray monitor and `MainView`) now use it. Test:
+  `a_removed_finalizing_row_still_counts_as_running_work`.
+- A quit still waits only `QUIT_GRACE` (2 s) for running work. With staging that cut is harmless
+  (the resume extracts again from scratch), and the log now records `quit: work still running
+  after the grace period` when it happens.
+- A full `release-local.ps1` run produced the 0.1.4 assets in `%TEMP%\leanget-release-assets\assets`
+  (portable ZIP, `LeanGet.App-win-Setup.exe`, `-full.nupkg`, `SHA256SUMS.txt`); the installer was
+  copied to Downloads. **Nothing was published.** Velopack logged a 404 for the missing 0.1.4
+  release and shipped without a delta package, which is expected until a release exists.

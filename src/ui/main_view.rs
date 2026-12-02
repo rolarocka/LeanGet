@@ -435,7 +435,7 @@ impl MainView {
                         .items
                         .iter()
                         .any(|i| matches!(i.status, DownloadStatus::Queued));
-                    if newly_completed && next_snap.active_count == 0 && !has_queued {
+                    if newly_completed && next_snap.running_tasks == 0 && !has_queued {
                         let act = this.shared.after_completion_action();
                         if matches!(
                             act,

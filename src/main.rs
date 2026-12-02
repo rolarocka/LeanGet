@@ -532,7 +532,7 @@ fn main() -> ExitCode {
                     seen_completed.retain(|id| live_ids.contains(id));
                     pruned_ids_revision = snap.ids_revision;
                 }
-                let inhibit = snap.active_count > 0;
+                let inhibit = snap.running_tasks > 0;
                 let focus_mode = snap.speed_limit_bps == FOCUS_MODE_BPS;
                 if let Some(ref t) = tray_monitor
                     && (inhibit != prev_inhibit
@@ -566,7 +566,7 @@ fn main() -> ExitCode {
                     .items
                     .iter()
                     .any(|i| matches!(i.status, DownloadStatus::Queued));
-                if completed_now > 0 && snap.active_count == 0 && !has_queued {
+                if completed_now > 0 && snap.running_tasks == 0 && !has_queued {
                     match shared_monitor.after_completion_action() {
                         AfterCompletionAction::OpenFolder => {
                             shared_monitor
@@ -588,7 +588,7 @@ fn main() -> ExitCode {
                     // Re-validate against the live snapshot: work queued during the countdown
                     // must not be interrupted by sleep/shutdown.
                     let live = shared_monitor.engine.snapshot();
-                    let busy = live.active_count > 0
+                    let busy = live.running_tasks > 0
                         || live
                             .items
                             .iter()
@@ -703,6 +703,9 @@ fn main() -> ExitCode {
     // past the transfer stage is allowed to finish within the same deadline.
     engine.pause_all();
     engine.wait_for_active_tasks(QUIT_GRACE);
+    if engine.snapshot().running_tasks > 0 {
+        diag::note("quit: work still running after the grace period; it resumes at the next start");
+    }
     if shared.config_snapshot().auto_clear_completed_on_exit {
         engine.clear_completed();
     }

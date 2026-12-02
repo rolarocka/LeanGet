@@ -1552,6 +1552,7 @@ fn build_snapshot(state: &EngineState, speed_limit_bps: u64) -> EngineSnapshot {
         items: Arc::clone(&state.items),
         total_speed_bps,
         active_count,
+        running_tasks: state.active.len(),
         aggregate_progress,
         speed_limit_bps,
         all_paused: !any_running && any_paused,
