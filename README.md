@@ -38,7 +38,7 @@ The app and its browser bridge are written in **Rust** (2024 edition) on top of 
 - **Small, fixed engine.** The download engine runs on a dedicated two-thread Tokio runtime. Disk writes are buffered in 256 KiB chunks and run on Tokio's blocking pool, so a slow disk never stalls the network loop or the UI.
 - **No garbage collector, no web runtime.** Rust's ownership model means no GC pauses and no hidden runtime. The UI reads immutable engine snapshots 20 times per second; the download list is shared by reference (`Arc`), so a refresh copies no rows, and only the rows you can see are rendered.
 - **GPU-rendered, then gone.** The window is drawn by the GPU through DirectX. Close it to the tray and LeanGet destroys every window and its GPU device, so a running download costs roughly zero video memory.
-- **Global speed limiter.** A lock-free token bucket (`AtomicU64`) throttles all downloads together, live, without restarting a single transfer.
+- **Global speed limiter.** A shared token bucket throttles all downloads together, live, without restarting a single transfer.
 - **Static build.** Both executables link the C runtime statically and load system DLLs from `System32` only: copy them anywhere and they start.
 
 ## A quick look

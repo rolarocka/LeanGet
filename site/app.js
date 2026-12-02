@@ -1,11 +1,10 @@
-// Fade sections in once; without IntersectionObserver (or with reduced motion) everything shows.
+// Fade sections in once. Content is only hidden after this script marks the page with `js`, so
+// without scripts, without IntersectionObserver or with reduced motion everything just shows.
 (function () {
   var items = document.querySelectorAll(".reveal");
   var reduce = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-  if (reduce || !("IntersectionObserver" in window)) {
-    items.forEach(function (el) { el.classList.add("in"); });
-    return;
-  }
+  if (reduce || !("IntersectionObserver" in window)) return;
+  document.documentElement.classList.add("js");
   var io = new IntersectionObserver(function (entries) {
     entries.forEach(function (entry) {
       if (entry.isIntersecting) {
