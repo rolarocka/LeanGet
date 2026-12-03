@@ -436,6 +436,11 @@ impl DownloadEngine {
                 })
             });
             if !running {
+                // The finishing task sets the final status and removes itself from `active` in
+                // one lock, but publishes the snapshot only after persisting. Publish the
+                // quiescent state so callers reading `snapshot()` right after the wait do not see
+                // the stale `Finalizing` row.
+                self.publish_snapshot();
                 return;
             }
             std::thread::sleep(Duration::from_millis(25));
@@ -457,6 +462,8 @@ impl DownloadEngine {
                         .any(|item| matches!(item.status, DownloadStatus::Finalizing))
             });
             if !running {
+                // See `wait_for_post_processing`: publish the quiescent state before returning.
+                self.publish_snapshot();
                 return;
             }
             std::thread::sleep(Duration::from_millis(25));
@@ -2283,6 +2290,64 @@ mod tests {
         );
 
         server.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // `wait_for_active_tasks` returning means the quit path observed no running work. A caller
+    // reading `snapshot()` right afterwards must not see the `Finalizing` value the task
+    // published before it wrote the final status.
+    #[tokio::test]
+    async fn wait_for_active_tasks_publishes_the_quiescent_state() {
+        let dir = fresh_dir("wait_publishes");
+        let target = dir.join("done.bin");
+        let item = DownloadItem {
+            id: DownloadId(1),
+            url: "https://example.com/done.bin".to_string(),
+            filename: "done.bin".to_string(),
+            part_path: part_path_for(&target),
+            meta_path: meta_path_for(&target),
+            target_path: target,
+            status: DownloadStatus::Finalizing,
+            total_bytes: Some(1),
+            downloaded_bytes: 1,
+            speed_bps: 0,
+            eta_secs: None,
+            supports_ranges: false,
+            etag: None,
+            last_modified: None,
+            referrer: None,
+            user_agent: None,
+            cookies: None,
+            had_cookies: false,
+            created_at_unix: 0,
+            segment_progress: Vec::new(),
+            expected_sha256: None,
+            sha256_verified: None,
+        };
+        let engine = DownloadEngine::new(
+            tokio::runtime::Handle::current(),
+            &test_config(&dir),
+            PersistedState { items: vec![item], ..Default::default() },
+            dir.join("state.toml"),
+        )
+        .expect("engine");
+        engine.publish_snapshot();
+        assert!(matches!(
+            engine.snapshot().items[0].status,
+            DownloadStatus::Finalizing
+        ));
+
+        if let Ok(mut guard) = engine.state.lock()
+            && let Some(item) = Arc::make_mut(&mut guard.items).front_mut()
+        {
+            item.status = DownloadStatus::Completed;
+        }
+        engine.wait_for_active_tasks(Duration::from_millis(200));
+        assert!(
+            matches!(engine.snapshot().items[0].status, DownloadStatus::Completed),
+            "a stale Finalizing snapshot survived the wait"
+        );
+
         let _ = fs::remove_dir_all(&dir);
     }
 

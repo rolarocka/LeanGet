@@ -5,14 +5,14 @@ checked for personal data, what went wrong before, and what is still open. Read 
 [AGENTS.md](../AGENTS.md) (coding rules) and [INDEX.md](../INDEX.md) (file map). Keep this file
 current: when you change a process or learn a trap, update it in the same commit.
 
-_Last updated: 2026-12-02, evening (post-processing safety pass: staged extraction and
-`running_tasks`; 0.1.4 built locally and released on the private repository; sections 18–20)._
+_Last updated: 2026-12-03 (hardening pass `6f9918f`: tray retry, remote-ZIP streaming,
+persistence, updater and IPC bounds; 0.1.5 assets built locally; section 21)._
 
 ## 1. Status snapshot
 
 | Item | State |
 |---|---|
-| Version | `main` is at `0.1.4` (`Cargo.toml`, extension `manifest.json`, `packaging/leanget.iss`), released as **GitHub Release `v0.1.4`** on 2026-12-02 from `45a6bb2` (private repository). Setup SHA-256 `959a4117…e11baf`; the uploaded assets match `SHA256SUMS.txt`, and a downloaded copy was re-hashed. The Setup is installed on the owner's machine. `v0.1.0`–`v0.1.3` remain as earlier releases (0.1.0–0.1.2 need the VC++ runtime, see section 10). |
+| Version | `main` is at `0.1.5` (`Cargo.toml`, extension `manifest.json`, `packaging/leanget.iss`), built locally on 2026-12-03 from the hardening commit `6f9918f`; **not yet tagged or published**. The previous release is **GitHub Release `v0.1.4`** on 2026-12-02 from `45a6bb2` (private repository), Setup SHA-256 `959a4117…e11baf`; the uploaded assets match `SHA256SUMS.txt`, and a downloaded copy was re-hashed. The Setup is installed on the owner's machine. `v0.1.0`–`v0.1.3` remain as earlier releases (0.1.0–0.1.2 need the VC++ runtime, see section 10). |
 | Repository | GitHub `rolarocka/LeanGet`, **private**. The owner decided (2026-11-28) to keep it private until the Actions quota returns and will say when to make it public. Only `main` exists; work lands there directly (section 2). |
 | GitHub Actions | Last seen **blocked** (2026-11-29: the account's Actions quota/billing was exhausted; every pushed tag started a run that failed with a billing message). Not re-checked in December. Releases are built locally (section 4). |
 | Release assets | `LeanGet.App-win-Setup.exe`, `LeanGet.App-<version>-full.nupkg` (plus `-delta.nupkg` when the previous Velopack release could be downloaded), `releases.win.json`, `assets.win.json`, `RELEASES`, `LeanGet-v<version>-win64-portable.zip`, `SHA256SUMS.txt`, built by `packaging/release-local.ps1`. The standalone exe is no longer published (decided 2026-12-01). |
@@ -300,6 +300,10 @@ attempt's error is kept in the log only (`a_successful_window_retry_is_not_repor
   packs the same files as `release-local.ps1`; the tag/version check is now in `release.yml`);
   decide on provenance of icons; make the repository public when the owner says so (run section 5
   again first); after that, verify the in-app update check finds the newest release.
+- **Resolved by the 0.1.5 hardening pass (section 21), not yet verified live:** the persister-hang
+  item from section 13 (shutdown now detaches a wedged fsync after the flush timeout) and the
+  "Remote ZIP buffers one entry" item from section 18 (entries stream through a bounded channel;
+  per-entry size cap unchanged).
 - Installer with browser integration and auto-update (Velopack preferred, Inno Setup fallback):
   packaging is wired in `release-local.ps1` and `release.yml` (step 7, 2026-11-30), and the owner
   verified install, run and uninstall of the real package in Windows Sandbox on 2026-12-01 (see
@@ -661,3 +665,32 @@ Open:
   copied to Downloads. **Published later the same evening as GitHub Release `v0.1.4`** on the private
   repository, with all seven assets; a re-downloaded Setup matched the local SHA-256. Velopack logged
   a 404 for the then-missing 0.1.4 release and shipped without a delta package.
+
+## 21. Hardening pass 6f9918f verified - 0.1.5 assets built (2026-12-03)
+
+- **Base:** commit `6f9918f` ("fix: harden tray retry, remote-zip streaming, persistence and IPC");
+  `Cargo.toml` and `Cargo.lock` moved from 0.1.4 to 0.1.5. No functional change was made for the
+  release beyond one quit-path fix: `wait_for_active_tasks` / `wait_for_post_processing` now publish
+  the quiescent snapshot before returning, so a caller reading `snapshot()` right after the wait
+  cannot see the stale `Finalizing` row (regression test
+  `wait_for_active_tasks_publishes_the_quiescent_state`).
+- **Gates (repository root):** `cargo clippy --locked --all-targets -- -D warnings` PASS (0
+  warnings; only the pre-existing `proc-macro-error2` future-incompat note), `cargo test --locked`
+  PASS (315 lib, 4 main, 9 host, 9 integration, 0 failed, 0 ignored), `node extension\batch.test.js`,
+  `sender.test.js`, `protocol.test.js` and `eligibility.test.js` PASS, `git grep` for trailing
+  whitespace returned no matches (exit 1 by design). `cargo fmt --check` did not run because
+  `rustfmt` is not installed for the stable toolchain (`cargo-fmt.exe is not installed`); the release
+  script printed its usual warning and did not reformat.
+- **Release script:** `pwsh -NoProfile -File packaging\release-local.ps1` exit 0. Its own
+  clippy/tests/extension/whitespace checks passed, the binary and runtime scans were clean, vpk
+  1.2.161 packed 0.1.5, and the portable smoke copy (`%TEMP%\leanget-release-assets\smoke`) exited 0
+  and logged `start v0.1.5` plus `full view open`. Velopack again logged a 404 while trying to
+  download the previous release, so this build ships without a delta package.
+- **Assets (all present and non-empty in `%TEMP%\leanget-release-assets\assets`):**
+  `LeanGet.App-win-Setup.exe`, `LeanGet.App-0.1.5-full.nupkg`, `releases.win.json`,
+  `assets.win.json`, `RELEASES`, `SHA256SUMS.txt`, `LeanGet-v0.1.5-win64-portable.zip`.
+- **SHA-256:** Setup `24f7fe0d3b989dc878be27691c79e8bd0e0c799e6fa5c40ccf73a038d131cb96`;
+  portable ZIP `7dcbd91493de88e6c102d913d8c2495a18c3cb802f1ecad755a5322fbceff7f6`. The Setup copy in
+  `C:\Users\Admin\Downloads\LeanGet.App-0.1.5-win-Setup.exe` has the same hash.
+- **Final commit:** `__FINAL_COMMIT__` (pushed to `main`). Not tagged or published; live UI/update
+  verification beyond the smoke run is still open.

@@ -2,6 +2,33 @@
 
 All notable changes to **LeanGet** are documented in this file.
 
+## [0.1.5] - 2026-12-03
+
+### Changed
+- **Remote ZIP inspection (`src/core/remote_zip.rs`):** entry payloads are streamed through a bounded pipeline into a temporary file instead of being buffered whole, so a large entry no longer holds its full size in memory; `Content-Range` is validated, and cancellation removes the temporary file.
+- **Installer contents (`packaging/leanget.iss`):** Setup now ships `THIRD_PARTY_LICENSES.txt` and leaves the extension's `*.test.js` files out of the installation folder.
+
+### Fixed
+- **Tray icon recovery (`src/io/win32_tray.rs`):** the retry timer stays armed while the icon is missing, so the 1 Hz speed updates no longer reset the countdown and a tray icon lost to an Explorer restart comes back promptly.
+- **Archive extraction (`src/core/archive.rs`):** publishing the finished staging folder uses the transient-lock retry rename, so Defender or the indexer briefly holding a fresh file no longer fails the extraction.
+- **Stalled ranged downloads (`src/core/ranged.rs`):** segments still waiting for response headers wake up when a sibling segment restarts instead of waiting out their timeout.
+- **State persistence (`src/core/state_persist.rs`, `src/io/persist.rs`):** a flush during the debounce window writes once instead of twice, an acknowledged shutdown flush is not repeated, and a wedged fsync can no longer hang process exit past the flush timeout.
+- **Updater (`src/core/app_update.rs`, `src/core/update.rs`, `src/ui/settings_view.rs`):** release metadata and update packages are read with hard size caps, and **Restart to update** prepares the updater off the UI thread so the window no longer freezes; a `--smoke-exit-ms` run never applies a pending update.
+- **Update URL (`src/core/engine.rs`):** a failed resume-metadata rewrite now marks the row paused and reports the error instead of continuing with stale metadata.
+- **Redirects (`src/core/http.rs`):** only `http`/`https` redirects are followed, the redirect limit is enforced, and a `304 Not Modified` is returned as the final response rather than followed.
+- **Text input and list rendering (`src/ui/text_input.rs`, `src/ui/main_view.rs`):** the selection highlight and cursor are clipped to the input bounds, and the 20 Hz list repaint no longer formats per-row focus-handle IDs for buttons the row does not show.
+- **Extension interception (`extension/eligibility.js`, `extension/background.js`):** Chrome downloads are paused only after the eligibility decision, so a download LeanGet ignores (disabled site, known-small file, `Alt+Click` bypass) is no longer paused and resumed — which broke non-resumable, single-use-token transfers.
+- **Popup errors (`extension/popup.js`):** a failed host ping and a failed Batch Grabber send now show a message instead of failing silently.
+- **Power actions and exit (`src/main.rs`):** failures during sleep/shutdown and final config/state saves are logged (redacted) and shown as a tray balloon instead of only going to stderr.
+
+### Security
+- **IPC and native host framing (`src/io/ipc.rs`, `src/bin/leanget_host.rs`):** a native message containing a raw line break is rejected, and pipe requests and responses are capped at the documented maximum in both directions instead of being silently truncated.
+- **Update feed bounds (`src/core/update.rs`, `src/core/app_update.rs`):** the release JSON is capped at 1 MiB and the downloaded package at 128 MiB, including a declared-length check before download.
+- **Native-host manifest target (`src/io/native_host_reg.rs`):** the registered host path is validated, including verbatim UNC prefixes, before it is written to the browser manifest.
+
+### Tests
+- Added coverage for tray retry arming, deferred flush/shutdown, redirect scheme and limit handling, `304` passthrough, IPC size caps, native-host line breaks and UNC manifest targets, remote-ZIP CRC/cancellation, row-control visibility, and the extension eligibility decision (`node extension/eligibility.test.js`).
+
 ## [0.1.4] - 2026-12-02
 
 ### Added
