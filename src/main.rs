@@ -608,10 +608,22 @@ fn main() -> ExitCode {
                         match outcome {
                             Ok(Ok(())) => {}
                             Ok(Err(err)) => {
-                                eprintln!("[leanget] power action failed: {err}");
+                                let message =
+                                    format!("power action failed: {}", redact_log_text(&err.to_string()));
+                                diag::note(&message);
+                                if let Some(ref t) = tray_monitor {
+                                    t.show_balloon("LeanGet · Power action failed", &message);
+                                }
                             }
                             Err(err) => {
-                                eprintln!("[leanget] power action task failed: {err}");
+                                let message = format!(
+                                    "power action task failed: {}",
+                                    redact_log_text(&err.to_string())
+                                );
+                                diag::note(&message);
+                                if let Some(ref t) = tray_monitor {
+                                    t.show_balloon("LeanGet · Power action failed", &message);
+                                }
                             }
                         }
                     }
@@ -711,10 +723,16 @@ fn main() -> ExitCode {
     }
     engine.forgive_interrupted_post_processing();
     if let Err(err) = shared.flush_config() {
-        eprintln!("[leanget] final config save failed: {err}");
+        diag::note(&format!(
+            "final config save failed: {}",
+            redact_log_text(&err)
+        ));
     }
     if let Err(err) = engine.flush_state() {
-        eprintln!("[leanget] final state save failed: {err}");
+        diag::note(&format!(
+            "final state save failed: {}",
+            redact_log_text(&err)
+        ));
     }
 
     // Tear down tray, UI context, engine, and Tokio runtime BEFORE releasing the IPC pipe so a
@@ -728,7 +746,10 @@ fn main() -> ExitCode {
 
     // A downloaded update that was not applied through "Restart to update" installs once this
     // process has exited (installed copies only; offline, never blocks or fails the exit).
-    if let Some(note) = leanget::core::app_update::apply_pending_on_exit() {
+    // Smoke runs must not touch the real install's pending update.
+    if cli.smoke_exit_ms.is_none()
+        && let Some(note) = leanget::core::app_update::apply_pending_on_exit()
+    {
         diag::note(&format!("velopack: {note}"));
     }
 

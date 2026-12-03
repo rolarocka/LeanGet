@@ -69,6 +69,18 @@ fn build_http_client_with_redirects(
     builder.build().map_err(EngineError::ClientInit)
 }
 
+/// Error from the manual redirect loop. Kept separate from `reqwest::Error` so callers can tell a
+/// protocol/security rejection from a transport failure.
+#[derive(Debug, thiserror::Error)]
+pub(in crate::core) enum RedirectError {
+    #[error(transparent)]
+    Http(#[from] reqwest::Error),
+    #[error("redirect to unsupported URL scheme '{0}'")]
+    UnsupportedScheme(String),
+    #[error("too many redirects (limit {0})")]
+    TooManyRedirects(usize),
+}
+
 /// Manually follows redirects for a client built with [`build_redirectless_http_client`].
 /// `Referer`, `Cookie` and `Authorization` are dropped as soon as a hop changes origin, so a full
 /// same-origin referrer or credentials cannot follow a cross-origin redirect of the already-resolved
@@ -76,7 +88,7 @@ fn build_http_client_with_redirects(
 pub(in crate::core) async fn send_with_origin_guarded_redirects(
     client: &Client,
     request: reqwest::RequestBuilder,
-) -> Result<Response, reqwest::Error> {
+) -> Result<Response, RedirectError> {
     const MAX_REDIRECTS: usize = 10;
     let mut current = request.build()?;
     let mut hops = 0usize;
@@ -86,7 +98,16 @@ pub(in crate::core) async fn send_with_origin_guarded_redirects(
         let mut headers = current.headers().clone();
         let response = client.execute(current).await?;
         let status = response.status();
-        if !status.is_redirection() {
+        // Only the statuses that actually mean "follow this Location" are followed. A 304 (or
+        // 300/305/306) is a normal response that must reach the probe/transfer unchanged.
+        if !matches!(
+            status,
+            StatusCode::MOVED_PERMANENTLY
+                | StatusCode::FOUND
+                | StatusCode::SEE_OTHER
+                | StatusCode::TEMPORARY_REDIRECT
+                | StatusCode::PERMANENT_REDIRECT
+        ) {
             return Ok(response);
         }
         let Some(location) = response
@@ -99,8 +120,13 @@ pub(in crate::core) async fn send_with_origin_guarded_redirects(
         let Ok(next_url) = url.join(location) else {
             return Ok(response);
         };
+        if !matches!(next_url.scheme(), "http" | "https") {
+            return Err(RedirectError::UnsupportedScheme(
+                next_url.scheme().to_string(),
+            ));
+        }
         if hops >= MAX_REDIRECTS {
-            return Ok(response);
+            return Err(RedirectError::TooManyRedirects(MAX_REDIRECTS));
         }
         hops += 1;
         if next_url.origin() != url.origin() {
@@ -1523,5 +1549,66 @@ mod tests {
 
         source_server.abort();
         target_server.abort();
+    }
+
+    // A 304 is a normal response, not a redirect, even though it is in the 3xx class.
+    #[tokio::test]
+    async fn not_modified_passes_through_without_following() {
+        let (url, log, server) = spawn_script_server(Arc::new(|_req: &ParsedReq| {
+            // A 304 may still carry a `Location`; it must not be treated as a redirect.
+            vec![Step::Write(
+                b"HTTP/1.1 304 Not Modified\r\nLocation: http://example.invalid/other\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    .to_vec(),
+            )]
+        }))
+        .await;
+        let client = build_redirectless_http_client(None).expect("client");
+        let response = send_with_origin_guarded_redirects(&client, client.get(&url))
+            .await
+            .expect("304 is not an error");
+        assert_eq!(response.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(log.lock().expect("log").len(), 1, "304 must not be re-requested");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn redirect_to_a_non_http_scheme_is_rejected() {
+        let (url, _log, server) = spawn_script_server(Arc::new(|_req: &ParsedReq| {
+            vec![Step::Write(
+                b"HTTP/1.1 302 Found\r\nLocation: file:///etc/passwd\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    .to_vec(),
+            )]
+        }))
+        .await;
+        let client = build_redirectless_http_client(None).expect("client");
+        let result = send_with_origin_guarded_redirects(&client, client.get(&url)).await;
+        assert!(matches!(
+            result,
+            Err(RedirectError::UnsupportedScheme(scheme)) if scheme == "file"
+        ));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_redirect_loop_is_rejected_after_the_limit() {
+        let (url, log, server) = spawn_script_server(Arc::new(move |_req: &ParsedReq| {
+            vec![Step::Write(
+                b"HTTP/1.1 302 Found\r\nLocation: /loop\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    .to_vec(),
+            )]
+        }))
+        .await;
+        let client = build_redirectless_http_client(None).expect("client");
+        let result = send_with_origin_guarded_redirects(&client, client.get(&url)).await;
+        assert!(matches!(
+            result,
+            Err(RedirectError::TooManyRedirects(10))
+        ));
+        assert_eq!(
+            log.lock().expect("log").len(),
+            11,
+            "one initial request plus ten followed redirects"
+        );
+        server.abort();
     }
 }

@@ -265,6 +265,20 @@ fn cancel_icon_retry(hwnd: HWND) {
     }
 }
 
+/// Decides whether a failed `NIM_MODIFY` should arm the retry timer.
+///
+/// WHY: While the icon is known to be missing, a 1 Hz tooltip update must not reset the
+/// already-armed retry timer. Only a visible-to-failed transition may schedule a retry.
+fn update_needs_icon_retry(icon_visible: &AtomicBool, modify_ok: bool) -> bool {
+    if !icon_visible.load(Ordering::Acquire) {
+        return false;
+    }
+    if modify_ok {
+        return false;
+    }
+    icon_visible.swap(false, Ordering::AcqRel)
+}
+
 fn run_tray_loop(shared: Arc<TrayShared>, ready_tx: std::sync::mpsc::SyncSender<Result<isize, ()>>) {
     // SAFETY: Registers a hidden window class and runs a standard `GetMessageW` loop.
     unsafe {
@@ -385,15 +399,21 @@ unsafe extern "system" fn tray_wnd_proc(
                 // would otherwise never reach the inhibitor.
                 apply_sleep_inhibit(shared);
 
+                // WHY: While the icon is missing the retry timer is already armed. Touching the
+                // shell here would fail again and reset the 3 s countdown on every 1 Hz update,
+                // so a tray icon that appears late (Explorer at logon) would never come back.
+                if !shared.icon_visible.load(Ordering::Acquire) {
+                    return LRESULT(0);
+                }
+
                 // Snapshot the tooltip first so the mutex is not held across the shell call.
                 let tip = current_tooltip(shared);
                 let mut nid = build_notify_icon_data(hwnd, HICON::default(), &tip);
                 nid.uFlags = NIF_TIP;
                 // SAFETY: `nid` is initialized on the stack with `cbSize`.
                 let ok = unsafe { Shell_NotifyIconW(NIM_MODIFY, &nid).as_bool() };
-                if !ok {
+                if update_needs_icon_retry(&shared.icon_visible, ok) {
                     // The icon vanished or the shell is busy: fall back to the add/retry path.
-                    shared.icon_visible.store(false, Ordering::Release);
                     schedule_icon_retry(hwnd);
                 }
             }
@@ -636,5 +656,30 @@ mod tests {
         enqueue_balloon(&mut q, ("a".into(), "b".into()));
         enqueue_balloon(&mut q, ("c".into(), "d".into()));
         assert_eq!(q.len(), 2);
+    }
+
+    #[test]
+    fn invisible_icon_updates_do_not_reset_the_retry_timer() {
+        let visible = AtomicBool::new(false);
+        for _ in 0..10 {
+            assert!(!update_needs_icon_retry(&visible, false));
+        }
+        assert!(!visible.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn a_visible_icon_that_fails_to_modify_arms_one_retry() {
+        let visible = AtomicBool::new(true);
+        assert!(update_needs_icon_retry(&visible, false));
+        assert!(!visible.load(Ordering::Acquire));
+        // The timer is armed now; further failed updates must leave it alone.
+        assert!(!update_needs_icon_retry(&visible, false));
+    }
+
+    #[test]
+    fn a_successful_modify_never_arms_a_retry() {
+        let visible = AtomicBool::new(true);
+        assert!(!update_needs_icon_retry(&visible, true));
+        assert!(visible.load(Ordering::Acquire));
     }
 }

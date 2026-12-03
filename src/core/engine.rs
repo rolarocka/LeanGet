@@ -220,6 +220,9 @@ pub struct DownloadEngine {
     /// Lets a test hold a task between the final rename and its post-processing.
     #[cfg(test)]
     pub(in crate::core) post_processing_gate: Mutex<Option<Arc<PostProcessingGate>>>,
+    /// Lets a test force the resume-metadata rewrite in `replace_url_and_cookies` to fail.
+    #[cfg(test)]
+    pub(in crate::core) fail_meta_save: AtomicBool,
 }
 
 #[cfg(test)]
@@ -228,7 +231,6 @@ pub(in crate::core) struct PostProcessingGate {
     pub(in crate::core) reached: tokio::sync::Notify,
     pub(in crate::core) release: tokio::sync::Notify,
 }
-
 
 /// Request headers for a Remote-ZIP Range request, mirroring the download's browser context.
 /// Cookies are only sent to the item's own origin; a cross-origin redirect target gets the
@@ -364,6 +366,8 @@ impl DownloadEngine {
             ticker_running: AtomicBool::new(false),
             #[cfg(test)]
             post_processing_gate: Mutex::new(None),
+            #[cfg(test)]
+            fail_meta_save: AtomicBool::new(false),
         }))
     }
 
@@ -674,18 +678,25 @@ impl DownloadEngine {
     /// Returns a completed item matching `url` whose destination file still exists on disk.
     pub fn find_existing_completed(&self, url: &str) -> Option<DownloadItem> {
         let normalized = Url::parse(url.trim()).ok()?.to_string();
-        let guard = self.state.lock().ok()?;
-        guard
-            .items
-            .iter()
-            .find(|item| {
-                matches!(
-                    item.status,
-                    DownloadStatus::Finalizing | DownloadStatus::Completed
-                ) && item.url == normalized
-                    && item.target_path.is_file()
-            })
-            .cloned()
+        // WHY: `is_file()` is disk I/O; collect the matches under the lock and probe the
+        // filesystem only after the guard is dropped (this runs on the UI thread).
+        let candidates: Vec<DownloadItem> = {
+            let guard = self.state.lock().ok()?;
+            guard
+                .items
+                .iter()
+                .filter(|item| {
+                    matches!(
+                        item.status,
+                        DownloadStatus::Finalizing | DownloadStatus::Completed
+                    ) && item.url == normalized
+                })
+                .cloned()
+                .collect()
+        };
+        candidates
+            .into_iter()
+            .find(|item| item.target_path.is_file())
     }
 
     /// Returns true when an active site rule asks to surface Mini-View for `url`.
@@ -984,7 +995,7 @@ impl DownloadEngine {
         let next_url = parsed.to_string();
         let next_origin = parsed.origin();
 
-        let meta_path = {
+        let (meta_path, previous_url, previous_cookies, previous_had_cookies) = {
             let mut guard = self.state.lock().map_err(|_| EngineError::NotFound(id))?;
             if guard.active.contains_key(&id) {
                 return Err(EngineError::InvalidUrl(
@@ -1007,6 +1018,9 @@ impl DownloadEngine {
                     "completed downloads cannot change URL".to_string(),
                 ));
             }
+            let previous_url = item.url.clone();
+            let previous_cookies = item.cookies.clone();
+            let previous_had_cookies = item.had_cookies;
             let origin_changed = Url::parse(&item.url)
                 .map(|old| old.origin() != next_origin)
                 .unwrap_or(true);
@@ -1027,13 +1041,52 @@ impl DownloadEngine {
             item.had_cookies = item.cookies.is_some();
             let meta_path = item.meta_path.clone();
             guard.relinking.insert(id);
-            meta_path
+            (
+                meta_path,
+                previous_url,
+                previous_cookies,
+                previous_had_cookies,
+            )
         };
 
-        if let Some(mut meta) = load_part_meta(&meta_path) {
+        let meta_saved = if let Some(mut meta) = load_part_meta(&meta_path) {
             meta.url = next_url.clone();
-            let _ = save_part_meta(&meta_path, &meta);
+            #[cfg(test)]
+            {
+                !self.fail_meta_save.swap(false, Ordering::SeqCst)
+                    && save_part_meta(&meta_path, &meta)
+            }
+            #[cfg(not(test))]
+            {
+                save_part_meta(&meta_path, &meta)
+            }
+        } else {
+            true
+        };
+
+        if !meta_saved {
+            // The `.meta` still names the old URL. Restoring the row (instead of queueing it)
+            // keeps the next start from deleting the valid partial data.
+            if let Ok(mut guard) = self.state.lock() {
+                guard.relinking.remove(&id);
+                if let Some(item) = Arc::make_mut(&mut guard.items)
+                    .iter_mut()
+                    .find(|i| i.id == id)
+                {
+                    item.url = previous_url;
+                    item.cookies = previous_cookies;
+                    item.had_cookies = previous_had_cookies;
+                    item.status = DownloadStatus::Paused;
+                    item.speed_bps = 0;
+                    item.eta_secs = None;
+                }
+            }
+            self.publish_snapshot();
+            return Err(EngineError::Io(std::io::Error::other(format!(
+                "could not persist resume metadata for download {id:?}"
+            ))));
         }
+
         if let Ok(mut guard) = self.state.lock() {
             guard.relinking.remove(&id);
             let found = Arc::make_mut(&mut guard.items)
@@ -1436,19 +1489,6 @@ impl DownloadEngine {
         true
     }
 
-
-
-
-
-
-
-
-
-
-
-
-
-
     pub(in crate::core) fn publish_snapshot(&self) {
         let Ok(guard) = self.state.lock() else {
             return;
@@ -1478,14 +1518,6 @@ impl DownloadEngine {
         self.state_persister.flush()
     }
 }
-
-
-
-
-
-
-
-
 
 /// Folder for a new download: the caller's, else a matching site rule's subfolder, else the
 /// file-type category, else the download folder.
@@ -1563,24 +1595,6 @@ fn build_snapshot(state: &EngineState, speed_limit_bps: u64) -> EngineSnapshot {
     }
 }
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 fn normalized_host(url: &Url) -> Option<String> {
     url.host_str()
         .map(|h| h.trim().trim_start_matches("www.").to_ascii_lowercase())
@@ -1598,22 +1612,6 @@ fn matching_site_rule<'a>(rules: &'a [SiteRule], url: &Url) -> Option<&'a SiteRu
                     && host.as_bytes()[host.len() - pat.len() - 1] == b'.'))
     })
 }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 #[cfg(test)]
 mod tests {
@@ -2021,6 +2019,56 @@ mod tests {
         assert!(state.relinking.is_empty());
         assert!(state.active.contains_key(&id), "a relinked row starts again");
         drop(state);
+
+        server.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // If the `.meta` rewrite fails, the row must fall back to the old URL and stay paused:
+    // queueing it with a new URL would make the next start delete the valid partial data.
+    #[tokio::test]
+    async fn a_failed_relink_meta_write_restores_the_previous_url() {
+        let dir = fresh_dir("relink_meta_fail");
+        let engine = engine_for(&dir, |_| {});
+        let (url, _log, server) =
+            spawn_script_server(Arc::new(|_req| vec![Step::Hang])).await;
+        let mut rx = engine.subscribe();
+        let id = add_url(&engine, &url);
+        engine.pause(id);
+        wait_within(&mut rx, id, |s| matches!(s, DownloadStatus::Paused), 5)
+            .await
+            .expect("paused");
+
+        let (old_url, meta_path) = {
+            let guard = engine.state.lock().expect("state");
+            let item = guard.items.iter().find(|item| item.id == id).expect("item");
+            (item.url.clone(), item.meta_path.clone())
+        };
+        let meta = PartMeta {
+            url: old_url.clone(),
+            etag: None,
+            last_modified: None,
+            total_bytes: Some(1024),
+            supports_ranges: true,
+            segments: Vec::new(),
+        };
+        assert!(save_part_meta(&meta_path, &meta), "seed resume metadata");
+
+        engine.fail_meta_save.store(true, Ordering::SeqCst);
+        let err = engine.update_url(id, "https://example.com/new.bin".to_string());
+        assert!(matches!(err, Err(EngineError::Io(_))), "{err:?}");
+
+        let guard = engine.state.lock().expect("state");
+        let item = guard.items.iter().find(|item| item.id == id).expect("item");
+        assert_eq!(item.url, old_url, "the row kept the unpersisted new URL");
+        assert!(matches!(item.status, DownloadStatus::Paused));
+        assert!(guard.relinking.is_empty(), "the row must not stay locked");
+        drop(guard);
+        assert_eq!(
+            load_part_meta(&meta_path).expect("meta").url,
+            old_url,
+            "the meta file must still match the restored row URL"
+        );
 
         server.abort();
         let _ = fs::remove_dir_all(&dir);

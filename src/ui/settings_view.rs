@@ -636,14 +636,24 @@ impl SettingsView {
         let UpdateUi::Ready { manager, .. } = self.update_ui.clone() else {
             return;
         };
-        match app_update::restart_to_apply(&manager) {
-            Ok(()) => {
-                self.update_ui = UpdateUi::Restarting;
-                self.shared.request_mode(AppMode::Quit);
-            }
-            Err(err) => self.update_ui = UpdateUi::Failed(err),
-        }
+        // WHY: `restart_to_apply` spawns/waits on the updater process and must never block the
+        // GPUI UI thread.
+        self.update_ui = UpdateUi::Restarting;
         cx.notify();
+        cx.spawn(async move |weak_self, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { app_update::restart_to_apply(&manager) })
+                .await;
+            let _ = weak_self.update(cx, |this, cx| {
+                match result {
+                    Ok(()) => this.shared.request_mode(AppMode::Quit),
+                    Err(err) => this.update_ui = UpdateUi::Failed(err),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn apply_proxy_input(&mut self, cx: &mut Context<Self>) {

@@ -427,6 +427,11 @@ impl DownloadEngine {
                     let mut consecutive_failures = 0u32;
 
                     while let Some((request_offset, end_offset)) = seg.current_range() {
+                        // WHY: A sibling that failed fatally or saw `200 OK` already signalled a
+                        // restart. Do not open another request (or wait on its headers) first.
+                        if *seg_restart.borrow() {
+                            return Err(SegmentErr::SiblingRestarted);
+                        }
                         let active_url = if use_original_url {
                             &original_url
                         } else {
@@ -480,14 +485,23 @@ impl DownloadEngine {
                         let attempt_outcome: Result<(), AttemptFailure> = async {
                             enum HeaderOutcome {
                                 Stopped(StopReason),
+                                SiblingRestarted,
                                 TimedOut,
-                                Response(Result<Response, reqwest::Error>),
+                                Response(Result<Response, RedirectError>),
                             }
 
+                            // A restart may already be signalled before the select starts; in that
+                            // case `changed()` would never fire, so check it explicitly.
+                            if *seg_restart.borrow() {
+                                return Err(AttemptFailure::Fatal(SegmentErr::SiblingRestarted));
+                            }
                             let header_outcome = tokio::select! {
                                 biased;
                                 _ = seg_cancel.changed() => {
                                     HeaderOutcome::Stopped(*seg_cancel.borrow())
+                                }
+                                _ = seg_restart.changed() => {
+                                    HeaderOutcome::SiblingRestarted
                                 }
                                 result = tokio::time::timeout(
                                     header_timeout,
@@ -510,6 +524,11 @@ impl DownloadEngine {
                                     return Err(AttemptFailure::Fatal(SegmentErr::Failed(
                                         "download stop state changed unexpectedly".to_string(),
                                     )));
+                                }
+                                HeaderOutcome::SiblingRestarted => {
+                                    return Err(AttemptFailure::Fatal(
+                                        SegmentErr::SiblingRestarted,
+                                    ));
                                 }
                                 HeaderOutcome::TimedOut => {
                                     return Err(AttemptFailure::Retry {
@@ -1620,6 +1639,56 @@ mod tests {
         assert!(
             failed.is_some_and(|item| is_failed(&item.status)),
             "download did not fail within 3 s (took {:?}); a throttled sibling kept it alive",
+            started.elapsed()
+        );
+
+        server.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // A failing segment must also wake siblings that are still waiting for response headers.
+    #[tokio::test]
+    async fn sibling_restart_interrupts_a_header_wait() {
+        let dir = fresh_dir("sibling_header_restart");
+        let total = 100_000usize;
+        let handler: Handler = Arc::new(move |req: &ParsedReq| {
+            if req.method.eq_ignore_ascii_case("HEAD") {
+                return vec![Step::Write(head_ok(total, "Accept-Ranges: bytes\r\n"))];
+            }
+            let (s, _e) = req.range().unwrap_or((0, total - 1));
+            if s == 0 {
+                return vec![Step::Write(
+                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_vec(),
+                )];
+            }
+            // Never send response headers: the old code waited the full 10 s header timeout.
+            vec![Step::Hang]
+        });
+        let (url, _log, server) = spawn_script_server(handler).await;
+        let mut cfg = test_config(&dir);
+        cfg.segments_per_download = 2;
+        let engine = DownloadEngine::new_with_timeouts(
+            tokio::runtime::Handle::current(),
+            &cfg,
+            PersistedState::default(),
+            dir.join("state.toml"),
+            Duration::from_secs(30),
+            Duration::from_secs(10),
+        )
+        .expect("engine");
+        let mut rx = engine.subscribe();
+        let id = add_url(&engine, &url);
+
+        let started = Instant::now();
+        let failed = wait_within(&mut rx, id, is_final, 3).await;
+        assert!(
+            failed.is_some_and(|item| is_failed(&item.status)),
+            "header-wait sibling kept the failed download alive"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "header-wait sibling delayed the failure for {:?}",
             started.elapsed()
         );
 

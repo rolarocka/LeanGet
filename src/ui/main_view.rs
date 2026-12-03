@@ -51,6 +51,16 @@ const MIN_CUSTOM_LIMIT_BPS: u64 = 10 * 1024;
 /// Largest custom limit accepted (MB/s); anything above is certainly a typo.
 const MAX_CUSTOM_LIMIT_MB_S: f64 = 1_000_000.0;
 
+/// Stable element/focus IDs reused every frame for the segmented filter row.
+const FILTER_CHIP_IDS: [&str; 5] = ["flt-All", "flt-Active", "flt-Paused", "flt-Done", "flt-Failed"];
+/// Stable element/focus IDs for the speed-menu pills, so the 20 Hz render allocates none.
+const SPEED_PILLS: [(&str, &str, u64); 4] = [
+    ("pill-0", "Unlimited", 0),
+    ("pill-2097152", "2 MB/s", 2 * 1024 * 1024),
+    ("pill-5242880", "5 MB/s", 5 * 1024 * 1024),
+    ("pill-10485760", "10 MB/s", 10 * 1024 * 1024),
+];
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum HashVerifyState {
     Computing,
@@ -335,6 +345,45 @@ fn offers_reauth(error: &str, had_cookies: bool) -> bool {
         || lower.contains("timeout")
         || lower.contains("timed out");
     !transient_status
+}
+
+/// Which per-row buttons `render_download_row` must create. Hidden buttons get no focus handle,
+/// so a 20 Hz repaint never formats an ID for a control the row does not show.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct RowControls {
+    open: bool,
+    sha: bool,
+    copy: bool,
+    reveal: bool,
+    next: bool,
+    start_now: bool,
+    reauth: bool,
+    update_url: bool,
+    toggle: bool,
+    delete: bool,
+}
+
+fn row_controls(status: &DownloadStatus, had_cookies: bool, show_copy_hash: bool) -> RowControls {
+    let is_completed = status.is_terminal();
+    let is_running = status.is_active();
+    let is_queued = matches!(status, DownloadStatus::Queued);
+    let is_finalizing = matches!(status, DownloadStatus::Finalizing);
+    let is_auth_failure = matches!(
+        status,
+        DownloadStatus::Failed { error } if offers_reauth(error, had_cookies)
+    );
+    RowControls {
+        open: is_completed,
+        sha: is_completed,
+        copy: is_completed && show_copy_hash,
+        reveal: is_completed,
+        next: is_queued,
+        start_now: is_queued,
+        reauth: !is_completed && !is_finalizing && is_auth_failure,
+        update_url: !is_completed && !is_finalizing && !is_running && !is_queued,
+        toggle: !is_completed && !is_finalizing,
+        delete: !is_finalizing,
+    }
 }
 
 #[derive(Clone)]
@@ -1210,16 +1259,50 @@ impl MainView {
             delete_armed,
         } = view;
         let id = item.id;
-        let open_handle = self.control_handle(format!("open-{}", id.0), cx);
-        let sha_handle = self.control_handle(format!("sha-{}", id.0), cx);
-        let copy_handle = self.control_handle(format!("cpy-{}", id.0), cx);
-        let reveal_handle = self.control_handle(format!("rev-{}", id.0), cx);
-        let next_handle = self.control_handle(format!("next-{}", id.0), cx);
-        let now_handle = self.control_handle(format!("now-{}", id.0), cx);
-        let reauth_handle = self.control_handle(format!("reauth-{}", id.0), cx);
-        let url_handle = self.control_handle(format!("url-{}", id.0), cx);
-        let toggle_handle = self.control_handle(format!("tog-{}", id.0), cx);
-        let delete_handle = self.control_handle(format!("del-{}", id.0), cx);
+        let is_completed = item.status.is_terminal();
+        let is_running = item.status.is_active();
+        let is_queued = matches!(item.status, DownloadStatus::Queued);
+        // Post-processing cannot be paused, relinked or cancelled, so no such control is shown.
+        let is_finalizing = matches!(item.status, DownloadStatus::Finalizing);
+        let show_copy_hash = matches!(hash_state, Some(HashVerifyState::Computed(_)));
+        let is_auth_failure = matches!(
+            &item.status,
+            DownloadStatus::Failed { error } if offers_reauth(error, item.had_cookies)
+        );
+
+        // WHY: Only create the per-row focus handles for buttons this row actually shows; the
+        // list repaints at 20 Hz and eagerly formatting all ten IDs dominated the frame.
+        let controls = row_controls(&item.status, item.had_cookies, show_copy_hash);
+        let open_handle = controls
+            .open
+            .then(|| self.control_handle(format!("open-{}", id.0), cx));
+        let sha_handle = controls
+            .sha
+            .then(|| self.control_handle(format!("sha-{}", id.0), cx));
+        let copy_handle = controls
+            .copy
+            .then(|| self.control_handle(format!("cpy-{}", id.0), cx));
+        let reveal_handle = controls
+            .reveal
+            .then(|| self.control_handle(format!("rev-{}", id.0), cx));
+        let next_handle = controls
+            .next
+            .then(|| self.control_handle(format!("next-{}", id.0), cx));
+        let now_handle = controls
+            .start_now
+            .then(|| self.control_handle(format!("now-{}", id.0), cx));
+        let reauth_handle = controls
+            .reauth
+            .then(|| self.control_handle(format!("reauth-{}", id.0), cx));
+        let url_handle = controls
+            .update_url
+            .then(|| self.control_handle(format!("url-{}", id.0), cx));
+        let toggle_handle = controls
+            .toggle
+            .then(|| self.control_handle(format!("tog-{}", id.0), cx));
+        let delete_handle = controls
+            .delete
+            .then(|| self.control_handle(format!("del-{}", id.0), cx));
         let progress = item.progress_fraction().unwrap_or(0.0);
         let pct_width = (progress * 100.0).clamp(0.0, 100.0);
 
@@ -1259,14 +1342,8 @@ impl MainView {
             DownloadStatus::Failed { error } => (format!("Failed · {error}"), theme.danger),
         };
 
-        let is_completed = item.status.is_terminal();
-        let is_running = item.status.is_active();
-        let is_queued = matches!(item.status, DownloadStatus::Queued);
-        // Post-processing cannot be paused, relinked or cancelled, so no such control is shown.
-        let is_finalizing = matches!(item.status, DownloadStatus::Finalizing);
         let target_path = item.target_path.clone();
 
-        let show_copy_hash = matches!(hash_state, Some(HashVerifyState::Computed(_)));
         let (sha_label, sha_color) = match hash_state {
             Some(HashVerifyState::Computing) => ("Hashing…".to_string(), theme.text_muted),
             Some(HashVerifyState::Verified) => ("✓ Verified".to_string(), theme.success),
@@ -1282,10 +1359,6 @@ impl MainView {
                 None => ("SHA256".to_string(), theme.text_primary),
             },
         };
-        let is_auth_failure = matches!(
-            &item.status,
-            DownloadStatus::Failed { error } if offers_reauth(error, item.had_cookies)
-        );
         let reauth_target = item
             .referrer
             .clone()
@@ -1379,6 +1452,13 @@ impl MainView {
                             .items_center()
                             .gap_1p5()
                             .when(is_completed, |el| {
+                                let (Some(open_handle), Some(sha_handle), Some(reveal_handle)) = (
+                                    open_handle.as_ref(),
+                                    sha_handle.as_ref(),
+                                    reveal_handle.as_ref(),
+                                ) else {
+                                    return el;
+                                };
                                 let open_path = target_path.clone();
                                 let open_path_key = target_path.clone();
                                 let reveal_path = target_path.clone();
@@ -1395,7 +1475,7 @@ impl MainView {
                                     .on_click(move |_, _, _| {
                                         shell::open_file(open_path.clone());
                                     }),
-                                    &open_handle,
+                                    open_handle,
                                     open_handle.is_focused(window),
                                     theme,
                                     cx,
@@ -1413,13 +1493,16 @@ impl MainView {
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.verify_sha256(id, hash_path.clone(), cx);
                                     })),
-                                    &sha_handle,
+                                    sha_handle,
                                     sha_handle.is_focused(window),
                                     theme,
                                     cx,
                                     move |this, cx| this.verify_sha256(id, hash_path_key.clone(), cx),
                                 ))
                                 .when(show_copy_hash, |el| {
+                                    let Some(copy_handle) = copy_handle.as_ref() else {
+                                        return el;
+                                    };
                                     el.child(focus_button(
                                         row_button(
                                             theme,
@@ -1429,7 +1512,7 @@ impl MainView {
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.copy_hash(id, cx);
                                         })),
-                                        &copy_handle,
+                                        copy_handle,
                                         copy_handle.is_focused(window),
                                         theme,
                                         cx,
@@ -1445,7 +1528,7 @@ impl MainView {
                                     .on_click(move |_, _, _| {
                                         shell::reveal(reveal_path.clone());
                                     }),
-                                    &reveal_handle,
+                                    reveal_handle,
                                     reveal_handle.is_focused(window),
                                     theme,
                                     cx,
@@ -1457,10 +1540,18 @@ impl MainView {
                                 ))
                             })
                             .when(!is_completed && !is_finalizing, |el| {
+                                let Some(toggle_handle) = toggle_handle.as_ref() else {
+                                    return el;
+                                };
                                 let shared_start = Arc::clone(&shared);
                                 let shared_pause = Arc::clone(&shared);
                                 let shared_pause_key = Arc::clone(&shared);
                                 el.when(is_queued, |el| {
+                                    let (Some(next_handle), Some(now_handle)) =
+                                        (next_handle.as_ref(), now_handle.as_ref())
+                                    else {
+                                        return el;
+                                    };
                                     let shared_next = Arc::clone(&shared_start);
                                     let shared_next_key = Arc::clone(&shared_start);
                                     let shared_now = Arc::clone(&shared_start);
@@ -1474,7 +1565,7 @@ impl MainView {
                                         .on_click(move |_, _, _| {
                                             shared_next.engine.download_next(id);
                                         }),
-                                        &next_handle,
+                                        next_handle,
                                         next_handle.is_focused(window),
                                         theme,
                                         cx,
@@ -1492,7 +1583,7 @@ impl MainView {
                                         .on_click(move |_, _, _| {
                                             shared_now.engine.start_now(id);
                                         }),
-                                        &now_handle,
+                                        now_handle,
                                         now_handle.is_focused(window),
                                         theme,
                                         cx,
@@ -1502,6 +1593,9 @@ impl MainView {
                                     ))
                                 })
                                 .when(is_auth_failure, |el| {
+                                    let Some(reauth_handle) = reauth_handle.as_ref() else {
+                                        return el;
+                                    };
                                     let browser_url = reauth_target.clone();
                                     let browser_url_key = reauth_target.clone();
                                     el.child(focus_button(
@@ -1516,7 +1610,7 @@ impl MainView {
                                                 browser_url.clone(),
                                             );
                                         }),
-                                        &reauth_handle,
+                                        reauth_handle,
                                         reauth_handle.is_focused(window),
                                         theme,
                                         cx,
@@ -1528,6 +1622,9 @@ impl MainView {
                                     ))
                                 })
                                 .when(!is_running && !is_queued, |el| {
+                                    let Some(url_handle) = url_handle.as_ref() else {
+                                        return el;
+                                    };
                                     el.child(focus_button(
                                         row_button(
                                             theme,
@@ -1537,7 +1634,7 @@ impl MainView {
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.update_row_url(id, cx);
                                         })),
-                                        &url_handle,
+                                        url_handle,
                                         url_handle.is_focused(window),
                                         theme,
                                         cx,
@@ -1561,7 +1658,7 @@ impl MainView {
                                             ToggleAction::Resume => shared_pause.engine.resume(id),
                                         })
                                     },
-                                    &toggle_handle,
+                                    toggle_handle,
                                     toggle_handle.is_focused(window),
                                     theme,
                                     cx,
@@ -1571,51 +1668,56 @@ impl MainView {
                                     },
                                 ))
                             })
-                            .when(!is_finalizing, |el| el.child(focus_button(
-                                {
-                                    let delete_id = SharedString::from(format!("del-{}", id.0));
-                                    if delete_armed {
-                                        row_button(theme, delete_id, "Confirm delete")
-                                            .text_color(theme.danger)
-                                            .border_color(theme.danger)
-                                    } else {
-                                        row_icon_button(
-                                            theme,
-                                            delete_id,
-                                            "icons/close.svg",
-                                            theme.text_muted,
-                                        )
-                                    }
-                                    .on_click(cx.listener(
-                                        move |this, event: &gpui::ClickEvent, _, cx| {
-                                            let shift = event.modifiers().shift;
-                                            this.on_delete_click(id, is_completed, shift, cx);
-                                        },
-                                    ))
-                                    .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-                                        // Leaving the armed button disarms it.
-                                        if !*hovered && this.armed_delete.is_some_and(|(armed_id, _)| armed_id == id) {
-                                            this.armed_delete = None;
-                                            cx.notify();
-                                        }
-                                    }))
-                                    .tooltip(text_tooltip(
-                                        theme,
+                            .when(!is_finalizing, |el| {
+                                let Some(delete_handle) = delete_handle.as_ref() else {
+                                    return el;
+                                };
+                                el.child(focus_button(
+                                    {
+                                        let delete_id = SharedString::from(format!("del-{}", id.0));
                                         if delete_armed {
-                                            "Click again to confirm"
-                                        } else if is_completed {
-                                            "Remove from list (Shift+click also deletes the file)"
+                                            row_button(theme, delete_id, "Confirm delete")
+                                                .text_color(theme.danger)
+                                                .border_color(theme.danger)
                                         } else {
-                                            "Cancel and remove this download"
-                                        },
-                                    ))
-                                },
-                                &delete_handle,
-                                delete_handle.is_focused(window),
-                                theme,
-                                cx,
-                                move |this, cx| this.on_delete_click(id, is_completed, false, cx),
-                            ))),
+                                            row_icon_button(
+                                                theme,
+                                                delete_id,
+                                                "icons/close.svg",
+                                                theme.text_muted,
+                                            )
+                                        }
+                                        .on_click(cx.listener(
+                                            move |this, event: &gpui::ClickEvent, _, cx| {
+                                                let shift = event.modifiers().shift;
+                                                this.on_delete_click(id, is_completed, shift, cx);
+                                            },
+                                        ))
+                                        .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                                            // Leaving the armed button disarms it.
+                                            if !*hovered && this.armed_delete.is_some_and(|(armed_id, _)| armed_id == id) {
+                                                this.armed_delete = None;
+                                                cx.notify();
+                                            }
+                                        }))
+                                        .tooltip(text_tooltip(
+                                            theme,
+                                            if delete_armed {
+                                                "Click again to confirm"
+                                            } else if is_completed {
+                                                "Remove from list (Shift+click also deletes the file)"
+                                            } else {
+                                                "Cancel and remove this download"
+                                            },
+                                        ))
+                                    },
+                                    delete_handle,
+                                    delete_handle.is_focused(window),
+                                    theme,
+                                    cx,
+                                    move |this, cx| this.on_delete_click(id, is_completed, false, cx),
+                                ))
+                            }),
                     ),
             )
             .child(progress_bar)
@@ -1698,9 +1800,9 @@ impl Render for MainView {
         }
 
         let add_handle = self.control_handle("add-url-btn", cx);
-        let filter_handles: Vec<FocusHandle> = ["All", "Active", "Paused", "Done", "Failed"]
+        let filter_handles: Vec<FocusHandle> = FILTER_CHIP_IDS
             .iter()
-            .map(|label| self.control_handle(format!("flt-{label}"), cx))
+            .map(|id| self.control_handle(*id, cx))
             .collect();
         let retry_handle = self.control_handle("retry-failed", cx);
         let clear_handle = self.control_handle("clear-completed", cx);
@@ -1711,11 +1813,15 @@ impl Render for MainView {
         let settings_handle = self.control_handle("settings-btn", cx);
         let paste_handle = self.control_handle("empty-paste", cx);
         let clear_filter_handle = self.control_handle("empty-clear", cx);
-        let pill_handles: Vec<FocusHandle> =
-            [0u64, 2 * 1024 * 1024, 5 * 1024 * 1024, 10 * 1024 * 1024]
+        // Only build the hidden menu's focus handles when it is actually open.
+        let pill_handles: Vec<FocusHandle> = if self.show_speed_menu {
+            SPEED_PILLS
                 .iter()
-                .map(|bps| self.control_handle(format!("pill-{bps}"), cx))
-                .collect();
+                .map(|(id, _, _)| self.control_handle(*id, cx))
+                .collect()
+        } else {
+            Vec::new()
+        };
 
         let search_query = self.search_input.read(cx).text().trim().to_ascii_lowercase();
         let has_failed = self.snapshot.has_error;
@@ -1737,7 +1843,7 @@ impl Render for MainView {
         // Reuse the theme and config already resolved for this frame instead of rebuilding them
         // inside the list processor on every paint.
         let row_theme = theme;
-        let row_cfg = cfg.clone();
+        let show_segment_progress = cfg.show_segment_progress;
         let download_list = uniform_list(
             "download-rows",
             list_indices.len(),
@@ -1760,7 +1866,7 @@ impl Render for MainView {
                                         &item,
                                         RowView {
                                             shown_speed_bps: this.speed_display.row(item.id),
-                                            show_segments: row_cfg.show_segment_progress,
+                                            show_segments: show_segment_progress,
                                             hash_state: hash_state.as_ref(),
                                             delete_armed,
                                         },
@@ -1891,11 +1997,11 @@ impl Render for MainView {
                         let seg_active_bg =
                             if theme.is_dark { theme.surface_hover } else { theme.bg };
                         let filter_chips = [
-                            ("All", StatusFilter::All),
-                            ("Active", StatusFilter::Active),
-                            ("Paused", StatusFilter::Paused),
-                            ("Done", StatusFilter::Completed),
-                            ("Failed", StatusFilter::Failed),
+                            ("flt-All", "All", StatusFilter::All),
+                            ("flt-Active", "Active", StatusFilter::Active),
+                            ("flt-Paused", "Paused", StatusFilter::Paused),
+                            ("flt-Done", "Done", StatusFilter::Completed),
+                            ("flt-Failed", "Failed", StatusFilter::Failed),
                         ];
                         el.child(
                             div()
@@ -1915,13 +2021,13 @@ impl Render for MainView {
                                         .bg(if theme.is_dark { theme.bg } else { theme.surface_hover })
                                         .children(
                                         filter_chips.into_iter().enumerate().map(
-                                            |(ix, (label, filter))| {
+                                            |(ix, (chip_id, label, filter))| {
                                             let active = self.status_filter == filter;
                                             let chip_handle = &filter_handles[ix];
                                             let chip_focused = chip_handle.is_focused(window);
                                             let chip_handle = chip_handle.clone();
                                             div()
-                                                .id(SharedString::from(format!("flt-{label}")))
+                                                .id(SharedString::from(chip_id))
                                                 .px_2()
                                                 .py_1()
                                                 .rounded(metrics::RADIUS_MD)
@@ -2314,18 +2420,11 @@ impl Render for MainView {
                                     "Cap speed at 2 MB/s while you work. Click again to restore your previous limit",
                                 )),
                         )
-                        .children([
-                            ("Unlimited", 0u64),
-                            ("2 MB/s", 2 * 1024 * 1024),
-                            ("5 MB/s", 5 * 1024 * 1024),
-                            ("10 MB/s", 10 * 1024 * 1024),
-                        ]
-                        .into_iter()
-                        .enumerate()
-                        .map(|(ix, (label, bps))| {
+                        .children(SPEED_PILLS.into_iter().enumerate().map(
+                            |(ix, (pill_id, label, bps))| {
                             let pill_handle = pill_handles[ix].clone();
                             let pill_focused = pill_handle.is_focused(window);
-                            row_button(theme, SharedString::from(format!("pill-{bps}")), label)
+                            row_button(theme, SharedString::from(pill_id), label)
                                 .when(pill_focused, |el| el.border_color(theme.text_primary))
                                 .track_focus(&pill_handle)
                                 .tab_stop(true)
@@ -3073,6 +3172,76 @@ mod tests {
         assert_eq!(row_control_id("flt-All"), None);
         assert_eq!(row_control_id("zip-close"), None);
         assert_eq!(row_control_id("url-not-a-number"), None);
+    }
+
+    fn controls_for(status: DownloadStatus) -> RowControls {
+        row_controls(&status, false, false)
+    }
+
+    #[test]
+    fn row_controls_match_each_status_and_never_lookup_hidden_handles() {
+        // Completed rows expose file actions; the copy button additionally needs a computed hash.
+        let completed = controls_for(DownloadStatus::Completed);
+        assert_eq!(
+            completed,
+            RowControls {
+                open: true,
+                sha: true,
+                reveal: true,
+                toggle: false,
+                delete: true,
+                ..RowControls::default()
+            }
+        );
+        let completed_hash = row_controls(&DownloadStatus::Completed, false, true);
+        assert!(completed_hash.copy);
+        assert!(!completed.copy);
+
+        // Finalizing is active terminal work: every action is hidden, including delete.
+        assert_eq!(
+            controls_for(DownloadStatus::Finalizing),
+            RowControls::default()
+        );
+
+        // Queued rows offer next/start-now but no URL edit while waiting.
+        let queued = controls_for(DownloadStatus::Queued);
+        assert!(queued.next && queued.start_now && queued.toggle && queued.delete);
+        assert!(!queued.open && !queued.update_url && !queued.reauth);
+
+        // A plain running download can only be paused or removed.
+        let downloading = controls_for(DownloadStatus::Downloading);
+        assert!(downloading.toggle && downloading.delete);
+        assert!(!downloading.open && !downloading.update_url && !downloading.next);
+        assert!(!downloading.reauth);
+
+        // An auth failure offers Re-auth and Update URL (it is not running).
+        let auth_failure = controls_for(DownloadStatus::Failed {
+            error: "HTTP 403 Forbidden".to_string(),
+        });
+        assert!(auth_failure.reauth && auth_failure.update_url && auth_failure.toggle);
+        assert!(!auth_failure.open && !auth_failure.next);
+
+        // A stale-cookie failure only offers Re-auth when the row actually carried cookies.
+        let stale = DownloadStatus::Failed {
+            error: "HTTP 404 Not Found".to_string(),
+        };
+        assert!(!row_controls(&stale, false, false).reauth);
+        assert!(row_controls(&stale, true, false).reauth);
+    }
+
+    #[test]
+    fn static_filter_and_speed_pill_ids_are_unique() {
+        let mut ids: Vec<&str> = FILTER_CHIP_IDS.to_vec();
+        ids.extend(SPEED_PILLS.iter().map(|(id, _, _)| *id));
+        let mut unique = ids.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(unique.len(), ids.len(), "duplicate static control ID");
+
+        let mut speeds: Vec<u64> = SPEED_PILLS.iter().map(|(_, _, bps)| *bps).collect();
+        speeds.sort_unstable();
+        speeds.dedup();
+        assert_eq!(speeds.len(), SPEED_PILLS.len(), "duplicate speed value");
     }
 
     #[test]

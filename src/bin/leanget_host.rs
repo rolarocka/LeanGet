@@ -59,8 +59,17 @@ fn main() {
 fn run() -> Result<(), String> {
     let mut stdin = std::io::stdin().lock();
     let payload = read_native_message(&mut stdin)?;
+    // Chrome Native Messaging sends compact JSON, so an unescaped line break can only be a
+    // framing attack against the newline-delimited LeanGet pipe.
+    if payload_has_line_break(&payload) {
+        return Err("native message contains an unescaped line break".to_string());
+    }
     let response = forward_with_discovery(&payload).map_err(ForwardError::into_message)?;
     write_native_message(response.as_bytes())
+}
+
+fn payload_has_line_break(payload: &[u8]) -> bool {
+    payload.iter().any(|byte| matches!(byte, b'\n' | b'\r'))
 }
 
 fn read_native_message(reader: &mut impl Read) -> Result<Vec<u8>, String> {
@@ -454,5 +463,12 @@ mod tests {
             ForwardError::Fatal("malformed".to_string()).into_message(),
             "malformed"
         );
+    }
+
+    #[test]
+    fn payloads_with_raw_line_breaks_are_rejected() {
+        assert!(!payload_has_line_break(br#"{"cmd":"ping"}"#));
+        assert!(payload_has_line_break(b"{\"cmd\":\"ping\"}\n"));
+        assert!(payload_has_line_break(b"{\"cmd\":\"ping\"}\r\n"));
     }
 }

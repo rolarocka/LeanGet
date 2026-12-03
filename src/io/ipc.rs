@@ -1,5 +1,5 @@
 use std::fs::{self, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
@@ -837,6 +837,45 @@ fn peek_available(pipe: &OwnedPipeHandle) -> std::io::Result<u32> {
     Ok(available)
 }
 
+/// Appends one pipe chunk and reports whether it completed the newline-terminated request.
+/// A line that grows past `MAX_PIPE_REQUEST_BYTES` is an error, not a silently truncated request.
+fn append_request_chunk(acc: &mut Vec<u8>, slice: &[u8]) -> std::io::Result<bool> {
+    let (data, complete) = match slice.iter().position(|&byte| byte == b'\n') {
+        Some(nl) => (&slice[..nl], true),
+        None => (slice, false),
+    };
+    if acc.len().saturating_add(data.len()) > MAX_PIPE_REQUEST_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "IPC request exceeds maximum size",
+        ));
+    }
+    acc.extend_from_slice(data);
+    Ok(complete)
+}
+
+fn validate_response_line(line: &str) -> Result<&str, IpcError> {
+    // The framing newline is not part of the payload: a response of exactly
+    // `MAX_PIPE_REQUEST_BYTES` bytes plus `\n` is valid, one payload byte more is not.
+    let Some(payload) = line.strip_suffix('\n') else {
+        return Err(IpcError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "IPC response exceeds maximum size",
+        )));
+    };
+    if payload.len() > MAX_PIPE_REQUEST_BYTES {
+        return Err(IpcError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "IPC response exceeds maximum size",
+        )));
+    }
+    let trimmed = payload.trim();
+    if trimmed.is_empty() {
+        return Err(IpcError::EmptyResponse);
+    }
+    Ok(trimmed)
+}
+
 fn read_pipe_line(
     pipe: &OwnedPipeHandle,
     deadline: Instant,
@@ -886,12 +925,7 @@ fn read_pipe_line(
             break;
         }
         let slice = &buf[..bytes_read as usize];
-        if let Some(nl_pos) = slice.iter().position(|&b| b == b'\n') {
-            acc.extend_from_slice(&slice[..nl_pos]);
-            break;
-        }
-        acc.extend_from_slice(slice);
-        if acc.len() >= MAX_PIPE_REQUEST_BYTES {
+        if append_request_chunk(&mut acc, slice)? {
             break;
         }
     }
@@ -959,13 +993,14 @@ pub fn send_ipc_command(pipe_name: &str, cmd: &IpcCommand) -> Result<IpcResponse
             let result = (|| -> Result<IpcResponse, IpcError> {
                 pipe.write_all(&payload)?;
                 pipe.flush()?;
-                let mut reader = BufReader::new(pipe);
+                // Cap the response (and the internal buffer) so a compromised/hostile server
+                // cannot make the client read an unbounded line. Read one extra byte to detect
+                // an over-long response instead of accepting a truncated one.
+                let mut reader =
+                    BufReader::new(pipe).take(MAX_PIPE_REQUEST_BYTES as u64 + 1);
                 let mut line = String::new();
                 reader.read_line(&mut line)?;
-                let trimmed = line.trim();
-                if trimmed.is_empty() {
-                    return Err(IpcError::EmptyResponse);
-                }
+                let trimmed = validate_response_line(&line)?;
                 Ok(serde_json::from_str(trimmed)?)
             })();
             let _ = tx.send(result);
@@ -1451,5 +1486,65 @@ mod tests {
         let old: IpcResponse = serde_json::from_str(r#"{"ok":true,"error":null}"#).expect("old reply");
         assert!(old.ok);
         assert_eq!(old.protocol, None);
+    }
+
+    #[test]
+    fn request_lines_accept_max_plus_newline_and_reject_one_byte_more() {
+        let mut exact = Vec::new();
+        assert!(!append_request_chunk(&mut exact, &vec![b'a'; MAX_PIPE_REQUEST_BYTES])
+            .expect("exactly at the cap is allowed"));
+        assert!(append_request_chunk(&mut exact, b"\n").expect("newline completes it"));
+        assert_eq!(exact.len(), MAX_PIPE_REQUEST_BYTES);
+
+        let mut over = Vec::new();
+        let err = append_request_chunk(&mut over, &vec![b'a'; MAX_PIPE_REQUEST_BYTES + 1])
+            .expect_err("one byte over the cap");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(over.is_empty(), "the oversized payload is not stored");
+
+        // The newline does not count against the payload cap.
+        let mut acc = vec![b'x'; MAX_PIPE_REQUEST_BYTES];
+        let err = append_request_chunk(&mut acc, b"y\n").expect_err("one payload byte over");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(acc.len(), MAX_PIPE_REQUEST_BYTES, "the oversized byte is not stored");
+    }
+
+    #[test]
+    fn response_lines_accept_max_plus_newline_and_reject_one_byte_more() {
+        // Exactly at the payload cap plus the framing newline is a valid response.
+        let at_cap = format!("{}\n", "x".repeat(MAX_PIPE_REQUEST_BYTES));
+        assert_eq!(
+            validate_response_line(&at_cap).expect("exactly at the cap").len(),
+            MAX_PIPE_REQUEST_BYTES
+        );
+
+        // One payload byte over the cap is rejected, with or without the framing newline.
+        let over = format!("{}\n", "x".repeat(MAX_PIPE_REQUEST_BYTES + 1));
+        assert!(matches!(
+            validate_response_line(&over),
+            Err(IpcError::Io(err)) if err.kind() == std::io::ErrorKind::InvalidData
+        ));
+        assert!(matches!(
+            validate_response_line(&"x".repeat(MAX_PIPE_REQUEST_BYTES + 1)),
+            Err(IpcError::Io(err)) if err.kind() == std::io::ErrorKind::InvalidData
+        ));
+
+        // A payload at the cap without the framing newline is a truncated response.
+        assert!(matches!(
+            validate_response_line(&"x".repeat(MAX_PIPE_REQUEST_BYTES)),
+            Err(IpcError::Io(err)) if err.kind() == std::io::ErrorKind::InvalidData
+        ));
+        assert!(matches!(
+            validate_response_line("{\"ok\":true}"),
+            Err(IpcError::Io(err)) if err.kind() == std::io::ErrorKind::InvalidData
+        ));
+        assert!(matches!(
+            validate_response_line("\n"),
+            Err(IpcError::EmptyResponse)
+        ));
+        assert_eq!(
+            validate_response_line("{\"ok\":true}\n").expect("valid"),
+            "{\"ok\":true}"
+        );
     }
 }

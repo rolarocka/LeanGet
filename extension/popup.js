@@ -78,7 +78,12 @@ async function initPopup() {
     }
   });
 
-  const ping = await chrome.runtime.sendMessage({ type: "ping" });
+  let ping;
+  try {
+    ping = await chrome.runtime.sendMessage({ type: "ping" });
+  } catch (err) {
+    ping = { ok: false, error: err instanceof Error ? err.message : String(err) };
+  }
   const hostState = LeanGetProtocol.describeHost(ping);
   hostStatusEl.textContent = hostState.text;
   hostStatusEl.className = hostState.cls;
@@ -237,6 +242,9 @@ async function initBatchGrabber(activeTab) {
           statusEl.textContent = resp?.error || "Batch send failed.";
         }
       }
+    } catch (err) {
+      statusEl.className = "status err";
+      statusEl.textContent = err instanceof Error ? err.message : String(err) || "Batch send failed.";
     } finally {
       sending = false;
       sendBtn.disabled = false;

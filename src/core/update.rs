@@ -4,6 +4,45 @@ use serde::Deserialize;
 
 const LATEST_RELEASE_API: &str = "https://api.github.com/repos/rolarocka/LeanGet/releases/latest";
 
+/// Maximum accepted size for release/update JSON metadata (both feeds are a few KiB).
+pub(crate) const MAX_FEED_JSON_BYTES: u64 = 1024 * 1024;
+
+/// True when `incoming` more bytes would push a body past `cap`.
+pub(crate) fn body_over_cap(current: u64, incoming: u64, cap: u64) -> bool {
+    current.saturating_add(incoming) > cap
+}
+
+/// Reads a response body without ever buffering more than `cap` bytes. A declared over-long
+/// `Content-Length` is rejected before the body, and a lying/chunked server is cut off mid-stream.
+pub(crate) async fn read_body_capped(
+    response: reqwest::Response,
+    cap: u64,
+    context: &str,
+) -> Result<Vec<u8>, String> {
+    if let Some(declared) = response.content_length()
+        && declared > cap
+    {
+        return Err(format!(
+            "{context} response is too large ({declared} bytes; limit {cap})"
+        ));
+    }
+    let mut response = response;
+    let mut body = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|e| format!("Failed to read {context} response: {e}"))?
+    {
+        if body_over_cap(body.len() as u64, chunk.len() as u64, cap) {
+            return Err(format!(
+                "{context} response exceeds the {cap}-byte limit"
+            ));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpdateInfo {
     pub latest_tag: String,
@@ -52,12 +91,9 @@ pub async fn check_latest_release(
     if !resp.status().is_success() {
         return Err(format!("GitHub returned HTTP {}", resp.status()));
     }
-    let body = resp
-        .text()
-        .await
-        .map_err(|e| format!("Failed to read release response: {e}"))?;
+    let body = read_body_capped(resp, MAX_FEED_JSON_BYTES, "release").await?;
     let release: GitHubRelease =
-        serde_json::from_str(&body).map_err(|e| format!("Invalid release metadata: {e}"))?;
+        serde_json::from_slice(&body).map_err(|e| format!("Invalid release metadata: {e}"))?;
 
     let is_newer = is_newer_version(current_version, &release.tag_name);
     Ok(UpdateInfo {
@@ -79,5 +115,12 @@ mod tests {
         assert!(!is_newer_version("0.2.0", "v0.2.0"));
         assert!(!is_newer_version("0.2.0", "v0.1.9"));
         assert!(!is_newer_version("0.2.0", "invalid"));
+    }
+
+    #[test]
+    fn response_size_caps_reject_at_the_boundary_and_beyond() {
+        assert!(!body_over_cap(0, MAX_FEED_JSON_BYTES, MAX_FEED_JSON_BYTES));
+        assert!(body_over_cap(1, MAX_FEED_JSON_BYTES, MAX_FEED_JSON_BYTES));
+        assert!(body_over_cap(u64::MAX, 1, MAX_FEED_JSON_BYTES));
     }
 }

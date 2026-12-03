@@ -218,6 +218,40 @@ pub fn host_manifest_path() -> PathBuf {
     app_data_dir().join("leanget-host.json")
 }
 
+/// Normalizes a Windows path for comparison: forward slashes, no trailing separator, no `\\?\`
+/// verbatim prefix (verbatim UNC maps back to `\\server\share`), lower case (Windows paths are
+/// case-insensitive).
+fn normalize_host_path(path: &Path) -> String {
+    let mut text = path.to_string_lossy().replace('\\', "/");
+    while text.ends_with('/') && text.len() > 1 {
+        text.pop();
+    }
+    let lower = text.to_ascii_lowercase();
+    if let Some(rest) = lower.strip_prefix("//?/unc/") {
+        format!("//{rest}")
+    } else {
+        lower
+            .strip_prefix("//?/")
+            .map(str::to_string)
+            .unwrap_or(lower)
+    }
+}
+
+/// True when the manifest exists and its `"path"` points at the executable this build expects.
+/// A manifest left over from a moved/old install must not count as registered.
+fn manifest_targets_host(manifest_path: &Path, host_exe_path: &Path) -> bool {
+    let Ok(bytes) = std::fs::read(manifest_path) else {
+        return false;
+    };
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return false;
+    };
+    let Some(path) = value.get("path").and_then(|value| value.as_str()) else {
+        return false;
+    };
+    normalize_host_path(Path::new(path)) == normalize_host_path(host_exe_path)
+}
+
 /// Builds the host manifest. `extension_id` is the user's configured ID: it must be valid, and it
 /// is allowed next to the pinned and store IDs (`allowed_extension_ids`).
 pub fn build_manifest_json(extension_id: &str, host_exe_path: &Path) -> Result<Vec<u8>, RegError> {
@@ -415,7 +449,7 @@ pub fn registration_status(host_exe_path: &Path) -> RegistrationStatus {
     let manifest_path = host_manifest_path();
     let expected = manifest_path.to_string_lossy();
     RegistrationStatus {
-        manifest_exists: manifest_path.exists(),
+        manifest_exists: manifest_targets_host(&manifest_path, host_exe_path),
         host_exe_exists: host_exe_path.exists(),
         chrome_registered: matches!(
             read_hkcu_default_sz(BROWSER_KEY_PATHS[0]),
@@ -954,5 +988,69 @@ mod tests {
             format_autostart_command(exe, true),
             r#""C:\Apps\LeanGet\leanget.exe" --tray"#
         );
+    }
+
+    #[test]
+    fn a_manifest_pointing_at_an_old_executable_is_not_registered() {
+        let dir = std::env::temp_dir().join(format!(
+            "leanget_host_manifest_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let manifest = dir.join("leanget-host.json");
+        let current = dir.join("leanget-host.exe");
+        let stale = dir.join("old").join("leanget-host.exe");
+        std::fs::write(
+            &manifest,
+            serde_json::to_vec(&serde_json::json!({ "path": stale.to_string_lossy() }))
+                .expect("json"),
+        )
+        .expect("manifest");
+
+        assert!(!manifest_targets_host(&manifest, &current));
+        assert!(manifest_targets_host(&manifest, &stale));
+        if cfg!(windows) {
+            // Windows comparison is case-insensitive and tolerates a verbatim prefix.
+            let odd = format!("\\\\?\\{}", current.to_string_lossy().to_uppercase());
+            std::fs::write(
+                &manifest,
+                serde_json::to_vec(&serde_json::json!({ "path": odd })).expect("json"),
+            )
+            .expect("manifest");
+            assert!(manifest_targets_host(&manifest, &current));
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_verbatim_unc_manifest_matches_the_expanded_unc_host_path() {
+        let dir = std::env::temp_dir().join(format!(
+            "leanget_host_unc_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let manifest = dir.join("leanget-host.json");
+        let manifest_path = r"\\server\share\apps\leanget-host.exe";
+        let verbatim_host = Path::new(r"\\?\UNC\server\share\apps\leanget-host.exe");
+        let stale_host = Path::new(r"\\?\UNC\server\share\old\leanget-host.exe");
+        std::fs::write(
+            &manifest,
+            serde_json::to_vec(&serde_json::json!({ "path": manifest_path })).expect("json"),
+        )
+        .expect("manifest");
+
+        assert!(manifest_targets_host(&manifest, verbatim_host));
+        assert!(!manifest_targets_host(&manifest, stale_host));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

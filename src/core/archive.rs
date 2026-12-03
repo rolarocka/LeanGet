@@ -277,7 +277,9 @@ pub(in crate::core) fn extract_archive_with_limits(
         let _ = fs::remove_dir_all(&staging);
         return Err(err);
     }
-    if let Err(err) = fs::rename(&staging, &dest_root) {
+    // WHY: Defender or the indexer can briefly hold freshly extracted files, so publish with the
+    // same transient-lock retry used for every other network-derived rename.
+    if let Err(err) = crate::io::atomic_fs::rename_with_retry(&staging, &dest_root) {
         let _ = fs::remove_dir_all(&staging);
         return Err(err.to_string());
     }

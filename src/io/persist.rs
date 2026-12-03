@@ -57,32 +57,52 @@ impl ConfigPersister {
 impl Drop for ConfigPersister {
     fn drop(&mut self) {
         let (tx, rx) = mpsc::channel();
-        if self.tx.send(Command::Shutdown(tx)).is_ok() {
-            let _ = rx.recv_timeout(FLUSH_TIMEOUT);
-        }
-        if let Ok(mut join) = self.join.lock()
-            && let Some(handle) = join.take()
-        {
-            let _ = handle.join();
+        let acknowledged = self.tx.send(Command::Shutdown(tx)).is_ok()
+            && rx.recv_timeout(FLUSH_TIMEOUT).is_ok();
+        let handle = self
+            .join
+            .lock()
+            .ok()
+            .and_then(|mut join| join.take());
+        if let Some(handle) = handle {
+            // WHY: A wedged fsync must not hang process exit for longer than FLUSH_TIMEOUT.
+            if acknowledged || handle.is_finished() {
+                let _ = handle.join();
+            } else {
+                crate::io::diag::note(
+                    "config writer did not acknowledge shutdown; detaching its thread",
+                );
+            }
         }
     }
 }
 
 fn run_worker(config: Arc<Mutex<Config>>, path: PathBuf, rx: Receiver<Command>) {
+    run_worker_with(rx, move || persist_latest(&config, &path));
+}
+
+fn run_worker_with(rx: Receiver<Command>, mut persist: impl FnMut() -> Result<(), String>) {
+    let mut dirty = false;
     loop {
         match rx.recv() {
             Ok(Command::Dirty) => {
+                dirty = true;
                 let mut deadline = Instant::now() + DEBOUNCE;
                 let mut shutdown = None;
+                let mut flush = None;
                 loop {
                     let now = Instant::now();
                     if now >= deadline {
                         break;
                     }
                     match rx.recv_timeout(deadline - now) {
-                        Ok(Command::Dirty) => deadline = Instant::now() + DEBOUNCE,
+                        Ok(Command::Dirty) => {
+                            dirty = true;
+                            deadline = Instant::now() + DEBOUNCE;
+                        }
                         Ok(Command::Flush(ack)) => {
-                            let _ = ack.send(persist_latest(&config, &path));
+                            flush = Some(ack);
+                            break;
                         }
                         Ok(Command::Shutdown(ack)) => {
                             shutdown = Some(ack);
@@ -92,17 +112,34 @@ fn run_worker(config: Arc<Mutex<Config>>, path: PathBuf, rx: Receiver<Command>) 
                         Err(RecvTimeoutError::Disconnected) => return,
                     }
                 }
-                let result = persist_latest(&config, &path);
-                if let Some(ack) = shutdown {
+                if let Some(ack) = flush {
+                    // WHY: The debounce write is superseded by this immediate write; clearing
+                    // `dirty` prevents the timer path from writing the same snapshot twice.
+                    let result = persist();
+                    dirty = false;
                     let _ = ack.send(result);
+                    continue;
+                }
+                if dirty {
+                    let result = persist();
+                    dirty = false;
+                    if let Some(ack) = shutdown {
+                        let _ = ack.send(result);
+                        return;
+                    }
+                } else if let Some(ack) = shutdown {
+                    let _ = ack.send(Ok(()));
                     return;
                 }
             }
             Ok(Command::Flush(ack)) => {
-                let _ = ack.send(persist_latest(&config, &path));
+                let result = persist();
+                dirty = false;
+                let _ = ack.send(result);
             }
             Ok(Command::Shutdown(ack)) => {
-                let _ = ack.send(persist_latest(&config, &path));
+                let result = if dirty { persist() } else { Ok(()) };
+                let _ = ack.send(result);
                 return;
             }
             Err(_) => return,
@@ -147,6 +184,7 @@ pub fn last_config_error() -> Option<String> {
 mod tests {
     use super::*;
     use std::fs;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn temp_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -192,5 +230,55 @@ mod tests {
         writer.mark_dirty();
         assert!(writer.flush().is_err());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn start_counting_worker() -> (
+        Sender<Command>,
+        Arc<AtomicUsize>,
+        JoinHandle<()>,
+    ) {
+        let (tx, rx) = mpsc::channel();
+        let writes = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&writes);
+        let handle = std::thread::spawn(move || {
+            run_worker_with(rx, move || {
+                counter.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            })
+        });
+        (tx, writes, handle)
+    }
+
+    #[test]
+    fn flush_during_debounce_writes_once_and_shutdown_after_flush_does_not_rewrite() {
+        let (tx, writes, handle) = start_counting_worker();
+
+        tx.send(Command::Dirty).expect("dirty");
+        let (ack_tx, ack_rx) = mpsc::channel();
+        tx.send(Command::Flush(ack_tx)).expect("flush");
+        assert!(ack_rx.recv_timeout(FLUSH_TIMEOUT).expect("ack").is_ok());
+        assert_eq!(writes.load(Ordering::SeqCst), 1, "Flush during debounce wrote twice");
+
+        let (ack_tx, ack_rx) = mpsc::channel();
+        tx.send(Command::Shutdown(ack_tx)).expect("shutdown");
+        assert!(ack_rx.recv_timeout(FLUSH_TIMEOUT).expect("ack").is_ok());
+        handle.join().expect("worker exit");
+        assert_eq!(
+            writes.load(Ordering::SeqCst),
+            1,
+            "Shutdown after a clean Flush wrote again"
+        );
+    }
+
+    #[test]
+    fn shutdown_during_debounce_writes_the_dirty_snapshot_once() {
+        let (tx, writes, handle) = start_counting_worker();
+
+        tx.send(Command::Dirty).expect("dirty");
+        let (ack_tx, ack_rx) = mpsc::channel();
+        tx.send(Command::Shutdown(ack_tx)).expect("shutdown");
+        assert!(ack_rx.recv_timeout(FLUSH_TIMEOUT).expect("ack").is_ok());
+        handle.join().expect("worker exit");
+        assert_eq!(writes.load(Ordering::SeqCst), 1);
     }
 }

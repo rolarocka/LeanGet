@@ -1,4 +1,4 @@
-importScripts("batch.js", "sender.js", "protocol.js");
+importScripts("batch.js", "sender.js", "protocol.js", "eligibility.js");
 
 const NATIVE_HOST_NAME = "dev.rolarocka.leanget";
 const CONTEXT_MENU_ID = "leanget-download-link";
@@ -16,14 +16,8 @@ const DEFAULT_SETTINGS = {
 };
 
 let altBypassUntil = 0;
-
-function normalizeHost(rawUrl) {
-  try {
-    return new URL(rawUrl).hostname.replace(/^www\./i, "").toLowerCase();
-  } catch {
-    return "";
-  }
-}
+// Last loaded settings; `null` until the first async load completes (cold worker wake).
+let cachedSettings = null;
 
 async function getSettings() {
   const stored = await chrome.storage.local.get(DEFAULT_SETTINGS);
@@ -36,6 +30,40 @@ async function getSettings() {
     disabledSites,
   };
 }
+
+async function refreshCachedSettings() {
+  try {
+    cachedSettings = await getSettings();
+  } catch {
+    // Keep the previous cache (or null) so the next download retries the load.
+  }
+}
+
+void refreshCachedSettings();
+
+chrome.storage.onChanged.addListener((changes, area) => {
+  if (area !== "local") return;
+  if (!("enabled" in changes) && !("minSizeMB" in changes) && !("disabledSites" in changes)) {
+    return;
+  }
+  if (cachedSettings === null) {
+    void refreshCachedSettings();
+    return;
+  }
+  const next = { ...cachedSettings };
+  if ("enabled" in changes) next.enabled = Boolean(changes.enabled.newValue);
+  if ("minSizeMB" in changes) {
+    const value = Number(changes.minSizeMB.newValue);
+    next.minSizeMB = Number.isFinite(value) ? Math.max(0, value) : 1;
+  }
+  if ("disabledSites" in changes) {
+    const list = changes.disabledSites.newValue;
+    next.disabledSites = Array.isArray(list)
+      ? list.filter((s) => typeof s === "string" && s.length > 0)
+      : [];
+  }
+  cachedSettings = next;
+});
 
 function isHttpUrl(rawUrl) {
   if (!rawUrl || typeof rawUrl !== "string") return false;
@@ -169,6 +197,20 @@ chrome.downloads.onCreated.addListener(async (item) => {
     return;
   }
 
+  // Decide before pausing: pausing and resuming a download that LeanGet ignores can break
+  // non-resumable transfers (single-use tokens) even though Chrome never hands it to us.
+  const eligibleBeforePause = LeanGetEligibility.shouldIntercept({
+    settings: cachedSettings,
+    targetUrl,
+    referrer: item.referrer,
+    totalBytes: item.totalBytes,
+    now: Date.now(),
+    altBypassUntil,
+  });
+  if (!eligibleBeforePause) {
+    return;
+  }
+
   // Pause immediately so fast downloads do not finish in Chrome while we inspect settings/cookies/host.
   let pausedByUs = false;
   if (item.state === "in_progress") {
@@ -182,30 +224,17 @@ chrome.downloads.onCreated.addListener(async (item) => {
 
   let handedOff = false;
   try {
-    if (Date.now() < altBypassUntil) {
-      return;
-    }
-
-    const settings = await getSettings();
-    if (!settings.enabled) {
-      return;
-    }
-
-    // A disabled site must block the handoff whether the download's referrer or its target URL
-    // names it (direct links have no usable referrer, redirects can change the final host).
-    const referrerHost = normalizeHost(item.referrer);
-    const targetHost = normalizeHost(targetUrl);
-    if (
-      (referrerHost && settings.disabledSites.includes(referrerHost)) ||
-      (targetHost && settings.disabledSites.includes(targetHost))
-    ) {
-      return;
-    }
-
-    // Unknown size (totalBytes <= 0, e.g. chunked responses) is deliberately intercepted: the size
-    // threshold can only exclude downloads that are known to be small.
-    const minBytes = settings.minSizeMB * 1024 * 1024;
-    if (item.totalBytes > 0 && item.totalBytes < minBytes) {
+    const settings = cachedSettings || (await getSettings());
+    cachedSettings = settings;
+    const eligible = LeanGetEligibility.shouldIntercept({
+      settings,
+      targetUrl,
+      referrer: item.referrer,
+      totalBytes: item.totalBytes,
+      now: Date.now(),
+      altBypassUntil,
+    });
+    if (!eligible) {
       return;
     }
 

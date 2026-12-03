@@ -32,6 +32,7 @@ const FEED_BASE: &str = "https://github.com/rolarocka/LeanGet/releases/latest/do
 const FEED_TIMEOUT: Duration = Duration::from_secs(15);
 /// Whole-file budget for a package download (a full package is about 3 MB).
 const PACKAGE_TIMEOUT: Duration = Duration::from_secs(600);
+const MAX_PACKAGE_BYTES: u64 = 128 * 1024 * 1024;
 
 /// Set once an updater was told to apply a package when LeanGet exits, so a later
 /// [`apply_pending_on_exit`] does not start a second one.
@@ -70,7 +71,15 @@ impl UpdateSource for ReqwestSource {
                     resp.status()
                 )));
             }
-            resp.text().await.map_err(network_error)
+            let bytes = crate::core::update::read_body_capped(
+                resp,
+                crate::core::update::MAX_FEED_JSON_BYTES,
+                "update feed",
+            )
+            .await
+            .map_err(velopack::Error::Other)?;
+            String::from_utf8(bytes)
+                .map_err(|err| velopack::Error::Other(format!("update feed is not UTF-8: {err}")))
         })?;
         Ok(serde_json::from_str(&body)?)
     }
@@ -87,7 +96,6 @@ impl UpdateSource for ReqwestSource {
             .get(url)
             .header(USER_AGENT, Self::user_agent())
             .timeout(PACKAGE_TIMEOUT);
-        let mut file = std::fs::File::create(local_file)?;
         self.runtime.block_on(async move {
             let resp = request.send().await.map_err(network_error)?;
             if !resp.status().is_success() {
@@ -96,26 +104,47 @@ impl UpdateSource for ReqwestSource {
                     resp.status()
                 )));
             }
+            if let Some(declared) = resp.content_length()
+                && declared > MAX_PACKAGE_BYTES
+            {
+                return Err(velopack::Error::Other(format!(
+                    "update package is too large ({declared} bytes; limit {MAX_PACKAGE_BYTES})"
+                )));
+            }
             let total = resp.content_length().filter(|&len| len > 0);
-            let mut done: u64 = 0;
-            let mut last_percent: i16 = -1;
-            let mut body = resp.bytes_stream();
-            while let Some(chunk) = body.next().await {
-                let chunk = chunk.map_err(network_error)?;
-                // WHY blocking write here: this future runs on the caller's background thread via
-                // `block_on`, not on a runtime worker, so it cannot stall downloads.
-                file.write_all(&chunk)?;
-                done = done.saturating_add(chunk.len() as u64);
-                if let (Some(total), Some(sender)) = (total, progress_sender.as_ref()) {
-                    let percent = progress_percent(done, total);
-                    if percent != last_percent {
-                        last_percent = percent;
-                        let _ = sender.send(percent);
+            let mut file = std::fs::File::create(local_file)?;
+            let write_result: Result<(), velopack::Error> = async {
+                let mut done: u64 = 0;
+                let mut last_percent: i16 = -1;
+                let mut body = resp.bytes_stream();
+                while let Some(chunk) = body.next().await {
+                    let chunk = chunk.map_err(network_error)?;
+                    done = done.saturating_add(chunk.len() as u64);
+                    if done > MAX_PACKAGE_BYTES {
+                        return Err(velopack::Error::Other(format!(
+                            "update package exceeds the {MAX_PACKAGE_BYTES}-byte limit"
+                        )));
+                    }
+                    // WHY blocking write here: this future runs on the caller's background thread
+                    // via `block_on`, not on a runtime worker, so it cannot stall downloads.
+                    file.write_all(&chunk)?;
+                    if let (Some(total), Some(sender)) = (total, progress_sender.as_ref()) {
+                        let percent = progress_percent(done, total);
+                        if percent != last_percent {
+                            last_percent = percent;
+                            let _ = sender.send(percent);
+                        }
                     }
                 }
+                file.flush()?;
+                Ok(())
             }
-            file.flush()?;
-            Ok(())
+            .await;
+            if write_result.is_err() {
+                drop(file);
+                let _ = std::fs::remove_file(local_file);
+            }
+            write_result
         })
     }
 }
@@ -264,6 +293,21 @@ mod tests {
         assert_eq!(progress_percent(300, 200), 100);
         assert_eq!(progress_percent(5, 0), 0);
         assert_eq!(progress_percent(u64::MAX, u64::MAX), 100);
+    }
+
+    #[test]
+    fn package_download_cap_rejects_oversized_streams() {
+        assert_eq!(MAX_PACKAGE_BYTES, 128 * 1024 * 1024);
+        assert!(!crate::core::update::body_over_cap(
+            MAX_PACKAGE_BYTES,
+            0,
+            MAX_PACKAGE_BYTES
+        ));
+        assert!(crate::core::update::body_over_cap(
+            MAX_PACKAGE_BYTES - 1,
+            2,
+            MAX_PACKAGE_BYTES
+        ));
     }
 
     #[test]
