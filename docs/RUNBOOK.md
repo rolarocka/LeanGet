@@ -695,6 +695,6 @@ Open:
   `extension/manifest.json` with `"version": "0.1.5"`, and the Setup copy in
   `C:\Users\Admin\Downloads\LeanGet.App-0.1.5-win-Setup.exe` has the same hash.
 - **Final commit:** `f91793c` release prep, `2e5de52` gate record, plus the version-drift fix
-  (extension `manifest.json` and `packaging/leanget.iss` back on 0.1.5) in `__FINAL_COMMIT__`
+  (extension `manifest.json` and `packaging/leanget.iss` back on 0.1.5) in `7ed1cc3`
   (pushed to `main`). Not tagged or published; live UI/update
   verification beyond the smoke run is still open.
