@@ -692,5 +692,5 @@ Open:
 - **SHA-256:** Setup `24f7fe0d3b989dc878be27691c79e8bd0e0c799e6fa5c40ccf73a038d131cb96`;
   portable ZIP `7dcbd91493de88e6c102d913d8c2495a18c3cb802f1ecad755a5322fbceff7f6`. The Setup copy in
   `C:\Users\Admin\Downloads\LeanGet.App-0.1.5-win-Setup.exe` has the same hash.
-- **Final commit:** `__FINAL_COMMIT__` (pushed to `main`). Not tagged or published; live UI/update
+- **Final commit:** `f91793c` (pushed to `main`). Not tagged or published; live UI/update
   verification beyond the smoke run is still open.
