@@ -689,8 +689,12 @@ Open:
 - **Assets (all present and non-empty in `%TEMP%\leanget-release-assets\assets`):**
   `LeanGet.App-win-Setup.exe`, `LeanGet.App-0.1.5-full.nupkg`, `releases.win.json`,
   `assets.win.json`, `RELEASES`, `SHA256SUMS.txt`, `LeanGet-v0.1.5-win64-portable.zip`.
-- **SHA-256:** Setup `24f7fe0d3b989dc878be27691c79e8bd0e0c799e6fa5c40ccf73a038d131cb96`;
-  portable ZIP `7dcbd91493de88e6c102d913d8c2495a18c3cb802f1ecad755a5322fbceff7f6`. The Setup copy in
+- **SHA-256 (rebuilt 2026-12-03 after the extension/installer version drift fix):** Setup
+  `7beb27dcac897faed718fc9ef431a6c8b1506cd8a42d637d684c94888ee01216`; portable ZIP
+  `e9f4b21bda833b4bf10ce09b096e56ba2db2152f0acfdb5589275c92da642a0e`. The portable ZIP ships
+  `extension/manifest.json` with `"version": "0.1.5"`, and the Setup copy in
   `C:\Users\Admin\Downloads\LeanGet.App-0.1.5-win-Setup.exe` has the same hash.
-- **Final commit:** `f91793c` (pushed to `main`). Not tagged or published; live UI/update
+- **Final commit:** `f91793c` release prep, `2e5de52` gate record, plus the version-drift fix
+  (extension `manifest.json` and `packaging/leanget.iss` back on 0.1.5) in `__FINAL_COMMIT__`
+  (pushed to `main`). Not tagged or published; live UI/update
   verification beyond the smoke run is still open.
