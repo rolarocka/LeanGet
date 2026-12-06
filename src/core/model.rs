@@ -67,6 +67,44 @@ pub struct PartMeta {
     pub segments: Vec<SegmentState>,
 }
 
+impl PartMeta {
+    /// True when the recorded segments tile `0..total_bytes` without gaps or overlaps and no
+    /// segment claims more downloaded bytes than its length. A hand-edited or poisoned `.meta`
+    /// must not turn the zero-filled gaps that `set_len(total)` creates into a published file.
+    pub fn segments_form_partition(&self) -> bool {
+        if !self.supports_ranges {
+            return self.segments.is_empty();
+        }
+        let Some(total) = self.total_bytes else {
+            return false;
+        };
+        if total == 0 {
+            return self.segments.is_empty();
+        }
+        if self.segments.is_empty() {
+            return false;
+        }
+        let mut spans: Vec<(u64, u64)> = self
+            .segments
+            .iter()
+            .map(|segment| (segment.start, segment.end))
+            .collect();
+        spans.sort_unstable();
+        let mut next_start = 0u64;
+        for &(start, end) in &spans {
+            if end < start || start != next_start {
+                return false;
+            }
+            next_start = end.saturating_add(1);
+        }
+        next_start == total
+            && self
+                .segments
+                .iter()
+                .all(|segment| segment.downloaded <= segment.total_len())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DownloadItem {
     pub id: DownloadId,
@@ -207,6 +245,42 @@ mod tests {
             expected_sha256: None,
             sha256_verified: None,
         }
+    }
+
+    fn seg(index: u8, start: u64, end: u64, downloaded: u64) -> SegmentState {
+        SegmentState {
+            index,
+            start,
+            end,
+            downloaded,
+        }
+    }
+
+    fn meta_with(segments: Vec<SegmentState>, total: Option<u64>) -> PartMeta {
+        PartMeta {
+            url: "https://example.com/a.bin".to_string(),
+            etag: None,
+            last_modified: None,
+            total_bytes: total,
+            supports_ranges: true,
+            segments,
+        }
+    }
+
+    #[test]
+    fn part_meta_partition_must_tile_total_without_gaps() {
+        let valid = meta_with(vec![seg(0, 0, 49, 10), seg(1, 50, 99, 0)], Some(100));
+        assert!(valid.segments_form_partition());
+        // Gap, overlap, wrong total and over-claimed bytes all break the partition.
+        assert!(!meta_with(vec![seg(0, 0, 49, 0), seg(1, 60, 99, 0)], Some(100))
+            .segments_form_partition());
+        assert!(!meta_with(vec![seg(0, 0, 60, 0), seg(1, 50, 99, 0)], Some(100))
+            .segments_form_partition());
+        assert!(!meta_with(vec![seg(0, 0, 49, 0), seg(1, 50, 99, 0)], Some(90))
+            .segments_form_partition());
+        assert!(!meta_with(vec![seg(0, 0, 99, 101)], Some(100)).segments_form_partition());
+        assert!(!meta_with(vec![], Some(100)).segments_form_partition());
+        assert!(!meta_with(vec![seg(0, 0, 99, 0)], None).segments_form_partition());
     }
 
     // E12: session cookies are credentials and must never be written to state.toml.

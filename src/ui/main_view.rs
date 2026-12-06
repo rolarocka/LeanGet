@@ -159,6 +159,24 @@ fn delete_click_action(is_completed: bool, shift: bool, armed: Option<bool>) -> 
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClearClick {
+    /// First click only arms ("Confirm clear"); nothing is cleared yet.
+    Arm,
+    /// Second click executes the clear.
+    Clear,
+}
+
+/// "Clear completed" needs an explicit second click, like row delete, so a stray click or
+/// keyboard activation cannot wipe the completed list in one step (files are untouched).
+fn clear_click_action(armed: bool) -> ClearClick {
+    if armed {
+        ClearClick::Clear
+    } else {
+        ClearClick::Arm
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ToggleAction {
     Pause,
     Resume,
@@ -288,6 +306,10 @@ pub struct MainView {
     /// Row whose delete button is armed ("Confirm delete") and the arming generation.
     armed_delete: Option<(DownloadId, bool)>,
     armed_epoch: u64,
+    /// "Clear completed" is armed by its first click and only clears on the second, like
+    /// row delete; `clear_epoch` invalidates the disarm timer of an earlier arming.
+    armed_clear_completed: bool,
+    clear_epoch: u64,
     /// Bumped on every window resize; only the last resize of a drag is persisted.
     size_save_epoch: u64,
     duplicate_prompt: Option<(DownloadItem, String)>,
@@ -619,6 +641,8 @@ impl MainView {
             speed_input_error: None,
             armed_delete: None,
             armed_epoch: 0,
+            armed_clear_completed: false,
+            clear_epoch: 0,
             size_save_epoch: 0,
             duplicate_prompt: None,
             seen_completed,
@@ -777,6 +801,32 @@ impl MainView {
         }
     }
 
+    fn on_clear_completed_click(&mut self, cx: &mut Context<Self>) {
+        match clear_click_action(self.armed_clear_completed) {
+            ClearClick::Arm => {
+                self.clear_epoch = self.clear_epoch.wrapping_add(1);
+                let epoch = self.clear_epoch;
+                self.armed_clear_completed = true;
+                cx.notify();
+                cx.spawn(async move |weak_self, cx| {
+                    cx.background_executor().timer(DELETE_ARM_TIMEOUT).await;
+                    let _ = weak_self.update(cx, |this, cx| {
+                        if this.clear_epoch == epoch && this.armed_clear_completed {
+                            this.armed_clear_completed = false;
+                            cx.notify();
+                        }
+                    });
+                })
+                .detach();
+            }
+            ClearClick::Clear => {
+                self.armed_clear_completed = false;
+                self.shared.engine.clear_completed();
+                cx.notify();
+            }
+        }
+    }
+
     fn control_handle(
         &mut self,
         id: impl Into<SharedString>,
@@ -806,6 +856,11 @@ impl MainView {
             .is_some_and(|(id, _)| !live.contains(&id))
         {
             self.armed_delete = None;
+        }
+        // With nothing completed left, a leftover armed state must not greet the next
+        // completed row as already confirmed.
+        if !self.snapshot.has_completed {
+            self.armed_clear_completed = false;
         }
     }
 
@@ -1919,6 +1974,11 @@ impl Render for MainView {
 
         let focus_active = self.snapshot.speed_limit_bps == FOCUS_MODE_BPS;
         let has_completed = self.snapshot.has_completed;
+        let clear_completed_label = if self.armed_clear_completed {
+            "Confirm clear"
+        } else {
+            "Clear completed"
+        };
         let speed_label = if self.snapshot.speed_limit_bps == 0 {
             "Unlimited".to_string()
         } else if focus_active {
@@ -2116,7 +2176,7 @@ impl Render for MainView {
                                                         row_button(
                                                             theme,
                                                             "clear-completed",
-                                                            "Clear completed",
+                                                            clear_completed_label,
                                                         )
                                                         .bg(theme.surface)
                                                         .border_color(if clear_handle.is_focused(window) {
@@ -2127,14 +2187,14 @@ impl Render for MainView {
                                                         .track_focus(&clear_handle)
                                                         .tab_stop(true)
                                                         .on_key_down(cx.listener(
-                                                            |this, ev: &gpui::KeyDownEvent, _, _| {
+                                                            |this, ev: &gpui::KeyDownEvent, _, cx| {
                                                                 if is_activation_key(ev) {
-                                                                    this.shared.engine.clear_completed();
+                                                                    this.on_clear_completed_click(cx);
                                                                 }
                                                             },
                                                         ))
-                                                        .on_click(cx.listener(|this, _, _, _| {
-                                                            this.shared.engine.clear_completed();
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.on_clear_completed_click(cx);
                                                         })),
                                                     )
                                                 }),
@@ -3407,6 +3467,13 @@ mod tests {
             delete_click_action(false, true, Some(false)),
             DeleteClick::Remove { delete_disk: false }
         );
+    }
+
+    #[test]
+    fn clear_completed_requires_armed_confirmation() {
+        // First click only arms; the second click clears.
+        assert_eq!(clear_click_action(false), ClearClick::Arm);
+        assert_eq!(clear_click_action(true), ClearClick::Clear);
     }
 
     #[test]

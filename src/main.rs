@@ -23,7 +23,7 @@ use leanget::io::diag;
 use leanget::io::ipc::{
     HandlerSlot, IpcCommand, IpcError, IpcResponse, IpcServer, discard_stale_discovery_file,
     generate_pipe_name, published_pipe_name, send_ipc_command, try_claim_pipe_name,
-    unpublish_pipe_name,
+    unpublish_pipe_name, valid_claim_is_stale,
 };
 use leanget::io::persist::ConfigPersister;
 use leanget::io::win32_shell;
@@ -106,8 +106,10 @@ enum ForwardOutcome {
 /// Forwards a command to the owner published in the per-user discovery file. `Stale` means the
 /// name exists but no pipe is listening behind it (for example after a crash).
 fn forward_to_running(pipe_name: &str, cmd: &IpcCommand, deadline: Instant) -> ForwardOutcome {
-    // The owner publishes the discovery file immediately before binding its pipe. 400 ms covers
-    // that window without stalling every start after a crash by the old 3 s grace.
+    // The owner publishes the discovery file immediately before binding its pipe. 400 ms is the
+    // fast path for that window; a still-young claim is waited out up to the deadline instead
+    // of being unpublished (see the stale check below), so a crash leftover older than ~2 s
+    // still clears quickly.
     let stale_after = Instant::now() + Duration::from_millis(400);
     loop {
         match send_ipc_command(pipe_name, cmd) {
@@ -123,12 +125,26 @@ fn forward_to_running(pipe_name: &str, cmd: &IpcCommand, deadline: Instant) -> F
                 return ForwardOutcome::Rejected(msg);
             }
             Err(IpcError::Io(err)) if matches!(err.raw_os_error(), Some(2) | Some(3)) => {
-                // The discovery file can exist a moment before the pipe is bound.
+                // The discovery file can exist a moment before the pipe is bound. 400 ms is
+                // only the fast path: a winner still starting (slow claim-to-bind under load)
+                // must not be unpublished, or two primaries result. Declare the claim stale
+                // only once it is clearly old and unchanged; until the deadline, keep waiting
+                // for the pipe to appear and then fail closed instead of taking over.
                 if Instant::now() < stale_after {
                     std::thread::sleep(Duration::from_millis(100));
                     continue;
                 }
-                return ForwardOutcome::Stale;
+                if valid_claim_is_stale(pipe_name) {
+                    return ForwardOutcome::Stale;
+                }
+                if Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(100));
+                    continue;
+                }
+                return ForwardOutcome::Rejected(
+                    "the running instance is still starting (its pipe is not bound yet)"
+                        .to_string(),
+                );
             }
             Err(err) => {
                 if Instant::now() < deadline {

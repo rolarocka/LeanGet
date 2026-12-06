@@ -19,6 +19,7 @@ use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MB_SYSTEMMODA
 use windows::core::HSTRING;
 
 use crate::config::app_data_dir;
+use crate::core::log_redact::redact_log_text;
 
 /// Rotate once the log passes this size so a long-running session cannot grow it without bound.
 const MAX_LOG_BYTES: u64 = 256 * 1024;
@@ -88,7 +89,7 @@ fn append_line(path: &Path, message: &str) -> std::io::Result<()> {
     }
     rotate_if_needed(path)?;
     let mut file = OpenOptions::new().create(true).append(true).open(path)?;
-    writeln!(file, "{} {}", timestamp(), message)
+    writeln!(file, "{} {}", timestamp(), redact_log_text(message))
 }
 
 /// Moves `leanget.log` to `leanget.log.old` once it reaches [`MAX_LOG_BYTES`].
@@ -167,6 +168,18 @@ mod tests {
         assert_eq!(text.lines().count(), 2, "one line per call: {text}");
         assert!(text.contains("first") && text.contains("second"));
         assert!(text.starts_with("20"), "timestamp prefix expected: {text}");
+        cleanup(&path);
+    }
+
+    #[test]
+    fn append_line_redacts_secrets_and_keeps_one_line() {
+        let path = temp_log("redact");
+        append_line(&path, "GET https://h/f.zip?token=SECRET-A&auth_token=SECRET-B\nforged line").expect("append");
+        let text = fs::read_to_string(&path).expect("read log");
+        assert_eq!(text.lines().count(), 1, "one line per call: {text}");
+        assert!(!text.contains("SECRET"), "secret leaked: {text}");
+        assert!(text.contains("token=***"), "{text}");
+        assert!(text.contains("auth_token=***"), "{text}");
         cleanup(&path);
     }
 

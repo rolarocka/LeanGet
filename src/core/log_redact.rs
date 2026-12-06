@@ -1,19 +1,22 @@
 /// Masks sensitive query parameter values (signed URLs, SAS tokens, auth keys), URL userinfo, and
 /// control characters before text is written to stderr or logs.
 pub fn redact_log_text(input: &str) -> String {
-    const SENSITIVE_PARAMS: [&str; 24] = [
+    // Normalized parameter names: lowercase, with '-' and '_' removed, so access_token,
+    // access-token and AccessToken spellings all match one entry. The extra names beyond the
+    // original list (authtoken, apikey, sessionid, jwt) cover common CDN signed-URL variants.
+    const SENSITIVE_PARAMS: [&str; 28] = [
         "token",
-        "access_token",
-        "refresh_token",
-        "id_token",
+        "accesstoken",
+        "refreshtoken",
+        "idtoken",
         "sig",
         "signature",
-        "x-amz-signature",
-        "x-amz-credential",
-        "x-amz-security-token",
-        "x-goog-signature",
-        "x-goog-credential",
-        "client_secret",
+        "xamzsignature",
+        "xamzcredential",
+        "xamzsecuritytoken",
+        "xgoogsignature",
+        "xgoogcredential",
+        "clientsecret",
         "password",
         "code",
         "sv",
@@ -26,7 +29,18 @@ pub fn redact_log_text(input: &str) -> String {
         "hdnea",
         "session",
         "ticket",
+        "authtoken",
+        "apikey",
+        "sessionid",
+        "jwt",
     ];
+
+    fn normalized_param_name(name: &str) -> String {
+        name.chars()
+            .filter(|c| *c != '-' && *c != '_')
+            .map(|c| c.to_ascii_lowercase())
+            .collect()
+    }
 
     // CR/LF/NUL and other control characters could forge extra log lines, and URL userinfo
     // (`https://user:pass@host/`) is a credential leak, so clean both before token masking.
@@ -36,35 +50,27 @@ pub fn redact_log_text(input: &str) -> String {
     let mut out = String::with_capacity(cleaned.len());
     let mut rest = cleaned.as_str();
     while !rest.is_empty() {
-        let mut matched_prefix: Option<&str> = None;
-        for param in SENSITIVE_PARAMS {
-            for sep in ['?', '&', '#'] {
-                let needle_len = 1 + param.len() + 1;
-                if rest.len() >= needle_len {
-                    let bytes = rest.as_bytes();
-                    if bytes[0] == sep as u8
-                        && bytes[1 + param.len()] == b'='
-                        && rest[1..1 + param.len()].eq_ignore_ascii_case(param)
-                    {
-                        matched_prefix = Some(&rest[..needle_len]);
-                        break;
-                    }
-                }
+        // A parameter starts after '?'/'&'/'#'; its name runs until '=' or another delimiter.
+        let bytes = rest.as_bytes();
+        if matches!(bytes[0], b'?' | b'&' | b'#') {
+            let name_len = rest[1..]
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+                .unwrap_or(rest.len() - 1);
+            let name_end = 1 + name_len;
+            if name_len > 0
+                && name_end < rest.len()
+                && bytes[name_end] == b'='
+                && SENSITIVE_PARAMS.contains(&normalized_param_name(&rest[1..name_end]).as_str())
+            {
+                out.push_str(&rest[..=name_end]);
+                out.push_str("***");
+                rest = &rest[name_end + 1..];
+                let end = rest
+                    .find(['&', '#', ' ', '\t', '\r', '\n', '"', '\'', ')'])
+                    .unwrap_or(rest.len());
+                rest = &rest[end..];
+                continue;
             }
-            if matched_prefix.is_some() {
-                break;
-            }
-        }
-
-        if let Some(prefix) = matched_prefix {
-            out.push_str(prefix);
-            out.push_str("***");
-            rest = &rest[prefix.len()..];
-            let end = rest
-                .find(['&', '#', ' ', '\t', '\r', '\n', '"', '\'', ')'])
-                .unwrap_or(rest.len());
-            rest = &rest[end..];
-            continue;
         }
 
         if let Some(ch) = rest.chars().next() {
@@ -122,6 +128,22 @@ mod tests {
         assert!(redacted.contains("foo=bar"));
         assert!(redacted.contains("X-Amz-Signature=***"));
         assert!(redacted.contains("token=***"));
+    }
+
+    #[test]
+    fn masks_token_name_variants_with_dash_underscore_and_case() {
+        let raw = "https://cdn.example.com/f.zip?auth_token=SECRET-A&api_key=SECRET-B&session_id=SECRET-C&jwt=SECRET-D&access-token=SECRET-E&ApiKey=SECRET-F&sessionid=SECRET-G&x=keepme";
+        let redacted = redact_log_text(raw);
+        for secret in ["SECRET-A", "SECRET-B", "SECRET-C", "SECRET-D", "SECRET-E", "SECRET-F", "SECRET-G"] {
+            assert!(!redacted.contains(secret), "{redacted}");
+        }
+        assert!(redacted.contains("auth_token=***"), "{redacted}");
+        assert!(redacted.contains("api_key=***"), "{redacted}");
+        assert!(redacted.contains("session_id=***"), "{redacted}");
+        assert!(redacted.contains("jwt=***"), "{redacted}");
+        assert!(redacted.contains("access-token=***"), "{redacted}");
+        assert!(redacted.contains("ApiKey=***"), "{redacted}");
+        assert!(redacted.contains("x=keepme"), "{redacted}");
     }
 
     #[test]

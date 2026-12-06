@@ -17,7 +17,8 @@ use crate::core::filename::{
 };
 use crate::core::hash::extract_sha256_from_text;
 use crate::core::http::{
-    ProbeResult, build_http_client, build_redirectless_http_client, referer_for_request, same_origin,
+    ProbeResult, build_http_client, build_redirectless_http_client, header_value_is_valid,
+    referer_for_request, same_origin,
 };
 use crate::core::model::{
     AddDownloadRequest, DownloadId, DownloadItem, DownloadStatus, EngineSnapshot,
@@ -205,7 +206,9 @@ pub struct DownloadEngine {
     pub(in crate::core) client: RwLock<Client>,
     /// Same transport/proxy settings, but without automatic redirects, for transfers that
     /// rebuild each hop to strip the referrer on an origin change.
-    pub(in crate::core) transfer_client: RwLock<Client>,
+    /// Shared so ranged workers can re-read the current client before every attempt: a proxy
+    /// change in Settings then applies to segments that have not started yet (LG-015).
+    pub(in crate::core) transfer_client: Arc<RwLock<Client>>,
     /// Set when `proxy_url` could not be parsed. The app stays open, but every download is
     /// blocked instead of silently falling back to a direct connection.
     pub(in crate::core) proxy_error: RwLock<Option<String>>,
@@ -354,7 +357,7 @@ impl DownloadEngine {
         Ok(Arc::new(Self {
             runtime,
             client: RwLock::new(client),
-            transfer_client: RwLock::new(transfer_client),
+            transfer_client: Arc::new(RwLock::new(transfer_client)),
             proxy_error: RwLock::new(proxy_error),
             read_idle_timeout,
             header_timeout,
@@ -821,7 +824,9 @@ impl DownloadEngine {
         let part_path = part_path_for(&target_path);
         let meta_path = meta_path_for(&target_path);
 
-        let cookies = req.cookies.filter(|s| !s.trim().is_empty());
+        let cookies = req
+            .cookies
+            .filter(|s| !s.trim().is_empty() && header_value_is_valid(s));
         let had_cookies = cookies.is_some();
         let expected_sha256 = req
             .expected_sha256
@@ -843,8 +848,12 @@ impl DownloadEngine {
             supports_ranges: false,
             etag: None,
             last_modified: None,
-            referrer: req.referrer.filter(|s| !s.trim().is_empty()),
-            user_agent: req.user_agent.filter(|s| !s.trim().is_empty()),
+            referrer: req
+                .referrer
+                .filter(|s| !s.trim().is_empty() && header_value_is_valid(s)),
+            user_agent: req
+                .user_agent
+                .filter(|s| !s.trim().is_empty() && header_value_is_valid(s)),
             cookies,
             had_cookies,
             created_at_unix: unix_now(),
@@ -868,7 +877,7 @@ impl DownloadEngine {
         if let Ok(mut guard) = self.state.lock() {
             if let Some(ctrl) = guard.active.get_mut(&id) {
                 ctrl.resume_after_stop = false;
-                let _ = ctrl.cancel_tx.send(StopReason::Pause);
+                let _ = ctrl.cancel_tx.send_replace(StopReason::Pause);
             } else if let Some(item) = Arc::make_mut(&mut guard.items)
                 .iter_mut()
                 .find(|i| i.id == id)
@@ -1034,7 +1043,7 @@ impl DownloadEngine {
             if origin_changed {
                 item.cookies = None;
             }
-            if let Some(c) = new_cookies.filter(|s| !s.trim().is_empty()) {
+            if let Some(c) = new_cookies.filter(|s| !s.trim().is_empty() && header_value_is_valid(s)) {
                 item.cookies = Some(c);
             }
             // Not startable until the resume metadata carries the new URL as well; a task
@@ -1146,7 +1155,7 @@ impl DownloadEngine {
         if let Ok(mut guard) = self.state.lock() {
             for ctrl in guard.active.values_mut() {
                 ctrl.resume_after_stop = false;
-                let _ = ctrl.cancel_tx.send(StopReason::Pause);
+                let _ = ctrl.cancel_tx.send_replace(StopReason::Pause);
             }
             for item in Arc::make_mut(&mut guard.items).iter_mut() {
                 if matches!(item.status, DownloadStatus::Queued) {
@@ -1214,7 +1223,7 @@ impl DownloadEngine {
             let was_active = if let Some(ctrl) = guard.active.get_mut(&id) {
                 ctrl.resume_after_stop = false;
                 ctrl.delete_target_on_remove = delete_completed_file;
-                let _ = ctrl.cancel_tx.send(StopReason::CancelRemove);
+                let _ = ctrl.cancel_tx.send_replace(StopReason::CancelRemove);
                 true
             } else {
                 false
@@ -1800,6 +1809,50 @@ mod tests {
                 .and_then(|v| v.to_str().ok()),
             Some("https://example.com")
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn invalid_header_values_are_dropped_at_ingestion() {
+        let dir = fresh_dir("bad_headers");
+        let engine = engine_for(&dir, |_| {});
+        let id = engine
+            .add_download(AddDownloadRequest {
+                url: "https://example.com/a.zip".to_string(),
+                referrer: Some("https://example.com/p\r\nInjected: yes".to_string()),
+                user_agent: Some("Bad\r\nInjected: yes".to_string()),
+                cookies: Some("sid=1\r\nInjected: yes".to_string()),
+                ..Default::default()
+            })
+            .expect("add must not fail or panic on invalid header values");
+        let item = engine
+            .snapshot()
+            .items
+            .iter()
+            .find(|item| item.id == id)
+            .expect("item")
+            .clone();
+        assert!(item.user_agent.is_none(), "{:?}", item.user_agent);
+        assert!(item.cookies.is_none());
+        assert!(item.referrer.is_none(), "{:?}", item.referrer);
+
+        let valid_id = engine
+            .add_download(AddDownloadRequest {
+                url: "https://example.com/b.zip".to_string(),
+                user_agent: Some("LeanGet-Test/1".to_string()),
+                cookies: Some("sid=1".to_string()),
+                ..Default::default()
+            })
+            .expect("valid add");
+        let valid = engine
+            .snapshot()
+            .items
+            .iter()
+            .find(|i| i.id == valid_id)
+            .expect("valid item")
+            .clone();
+        assert_eq!(valid.user_agent.as_deref(), Some("LeanGet-Test/1"));
+        assert_eq!(valid.cookies.as_deref(), Some("sid=1"));
         let _ = fs::remove_dir_all(&dir);
     }
 

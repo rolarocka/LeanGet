@@ -88,19 +88,19 @@ fn parse_content_disposition(header: &str) -> Option<String> {
         let val_trimmed = val.trim();
 
         if key_lower == "filename*" {
-            // RFC 5987: charset'lang'percent-encoded-value
+            // RFC 5987: charset'lang'percent-encoded-value. The charset selects the decoding;
+            // an unsupported charset leaves filename_star unset so plain filename wins.
             let unquoted = val_trimmed.trim_matches('"');
-            let encoded = if let Some((_, rest)) = unquoted.split_once('\'') {
-                if let Some((_, value_part)) = rest.split_once('\'') {
-                    value_part
-                } else {
-                    rest
-                }
-            } else {
-                unquoted
+            let (charset, encoded) = match unquoted.split_once('\'') {
+                Some((charset, rest)) => match rest.split_once('\'') {
+                    Some((_, value_part)) => (charset, value_part),
+                    None => (charset, rest),
+                },
+                None => ("", unquoted),
             };
-            let decoded = percent_decode_utf8(encoded);
-            if !decoded.trim().is_empty() {
+            if let Some(decoded) = decode_filename_star(charset, encoded)
+                && !decoded.trim().is_empty()
+            {
                 filename_star = Some(decoded);
             }
         } else if key_lower == "filename" {
@@ -174,6 +174,10 @@ fn strip_matching_quotes(s: &str) -> &str {
 }
 
 fn percent_decode_utf8(input: &str) -> String {
+    String::from_utf8_lossy(&percent_decode_bytes(input)).into_owned()
+}
+
+fn percent_decode_bytes(input: &str) -> Vec<u8> {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -189,7 +193,64 @@ fn percent_decode_utf8(input: &str) -> String {
         out.push(bytes[i]);
         i += 1;
     }
-    String::from_utf8_lossy(&out).into_owned()
+    out
+}
+
+/// Decodes an RFC 5987 `filename*` value under its declared charset. UTF-8 is the fallback for an
+/// empty charset; ISO-8859-1 and Windows-1252 map bytes directly (the latter with its printable
+/// 0x80-0x9F punctuation block). Any other charset returns `None` so the plain `filename` wins.
+fn decode_filename_star(charset: &str, encoded: &str) -> Option<String> {
+    let bytes = percent_decode_bytes(encoded);
+    if charset.is_empty()
+        || charset.eq_ignore_ascii_case("utf-8")
+        || charset.eq_ignore_ascii_case("utf8")
+    {
+        Some(String::from_utf8_lossy(&bytes).into_owned())
+    } else if charset.eq_ignore_ascii_case("iso-8859-1")
+        || charset.eq_ignore_ascii_case("iso8859-1")
+        || charset.eq_ignore_ascii_case("latin1")
+    {
+        Some(bytes.iter().map(|b| *b as char).collect())
+    } else if charset.eq_ignore_ascii_case("windows-1252")
+        || charset.eq_ignore_ascii_case("cp1252")
+    {
+        Some(bytes.iter().map(|b| windows1252_char(*b)).collect())
+    } else {
+        None
+    }
+}
+
+fn windows1252_char(b: u8) -> char {
+    match b {
+        0x80 => '\u{20AC}',
+        0x82 => '\u{201A}',
+        0x83 => '\u{0192}',
+        0x84 => '\u{201E}',
+        0x85 => '\u{2026}',
+        0x86 => '\u{2020}',
+        0x87 => '\u{2021}',
+        0x88 => '\u{02C6}',
+        0x89 => '\u{2030}',
+        0x8A => '\u{0160}',
+        0x8B => '\u{2039}',
+        0x8C => '\u{0152}',
+        0x8E => '\u{017D}',
+        0x91 => '\u{2018}',
+        0x92 => '\u{2019}',
+        0x93 => '\u{201C}',
+        0x94 => '\u{201D}',
+        0x95 => '\u{2022}',
+        0x96 => '\u{2013}',
+        0x97 => '\u{2014}',
+        0x98 => '\u{02DC}',
+        0x99 => '\u{2122}',
+        0x9A => '\u{0161}',
+        0x9B => '\u{203A}',
+        0x9C => '\u{0153}',
+        0x9E => '\u{017E}',
+        0x9F => '\u{0178}',
+        _ => b as char,
+    }
 }
 
 fn hex_val(b: u8) -> Option<u8> {
@@ -415,6 +476,25 @@ mod tests {
         assert_eq!(
             resolve_filename(Some(cd), "https://example.com/a/b", None),
             "Über Datei v1.zip"
+        );
+    }
+
+    #[test]
+    fn rfc5987_charsets_iso8859_windows1252_and_unknown_fallback() {
+        let latin = r#"attachment; filename="fallback.bin"; filename*=ISO-8859-1''%E9t%E9.zip"#;
+        assert_eq!(
+            resolve_filename(Some(latin), "https://example.com/a/b", None),
+            "\u{e9}t\u{e9}.zip"
+        );
+        let win = r#"attachment; filename*=windows-1252''%93Report%94.zip"#;
+        assert_eq!(
+            resolve_filename(Some(win), "https://example.com/a/b", None),
+            "\u{201c}Report\u{201d}.zip"
+        );
+        let unknown = r#"attachment; filename="plain.zip"; filename*=KOI8-R''%E9.zip"#;
+        assert_eq!(
+            resolve_filename(Some(unknown), "https://example.com/a/b", None),
+            "plain.zip"
         );
     }
 

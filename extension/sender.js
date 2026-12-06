@@ -15,8 +15,15 @@
     );
   }
 
-  root.LeanGetSender = { isExtensionPage };
+  // Our own extension in any context (including our content scripts, which carry a tab).
+  // Used for messages that a content script legitimately sends (Alt+Click bypass) where the
+  // stricter popup-only check above must not apply; another extension is still refused.
+  function isOwnExtensionSender(sender, runtimeId) {
+    return !!sender && sender.id === runtimeId;
+  }
+
+  root.LeanGetSender = { isExtensionPage, isOwnExtensionSender };
   if (typeof module !== "undefined" && module.exports) {
-    module.exports = { isExtensionPage };
+    module.exports = { isExtensionPage, isOwnExtensionSender };
   }
 })(typeof globalThis !== "undefined" ? globalThis : this);

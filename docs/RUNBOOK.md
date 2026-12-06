@@ -98,6 +98,7 @@ cargo test
 node extension\batch.test.js
 node extension\sender.test.js
 node extension\protocol.test.js
+node extension\eligibility.test.js
 git grep -nI -E '[[:blank:]]+$'              # must return no matches
 cargo build --release
 # Smoke-test a portable copy, never the exe in target\ (trap 9).

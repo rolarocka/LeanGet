@@ -240,7 +240,8 @@ impl DownloadEngine {
 
         let mut meta = match existing_meta {
             Some(m)
-                if validators_match(&m, &probe)
+                if can_resume_meta(&m, &probe)
+                    && m.segments_form_partition()
                     && Self::validate_relink_probe(&probe, m.total_bytes).is_ok() =>
             {
                 m

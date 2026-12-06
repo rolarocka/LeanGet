@@ -93,7 +93,7 @@ impl ZipPreview {
     }
 
     fn cancel(&self) {
-        let _ = self.cancel_tx.send(());
+        self.cancel_tx.send_replace(());
     }
 }
 

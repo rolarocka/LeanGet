@@ -55,6 +55,7 @@ cargo test
 node extension\batch.test.js
 node extension\sender.test.js
 node extension\protocol.test.js
+node extension\eligibility.test.js
 git grep -nI -E '[[:blank:]]+$'
 cargo build --release
 $smoke = "$env:TEMP\leanget-smoke"; New-Item -ItemType Directory -Force $smoke | Out-Null

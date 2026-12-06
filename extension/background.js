@@ -111,7 +111,14 @@ async function gatherCookies(url, storeContext = {}) {
     if (!Array.isArray(cookies) || cookies.length === 0) {
       return null;
     }
-    return cookies.map((c) => `${c.name}=${c.value}`).join("; ");
+    // Chromium never sends Secure cookies over plaintext http itself; forwarding them would
+    // downgrade them, so drop them for http URLs.
+    const isPlainHttp = typeof url === "string" && url.startsWith("http://");
+    const sendable = isPlainHttp ? cookies.filter((c) => !c.secure) : cookies;
+    if (sendable.length === 0) {
+      return null;
+    }
+    return sendable.map((c) => `${c.name}=${c.value}`).join("; ");
   } catch {
     return null;
   }
@@ -295,6 +302,11 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message && message.type === "alt_bypass") {
+    // Only our own content script may open the bypass window; a page-dispatched synthetic
+    // click or another extension must not skip the interception pipeline.
+    if (!LeanGetSender.isOwnExtensionSender(sender, chrome.runtime.id)) {
+      return false;
+    }
     altBypassUntil = Date.now() + 3000;
     return false;
   }

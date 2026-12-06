@@ -253,6 +253,34 @@ pub fn discard_stale_discovery_file() -> bool {
     discard_stale_discovery_file_at(&pipe_name_file(), STALE_DISCOVERY_AGE)
 }
 
+/// True only when the discovery file still names `pipe_name`, that claim is at least
+/// `STALE_DISCOVERY_AGE` old, and a re-read shows the content unchanged. A winner publishes
+/// its claim immediately before binding its pipe, so a young claim may simply be a primary
+/// that is still starting; unpublishing it would let a second primary in (LG-001).
+pub fn valid_claim_is_stale(pipe_name: &str) -> bool {
+    valid_claim_is_stale_at(
+        &pipe_name_file(),
+        pipe_name,
+        std::time::SystemTime::now(),
+    )
+}
+
+fn valid_claim_is_stale_at(path: &Path, pipe_name: &str, now: std::time::SystemTime) -> bool {
+    let Ok(first) = fs::read_to_string(path) else {
+        return false;
+    };
+    if first.trim() != pipe_name {
+        return false;
+    }
+    let old_enough = fs::metadata(path)
+        .and_then(|meta| meta.modified())
+        .ok()
+        .and_then(|modified| now.duration_since(modified).ok())
+        .is_some_and(|age| age >= STALE_DISCOVERY_AGE);
+    old_enough
+        && fs::read_to_string(path).is_ok_and(|second| second.trim() == pipe_name && second == first)
+}
+
 fn discard_stale_discovery_file_at(path: &Path, min_age: Duration) -> bool {
     let Ok(raw) = fs::read_to_string(path) else {
         return false;
@@ -1047,6 +1075,47 @@ mod tests {
 
     fn ok_handler(_cmd: IpcCommand) -> IpcResponse {
         IpcResponse::ok()
+    }
+
+    #[test]
+    fn valid_claim_is_stale_only_when_old_and_unchanged() {
+        let path = std::env::temp_dir().join(format!(
+            "leanget-ipc-valid-claim-{}",
+            std::process::id()
+        ));
+        let name = format!("{PIPE_NAME_PREFIX}0123abcd");
+        fs::write(&path, &name).expect("write claim");
+        let modified = fs::metadata(&path)
+            .expect("metadata")
+            .modified()
+            .expect("mtime");
+
+        // A fresh claim may be a winner still binding its pipe: never stale.
+        assert!(!valid_claim_is_stale_at(&path, &name, modified));
+        assert!(!valid_claim_is_stale_at(
+            &path,
+            &name,
+            modified + Duration::from_secs(1)
+        ));
+        // Clearly old and unchanged: stale.
+        assert!(valid_claim_is_stale_at(
+            &path,
+            &name,
+            modified + Duration::from_secs(3)
+        ));
+        // A different name, or changed content, is never stale for this caller.
+        assert!(!valid_claim_is_stale_at(
+            &path,
+            "\\\\.\\pipe\\LeanGet.IPC.other",
+            modified + Duration::from_secs(30)
+        ));
+        fs::write(&path, "garbage").expect("rewrite claim");
+        assert!(!valid_claim_is_stale_at(
+            &path,
+            &name,
+            modified + Duration::from_secs(30)
+        ));
+        let _ = fs::remove_file(&path);
     }
 
     #[test]

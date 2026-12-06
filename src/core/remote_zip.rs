@@ -167,13 +167,17 @@ pub fn parse_central_dir_bounds(
     tail: &[u8],
     tail_offset: u64,
 ) -> Result<(u64, u64), RemoteZipError> {
-    let eocd_pos = tail
-        .windows(4)
-        .rposition(|w| w == b"PK\x05\x06")
+    // The real EOCD ends exactly at the end of the tail, comment included. A signature inside
+    // the ZIP comment (or file data) does not satisfy that, so scan candidates from the end and
+    // keep the first whose declared comment length lands exactly on the tail end.
+    let eocd_pos = (0..=tail.len().saturating_sub(22))
+        .rev()
+        .find(|&pos| {
+            tail[pos..pos + 4] == [0x50, 0x4B, 0x05, 0x06]
+                && read_u16_le(tail, pos + 20)
+                    .is_some_and(|comment_len| pos + 22 + usize::from(comment_len) == tail.len())
+        })
         .ok_or(RemoteZipError::EocdNotFound)?;
-    if eocd_pos + 22 > tail.len() {
-        return Err(RemoteZipError::EocdNotFound);
-    }
 
     let cd_size_32 = read_u32_le(tail, eocd_pos + 12).ok_or(RemoteZipError::EocdNotFound)?;
     let cd_offset_32 = read_u32_le(tail, eocd_pos + 16).ok_or(RemoteZipError::EocdNotFound)?;
@@ -356,14 +360,22 @@ fn resolve_zip64_fields(
     Ok((uncompressed, compressed, local_offset))
 }
 
-fn parse_content_range_bounds(header: &str) -> Option<(u64, u64, u64)> {
-    let rest = header.trim().strip_prefix("bytes ")?;
+fn parse_content_range_bounds(header: &str) -> Option<(u64, u64, Option<u64>)> {
+    let trimmed = header.trim();
+    let unit = trimmed.get(..5)?;
+    if !unit.eq_ignore_ascii_case("bytes") {
+        return None;
+    }
+    let rest = trimmed[5..].trim_start();
     let (span, total_str) = rest.split_once('/')?;
     let (start_str, end_str) = span.split_once('-')?;
-    let start = start_str.parse::<u64>().ok()?;
-    let end = end_str.parse::<u64>().ok()?;
-    let total = total_str.parse::<u64>().ok()?;
-    if start <= end && end < total {
+    let start = start_str.trim().parse::<u64>().ok()?;
+    let end = end_str.trim().parse::<u64>().ok()?;
+    let total = match total_str.trim() {
+        "*" => None,
+        value => Some(value.parse::<u64>().ok()?),
+    };
+    if start <= end && total.is_none_or(|t| end < t) {
         Some((start, end, total))
     } else {
         None
@@ -532,7 +544,7 @@ fn response_validator(response: &Response) -> Option<String> {
     )
 }
 
-fn content_range_of(response: &Response) -> Result<(u64, u64, u64), RemoteZipError> {
+fn content_range_of(response: &Response) -> Result<(u64, u64, Option<u64>), RemoteZipError> {
     response
         .headers()
         .get(CONTENT_RANGE)
@@ -571,14 +583,18 @@ async fn fetch_tail(
             let (_, _, total) = content_range_of(&probe)?;
             drop(probe);
 
-            // `parse_content_range_bounds` guarantees `total > 0`.
+            // Without a numeric total the explicit window cannot be named; the suffix form
+            // above already failed, so there is no usable fallback for this server.
+            let Some(total) = total else {
+                return Err(RemoteZipError::InvalidContentRange);
+            };
             let offset = total.saturating_sub(TAIL_FETCH_BYTES);
             let end = total.saturating_sub(1);
             let tail = request(format!("bytes={offset}-{end}"), validator.clone()).await?;
             ensure_same_archive(&tail, validator.as_deref())?;
             let (got_offset, got_end, got_total) = content_range_of(&tail)?;
             // Azure Blob ignores a stale `If-Range`, so the size is checked as well.
-            if got_total != total {
+            if got_total.is_some_and(|t| t != total) {
                 return Err(RemoteZipError::ArchiveChanged);
             }
             if (got_offset, got_end) != (offset, end) {
@@ -1413,6 +1429,32 @@ mod tests {
     }
 
     #[test]
+    fn eocd_with_signature_inside_comment_is_found_at_exact_end() {
+        let mut tail = vec![0u8; 22];
+        tail[0..4].copy_from_slice(b"PK\x05\x06");
+        tail[12..16].copy_from_slice(&5u32.to_le_bytes());
+        tail[16..20].copy_from_slice(&3u32.to_le_bytes());
+        let comment = b"note PK\x05\x06 inside comment";
+        tail[20..22].copy_from_slice(&(comment.len() as u16).to_le_bytes());
+        tail.extend_from_slice(comment);
+        assert_eq!(parse_central_dir_bounds(&tail, 0).unwrap(), (3, 5));
+    }
+
+    #[test]
+    fn content_range_bounds_accept_case_insensitive_unit_and_star_total() {
+        assert_eq!(
+            parse_content_range_bounds("Bytes 10-19/*"),
+            Some((10, 19, None))
+        );
+        assert_eq!(
+            parse_content_range_bounds("bytes 10-19/100"),
+            Some((10, 19, Some(100)))
+        );
+        assert_eq!(parse_content_range_bounds("bytes 10-9/100"), None);
+        assert_eq!(parse_content_range_bounds("items 10-19/100"), None);
+    }
+
+    #[test]
     fn rejects_missing_eocd() {
         let err = parse_central_dir_bounds(b"not a zip file", 0).unwrap_err();
         assert!(matches!(err, RemoteZipError::EocdNotFound));
@@ -1534,7 +1576,7 @@ mod tests {
     #[tokio::test]
     async fn cancellation_wins_over_a_pending_request() {
         let (cancel_tx, cancel) = watch::channel(());
-        cancel_tx.send(()).expect("cancel");
+        cancel_tx.send_replace(());
         let err = with_cancel(&cancel, std::future::pending::<Result<(), RemoteZipError>>())
             .await
             .unwrap_err();

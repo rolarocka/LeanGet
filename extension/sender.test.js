@@ -2,7 +2,7 @@
 
 // Node test for the background message-sender check. Run: node extension/sender.test.js
 const assert = require("node:assert");
-const { isExtensionPage } = require("./sender.js");
+const { isExtensionPage, isOwnExtensionSender } = require("./sender.js");
 
 const id = "dkkgnfiiopeaacamdenhhjpgglpgohfc";
 const base = `chrome-extension://${id}/`;
@@ -19,5 +19,19 @@ assert.strictEqual(
 assert.strictEqual(isExtensionPage({ id: "other", url: `${base}popup.html` }, id, base), false);
 assert.strictEqual(isExtensionPage(undefined, id, base), false);
 assert.strictEqual(isExtensionPage({ id, url: "https://evil.example/" }, id, base), false);
+
+// Own-extension sender (content script: has a tab and a page URL): accepted for the messages
+// a content script legitimately sends, unlike the popup-only check above. Other extensions
+// and missing senders are refused.
+assert.strictEqual(
+  isOwnExtensionSender({ id, tab: { id: 7 }, url: "https://example.com/" }, id),
+  true
+);
+assert.strictEqual(
+  isOwnExtensionSender({ id: "other", tab: { id: 7 }, url: "https://example.com/" }, id),
+  false
+);
+assert.strictEqual(isOwnExtensionSender(undefined, id), false);
+assert.strictEqual(isOwnExtensionSender({ tab: { id: 7 } }, id), false);
 
 console.log("sender.test.js: ok");

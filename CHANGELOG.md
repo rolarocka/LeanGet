@@ -4,6 +4,16 @@ All notable changes to **LeanGet** are documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+- **Single-instance startup (`src/main.rs`, `src/io/ipc.rs`):** a second launch no longer mistakes a still-starting primary for a crashed one. A published pipe claim is only unpublished once it is several seconds old and unchanged; until then the new process waits for the pipe or fails closed, so two primaries can no longer share `state.toml`.
+- **Resume safety (`src/core/task.rs`, `src/core/http.rs`, `src/core/model.rs`):** an existing `.part`/`.meta` is only resumed when an actual `If-Range` validator can be sent — a Last-Modified-only match from the same second no longer risks splicing a replaced file into the old offsets — and only when the recorded segments still tile the file size without gaps, overlaps, or over-claimed bytes.
+- **Secret redaction (`src/core/log_redact.rs`, `src/io/diag.rs`):** signed-URL masking now also covers `auth_token`, `api_key`, `session_id`, and `jwt` parameters in their hyphen/underscore/case variants, and the diagnostic log redacts centrally so `leanget.log` stays one redacted line per entry.
+- **HTTP parsing edges (`src/core/remote_zip.rs`, `src/core/http.rs`, `src/core/filename.rs`):** Remote ZIP accepts case-insensitive `Content-Range` units and `*` totals, finds the End-of-Central-Directory by its exact end (a signature inside the ZIP comment no longer breaks inspection), honors the HTTP-date form of `Retry-After`, and decodes RFC 5987 `filename*` in its declared ISO-8859-1/Windows-1252 charset instead of always lossy UTF-8.
+- **Live settings (`src/core/ranged.rs`, `src/core/engine.rs`):** changing the proxy now also governs segments of already-running ranged downloads that have not started yet, and invalid header values (CRLF/control characters in user-agent, referrer, or cookies) are dropped at ingestion instead of reaching the HTTP client builder. Pause/cancel/restart signals use `send_replace` throughout, as `AGENTS.md` mandates.
+- **Browser extension (`extension/background.js`, `extension/content.js`, `extension/sender.js`):** `Secure` cookies are no longer forwarded over plaintext `http://`, a page script's synthetic Alt+Click no longer opens the browser bypass (only a trusted click from our own content script does), and `collect_links` only answers our own extension.
+- **Clear completed (`src/ui/main_view.rs`):** clearing the completed list now takes an explicit second click ("Confirm clear", disarming after a timeout), matching row delete.
+- **Docs (`README.md`, `site/index.html`, `docs/RUNBOOK.md`):** the README smoke snippet now copies the exe into a portable folder before running it (the `target\` exe would rewrite the real profile), the README/install page say the releases are currently private, and the everyday checklists include `eligibility.test.js`.
+
 ## [0.1.7] - 2026-12-06
 
 ### Fixed

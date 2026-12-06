@@ -394,7 +394,7 @@ impl DownloadEngine {
 
         let mut join_set = JoinSet::new();
         for _ in 0..worker_count {
-            let client = self.transfer_http_client();
+            let transfer_client = Arc::clone(&self.transfer_client);
             let redirect_url = probe.final_url.clone();
             let original_url = item.url.clone();
             let user_agent = item.user_agent.clone();
@@ -449,8 +449,14 @@ impl DownloadEngine {
                             StopReason::Running => {}
                         }
 
+                        // Fetch per attempt, not per worker: a proxy switch mid-download must
+                        // govern the segments that have not started yet.
+                        let client = transfer_client
+                            .read()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .clone();
                         let mut req = client.get(active_url);
-                        if let Some(ref ua) = user_agent {
+                        if let Some(ref ua) = user_agent && header_value_is_valid(ua) {
                             req = req.header(USER_AGENT, ua);
                         }
                         // Cookies belong to the original download URL. Referrers are reduced to
@@ -459,11 +465,12 @@ impl DownloadEngine {
                         let send_referer = referrer
                             .as_deref()
                             .and_then(|value| referer_for_request(value, active_url));
-                        if let Some(ref referer) = send_referer {
+                        if let Some(ref referer) = send_referer && header_value_is_valid(referer) {
                             req = req.header(REFERER, referer);
                         }
                         if same_origin(&original_url, active_url)
                             && let Some(ref c) = cookies
+                            && header_value_is_valid(c)
                         {
                             req = req.header(COOKIE, c);
                         }
@@ -551,7 +558,7 @@ impl DownloadEngine {
                             let status = resp.status();
                             if status == StatusCode::OK {
                                 // Server ignored Range or If-Range failed: restart cleanly from byte 0.
-                                let _ = restart_signal.send(true);
+                                let _ = restart_signal.send_replace(true);
                                 return Err(AttemptFailure::Fatal(
                                     SegmentErr::RestartWithResponse(Box::new(resp)),
                                 ));
@@ -911,14 +918,14 @@ impl DownloadEngine {
                             if first_error.is_none() {
                                 if matches!(err, SegmentErr::Failed(_)) {
                                     // WHY: do not wait on stalled siblings once the download failed.
-                                    let _ = restart_tx.send(true);
+                                    let _ = restart_tx.send_replace(true);
                                 }
                                 first_error = Some(err);
                             }
                         }
                         Err(join_err) => {
                             if first_error.is_none() {
-                                let _ = restart_tx.send(true);
+                                let _ = restart_tx.send_replace(true);
                                 first_error = Some(SegmentErr::Failed(join_err.to_string()));
                             }
                         }

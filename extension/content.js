@@ -2,7 +2,8 @@
 document.addEventListener(
   "click",
   (event) => {
-    if (!event.altKey) return;
+    // A page script can dispatch synthetic clicks; only a real, trusted user click may bypass.
+    if (!event.isTrusted || !event.altKey) return;
     const link = event.target && event.target.closest ? event.target.closest("a[href], area[href]") : null;
     if (!link) return;
     try {
@@ -30,8 +31,13 @@ function isDownloadLink(el, ext) {
   return (el.hasAttribute && el.hasAttribute("download")) || DOWNLOAD_EXTS.has(ext);
 }
 
-chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (!message || message.type !== "collect_links") {
+    return false;
+  }
+  // Only our own extension (the popup, via tabs.sendMessage) may harvest page links; another
+  // extension messaging this content script gets no response.
+  if (!sender || sender.id !== chrome.runtime.id) {
     return false;
   }
   const seen = new Set();

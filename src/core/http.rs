@@ -297,6 +297,14 @@ pub(in crate::core) fn validators_match(meta: &PartMeta, probe: &ProbeResult) ->
     false
 }
 
+/// True when resuming from `meta` is safe against the probed representation: the validators
+/// match AND an actual `If-Range` validator can be sent. A Last-Modified-only match whose
+/// probe `Date` is not at least one second newer yields no strong validator; without
+/// `If-Range` the server could splice a same-size replacement into the old offsets.
+pub(in crate::core) fn can_resume_meta(meta: &PartMeta, probe: &ProbeResult) -> bool {
+    validators_match(meta, probe) && if_range_validator(meta, probe.date.as_deref()).is_some()
+}
+
 /// True when both URLs share scheme, host and effective port. Used to keep browser cookies
 /// scoped to the origin for which the extension collected them.
 pub(in crate::core) fn same_origin(a: &str, b: &str) -> bool {
@@ -304,6 +312,13 @@ pub(in crate::core) fn same_origin(a: &str, b: &str) -> bool {
         return false;
     };
     a.origin() == b.origin()
+}
+
+/// True when `value` can go into a request header line unchanged. CRLF or other control
+/// characters from a pipe client (or a hand-edited state file) must never reach reqwest's
+/// header builder, mirroring the validation the RemoteZIP path already does.
+pub(in crate::core) fn header_value_is_valid(value: &str) -> bool {
+    reqwest::header::HeaderValue::from_str(value).is_ok()
 }
 
 /// Keeps the full referrer for same-origin requests. For cross-origin redirects only the origin
@@ -390,8 +405,18 @@ pub(in crate::core) fn describe_status(
 
 pub(in crate::core) fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
     let raw = headers.get(RETRY_AFTER)?.to_str().ok()?.trim();
-    let secs = raw.parse::<u64>().ok()?;
-    Some(Duration::from_secs(secs.clamp(1, RETRY_AFTER_MAX_SECS)))
+    if let Ok(secs) = raw.parse::<u64>() {
+        return Some(Duration::from_secs(secs.clamp(1, RETRY_AFTER_MAX_SECS)));
+    }
+    // HTTP-date form (IMF-fixdate): honor the server-directed delay, clamped like the seconds form.
+    let target = parse_imf_date_unix(raw)?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    Some(Duration::from_secs(
+        (target - now).clamp(1, RETRY_AFTER_MAX_SECS as i64) as u64,
+    ))
 }
 
 /// Upper bound for a server-supplied `Retry-After` that we are willing to honor.
@@ -606,7 +631,7 @@ impl DownloadEngine {
         request_url: &str,
         full_referrer: bool,
     ) -> reqwest::RequestBuilder {
-        if let Some(ref ua) = item.user_agent {
+        if let Some(ref ua) = item.user_agent && header_value_is_valid(ua) {
             req = req.header(USER_AGENT, ua);
         }
         if let Some(referer) = item.referrer.as_deref().and_then(|value| {
@@ -615,13 +640,15 @@ impl DownloadEngine {
             } else {
                 origin_only_referer(value)
             }
-        }) {
+        }) && header_value_is_valid(&referer)
+        {
             req = req.header(REFERER, referer);
         }
         // The browser collected these cookies for the original download URL. A redirect to a
         // different origin must not receive them.
         if same_origin(&item.url, request_url)
             && let Some(ref cookies) = item.cookies
+            && header_value_is_valid(cookies)
         {
             req = req.header(COOKIE, cookies);
         }
@@ -675,6 +702,21 @@ mod tests {
     }
 
     #[test]
+    fn retry_after_parses_imf_fixdate_and_clamps() {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(
+            reqwest::header::RETRY_AFTER,
+            "Wed, 01 Jan 2098 00:00:00 GMT".parse().unwrap(),
+        );
+        assert_eq!(parse_retry_after(&headers), Some(Duration::from_secs(120)));
+        headers.insert(
+            reqwest::header::RETRY_AFTER,
+            "Thu, 01 Jan 1970 00:00:00 GMT".parse().unwrap(),
+        );
+        assert_eq!(parse_retry_after(&headers), Some(Duration::from_secs(1)));
+    }
+
+    #[test]
     fn cloudflare_statuses_carry_an_actionable_hint() {
         let mut challenged = reqwest::header::HeaderMap::new();
         challenged.insert("cf-mitigated", "challenge".parse().unwrap());
@@ -688,6 +730,15 @@ mod tests {
 
         let plain = describe_status(StatusCode::NOT_FOUND, &reqwest::header::HeaderMap::new());
         assert_eq!(plain, "HTTP 404 Not Found");
+    }
+
+    #[test]
+    fn header_value_validation_rejects_crlf_and_controls() {
+        assert!(header_value_is_valid("Mozilla/5.0 (Windows) LeanGet"));
+        assert!(header_value_is_valid("sid=abc; theme=dark"));
+        assert!(!header_value_is_valid("bad\r\nInjected: yes"));
+        assert!(!header_value_is_valid("bad\u{7f}value"));
+        assert!(!header_value_is_valid("bad\u{0}value"));
     }
 
     #[test]
@@ -756,6 +807,46 @@ mod tests {
                 ..probe
             },
         ));
+    }
+
+    #[test]
+    fn lm_only_resume_requires_a_usable_if_range_validator() {
+        let lm = "Wed, 01 Jan 2025 00:00:00 GMT";
+        let meta = PartMeta {
+            url: "https://example.com/file.bin".to_string(),
+            etag: None,
+            last_modified: Some(lm.to_string()),
+            total_bytes: Some(1024),
+            supports_ranges: true,
+            segments: Vec::new(),
+        };
+        let probe_with_date = |date: &str| ProbeResult {
+            final_url: "https://example.com/file.bin".to_string(),
+            total_bytes: Some(1024),
+            supports_ranges: true,
+            etag: None,
+            last_modified: Some(lm.to_string()),
+            date: Some(date.to_string()),
+            content_disposition: None,
+            content_type: None,
+        };
+
+        // Date == Last-Modified: no strong validator exists, so If-Range cannot be sent and a
+        // same-second replacement could be spliced into the old offsets. Resume is refused.
+        assert!(!can_resume_meta(&meta, &probe_with_date(lm)));
+        // Date at least one second newer: Last-Modified is a usable If-Range validator.
+        assert!(can_resume_meta(
+            &meta,
+            &probe_with_date("Wed, 01 Jan 2025 00:00:05 GMT")
+        ));
+        // A matching strong ETag authorizes resume regardless of the dates.
+        let etag_meta = PartMeta {
+            etag: Some("\"v1\"".to_string()),
+            ..meta.clone()
+        };
+        let mut etag_probe = probe_with_date(lm);
+        etag_probe.etag = Some("\"v1\"".to_string());
+        assert!(can_resume_meta(&etag_meta, &etag_probe));
     }
 
     // LG-01: a redirect to another origin must not receive the original origin's cookies or a

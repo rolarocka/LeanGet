@@ -100,6 +100,8 @@ A small Manifest V3 extension for Chrome, Brave and Edge hands downloads to Lean
 ### Install
 Everything is on the [Releases page](https://github.com/rolarocka/LeanGet/releases), with a `SHA256SUMS.txt` to verify each file.
 
+> **Note:** the repository and its releases are currently private, so these links may return a 404 for anonymous visitors. Building from source below works today; the published installer and ZIP follow once the repository goes public.
+
 - **Installer** (`LeanGet.App-win-Setup.exe`, recommended): installs per user without administrator rights, sets up the browser bridge for you, **updates itself** when you ask (delta packages when the release feed provides them) and removes the program and bridge registration on uninstall. Your settings and queue stay in `%APPDATA%\LeanGet\` unless you delete them.
 - **Portable ZIP** (`LeanGet-v<version>-win64-portable.zip`): unpack anywhere and run `leanget.exe`. Nothing is installed; **Check for updates** links to the newest release.
 
@@ -145,7 +147,9 @@ cargo clippy --all-targets -- -D warnings   # lint, zero warnings allowed
 cargo test                                  # unit and integration tests
 Get-ChildItem extension\*.test.js | % { node $_ }   # extension tests (no npm install needed)
 cargo build --release                       # leanget.exe + leanget-host.exe in target\release
-.\target\release\leanget.exe --smoke-exit-ms 1200   # smoke test; put portable.flag next to a copy to keep your profile untouched
+$smoke = "$env:TEMP\leanget-smoke"; New-Item -ItemType Directory -Force $smoke | Out-Null
+Copy-Item target\release\leanget.exe $smoke -Force; Set-Content "$smoke\portable.flag" 'portable=1'
+(Start-Process "$smoke\leanget.exe" -ArgumentList '--smoke-exit-ms','1200' -Wait -PassThru).ExitCode   # smoke test; 0 = ok. Never run the target\ exe directly: it would rewrite your real profile.
 ```
 
 No GitHub Actions? `pwsh -File packaging\release-local.ps1` builds a clean local release (see [docs/RUNBOOK.md](docs/RUNBOOK.md), which also documents the release process and project status).
