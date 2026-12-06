@@ -1,5 +1,5 @@
 #define MyAppName "LeanGet"
-#define MyAppVersion "0.1.6"
+#define MyAppVersion "0.1.7"
 #define MyAppPublisher "rolarocka"
 #define MyAppURL "https://github.com/rolarocka/LeanGet"
 #define MyAppExeName "leanget.exe"

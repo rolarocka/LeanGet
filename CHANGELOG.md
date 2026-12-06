@@ -2,7 +2,7 @@
 
 All notable changes to **LeanGet** are documented in this file.
 
-## [Unreleased]
+## [0.1.7] - 2026-12-06
 
 ### Fixed
 - **Mini-View (`src/ui/mini_view.rs`):**
