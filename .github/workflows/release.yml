@@ -10,6 +10,17 @@ permissions:
   contents: write
 
 jobs:
+  audit-dependencies:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      # RustSec advisory check for Cargo.lock (Wave 3). Fails the run on known-vulnerable
+      # dependencies; the advisory DB is fetched by the action.
+      - name: Audit Cargo.lock dependencies
+        uses: rustsec/audit-check@69366f33c96575abad1ee0dba8212993eecbe998 # v2.0.0
+
   build-windows:
     runs-on: windows-latest
     steps:
@@ -163,9 +174,25 @@ jobs:
             Where-Object { $previousFiles -notcontains $_.Name -or $feedFiles -contains $_.Name } |
             Copy-Item -Destination "release-assets\"
 
+          # LG-034: feed/files integrity must hold before checksums and upload.
+          & .\packaging\verify-release-feed.ps1 -AssetsDir release-assets
+
           Get-FileHash "release-assets\*" -Algorithm SHA256 | ForEach-Object {
             "$($_.Hash.ToLowerInvariant())  $(Split-Path $_.Path -Leaf)"
           } | Set-Content -Path "release-assets\SHA256SUMS.txt" -Encoding utf8
+
+      # LG-034: a workflow_dispatch run builds and verifies everything but publishes
+      # nothing (the Publish step below is tag-gated). Say so loudly in the log and the
+      # job summary instead of looking like a successful release verification.
+      - name: Note verification-only dispatch runs
+        if: github.event_name == 'workflow_dispatch'
+        shell: pwsh
+        run: |
+          $msg = 'workflow_dispatch run: packages built and verified, but NOTHING is published — the Publish step runs only on version tags (refs/tags/v*).'
+          Write-Host "::warning::$msg"
+          if ($env:GITHUB_STEP_SUMMARY) {
+            "## Verification-only run`n`n$msg" | Out-File $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          }
 
       - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')

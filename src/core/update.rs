@@ -4,6 +4,25 @@ use serde::Deserialize;
 
 const LATEST_RELEASE_API: &str = "https://api.github.com/repos/rolarocka/LeanGet/releases/latest";
 
+/// Canonical release page used whenever a feed-supplied URL fails the pin check (LG-039).
+const CANONICAL_RELEASES_URL: &str = "https://github.com/rolarocka/LeanGet/releases/latest";
+
+/// Pins a feed-supplied release URL to this project's own release pages (LG-039): only
+/// `https://github.com/rolarocka/LeanGet/releases/...` is offered for opening; anything else
+/// (foreign host, plain http, another repository) is replaced by the canonical latest page,
+/// so a forged feed cannot send the user to a phishing "release" page.
+fn pinned_release_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Ok(parsed) = url::Url::parse(trimmed)
+        && parsed.scheme() == "https"
+        && parsed.host_str() == Some("github.com")
+        && parsed.path().starts_with("/rolarocka/LeanGet/releases/")
+    {
+        return trimmed.to_string();
+    }
+    CANONICAL_RELEASES_URL.to_string()
+}
+
 /// Maximum accepted size for release/update JSON metadata (both feeds are a few KiB).
 pub(crate) const MAX_FEED_JSON_BYTES: u64 = 1024 * 1024;
 
@@ -112,7 +131,7 @@ pub async fn check_latest_release(
     let is_newer = is_newer_version(current_version, &release.tag_name);
     Ok(UpdateInfo {
         latest_tag: release.tag_name,
-        html_url: release.html_url,
+        html_url: pinned_release_url(&release.html_url),
         is_newer,
     })
 }
@@ -129,6 +148,35 @@ mod tests {
         assert!(!is_newer_version("0.2.0", "v0.2.0"));
         assert!(!is_newer_version("0.2.0", "v0.1.9"));
         assert!(!is_newer_version("0.2.0", "invalid"));
+    }
+
+    #[test]
+    fn release_urls_are_pinned_to_this_repository() {
+        // Genuine tag pages pass through unchanged (query/fragment included).
+        assert_eq!(
+            pinned_release_url("https://github.com/rolarocka/LeanGet/releases/tag/v0.2.0"),
+            "https://github.com/rolarocka/LeanGet/releases/tag/v0.2.0"
+        );
+        assert_eq!(
+            pinned_release_url("https://github.com/rolarocka/LeanGet/releases/tag/v0.2.0#assets"),
+            "https://github.com/rolarocka/LeanGet/releases/tag/v0.2.0#assets"
+        );
+        // Everything else falls back to the canonical page.
+        for foreign in [
+            "https://evil.example/rolarocka/LeanGet/releases/tag/v9.9.9",
+            "http://github.com/rolarocka/LeanGet/releases/tag/v0.2.0",
+            "https://github.com/someoneelse/LeanGet/releases/tag/v0.2.0",
+            "https://github.com/rolarocka/other/releases/tag/v0.2.0",
+            "https://github.com@evil.example/rolarocka/LeanGet/releases/tag/v0.2.0",
+            "not a url",
+            "",
+        ] {
+            assert_eq!(
+                pinned_release_url(foreign),
+                CANONICAL_RELEASES_URL,
+                "{foreign:?} must not be offered"
+            );
+        }
     }
 
     #[test]

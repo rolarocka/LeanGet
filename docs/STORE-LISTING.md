@@ -55,6 +55,8 @@ After both listings are live:
 
 The pinned ID stays allowed forever, so developers can keep loading `extension/` unpacked.
 
+**Manifest-key custody (LG-038):** the private key behind the `key` in `manifest.json` is a long-term credential. Losing it breaks the pinned ID (fallback: accept the store-assigned ID above); leaking it lets anyone ship extension updates under the trusted pinned ID, which `leanget-host.exe` will keep accepting. Record *where the key is kept* (for example the password-manager entry that holds it) in this section — never the key itself. Custody location: **not yet recorded (owner action)**; do not submit a store build that relies on the pinned ID until it is.
+
 ## 4. Listing texts
 
 **Name:** LeanGet

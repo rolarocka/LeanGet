@@ -59,5 +59,5 @@ cargo metadata --format-version 1 | ConvertFrom-Json | Select-Object -ExpandProp
 
 - **Browser Extension (`extension/`)**: Written with zero external JavaScript or CSS libraries; relies strictly on standard Chromium Manifest V3 WebExtension APIs.
 - **Velopack installer runtime**: `LeanGet.App-win-Setup.exe` and the installed `Update.exe` come from the Velopack project (`vpk` 1.2.161, `MIT`, <https://github.com/velopack/velopack>). They are only part of the installer package, not of the portable ZIP.
-- **Icons**: the UI icons in `resources/icons/*.svg` are simple hand-written SVG paths made for LeanGet.
+- **Icons**: the UI icons in `resources/icons/*.svg` are simple hand-written SVG paths made for LeanGet. The provenance of `resources/leanget.ico` (app/installer icon) and `extension/icons/icon-16.png`, `icon-48.png`, `icon-128.png` is **undocumented** in this repository (LG-035): author and creation date are not recorded, so they are treated as project artwork shipped with LeanGet under GPL-3.0-only — verify or redraw them before relying on them for an external store submission.
 - **Windows Runtime & SDK**: Dynamically links against standard Windows 11 system libraries (Win32 User/Shell/COM/Registry/Power/Shutdown/DWM, Direct3D 11 / DirectWrite) provided by Microsoft Windows.

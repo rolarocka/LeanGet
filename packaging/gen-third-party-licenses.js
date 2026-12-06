@@ -2,6 +2,10 @@
 // Usage (repo root, after `cargo fetch`):
 //   cargo metadata --format-version 1 --locked --filter-platform x86_64-pc-windows-msvc | node packaging/gen-third-party-licenses.js THIRD_PARTY_LICENSES.txt
 // Generates THIRD_PARTY_LICENSES.txt from the Windows build graph (normal + build deps).
+// Crates without a bundled license file are listed with their declared SPDX license and authors.
+// LG-037: a crate whose SPDX does not offer MIT never gets the MIT text printed as if it were
+// its license — those are warned about loudly on stderr, and with LEANGET_LICENSES_STRICT=1
+// the generator exits 1 so a release cannot silently ship a mislabeled license file.
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
@@ -45,6 +49,8 @@ const pkgs = [...seen].filter((id) => !ws.has(id)).map((id) => byId[id]).sort((a
 const re = /^(licen[sc]e|copying|notice|unlicense|copyright)([-_.].*)?$/i;
 const groups = new Map(); // hash -> {text, pkgs[]}
 const missing = [];
+const missingMit = [];
+const missingOther = [];
 for (const p of pkgs) {
   const dir = path.dirname(p.manifest_path);
   let found = 0;
@@ -68,7 +74,14 @@ for (const p of pkgs) {
     // WHY: MIT/BSD-style licenses require the copyright notice even when a crate ships no license
     // file, so keep the declared authors as the copyright holders next to the SPDX expression.
     const authors = (p.authors || []).map((a) => a.replace(/\s*<[^>]*>/g, '').trim()).filter(Boolean);
-    missing.push(`${p.name} ${p.version} (${p.license || 'unknown'})${authors.length ? ` - Copyright (c) ${authors.join(', ')}` : ''}`);
+    const entry = `${p.name} ${p.version} (${p.license || 'unknown'})${authors.length ? ` - Copyright (c) ${authors.join(', ')}` : ''}`;
+    missing.push(entry);
+    // MIT-0 is a different license (no attribution); only the plain MIT token counts.
+    if (/(^|[^A-Za-z0-9-])MIT([^A-Za-z0-9-]|$)/.test(p.license || '')) {
+      missingMit.push(entry);
+    } else {
+      missingOther.push(entry);
+    }
   }
 }
 let out = '';
@@ -88,10 +101,38 @@ if (missing.length) {
   out += '-'.repeat(78) + '\nCrates without a bundled license file (declared license and package authors)\n' + '-'.repeat(78) + '\n\n';
   out += missing.join('\n') + '\n\n';
   out += 'These crates are used under the license terms named above; the copyright holders are the\n';
-  out += 'authors declared in their package manifests. The full Apache-2.0 text appears above. For\n';
-  out += 'crates used under the MIT license, the license text is:\n\n';
-  out += MIT_TEXT + '\n';
+  out += 'authors declared in their package manifests.\n';
+  if (missingMit.length) {
+    const hasApacheText = [...groups.values()].some((g) => g.text.includes('Apache License'));
+    out += 'For crates used under the MIT license, the license text is:\n\n';
+    out += MIT_TEXT + '\n';
+    if (hasApacheText) {
+      out += '\nThe full Apache-2.0 text appears above for the dual-licensed crates.\n';
+    }
+  }
+  if (missingOther.length) {
+    out += '\nThe following crates declare a license that is NOT MIT and ship no license file, so no\n';
+    out += 'license text is reproduced for them above; obtain their full text from the upstream\n';
+    out += 'repository before distributing:\n\n';
+    out += missingOther.join('\n') + '\n';
+  }
 }
 fs.writeFileSync(process.argv[2], out);
 console.log(`${pkgs.length} crates, ${groups.size} distinct texts, ${missing.length} without file, ${(out.length / 1024).toFixed(0)} KiB`);
 if (missing.length) console.log(missing.join('\n'));
+if (missing.length) {
+  console.error(
+    `WARNING(gen-third-party-licenses): ${missing.length} crate(s) ship no license file ` +
+    `(${missingMit.length} MIT, ${missingOther.length} non-MIT) — see the end of the generated file.`
+  );
+}
+if (missingOther.length) {
+  console.error(
+    'ERROR(gen-third-party-licenses): non-MIT crates without a bundled license text:\n' +
+    missingOther.map((e) => `  - ${e}`).join('\n')
+  );
+  if (process.env.LEANGET_LICENSES_STRICT === '1') {
+    console.error('LEANGET_LICENSES_STRICT=1: failing the generator instead of shipping a potentially mislabeled license file.');
+    process.exit(1);
+  }
+}

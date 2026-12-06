@@ -164,6 +164,10 @@ Get-ChildItem $velopackOut -File |
     Where-Object { $previousFiles -notcontains $_.Name -or $feedFiles -contains $_.Name } |
     Copy-Item -Destination $assets
 
+# LG-034: feed and shipped files must agree (sizes + SHA-256, full package present) before
+# anything is checksummed or published; a corrupt feed fails here, not on user machines.
+& (Join-Path $PSScriptRoot 'verify-release-feed.ps1') -AssetsDir $assets
+
 Get-FileHash "$assets\*" -Algorithm SHA256 | ForEach-Object {
     "$($_.Hash.ToLowerInvariant())  $(Split-Path $_.Path -Leaf)"
 } | Set-Content (Join-Path $assets 'SHA256SUMS.txt') -Encoding utf8

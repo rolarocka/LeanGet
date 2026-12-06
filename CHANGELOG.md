@@ -27,6 +27,11 @@ All notable changes to **LeanGet** are documented in this file.
 - **Browser extension (`extension/background.js`, `extension/content.js`, `extension/sender.js`):** `Secure` cookies are no longer forwarded over plaintext `http://`, a page script's synthetic Alt+Click no longer opens the browser bypass (only a trusted click from our own content script does), and `collect_links` only answers our own extension.
 - **Clear completed (`src/ui/main_view.rs`):** clearing the completed list now takes an explicit second click ("Confirm clear", disarming after a timeout), matching row delete.
 - **Docs (`README.md`, `site/index.html`, `docs/RUNBOOK.md`):** the README smoke snippet now copies the exe into a portable folder before running it (the `target\` exe would rewrite the real profile), the README/install page say the releases are currently private, and the everyday checklists include `eligibility.test.js`.
+- **Release-page URL pinning (LG-039):** a feed-supplied `html_url` is only offered when it points at `github.com/rolarocka/LeanGet/releases/...`; anything else is replaced by the canonical latest-release page, so a forged feed cannot redirect the user to a phishing page.
+- **Release feed integrity (LG-034):** `packaging/verify-release-feed.ps1` asserts feed↔files agreement (every present asset's size + SHA-256, full package present) in both release paths before checksumming/upload; `workflow_dispatch` runs now state loudly in log + job summary that they publish nothing.
+- **License generator (LG-037):** crates without a bundled license file whose SPDX does not offer MIT (e.g. Apache-only) are listed separately, warned about loudly on stderr, and fail the generator under `LEANGET_LICENSES_STRICT=1` instead of silently inheriting MIT text; `THIRD_PARTY_LICENSES.txt` regenerated.
+- **Docs honesty (LG-035, LG-038):** site license wording corrected to GPL-3.0-only; icon provenance for `leanget.ico`/`extension/icons/*` recorded as undocumented in the notices; PRIVACY tabs/log inventory corrected (incognito classification, Velopack/window log notes) and manifest-key custody added to the store listing plan.
+- **Dependency audit (Wave 3):** `cargo audit` runs as the `audit-dependencies` CI job (RustSec advisories over `Cargo.lock`).
 
 ## [0.1.7] - 2026-12-06
 

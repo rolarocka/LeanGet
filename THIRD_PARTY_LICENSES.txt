@@ -14514,8 +14514,8 @@ velopack 1.2.161 (MIT) - Copyright (c) Velopack Ltd, Caelan Sayler
 zune-inflate 0.2.54 (MIT OR Apache-2.0 OR Zlib)
 
 These crates are used under the license terms named above; the copyright holders are the
-authors declared in their package manifests. The full Apache-2.0 text appears above. For
-crates used under the MIT license, the license text is:
+authors declared in their package manifests.
+For crates used under the MIT license, the license text is:
 
 MIT License
 
@@ -14538,3 +14538,12 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+The full Apache-2.0 text appears above for the dual-licensed crates.
+
+The following crates declare a license that is NOT MIT and ship no license file, so no
+license text is reproduced for them above; obtain their full text from the upstream
+repository before distributing:
+
+stacksafe 0.1.4 (Apache-2.0)
+stacksafe-macro 0.1.4 (Apache-2.0)
