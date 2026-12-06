@@ -3,9 +3,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    Context, CursorStyle, ExternalPaths, FocusHandle, MouseButton, Pixels, Point, ScrollDelta,
-    SharedString, Window, canvas, div, prelude::*, px, size,
+    App, Context, CursorStyle, ExternalPaths, FocusHandle, KeyBinding, MouseButton, Pixels,
+    Point, ScrollDelta, SharedString, Window, canvas, div, prelude::*, px, size,
 };
+
+use crate::ui::main_view::{FocusNext, FocusPrev};
 
 use crate::config::{Config, MiniBackdrop, MiniWindowPos};
 use crate::core::model::{AddDownloadRequest, DownloadItem, DownloadStatus, EngineSnapshot};
@@ -92,6 +94,16 @@ pub struct MiniView {
     last_requested_size: Option<(f32, f32)>,
     /// Stable tab-stop handles for the compact/pill buttons (LG-010 keyboard operation).
     focus_handles: HashMap<SharedString, FocusHandle>,
+}
+
+/// Tab / Shift+Tab bindings for the Mini-View's own key context (LG-006). The main
+/// window binds the same actions for 'LeanGetMain'; a Mini session is a separate
+/// 'Application', so it needs its own registration.
+pub fn bind_mini_keys(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new("tab", FocusNext, Some("LeanGetMini")),
+        KeyBinding::new("shift-tab", FocusPrev, Some("LeanGetMini")),
+    ]);
 }
 
 impl MiniView {
@@ -183,6 +195,12 @@ impl MiniView {
         .detach();
 
         let initial_backdrop = shared.config_snapshot().mini_backdrop;
+        // LG-006: seed keyboard focus on the bar root so Tab/Escape work without a prior
+        // mouse click. The pill branch re-seeds its own handle when it takes over.
+        let root_handle = cx.focus_handle().tab_stop(true);
+        window.focus(&root_handle);
+        let mut focus_handles: HashMap<SharedString, FocusHandle> = HashMap::new();
+        focus_handles.insert(SharedString::from("mini-root"), root_handle);
         Self {
             shared,
             snapshot,
@@ -196,7 +214,7 @@ impl MiniView {
             drag_origin: None,
             resize_origin: None,
             last_requested_size: None,
-            focus_handles: HashMap::new(),
+            focus_handles,
         }
     }
 
@@ -290,6 +308,14 @@ impl MiniView {
             .entry(SharedString::from(key))
             .or_insert_with(|| cx.focus_handle().tab_stop(true))
             .clone()
+    }
+
+    fn on_focus_next(&mut self, _: &FocusNext, window: &mut Window, _: &mut Context<Self>) {
+        window.focus_next();
+    }
+
+    fn on_focus_prev(&mut self, _: &FocusPrev, window: &mut Window, _: &mut Context<Self>) {
+        window.focus_prev();
     }
 
     fn mini_toggle_opacity(&mut self, cx: &mut Context<Self>) {
@@ -394,6 +420,11 @@ impl Render for MiniView {
         if self.pill_collapsed {
             let pill_handle = self.mini_handle("mini-pill", cx);
             let pill_focused = pill_handle.is_focused(window);
+            // LG-006: when the pill replaces the bar, move keyboard focus to the pill
+            // root if no mini handle currently holds it (Escape/Enter must keep working).
+            if !self.focus_handles.values().any(|h| h.is_focused(window)) {
+                window.focus(&pill_handle);
+            }
             return div()
                 .id("mini-pill-root")
                 .flex()
@@ -411,6 +442,9 @@ impl Render for MiniView {
                 // LG-010: the pill is tabbable; Enter/Space expands, Escape hides to tray.
                 .track_focus(&pill_handle)
                 .tab_stop(true)
+                .key_context("LeanGetMini")
+                .on_action(cx.listener(Self::on_focus_next))
+                .on_action(cx.listener(Self::on_focus_prev))
                 .when(pill_focused, |el| el.border_color(theme.accent))
                 .on_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, window, cx| {
                     if ev.keystroke.key.as_str() == "escape" {
@@ -520,6 +554,11 @@ impl Render for MiniView {
 
         let root_handle = self.mini_handle("mini-root", cx);
         let root_focused = root_handle.is_focused(window);
+        // LG-006: after expanding from the pill, re-seed focus on the bar root when no
+        // mini handle holds it, so Tab/Escape work without a mouse click first.
+        if !self.focus_handles.values().any(|h| h.is_focused(window)) {
+            window.focus(&root_handle);
+        }
         div()
             .id("mini-root")
             .relative()
@@ -538,6 +577,9 @@ impl Render for MiniView {
             // LG-010: Escape on the bar itself hides it to the tray.
             .track_focus(&root_handle)
             .tab_stop(true)
+            .key_context("LeanGetMini")
+            .on_action(cx.listener(Self::on_focus_next))
+            .on_action(cx.listener(Self::on_focus_prev))
             .on_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, window, _cx| {
                 if ev.keystroke.key.as_str() == "escape" {
                     this.mini_hide_to_tray(window);

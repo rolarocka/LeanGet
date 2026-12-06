@@ -1029,8 +1029,39 @@ fn entry_temp_path(target: &Path) -> PathBuf {
     target.with_file_name(format!("{file_name}.tmp.{}.{seq}", std::process::id()))
 }
 
+/// Atomically claims a free target name by creating a 0-byte placeholder with
+/// 'create_new' (LG-008, same pattern as the final-target claim in 'task.rs').
+/// 'AlreadyExists' — including a file created while the entry was streaming in —
+/// deduplicates to the next free name instead of overwriting anything.
+fn claim_write_target(parent: &Path, target: &Path) -> Result<PathBuf, RemoteZipError> {
+    let mut candidate = target.to_path_buf();
+    for _ in 0..1000 {
+        match OpenOptions::new().write(true).create_new(true).open(&candidate) {
+            Ok(_) => return Ok(candidate),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                candidate = match candidate.file_name() {
+                    Some(name) => deduplicate_path(parent, &name.to_string_lossy()),
+                    None => break,
+                };
+            }
+            Err(err) => {
+                return Err(RemoteZipError::Write(
+                    candidate,
+                    format!("could not claim the target file: {err}"),
+                ));
+            }
+        }
+    }
+    Err(RemoteZipError::Write(
+        target.to_path_buf(),
+        "could not find a free file name for the extracted entry".to_string(),
+    ))
+}
+
 /// Writes one entry from the bounded stream to a unique sibling `.tmp`, verifies size and CRC-32
 /// incrementally, marks it, and only then publishes it with the transient-lock rename retry.
+/// The final name is claimed atomically ('create_new') at publish time (LG-008), so a
+/// file created during the stream is preserved instead of being overwritten.
 /// The blocking thread owns deduplication so the UI/runtime never touches the target filesystem.
 fn write_entry_from_stream(
     entry: &RemoteZipEntry,
@@ -1042,16 +1073,11 @@ fn write_entry_from_stream(
         .parent()
         .ok_or_else(|| RemoteZipError::Write(target.clone(), "missing parent".to_string()))?;
     fs::create_dir_all(parent)?;
-    // Never replace an existing file (an earlier extraction or the user's own file).
-    let target = if target.exists() {
-        target.file_name().map_or_else(
-            || target.clone(),
-            |name| deduplicate_path(parent, &name.to_string_lossy()),
-        )
-    } else {
-        target
-    };
+    // LG-008: deliberately no 'exists()' deduplication here — that check raced the
+    // stream below and the final rename could overwrite a file created in the
+    // meantime. The final name is claimed atomically at publish time instead.
     let mut tmp = entry_temp_path(&target);
+    let mut claimed: Option<PathBuf> = None;
 
     let outcome = (|| -> Result<(), RemoteZipError> {
         // LG-027: create the temp file exclusively; a pre-planted symlink at the predictable
@@ -1112,16 +1138,26 @@ fn write_entry_from_stream(
                 tmp.display()
             ));
         }
-        rename_with_retry(&tmp, &target)
-            .map_err(|err| RemoteZipError::Write(target.clone(), err.to_string()))?;
+        // LG-008: claim the final name atomically ('create_new' placeholder) at publish
+        // time. A file created at the target while streaming exists by now, so the
+        // claim deduplicates around it; the rename only ever replaces our own
+        // placeholder, never a foreign file.
+        let claimed_path = claim_write_target(parent, &target)?;
+        claimed = Some(claimed_path.clone());
+        rename_with_retry(&tmp, &claimed_path)
+            .map_err(|err| RemoteZipError::Write(claimed_path.clone(), err.to_string()))?;
         Ok(())
     })();
 
     if outcome.is_err() {
         let _ = fs::remove_file(&tmp);
+        // Remove only the placeholder this call claimed (never a foreign file).
+        if let Some(path) = &claimed {
+            let _ = fs::remove_file(path);
+        }
         return outcome.map(|()| target);
     }
-    Ok(target)
+    Ok(claimed.unwrap_or(target))
 }
 
 async fn stream_entry_payload(
@@ -1914,6 +1950,45 @@ mod tests {
             .map(|entry| entry.file_name().to_string_lossy().into_owned())
             .collect();
         assert!(leftovers.is_empty(), "temporary file left behind: {leftovers:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_file_created_during_the_stream_is_never_overwritten() {
+        let dir = temp_zip_dir("toctou_claim");
+        let mut crc = flate2::Crc::new();
+        crc.update(b"abcd");
+        let entry = stored_entry("entry.txt", crc.sum());
+        let (tx, rx) = mpsc::channel(2);
+        let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        let writer = std::thread::spawn(move || {
+            tx.try_send(Ok(b"ab".to_vec())).expect("first chunk");
+            let _ = started_tx.send(());
+            let _ = go_rx.recv();
+            tx.try_send(Ok(b"cd".to_vec())).expect("second chunk");
+        });
+        let target = dir.join("entry.txt");
+        let consumer = std::thread::spawn(move || {
+            write_entry_from_stream(&entry, target, None, rx)
+        });
+        started_rx.recv().expect("stream started");
+        // The file appears at the originally requested target while the entry is
+        // still streaming in (the LG-008 race).
+        std::fs::write(dir.join("entry.txt"), b"user file").expect("plant user file");
+        go_tx.send(()).expect("release stream");
+        writer.join().expect("writer");
+        let published = consumer
+            .join()
+            .expect("consumer")
+            .expect("extraction succeeds");
+        assert_eq!(
+            std::fs::read(dir.join("entry.txt")).expect("user file"),
+            b"user file",
+            "a file created during the stream must never be overwritten"
+        );
+        assert_ne!(published, dir.join("entry.txt"));
+        assert_eq!(std::fs::read(&published).expect("extracted"), b"abcd");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

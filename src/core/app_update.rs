@@ -8,6 +8,10 @@
 //! `releases/latest/download/`, a plain GitHub redirect to the newest release's assets that needs
 //! no API call (no 60-requests-per-hour limit, nothing but the file request is sent).
 //!
+//! The feed is trusted only with a valid Ed25519 signature over its exact bytes
+//! ('releases.win.json.sig', LG-002); package assets are fetched from their
+//! version-specific release URLs so multi-hop deltas resolve (LG-007).
+//!
 //! Every function here blocks: call them from a background thread, never from a Tokio worker
 //! (`Handle::block_on` panics there) or the UI thread.
 
@@ -21,6 +25,8 @@ use futures_util::StreamExt;
 use reqwest::Client;
 use reqwest::header::USER_AGENT;
 use tokio::runtime::Handle;
+
+use crate::core::log_redact::redact_log_text;
 use velopack::bundle::Manifest;
 use velopack::sources::{NoneSource, UpdateSource};
 use velopack::{UpdateCheck, UpdateManager, VelopackAsset, VelopackAssetFeed};
@@ -28,7 +34,21 @@ use velopack::{UpdateCheck, UpdateManager, VelopackAsset, VelopackAssetFeed};
 pub use velopack::UpdateInfo as PackageUpdate;
 
 /// Newest release's assets; GitHub redirects to the file of the latest non-prerelease release.
+/// Only the feed itself comes from here: historical delta packages live in their own
+/// release (LG-007), so package downloads use a version-specific URL below.
 const FEED_BASE: &str = "https://github.com/rolarocka/LeanGet/releases/latest/download/";
+/// Version-specific release download base: '.../releases/download/v<version>/<file>'.
+const RELEASE_BASE: &str = "https://github.com/rolarocka/LeanGet/releases/download/";
+/// Pinned Ed25519 public key for the update-feed signature (LG-002). The feed
+/// ('releases.win.json') is trusted only with a valid signature in the sibling
+/// 'releases.win.json.sig' file (128 hex chars), produced offline by
+/// 'packaging/sign-release-feed.js'. The matching private key is held by the
+/// project owner outside the repository ('%LOCALAPPDATA%\LeanGet\signing\' on the
+/// release machine) and as the 'LEANGET_FEED_SIGNING_KEY' CI secret; it is never
+/// committed. Rotating the key means shipping a build with a new pinned key here.
+const FEED_SIGNING_PUBLIC_KEY: [u8; 32] = [0x71, 0x34, 0x77, 0xb4, 0xd2, 0x51, 0x74, 0x4b, 0x9f, 0x37, 0x91, 0x0c, 0x9f, 0x0c, 0x83, 0x94, 0x90, 0x5a, 0xd5, 0x3c, 0xff, 0xf4, 0xe5, 0x45, 0xdc, 0x7b, 0x5e, 0x10, 0x4b, 0x29, 0xad, 0xcb];
+/// An Ed25519 signature is 64 bytes; the '.sig' file carries it as 128 hex chars plus newline.
+const FEED_SIGNATURE_BYTES: usize = 64;
 const FEED_TIMEOUT: Duration = Duration::from_secs(15);
 /// Whole-file budget for a package download (a full package is about 3 MB).
 const PACKAGE_TIMEOUT: Duration = Duration::from_secs(600);
@@ -58,9 +78,15 @@ impl UpdateSource for ReqwestSource {
         _staged_user_id: &str,
     ) -> Result<VelopackAssetFeed, velopack::Error> {
         let url = feed_url(channel)?;
+        let signature_url = format!("{url}.sig");
         let request = self
             .client
-            .get(url)
+            .get(&url)
+            .header(USER_AGENT, Self::user_agent())
+            .timeout(FEED_TIMEOUT);
+        let signature_request = self
+            .client
+            .get(&signature_url)
             .header(USER_AGENT, Self::user_agent())
             .timeout(FEED_TIMEOUT);
         let body = self.runtime.block_on(async move {
@@ -75,6 +101,29 @@ impl UpdateSource for ReqwestSource {
             )
             .await
             .map_err(velopack::Error::Other)?;
+            // LG-002: the feed is trusted only with a valid offline Ed25519 signature
+            // over its exact bytes. A compromised GitHub release that rewrites both the
+            // feed and the package SHA-256 still cannot forge this signature.
+            let sig_resp = signature_request.send().await.map_err(network_error)?;
+            if !sig_resp.status().is_success() {
+                return Err(http_status_error(
+                    "update feed signature",
+                    sig_resp.status(),
+                ));
+            }
+            let sig_bytes = crate::core::update::read_body_capped(
+                sig_resp,
+                4096,
+                "update feed signature",
+            )
+            .await
+            .map_err(velopack::Error::Other)?;
+            let sig_text = String::from_utf8(sig_bytes).map_err(|err| {
+                velopack::Error::Other(format!("update feed signature is not UTF-8: {err}"))
+            })?;
+            let signature =
+                decode_hex_bytes(sig_text.trim()).map_err(velopack::Error::Other)?;
+            verify_feed_signature(&bytes, &signature).map_err(velopack::Error::Other)?;
             String::from_utf8(bytes)
                 .map_err(|err| velopack::Error::Other(format!("update feed is not UTF-8: {err}")))
         })?;
@@ -87,7 +136,7 @@ impl UpdateSource for ReqwestSource {
         local_file: &Path,
         progress_sender: Option<Sender<i16>>,
     ) -> Result<(), velopack::Error> {
-        let url = asset_url(&asset.FileName)?;
+        let url = asset_url(asset)?;
         let request = self
             .client
             .get(url)
@@ -144,7 +193,11 @@ impl UpdateSource for ReqwestSource {
 }
 
 fn network_error(err: reqwest::Error) -> velopack::Error {
-    velopack::Error::Other(format!("network error: {err}"))
+    // LG-009: never surface a reqwest error (it can embed the signed feed/package URL) unredacted.
+    velopack::Error::Other(format!(
+        "network error: {}",
+        redact_log_text(&err.to_string())
+    ))
 }
 
 /// User-facing error for a non-success status. The release host answers 401/403/404 when its
@@ -166,9 +219,42 @@ fn feed_url(channel: &str) -> Result<String, velopack::Error> {
     Ok(format!("{FEED_BASE}releases.{channel}.json"))
 }
 
-/// Asset names come from the downloaded feed; only plain file names are accepted, so a feed can
-/// never point the request somewhere else.
-fn asset_url(file_name: &str) -> Result<String, velopack::Error> {
+/// Strict 'MAJOR.MINOR.PATCH' with optional '-prerelease' / '+build' suffix made of
+/// dot-separated alphanumeric segments (LG-007). Anything else — slashes, '..', a
+/// leading 'v' — is rejected so a forged feed cannot steer the download path.
+fn valid_release_version(version: &str) -> bool {
+    let (core, suffix) = match version.split_once(['-', '+']) {
+        Some((core, suffix)) => (core, Some(suffix)),
+        None => (version, None),
+    };
+    let mut parts = core.split('.');
+    let core_ok = (0..3).all(|_| {
+        parts
+            .next()
+            .is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+    }) && parts.next().is_none();
+    if !core_ok {
+        return false;
+    }
+    match suffix {
+        None => true,
+        Some(suffix) => {
+            // '-prerelease' and '+build' segments: dot/hyphen/plus separated,
+            // every segment non-empty alphanumeric (rejects '..', trailing separators).
+            !suffix.is_empty()
+                && suffix
+                    .split(['-', '+', '.'])
+                    .all(|seg| !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_alphanumeric()))
+        }
+    }
+}
+
+/// Asset names and versions come from the downloaded feed; only plain file names and a
+/// strict semver triplet are accepted, so a feed can never point the request somewhere
+/// else. The URL is version-specific (LG-007): a multi-hop delta (e.g. 0.1.8 while the
+/// client updates to 0.1.9) lives in the older release, not under 'releases/latest/'.
+fn asset_url(asset: &VelopackAsset) -> Result<String, velopack::Error> {
+    let file_name = &asset.FileName;
     let valid = !file_name.is_empty()
         && !file_name.starts_with('.')
         && file_name
@@ -179,7 +265,57 @@ fn asset_url(file_name: &str) -> Result<String, velopack::Error> {
             "invalid package name {file_name:?} in the update feed"
         )));
     }
-    Ok(format!("{FEED_BASE}{file_name}"))
+    if !valid_release_version(&asset.Version) {
+        return Err(velopack::Error::Other(format!(
+            "invalid package version {:?} in the update feed",
+            asset.Version
+        )));
+    }
+    Ok(format!("{RELEASE_BASE}v{}/{file_name}", asset.Version))
+}
+
+/// Ed25519 verification against an explicit public key (seam for tests).
+fn verify_signature_with_key(message: &[u8], signature: &[u8], public_key: &[u8]) -> bool {
+    ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, public_key)
+        .verify(message, signature)
+        .is_ok()
+}
+
+/// Fails closed unless 'signature' is a valid Ed25519 signature over the exact feed
+/// bytes under the pinned key (LG-002). Wrong length, garbage and valid signatures
+/// over other bytes are all rejected with the same message.
+fn verify_feed_signature(feed: &[u8], signature: &[u8]) -> Result<(), String> {
+    if signature.len() != FEED_SIGNATURE_BYTES
+        || !verify_signature_with_key(feed, signature, &FEED_SIGNING_PUBLIC_KEY)
+    {
+        return Err(
+            "update feed signature verification failed; refusing to use this feed".to_string(),
+        );
+    }
+    Ok(())
+}
+
+fn hex_value(byte: u8) -> Result<u8, String> {
+    match byte {
+        b'0'..=b'9' => Ok(byte - b'0'),
+        b'a'..=b'f' => Ok(byte - b'a' + 10),
+        b'A'..=b'F' => Ok(byte - b'A' + 10),
+        _ => Err("invalid character in hex value".to_string()),
+    }
+}
+
+/// Strict hex decoding for the '.sig' file: even length, hex digits only.
+fn decode_hex_bytes(text: &str) -> Result<Vec<u8>, String> {
+    let trimmed = text.trim();
+    if !trimmed.len().is_multiple_of(2) {
+        return Err("hex value has an odd length".to_string());
+    }
+    let bytes = trimmed.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for pair in bytes.chunks(2) {
+        out.push((hex_value(pair[0])? << 4) | hex_value(pair[1])?);
+    }
+    Ok(out)
 }
 
 fn progress_percent(done: u64, total: u64) -> i16 {
@@ -297,8 +433,10 @@ fn package_hash_matches(expected: &str, actual: &str) -> bool {
 /// is applied (LG-004). Velopack 1.2.161 already checks the same digest at download time
 /// (`verify_package_checksum`); this second check closes the window in which the staged
 /// package in `%LOCALAPPDATA%\LeanGet.App\packages\` could be swapped between download and
-/// restart/exit-apply. It cannot stop a compromised feed that regenerates both package and
-/// hash — that residual is documented in `PRIVACY.md` section 2 (no publisher signature).
+/// restart/exit-apply. The feed itself is authenticated by the pinned Ed25519 signature
+/// (LG-002, verified in 'get_release_feed'); this re-check covers a staged package swapped
+/// on disk between download and apply. Applying a package that was downloaded by an older
+/// build (before feed signatures) still relies on this digest alone — see `PRIVACY.md` §2.
 fn verify_pending_package(pending: &VelopackAsset) -> Result<(), String> {
     if !package_hash_matches(&pending.SHA256, &pending.SHA256) {
         return Err(
@@ -371,21 +509,87 @@ pub fn apply_pending_on_exit() -> Option<String> {
 mod tests {
     use super::*;
 
+    fn asset(version: &str, file_name: &str) -> VelopackAsset {
+        VelopackAsset {
+            Version: version.to_string(),
+            FileName: file_name.to_string(),
+            ..Default::default()
+        }
+    }
+
     #[test]
-    fn feed_and_asset_urls_stay_on_the_latest_release_download_path() {
+    fn feed_stays_on_latest_but_asset_urls_are_version_specific() {
         assert_eq!(
             feed_url("win").expect("win channel"),
             "https://github.com/rolarocka/LeanGet/releases/latest/download/releases.win.json"
         );
         assert_eq!(
-            asset_url("LeanGet.App-0.1.5-full.nupkg").expect("package"),
-            "https://github.com/rolarocka/LeanGet/releases/latest/download/LeanGet.App-0.1.5-full.nupkg"
+            asset_url(&asset("0.1.5", "LeanGet.App-0.1.5-full.nupkg")).expect("package"),
+            "https://github.com/rolarocka/LeanGet/releases/download/v0.1.5/LeanGet.App-0.1.5-full.nupkg"
+        );
+        // LG-007: an older delta lives in its own release, not under 'latest'.
+        assert_eq!(
+            asset_url(&asset("0.1.8", "LeanGet.App-0.1.8-delta.nupkg")).expect("delta"),
+            "https://github.com/rolarocka/LeanGet/releases/download/v0.1.8/LeanGet.App-0.1.8-delta.nupkg"
         );
         for bad in ["", "../x.nupkg", "a/b.nupkg", "https://evil.example/x", ".hidden", "a b"] {
-            assert!(asset_url(bad).is_err(), "{bad:?} must be rejected");
+            assert!(
+                asset_url(&asset("0.1.8", bad)).is_err(),
+                "{bad:?} must be rejected as a file name"
+            );
         }
+        for bad_version in ["", "0.1", "v0.1.8", "0.1.8.1", "../0.1.8", "0.1.8/x", "0.1.8-", "0.1.8-..", "a.b.c"] {
+            assert!(
+                asset_url(&asset(bad_version, "LeanGet.App-0.1.8-delta.nupkg")).is_err(),
+                "{bad_version:?} must be rejected as a version"
+            );
+        }
+        assert!(valid_release_version("0.1.8-beta.1+build5"));
         assert!(feed_url("win/../x").is_err());
         assert!(feed_url("").is_err());
+    }
+
+    #[test]
+    fn feed_signature_verification_accepts_only_valid_offline_signatures() {
+        // Fixed Ed25519 test vector over the empty message, generated independently
+        // with Node's crypto (not LeanGet's key and not this code path).
+        let public_key = decode_hex_bytes(
+            "7416456745381f5d49f1329d4c9eee67d4fdb6528a720c3642d074bbe360708a",
+        )
+        .expect("vector public key");
+        let signature = decode_hex_bytes(
+            "ce44161f8129a40953a6624d335000f0ffbf73bc6aae33134dc5d5fe5b724477f4aa1935a512b6c80fa02db58f2198d48e0f332caf814dfc455b8a593461d809",
+        )
+        .expect("vector signature");
+        assert!(verify_signature_with_key(b"", &signature, &public_key));
+        assert!(!verify_signature_with_key(b"tampered", &signature, &public_key));
+        let mut forged = signature.clone();
+        forged[0] ^= 1;
+        assert!(!verify_signature_with_key(b"", &forged, &public_key));
+        assert!(!verify_signature_with_key(b"", &signature[..63], &public_key));
+    }
+
+    #[test]
+    fn pinned_feed_key_rejects_unsigned_or_forged_feeds() {
+        // No valid signature for the pinned production key exists in a test: every
+        // presented value must fail closed, even with a matching package SHA-256.
+        assert!(verify_feed_signature(b"{\"Assets\":[]}", &[0u8; 64]).is_err());
+        assert!(verify_feed_signature(b"{}", &[]).is_err());
+        assert!(verify_feed_signature(b"{}", &[7u8; 63]).is_err());
+    }
+
+    #[test]
+    fn hex_signature_decoding_is_strict() {
+        assert_eq!(
+            decode_hex_bytes("00ff10").expect("lowercase hex"),
+            vec![0, 255, 16]
+        );
+        assert_eq!(
+            decode_hex_bytes("  00FF10\n").expect("trimmed uppercase hex"),
+            vec![0, 255, 16]
+        );
+        assert!(decode_hex_bytes("abc").is_err(), "odd length");
+        assert!(decode_hex_bytes("zz").is_err(), "non-hex");
     }
 
     #[test]

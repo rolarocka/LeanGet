@@ -238,13 +238,41 @@ pub fn valid_pipe_name(name: &str) -> bool {
     })
 }
 
-/// True when a process image file name is LeanGet's own executable. The `leanget-<hash>.exe`
-/// shape is the cargo test harness binary, whose name must pass so IPC tests can exercise the
-/// real client/server pair; every other image is refused before payload bytes are sent.
-fn pipe_server_image_is_leanget(file_name: &str) -> bool {
-    let lower = file_name.to_ascii_lowercase();
-    lower == "leanget.exe"
-        || (lower.starts_with("leanget-") && lower.ends_with(".exe") && lower.len() > "leanget-.exe".len())
+/// Normalized form for process-image comparison (LG-010): no extended-length
+/// prefix, forward slashes folded to backslashes, case folded.
+fn normalize_image_path(path: &str) -> String {
+    let trimmed = path.trim();
+    let without_prefix = trimmed.strip_prefix(r"\\?\").unwrap_or(trimmed);
+    without_prefix.replace('/', "\\").to_ascii_lowercase()
+}
+
+/// Production check (LG-010): the serving process image must be exactly the expected
+/// executable. A same-name binary in another directory, or a `leanget-*.exe`
+/// lookalike beside it, does not match.
+fn pipe_image_matches_expected(image_path: &str, expected: &Path) -> bool {
+    normalize_image_path(image_path) == normalize_image_path(&expected.to_string_lossy())
+}
+
+/// Full gate used by `verify_pipe_server`. Outside tests the exact-path check above
+/// is the only way in; the `leanget-<hash>.exe` basename shape is the cargo test
+/// harness binary, whose name must pass under `cfg(test)` so IPC tests can
+/// exercise the real client/server pair.
+#[allow(unreachable_code)]
+fn pipe_server_image_is_leanget(image_path: &str, expected: &Path) -> bool {
+    if pipe_image_matches_expected(image_path, expected) {
+        return true;
+    }
+    #[cfg(test)]
+    {
+        let base = image_path.rsplit(['\\', '/']).next().unwrap_or(image_path);
+        let lower = base.to_ascii_lowercase();
+        lower == "leanget.exe"
+            || (lower.starts_with("leanget-") && lower.ends_with(".exe") && lower.len() > "leanget-.exe".len())
+    }
+    #[cfg(not(test))]
+    {
+        false
+    }
 }
 
 /// Removes the discovery file if it still points at `pipe_name` (best effort).
@@ -450,8 +478,9 @@ fn verify_pipe_server(pipe: &std::fs::File) -> Result<(), IpcError> {
         // LG-021: same user is not enough — a same-user squatter that pre-created the pipe
         // must not receive forwarded downloads (cookies included). The serving process image
         // has to be LeanGet itself.
-        let image = process_image_file_name(process.0)?;
-        if pipe_server_image_is_leanget(&image) {
+        let image = process_image_path(process.0)?;
+        let expected = std::env::current_exe().map_err(|_| IpcError::WrongServerImage)?;
+        if pipe_server_image_is_leanget(&image, &expected) {
             Ok(())
         } else {
             Err(IpcError::WrongServerImage)
@@ -459,9 +488,9 @@ fn verify_pipe_server(pipe: &std::fs::File) -> Result<(), IpcError> {
     }
 }
 
-/// The executable file name of `process` (no directory part), via
+/// The full executable image path of `process`, via
 /// `QueryFullProcessImageNameW` on a limited-information handle.
-fn process_image_file_name(process: HANDLE) -> Result<String, IpcError> {
+fn process_image_path(process: HANDLE) -> Result<String, IpcError> {
     use windows::Win32::System::Threading::{PROCESS_NAME_FORMAT, QueryFullProcessImageNameW};
 
     let mut buffer = vec![0u16; 1024];
@@ -470,12 +499,7 @@ fn process_image_file_name(process: HANDLE) -> Result<String, IpcError> {
     unsafe {
         QueryFullProcessImageNameW(process, PROCESS_NAME_FORMAT(0), PWSTR(buffer.as_mut_ptr()), &mut len)?;
     }
-    let full = String::from_utf16_lossy(&buffer[..len as usize]);
-    Ok(full
-        .rsplit(['\\', '/'])
-        .next()
-        .unwrap_or(&full)
-        .to_string())
+    Ok(String::from_utf16_lossy(&buffer[..len as usize]))
 }
 
 struct OwnedProcessHandle(HANDLE);
@@ -1330,15 +1354,38 @@ mod tests {
             !valid_pipe_name(&format!("{PIPE_NAME_PREFIX}abc123")),
             "short (non-GUID) suffixes are not published names (LG-021)"
         );
-        assert!(pipe_server_image_is_leanget("leanget.exe"));
-        assert!(pipe_server_image_is_leanget("LEANGET.EXE"));
+        assert!(pipe_server_image_is_leanget("leanget.exe", Path::new(r"C:\app\leanget.exe")));
+        assert!(pipe_server_image_is_leanget("LEANGET.EXE", Path::new(r"C:\app\leanget.exe")));
         assert!(
-            pipe_server_image_is_leanget("leanget-632d0eb5927754bc.exe"),
+            pipe_server_image_is_leanget(
+                "leanget-632d0eb5927754bc.exe",
+                Path::new(r"C:\app\leanget.exe")
+            ),
             "cargo test harness binary"
         );
-        assert!(!pipe_server_image_is_leanget("evil.exe"));
-        assert!(!pipe_server_image_is_leanget("notleanget.exe"));
-        assert!(!pipe_server_image_is_leanget("leanget.exe.mui"));
+        assert!(!pipe_server_image_is_leanget("evil.exe", Path::new(r"C:\app\leanget.exe")));
+        assert!(!pipe_server_image_is_leanget("notleanget.exe", Path::new(r"C:\app\leanget.exe")));
+        assert!(!pipe_server_image_is_leanget("leanget.exe.mui", Path::new(r"C:\app\leanget.exe")));
+        // LG-010 production path: exact expected path only (case/slashes normalized).
+        assert!(pipe_image_matches_expected(
+            r"C:\LeanGet\leanget.exe",
+            Path::new(r"c:/leanget/LEANGET.EXE")
+        ));
+        assert!(pipe_image_matches_expected(
+            r"\\?\C:\LeanGet\leanget.exe",
+            Path::new(r"C:\LeanGet\leanget.exe")
+        ));
+        assert!(
+            !pipe_image_matches_expected(r"C:\Temp\leanget.exe", Path::new(r"C:\LeanGet\leanget.exe")),
+            "same basename in another directory must not pass"
+        );
+        assert!(
+            !pipe_image_matches_expected(
+                r"C:\LeanGet\leanget-other.exe",
+                Path::new(r"C:\LeanGet\leanget.exe")
+            ),
+            "a leanget-*.exe lookalike beside the real exe must not pass"
+        );
     }
 
     #[test]

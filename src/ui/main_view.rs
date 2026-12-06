@@ -440,7 +440,8 @@ fn row_controls(status: &DownloadStatus, had_cookies: bool, show_copy_hash: bool
         start_now: is_queued,
         reauth: !is_completed && !is_finalizing && is_auth_failure,
         update_url: !is_completed && !is_finalizing && !is_running && !is_queued,
-        // Finalizing keeps its toggle: it cancels the remaining hash/extract steps (LG-011).
+        // Finalizing keeps its toggle: it explicitly cancels the remaining hash/extract
+        // steps via 'cancel_post_processing' (LG-001/LG-005), never via Pause.
         toggle: !is_completed,
         delete: !is_finalizing,
     }
@@ -1381,8 +1382,8 @@ impl MainView {
         let is_completed = item.status.is_terminal();
         let is_running = item.status.is_active();
         let is_queued = matches!(item.status, DownloadStatus::Queued);
-        // Post-processing cannot be relinked or deleted, but its toggle cancels the
-        // remaining hash/extract steps (LG-011).
+        // Post-processing cannot be relinked or deleted, but its toggle explicitly cancels
+        // the remaining hash/extract steps (LG-001/LG-005).
         let is_finalizing = matches!(item.status, DownloadStatus::Finalizing);
         let show_copy_hash = matches!(hash_state, Some(HashVerifyState::Computed(_)));
         let is_auth_failure = matches!(
@@ -1774,13 +1775,9 @@ impl MainView {
                                 .child(focus_button(
                                     {
                                         let toggle = toggle_action(is_running, is_queued);
-                                        let label = if is_finalizing {
-                                            "Cancel"
-                                        } else {
-                                            match toggle {
-                                                ToggleAction::Pause => "Pause",
-                                                ToggleAction::Resume => "Resume",
-                                            }
+                                        let label = match toggle {
+                                            ToggleAction::Pause => "Pause",
+                                            ToggleAction::Resume => "Resume",
                                         };
                                         row_button(
                                             theme,
@@ -1799,6 +1796,34 @@ impl MainView {
                                     move |_, _| match toggle_action(is_running, is_queued) {
                                         ToggleAction::Pause => shared_pause_key.engine.pause(id),
                                         ToggleAction::Resume => shared_pause_key.engine.resume(id),
+                                    },
+                                ))
+                            })
+                            .when(is_finalizing, |el| {
+                                let Some(toggle_handle) = toggle_handle.as_ref() else {
+                                    return el;
+                                };
+                                let shared_cancel = Arc::clone(&shared);
+                                let shared_cancel_key = Arc::clone(&shared);
+                                el.child(focus_button(
+                                    row_button(
+                                        theme,
+                                        SharedString::from(format!("tog-{}", id.0)),
+                                        "Cancel",
+                                    )
+                                    .tooltip(text_tooltip(
+                                        theme,
+                                        "Cancel SHA-256 check / extraction, keep the file",
+                                    ))
+                                    .on_click(move |_, _, _| {
+                                        shared_cancel.engine.cancel_post_processing(id)
+                                    }),
+                                    toggle_handle,
+                                    toggle_handle.is_focused(window),
+                                    theme,
+                                    cx,
+                                    move |_, _| {
+                                        shared_cancel_key.engine.cancel_post_processing(id)
                                     },
                                 ))
                             })
@@ -2361,6 +2386,7 @@ impl Render for MainView {
                                                 "icons/close.svg",
                                                 theme.text_primary,
                                             )
+                                            .tooltip(text_tooltip(theme, "Dismiss"))
                                             .on_click(
                                                 cx.listener(|this, _, _, cx| {
                                                     this.duplicate_prompt = None;
@@ -2449,6 +2475,7 @@ impl Render for MainView {
                                         .text_color(theme.text_muted)
                                         .cursor_pointer()
                                         .hover(|s| s.bg(theme.surface_hover))
+                                        .tooltip(text_tooltip(theme, "Dismiss"))
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.dismiss_clipboard_url(url_dismiss.clone(), cx);
                                         }))
@@ -2886,6 +2913,19 @@ impl Render for MainView {
                                             ))
                                         })
                                     })
+                                    .when(is_finalizing, |m| {
+                                        m.child(context_menu_item(
+                                            theme,
+                                            "ctx-cancel-post",
+                                            "Cancel post-processing",
+                                            theme.text_primary,
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.shared.engine.cancel_post_processing(id);
+                                                this.context_menu = None;
+                                                cx.notify();
+                                            }),
+                                        ))
+                                    })
                                     .when(!is_completed, |m| {
                                         // The partial file exists while the download runs; if it
                                         // does not, the async reveal falls back to the parent folder.
@@ -2934,7 +2974,11 @@ impl Render for MainView {
                                             .child(context_menu_item(
                                                 theme,
                                                 "ctx-remove",
-                                                "Remove",
+                                                if is_completed {
+                                                    "Remove"
+                                                } else {
+                                                    "Cancel & delete partial"
+                                                },
                                                 theme.danger,
                                                 cx.listener(move |this, _, _, cx| {
                                                     this.shared.engine.cancel_remove(id, false);
@@ -3328,8 +3372,8 @@ mod tests {
         assert!(completed_hash.copy);
         assert!(!completed.copy);
 
-        // Finalizing: only the toggle shows, cancelling the remaining post-processing
-        // steps (LG-011); delete/open stay hidden until the work ends.
+        // Finalizing: only the toggle shows, explicitly cancelling the remaining
+        // post-processing steps (LG-001/LG-005); delete/open stay hidden until it ends.
         let finalizing = controls_for(DownloadStatus::Finalizing);
         assert!(finalizing.toggle, "cancel post-processing must be offered");
         assert!(!finalizing.delete && !finalizing.open && !finalizing.sha);

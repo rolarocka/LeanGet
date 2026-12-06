@@ -33,7 +33,7 @@ use leanget::io::win32_window::{
     shutdown_system, sleep_system,
 };
 use leanget::ui::main_view::{MainView, bind_main_keys};
-use leanget::ui::mini_view::{MINI_HEIGHT_PX, MINI_WIDTH_PX, MiniView};
+use leanget::ui::mini_view::{MINI_HEIGHT_PX, MINI_WIDTH_PX, MiniView, bind_mini_keys};
 use leanget::ui::text_input::bind_text_input_keys;
 use leanget::ui::{AppMode, FOCUS_MODE_BPS, SharedAppContext, format_tray_tooltip, hwnd_from_window};
 
@@ -180,7 +180,10 @@ fn claim_single_instance(cli: &CliArgs) -> InstanceRole {
     // `create_new`, so two simultaneous starts cannot both become primary (the loser reads the
     // winner's name and forwards instead). Random names prevent another local user from
     // squatting the fixed global name that earlier builds used.
-    for _attempt in 0..2 {
+    // LG-014: three attempts so a stale-empty-discovery discard (which burns one
+    // iteration via 'continue') still leaves a full claim attempt plus a forward
+    // attempt to the winner.
+    for _attempt in 0..3 {
         let deadline = Instant::now() + Duration::from_secs(5);
         if let Some(existing) = published_pipe_name() {
             match forward_to_running(&existing, &forward_cmd, deadline) {
@@ -193,7 +196,7 @@ fn claim_single_instance(cli: &CliArgs) -> InstanceRole {
             }
         } else if discard_stale_discovery_file() {
             // A crash between `create_new` and the first write leaves an empty discovery file;
-            // retry once so it cannot block every later start.
+            // the loop bound covers the retry so it cannot block every later start (LG-014).
             continue;
         }
 
@@ -969,6 +972,9 @@ fn run_mini_window(shared: &Arc<SharedAppContext>) -> Option<String> {
     let shared_ui = Arc::clone(shared);
 
     Application::new().with_assets(leanget::ui::assets::EmbeddedAssets).run(move |cx: &mut App| {
+        // Without Tab/Shift+Tab bindings the Mini-View's tab stops are unreachable by
+        // keyboard: GPUI does not move focus on Tab by itself (LG-006).
+        bind_mini_keys(cx);
         let bounds = Bounds::centered(
             None,
             size(px(MINI_WIDTH_PX), px(MINI_HEIGHT_PX)),

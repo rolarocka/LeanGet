@@ -9,8 +9,9 @@
 #   - every asset that is present in -AssetsDir matches its feed Size and SHA256 exactly;
 #   - at least one Full package asset (Type "Full" or *-full.nupkg) is present locally.
 # Assets referenced by the feed but absent locally only warn: they belong to previous
-# releases, whose files stay in their own GitHub release (the updater only ever fetches the
-# newest full package via releases/latest/download/).
+# releases, whose files stay in their own GitHub release (the updater fetches each asset
+# from its version-specific release URL, LG-007).
+#   - the sibling '<feed>.sig' exists and is a 128-hex-char Ed25519 signature (LG-002);
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $true)]
@@ -73,6 +74,15 @@ foreach ($asset in $assets) {
 
 if (-not $fullPresent) {
     $problems.Add('no Full package asset of this release is present in the release folder')
+}
+
+# LG-002: the feed signature companion must exist and look like a 64-byte Ed25519 signature
+# in hex; installed clients refuse unsigned feeds, so an unsigned release fails here instead.
+$sigPath = "$feedPath.sig"
+if (-not (Test-Path $sigPath)) {
+    $problems.Add("update feed signature missing: $sigPath (sign it with packaging/sign-release-feed.js)")
+} elseif ((Get-Content $sigPath -Raw).Trim() -notmatch '^[0-9a-fA-F]{128}$') {
+    $problems.Add("update feed signature is not 128 hex characters: $sigPath")
 }
 
 foreach ($warning in $warnings) {

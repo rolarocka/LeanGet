@@ -378,6 +378,12 @@ pub(crate) fn normalize_proxy_url(raw: &str) -> Result<Option<String>, String> {
     Ok(Some(candidate))
 }
 
+/// True when a normalized proxy URL carries userinfo ('user[:pass]@host'), i.e. credentials
+/// that must not sit in plaintext in 'config.toml' (LG-009).
+fn proxy_url_has_userinfo(raw: &str) -> bool {
+    Url::parse(raw).is_ok_and(|u| !u.username().is_empty() || u.password().is_some())
+}
+
 impl Config {
     pub fn normalize(&mut self) {
         if self.extension_id.trim().is_empty() {
@@ -439,6 +445,20 @@ impl Config {
 
         match toml::from_str::<Self>(&raw) {
             Ok(mut cfg) => {
+                // LG-009: a proxy URL with userinfo is DPAPI-sealed at rest (see
+                // 'save_to'); unseal before normalizing. A value sealed for another
+                // user/machine is dropped instead of failing the whole load.
+                if let Some(raw) = cfg.proxy_url.clone() {
+                    match crate::io::dpapi::unseal_from_storage(&raw) {
+                        Ok(value) => cfg.proxy_url = value,
+                        Err(_) => {
+                            cfg.proxy_url = None;
+                            crate::io::diag::note(
+                                "dropped the proxy URL sealed for a different Windows user or machine",
+                            );
+                        }
+                    }
+                }
                 cfg.normalize();
                 cfg
             }
@@ -452,6 +472,19 @@ impl Config {
     pub fn save_to(&self, path: &Path) -> Result<(), ConfigError> {
         let mut normalized = self.clone();
         normalized.normalize();
+        // LG-009: seal a proxy URL that carries credentials (userinfo) so the password
+        // never sits in plaintext in 'config.toml'. In memory the value stays plaintext;
+        // only the stored clone is sealed (same pattern as referrers in 'state.toml').
+        if let Some(proxy) = normalized.proxy_url.clone()
+            && proxy_url_has_userinfo(&proxy)
+        {
+            match crate::io::dpapi::seal_for_storage(&proxy) {
+                Ok(sealed) => normalized.proxy_url = Some(sealed),
+                Err(_) => crate::io::diag::note(
+                    "DPAPI sealing failed for the proxy URL; stored unsealed this save",
+                ),
+            }
+        }
         let encoded = toml::to_string_pretty(&normalized)?;
         atomic_fs::write_atomic(path, encoded.as_bytes())?;
         Ok(())
@@ -1319,6 +1352,43 @@ mod tests {
         };
         cfg.normalize();
         assert_eq!(cfg.proxy_url.as_deref(), Some("http://"));
+    }
+
+    #[test]
+    fn proxy_credentials_are_sealed_at_rest_and_restored_on_load() {
+        let dir = std::env::temp_dir().join(format!("leanget-proxy-seal-{}", std::process::id()));
+        fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("config.toml");
+
+        let cfg = Config {
+            proxy_url: Some("http://user:SECRET@127.0.0.1:8080".to_string()),
+            ..Config::default()
+        };
+        cfg.save_to(&path).expect("save config");
+        let stored = fs::read_to_string(&path).expect("stored config");
+        assert!(stored.contains("dpapi1:"), "{stored}");
+        assert!(
+            !stored.contains("SECRET"),
+            "proxy password must not be stored in plaintext"
+        );
+        assert_eq!(
+            Config::load_from(&path).proxy_url.as_deref(),
+            Some("http://user:SECRET@127.0.0.1:8080")
+        );
+
+        // A proxy without userinfo stays plaintext, so portable config copies keep working.
+        let plain = Config {
+            proxy_url: Some("http://127.0.0.1:8080".to_string()),
+            ..Config::default()
+        };
+        plain.save_to(&path).expect("save plain config");
+        let stored_plain = fs::read_to_string(&path).expect("stored plain config");
+        assert!(!stored_plain.contains("dpapi1:"), "{stored_plain}");
+        assert_eq!(
+            Config::load_from(&path).proxy_url.as_deref(),
+            Some("http://127.0.0.1:8080")
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

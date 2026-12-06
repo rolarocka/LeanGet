@@ -102,7 +102,7 @@ pub(in crate::core) fn map_segment_err(err: SegmentErr, stop: StopReason) -> Tas
             match stop {
                 StopReason::Pause => TaskAbort::Paused,
                 StopReason::CancelRemove => TaskAbort::Removed,
-                StopReason::Running => {
+                StopReason::Running | StopReason::CancelPostProcessing => {
                     TaskAbort::Failed("unexpected segment restart".to_string())
                 }
             }
@@ -448,7 +448,7 @@ impl DownloadEngine {
                             StopReason::CancelRemove => {
                                 return Err(SegmentErr::Removed);
                             }
-                            StopReason::Running => {}
+                            StopReason::Running | StopReason::CancelPostProcessing => {}
                         }
 
                         // Fetch per attempt, not per worker: a proxy switch mid-download must
@@ -535,7 +535,9 @@ impl DownloadEngine {
                                 HeaderOutcome::Stopped(StopReason::CancelRemove) => {
                                     return Err(AttemptFailure::Fatal(SegmentErr::Removed));
                                 }
-                                HeaderOutcome::Stopped(StopReason::Running) => {
+                                HeaderOutcome::Stopped(
+                                    StopReason::Running | StopReason::CancelPostProcessing,
+                                ) => {
                                     return Err(AttemptFailure::Fatal(SegmentErr::Failed(
                                         "download stop state changed unexpectedly".to_string(),
                                     )));
@@ -714,7 +716,7 @@ impl DownloadEngine {
                                             StopReason::CancelRemove => {
                                                 return Err(AttemptFailure::Fatal(SegmentErr::Removed));
                                             }
-                                            StopReason::Running => {}
+                                            StopReason::Running | StopReason::CancelPostProcessing => {}
                                         }
                                     }
                                     _ = seg_restart.changed() => {
@@ -790,7 +792,7 @@ impl DownloadEngine {
                                             StopReason::CancelRemove => {
                                                 return Err(AttemptFailure::Fatal(SegmentErr::Removed));
                                             }
-                                            StopReason::Running => {}
+                                            StopReason::Running | StopReason::CancelPostProcessing => {}
                                         }
                                         if *seg_restart.borrow() {
                                             return Err(AttemptFailure::Fatal(
@@ -875,7 +877,7 @@ impl DownloadEngine {
                                         match stop_reason {
                                             StopReason::Pause => return Err(SegmentErr::Paused),
                                             StopReason::CancelRemove => return Err(SegmentErr::Removed),
-                                            StopReason::Running => {}
+                                            StopReason::Running | StopReason::CancelPostProcessing => {}
                                         }
                                     }
                                     _ = seg_restart.changed() => {
@@ -1032,7 +1034,7 @@ impl DownloadEngine {
                             remove_file_async(item.part_path.clone()).await;
                             return Err(TaskAbort::Removed);
                         }
-                        StopReason::Running => {}
+                        StopReason::Running | StopReason::CancelPostProcessing => {}
                     }
                 }
                 chunk_res = tokio::time::timeout(self.read_idle_timeout, stream.next()) => {
@@ -1062,7 +1064,7 @@ impl DownloadEngine {
                             remove_file_async(item.part_path.clone()).await;
                             return Err(TaskAbort::Removed);
                         }
-                        StopReason::Running => {}
+                        StopReason::Running | StopReason::CancelPostProcessing => {}
                     }
                     write_buf.extend_from_slice(&chunk);
                     if write_buf.len() >= WRITE_BUF_BYTES {

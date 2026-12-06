@@ -30,6 +30,7 @@ use crate::core::archive::ZoneMark;
 use crate::core::remote_zip::{self, ExtractDestination, RemoteZipEntry, RemoteZipIndex};
 use crate::core::state_persist::StatePersister;
 use crate::core::throttle::GlobalThrottle;
+use crate::core::log_redact::redact_log_text;
 use crate::core::update::{UpdateInfo, check_latest_release};
 use crate::io::{atomic_fs, win32_window};
 
@@ -86,6 +87,11 @@ pub(in crate::core) enum StopReason {
     Running,
     Pause,
     CancelRemove,
+    /// Explicitly abort only the post-processing (SHA-256 / auto-extract) of a
+    /// 'Finalizing' row (external review LG-001). 'Pause' must never abort
+    /// post-processing: 'pause_all()' runs on quit and would otherwise silently
+    /// skip the hash check and extraction for good.
+    CancelPostProcessing,
 }
 
 /// `(downloaded_bytes, current_segment_length)` per segment; length shrinks if its tail is stolen.
@@ -670,7 +676,8 @@ impl DownloadEngine {
         let client = self.transfer_http_client();
         remote_zip::inspect_remote_zip(&client, url, headers, cancel)
             .await
-            .map_err(|err| err.to_string())
+            // LG-009: reqwest errors can embed the full signed URL / userinfo.
+            .map_err(|err| redact_log_text(&err.to_string()))
     }
 
     /// Extracts the selected entries of a remote ZIP directly through Ranged requests.
@@ -709,7 +716,8 @@ impl DownloadEngine {
         };
         remote_zip::extract_entries(&client, url, headers, entries, destination, validator, cancel)
             .await
-            .map_err(|err| err.to_string())
+            // LG-009: see 'inspect_remote_zip'.
+            .map_err(|err| redact_log_text(&err.to_string()))
     }
 
     /// Returns a completed item matching `url` whose destination file still exists on disk.
@@ -933,6 +941,26 @@ impl DownloadEngine {
             self.request_persist_state();
             self.publish_snapshot();
             self.schedule_queue();
+        }
+    }
+
+    /// Aborts the SHA-256 / auto-extract steps of a 'Finalizing' row; the finished file
+    /// stays and the row completes without them. A no-op for rows that are not finalizing,
+    /// so a transfer can never be stopped through this path (LG-001/LG-005).
+    pub fn cancel_post_processing(self: &Arc<Self>, id: DownloadId) {
+        if let Ok(mut guard) = self.state.lock() {
+            let is_finalizing = guard
+                .items
+                .iter()
+                .any(|i| i.id == id && matches!(i.status, DownloadStatus::Finalizing));
+            if is_finalizing
+                && let Some(ctrl) = guard.active.get_mut(&id)
+            {
+                ctrl.resume_after_stop = false;
+                let _ = ctrl
+                    .cancel_tx
+                    .send_replace(StopReason::CancelPostProcessing);
+            }
         }
     }
 
@@ -1731,6 +1759,34 @@ mod tests {
             })
             .expect_err("downloads must stay blocked while the proxy is invalid");
         assert!(matches!(err, EngineError::ProxyInvalid(_)), "{err:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn remote_zip_errors_are_redacted_before_they_reach_the_ui() {
+        let dir = fresh_dir("remote_zip_redact");
+        let engine = DownloadEngine::new(
+            tokio::runtime::Handle::current(),
+            &test_config(&dir),
+            PersistedState::default(),
+            dir.join("state.toml"),
+        )
+        .expect("engine");
+        let (_tx, cancel) = tokio::sync::watch::channel(());
+        let err = engine
+            .inspect_remote_zip(
+                "http://user:pw@127.0.0.1:1/a.zip?token=SECRET",
+                &HeaderMap::new(),
+                &cancel,
+            )
+            .await
+            .expect_err("no server listens on port 1");
+        assert!(!err.contains("SECRET"), "{err}");
+        assert!(!err.contains("user:pw"), "{err}");
+        assert!(!err.contains("pw@"), "{err}");
+        // The signed query value is masked, not embedded: proves redaction ran on the
+        // reqwest error text (the client itself would print the raw URL).
+        assert!(err.contains("token=***"), "{err}");
         let _ = fs::remove_dir_all(&dir);
     }
 

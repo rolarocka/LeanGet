@@ -177,7 +177,7 @@ Do **not** read these until Review Phase R10:
 
 - `docs/RUNBOOK.md` sections 11–23 (security review, stability reviews, audits, performance pass,
   post-processing safety, hardening, Mini-View/release notes)
-- `HANDOFF-2026-12-02-EVENING.md`
+- `docs/archive/2026-12/HANDOFF-2026-12-02-EVENING.md`
 - `CHANGELOG.md` "verified" claims as proof (chronology is allowed, but do not treat it as evidence)
 - any previous review, audit, finding list, or AI-generated assessment
 

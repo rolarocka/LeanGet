@@ -27,18 +27,21 @@ impl Drop for BlobGuard {
     }
 }
 
-fn crypt_blob(data: &[u8]) -> CRYPT_INTEGER_BLOB {
-    CRYPT_INTEGER_BLOB {
-        cbData: data.len() as u32,
+fn crypt_blob(data: &[u8]) -> Result<CRYPT_INTEGER_BLOB, String> {
+    // LG-012: never truncate a huge input into the FFI length field.
+    let cb_data = u32::try_from(data.len())
+        .map_err(|_| "value is too large for DPAPI".to_string())?;
+    Ok(CRYPT_INTEGER_BLOB {
+        cbData: cb_data,
         pbData: data.as_ptr().cast_mut(),
-    }
+    })
 }
 
 fn protect(data: &[u8]) -> Result<Vec<u8>, String> {
     if data.is_empty() {
         return Err("cannot DPAPI-protect an empty value".to_string());
     }
-    let input = crypt_blob(data);
+    let input = crypt_blob(data)?;
     let mut output = CRYPT_INTEGER_BLOB::default();
     // SAFETY: `input` borrows `data` for the call only; no prompt struct and no reserved
     // parameter are used, and the UI-forbidden flag keeps a headless GUI build from ever
@@ -56,6 +59,11 @@ fn protect(data: &[u8]) -> Result<Vec<u8>, String> {
         .map_err(|e| format!("CryptProtectData failed: {e}"))?;
     }
     let guard = BlobGuard(output.pbData);
+    // LG-012: a zero-length result may come back with a null data pointer;
+    // 'from_raw_parts' would be undefined behaviour for that combination.
+    if output.cbData == 0 || output.pbData.is_null() {
+        return Ok(Vec::new());
+    }
     // SAFETY: on success the output blob is a valid `cbData`-byte buffer owned by `guard`.
     let sealed = unsafe { std::slice::from_raw_parts(output.pbData, output.cbData as usize) }.to_vec();
     drop(guard);
@@ -66,7 +74,7 @@ fn unprotect(data: &[u8]) -> Result<Vec<u8>, String> {
     if data.is_empty() {
         return Err("cannot DPAPI-unprotect an empty value".to_string());
     }
-    let input = crypt_blob(data);
+    let input = crypt_blob(data)?;
     let mut output = CRYPT_INTEGER_BLOB::default();
     // SAFETY: same call discipline as `protect`; the output blob is freed after copying.
     unsafe {
@@ -82,6 +90,11 @@ fn unprotect(data: &[u8]) -> Result<Vec<u8>, String> {
         .map_err(|e| format!("CryptUnprotectData failed: {e}"))?;
     }
     let guard = BlobGuard(output.pbData);
+    // LG-012: a zero-length result may come back with a null data pointer;
+    // 'from_raw_parts' would be undefined behaviour for that combination.
+    if output.cbData == 0 || output.pbData.is_null() {
+        return Ok(Vec::new());
+    }
     // SAFETY: on success the output blob is a valid `cbData`-byte buffer owned by `guard`.
     let plain = unsafe { std::slice::from_raw_parts(output.pbData, output.cbData as usize) }.to_vec();
     drop(guard);

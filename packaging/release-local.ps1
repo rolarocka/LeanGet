@@ -164,6 +164,14 @@ Get-ChildItem $velopackOut -File |
     Where-Object { $previousFiles -notcontains $_.Name -or $feedFiles -contains $_.Name } |
     Copy-Item -Destination $assets
 
+# LG-002: sign the feed with the offline-held Ed25519 key before verification/checksums.
+# Installed clients refuse feeds without a valid signature, so a missing key fails the
+# release here, not on user machines (generate one with:
+#   node packaging\sign-release-feed.js --generate <path>  and pin the printed public key).
+$feedToSign = Join-Path $assets 'releases.win.json'
+& node (Join-Path $PSScriptRoot 'sign-release-feed.js') $feedToSign "$feedToSign.sig"
+if ($LASTEXITCODE -ne 0) { throw "update feed signing failed with exit code $LASTEXITCODE" }
+
 # LG-034: feed and shipped files must agree (sizes + SHA-256, full package present) before
 # anything is checksummed or published; a corrupt feed fails here, not on user machines.
 & (Join-Path $PSScriptRoot 'verify-release-feed.ps1') -AssetsDir $assets

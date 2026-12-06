@@ -4,7 +4,7 @@ LeanGet (`leanget` and `leanget-host`) is licensed under the **GNU General Publi
 
 This document lists the third-party software components resolved in `Cargo.lock` (`cargo metadata --filter-platform x86_64-pc-windows-msvc`, 476 packages in that graph; **475 of them are compiled into the Windows binaries**) together with their declared SPDX license expressions and upstream repositories.
 
-_Last verified: 2026-12-02 against `Cargo.lock`; `THIRD_PARTY_LICENSES.txt` matches a fresh run of the generator._
+_Last verified: 2026-12-06 against `Cargo.lock` (after the `zip` 9.9.0 upgrade and adding `ring` as a direct dependency); `THIRD_PARTY_LICENSES.txt` matches a fresh strict-mode run of the generator (exit 0)._
 
 **Full license and copyright texts** of every crate that is compiled into `leanget.exe` / `leanget-host.exe` are reproduced in [THIRD_PARTY_LICENSES.txt](THIRD_PARTY_LICENSES.txt). The same text is embedded in `leanget.exe` and can be opened from **Settings → About → Third-party licenses**, so a standalone executable always carries its notices. Regenerate it with [packaging/gen-third-party-licenses.js](packaging/gen-third-party-licenses.js) whenever `Cargo.lock` changes.
 
@@ -18,6 +18,7 @@ _Last verified: 2026-12-02 against `Cargo.lock`; `THIRD_PARTY_LICENSES.txt` matc
 | `gpui` | `0.2.2` | `Apache-2.0` | <https://github.com/zed-industries/zed> |
 | `raw-window-handle` | `0.6.2` | `MIT OR Apache-2.0 OR Zlib` | <https://github.com/rust-windowing/raw-window-handle> |
 | `reqwest` | `0.12.28` | `MIT OR Apache-2.0` | <https://github.com/seanmonstar/reqwest> |
+| `ring` | `0.17.14` | `Apache-2.0 AND ISC` | <https://github.com/briansmith/ring> |
 | `serde` | `1.0.229` | `MIT OR Apache-2.0` | <https://github.com/serde-rs/serde> |
 | `serde_json` | `1.0.154` | `MIT OR Apache-2.0` | <https://github.com/serde-rs/json> |
 | `sha2` | `0.10.9` | `MIT OR Apache-2.0` | <https://github.com/RustCrypto/hashes> |

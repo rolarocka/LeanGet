@@ -2,7 +2,7 @@
 
 use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -124,12 +124,40 @@ fn valid_pipe_name(name: &str) -> bool {
     })
 }
 
-/// True when a process image file name is LeanGet's own executable (LG-021). The
-/// `leanget-<hash>.exe` shape is the cargo test harness binary.
-fn pipe_server_image_is_leanget(file_name: &str) -> bool {
-    let lower = file_name.to_ascii_lowercase();
-    lower == "leanget.exe"
-        || (lower.starts_with("leanget-") && lower.ends_with(".exe") && lower.len() > "leanget-.exe".len())
+/// Normalized form for process-image comparison (LG-010): no extended-length
+/// prefix, forward slashes folded to backslashes, case folded.
+fn normalize_image_path(path: &str) -> String {
+    let trimmed = path.trim();
+    let without_prefix = trimmed.strip_prefix(r"\\?\").unwrap_or(trimmed);
+    without_prefix.replace('/', "\\").to_ascii_lowercase()
+}
+
+/// Production check (LG-010): the serving process image must be exactly the
+/// expected executable (the `leanget.exe` beside this host). A same-name binary
+/// in another directory, or a `leanget-*.exe` lookalike beside it, is rejected.
+fn pipe_image_matches_expected(image_path: &str, expected: &Path) -> bool {
+    normalize_image_path(image_path) == normalize_image_path(&expected.to_string_lossy())
+}
+
+/// Full gate used by `verify_pipe_server` (LG-021/LG-010). Outside tests the
+/// exact-path check above is the only way in; the `leanget-<hash>.exe` basename
+/// shape is accepted only under `cfg(test)` (the cargo test harness binary).
+#[allow(unreachable_code)]
+fn pipe_server_image_is_leanget(image_path: &str, expected: &Path) -> bool {
+    if pipe_image_matches_expected(image_path, expected) {
+        return true;
+    }
+    #[cfg(test)]
+    {
+        let base = image_path.rsplit(['\\', '/']).next().unwrap_or(image_path);
+        let lower = base.to_ascii_lowercase();
+        lower == "leanget.exe"
+            || (lower.starts_with("leanget-") && lower.ends_with(".exe") && lower.len() > "leanget-.exe".len())
+    }
+    #[cfg(not(test))]
+    {
+        false
+    }
 }
 
 /// Connects to the published pipe, launching LeanGet if no instance is running yet. Only a
@@ -271,10 +299,13 @@ fn verify_pipe_server(pipe: &std::fs::File) -> Result<(), String> {
         )
         .map_err(|e| format!("cannot identify the pipe server image: {e}"))?;
         let full = String::from_utf16_lossy(&buffer[..len as usize]);
-        let image = full.rsplit(['\\', '/']).next().unwrap_or(&full);
-        if !pipe_server_image_is_leanget(image) {
+        // LG-010: the serving image must be exactly the 'leanget.exe' beside this
+        // native host — a same-user 'leanget-*.exe' lookalike receives nothing.
+        let expected = sibling_leanget_exe()
+            .ok_or_else(|| "could not locate leanget.exe beside the native host".to_string())?;
+        if !pipe_server_image_is_leanget(&full, &expected) {
             return Err(format!(
-                "the IPC pipe is not served by LeanGet (process image: {image})"
+                "the IPC pipe is not served by LeanGet (process image: {full})"
             ));
         }
     }
@@ -417,8 +448,24 @@ mod tests {
         assert!(!valid_pipe_name(r"\\.\pipe\Evil"));
         assert!(!valid_pipe_name(r"\\.\pipe\LeanGet.IPC."));
         assert!(!valid_pipe_name(r"\\.\pipe\LeanGet.IPC.abc\n"));
-        assert!(pipe_server_image_is_leanget("leanget.exe"));
-        assert!(!pipe_server_image_is_leanget("evil.exe"));
+        assert!(pipe_server_image_is_leanget("leanget.exe", Path::new(r"C:\app\leanget.exe")));
+        assert!(!pipe_server_image_is_leanget("evil.exe", Path::new(r"C:\app\leanget.exe")));
+        // LG-010 production path: exact sibling path only.
+        assert!(pipe_image_matches_expected(
+            r"C:\LeanGet\leanget.exe",
+            Path::new(r"c:/leanget/leanget.exe")
+        ));
+        assert!(
+            !pipe_image_matches_expected(r"C:\Temp\leanget.exe", Path::new(r"C:\LeanGet\leanget.exe")),
+            "same basename in another directory must not pass"
+        );
+        assert!(
+            !pipe_image_matches_expected(
+                r"C:\LeanGet\leanget-host.exe",
+                Path::new(r"C:\LeanGet\leanget.exe")
+            ),
+            "the native host's own image must not pass as the server"
+        );
     }
 
     #[test]

@@ -190,8 +190,9 @@ survive updates.
    possible Microsoft Store listing later would be signed by the Store. Earlier notes: unsigned Setup and exe trigger SmartScreen "unknown publisher".
    Options: Azure Trusted Signing, an OV certificate, or SignPath for open source once the
    repository is public. `vpk` can call the signing tool.
-10. **Later:** winget manifest; Chrome Web Store / Edge Add-ons listing (then `STORE_PUBLISHED` and the
-    external-extension registry offer in `native_host_reg.rs` become live).
+10. **Later:** winget manifest; Chrome Web Store / Edge Add-ons listing (then set
+    `CHROME_STORE_EXTENSION_ID` / `EDGE_STORE_EXTENSION_ID` in `native_host_reg.rs` — the
+    per-browser store offer keys off those IDs; the old `STORE_PUBLISHED` gate no longer exists).
 
 ## Fallback: Inno Setup
 

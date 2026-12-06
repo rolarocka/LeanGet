@@ -88,9 +88,12 @@ impl Drop for TaskPanicGuard {
     }
 }
 
-/// Sets `flag` as soon as the task's stop signal leaves `Running` (LG-011): the blocking
-/// hash/extract workers poll it between chunks. A stop already signalled before the watcher
-/// starts is caught by the initial borrow check.
+/// Sets `flag` as soon as the task's post-processing is explicitly cancelled
+/// (`CancelPostProcessing`/`CancelRemove`): the blocking hash/extract workers poll it
+/// between chunks. `Pause` deliberately does not set the flag (LG-001): quitting or
+/// pausing everything must let a running hash/extract finish instead of silently
+/// skipping it. A stop already signalled before the watcher starts is caught by the
+/// initial borrow check.
 fn spawn_cancel_watcher(
     cancel_rx: &watch::Receiver<StopReason>,
     flag: Arc<AtomicBool>,
@@ -100,7 +103,7 @@ fn spawn_cancel_watcher(
         let stopped = |rx: &watch::Receiver<StopReason>| {
             matches!(
                 *rx.borrow(),
-                StopReason::Pause | StopReason::CancelRemove
+                StopReason::CancelPostProcessing | StopReason::CancelRemove
             )
         };
         if stopped(&rx) {
@@ -237,7 +240,7 @@ impl DownloadEngine {
         match *cancel_rx.borrow() {
             StopReason::Pause => return Err(TaskAbort::Paused),
             StopReason::CancelRemove => return Err(TaskAbort::Removed),
-            StopReason::Running => {}
+            StopReason::Running | StopReason::CancelPostProcessing => {}
         }
 
         let part_exists = {
@@ -260,7 +263,7 @@ impl DownloadEngine {
         match *cancel_rx.borrow() {
             StopReason::Pause => return Err(TaskAbort::Paused),
             StopReason::CancelRemove => return Err(TaskAbort::Removed),
-            StopReason::Running => {}
+            StopReason::Running | StopReason::CancelPostProcessing => {}
         }
 
         // Update filename from Content-Disposition only if starting fresh (no existing .part).
@@ -553,8 +556,10 @@ impl DownloadEngine {
 
     /// SHA-256 verification and auto-extraction of a finished file. Failures are reported on the
     /// row (hash) or logged (extraction); neither turns the download into a failed one.
-    /// A pause/remove stop signal (LG-011) skips whatever step has not started and aborts
-    /// the running step cooperatively; the finished file stays and counts as completed.
+    /// Only an explicit post-processing cancel (`CancelPostProcessing`, LG-001) or a removal
+    /// skips whatever step has not started and aborts the running step cooperatively; the
+    /// finished file stays and counts as completed. `Pause` is ignored here so that quitting
+    /// or `Pause All` cannot silently discard the remaining steps.
     async fn post_process(
         &self,
         item: &mut DownloadItem,
@@ -588,7 +593,7 @@ impl DownloadEngine {
         let is_cancelled = || {
             matches!(
                 *cancel_rx.borrow(),
-                StopReason::Pause | StopReason::CancelRemove
+                StopReason::CancelPostProcessing | StopReason::CancelRemove
             )
         };
         if is_cancelled() {
@@ -1653,6 +1658,106 @@ mod tests {
         assert_eq!(fs::read(&done.target_path).expect("target"), finished);
 
         fast_server.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // LG-001 (external review 2026-12-06): Pause All — including the quit path in
+    // `main.rs`, which calls `pause_all()` + `wait_for_active_tasks` — must never abort a
+    // download that is already post-processing. The earlier quit test ran without an expected
+    // hash and without auto-extract, so it could not see the hash/extract steps being skipped.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pause_all_does_not_abort_finalizing_hash_and_extract() {
+        let (dir, engine, body) = interrupted_in_post_processing("pause_finalizing_zip", true).await;
+        let gate = engine
+            .post_processing_gate
+            .lock()
+            .expect("gate")
+            .clone()
+            .expect("held");
+        let id = engine.snapshot().items[0].id;
+        assert_eq!(engine.snapshot().items[0].status, DownloadStatus::Finalizing);
+
+        engine.pause_all();
+        let waiter = {
+            let engine = Arc::clone(&engine);
+            tokio::task::spawn_blocking(move || {
+                engine.wait_for_active_tasks(Duration::from_secs(20))
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(
+            !waiter.is_finished(),
+            "pause_all must not abort finalizing post-processing"
+        );
+
+        gate.release.notify_one();
+        tokio::time::timeout(Duration::from_secs(10), waiter)
+            .await
+            .expect("waiter returns")
+            .expect("waiter");
+
+        let done = engine
+            .snapshot()
+            .items
+            .iter()
+            .find(|i| i.id == id)
+            .cloned()
+            .expect("row survives");
+        assert_eq!(done.status, DownloadStatus::Completed);
+        assert_eq!(
+            done.sha256_verified,
+            Some(true),
+            "the expected SHA-256 must still be verified after pause_all"
+        );
+        assert_eq!(
+            fs::read(dir.join("bundle").join("inner.txt")).expect("extracted entry"),
+            b"inner payload",
+            "auto-extract must still run after pause_all"
+        );
+        assert_eq!(fs::read(&done.target_path).expect("archive"), body);
+        drop(engine);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // LG-005 (engine half): the explicit Finalizing cancel aborts hash/extract
+    // cooperatively; the finished file stays and the row completes without them.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancel_post_processing_aborts_hash_and_extract_but_keeps_the_file() {
+        let (dir, engine, body) = interrupted_in_post_processing("cancel_post", true).await;
+        let gate = engine
+            .post_processing_gate
+            .lock()
+            .expect("gate")
+            .clone()
+            .expect("held");
+        let id = engine.snapshot().items[0].id;
+
+        engine.cancel_post_processing(id);
+        gate.release.notify_one();
+        {
+            let engine = Arc::clone(&engine);
+            tokio::task::spawn_blocking(move || {
+                engine.wait_for_active_tasks(Duration::from_secs(10))
+            })
+            .await
+            .expect("waiter");
+        }
+
+        let done = engine
+            .snapshot()
+            .items
+            .iter()
+            .find(|i| i.id == id)
+            .cloned()
+            .expect("row completes");
+        assert_eq!(done.status, DownloadStatus::Completed);
+        assert_eq!(done.sha256_verified, None, "hashing was cancelled");
+        assert!(
+            !dir.join("bundle").join("inner.txt").exists(),
+            "extraction must not run after an explicit cancel"
+        );
+        assert_eq!(fs::read(&done.target_path).expect("archive"), body);
+        drop(engine);
         let _ = fs::remove_dir_all(&dir);
     }
 }

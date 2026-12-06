@@ -1,7 +1,8 @@
 # Go-Live Checkliste (Vorbereitung — nichts davon ist ausgeführt)
 
-Stand der Vorbereitung: 2026-12-06, Basis `b4737d4` plus die unten gelisteten
-Prep-Dateien im Arbeitsbaum. **Kein Schritt dieser Liste wurde ausgeführt**: Das Repo
+Stand der Vorbereitung: 2026-12-06, Basis `3b63696` plus die unten gelisteten
+Prep-Dateien und die Fixes aus dem externen Review vom 2026-12-06 (LG-001 bis LG-015)
+im Arbeitsbaum. **Kein Schritt dieser Liste wurde ausgeführt**: Das Repo
 bleibt vorerst privat (Owner: ~1 Woche ab 2026-12-06 bis zur Public-Entscheidung),
 es gab keine Einreichung, keine Signierung, keinen Tag und kein Publish.
 
@@ -20,13 +21,14 @@ es gab keine Einreichung, keine Signierung, keinen Tag und kein Publish.
 - Store-Paket gebaut: `pwsh -File packaging\build-extension-store-package.ps1`
   → `LeanGet-extension-0.1.7-store.zip` in `%TEMP%\leanget-extension-store\`
   (manifest.json an der Wurzel, ohne `key`, ohne `*.test.js`).
-- `cargo audit`: 14 Advisories, alle im `zip`-Crate (direkt 2.6.1 + 8.6.0 via
-  gepinntem Velopack 1.2.161), ausschließlich zu `ZipArchive::extract()` /
-  `ZipStreamReader::extract()` — APIs, die LeanGet nie aufruft (manuelles
-  begrenztes Kopieren in `archive.rs`/`remote_zip.rs`). In `.cargo/audit.toml`
-  mit Begründung ignoriert; Audit läuft damit Exit 0 (14 Unmaintained/Yanked-
-  Warnungen bleiben sichtbar erlaubt). Der CI-Job `audit-dependencies`
-  (rustsec/audit-check, SHA-gepinnt) nutzt dieselbe Datei.
+- `cargo audit`: Das direkte `zip` steht auf 9.9.0 (die `extract()`-Advisories
+  des alten 2.6.1 sind damit für LeanGets eigene Kopie erledigt). Übrig bleibt
+  das transitive `zip 8.6.0` über das gepinnte Velopack 1.2.161 - ausschließlich
+  zu `ZipArchive::extract()` / `ZipStreamReader::extract()`, APIs, die LeanGet
+  nie aufruft (manuelles begrenztes Kopieren in `archive.rs`/`remote_zip.rs`);
+  in `.cargo/audit.toml` mit Begründung ignoriert. Der CI-Job
+  `audit-dependencies` (rustsec/audit-check, SHA-gepinnt) nutzt dieselbe Datei
+  und blockiert seit dem Review-Fix `build-windows` (und damit das Tag-Publish).
 
 ## Gate 1 — Repository public (Owner-"Go" erforderlich)
 
@@ -77,7 +79,13 @@ In Windows Sandbox oder frischer VM (nie auf dem Owner-System, RUNBOOK-Fallen 1/
 
 Befund: Velopack prüft den Feed-SHA-256 beim Download, LeanGet zusätzlich vor dem
 Apply — schützt gegen Transport-/lokale Manipulation, nicht gegen einen
-kompromittierten Feed+Release (kein Publisher-Anker). Optionen:
+kompromittierten Feed+Release (kein Publisher-Anker).
+
+Zwischenstand 2026-12-06: Die Ed25519-Feed-Signatur ist verdrahtet — `app_update.rs`
+pinnt den öffentlichen Schlüssel, `releases.win.json` wird von `release-local.ps1`
+und CI (Secret `LEANGET_FEED_SIGNING_KEY`) signiert und ohne gültige Signatur vom
+Client verweigert. Authenticode für die Binaries selbst (SmartScreen) bleibt offen.
+Optionen:
 
 | Weg | Aufwand | Bemerkung |
 |---|---|---|
@@ -92,7 +100,8 @@ Verifizierte `vpk`-1.2.161-Flags (aus `vpk pack --help`):
 Integration erst verdrahten, wenn ein Zertifikat existiert: in
 `release-local.ps1` und `release.yml` hinter Env/Secret, danach
 `Get-AuthenticodeSignature` → `Valid` inkl. Zeitstempel prüfen, SmartScreen-
-Erwartung in README anpassen. Bis dahin bleibt „no signing“ (RUNBOOK §1).
+Erwartung in README anpassen. Bis dahin bleibt Authenticode offen; der Feed ist
+über die Ed25519-Signatur abgesichert (siehe Zwischenstand oben).
 
 ## Gate 5 — `zip`-9-Upgrade der direkten Dependency (erledigt 2026-12-06)
 

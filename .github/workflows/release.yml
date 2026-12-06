@@ -22,6 +22,8 @@ jobs:
         uses: rustsec/audit-check@69366f33c96575abad1ee0dba8212993eecbe998 # v2.0.0
 
   build-windows:
+    # LG-004: a red dependency audit must block the build (and thus the tag publish inside it).
+    needs: audit-dependencies
     runs-on: windows-latest
     steps:
       # Third-party actions are pinned to full commit SHAs (the job holds `contents: write`);
@@ -125,6 +127,7 @@ jobs:
         shell: pwsh
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          LEANGET_FEED_SIGNING_KEY: ${{ secrets.LEANGET_FEED_SIGNING_KEY }}
         run: |
           $tag = if ($env:GITHUB_REF_NAME) { $env:GITHUB_REF_NAME } else { "v0.1.0" }
           $version = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' |
@@ -173,6 +176,12 @@ jobs:
           Get-ChildItem "dist\Releases" -File |
             Where-Object { $previousFiles -notcontains $_.Name -or $feedFiles -contains $_.Name } |
             Copy-Item -Destination "release-assets\"
+
+          # LG-002: sign the feed (Ed25519); clients refuse unsigned feeds, so fail loudly
+          # here when the secret is missing instead of publishing an untrusted feed.
+          if ([string]::IsNullOrWhiteSpace($env:LEANGET_FEED_SIGNING_KEY)) { throw "LEANGET_FEED_SIGNING_KEY secret is not set; refusing to publish an unsigned update feed" }
+          node packaging\sign-release-feed.js release-assets\releases.win.json release-assets\releases.win.json.sig
+          if ($LASTEXITCODE) { throw "update feed signing failed" }
 
           # LG-034: feed/files integrity must hold before checksums and upload.
           & .\packaging\verify-release-feed.ps1 -AssetsDir release-assets

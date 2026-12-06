@@ -5,14 +5,16 @@ checked for personal data, what went wrong before, and what is still open. Read 
 [AGENTS.md](../AGENTS.md) (coding rules) and [INDEX.md](../INDEX.md) (file map). Keep this file
 current: when you change a process or learn a trap, update it in the same commit.
 
-_Last updated: 2026-12-06 (0.1.7 Mini-View/status-bar pass, local release published as
-`v0.1.7`, CI whitespace gate fixed; sections 22 and 23)._
+_Last updated: 2026-12-06 (external-review fixes LG-001–LG-015 implemented; local rebuild
+with Ed25519-signed feed and refreshed Downloads installer; section 24). Previous:
+0.1.7 Mini-View/status-bar pass, local release published as `v0.1.7`, CI whitespace gate
+fixed; sections 22 and 23._
 
 ## 1. Status snapshot
 
 | Item | State |
 |---|---|
-| Version | `main` is at **0.1.7** (`Cargo.toml`, `Cargo.lock`, extension `manifest.json`, `packaging/leanget.iss`). **GitHub Release `v0.1.7`** exists since 2026-12-06: tag `v0.1.7` -> `a29451e`, built locally (section 23), Setup SHA-256 `37fcb45a…`, portable ZIP `64389e87…`, marked *Latest*. 0.1.5 and 0.1.6 never had a release of their own and are contained in 0.1.7. `v0.1.4` (2026-12-02, `45a6bb2`, Setup `959a4117…e11baf`) and `v0.1.0`–`v0.1.3` remain as earlier releases (0.1.0–0.1.2 need the VC++ runtime, see section 10). A local rebuild from current `main` (2026-12-06, incl. zip 9.9.0 + DPAPI referrer sealing) refreshed `Downloads\LeanGet.App-0.1.7-win-Setup.exe` (SHA-256 `f26af871…` of that run, see `SHA256SUMS.txt`); the published v0.1.7 GitHub assets predate it. Go-live preparation (gated steps, audit ignores, store package) lives in `docs/GO-LIVE.md`, state in `HANDOFF-2026-12-06.md`. |
+| Version | `main` is at **0.1.7** (`Cargo.toml`, `Cargo.lock`, extension `manifest.json`, `packaging/leanget.iss`). **GitHub Release `v0.1.7`** exists since 2026-12-06: tag `v0.1.7` -> `a29451e`, built locally (section 23), Setup SHA-256 `37fcb45a…`, portable ZIP `64389e87…`, marked *Latest*. 0.1.5 and 0.1.6 never had a release of their own and are contained in 0.1.7. `v0.1.4` (2026-12-02, `45a6bb2`, Setup `959a4117…e11baf`) and `v0.1.0`–`v0.1.3` remain as earlier releases (0.1.0–0.1.2 need the VC++ runtime, see section 10). A local rebuild from current `main` (2026-12-06, incl. zip 9.9.0 + DPAPI referrer sealing) refreshed `Downloads\LeanGet.App-0.1.7-win-Setup.exe` (SHA-256 `f26af871…` of that run, see `SHA256SUMS.txt`); the published v0.1.7 GitHub assets predate it. A further local rebuild on 2026-12-06 (external-review fixes LG-001–LG-015, Ed25519-signed feed, still no delta while the repo is private) refreshed the Downloads installer again (SHA-256 `c2dbb094…`, section 24); the published v0.1.7 GitHub assets still predate it. Go-live preparation (gated steps, audit ignores, store package) lives in `docs/GO-LIVE.md`, state in `HANDOFF-2026-12-06.md`. |
 | Repository | GitHub `rolarocka/LeanGet`, **private**. The owner decided (2026-11-28) to keep it private until the Actions quota returns and will say when to make it public. Only `main` exists; work lands there directly (section 2). |
 | GitHub Actions | **Working again (2026-12-06).** The `v0.1.7` tag run `47649964205` executed the pipeline and failed only in *Tracked-file whitespace*, because the runner appends `exit $LASTEXITCODE` to every pwsh step and `git grep` exits 1 on a clean scan; fixed in `0266bff`. The billing block from November no longer applies. A tag push now starts a real build whose upload step replaces same-named release assets (section 23). |
 | Release assets | `LeanGet.App-win-Setup.exe`, `LeanGet.App-<version>-full.nupkg` (plus `-delta.nupkg` when the previous Velopack release could be downloaded), `releases.win.json`, `assets.win.json`, `RELEASES`, `LeanGet-v<version>-win64-portable.zip`, `SHA256SUMS.txt`, built by `packaging/release-local.ps1`. The standalone exe is no longer published (decided 2026-12-01). |
@@ -147,7 +149,13 @@ or running `cargo clean`, is safe; the next build compiles everything again.
    produce `LeanGet.App-win-Setup.exe`. On success it also copies the installer to the shell's
    Downloads folder as `LeanGet.App-<version>-win-Setup.exe` (versioned, so earlier installers
    stay put; a rebuild with an unchanged version overwrites that version's file, so copy it first
-   if it must survive). Use `-SkipChecks` only when clippy and tests just ran.
+   if it must survive). Use `-SkipChecks` only when clippy and tests just ran. The script also
+   signs `releases.win.json` (Ed25519, LG-002) before checksumming: keep the private key at
+   `%LOCALAPPDATA%\LeanGet\signing\releases-win-ed25519.pem` (or point
+   `LEANGET_FEED_SIGNING_KEY_PATH` / `LEANGET_FEED_SIGNING_KEY` at it), backed up offline and
+   never committed — installed clients refuse unsigned feeds, so a missing key fails the release.
+   Generate a replacement with `node packaging\sign-release-feed.js --generate <path>` and pin
+   the printed public key in `src/core/app_update.rs` (rotation needs a new client build).
 3. Tag the commit that was built (annotated tag, `v` + `Cargo.toml` version):
    ```powershell
    git tag -a v0.1.1 -m "LeanGet 0.1.1" <commit>; git push origin v0.1.1
@@ -183,7 +191,7 @@ the tag and `Cargo.toml` disagree would be a sensible addition to `release.yml`.
 
 ```powershell
 # Working tree (tracked files): local paths, names, e-mails, tokens, IPs
-git grep -nIE 'C:\\Users|/Users/|\bAdmin\b|gmail|outlook|@[A-Za-z0-9.-]+\.(com|de|net|org)\b' -- . ':!LICENSE' ':!THIRD_PARTY_LICENSES.txt'
+git grep -nIE 'C:\\Users|[/]Users[/]|\bAdmin\b|gmail|outlook|@[A-Za-z0-9.-]+\.(com|de|net|org)\b' -- . ':!LICENSE' ':!THIRD_PARTY_LICENSES.txt'
 git grep -nIE 'ghp_[A-Za-z0-9]{20}|github_pat_|AKIA[0-9A-Z]{12}|BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY'
 # History: authors, deleted files, the same patterns in every revision
 git log --all --format='%an <%ae> | %cn <%ce>' | sort -u
@@ -200,9 +208,9 @@ Binaries are checked by `packaging/release-local.ps1`; screenshots under `docs/s
 no paths. The extension's `manifest.json` `key` is a public key (safe).
 
 Re-run on 2026-12-01 (84 commits, before going public): same result. Tracked files contain no
-local paths, e-mail addresses, tokens or keys (`C:\Users\Test\...` in unit tests is a fixture);
+local paths, e-mail addresses, tokens or keys (a synthetic test-user path in unit tests is a fixture);
 all commits use the GitHub noreply address; no deleted files; PNGs carry no text/EXIF metadata.
-Still in history only: the generic local user name `Admin` inside `C:\Users\Admin\...` paths in
+Still in history only: the generic local user name inside absolute user-profile paths in
 old revisions of `AGENTS.md`, `HANDOFF.md` and `HANDOFF-2026-11-27-EVENING.md` (75 hits, no real
 name). New since the last audit: the Ko-fi handle in `KOFI_URL` (`src/ui/settings_view/cards/updates.rs`),
 `CHANGELOG.md`, `docs/archive/2026-12/HANDOFF-2026-12-01.md` and one commit message. It is public by nature once the
@@ -345,8 +353,9 @@ attempt's error is kept in the log only (`a_successful_window_retry_is_not_repor
   fresh Sandbox without `vcruntime140.dll`): old 0.1.2 build shows the loader error dialog, the
   static build passes `--smoke-exit-ms 1200` with exit 0; the DLL planting check (fake `dwmapi.dll`
   and `dxgi.dll` next to the static build) still exits 0.
-- Latest session handoff: [HANDOFF-2026-12-02.md](../HANDOFF-2026-12-02.md) (review fixes on
-  `main`, rebuilt 0.1.4 Setup, next steps); the previous one is in
+- Latest session handoff: [HANDOFF-2026-12-06.md](../HANDOFF-2026-12-06.md) (go-live prep
+  state, gates and open owner items, plus the 2026-12-06 external-review fixes); the previous
+  ones are in
   [archive/2026-12/](archive/2026-12/), older ones in [archive/2026-11/](archive/2026-11/)
   (`HANDOFF-2026-11-30.md` release/hook state, `HANDOFF-2026-11-28*` R2-R4 audit state). The
   2026-11-30 audit fixes are in section 14, the 2026-12-01 R5 fixes in section 15 and the
@@ -717,7 +726,7 @@ Open:
   `7beb27dcac897faed718fc9ef431a6c8b1506cd8a42d637d684c94888ee01216`; portable ZIP
   `e9f4b21bda833b4bf10ce09b096e56ba2db2152f0acfdb5589275c92da642a0e`. The portable ZIP ships
   `extension/manifest.json` with `"version": "0.1.5"`, and the Setup copy in
-  `C:\Users\Admin\Downloads\LeanGet.App-0.1.5-win-Setup.exe` has the same hash.
+  `%USERPROFILE%\Downloads\LeanGet.App-0.1.5-win-Setup.exe` has the same hash.
 - **Final commit:** `f91793c` release prep, `2e5de52` gate record, plus the version-drift fix
   (extension `manifest.json` and `packaging/leanget.iss` back on 0.1.5) in `7ed1cc3`
   (pushed to `main`). Not tagged or published; live UI/update
@@ -770,3 +779,45 @@ Open:
 - **Trap - CI replaces release assets.** `softprops/action-gh-release` overwrites assets with the
   same names, and a tag push rebuilds them on the runner with a fresh `SHA256SUMS.txt`. For a
   locally built release, cancel the tag run before its upload step, or let CI publish alone.
+
+## 24. External review fixes (LG-001–LG-015) + local rebuild — 2026-12-06
+
+- **What landed:** Finalizing post-processing is decoupled from `Pause`
+  (`StopReason::CancelPostProcessing` + `engine.cancel_post_processing`; quit/"Pause All" can
+  no longer silently skip a running SHA-256/auto-extract — regression-tested with a ZIP +
+  expected hash through the `post_processing_gate`); the Finalizing row cancel button and
+  context-menu entry are actually rendered now. MiniView keyboard is wired (`bind_mini_keys`,
+  `key_context("LeanGetMini")`, seeded focus, pill/bar focus hand-over). Update trust:
+  `releases.win.json` is accepted only with a valid Ed25519 signature
+  (`releases.win.json.sig`, public key pinned in `app_update.rs`, signed by
+  `packaging/sign-release-feed.js` in `release-local.ps1` and CI), package URLs are
+  version-specific so multi-hop deltas resolve, and the `audit-dependencies` CI job now
+  blocks `build-windows` via `needs`. Remote-ZIP extraction claims its final name atomically
+  at publish (`create_new`); the pipe-server check requires the exact expected executable
+  path; Remote-ZIP/update errors are redacted and a credentialed proxy URL is DPAPI-sealed
+  in `config.toml`; DPAPI null-slice guard + `u32::try_from`; single-instance claim gets a
+  third attempt; tooltips on the icon-only dismiss/delete buttons and a clearer
+  "Cancel & delete partial" context-menu label. Docs synced with the code (PRIVACY,
+  NOTICES, GO-LIVE, INSTALLER-PLAN, README cold-wake note); local user paths anonymized in
+  HANDOFF-2026-12-06 and this runbook, and the go-live leak scan no longer excludes it.
+- **Gates (2026-12-06, after the last edit):** clippy `-D warnings` 0; `cargo test`
+  368 lib + 4 main + 9 host + 1 + 9 integration; the four `node extension\*.test.js`;
+  `cargo audit` exit 0; license generator strict exit 0 (its Apache-text reuse now covers
+  the previously text-less Apache-only crates); `go-live-check.ps1` 7 PASS / 4 WARN /
+  0 FAIL; portable full + tray smokes exit 0. `cargo fmt --check` stayed UNVERIFIED locally
+  (rustfmt component not installed; the CI step is advisory).
+- **Local rebuild:** `pwsh -File packaging\release-local.ps1` exit 0 from the review-fix tree:
+  Setup (15,386,808 B, SHA-256 `c2dbb094…`) refreshed in Downloads, portable ZIP (5,649,328 B)
+  and full nupkg (7,872,184 B) plus signed feed in `%TEMP%\leanget-release-assets\assets`.
+  Still no delta package (private repo → `vpk download` 404, as in section 23); the feed is
+  now signed, so the next published release must be signed in whichever path publishes it.
+- **Trap — feed-signing key custody:** installed clients with the pinned key refuse unsigned
+  or wrongly signed feeds. The private key lives outside the repo
+  (`%LOCALAPPDATA%\LeanGet\signing\releases-win-ed25519.pem`, CI secret
+  `LEANGET_FEED_SIGNING_KEY`); losing it means shipping a new client build with a rotated
+  pinned key before any new signed feed can be trusted. `workflow_dispatch` and tag runs now
+  fail loudly when the secret is missing — set it before the next CI run. Back the key up
+  offline; never commit it.
+- **Still unverified:** live MiniView tab walk and Finalizing-cancel click (needs an
+  interactive Windows session; smoke proves only that the windows open), and the 3-version
+  delta chain in a sandbox (needs Gate 1 public feed).

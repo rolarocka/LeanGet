@@ -51,6 +51,7 @@ const groups = new Map(); // hash -> {text, pkgs[]}
 const missing = [];
 const missingMit = [];
 const missingOther = [];
+const missingOtherLicenses = []; // parallel to missingOther: declared SPDX per entry
 for (const p of pkgs) {
   const dir = path.dirname(p.manifest_path);
   let found = 0;
@@ -81,6 +82,7 @@ for (const p of pkgs) {
       missingMit.push(entry);
     } else {
       missingOther.push(entry);
+      missingOtherLicenses.push(p.license || '');
     }
   }
 }
@@ -111,10 +113,30 @@ if (missing.length) {
     }
   }
   if (missingOther.length) {
-    out += '\nThe following crates declare a license that is NOT MIT and ship no license file, so no\n';
-    out += 'license text is reproduced for them above; obtain their full text from the upstream\n';
-    out += 'repository before distributing:\n\n';
+    out += '\nThe following crates declare a license that is NOT MIT and ship no license file:\n\n';
     out += missingOther.join('\n') + '\n';
+    // LG-011: an Apache-2.0-only crate without a bundled text (e.g. stacksafe) is covered
+    // by the canonical Apache text already reproduced above for dual-licensed crates —
+    // reuse that exact text instead of shipping the entry uncovered. Anything that is
+    // not Apache-2.0 stays explicitly uncovered and fails strict mode below.
+    const apacheGroup = [...groups.values()].find(
+      (g) => g.text.includes('Apache License') && g.text.includes('Version 2.0')
+    );
+    const apacheCovered = missingOther.filter((_, i) =>
+      /(^|[^A-Za-z0-9-])Apache-2\.0/.test(missingOtherLicenses[i] || '')
+    );
+    if (apacheGroup && apacheCovered.length === missingOther.length) {
+      out += '\nFor crates used under the Apache-2.0 license, the license text is:\n\n';
+      out += apacheGroup.text + '\n';
+    } else if (apacheGroup && apacheCovered.length) {
+      out += '\nFor the Apache-2.0 crates among them, the license text is:\n\n';
+      out += apacheGroup.text + '\n';
+      out += '\nThe remaining crates above declare no Apache-2.0 license and ship no license\n';
+      out += 'file; obtain their full text from the upstream repository before distributing.\n';
+    } else {
+      out += '\nNo license text is reproduced for these crates above; obtain their full text from\n';
+      out += 'the upstream repository before distributing.\n';
+    }
   }
 }
 fs.writeFileSync(process.argv[2], out);
@@ -126,10 +148,20 @@ if (missing.length) {
     `(${missingMit.length} MIT, ${missingOther.length} non-MIT) — see the end of the generated file.`
   );
 }
-if (missingOther.length) {
+const apacheGroupForStrict = [...groups.values()].find(
+  (g) => g.text.includes('Apache License') && g.text.includes('Version 2.0')
+);
+const uncoveredOther = missingOther.filter(
+  (_, i) =>
+    !(
+      apacheGroupForStrict &&
+      /(^|[^A-Za-z0-9-])Apache-2\.0/.test(missingOtherLicenses[i] || '')
+    )
+);
+if (uncoveredOther.length) {
   console.error(
     'ERROR(gen-third-party-licenses): non-MIT crates without a bundled license text:\n' +
-    missingOther.map((e) => `  - ${e}`).join('\n')
+    uncoveredOther.map((e) => `  - ${e}`).join('\n')
   );
   if (process.env.LEANGET_LICENSES_STRICT === '1') {
     console.error('LEANGET_LICENSES_STRICT=1: failing the generator instead of shipping a potentially mislabeled license file.');

@@ -529,7 +529,7 @@ impl DownloadEngine {
         match *cancel_rx.borrow() {
             StopReason::Pause => return Err(TaskAbort::Paused),
             StopReason::CancelRemove => return Err(TaskAbort::Removed),
-            StopReason::Running => {}
+            StopReason::Running | StopReason::CancelPostProcessing => {}
         }
 
         let client = self.transfer_http_client();
@@ -539,9 +539,11 @@ impl DownloadEngine {
             _ = cancel.changed() => match *cancel.borrow() {
                 StopReason::Pause => Err(TaskAbort::Paused),
                 StopReason::CancelRemove => Err(TaskAbort::Removed),
-                StopReason::Running => Err(TaskAbort::Failed(
-                    "download stop state changed unexpectedly".to_string(),
-                )),
+                StopReason::Running | StopReason::CancelPostProcessing => {
+                    Err(TaskAbort::Failed(
+                        "download stop state changed unexpectedly".to_string(),
+                    ))
+                }
             },
             result = tokio::time::timeout(
                 self.header_timeout,

@@ -62,6 +62,9 @@ tar = { version = "0.4", default-features = false }
 # `public-utils` only makes velopack's modules public (no extra dependency); LeanGet needs
 # `bundle::Manifest` to implement its own proxy-aware update source (src/core/app_update.rs).
 velopack = { version = "=1.2.161", features = ["public-utils"] }
+# LG-002: Ed25519 verification of the update feed. 'ring' is already in the graph via
+# reqwest/rustls; this makes the direct use explicit (and license-visible).
+ring = "0.17"
 
 [target.'cfg(target_os = "windows")'.build-dependencies]
 embed-resource = "3.0"

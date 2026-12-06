@@ -128,7 +128,8 @@ impl SettingsView {
                                         )),
                                         "×",
                                         false,
-                                    ),
+                                    )
+                                    .tooltip(crate::ui::text_tooltip(theme, "Delete site rule")),
                                     false,
                                     theme,
                                     window,

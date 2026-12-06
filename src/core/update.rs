@@ -2,6 +2,8 @@ use reqwest::Client;
 use reqwest::header::USER_AGENT;
 use serde::Deserialize;
 
+use crate::core::log_redact::redact_log_text;
+
 const LATEST_RELEASE_API: &str = "https://api.github.com/repos/rolarocka/LeanGet/releases/latest";
 
 /// Canonical release page used whenever a feed-supplied URL fails the pin check (LG-039).
@@ -60,7 +62,10 @@ pub(crate) async fn read_body_capped(
     while let Some(chunk) = response
         .chunk()
         .await
-        .map_err(|e| format!("Failed to read {context} response: {e}"))?
+        .map_err(|e| format!(
+            "Failed to read {context} response: {}",
+            redact_log_text(&e.to_string())
+        ))?
     {
         if body_over_cap(body.len() as u64, chunk.len() as u64, cap) {
             return Err(format!(
@@ -115,7 +120,7 @@ pub async fn check_latest_release(
         .timeout(std::time::Duration::from_secs(10))
         .send()
         .await
-        .map_err(|e| format!("Update check failed: {e}"))?;
+        .map_err(|e| format!("Update check failed: {}", redact_log_text(&e.to_string())))?;
 
     if !resp.status().is_success() {
         return Err(format!(

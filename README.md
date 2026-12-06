@@ -94,6 +94,7 @@ A small Manifest V3 extension for Chrome, Brave and Edge hands downloads to Lean
 - `Alt+Click` bypasses the hand-off when you want the browser to handle a file.
 - **Batch Link Grabber**: collect up to 200 links from a page, filtered by Archives, Setup, Media, Docs or your own pattern.
 - Cookies, the referrer and the user-agent travel with the request so logged-in downloads just work. Cookies stay in memory and are never written to disk; the referrer and user-agent are stored with the queue row in `state.toml` so a restart can resume the same request.
+- Chrome may unload the extension's background worker after ~30 s of inactivity (Manifest V3). The next download then briefly pauses while the settings load and resumes if LeanGet would not intercept it — so on a disabled site, that first download after a pause can still be interrupted before being handed back to Chrome. Use `Alt+Click` (the browser keeps the file) for single-use-token downloads in that moment.
 
 ## Getting started
 

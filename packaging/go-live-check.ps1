@@ -59,11 +59,13 @@ if ($LASTEXITCODE -eq 1) {
 }
 
 # --- secret / local-path leak scan --------------------------------------------
-# docs/RUNBOOK.md documents two historical Admin-path mentions; test fixtures use C:\Users\Test.
+# LG-003: no exclusion for current docs — RUNBOOK/HANDOFF user paths are anonymized, so the
+# scan covers every tracked file except the historical archive. Unit-test fixtures use a
+# synthetic test-user path that never matches the current-user pattern below.
 $leakPattern = 'BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY|ghp_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|C:\\Users\\' + $env:USERNAME + '\\'
-$leaks = git grep -nI -E $leakPattern -- . ':(exclude)docs/RUNBOOK.md' ':(exclude)docs/archive/**' 2>$null
+$leaks = git grep -nI -E $leakPattern -- . ':(exclude)docs/archive/**' 2>$null
 if ($LASTEXITCODE -eq 1) {
-    Add-Result 'PASS' 'no secrets or current-user paths in tracked files (RUNBOOK history excluded)'
+    Add-Result 'PASS' 'no secrets or current-user paths in tracked files (archive excluded)'
 } elseif ($LASTEXITCODE -eq 0) {
     Add-Result 'FAIL' "potential leak(s):`n$($leaks | Select-Object -First 10)"
 } else {
