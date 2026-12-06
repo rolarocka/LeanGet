@@ -2,6 +2,17 @@
 
 All notable changes to **LeanGet** are documented in this file.
 
+## [Unreleased]
+
+### Fixed
+- **Mini-View (`src/ui/mini_view.rs`):**
+  - The compact bar's minimum height grows from 64 to 76 px, so the aggregate progress bar and the resize grip are no longer clipped at the default height.
+  - The paused state shows how many downloads are paused instead of a contradictory *Ready* line, and the detail list no longer stops at ten rows while still scrolling.
+  - Expanding from the auto-collapsed pill clamps against the monitor work area including the invisible DWM border, so a pill parked in the bottom-right corner no longer expands half off-screen or under the taskbar.
+  - The Dynamic Pill now collapses again after the pointer has been over the window: GPUI only reports element hover on mouse moves, so the old flag kept the pill expanded after the cursor left.
+  - Dragging the window can no longer leave it off-screen: each drag step clamps to the work area of the monitor under the cursor, so it stays reachable and still follows across monitors.
+  - The Mini-View no longer has a native resize frame: dragging the window border could shrink it below the compact bar's 280x76 layout and clip the title, buttons and opacity label. The in-app grip still resizes (clamped), and the Dynamic Pill still collapses to its 168x34 form.
+
 ## [0.1.6] - 2026-12-06
 
 ### Added

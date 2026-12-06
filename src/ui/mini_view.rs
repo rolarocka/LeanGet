@@ -6,12 +6,13 @@ use gpui::{
     Window, canvas, div, prelude::*, px, size,
 };
 
-use crate::config::{MiniBackdrop, MiniWindowPos};
+use crate::config::{Config, MiniBackdrop, MiniWindowPos};
 use crate::core::model::{AddDownloadRequest, DownloadItem, DownloadStatus, EngineSnapshot};
 use crate::io::win32_window::{
-    PhysicalPoint, PhysicalRect, apply_mini_backdrop, clamp_to_nearest_monitor,
-    configure_mini_window, get_cursor_pos, get_window_rect, release_capture, set_capture,
-    set_window_bounds, set_window_position, snap_to_nearest_monitor_edges,
+    PhysicalPoint, PhysicalRect, apply_mini_backdrop, clamp_rect_to_monitor_at_point,
+    clamp_to_nearest_monitor, configure_mini_window, get_cursor_pos, get_window_rect,
+    release_capture, set_capture, set_window_bounds, set_window_position,
+    snap_to_nearest_monitor_edges,
 };
 use crate::ui::theme::{ThemeTokens, metrics};
 use crate::ui::icon;
@@ -21,10 +22,16 @@ use crate::ui::{
 };
 
 pub const MINI_WIDTH_PX: f32 = 300.0;
-pub const MINI_HEIGHT_PX: f32 = 64.0;
+/// Height of the compact bar. Two 13 px text lines plus the aggregate progress bar and the
+/// resize grip need ~73 logical px; at the old 64 px the bottom row was clipped, so the compact
+/// bar showed neither its progress track nor the grip.
+pub const MINI_HEIGHT_PX: f32 = 76.0;
 const MINI_MIN_WIDTH: f32 = 280.0;
 const MINI_MAX_WIDTH: f32 = 760.0;
-const MINI_MIN_HEIGHT: f32 = 64.0;
+const MINI_MIN_HEIGHT: f32 = 76.0;
+// Two 13 px text lines plus the 4 px progress track and the grip need ~73 logical px; a lower
+// minimum clips the bottom row, which is how the compact bar lost its progress bar and grip.
+const _: () = assert!(MINI_MIN_HEIGHT >= 76.0);
 const MINI_MAX_HEIGHT: f32 = 520.0;
 const MINI_PILL_WIDTH_PX: f32 = 168.0;
 const MINI_PILL_HEIGHT_PX: f32 = 34.0;
@@ -135,13 +142,8 @@ impl MiniView {
                 cx.background_executor().timer(Duration::from_secs(1)).await;
                 let keep_going = weak_self.update(cx, |this, cx| {
                     let cfg = this.shared.config_snapshot();
-                    let should_collapse = cfg.mini_auto_collapse
-                        && this.snapshot.active_count == 0
-                        && !this.hovered
-                        && this.drag_origin.is_none()
-                        && this.resize_origin.is_none()
-                        && this.shared.active_browser_intake().is_none()
-                        && this.last_active_at.elapsed() >= Duration::from_secs(AUTO_COLLAPSE_IDLE_SECS);
+                    let intake_pulse = this.shared.active_browser_intake().is_some();
+                    let should_collapse = this.wants_pill(&cfg, intake_pulse);
                     if should_collapse != this.pill_collapsed {
                         cx.notify();
                     }
@@ -198,6 +200,18 @@ impl MiniView {
         cx.notify();
     }
 
+    /// Single source of truth for the Dynamic Pill decision. The 1 s idle check and `render`
+    /// both used to carry their own copy of this predicate and could drift apart.
+    fn wants_pill(&self, cfg: &Config, intake_pulse: bool) -> bool {
+        cfg.mini_auto_collapse
+            && self.snapshot.active_count == 0
+            && !self.hovered
+            && self.drag_origin.is_none()
+            && self.resize_origin.is_none()
+            && !intake_pulse
+            && self.last_active_at.elapsed() >= Duration::from_secs(AUTO_COLLAPSE_IDLE_SECS)
+    }
+
     fn restored_mini_size(&self) -> (f32, f32) {
         let cfg = self.shared.config_snapshot();
         if let Some(pos) = cfg.mini_window_pos {
@@ -219,11 +233,10 @@ impl MiniView {
         if self.configured {
             return;
         }
-        self.configured = true;
-
         let Some(hwnd) = hwnd_from_window(window) else {
             return;
         };
+        self.configured = true;
         let cfg = self.shared.config_snapshot();
         let _ = configure_mini_window(hwnd);
         apply_mini_backdrop(hwnd, cfg.mini_backdrop);
@@ -303,17 +316,16 @@ impl Render for MiniView {
             1.0
         };
 
+        // GPUI dispatches `on_hover` only while a mouse move is processed in this window. When
+        // the pointer leaves, the platform clears its window-hover flag (WM_MOUSELEAVE) but no
+        // further element event arrives, so a stale `hovered` kept the Dynamic Pill expanded
+        // forever. Sync from the platform flag on every frame instead.
+        self.hovered = window.is_window_hovered();
         let has_intake_pulse = self.shared.active_browser_intake().is_some();
         if self.snapshot.active_count > 0 || has_intake_pulse {
             self.last_active_at = Instant::now();
         }
-        let want_pill = cfg.mini_auto_collapse
-            && self.snapshot.active_count == 0
-            && !self.hovered
-            && self.drag_origin.is_none()
-            && self.resize_origin.is_none()
-            && !has_intake_pulse
-            && self.last_active_at.elapsed() >= Duration::from_secs(AUTO_COLLAPSE_IDLE_SECS);
+        let want_pill = self.wants_pill(&cfg, has_intake_pulse);
         if want_pill && !self.pill_collapsed {
             save_mini_position(&self.shared, window);
             self.pill_collapsed = true;
@@ -321,6 +333,7 @@ impl Render for MiniView {
         } else if !want_pill && self.pill_collapsed {
             self.pill_collapsed = false;
             let (rw, rh) = self.restored_mini_size();
+            keep_expansion_on_screen(window, rw, rh);
             window.resize(size(px(rw), px(rh)));
         }
 
@@ -381,32 +394,7 @@ impl Render for MiniView {
             "LeanGet · Idle".to_string()
         };
 
-        let active_eta = self
-            .snapshot
-            .items
-            .iter()
-            .filter(|i| i.status.is_active())
-            .filter_map(|i| i.eta_secs)
-            .max();
-
-        let only_finalizing = self.snapshot.active_count > 0
-            && self
-                .snapshot
-                .items
-                .iter()
-                .filter(|i| i.status.is_active())
-                .all(|i| matches!(i.status, DownloadStatus::Finalizing));
-        let subtitle = if only_finalizing {
-            "Finalizing…".to_string()
-        } else if self.snapshot.active_count > 0 {
-            format!(
-                "{} · ETA {}",
-                format_speed(self.speed_display.total()),
-                format_eta(active_eta)
-            )
-        } else {
-            "Ready".to_string()
-        };
+        let subtitle = compact_subtitle(&self.snapshot, self.speed_display.total());
 
         let progress = self.snapshot.aggregate_progress.unwrap_or(0.0).clamp(0.0, 1.0);
         let pause_icon = if self.snapshot.all_paused {
@@ -442,7 +430,6 @@ impl Render for MiniView {
                             | DownloadStatus::Paused
                     )
                 })
-                .take(10)
                 .cloned()
                 .collect();
             if list.is_empty() {
@@ -518,11 +505,22 @@ impl Render for MiniView {
                                         && let Some(hwnd) = hwnd_from_window(window)
                                         && let Some(cur) = get_cursor_pos()
                                     {
+                                        let Some(current) = get_window_rect(hwnd) else {
+                                            return;
+                                        };
+                                        // Keep the whole window on the monitor under the cursor.
+                                        // The cursor cannot leave the desktop, so the window can
+                                        // never be dragged out of sight, while moving the cursor
+                                        // onto another monitor still takes the window with it.
+                                        let desired =
+                                            dragged_rect(start_cursor, start_win, cur, current);
+                                        let clamped =
+                                            clamp_rect_to_monitor_at_point(desired, cur);
                                         set_window_position(
                                             hwnd,
                                             PhysicalPoint {
-                                                x: start_win.x + (cur.x - start_cursor.x),
-                                                y: start_win.y + (cur.y - start_cursor.y),
+                                                x: clamped.left,
+                                                y: clamped.top,
                                             },
                                         );
                                     }
@@ -991,6 +989,104 @@ fn render_mini_detail_row(
         .child(bar)
 }
 
+/// Shifts the window so the upcoming expansion stays inside the monitor work area. The pill sits
+/// in a corner more often than not; resizing keeps the origin, so a plain resize could push half
+/// of the expanded bar off-screen.
+fn keep_expansion_on_screen(window: &Window, width: f32, height: f32) {
+    let Some(hwnd) = hwnd_from_window(window) else {
+        return;
+    };
+    let Some(rect) = get_window_rect(hwnd) else {
+        return;
+    };
+    let scale = window.scale_factor().max(1.0);
+    // `GetWindowRect` includes the invisible DWM border, so clamping the content size as if it
+    // were the window rect left the right/bottom border hanging over the taskbar. The collapsed
+    // pill's known content size gives the inset without a second window measurement.
+    let inset_w = (rect.width() - (MINI_PILL_WIDTH_PX * scale).round() as i32).max(0);
+    let inset_h = (rect.height() - (MINI_PILL_HEIGHT_PX * scale).round() as i32).max(0);
+    let desired = expansion_rect(rect, width, height, scale, inset_w, inset_h);
+    let clamped = clamp_to_nearest_monitor(desired);
+    if (clamped.left, clamped.top) != (desired.left, desired.top) {
+        set_window_position(
+            hwnd,
+            PhysicalPoint {
+                x: clamped.left,
+                y: clamped.top,
+            },
+        );
+    }
+}
+
+/// Screen rect the window would occupy at `cursor` during a drag, keeping the grab offset and
+/// the current window size.
+fn dragged_rect(
+    start_cursor: PhysicalPoint,
+    start_window: PhysicalPoint,
+    cursor: PhysicalPoint,
+    current: PhysicalRect,
+) -> PhysicalRect {
+    let left = start_window.x + (cursor.x - start_cursor.x);
+    let top = start_window.y + (cursor.y - start_cursor.y);
+    PhysicalRect {
+        left,
+        top,
+        right: left + current.width(),
+        bottom: top + current.height(),
+    }
+}
+
+/// Window rect an expansion would occupy, including the invisible DWM border: content size at
+/// the current origin plus the border inset measured on the collapsed pill.
+fn expansion_rect(
+    current: PhysicalRect,
+    width: f32,
+    height: f32,
+    scale: f32,
+    inset_w: i32,
+    inset_h: i32,
+) -> PhysicalRect {
+    let content_w = (width * scale).round() as i32;
+    let content_h = (height * scale).round() as i32;
+    PhysicalRect {
+        left: current.left,
+        top: current.top,
+        right: current.left + content_w + inset_w,
+        bottom: current.top + content_h + inset_h,
+    }
+}
+
+/// Second line of the compact bar. Kept out of `render` so the idle, finalizing and paused
+/// wording is unit-testable without a window; a paused queue used to claim "Ready".
+fn compact_subtitle(snapshot: &EngineSnapshot, speed_bps: u64) -> String {
+    let only_finalizing = snapshot.active_count > 0
+        && snapshot
+            .items
+            .iter()
+            .filter(|i| i.status.is_active())
+            .all(|i| matches!(i.status, DownloadStatus::Finalizing));
+    if only_finalizing {
+        "Finalizing…".to_string()
+    } else if snapshot.active_count > 0 {
+        let active_eta = snapshot
+            .items
+            .iter()
+            .filter(|i| i.status.is_active())
+            .filter_map(|i| i.eta_secs)
+            .max();
+        format!("{} · ETA {}", format_speed(speed_bps), format_eta(active_eta))
+    } else if snapshot.all_paused {
+        let paused = snapshot
+            .items
+            .iter()
+            .filter(|i| matches!(i.status, DownloadStatus::Paused))
+            .count();
+        format!("{paused} paused")
+    } else {
+        "Ready".to_string()
+    }
+}
+
 fn mini_btn(
     theme: ThemeTokens,
     surface_alpha: f32,
@@ -1098,6 +1194,114 @@ fn save_mini_position(shared: &SharedAppContext, window: &Window) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn item(status: DownloadStatus) -> DownloadItem {
+        DownloadItem {
+            id: crate::core::model::DownloadId(1),
+            url: "https://example.com/a.bin".to_string(),
+            filename: "a.bin".to_string(),
+            target_path: std::path::PathBuf::from("C:/dl/a.bin"),
+            part_path: std::path::PathBuf::from("C:/dl/a.bin.leanget.part"),
+            meta_path: std::path::PathBuf::from("C:/dl/a.bin.leanget.meta"),
+            status,
+            total_bytes: Some(1024),
+            downloaded_bytes: 0,
+            speed_bps: 0,
+            eta_secs: None,
+            supports_ranges: true,
+            etag: None,
+            last_modified: None,
+            referrer: None,
+            user_agent: None,
+            cookies: None,
+            had_cookies: false,
+            created_at_unix: 0,
+            segment_progress: Vec::new(),
+            expected_sha256: None,
+            sha256_verified: None,
+        }
+    }
+
+    fn snapshot(items: Vec<DownloadItem>) -> EngineSnapshot {
+        let active_count = items.iter().filter(|i| i.status.is_active()).count();
+        let all_paused = !items.is_empty()
+            && items
+                .iter()
+                .filter(|i| i.status != DownloadStatus::Completed)
+                .all(|i| matches!(i.status, DownloadStatus::Paused));
+        EngineSnapshot {
+            active_count,
+            all_paused,
+            items: Arc::new(items.into()),
+            ..EngineSnapshot::default()
+        }
+    }
+
+    #[test]
+    fn dragged_rect_keeps_the_grab_offset_and_window_size() {
+        let current = PhysicalRect {
+            left: 200,
+            top: 150,
+            right: 675,
+            bottom: 550,
+        };
+        let rect = dragged_rect(
+            PhysicalPoint { x: 500, y: 400 },
+            PhysicalPoint { x: 200, y: 150 },
+            PhysicalPoint { x: 800, y: 500 },
+            current,
+        );
+        assert_eq!(rect.left, 500);
+        assert_eq!(rect.top, 250);
+        assert_eq!(rect.width(), current.width());
+        assert_eq!(rect.height(), current.height());
+    }
+
+    #[test]
+    fn expansion_rect_adds_the_dwm_border_inset() {
+        let pill = PhysicalRect {
+            left: 1692,
+            top: 977,
+            right: 1920,
+            bottom: 1030,
+        };
+        // 300x76 logical at 125% is 375x95 content; the pill's 228x53 rect has an 18x10 inset,
+        // so the expanded window rect must be 375+18 by 95+10, not just the content size.
+        let rect = expansion_rect(pill, 300.0, 76.0, 1.25, 18, 10);
+        assert_eq!(rect.left, 1692);
+        assert_eq!(rect.top, 977);
+        assert_eq!(rect.width(), 375 + 18);
+        assert_eq!(rect.height(), 95 + 10);
+    }
+
+    #[test]
+    fn compact_subtitle_reports_paused_count_instead_of_ready() {
+        let paused = snapshot(vec![
+            item(DownloadStatus::Paused),
+            item(DownloadStatus::Paused),
+        ]);
+        assert_eq!(compact_subtitle(&paused, 0), "2 paused");
+    }
+
+    #[test]
+    fn compact_subtitle_shows_speed_and_eta_for_active_downloads() {
+        let active = snapshot(vec![item(DownloadStatus::Downloading)]);
+        assert_eq!(
+            compact_subtitle(&active, 1_048_576),
+            format!("{} · ETA {}", format_speed(1_048_576), format_eta(None))
+        );
+    }
+
+    #[test]
+    fn compact_subtitle_prefers_finalizing_over_idle() {
+        let finalizing = snapshot(vec![item(DownloadStatus::Finalizing)]);
+        assert_eq!(compact_subtitle(&finalizing, 0), "Finalizing…");
+    }
+
+    #[test]
+    fn compact_subtitle_is_ready_when_nothing_is_queued() {
+        assert_eq!(compact_subtitle(&EngineSnapshot::default(), 0), "Ready");
+    }
 
     #[test]
     fn compute_resized_dimensions_respects_active_edges_and_bounds() {

@@ -9,7 +9,7 @@ use windows::Win32::Graphics::Dwm::{
     DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect,
+    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, MonitorFromRect,
 };
 use windows::Win32::Security::{
     AdjustTokenPrivileges, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW, SE_PRIVILEGE_ENABLED,
@@ -195,6 +195,37 @@ pub fn clamp_to_nearest_monitor(rect: PhysicalRect) -> PhysicalRect {
         }
     }
     rect
+}
+
+/// Work area of the monitor under `point` (`MONITOR_DEFAULTTONEAREST`).
+pub fn work_area_for_point(point: PhysicalPoint) -> Option<PhysicalRect> {
+    let win_point = POINT {
+        x: point.x,
+        y: point.y,
+    };
+    // SAFETY: `win_point` is a valid stack `POINT` and `info` has `cbSize` initialized.
+    unsafe {
+        let monitor = MonitorFromPoint(win_point, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        GetMonitorInfoW(monitor, &mut info)
+            .as_bool()
+            .then_some(PhysicalRect {
+                left: info.rcWork.left,
+                top: info.rcWork.top,
+                right: info.rcWork.right,
+                bottom: info.rcWork.bottom,
+            })
+    }
+}
+
+/// Clamps `rect` to the work area of the monitor under `point`. Dragging anchors the clamp to
+/// the cursor: the cursor cannot leave the desktop, so the window stays reachable even while
+/// crossing between monitors.
+pub fn clamp_rect_to_monitor_at_point(rect: PhysicalRect, point: PhysicalPoint) -> PhysicalRect {
+    work_area_for_point(point).map_or(rect, |work| clamp_rect_to_work_area(rect, work))
 }
 
 /// Configures the floating Mini-View window as `HWND_TOPMOST` + `WS_EX_TOOLWINDOW`
@@ -677,6 +708,23 @@ pub fn is_user_do_not_disturb() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clamping_to_the_monitor_at_a_point_keeps_the_rect_inside_its_work_area() {
+        let point = PhysicalPoint { x: 10, y: 10 };
+        let Some(work) = work_area_for_point(point) else {
+            return; // Headless CI has no monitor; the pure clamp is covered below.
+        };
+        let rect = PhysicalRect {
+            left: -4000,
+            top: -4000,
+            right: -3525,
+            bottom: -3600,
+        };
+        let clamped = clamp_rect_to_monitor_at_point(rect, point);
+        assert!(clamped.left >= work.left && clamped.top >= work.top);
+        assert!(clamped.right <= work.right && clamped.bottom <= work.bottom);
+    }
 
     #[test]
     fn clamps_offscreen_rect_to_work_area() {
