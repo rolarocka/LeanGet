@@ -2470,14 +2470,6 @@ impl Render for MainView {
                                 self.snapshot.active_count,
                                 format_speed(self.speed_display.total())
                             ))
-                            .when(self.snapshot.stats.total_completed_count > 0, |el| {
-                                let st = self.snapshot.stats;
-                                el.child("·").child(format!(
-                                    "{} done ({})",
-                                    st.total_completed_count,
-                                    format_bytes(st.total_bytes_downloaded)
-                                ))
-                            })
                             .child(
                                 div()
                                     .flex()
