@@ -32,6 +32,7 @@ All notable changes to **LeanGet** are documented in this file.
 - **License generator (LG-037):** crates without a bundled license file whose SPDX does not offer MIT (e.g. Apache-only) are listed separately, warned about loudly on stderr, and fail the generator under `LEANGET_LICENSES_STRICT=1` instead of silently inheriting MIT text; `THIRD_PARTY_LICENSES.txt` regenerated.
 - **Docs honesty (LG-035, LG-038):** site license wording corrected to GPL-3.0-only; icon provenance for `leanget.ico`/`extension/icons/*` recorded as undocumented in the notices; PRIVACY tabs/log inventory corrected (incognito classification, Velopack/window log notes) and manifest-key custody added to the store listing plan.
 - **Dependency audit (Wave 3):** `cargo audit` runs as the `audit-dependencies` CI job (RustSec advisories over `Cargo.lock`).
+- **DPAPI referrer sealing (Wave 3):** persisted referrers in `state.toml` are sealed with Windows DPAPI (`dpapi1:` ciphertext for the current user) and unsealed at load; pre-sealing state files migrate on the next save, and values sealed for another user/machine are dropped with a log line. Download URLs (signed query parameters) remain plaintext as documented in `PRIVACY.md` section 5.
 
 ## [0.1.7] - 2026-12-06
 

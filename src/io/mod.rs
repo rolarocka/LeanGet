@@ -1,5 +1,6 @@
 pub mod atomic_fs;
 pub mod diag;
+pub mod dpapi;
 pub mod ipc;
 pub mod native_host_reg;
 pub mod persist;

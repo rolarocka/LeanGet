@@ -476,7 +476,21 @@ impl PersistedState {
 
         match toml::from_str::<Self>(&raw) {
             Ok(mut state) => {
+                // DPAPI-sealed referrers (state files written by current builds) are
+                // unsealed here; plaintext referrers from older files pass through
+                // (migration), and values sealed for another user/machine are dropped
+                // with one log line instead of failing the whole load.
+                let mut unseal_failures = 0u32;
                 for item in &mut state.items {
+                    if let Some(referrer) = &item.referrer {
+                        match crate::io::dpapi::unseal_from_storage(referrer) {
+                            Ok(value) => item.referrer = value,
+                            Err(_) => {
+                                item.referrer = None;
+                                unseal_failures += 1;
+                            }
+                        }
+                    }
                     if matches!(
                         item.status,
                         DownloadStatus::Downloading | DownloadStatus::Probing | DownloadStatus::Queued
@@ -498,6 +512,11 @@ impl PersistedState {
                         }
                     }
                 }
+                if unseal_failures > 0 {
+                    crate::io::diag::note(&format!(
+                        "dropped {unseal_failures} sealed referrer(s) that could not be unsealed (different Windows user or machine?)"
+                    ));
+                }
                 state
             }
             Err(_) => {
@@ -508,9 +527,33 @@ impl PersistedState {
     }
 
     pub fn save_to(&self, path: &Path) -> Result<(), ConfigError> {
-        let encoded = toml::to_string_pretty(self)?;
+        // DPAPI-seal referrers on a clone so the in-memory state (and the caller's copy)
+        // always carries plaintext; only the bytes on disk are sealed.
+        let mut sealed = self.clone();
+        seal_referrers(&mut sealed.items);
+        let encoded = toml::to_string_pretty(&sealed)?;
         atomic_fs::write_atomic(path, encoded.as_bytes())?;
         Ok(())
+    }
+}
+
+/// Seals every non-empty referrer for storage (DPAPI, current user). A sealing failure
+/// leaves that referrer in plaintext for this save and is reported once — losing the
+/// download row over a sealing hiccup would be worse than a plaintext referrer.
+fn seal_referrers(items: &mut [DownloadItem]) {
+    let mut failures = 0u32;
+    for item in items {
+        if let Some(referrer) = &item.referrer {
+            match crate::io::dpapi::seal_for_storage(referrer) {
+                Ok(sealed) => item.referrer = Some(sealed),
+                Err(_) => failures += 1,
+            }
+        }
+    }
+    if failures > 0 {
+        crate::io::diag::note(&format!(
+            "DPAPI sealing failed for {failures} referrer(s); stored unsealed this save"
+        ));
     }
 }
 
@@ -939,6 +982,103 @@ mod tests {
         assert_eq!(loaded.items[0].speed_bps, 0);
         assert_eq!(loaded.items[0].eta_secs, Some(0));
         assert_eq!(loaded.post_processing.len(), 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn state_with_referrer(dir: &Path, referrer: Option<&str>) -> PersistedState {
+        PersistedState {
+            items: vec![DownloadItem {
+                id: DownloadId(1),
+                url: "https://example.com/file.zip".into(),
+                filename: "file.zip".into(),
+                target_path: dir.join("file.zip"),
+                part_path: dir.join("file.zip.leanget.part"),
+                meta_path: dir.join("file.zip.leanget.meta"),
+                status: DownloadStatus::Paused,
+                total_bytes: Some(1000),
+                downloaded_bytes: 500,
+                speed_bps: 0,
+                eta_secs: None,
+                supports_ranges: true,
+                etag: None,
+                last_modified: None,
+                referrer: referrer.map(str::to_string),
+                user_agent: None,
+                cookies: None,
+                had_cookies: false,
+                url_auth_header: None,
+                had_url_auth: false,
+                post_phase: None,
+                post_started_unix: None,
+                created_at_unix: 1,
+                segment_progress: Vec::new(),
+                expected_sha256: None,
+                sha256_verified: None,
+            }],
+            stats: PersistedStats::default(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn referrer_is_dpapi_sealed_on_disk_and_roundtrips() {
+        let dir = std::env::temp_dir().join(format!("leanget_dpapi_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("state.toml");
+        let referrer = "https://example.com/page?token=SECRET123";
+        let state = state_with_referrer(&dir, Some(referrer));
+
+        state.save_to(&path).expect("save state");
+        let saved = fs::read_to_string(&path).expect("saved text");
+        assert!(saved.contains("dpapi1:"), "referrer must be DPAPI-sealed: {saved}");
+        assert!(!saved.contains("SECRET123"), "plaintext token leaked to disk: {saved}");
+
+        let loaded = PersistedState::load_from(&path);
+        assert_eq!(loaded.items[0].referrer.as_deref(), Some(referrer));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plaintext_referrer_from_old_state_loads_and_resaves_sealed() {
+        let dir = std::env::temp_dir().join(format!("leanget_dpapi_migrate_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        let path = dir.join("state.toml");
+        let referrer = "https://example.com/page?token=SECRET123";
+        // Pre-sealing format: write the TOML directly, bypassing save_to's sealing.
+        let legacy = toml::to_string_pretty(&state_with_referrer(&dir, Some(referrer)))
+            .expect("serialize legacy");
+        fs::write(&path, legacy).expect("write legacy");
+
+        let loaded = PersistedState::load_from(&path);
+        assert_eq!(loaded.items[0].referrer.as_deref(), Some(referrer));
+
+        loaded.save_to(&path).expect("save migrated");
+        let saved = fs::read_to_string(&path).expect("saved text");
+        assert!(saved.contains("dpapi1:"), "migrated state must be sealed: {saved}");
+        assert!(!saved.contains("SECRET123"), "plaintext token leaked after migration: {saved}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_sealed_referrer_loads_as_none_without_losing_the_row() {
+        let dir = std::env::temp_dir().join(format!("leanget_dpapi_corrupt_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        let path = dir.join("state.toml");
+        let corrupt = toml::to_string_pretty(&state_with_referrer(
+            &dir,
+            Some("dpapi1:!!!not-valid-base64!!!"),
+        ))
+        .expect("serialize corrupt");
+        fs::write(&path, corrupt).expect("write corrupt");
+
+        let loaded = PersistedState::load_from(&path);
+        assert_eq!(loaded.items.len(), 1);
+        assert_eq!(loaded.items[0].referrer, None);
 
         let _ = fs::remove_dir_all(&dir);
     }

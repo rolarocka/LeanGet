@@ -1,0 +1,203 @@
+//! DPAPI sealing for secrets that must persist at rest (currently: download referrers,
+//! which often carry signed page-URL tokens). Values are sealed with the current Windows
+//! user's DPAPI master key (`CryptProtectData`, no UI, no entropy blob) and stored as
+//! `dpapi1:<base64>`; other users/machines cannot unseal them, and callers drop the value
+//! (with a log line) instead of guessing.
+
+use windows::Win32::Foundation::{HLOCAL, LocalFree};
+use windows::Win32::Security::Cryptography::{
+    CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData,
+};
+use windows::core::PCWSTR;
+
+/// Stored-value prefix marking DPAPI-sealed text (versioned for future algorithm changes).
+pub(crate) const SEALED_PREFIX: &str = "dpapi1:";
+
+/// RAII owner for a DPAPI output blob (`LocalFree` on drop).
+struct BlobGuard(*mut u8);
+
+impl Drop for BlobGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: `self.0` was allocated by CryptProtectData/CryptUnprotectData.
+            unsafe {
+                let _ = LocalFree(Some(HLOCAL(self.0.cast())));
+            }
+        }
+    }
+}
+
+fn crypt_blob(data: &[u8]) -> CRYPT_INTEGER_BLOB {
+    CRYPT_INTEGER_BLOB {
+        cbData: data.len() as u32,
+        pbData: data.as_ptr().cast_mut(),
+    }
+}
+
+fn protect(data: &[u8]) -> Result<Vec<u8>, String> {
+    if data.is_empty() {
+        return Err("cannot DPAPI-protect an empty value".to_string());
+    }
+    let input = crypt_blob(data);
+    let mut output = CRYPT_INTEGER_BLOB::default();
+    // SAFETY: `input` borrows `data` for the call only; no prompt struct and no reserved
+    // parameter are used, and the UI-forbidden flag keeps a headless GUI build from ever
+    // showing a DPAPI prompt. The output blob is freed by `BlobGuard` after copying.
+    unsafe {
+        CryptProtectData(
+            &input,
+            PCWSTR::null(),
+            None,
+            None,
+            None,
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &mut output,
+        )
+        .map_err(|e| format!("CryptProtectData failed: {e}"))?;
+    }
+    let guard = BlobGuard(output.pbData);
+    // SAFETY: on success the output blob is a valid `cbData`-byte buffer owned by `guard`.
+    let sealed = unsafe { std::slice::from_raw_parts(output.pbData, output.cbData as usize) }.to_vec();
+    drop(guard);
+    Ok(sealed)
+}
+
+fn unprotect(data: &[u8]) -> Result<Vec<u8>, String> {
+    if data.is_empty() {
+        return Err("cannot DPAPI-unprotect an empty value".to_string());
+    }
+    let input = crypt_blob(data);
+    let mut output = CRYPT_INTEGER_BLOB::default();
+    // SAFETY: same call discipline as `protect`; the output blob is freed after copying.
+    unsafe {
+        CryptUnprotectData(
+            &input,
+            None,
+            None,
+            None,
+            None,
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &mut output,
+        )
+        .map_err(|e| format!("CryptUnprotectData failed: {e}"))?;
+    }
+    let guard = BlobGuard(output.pbData);
+    // SAFETY: on success the output blob is a valid `cbData`-byte buffer owned by `guard`.
+    let plain = unsafe { std::slice::from_raw_parts(output.pbData, output.cbData as usize) }.to_vec();
+    drop(guard);
+    Ok(plain)
+}
+
+fn base64_encode(data: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
+        let n = u32::from(b[0]) << 16 | u32::from(b[1]) << 8 | u32::from(b[2]);
+        out.push(ALPHABET[(n >> 18) as usize & 63] as char);
+        out.push(ALPHABET[(n >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 {
+            ALPHABET[(n >> 6) as usize & 63] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            ALPHABET[n as usize & 63] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+fn base64_decode(input: &str) -> Result<Vec<u8>, String> {
+    fn value(byte: u8) -> Result<u32, String> {
+        match byte {
+            b'A'..=b'Z' => Ok(u32::from(byte - b'A')),
+            b'a'..=b'z' => Ok(u32::from(byte - b'a') + 26),
+            b'0'..=b'9' => Ok(u32::from(byte - b'0') + 52),
+            b'+' => Ok(62),
+            b'/' => Ok(63),
+            _ => Err("invalid base64 character".to_string()),
+        }
+    }
+    let bytes = input.as_bytes();
+    if !bytes.len().is_multiple_of(4) {
+        return Err("base64 length is not a multiple of 4".to_string());
+    }
+    let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
+    for chunk in bytes.chunks(4) {
+        let padding = chunk.iter().filter(|&&b| b == b'=').count();
+        if padding > 2 {
+            return Err("invalid base64 padding".to_string());
+        }
+        let mut n: u32 = 0;
+        for (i, &byte) in chunk.iter().enumerate() {
+            let bits = if byte == b'=' { 0 } else { value(byte)? };
+            n |= bits << (18 - 6 * i);
+        }
+        out.push((n >> 16) as u8);
+        if padding < 2 {
+            out.push((n >> 8) as u8);
+        }
+        if padding < 1 {
+            out.push(n as u8);
+        }
+    }
+    Ok(out)
+}
+
+/// Seals `plain` for storage. Empty text and already-sealed text pass through unchanged
+/// (idempotent, so re-saving a loaded state never double-seals).
+pub(crate) fn seal_for_storage(plain: &str) -> Result<String, String> {
+    if plain.is_empty() || plain.starts_with(SEALED_PREFIX) {
+        return Ok(plain.to_string());
+    }
+    Ok(format!(
+        "{SEALED_PREFIX}{}",
+        base64_encode(&protect(plain.as_bytes())?)
+    ))
+}
+
+/// Reverses [`seal_for_storage`]. Plaintext values (state files from before sealing) pass
+/// through unchanged (migration); sealed values that fail to decode/unprotect return
+/// `Err` and the caller drops the value.
+pub(crate) fn unseal_from_storage(stored: &str) -> Result<Option<String>, String> {
+    let Some(encoded) = stored.strip_prefix(SEALED_PREFIX) else {
+        return Ok(Some(stored.to_string()));
+    };
+    let bytes = base64_decode(encoded)?;
+    let plain = unprotect(&bytes)?;
+    String::from_utf8(plain)
+        .map(Some)
+        .map_err(|e| format!("unsealed value is not valid UTF-8: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn seal_unseal_roundtrip_and_plaintext_passthrough() {
+        let sealed = seal_for_storage("https://example.com/page?token=SECRET").expect("seal");
+        assert!(sealed.starts_with(SEALED_PREFIX), "{sealed}");
+        assert!(!sealed.contains("SECRET"), "{sealed}");
+        assert_eq!(
+            unseal_from_storage(&sealed).expect("unseal").as_deref(),
+            Some("https://example.com/page?token=SECRET")
+        );
+        // Idempotent re-seal and plaintext migration passthrough.
+        assert_eq!(seal_for_storage(&sealed).expect("reseal"), sealed);
+        assert_eq!(
+            unseal_from_storage("https://example.com/plain").expect("plain"),
+            Some("https://example.com/plain".to_string())
+        );
+        assert_eq!(seal_for_storage("").expect("empty"), "");
+    }
+
+    #[test]
+    fn corrupt_sealed_values_are_errors() {
+        assert!(unseal_from_storage("dpapi1:!!!").is_err());
+        assert!(unseal_from_storage("dpapi1:aGVsbG8=").is_err(), "valid base64, not DPAPI");
+    }
+}
