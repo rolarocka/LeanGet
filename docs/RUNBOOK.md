@@ -5,16 +5,16 @@ checked for personal data, what went wrong before, and what is still open. Read 
 [AGENTS.md](../AGENTS.md) (coding rules) and [INDEX.md](../INDEX.md) (file map). Keep this file
 current: when you change a process or learn a trap, update it in the same commit.
 
-_Last updated: 2026-12-06 (0.1.7 Mini-View and status-bar pass `28590ec`/`18768b0`, version
-bump `7e57c98`, gates green; `v0.1.5`-`v0.1.7` are still untagged; section 22)._
+_Last updated: 2026-12-06 (0.1.7 Mini-View/status-bar pass, local release published as
+`v0.1.7`, CI whitespace gate fixed; sections 22 and 23)._
 
 ## 1. Status snapshot
 
 | Item | State |
 |---|---|
-| Version | `main` is at **0.1.7** (`Cargo.toml`, `Cargo.lock`, extension `manifest.json`, `packaging/leanget.iss`), bumped in `7e57c98` on 2026-12-06 on top of the Mini-View/status-bar commits `28590ec`/`18768b0` and the 0.1.6 appearance/updater pass `8bc375e`; gates are green (section 22), but **no tag or release exists for 0.1.5, 0.1.6 or 0.1.7** (the 0.1.5 assets were built locally on 2026-12-03, section 21, and never published). The latest release is still **GitHub Release `v0.1.4`** on 2026-12-02 from `45a6bb2` (private repository), Setup SHA-256 `959a4117…e11baf`; the uploaded assets match `SHA256SUMS.txt`, and a downloaded copy was re-hashed. The Setup is installed on the owner's machine. `v0.1.0`–`v0.1.3` remain as earlier releases (0.1.0–0.1.2 need the VC++ runtime, see section 10). |
+| Version | `main` is at **0.1.7** (`Cargo.toml`, `Cargo.lock`, extension `manifest.json`, `packaging/leanget.iss`). **GitHub Release `v0.1.7`** exists since 2026-12-06: tag `v0.1.7` -> `a29451e`, built locally (section 23), Setup SHA-256 `37fcb45a…`, portable ZIP `64389e87…`, marked *Latest*. 0.1.5 and 0.1.6 never had a release of their own and are contained in 0.1.7. `v0.1.4` (2026-12-02, `45a6bb2`, Setup `959a4117…e11baf`) and `v0.1.0`–`v0.1.3` remain as earlier releases (0.1.0–0.1.2 need the VC++ runtime, see section 10). |
 | Repository | GitHub `rolarocka/LeanGet`, **private**. The owner decided (2026-11-28) to keep it private until the Actions quota returns and will say when to make it public. Only `main` exists; work lands there directly (section 2). |
-| GitHub Actions | **Blocked** as of the last observed run: the `v0.1.4` push on 2026-12-02 started a workflow that failed with the billing message, and no tag has been pushed since (checked 2026-12-06). Releases are built locally (section 4). |
+| GitHub Actions | **Working again (2026-12-06).** The `v0.1.7` tag run `47649964205` executed the pipeline and failed only in *Tracked-file whitespace*, because the runner appends `exit $LASTEXITCODE` to every pwsh step and `git grep` exits 1 on a clean scan; fixed in `0266bff`. The billing block from November no longer applies. A tag push now starts a real build whose upload step replaces same-named release assets (section 23). |
 | Release assets | `LeanGet.App-win-Setup.exe`, `LeanGet.App-<version>-full.nupkg` (plus `-delta.nupkg` when the previous Velopack release could be downloaded), `releases.win.json`, `assets.win.json`, `RELEASES`, `LeanGet-v<version>-win64-portable.zip`, `SHA256SUMS.txt`, built by `packaging/release-local.ps1`. The standalone exe is no longer published (decided 2026-12-01). |
 | In-app update | Installed copies: Velopack via `github.com/rolarocka/LeanGet/releases/latest/download/releases.win.json` (`src/core/app_update.rs`); portable/dev: `api.github.com/.../releases/latest`. Both fail (404) until the repository is public. Not a bug. **Every release must carry the Velopack feed files**, or installed copies stop seeing updates. |
 | Code signing | **Decided 2026-12-01: no signing.** The README explains the SmartScreen dialog and the `SHA256SUMS.txt` check. A later Microsoft Store listing would be signed by the Store. |
@@ -143,9 +143,11 @@ or running `cargo clean`, is safe; the next build compiles everything again.
    git tag -a v0.1.1 -m "LeanGet 0.1.1" <commit>; git push origin v0.1.1
    ```
    With working Actions this push alone builds and publishes the release
-   (`.github/workflows/release.yml`); skip step 4 then. While Actions is blocked the run fails at
-   once ("recent account payments have failed or your spending limit needs to be increased"), which
-   is expected.
+   (`.github/workflows/release.yml`); skip step 4 then. Its upload step (`softprops/action-gh-release`)
+   replaces assets with the same names, so never push a tag for a release that was already published
+   from a local build: either let CI publish, or publish locally first and cancel the CI run before
+   its upload step (section 23). If Actions is blocked again, the run fails at once ("recent account
+   payments have failed or your spending limit needs to be increased").
 4. **Publish the release** (needs the owner's explicit OK; assets path from step 2):
    ```powershell
    gh release create v0.1.1 <assets>\*.zip <assets>\*.exe <assets>\*.nupkg <assets>\*.json `
@@ -729,8 +731,29 @@ Open:
   (327 lib, 4 main, 9 host, 9 `remote_zip_ranges`, 0 failed, 0 ignored); `batch.test.js`,
   `sender.test.js`, `protocol.test.js` and `eligibility.test.js` PASS in `extension/`;
   the trailing-whitespace `git grep` returned no matches.
-- **Not run:** `cargo build --release` and the portable smoke copy, `packaging\release-local.ps1`,
-  and a live UI check of the Mini-View changes.
-- **Open:** no `v0.1.5`-`v0.1.7` tag or release exists (`gh release list` still shows `v0.1.4` as
-  *Latest*), so installed and portable copies keep updating against 0.1.4. Publishing 0.1.7 means
-  section 4 steps 2-4, and 0.1.6 ends up with no release of its own.
+- **Release:** `packaging\release-local.ps1` ran later the same day (exit 0) and published `v0.1.7`
+  with the gates above; section 23 has the asset hashes.
+- **Still unverified:** a live UI check of the Mini-View changes; the portable smoke run only proves
+  that the main window opens.
+
+## 23. Release 0.1.7 published - 2026-12-06
+
+- **Built locally** with `pwsh -File packaging\release-local.ps1` (exit 0) from `a29451e`: clippy,
+  the test suite, the four `node` tests, both binary scans and the portable smoke run passed;
+  `cargo fmt --check` printed its usual "rustfmt not installed" warning.
+- **Tag and release:** annotated tag `v0.1.7` -> `a29451e`, pushed, then
+  `gh release create v0.1.7 ... --latest --verify-tag` on the private repository. Assets: Setup
+  (15,330,310 B), portable ZIP (5,588,818 B), full nupkg (7,815,686 B), `releases.win.json`,
+  `assets.win.json`, `RELEASES`, `SHA256SUMS.txt`. Setup SHA-256 `37fcb45a…`, portable ZIP
+  `64389e87…`. The Setup and the ZIP were downloaded again from the release and re-hashed: both
+  match `SHA256SUMS.txt` and the GitHub asset digests.
+- **No delta package:** `vpk download github` gets a 404 while the repository is private, so the
+  feed carries only the full package. No signing parameters are set (section 1, code signing).
+- **CI is no longer billing-blocked.** The tag push started run `47649964205`; it failed in
+  *Tracked-file whitespace* because the runner appends `exit $LASTEXITCODE` to every pwsh step and
+  `git grep` exits 1 when nothing matches. Fixed in `0266bff` (end the step with `exit 0`); the
+  runner wrapper was reproduced locally and the step now exits 0 on a clean scan. The run never
+  reached its upload step, so it did not touch the published assets.
+- **Trap - CI replaces release assets.** `softprops/action-gh-release` overwrites assets with the
+  same names, and a tag push rebuilds them on the runner with a fresh `SHA256SUMS.txt`. For a
+  locally built release, cancel the tag run before its upload step, or let CI publish alone.
