@@ -25,6 +25,10 @@ _Last updated: 2026-12-06 (0.1.7 Mini-View/status-bar pass, local release publis
 - **Ask before anything outward-facing**: commit, push, tag, release, force-push, deleting a tag or
   release. The owner gives scoped approvals ("commit and push", "retag and publish"); an approval
   does not carry over to new changes. Stage explicit paths only (no `git add .`, no `--no-verify`).
+- **Ask before starting GitHub Actions** (2026-12-06): a `v*` tag push or `gh workflow run` starts a
+  run only once the owner has said that Actions may be used for that change. The default is local
+  verification (section 3) and the local release script (section 4); a tag run rebuilds and can
+  replace published release assets (section 23).
 - **Never write personal data into the repo, docs, screenshots or binaries** (user profile paths,
   computer name, real e-mail). Use "repository root" instead of absolute local paths.
 - **Work goes straight onto `main`** (owner, 2026-12-02): no pull requests, no leftover branches.
@@ -142,7 +146,7 @@ or running `cargo clean`, is safe; the next build compiles everything again.
    ```powershell
    git tag -a v0.1.1 -m "LeanGet 0.1.1" <commit>; git push origin v0.1.1
    ```
-   With working Actions this push alone builds and publishes the release
+   With the owner's OK to use Actions, this push alone builds and publishes the release
    (`.github/workflows/release.yml`); skip step 4 then. Its upload step (`softprops/action-gh-release`)
    replaces assets with the same names, so never push a tag for a release that was already published
    from a local build: either let CI publish, or publish locally first and cancel the CI run before
