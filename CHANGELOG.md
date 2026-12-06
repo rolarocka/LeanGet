@@ -2,7 +2,7 @@
 
 All notable changes to **LeanGet** are documented in this file.
 
-## [Unreleased]
+## [0.1.6] - 2026-12-06
 
 ### Added
 - **Appearance presets (`src/ui/settings_view/widgets.rs`):** *Tungsten* (warm dark, orange accent), *Blueprint* (cool light, indigo accent) and *Monochrome* (near-white, black accent, strong contrast) join the gallery, which now runs dark → light → high contrast. A new test checks every preset against the same WCAG AA contrast floors as the built-in palettes.
