@@ -27,8 +27,9 @@ use crate::ui::text_input::TextInput;
 use crate::ui::theme::{ThemeTokens, metrics};
 use crate::ui::{
     AppMode, FOCUS_MODE_BPS, SharedAppContext, SpeedDisplay, detect_direct_download_url,
-    extract_http_urls, extract_urls_from_external_paths, format_bytes, format_eta, format_speed,
-    hwnd_from_window, icon, is_activation_key, text_tooltip, tnum,
+    extract_http_urls, extract_urls_from_external_paths, finalizing_label, format_bytes,
+    format_eta, format_speed, hwnd_from_window, icon, is_activation_key, text_tooltip, tnum,
+    unix_now_secs,
 };
 
 actions!(leanget_main, [MainPaste, FocusSearch, CloseOverlay, FocusNext, FocusPrev]);
@@ -264,6 +265,36 @@ impl StatusFilter {
     }
 }
 
+/// Whether a fresh engine snapshot should repaint the full window (LG-008). Structural
+/// changes (membership, completions, the power countdown) always repaint; while the window
+/// is inactive they are the only repaint reason; while active, any visible summary or
+/// smoothed-speed change repaints, and a fully unchanged snapshot is skipped.
+fn main_snapshot_should_notify(
+    prev: &EngineSnapshot,
+    next: &EngineSnapshot,
+    speed_changed: bool,
+    structural: bool,
+    window_active: bool,
+) -> bool {
+    if structural {
+        return true;
+    }
+    if !window_active {
+        return false;
+    }
+    speed_changed
+        || prev.total_speed_bps != next.total_speed_bps
+        || prev.active_count != next.active_count
+        || prev.running_tasks != next.running_tasks
+        || prev.aggregate_progress != next.aggregate_progress
+        || prev.speed_limit_bps != next.speed_limit_bps
+        || prev.all_paused != next.all_paused
+        || prev.has_error != next.has_error
+        || prev.has_completed != next.has_completed
+        || prev.has_queued != next.has_queued
+        || prev.schedule_waiting != next.schedule_waiting
+}
+
 pub struct MainView {
     shared: Arc<SharedAppContext>,
     focus_handle: FocusHandle,
@@ -283,6 +314,12 @@ pub struct MainView {
     pruned_ids_revision: u64,
     /// Tokens used for the previous frame; child inputs are re-themed when they change.
     last_theme: ThemeTokens,
+    /// `ids_revision` of the last membership scan of `seen_ids`/`seen_completed` (LG-008):
+    /// progress-only snapshots skip the O(N) scans entirely.
+    scanned_ids_revision: Option<u64>,
+    /// Completion counter of the last processed snapshot; an increase marks newly
+    /// completed rows without scanning (LG-008).
+    last_completed_count: u64,
     /// Backdrop material and dark-frame flag last pushed to DWM for this window.
     applied_frame: Option<(crate::config::MiniBackdrop, bool)>,
     /// Download list row spacing, refreshed from config each render.
@@ -403,7 +440,8 @@ fn row_controls(status: &DownloadStatus, had_cookies: bool, show_copy_hash: bool
         start_now: is_queued,
         reauth: !is_completed && !is_finalizing && is_auth_failure,
         update_url: !is_completed && !is_finalizing && !is_running && !is_queued,
-        toggle: !is_completed && !is_finalizing,
+        // Finalizing keeps its toggle: it cancels the remaining hash/extract steps (LG-011).
+        toggle: !is_completed,
         delete: !is_finalizing,
     }
 }
@@ -463,6 +501,9 @@ impl MainView {
             this.window_active = window.is_window_active();
             if this.window_active {
                 this.poll_clipboard(cx);
+                // LG-008: snapshots arriving while inactive are stored but not painted;
+                // repaint once on activation so nothing stale is shown.
+                cx.notify();
             }
         })
         .detach();
@@ -487,26 +528,34 @@ impl MainView {
             while rx.changed().await.is_ok() {
                 let next_snap = rx.borrow().clone();
                 let updated = weak_self.update(cx, |this, cx| {
-                    if this.speed_display.ingest(Instant::now(), &next_snap) {
+                    let speed_changed = this.speed_display.ingest(Instant::now(), &next_snap);
+                    if speed_changed {
                         let shown = this.speed_display.total();
                         this.push_speed_sample(shown);
                     }
-                    let mut newly_completed = false;
-                    for item in next_snap.items.iter() {
-                        if this.seen_ids.insert(item.id) {
-                            this.pending_taskbar_flash = true;
+                    // LG-008: membership scans run only when the id set changed, and
+                    // completions are detected from the stats counter — a progress-only
+                    // snapshot no longer walks every row twice at 20 Hz.
+                    let membership_changed =
+                        this.scanned_ids_revision != Some(next_snap.ids_revision);
+                    if membership_changed {
+                        for item in next_snap.items.iter() {
+                            if this.seen_ids.insert(item.id) {
+                                this.pending_taskbar_flash = true;
+                            }
+                            if matches!(item.status, DownloadStatus::Completed) {
+                                this.seen_completed.insert(item.id);
+                            }
                         }
-                        if matches!(item.status, DownloadStatus::Completed)
-                            && this.seen_completed.insert(item.id)
-                        {
-                            newly_completed = true;
-                        }
+                        this.scanned_ids_revision = Some(next_snap.ids_revision);
                     }
-                    let has_queued = next_snap
-                        .items
-                        .iter()
-                        .any(|i| matches!(i.status, DownloadStatus::Queued));
-                    if newly_completed && next_snap.running_tasks == 0 && !has_queued {
+                    let newly_completed =
+                        next_snap.stats.total_completed_count > this.last_completed_count;
+                    if newly_completed {
+                        this.last_completed_count =
+                            next_snap.stats.total_completed_count;
+                    }
+                    if newly_completed && next_snap.running_tasks == 0 && !next_snap.has_queued {
                         let act = this.shared.after_completion_action();
                         if matches!(
                             act,
@@ -525,12 +574,24 @@ impl MainView {
                         this.power_countdown =
                             Some((countdown.action, countdown.remaining_secs()));
                     }
+                    let structural = membership_changed
+                        || newly_completed
+                        || this.power_countdown.is_some();
+                    let should_notify = main_snapshot_should_notify(
+                        &this.snapshot,
+                        &next_snap,
+                        speed_changed,
+                        structural,
+                        this.window_active,
+                    );
                     this.snapshot = next_snap;
                     if this.snapshot.ids_revision != this.pruned_ids_revision {
                         this.prune_removed_rows();
                         this.pruned_ids_revision = this.snapshot.ids_revision;
                     }
-                    cx.notify();
+                    if should_notify {
+                        cx.notify();
+                    }
                 });
                 if updated.is_err() {
                     break;
@@ -610,6 +671,7 @@ impl MainView {
             .map(|i| i.id)
             .collect();
         let pruned_ids_revision = snapshot.ids_revision;
+        let initial_completed_count = snapshot.stats.total_completed_count;
 
         let mut this = Self {
             shared,
@@ -626,6 +688,8 @@ impl MainView {
             taskbar,
             pending_taskbar_flash: false,
             pruned_ids_revision,
+            scanned_ids_revision: Some(pruned_ids_revision),
+            last_completed_count: initial_completed_count,
             last_theme: theme,
             applied_frame: None,
             density: crate::config::Density::default(),
@@ -1317,7 +1381,8 @@ impl MainView {
         let is_completed = item.status.is_terminal();
         let is_running = item.status.is_active();
         let is_queued = matches!(item.status, DownloadStatus::Queued);
-        // Post-processing cannot be paused, relinked or cancelled, so no such control is shown.
+        // Post-processing cannot be relinked or deleted, but its toggle cancels the
+        // remaining hash/extract steps (LG-011).
         let is_finalizing = matches!(item.status, DownloadStatus::Finalizing);
         let show_copy_hash = matches!(hash_state, Some(HashVerifyState::Computed(_)));
         let is_auth_failure = matches!(
@@ -1362,7 +1427,17 @@ impl MainView {
         let pct_width = (progress * 100.0).clamp(0.0, 100.0);
 
         let (status_text, accent_color) = match &item.status {
-            DownloadStatus::Queued => ("Queued".to_string(), theme.text_muted),
+            DownloadStatus::Queued => (
+                if self.snapshot.schedule_waiting {
+                    format!(
+                        "Scheduled · starts {:02}:00",
+                        self.snapshot.schedule_start_hour
+                    )
+                } else {
+                    "Queued".to_string()
+                },
+                theme.text_muted,
+            ),
             DownloadStatus::Probing => ("Connecting…".to_string(), theme.accent),
             DownloadStatus::Downloading => (
                 format!(
@@ -1386,7 +1461,7 @@ impl MainView {
                 ),
                 theme.warning,
             ),
-            DownloadStatus::Finalizing => ("Finalizing…".to_string(), theme.accent),
+            DownloadStatus::Finalizing => (finalizing_label(item, unix_now_secs()), theme.accent),
             DownloadStatus::Completed => (
                 format!(
                     "Completed · {}",
@@ -1699,9 +1774,13 @@ impl MainView {
                                 .child(focus_button(
                                     {
                                         let toggle = toggle_action(is_running, is_queued);
-                                        let label = match toggle {
-                                            ToggleAction::Pause => "Pause",
-                                            ToggleAction::Resume => "Resume",
+                                        let label = if is_finalizing {
+                                            "Cancel"
+                                        } else {
+                                            match toggle {
+                                                ToggleAction::Pause => "Pause",
+                                                ToggleAction::Resume => "Resume",
+                                            }
                                         };
                                         row_button(
                                             theme,
@@ -1800,7 +1879,7 @@ impl Render for MainView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_taskbar_progress(window);
 
-        let cfg = self.shared.config_snapshot();
+        let cfg = self.shared.config_arc();
         let theme = ThemeTokens::from_config(&cfg);
         self.density = cfg.density;
         let frame = (cfg.main_backdrop, theme.is_dark);
@@ -3249,11 +3328,11 @@ mod tests {
         assert!(completed_hash.copy);
         assert!(!completed.copy);
 
-        // Finalizing is active terminal work: every action is hidden, including delete.
-        assert_eq!(
-            controls_for(DownloadStatus::Finalizing),
-            RowControls::default()
-        );
+        // Finalizing: only the toggle shows, cancelling the remaining post-processing
+        // steps (LG-011); delete/open stay hidden until the work ends.
+        let finalizing = controls_for(DownloadStatus::Finalizing);
+        assert!(finalizing.toggle, "cancel post-processing must be offered");
+        assert!(!finalizing.delete && !finalizing.open && !finalizing.sha);
 
         // Queued rows offer next/start-now but no URL edit while waiting.
         let queued = controls_for(DownloadStatus::Queued);
@@ -3467,6 +3546,22 @@ mod tests {
             delete_click_action(false, true, Some(false)),
             DeleteClick::Remove { delete_disk: false }
         );
+    }
+
+    #[test]
+    fn snapshot_notify_gating_skips_unchanged_and_inactive_frames() {
+        let prev = EngineSnapshot::default();
+        // Unchanged + inactive: skip. Unchanged + active + no speed change: skip.
+        assert!(!main_snapshot_should_notify(&prev, &prev.clone(), false, false, false));
+        assert!(!main_snapshot_should_notify(&prev, &prev.clone(), false, false, true));
+        // Any visible delta or speed change repaints while active.
+        assert!(main_snapshot_should_notify(&prev, &prev.clone(), true, false, true));
+        let mut progressed = prev.clone();
+        progressed.aggregate_progress = Some(0.5);
+        assert!(main_snapshot_should_notify(&prev, &progressed, false, false, true));
+        assert!(!main_snapshot_should_notify(&prev, &progressed, false, false, false));
+        // Structural changes repaint even while inactive.
+        assert!(main_snapshot_should_notify(&prev, &prev.clone(), false, true, false));
     }
 
     #[test]

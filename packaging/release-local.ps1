@@ -186,6 +186,12 @@ if (-not (Test-Path $smokeLog)) {
 if (-not (Select-String -Path $smokeLog -Pattern 'full view open' -Quiet)) {
     throw "smoke test did not open the main window:`n$(Get-Content $smokeLog -Raw)"
 }
+# Tray smoke (LG-009): the headless tray lifecycle must start, wait, and quit cleanly too.
+$traySmoke = Start-Process (Join-Path $smokeDir 'leanget.exe') -ArgumentList '--smoke-exit-ms', '1200', '--tray' -Wait -PassThru
+if ($traySmoke.ExitCode -ne 0) { throw "tray smoke test exit code $($traySmoke.ExitCode)" }
+if (-not (Select-String -Path $smokeLog -Pattern 'tray mode: waiting' -Quiet)) {
+    throw "tray smoke test did not enter tray mode:`n$(Get-Content $smokeLog -Raw)"
+}
 
 Get-ChildItem $assets | Select-Object Name, Length | Format-Table -AutoSize
 Write-Host "Assets in: $assets"

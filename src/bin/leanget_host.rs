@@ -117,11 +117,19 @@ fn published_pipe_name() -> Option<String> {
 }
 
 fn valid_pipe_name(name: &str) -> bool {
+    // Mirror of `leanget::io::ipc::valid_pipe_name`: only the 32-hex-digit GUID shape the
+    // app publishes (LG-021) is accepted.
     name.strip_prefix(PIPE_NAME_PREFIX).is_some_and(|suffix| {
-        !suffix.is_empty()
-            && suffix.len() <= 64
-            && suffix.bytes().all(|b| b.is_ascii_hexdigit())
+        suffix.len() == 32 && suffix.bytes().all(|b| b.is_ascii_hexdigit())
     })
+}
+
+/// True when a process image file name is LeanGet's own executable (LG-021). The
+/// `leanget-<hash>.exe` shape is the cargo test harness binary.
+fn pipe_server_image_is_leanget(file_name: &str) -> bool {
+    let lower = file_name.to_ascii_lowercase();
+    lower == "leanget.exe"
+        || (lower.starts_with("leanget-") && lower.ends_with(".exe") && lower.len() > "leanget-.exe".len())
 }
 
 /// Connects to the published pipe, launching LeanGet if no instance is running yet. Only a
@@ -245,6 +253,30 @@ fn verify_pipe_server(pipe: &std::fs::File) -> Result<(), String> {
             .Sid;
         EqualSid(server_sid, own_sid)
             .map_err(|_| "the IPC pipe is served by a different user".to_string())?;
+
+        // LG-021: same user is not enough — the serving process must be LeanGet itself, or
+        // a same-user squatter that pre-created the pipe would receive forwarded payloads
+        // (cookies included). Checked before any payload byte is written.
+        use windows::Win32::System::Threading::{
+            PROCESS_NAME_FORMAT, QueryFullProcessImageNameW,
+        };
+        use windows::core::PWSTR;
+        let mut buffer = vec![0u16; 1024];
+        let mut len = buffer.len() as u32;
+        QueryFullProcessImageNameW(
+            process.0,
+            PROCESS_NAME_FORMAT(0),
+            PWSTR(buffer.as_mut_ptr()),
+            &mut len,
+        )
+        .map_err(|e| format!("cannot identify the pipe server image: {e}"))?;
+        let full = String::from_utf16_lossy(&buffer[..len as usize]);
+        let image = full.rsplit(['\\', '/']).next().unwrap_or(&full);
+        if !pipe_server_image_is_leanget(image) {
+            return Err(format!(
+                "the IPC pipe is not served by LeanGet (process image: {image})"
+            ));
+        }
     }
     Ok(())
 }
@@ -379,11 +411,14 @@ mod tests {
     #[test]
     fn rejects_foreign_or_malformed_pipe_names() {
         assert!(valid_pipe_name(
-            r"\\.\pipe\LeanGet.IPC.0123456789abcdef"
+            r"\\.\pipe\LeanGet.IPC.0123456789abcdef0123456789abcdef"
         ));
+        assert!(!valid_pipe_name(r"\\.\pipe\LeanGet.IPC.0123456789abcdef"));
         assert!(!valid_pipe_name(r"\\.\pipe\Evil"));
         assert!(!valid_pipe_name(r"\\.\pipe\LeanGet.IPC."));
         assert!(!valid_pipe_name(r"\\.\pipe\LeanGet.IPC.abc\n"));
+        assert!(pipe_server_image_is_leanget("leanget.exe"));
+        assert!(!pipe_server_image_is_leanget("evil.exe"));
     }
 
     #[test]

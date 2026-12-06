@@ -2,6 +2,8 @@
 
 use std::fs::{self, File};
 use std::path::{Component, Path, PathBuf};
+use std::io::Read;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use flate2::read::GzDecoder;
 use tar::Archive;
@@ -19,17 +21,38 @@ pub struct ZoneMark {
 }
 
 impl ZoneMark {
-    pub(in crate::core) fn apply(&self, path: &Path) {
-        write_zone_identifier(path, self.referrer.as_deref(), self.host_url.as_deref());
+    pub(in crate::core) fn apply(&self, path: &Path) -> Result<(), String> {
+        write_zone_identifier(path, self.referrer.as_deref(), self.host_url.as_deref())
     }
 }
 
 /// Creates `path` for an extracted entry and marks it before any byte is written, so a file
-/// left behind by a failed extraction is still marked.
+/// left behind by a failed extraction is still marked. The file is created exclusively
+/// (`create_new`, LG-027): a pre-existing target — planted file or symlink — fails closed
+/// instead of being truncated or followed. A Mark-of-the-Web failure is logged, not fatal:
+/// non-NTFS targets cannot carry ADS at all.
 fn create_extracted_file(path: &Path, zone: Option<&ZoneMark>) -> Result<File, String> {
-    let file = File::create(path).map_err(|e| e.to_string())?;
-    if let Some(zone) = zone {
-        zone.apply(path);
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map_err(|err| {
+            if err.kind() == std::io::ErrorKind::AlreadyExists {
+                format!(
+                    "extraction target already exists (refusing to overwrite): {}",
+                    path.display()
+                )
+            } else {
+                err.to_string()
+            }
+        })?;
+    if let Some(zone) = zone
+        && let Err(err) = zone.apply(path)
+    {
+        crate::io::diag::note(&format!(
+            "Mark-of-the-Web skipped for extracted file {}: {err}",
+            path.display()
+        ));
     }
     Ok(file)
 }
@@ -166,9 +189,24 @@ pub(in crate::core) fn copy_entry_bounded<R: std::io::Read, W: std::io::Write>(
     writer: &mut W,
     remaining: &mut u64,
     entry_name: &str,
+    cancelled: &AtomicBool,
 ) -> Result<(), String> {
+    // Manual chunked copy (instead of `io::copy`) so a cancel request is honoured between
+    // chunks instead of only after the whole entry lands (LG-011).
     let mut limited = reader.take(remaining.saturating_add(1));
-    let written = std::io::copy(&mut limited, writer).map_err(|e| e.to_string())?;
+    let mut written: u64 = 0;
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        if cancelled.load(Ordering::SeqCst) {
+            return Err("extraction cancelled".to_string());
+        }
+        let n = limited.read(&mut buf).map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        writer.write_all(&buf[..n]).map_err(|e| e.to_string())?;
+        written = written.saturating_add(n as u64);
+    }
     if written > *remaining {
         return Err(format!(
             "archive entry '{entry_name}' exceeds the extraction size limit"
@@ -183,6 +221,7 @@ pub(in crate::core) fn extract_tar_reader<R: std::io::Read>(
     dest_root: &Path,
     limits: ExtractLimits,
     zone: Option<&ZoneMark>,
+    cancelled: &AtomicBool,
 ) -> Result<(), String> {
     let mut archive = Archive::new(reader);
     let entries = archive.entries().map_err(|e| e.to_string())?;
@@ -226,6 +265,7 @@ pub(in crate::core) fn extract_tar_reader<R: std::io::Read>(
                 &mut out_file,
                 &mut remaining,
                 &rel.to_string_lossy(),
+                cancelled,
             )?;
         }
     }
@@ -249,6 +289,7 @@ fn extract_staging_root(dest_root: &Path) -> PathBuf {
 /// Extracts `.zip`, `.tar.gz`, `.tgz`, or `.tar` into `<stem>/`, rejecting traversal or link
 /// entries and enforcing [`DEFAULT_EXTRACT_LIMITS`].
 /// `zone`, when set, is written as Mark-of-the-Web onto every extracted file.
+#[cfg(test)]
 pub(in crate::core) fn extract_archive_safely(
     archive_path: &Path,
     zone: Option<&ZoneMark>,
@@ -256,10 +297,37 @@ pub(in crate::core) fn extract_archive_safely(
     extract_archive_with_limits(archive_path, DEFAULT_EXTRACT_LIMITS, zone)
 }
 
+/// Like [`extract_archive_safely`], but aborts with a "cancelled" error as soon as
+/// `cancelled` is set (checked per entry and per copied chunk, LG-011). The staging
+/// folder is removed on cancel exactly like on any other extraction failure, so no
+/// half-extracted files are ever published.
+pub(in crate::core) fn extract_archive_safely_cancellable(
+    archive_path: &Path,
+    zone: Option<&ZoneMark>,
+    cancelled: &AtomicBool,
+) -> Result<bool, String> {
+    extract_archive_with_limits_cancellable(
+        archive_path,
+        DEFAULT_EXTRACT_LIMITS,
+        zone,
+        cancelled,
+    )
+}
+
+#[cfg(test)]
 pub(in crate::core) fn extract_archive_with_limits(
     archive_path: &Path,
     limits: ExtractLimits,
     zone: Option<&ZoneMark>,
+) -> Result<bool, String> {
+    extract_archive_with_limits_cancellable(archive_path, limits, zone, &AtomicBool::new(false))
+}
+
+fn extract_archive_with_limits_cancellable(
+    archive_path: &Path,
+    limits: ExtractLimits,
+    zone: Option<&ZoneMark>,
+    cancelled: &AtomicBool,
 ) -> Result<bool, String> {
     if !is_supported_archive(archive_path) {
         return Ok(false);
@@ -273,7 +341,7 @@ pub(in crate::core) fn extract_archive_with_limits(
     if staging.exists() {
         fs::remove_dir_all(&staging).map_err(|e| e.to_string())?;
     }
-    if let Err(err) = extract_into(archive_path, &staging, limits, zone) {
+    if let Err(err) = extract_into(archive_path, &staging, limits, zone, cancelled) {
         let _ = fs::remove_dir_all(&staging);
         return Err(err);
     }
@@ -291,6 +359,7 @@ fn extract_into(
     dest_root: &Path,
     limits: ExtractLimits,
     zone: Option<&ZoneMark>,
+    cancelled: &AtomicBool,
 ) -> Result<(), String> {
     let lower = archive_path
         .file_name()
@@ -311,6 +380,9 @@ fn extract_into(
         let mut remaining = limits.max_total_bytes;
 
         for idx in 0..archive.len() {
+            if cancelled.load(Ordering::SeqCst) {
+                return Err("extraction cancelled".to_string());
+            }
             let mut entry = archive.by_index(idx).map_err(|e| e.to_string())?;
             if entry.is_symlink() {
                 continue;
@@ -340,6 +412,7 @@ fn extract_into(
                 &mut out_file,
                 &mut remaining,
                 &rel.to_string_lossy(),
+                cancelled,
             )?;
         }
         return Ok(());
@@ -348,14 +421,14 @@ fn extract_into(
     if lower.ends_with(".tar.gz") || lower.ends_with(".tgz") {
         let file = File::open(archive_path).map_err(|e| e.to_string())?;
         fs::create_dir_all(dest_root).map_err(|e| e.to_string())?;
-        extract_tar_reader(GzDecoder::new(file), dest_root, limits, zone)?;
+        extract_tar_reader(GzDecoder::new(file), dest_root, limits, zone, cancelled)?;
         return Ok(());
     }
 
     if lower.ends_with(".tar") {
         let file = File::open(archive_path).map_err(|e| e.to_string())?;
         fs::create_dir_all(dest_root).map_err(|e| e.to_string())?;
-        extract_tar_reader(file, dest_root, limits, zone)?;
+        extract_tar_reader(file, dest_root, limits, zone, cancelled)?;
         return Ok(());
     }
 
@@ -538,6 +611,7 @@ mod tests {
                     max_total_bytes: 5,
                 },
                 None,
+                &AtomicBool::new(false),
             )
             .is_err(),
             "size cap must reject the oversized tar entry"
@@ -554,11 +628,51 @@ mod tests {
                     max_total_bytes: 1024,
                 },
                 None,
+                &AtomicBool::new(false),
             )
             .is_ok(),
             "control extraction succeeds"
         );
         assert_eq!(fs::read(dest.join("big.txt")).expect("read"), data.to_vec());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // LG-027: extracted files are created exclusively. A pre-existing target (planted file
+    // or symlink) must fail closed instead of being truncated/followed.
+    #[test]
+    fn create_extracted_file_refuses_an_existing_target() {
+        let dir = fresh_dir("archive_create_new");
+        let target = dir.join("victim.txt");
+        fs::write(&target, b"user data").expect("seed");
+
+        let result = create_extracted_file(&target, None);
+        assert!(result.is_err(), "existing target must be refused");
+        assert_eq!(
+            fs::read(&target).expect("user file"),
+            b"user data",
+            "the existing file must stay untouched"
+        );
+
+        let fresh = dir.join("fresh.txt");
+        assert!(create_extracted_file(&fresh, None).is_ok());
+        assert!(fresh.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // LG-011: a cancelled extraction fails and publishes nothing (staging is removed).
+    #[test]
+    fn cancelled_extraction_publishes_nothing() {
+        let dir = fresh_dir("archive_cancel");
+        let zip_path = dir.join("bundle.zip");
+        write_test_zip(&zip_path, &[("a.txt", b"hi")], &[]);
+
+        let cancelled = AtomicBool::new(true);
+        let err = extract_archive_safely_cancellable(&zip_path, None, &cancelled)
+            .expect_err("preset cancel flag must abort extraction");
+        assert!(err.contains("cancelled"), "{err}");
+        assert!(!dir.join("bundle").exists(), "no published folder may remain");
+
         let _ = fs::remove_dir_all(&dir);
     }
 

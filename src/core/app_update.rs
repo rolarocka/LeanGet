@@ -287,11 +287,52 @@ impl ApplyMode {
     }
 }
 
+/// Case-insensitive SHA-256 hex comparison; an empty expected hash never matches (LG-004):
+/// a feed that carries no digest gives the apply step nothing to trust.
+fn package_hash_matches(expected: &str, actual: &str) -> bool {
+    !expected.trim().is_empty() && expected.eq_ignore_ascii_case(actual)
+}
+
+/// Re-verifies the pending package on disk against the feed SHA-256 immediately before it
+/// is applied (LG-004). Velopack 1.2.161 already checks the same digest at download time
+/// (`verify_package_checksum`); this second check closes the window in which the staged
+/// package in `%LOCALAPPDATA%\LeanGet.App\packages\` could be swapped between download and
+/// restart/exit-apply. It cannot stop a compromised feed that regenerates both package and
+/// hash — that residual is documented in `PRIVACY.md` section 2 (no publisher signature).
+fn verify_pending_package(pending: &VelopackAsset) -> Result<(), String> {
+    if !package_hash_matches(&pending.SHA256, &pending.SHA256) {
+        return Err(
+            "update package carries no SHA-256 digest in the feed; refusing to apply"
+                .to_string(),
+        );
+    }
+    // Same public locator Velopack's own manager builds from the current exe.
+    let locator = velopack::locator::auto_locate_app_manifest(
+        velopack::locator::LocationContext::FromCurrentExe,
+    )
+    .map_err(|err| format!("could not locate the Velopack install: {err}"))?;
+    let path = locator.get_packages_dir().join(&pending.FileName);
+    let actual = crate::core::hash::compute_sha256_hex(&path).map_err(|err| {
+        format!(
+            "could not read downloaded update package {} for its integrity check: {err}",
+            pending.FileName
+        )
+    })?;
+    if !package_hash_matches(&pending.SHA256, &actual) {
+        return Err(format!(
+            "downloaded update package {} failed its integrity check (expected {}, got {actual}); refusing to apply",
+            pending.FileName, pending.SHA256
+        ));
+    }
+    Ok(())
+}
+
 fn apply_pending(
     manager: &UpdateManager,
     pending: &VelopackAsset,
     mode: ApplyMode,
 ) -> Result<(), velopack::Error> {
+    verify_pending_package(pending).map_err(velopack::Error::Other)?;
     let (silent, restart) = mode.velopack_flags();
     manager.wait_exit_then_apply_updates(pending, silent, restart, Vec::<String>::new())
 }
@@ -369,6 +410,15 @@ mod tests {
             2,
             MAX_PACKAGE_BYTES
         ));
+    }
+
+    #[test]
+    fn package_hash_matching_is_case_insensitive_and_never_matches_empty() {
+        assert!(package_hash_matches("AB12", "ab12"));
+        assert!(package_hash_matches("ab12", "ab12"));
+        assert!(!package_hash_matches("", ""));
+        assert!(!package_hash_matches("   ", "   "));
+        assert!(!package_hash_matches("ab12", "ab13"));
     }
 
     #[test]

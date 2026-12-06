@@ -46,6 +46,8 @@ struct CliArgs {
     start_in_tray: bool,
     /// Opt-in: (re)write the HKCU native-messaging registration for this executable.
     register_native_host: bool,
+    /// Installer uninstall hook (Inno fallback): remove the HKCU registration and exit.
+    unregister_native_host: bool,
 }
 
 fn parse_cli_args() -> CliArgs {
@@ -57,6 +59,7 @@ fn parse_cli_args_from(mut args: impl Iterator<Item = String>) -> CliArgs {
     let mut initial_url = None;
     let mut start_in_tray = false;
     let mut register_native_host = false;
+    let mut unregister_native_host = false;
 
     while let Some(arg) = args.next() {
         if arg == "--smoke-exit-ms" {
@@ -69,6 +72,8 @@ fn parse_cli_args_from(mut args: impl Iterator<Item = String>) -> CliArgs {
             start_in_tray = true;
         } else if arg == "--register-native-host" {
             register_native_host = true;
+        } else if arg == "--unregister-native-host" {
+            unregister_native_host = true;
         } else if (arg.starts_with("http://") || arg.starts_with("https://"))
             && initial_url.is_none()
         {
@@ -81,6 +86,7 @@ fn parse_cli_args_from(mut args: impl Iterator<Item = String>) -> CliArgs {
         initial_url,
         start_in_tray,
         register_native_host,
+        unregister_native_host,
     }
 }
 
@@ -191,7 +197,13 @@ fn claim_single_instance(cli: &CliArgs) -> InstanceRole {
             continue;
         }
 
-        let pipe_name = generate_pipe_name();
+        let Some(pipe_name) = generate_pipe_name() else {
+            // LG-021: no predictable fallback name — run without IPC rather than risk a
+            // same-user squatter receiving forwarded commands.
+            return InstanceRole::NoIpc(
+                "could not generate a random IPC pipe name".to_string(),
+            );
+        };
         match try_claim_pipe_name(&pipe_name) {
             Ok(true) => {
                 return match IpcServer::start_early(&pipe_name) {
@@ -240,6 +252,20 @@ static OWNED_PIPE: OnceLock<String> = OnceLock::new();
 
 /// Registers the browser native-messaging host and exits, so the installer can opt in without
 /// opening the UI or leaving a running process behind.
+fn unregister_native_host_and_exit() -> ExitCode {
+    // Idempotent: uninstalling a copy that never registered (or already cleaned up) is Ok.
+    match leanget::io::native_host_reg::unregister_native_host() {
+        Ok(()) => {
+            println!("Removed browser native messaging host registration");
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("[leanget] native host unregistration failed: {err}");
+            ExitCode::from(1)
+        }
+    }
+}
+
 fn register_native_host_and_exit() -> ExitCode {
     let config = Config::load_from(&config_path());
     let host_exe = match std::env::current_exe()
@@ -292,6 +318,9 @@ fn main() -> ExitCode {
     // `--register-native-host`) activates it, and that mode registers and exits without the UI.
     if cli.register_native_host {
         return register_native_host_and_exit();
+    }
+    if cli.unregister_native_host {
+        return unregister_native_host_and_exit();
     }
 
     // Single-instance gate (skipped for smoke runs, which never touch the real pipe).
@@ -358,8 +387,10 @@ fn main() -> ExitCode {
         });
     }
 
-    let initial_mode = if cli.smoke_exit_ms.is_none()
-        && (cli.start_in_tray || config.start_minimized_to_tray)
+    // `--tray` also applies to smoke runs (LG-009 tray smoke): a smoke run must be able to
+    // prove the headless tray lifecycle, not just the full window.
+    let initial_mode = if cli.start_in_tray
+        || (cli.smoke_exit_ms.is_none() && config.start_minimized_to_tray)
     {
         AppMode::Tray
     } else {
@@ -375,6 +406,7 @@ fn main() -> ExitCode {
     let shared = Arc::new(SharedAppContext {
         engine: Arc::clone(&engine),
         config,
+        config_cache: Mutex::new(None),
         config_persister,
         mode_tx,
         intake_notice: Mutex::new(None),
@@ -710,9 +742,28 @@ fn main() -> ExitCode {
                 }
                 diag::note("tray mode: waiting for a mode change");
                 let mut mode_rx = shared.subscribe_mode();
+                let smoke_ms = cli.smoke_exit_ms;
                 let next = runtime.block_on(async move {
-                    let _ = mode_rx.wait_for(|&m| m != AppMode::Tray).await;
-                    *mode_rx.borrow()
+                    if let Some(ms) = smoke_ms {
+                        // Smoke run: quit after the requested dwell instead of waiting
+                        // forever for a mode change nobody will send (LG-009).
+                        let deadline = tokio::time::sleep(Duration::from_millis(ms));
+                        tokio::pin!(deadline);
+                        loop {
+                            tokio::select! {
+                                biased;
+                                _ = &mut deadline => break AppMode::Quit,
+                                _ = mode_rx.changed() => {
+                                    if *mode_rx.borrow() != AppMode::Tray {
+                                        break *mode_rx.borrow();
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        let _ = mode_rx.wait_for(|&m| m != AppMode::Tray).await;
+                        *mode_rx.borrow()
+                    }
                 });
                 if next == AppMode::Quit {
                     diag::note("tray mode: quit requested");
@@ -749,6 +800,12 @@ fn main() -> ExitCode {
             "final state save failed: {}",
             redact_log_text(&err)
         ));
+    }
+    // LG-025: bounded-wait for a wedged state writer *before* the IPC pipe is released
+    // below. A detached worker renaming an older snapshot after a successor instance
+    // started would silently resurrect stale queue state.
+    if !engine.wait_for_state_writer(Duration::from_secs(30)) {
+        diag::note("quit: state writer still running after the bounded wait; detaching it");
     }
 
     // Tear down tray, UI context, engine, and Tokio runtime BEFORE releasing the IPC pipe so a

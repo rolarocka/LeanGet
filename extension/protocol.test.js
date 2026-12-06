@@ -17,10 +17,13 @@ const payload = { cmd: "ping" };
 assert.deepStrictEqual(withVersion(payload), { cmd: "ping", v: PROTOCOL_VERSION });
 assert.deepStrictEqual(payload, { cmd: "ping" });
 
-// Current app: connected with its version.
+// Current app: connected with its version. The version comes from Cargo.toml so this
+// fixture cannot go stale when the crate version bumps (LG-036).
+const cargoToml = fs.readFileSync(path.join(__dirname, "..", "Cargo.toml"), "utf8");
+const crateVersion = cargoToml.match(/^version = "([^"]+)"/m)[1];
 assert.deepStrictEqual(
-  describeHost({ ok: true, error: null, protocol: 1, app_version: "0.1.5" }),
-  { text: "Connected · 0.1.5", cls: "status ok", title: "" }
+  describeHost({ ok: true, error: null, protocol: 1, app_version: crateVersion }),
+  { text: `Connected · ${crateVersion}`, cls: "status ok", title: "" }
 );
 // App older than the protocol field: still connected, but nudged to update.
 assert.strictEqual(describeHost({ ok: true, error: null }).cls, "status warn");

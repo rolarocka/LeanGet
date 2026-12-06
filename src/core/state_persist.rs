@@ -64,6 +64,44 @@ impl StatePersister {
             .unwrap_or_else(|_| Err("timed out waiting for state write".to_string()))
     }
 
+    /// Quit path (LG-025): ask the worker to shut down and wait at most `timeout` for it to
+    /// acknowledge and exit. Returns `false` when it is still wedged at the deadline (the
+    /// caller logs and detaches it); `true` once the thread is joined. Unlike `Drop`, this
+    /// bound is long because the caller still holds the IPC pipe: a detached worker must
+    /// not be able to rename an older snapshot over a newer instance's `state.toml`.
+    pub fn shutdown_bounded(&self, timeout: Duration) -> bool {
+        let (tx, rx) = mpsc::channel();
+        let acked = self.tx.send(Command::Shutdown(tx)).is_ok()
+            && rx.recv_timeout(timeout).is_ok();
+        let deadline = Instant::now() + timeout;
+        loop {
+            let finished = {
+                let mut join = self
+                    .join
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                match join.as_ref() {
+                    None => return true,
+                    Some(handle) if handle.is_finished() => join.take(),
+                    Some(_) => None,
+                }
+            };
+            if let Some(handle) = finished {
+                let _ = handle.join();
+                return true;
+            }
+            if Instant::now() >= deadline {
+                if !acked {
+                    crate::io::diag::note(&format!(
+                        "state writer did not stop within {timeout:?}; detaching its thread"
+                    ));
+                }
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     /// Test hook: lets the engine test hold the same lock the worker uses.
     #[cfg(test)]
     pub(in crate::core) fn test_save_lock(&self) -> &Mutex<()> {

@@ -3,26 +3,115 @@
 use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use reqwest::StatusCode;
 use reqwest::header::{ACCEPT_ENCODING, CONTENT_DISPOSITION, CONTENT_TYPE};
 use tokio::sync::watch;
 
-use crate::core::archive::{ZoneMark, extract_archive_safely, is_supported_archive};
+use crate::core::archive::{
+    ZoneMark, extract_archive_safely_cancellable, is_supported_archive,
+};
 use crate::core::filename::{
     deduplicate_path_avoiding, meta_path_for, part_path_for, resolve_filename,
     sanitize_windows_filename,
 };
 use crate::core::engine::*;
-use crate::core::hash::compute_sha256_hex;
+use crate::core::hash::compute_sha256_hex_cancellable;
 use crate::core::http::*;
 use crate::core::log_redact::redact_log_text;
-use crate::core::model::{DownloadId, DownloadItem, DownloadStatus, PartMeta};
+use crate::core::model::{DownloadId, DownloadItem, DownloadStatus, PartMeta, PostPhase};
 use crate::core::part_file::*;
 use crate::core::ranged::*;
 use crate::io::{atomic_fs, win32_shell};
+
+/// RAII guard for [`DownloadEngine::run_download_task`] (LG-007): if the task body panics
+/// (unwind), the guard's `Drop` frees the active slot and marks the row Failed instead of
+/// leaking both forever. The normal path removes the slot itself and disarms the guard.
+/// Note: release builds use `panic = "abort"`, where no `Drop` runs — the guard covers the
+/// unwind path (debug/test and any future unwind profile); under abort the process ends
+/// anyway, so no slot can leak into a continuing process.
+struct TaskPanicGuard {
+    engine: Arc<DownloadEngine>,
+    id: DownloadId,
+    armed: bool,
+}
+
+impl TaskPanicGuard {
+    fn new(engine: Arc<DownloadEngine>, id: DownloadId) -> Self {
+        Self {
+            engine,
+            id,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for TaskPanicGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        eprintln!(
+            "[leanget] download task for {:?} panicked; freeing its slot and marking it Failed",
+            self.id
+        );
+        {
+            let mut guard = match self.engine.state.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => {
+                    self.engine.state.clear_poison();
+                    poisoned.into_inner()
+                }
+            };
+            guard.active.remove(&self.id);
+            guard.post_resumes.remove(&self.id);
+            if let Some(entry) = Arc::make_mut(&mut guard.items)
+                .iter_mut()
+                .find(|i| i.id == self.id)
+            {
+                entry.status = DownloadStatus::Failed {
+                    error: "internal error".to_string(),
+                };
+                entry.speed_bps = 0;
+                entry.eta_secs = None;
+            }
+        }
+        self.engine.request_persist_state();
+        self.engine.publish_snapshot();
+        self.engine.schedule_queue();
+    }
+}
+
+/// Sets `flag` as soon as the task's stop signal leaves `Running` (LG-011): the blocking
+/// hash/extract workers poll it between chunks. A stop already signalled before the watcher
+/// starts is caught by the initial borrow check.
+fn spawn_cancel_watcher(
+    cancel_rx: &watch::Receiver<StopReason>,
+    flag: Arc<AtomicBool>,
+) -> tokio::task::JoinHandle<()> {
+    let mut rx = cancel_rx.clone();
+    tokio::spawn(async move {
+        let stopped = |rx: &watch::Receiver<StopReason>| {
+            matches!(
+                *rx.borrow(),
+                StopReason::Pause | StopReason::CancelRemove
+            )
+        };
+        if stopped(&rx) {
+            flag.store(true, Ordering::SeqCst);
+            return;
+        }
+        if rx.changed().await.is_ok() && stopped(&rx) {
+            flag.store(true, Ordering::SeqCst);
+        }
+    })
+}
 
 impl DownloadEngine {
     pub(in crate::core) async fn run_download_task(
@@ -32,6 +121,11 @@ impl DownloadEngine {
         cancel_rx: watch::Receiver<StopReason>,
         live_bytes: Arc<AtomicU64>,
     ) {
+        let mut panic_guard = TaskPanicGuard::new(Arc::clone(&self), item.id);
+        #[cfg(test)]
+        if self.force_task_panic.swap(false, Ordering::SeqCst) {
+            panic!("forced download-task panic (test hook)");
+        }
         let outcome = self
             .execute_download(&mut item, max_segments, &cancel_rx, &live_bytes)
             .await;
@@ -71,6 +165,7 @@ impl DownloadEngine {
                 match outcome {
                     Ok(()) => {
                         entry.status = DownloadStatus::Completed;
+                        entry.post_phase = None;
                         entry.speed_bps = 0;
                         entry.eta_secs = Some(0);
                         guard.stats.total_completed_count =
@@ -105,6 +200,10 @@ impl DownloadEngine {
             true
         };
 
+        // The slot is removed and the final status published above; a later failure here
+        // (file removal, persist) must not retroactively fail the row.
+        panic_guard.disarm();
+
         if is_removed {
             remove_file_async(item.part_path.clone()).await;
             remove_file_async(item.meta_path.clone()).await;
@@ -132,7 +231,7 @@ impl DownloadEngine {
         // Picked up again after a restart: the file is already in place, so nothing is
         // transferred and a pause or removal cannot turn it back into a download.
         if matches!(item.status, DownloadStatus::Finalizing) {
-            self.post_process(item).await;
+            self.post_process(item, cancel_rx).await;
             return Ok(());
         }
         match *cancel_rx.borrow() {
@@ -448,13 +547,19 @@ impl DownloadEngine {
         self.sync_item_metadata(item);
         self.persist_state_off_runtime().await;
 
-        self.post_process(item).await;
+        self.post_process(item, cancel_rx).await;
         Ok(())
     }
 
     /// SHA-256 verification and auto-extraction of a finished file. Failures are reported on the
     /// row (hash) or logged (extraction); neither turns the download into a failed one.
-    async fn post_process(&self, item: &mut DownloadItem) {
+    /// A pause/remove stop signal (LG-011) skips whatever step has not started and aborts
+    /// the running step cooperatively; the finished file stays and counts as completed.
+    async fn post_process(
+        &self,
+        item: &mut DownloadItem,
+        cancel_rx: &watch::Receiver<StopReason>,
+    ) {
         #[cfg(test)]
         {
             let gate = self
@@ -480,24 +585,67 @@ impl DownloadEngine {
             })
             .unwrap_or((true, false, false));
 
+        let is_cancelled = || {
+            matches!(
+                *cancel_rx.borrow(),
+                StopReason::Pause | StopReason::CancelRemove
+            )
+        };
+        if is_cancelled() {
+            return;
+        }
+
         if let Some(expected) = item.expected_sha256.clone() {
+            item.post_phase = Some(PostPhase::Hashing);
+            if item.post_started_unix.is_none() {
+                item.post_started_unix = Some(unix_now());
+            }
+            self.sync_item_metadata(item);
             let verify_path = item.target_path.clone();
-            if let Ok(Ok(actual)) =
-                tokio::task::spawn_blocking(move || compute_sha256_hex(&verify_path)).await
-            {
+            let flag = Arc::new(AtomicBool::new(false));
+            let watcher = spawn_cancel_watcher(cancel_rx, Arc::clone(&flag));
+            let hash_flag = Arc::clone(&flag);
+            let hashed =
+                tokio::task::spawn_blocking(move || {
+                    compute_sha256_hex_cancellable(&verify_path, &hash_flag)
+                })
+                .await;
+            watcher.abort();
+            if is_cancelled() || flag.load(Ordering::SeqCst) {
+                return;
+            }
+            if let Ok(Ok(actual)) = hashed {
                 item.sha256_verified = Some(actual.eq_ignore_ascii_case(&expected));
             }
         }
 
         if should_extract && is_supported_archive(&item.target_path) {
+            if is_cancelled() {
+                return;
+            }
+            item.post_phase = Some(PostPhase::Extracting);
+            if item.post_started_unix.is_none() {
+                item.post_started_unix = Some(unix_now());
+            }
+            self.sync_item_metadata(item);
             let archive_path = item.target_path.clone();
             // Extracted files inherit the archive's Mark-of-the-Web (as Explorer does).
             let zone = write_motw.then(|| ZoneMark {
                 referrer: item.referrer.clone(),
                 host_url: Some(item.url.clone()),
             });
-            let _ = tokio::task::spawn_blocking(move || match extract_archive_safely(&archive_path, zone.as_ref()) {
-                Ok(true) if recycle_archive => {
+            let flag = Arc::new(AtomicBool::new(false));
+            let watcher = spawn_cancel_watcher(cancel_rx, Arc::clone(&flag));
+            let extract_flag = Arc::clone(&flag);
+            let extract_path = archive_path.clone();
+            let outcome = tokio::task::spawn_blocking(move || {
+                extract_archive_safely_cancellable(&extract_path, zone.as_ref(), &extract_flag)
+            })
+            .await;
+            watcher.abort();
+            let was_cancelled = flag.load(Ordering::SeqCst);
+            match outcome {
+                Ok(Ok(true)) if recycle_archive && !was_cancelled => {
                     if let Err(err) = win32_shell::recycle_file(&archive_path) {
                         eprintln!(
                             "[leanget] recycle after extract failed for {}: {}",
@@ -506,16 +654,29 @@ impl DownloadEngine {
                         );
                     }
                 }
-                Ok(_) => {}
+                Ok(Ok(_)) => {}
+                Ok(Err(err)) => {
+                    if was_cancelled {
+                        crate::io::diag::note(&format!(
+                            "extraction cancelled for {}",
+                            archive_path.display()
+                        ));
+                    } else {
+                        eprintln!(
+                            "[leanget] auto-extract skipped for {}: {}",
+                            archive_path.display(),
+                            redact_log_text(&err)
+                        );
+                    }
+                }
                 Err(err) => {
                     eprintln!(
-                        "[leanget] auto-extract skipped for {}: {}",
+                        "[leanget] auto-extract task failed for {}: {}",
                         archive_path.display(),
-                        redact_log_text(&err)
+                        redact_log_text(&err.to_string())
                     );
                 }
-            })
-            .await;
+            }
         }
     }
 
@@ -545,6 +706,9 @@ impl DownloadEngine {
             entry.last_modified = item.last_modified.clone();
             entry.status = item.status.clone();
             entry.downloaded_bytes = item.downloaded_bytes;
+            entry.post_phase = item.post_phase;
+            entry.post_started_unix = item.post_started_unix;
+            entry.sha256_verified = item.sha256_verified;
             if matches!(entry.status, DownloadStatus::Finalizing) {
                 entry.speed_bps = 0;
                 entry.eta_secs = Some(0);
@@ -569,7 +733,23 @@ fn finalize_on_disk(
         Err(abort) => return (item, Err(abort)),
     };
     if write_motw {
-        atomic_fs::write_zone_identifier(&item.part_path, item.referrer.as_deref(), Some(&item.url));
+        // LG-022: one retry for a transient AV/indexer lock on the ADS, then a visible log
+        // line. The download itself is not failed: non-NTFS targets (FAT32/exFAT USB) can
+        // never carry a Mark-of-the-Web, and failing those downloads would be worse than
+        // the missing SmartScreen prompt. The failure is no longer silent.
+        let mark = || {
+            atomic_fs::write_zone_identifier(
+                &item.part_path,
+                item.referrer.as_deref(),
+                Some(&item.url),
+            )
+        };
+        if let Err(err) = mark().or_else(|_| mark()) {
+            crate::io::diag::note(&format!(
+                "Mark-of-the-Web failed for {} after retry: {err}",
+                item.filename
+            ));
+        }
     }
     let marker = DownloadEngine::claim_marker_for(&item.target_path);
     if let Err(err) = atomic_fs::rename_with_retry(&item.part_path, &item.target_path) {
@@ -1057,6 +1237,33 @@ mod tests {
         assert_eq!(after.stats.total_bytes_downloaded, 4096);
 
         server.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // LG-007: a panic inside a download task must not leak the active slot. The row ends
+    // Failed("internal error") and the scheduler can use the slot again.
+    #[tokio::test]
+    async fn a_panicking_task_marks_the_row_failed_and_frees_the_slot() {
+        let dir = fresh_dir("panic_guard");
+        let engine = engine_for(&dir, |_| {});
+        let mut rx = engine.subscribe();
+        engine.force_task_panic.store(true, Ordering::SeqCst);
+        let id = add_url(&engine, "https://127.0.0.1:1/panic.bin");
+
+        let failed = wait_within(&mut rx, id, is_failed, 10)
+            .await
+            .expect("panicking task must surface as a Failed row");
+        assert!(
+            matches!(&failed.status, DownloadStatus::Failed { error } if error.contains("internal error")),
+            "{:?}",
+            failed.status
+        );
+        assert!(
+            engine.state.lock().expect("state").active.is_empty(),
+            "the active slot must be freed"
+        );
+        assert_eq!(engine.snapshot().running_tasks, 0);
+
         let _ = fs::remove_dir_all(&dir);
     }
 

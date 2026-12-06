@@ -581,12 +581,16 @@ pub struct ComStaGuard {
 }
 
 impl ComStaGuard {
-    pub fn init() -> Self {
+    /// Initializes COM STA on the calling thread. `Err` (e.g. `RPC_E_CHANGED_MODE` when the
+    /// thread already has a different apartment model) propagates so callers never proceed
+    /// to `CoCreateInstance` believing the thread is an STA thread (LG-024).
+    pub fn init() -> Result<Self, windows::core::Error> {
         // SAFETY: `CoInitializeEx` initializes COM STA for the calling thread.
         let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
-        Self {
+        hr.ok()?;
+        Ok(Self {
             should_uninit: hr == S_OK || hr == S_FALSE,
-        }
+        })
     }
 }
 
@@ -609,7 +613,7 @@ pub struct TaskbarProgress {
 
 impl TaskbarProgress {
     pub fn new() -> Result<Self, Win32WindowError> {
-        let com = ComStaGuard::init();
+        let com = ComStaGuard::init()?;
         // SAFETY: Instantiates the standard shell `TaskbarList` COM object on an initialized STA thread.
         unsafe {
             let list: ITaskbarList3 = CoCreateInstance(&TaskbarList, None, CLSCTX_INPROC_SERVER)?;
@@ -724,6 +728,14 @@ mod tests {
         let clamped = clamp_rect_to_monitor_at_point(rect, point);
         assert!(clamped.left >= work.left && clamped.top >= work.top);
         assert!(clamped.right <= work.right && clamped.bottom <= work.bottom);
+    }
+
+    #[test]
+    fn com_sta_guard_init_reports_success_as_result() {
+        // LG-024: init failure (e.g. RPC_E_CHANGED_MODE) must surface as Err so callers
+        // never proceed to CoCreateInstance on a thread without a COM apartment.
+        let guard = ComStaGuard::init();
+        assert!(guard.is_ok(), "STA init on a fresh test thread must succeed");
     }
 
     #[test]

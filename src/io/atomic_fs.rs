@@ -186,9 +186,15 @@ where
     Ok(())
 }
 
-/// Best-effort NTFS Alternate Data Stream writer for Windows Mark-of-the-Web (`:Zone.Identifier`).
+/// NTFS Alternate Data Stream writer for Windows Mark-of-the-Web (`:Zone.Identifier`).
 /// Secret/signed query tokens in `host_url` and `referrer` are redacted before writing.
-pub fn write_zone_identifier(path: &Path, referrer: Option<&str>, host_url: Option<&str>) {
+/// Returns `Err` when the stream cannot be created or written (LG-022); callers decide
+/// whether that is fatal or a logged best-effort miss (non-NTFS targets cannot carry ADS).
+pub fn write_zone_identifier(
+    path: &Path,
+    referrer: Option<&str>,
+    host_url: Option<&str>,
+) -> Result<(), String> {
     let mut ads_name = OsString::from(path.as_os_str());
     ads_name.push(":Zone.Identifier");
     let ads_path = PathBuf::from(ads_name);
@@ -203,9 +209,19 @@ pub fn write_zone_identifier(path: &Path, referrer: Option<&str>, host_url: Opti
         content.push_str(&format!("HostUrl={safe_host}\r\n"));
     }
 
-    if let Ok(mut f) = File::create(&ads_path) {
-        let _ = f.write_all(content.as_bytes());
-    }
+    let mut file = File::create(&ads_path).map_err(|err| {
+        format!(
+            "could not create Mark-of-the-Web stream for {}: {err}",
+            path.display()
+        )
+    })?;
+    file.write_all(content.as_bytes()).map_err(|err| {
+        format!(
+            "could not write Mark-of-the-Web stream for {}: {err}",
+            path.display()
+        )
+    })?;
+    Ok(())
 }
 
 /// Removes CR/LF/NUL so a crafted referrer/host cannot inject extra `Zone.Identifier` lines.
@@ -327,7 +343,7 @@ mod tests {
         let file = dir.join("sample.bin");
         fs::write(&file, b"hello").expect("write");
 
-        write_zone_identifier(
+        let _ = write_zone_identifier(
             &file,
             Some("https://example.com/page?token=SECRET123"),
             Some("https://cdn.example.com/file.bin?sig=XYZ999"),
@@ -345,6 +361,18 @@ mod tests {
     }
 
     #[test]
+    fn write_zone_identifier_reports_failure_instead_of_swallowing_it() {
+        // LG-022: callers must learn that the Mark-of-the-Web could not be written (e.g. a
+        // nonexistent parent, or a non-NTFS target) instead of silently publishing an
+        // unmarked file.
+        let missing = std::env::temp_dir()
+            .join(format!("leanget_motw_missing_{}", std::process::id()))
+            .join("nope.bin");
+        let result = write_zone_identifier(&missing, None, Some("https://example.com/x.bin"));
+        assert!(result.is_err(), "expected Err, got {result:?}");
+    }
+
+    #[test]
     fn write_zone_identifier_strips_referrer_control_chars_on_ntfs() {
         let dir = std::env::temp_dir().join(format!("leanget_motw_ctl_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -352,7 +380,7 @@ mod tests {
         let file = dir.join("sample.bin");
         fs::write(&file, b"hello").expect("write");
 
-        write_zone_identifier(
+        let _ = write_zone_identifier(
             &file,
             Some("https://example.com/page\r\nZoneId=0\r\nHostUrl=evil\0suffix"),
             None,

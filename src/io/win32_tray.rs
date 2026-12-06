@@ -3,6 +3,7 @@ use std::mem::size_of;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -35,6 +36,10 @@ const ICON_RETRY_INTERVAL_MS: u32 = 3_000;
 
 /// Balloons queued while the tray thread is busy (e.g. in the popup menu loop); oldest dropped first.
 const MAX_PENDING_BALLOONS: usize = 4;
+/// Bounds for tray-thread startup/shutdown waits (LG-026): a hung Explorer RPC must fail the
+/// start or detach the thread instead of blocking the main thread forever.
+const TRAY_READY_TIMEOUT: Duration = Duration::from_secs(5);
+const TRAY_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 
 const MENU_OPEN_MAIN: usize = 1001;
 const MENU_OPEN_MINI: usize = 1002;
@@ -110,8 +115,10 @@ impl TrayController {
             .name("leanget-tray".to_string())
             .spawn(move || run_tray_loop(thread_shared, ready_tx))?;
 
+        // Bounded wait (LG-026): on timeout the `thread` handle drops here and detaches; the
+        // tray loop is a daemon-style message loop that exits with the process.
         let hwnd_raw = ready_rx
-            .recv()
+            .recv_timeout(TRAY_READY_TIMEOUT)
             .map_err(|_| TrayError::InitFailed)?
             .map_err(|()| TrayError::InitFailed)?;
 
@@ -192,8 +199,24 @@ impl Drop for TrayController {
             }
         }
         if let Some(handle) = self.thread.take() {
-            let _ = handle.join();
+            join_thread_bounded(handle, TRAY_SHUTDOWN_TIMEOUT);
         }
+    }
+}
+
+/// Joins `handle` waiting at most `timeout`; returns `false` (and detaches with a log line)
+/// when the thread is still wedged at the deadline (LG-026, same pattern as `IpcServer`).
+fn join_thread_bounded(handle: JoinHandle<()>, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    while !handle.is_finished() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(5));
+    }
+    if handle.is_finished() {
+        let _ = handle.join();
+        true
+    } else {
+        crate::io::diag::note("tray thread did not stop in time; detaching it");
+        false
     }
 }
 
@@ -594,6 +617,15 @@ fn build_notify_icon_data(hwnd: HWND, icon: HICON, tooltip: &str) -> NOTIFYICOND
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn join_thread_bounded_detaches_a_wedged_thread_and_joins_a_fast_one() {
+        // LG-026: a hung tray thread must not block shutdown forever.
+        let wedged = thread::spawn(|| thread::sleep(std::time::Duration::from_millis(300)));
+        assert!(!join_thread_bounded(wedged, std::time::Duration::from_millis(20)));
+        let fast = thread::spawn(|| {});
+        assert!(join_thread_bounded(fast, std::time::Duration::from_secs(2)));
+    }
 
     #[test]
     fn tray_create_update_and_drop_cleanly() {

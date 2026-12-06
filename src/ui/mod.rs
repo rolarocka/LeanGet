@@ -21,7 +21,7 @@ use url::Url;
 
 use crate::config::{AfterCompletionAction, Config, LastVisibleMode};
 use crate::core::engine::DownloadEngine;
-use crate::core::model::{DownloadId, EngineSnapshot};
+use crate::core::model::{DownloadId, DownloadItem, EngineSnapshot, PostPhase};
 use crate::io::persist::{ConfigPersister, last_config_error};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -132,6 +132,9 @@ pub struct BrowserIntakeNotice {
 pub struct SharedAppContext {
     pub engine: Arc<DownloadEngine>,
     pub config: Arc<Mutex<Config>>,
+    /// Cached `Arc<Config>` for render paths (LG-008): cloning the full config every frame
+    /// at 20 Hz is avoided; invalidated by every `update_config`.
+    pub config_cache: Mutex<Option<Arc<Config>>>,
     pub config_persister: ConfigPersister,
     pub mode_tx: watch::Sender<AppMode>,
     pub intake_notice: Mutex<Option<BrowserIntakeNotice>>,
@@ -233,10 +236,23 @@ impl SharedAppContext {
         lock_recover(&self.config).clone()
     }
 
+    /// Shared, cached config for per-frame render reads: O(1) after the first call until
+    /// the next `update_config` (LG-008). Writers go through `update_config`, which
+    /// invalidates the cache, so readers never see a torn or stale-after-write config.
+    pub fn config_arc(&self) -> Arc<Config> {
+        if let Some(cached) = lock_recover(&self.config_cache).clone() {
+            return cached;
+        }
+        let fresh = Arc::new(lock_recover(&self.config).clone());
+        *lock_recover(&self.config_cache) = Some(Arc::clone(&fresh));
+        fresh
+    }
+
     /// Applies `f` to the shared config and marks it dirty. The background persister debounces
     /// and coalesces writes, so the UI thread never waits for an fsync/rename.
     pub fn update_config(&self, f: impl FnOnce(&mut Config)) {
         apply_config_update(&self.config, f);
+        *lock_recover(&self.config_cache) = None;
         self.config_persister.mark_dirty();
     }
 
@@ -369,6 +385,30 @@ pub fn extract_urls_from_external_paths(paths: &[PathBuf]) -> Vec<String> {
         .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("url")))
         .filter_map(|p| parse_internet_shortcut(p))
         .collect()
+}
+
+/// Current Unix time in seconds (for elapsed labels; the engine's own clock is core-private).
+pub(crate) fn unix_now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Row label for a `Finalizing` download (LG-011): names the running step and how long the
+/// post-processing run has been going, instead of one opaque state for minutes at a time.
+pub(crate) fn finalizing_label(item: &DownloadItem, now_unix: u64) -> String {
+    let suffix = item
+        .post_started_unix
+        .map(|started| now_unix.saturating_sub(started))
+        .filter(|&elapsed| elapsed > 0)
+        .map(|elapsed| format!(" · {elapsed}s"))
+        .unwrap_or_default();
+    match item.post_phase {
+        Some(PostPhase::Hashing) => format!("Hashing…{suffix}"),
+        Some(PostPhase::Extracting) => format!("Extracting…{suffix}"),
+        None => "Finalizing…".to_string(),
+    }
 }
 
 pub fn format_bytes(bytes: u64) -> String {
@@ -920,11 +960,28 @@ mod tests {
             user_agent: None,
             cookies: None,
             had_cookies: false,
+            url_auth_header: None,
+            had_url_auth: false,
+            post_phase: None,
+            post_started_unix: None,
             created_at_unix: 0,
             segment_progress: Vec::new(),
             expected_sha256: None,
             sha256_verified: None,
         }
+    }
+
+    #[test]
+    fn finalizing_label_names_phase_and_elapsed() {
+        let mut item = running_item(1, DownloadStatus::Finalizing, 0);
+        assert_eq!(finalizing_label(&item, 100), "Finalizing…");
+        item.post_phase = Some(PostPhase::Hashing);
+        assert_eq!(finalizing_label(&item, 100), "Hashing…");
+        item.post_started_unix = Some(97);
+        assert_eq!(finalizing_label(&item, 100), "Hashing… · 3s");
+        item.post_phase = Some(PostPhase::Extracting);
+        assert_eq!(finalizing_label(&item, 100), "Extracting… · 3s");
+        assert_eq!(finalizing_label(&item, 90), "Extracting…");
     }
 
     fn snapshot_of(items: Vec<DownloadItem>) -> EngineSnapshot {

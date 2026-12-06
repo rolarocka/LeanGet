@@ -215,6 +215,11 @@ Run in Windows Sandbox or a clean VM, never on the owner's machine (RUNBOOK trap
 > (`%LocalAppData%\LeanGet.App\current\extension`, seen in Chrome's *Secure Preferences*). Still
 > open: the update check in the sandbox `update` phase (0.1.4 Setup vs install) and the browser
 > handoff through the installed `current\leanget-host.exe`.
+>
+> Update 2026-12-06 (LG-005): the in-app Check→Download→Restart / quit-apply end-to-end run is
+> still **not recorded** — it needs a sandbox with a reachable test feed (the repository is
+> private; the live feed answers 404 anonymously). Do not claim it proven until a recorded run
+> (feed URL, versions, `velopack: after-update` log line, bridge keys) lands here.
 
 - Fresh install: Start menu entry, app starts, native-host keys point into the install folder, the
   extension loads unpacked from there and hands a download to LeanGet.

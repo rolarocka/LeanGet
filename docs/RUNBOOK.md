@@ -105,7 +105,10 @@ cargo build --release
 $smoke = "$env:TEMP\leanget-smoke"; New-Item -ItemType Directory -Force $smoke | Out-Null
 Copy-Item target\release\leanget.exe $smoke -Force; Set-Content "$smoke\portable.flag" 'portable=1'
 (Start-Process "$smoke\leanget.exe" -ArgumentList '--smoke-exit-ms','1200' -Wait -PassThru).ExitCode   # 0
+(Start-Process "$smoke\leanget.exe" -ArgumentList '--smoke-exit-ms','1200','--tray' -Wait -PassThru).ExitCode   # 0, tray smoke; log must contain "tray mode: waiting" (LG-009)
 ```
+
+The tray smoke proves the headless lifecycle (start, wait, clean quit). The "Zero-VRAM" byte claim itself stays **unmeasured** until the M2 harness (dedicated GPU memory ~5 s after close, reopen latency) is run — wording therefore says only that no window/DX device is retained.
 
 `cargo fmt --check` is part of the release workflow but is currently advisory until the pending
 repo-wide formatting cleanup lands; do not mix that mechanical cleanup into functional fixes.

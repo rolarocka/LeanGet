@@ -1,5 +1,5 @@
 use std::future::Future;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -26,8 +26,9 @@ const TAIL_FETCH_BYTES: u64 = 64 * 1024 + 98;
 const MAX_CENTRAL_DIR_BYTES: u64 = 8 * 1024 * 1024;
 /// Upper bound on parsed entries so a crafted archive cannot freeze the picker.
 const MAX_CENTRAL_DIR_ENTRIES: usize = 10_000;
-/// Header wait and body read bounds for Remote-ZIP Range requests. These are deliberately
-/// independent from the download client's connect timeout.
+/// Header wait and body-read idle bounds for Remote-ZIP Range requests. These are deliberately
+/// independent from the download client's connect timeout. The body bound is an idle timeout
+/// reset by every received chunk, never a total-transfer budget (LG-003).
 const ZIP_HEADER_TIMEOUT: Duration = Duration::from_secs(20);
 const ZIP_BODY_TIMEOUT: Duration = Duration::from_secs(30);
 /// Upper bound for one selectively extracted entry (compressed or uncompressed). Larger files
@@ -455,23 +456,26 @@ async fn read_response_body(
 
     let mut response = response;
     with_cancel(cancel, async {
-        let read = async {
-            let mut body: Vec<u8> = Vec::new();
-            while let Some(chunk) = response.chunk().await? {
-                body.extend_from_slice(&chunk);
-                if body.len() as u64 > expected_len {
-                    return Err(RemoteZipError::BodyLengthMismatch {
-                        expected: expected_len,
-                        actual: body.len() as u64,
-                    });
-                }
+        // Idle timeout per chunk (LG-003): a healthy-but-slow body keeps making progress and
+        // must not fail just because the whole transfer exceeds `body_timeout`. Only a stall
+        // of `body_timeout` without a single byte times out.
+        let mut body: Vec<u8> = Vec::new();
+        loop {
+            let chunk = match tokio::time::timeout(body_timeout, response.chunk()).await {
+                Ok(Ok(chunk)) => chunk,
+                Ok(Err(err)) => return Err(RemoteZipError::Http(err)),
+                Err(_) => return Err(RemoteZipError::Timeout("HTTP response body")),
+            };
+            let Some(chunk) = chunk else { break };
+            body.extend_from_slice(&chunk);
+            if body.len() as u64 > expected_len {
+                return Err(RemoteZipError::BodyLengthMismatch {
+                    expected: expected_len,
+                    actual: body.len() as u64,
+                });
             }
-            Ok::<Vec<u8>, RemoteZipError>(body)
-        };
-        match tokio::time::timeout(body_timeout, read).await {
-            Ok(result) => result,
-            Err(_) => Err(RemoteZipError::Timeout("HTTP response body")),
         }
+        Ok::<Vec<u8>, RemoteZipError>(body)
     })
     .await
 }
@@ -1047,10 +1051,31 @@ fn write_entry_from_stream(
     } else {
         target
     };
-    let tmp = entry_temp_path(&target);
+    let mut tmp = entry_temp_path(&target);
 
     let outcome = (|| -> Result<(), RemoteZipError> {
-        let mut file = File::create(&tmp)?;
+        // LG-027: create the temp file exclusively; a pre-planted symlink at the predictable
+        // tmp name fails closed by retrying under a fresh sequence number, never by
+        // following/truncating the planted target.
+        let mut file = None;
+        for _ in 0..100 {
+            match OpenOptions::new().write(true).create_new(true).open(&tmp) {
+                Ok(created) => {
+                    file = Some(created);
+                    break;
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                    tmp = entry_temp_path(&target);
+                }
+                Err(err) => return Err(err.into()),
+            }
+        }
+        let Some(mut file) = file else {
+            return Err(RemoteZipError::Write(
+                tmp.clone(),
+                "could not create a unique temp file".to_string(),
+            ));
+        };
         let mut reader = ChannelReader::new(rx);
         let crc = if entry.compressed_size == 0 && entry.uncompressed_size == 0 {
             // Empty deflate streams are valid ZIP entries; do not feed the decoder a zero-length
@@ -1077,9 +1102,15 @@ fn write_entry_from_stream(
         file.flush()?;
         file.sync_data()?;
         drop(file);
-        // Mark before the rename, so a crash cannot publish an unmarked file.
-        if let Some(zone) = zone {
-            zone.apply(&tmp);
+        // Mark before the rename, so a crash cannot publish an unmarked file. A failure is
+        // logged (LG-022), not fatal: non-NTFS targets cannot carry ADS.
+        if let Some(zone) = zone
+            && let Err(err) = zone.apply(&tmp)
+        {
+            crate::io::diag::note(&format!(
+                "Mark-of-the-Web skipped for {}: {err}",
+                tmp.display()
+            ));
         }
         rename_with_retry(&tmp, &target)
             .map_err(|err| RemoteZipError::Write(target.clone(), err.to_string()))?;
@@ -1119,35 +1150,36 @@ async fn stream_entry_payload(
     let mut response = response;
     let chunk_tx = tx.clone();
     let read = with_cancel(cancel, async {
-        let read = async {
-            let mut sent = 0u64;
-            while let Some(chunk) = response.chunk().await? {
-                if chunk.is_empty() {
-                    continue;
-                }
-                sent = sent.saturating_add(chunk.len() as u64);
-                if sent > expected_len {
-                    return Err(RemoteZipError::BodyLengthMismatch {
-                        expected: expected_len,
-                        actual: sent,
-                    });
-                }
-                if chunk_tx.send(Ok(chunk.to_vec())).await.is_err() {
-                    return Err(RemoteZipError::Cancelled);
-                }
+        // Idle timeout per chunk, like `read_response_body` (LG-003).
+        let mut sent = 0u64;
+        loop {
+            let chunk = match tokio::time::timeout(body_timeout, response.chunk()).await {
+                Ok(Ok(chunk)) => chunk,
+                Ok(Err(err)) => return Err(RemoteZipError::Http(err)),
+                Err(_) => return Err(RemoteZipError::Timeout("HTTP response body")),
+            };
+            let Some(chunk) = chunk else { break };
+            if chunk.is_empty() {
+                continue;
             }
-            if sent != expected_len {
+            sent = sent.saturating_add(chunk.len() as u64);
+            if sent > expected_len {
                 return Err(RemoteZipError::BodyLengthMismatch {
                     expected: expected_len,
                     actual: sent,
                 });
             }
-            Ok(())
-        };
-        match tokio::time::timeout(body_timeout, read).await {
-            Ok(result) => result,
-            Err(_) => Err(RemoteZipError::Timeout("HTTP response body")),
+            if chunk_tx.send(Ok(chunk.to_vec())).await.is_err() {
+                return Err(RemoteZipError::Cancelled);
+            }
         }
+        if sent != expected_len {
+            return Err(RemoteZipError::BodyLengthMismatch {
+                expected: expected_len,
+                actual: sent,
+            });
+        }
+        Ok(())
     })
     .await;
 
@@ -1650,6 +1682,55 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, RemoteZipError::Timeout("HTTP response body")));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn slow_but_progressing_body_survives_past_the_total_budget() {
+        // LG-003: the body timeout is an idle timeout per chunk, not a total budget. Ten
+        // one-byte chunks arrive every 60 ms (600 ms total) against a 200 ms budget; only
+        // per-chunk resets let this healthy-but-slow body through.
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = [0u8; 1024];
+            let _ = stream.read(&mut request).await;
+            let _ = stream
+                .write_all(
+                    b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-9/10\r\nContent-Length: 10\r\nConnection: close\r\n\r\n0",
+                )
+                .await;
+            for byte in b"123456789" {
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                if stream.write_all(&[*byte]).await.is_err() {
+                    break;
+                }
+                let _ = stream.flush().await;
+            }
+        });
+
+        let client = Client::new();
+        let url = format!("http://{addr}/drip.zip");
+        let (_cancel_tx, cancel) = watch::channel(());
+        let response = send_range_request(
+            &client,
+            &url,
+            &HeaderMap::new(),
+            "bytes=0-9".to_string(),
+            None,
+            Duration::from_secs(2),
+            &cancel,
+        )
+        .await
+        .expect("headers arrive");
+        let body = read_response_body(response, 10, Duration::from_millis(200), &cancel)
+            .await
+            .expect("progressing body must not hit a total timeout");
+        assert_eq!(body, b"0123456789");
         server.abort();
     }
 

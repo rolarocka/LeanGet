@@ -1,3 +1,13 @@
+//! Per-user Named Pipe IPC between `leanget.exe`, `leanget-host.exe` and the CLI.
+//!
+//! Trust model (LG-021): the pipe name is a per-start GUID published through a per-user
+//! discovery file (`%LOCALAPPDATA%\LeanGet\ipc-pipe`, ACL-protected), the pipe DACL grants
+//! the current user only, and clients verify both the server process SID *and* that the
+//! server process image is LeanGet itself before sending any bytes. Residual risk is a
+//! same-user process that is itself LeanGet-named or runs inside the user's session with
+//! equal integrity — accepted for a single-user desktop app; cross-user access is blocked
+//! by the GUID name, the DACL and the discovery-file ACL together.
+
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
@@ -72,6 +82,8 @@ pub enum IpcError {
     AlreadyRunning,
     #[error("the IPC pipe is served by a different user")]
     ForeignServer,
+    #[error("the IPC pipe is not served by LeanGet")]
+    WrongServerImage,
 }
 
 const MAX_BATCH_IPC_ITEMS: usize = 200;
@@ -145,23 +157,20 @@ fn log_ipc(msg: &str) {
 }
 
 /// Generates a fresh per-user pipe name from an OS GUID. Unlike a fixed global name, another
-/// local user cannot pre-create (squat) it before LeanGet starts.
-pub fn generate_pipe_name() -> String {
+/// local user cannot pre-create (squat) it before LeanGet starts. Fails closed (`None`) when
+/// the OS cannot mint a GUID (LG-021): a clock/pid-derived name is predictable enough for a
+/// same-user process to squat, so callers run without IPC instead.
+pub fn generate_pipe_name() -> Option<String> {
     // SAFETY: `CoCreateGuid` takes no pointers and returns a fresh OS-generated GUID.
-    let suffix = match unsafe { CoCreateGuid() } {
-        Ok(guid) => format!("{:032x}", guid.to_u128()),
+    match unsafe { CoCreateGuid() } {
+        Ok(guid) => Some(format!("{PIPE_NAME_PREFIX}{:032x}", guid.to_u128())),
         Err(err) => {
             log_ipc(&format!(
-                "CoCreateGuid failed ({err}); using a clock-based pipe name"
+                "CoCreateGuid failed ({err}); refusing to fall back to a predictable pipe name"
             ));
-            let nanos = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0);
-            format!("{:x}{:x}", std::process::id(), nanos)
+            None
         }
-    };
-    format!("{PIPE_NAME_PREFIX}{suffix}")
+    }
 }
 
 fn pipe_name_file_at(base: &Path) -> PathBuf {
@@ -220,14 +229,22 @@ pub fn published_pipe_name() -> Option<String> {
     valid_pipe_name(name).then(|| name.to_string())
 }
 
-/// Accepts only names in our own namespace with a hex suffix, so a tampered discovery file
-/// cannot redirect the client to an arbitrary pipe.
+/// Accepts only names in our own namespace with a 32-hex-digit GUID suffix — the only shape
+/// [`generate_pipe_name`] publishes since LG-021 — so a tampered discovery file cannot
+/// redirect the client to an arbitrary (or predictably squatted) pipe.
 pub fn valid_pipe_name(name: &str) -> bool {
     name.strip_prefix(PIPE_NAME_PREFIX).is_some_and(|suffix| {
-        !suffix.is_empty()
-            && suffix.len() <= 64
-            && suffix.bytes().all(|b| b.is_ascii_hexdigit())
+        suffix.len() == 32 && suffix.bytes().all(|b| b.is_ascii_hexdigit())
     })
+}
+
+/// True when a process image file name is LeanGet's own executable. The `leanget-<hash>.exe`
+/// shape is the cargo test harness binary, whose name must pass so IPC tests can exercise the
+/// real client/server pair; every other image is refused before payload bytes are sent.
+fn pipe_server_image_is_leanget(file_name: &str) -> bool {
+    let lower = file_name.to_ascii_lowercase();
+    lower == "leanget.exe"
+        || (lower.starts_with("leanget-") && lower.ends_with(".exe") && lower.len() > "leanget-.exe".len())
 }
 
 /// Removes the discovery file if it still points at `pipe_name` (best effort).
@@ -427,12 +444,38 @@ fn verify_pipe_server(pipe: &std::fs::File) -> Result<(), IpcError> {
 
         let server_sid = token_user_sid_string(token.0)?;
         let own_sid = current_user_sid_string()?;
-        if server_sid == own_sid {
+        if server_sid != own_sid {
+            return Err(IpcError::ForeignServer);
+        }
+        // LG-021: same user is not enough — a same-user squatter that pre-created the pipe
+        // must not receive forwarded downloads (cookies included). The serving process image
+        // has to be LeanGet itself.
+        let image = process_image_file_name(process.0)?;
+        if pipe_server_image_is_leanget(&image) {
             Ok(())
         } else {
-            Err(IpcError::ForeignServer)
+            Err(IpcError::WrongServerImage)
         }
     }
+}
+
+/// The executable file name of `process` (no directory part), via
+/// `QueryFullProcessImageNameW` on a limited-information handle.
+fn process_image_file_name(process: HANDLE) -> Result<String, IpcError> {
+    use windows::Win32::System::Threading::{PROCESS_NAME_FORMAT, QueryFullProcessImageNameW};
+
+    let mut buffer = vec![0u16; 1024];
+    let mut len = buffer.len() as u32;
+    // SAFETY: the buffer outlives the call; `len` is in/out (capacity, then written length).
+    unsafe {
+        QueryFullProcessImageNameW(process, PROCESS_NAME_FORMAT(0), PWSTR(buffer.as_mut_ptr()), &mut len)?;
+    }
+    let full = String::from_utf16_lossy(&buffer[..len as usize]);
+    Ok(full
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(&full)
+        .to_string())
 }
 
 struct OwnedProcessHandle(HANDLE);
@@ -1273,8 +1316,8 @@ mod tests {
 
     #[test]
     fn generated_pipe_names_are_unique_and_valid() {
-        let first = generate_pipe_name();
-        let second = generate_pipe_name();
+        let first = generate_pipe_name().expect("GUID pipe name");
+        let second = generate_pipe_name().expect("GUID pipe name");
         assert_ne!(first, second);
         assert!(valid_pipe_name(&first), "{first}");
         assert!(valid_pipe_name(&second), "{second}");
@@ -1283,6 +1326,19 @@ mod tests {
             !valid_pipe_name(&format!("{PIPE_NAME_PREFIX}abc\n")),
             "control characters rejected"
         );
+        assert!(
+            !valid_pipe_name(&format!("{PIPE_NAME_PREFIX}abc123")),
+            "short (non-GUID) suffixes are not published names (LG-021)"
+        );
+        assert!(pipe_server_image_is_leanget("leanget.exe"));
+        assert!(pipe_server_image_is_leanget("LEANGET.EXE"));
+        assert!(
+            pipe_server_image_is_leanget("leanget-632d0eb5927754bc.exe"),
+            "cargo test harness binary"
+        );
+        assert!(!pipe_server_image_is_leanget("evil.exe"));
+        assert!(!pipe_server_image_is_leanget("notleanget.exe"));
+        assert!(!pipe_server_image_is_leanget("leanget.exe.mui"));
     }
 
     #[test]
@@ -1350,7 +1406,7 @@ mod tests {
         assert!(!path.exists());
 
         // A valid claim is never removed, no matter how old.
-        fs::write(&path, r"\\.\pipe\LeanGet.IPC.dddd").expect("write valid");
+        fs::write(&path, r"\\.\pipe\LeanGet.IPC.0123456789abcdef0123456789abcdef").expect("write valid");
         age(&path, 3600);
         assert!(!discard_stale_discovery_file_at(&path, Duration::from_secs(2)));
         assert!(path.exists());

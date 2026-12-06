@@ -1,15 +1,36 @@
 use std::fs::File;
-use std::io::Read;
+use std::io::{self, Read};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use sha2::{Digest, Sha256};
 
 /// Computes lowercase hex SHA-256 of `path` using a 64 KiB streaming buffer.
 pub fn compute_sha256_hex(path: &Path) -> std::io::Result<String> {
+    compute_sha256_hex_inner(path, None)
+}
+
+/// Like [`compute_sha256_hex`], but aborts with `Interrupted` as soon as `cancelled` is set
+/// (checked between 64 KiB reads), so cancelling post-processing hashing is responsive even
+/// on multi-gigabyte files (LG-011).
+pub fn compute_sha256_hex_cancellable(
+    path: &Path,
+    cancelled: &AtomicBool,
+) -> std::io::Result<String> {
+    compute_sha256_hex_inner(path, Some(cancelled))
+}
+
+fn compute_sha256_hex_inner(path: &Path, cancelled: Option<&AtomicBool>) -> std::io::Result<String> {
     let mut file = File::open(path)?;
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
     loop {
+        if cancelled.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "hashing cancelled",
+            ));
+        }
         let n = file.read(&mut buf)?;
         if n == 0 {
             break;
@@ -38,6 +59,26 @@ pub fn extract_sha256_from_text(text: &str) -> Option<String> {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn cancellable_hash_aborts_when_flagged() {
+        // LG-011: a preset cancel flag aborts before producing a digest.
+        let dir = std::env::temp_dir().join(format!("leanget_sha_cancel_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        let file = dir.join("data.bin");
+        fs::write(&file, vec![7u8; 1024 * 1024]).expect("write");
+
+        let cancelled = AtomicBool::new(true);
+        let err = compute_sha256_hex_cancellable(&file, &cancelled)
+            .expect_err("cancelled hashing must fail");
+        assert_eq!(err.kind(), std::io::ErrorKind::Interrupted);
+
+        let released = AtomicBool::new(false);
+        assert!(compute_sha256_hex_cancellable(&file, &released).is_ok());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn computes_known_sha256_and_extracts_from_text() {

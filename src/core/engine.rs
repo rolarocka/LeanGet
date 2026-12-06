@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
-use reqwest::header::{COOKIE, HeaderMap, HeaderValue, REFERER, USER_AGENT};
+use reqwest::header::{AUTHORIZATION, COOKIE, HeaderMap, HeaderValue, REFERER, USER_AGENT};
 use reqwest::{Client, StatusCode};
 use tokio::sync::watch;
 use url::Url;
@@ -18,7 +18,8 @@ use crate::core::filename::{
 use crate::core::hash::extract_sha256_from_text;
 use crate::core::http::{
     ProbeResult, build_http_client, build_redirectless_http_client, header_value_is_valid,
-    referer_for_request, same_origin,
+    referer_for_request, same_origin, sanitize_stored_url, strip_url_userinfo,
+    strip_url_userinfo_str,
 };
 use crate::core::model::{
     AddDownloadRequest, DownloadId, DownloadItem, DownloadStatus, EngineSnapshot,
@@ -226,6 +227,9 @@ pub struct DownloadEngine {
     /// Lets a test force the resume-metadata rewrite in `replace_url_and_cookies` to fail.
     #[cfg(test)]
     pub(in crate::core) fail_meta_save: AtomicBool,
+    /// Lets a test force `run_download_task` to panic at entry (LG-007 guard proof).
+    #[cfg(test)]
+    pub(in crate::core) force_task_panic: AtomicBool,
 }
 
 #[cfg(test)]
@@ -254,6 +258,14 @@ pub fn remote_zip_headers(item: &DownloadItem, url: &str) -> HeaderMap {
             .and_then(|cookies| HeaderValue::from_str(cookies).ok())
     {
         headers.insert(COOKIE, value);
+    }
+    if same_origin(&item.url, url)
+        && let Some(value) = item
+            .url_auth_header
+            .as_deref()
+            .and_then(|auth| HeaderValue::from_str(auth).ok())
+    {
+        headers.insert(AUTHORIZATION, value);
     }
     if let Some(value) = item
         .referrer
@@ -323,8 +335,24 @@ impl DownloadEngine {
         let max_id = persisted.items.iter().map(|i| i.id.0).max().unwrap_or(0);
         let throttle = Arc::new(GlobalThrottle::new(config.global_speed_limit_bps));
 
+        // LG-019: state files written before this change may still carry userinfo in the
+        // URL/referrer. Scrub them at load so the next save cannot re-persist credentials;
+        // the extracted Authorization value stays memory-only.
+        let mut persisted_items = persisted.items;
+        for item in &mut persisted_items {
+            let (clean_url, auth) = sanitize_stored_url(&item.url);
+            item.url = clean_url;
+            if item.url_auth_header.is_none() {
+                item.url_auth_header = auth;
+            }
+            item.had_url_auth = item.had_url_auth || item.url_auth_header.is_some();
+            if let Some(referrer) = &item.referrer {
+                item.referrer = Some(strip_url_userinfo_str(referrer));
+            }
+        }
+
         let initial_state = EngineState {
-            items: Arc::new(persisted.items.into()),
+            items: Arc::new(persisted_items.into()),
             ids_revision: 0,
             next_id: max_id.saturating_add(1),
             max_concurrent: config.max_concurrent_downloads.clamp(1, 6),
@@ -371,6 +399,8 @@ impl DownloadEngine {
             post_processing_gate: Mutex::new(None),
             #[cfg(test)]
             fail_meta_save: AtomicBool::new(false),
+            #[cfg(test)]
+            force_task_panic: AtomicBool::new(false),
         }))
     }
 
@@ -684,7 +714,8 @@ impl DownloadEngine {
 
     /// Returns a completed item matching `url` whose destination file still exists on disk.
     pub fn find_existing_completed(&self, url: &str) -> Option<DownloadItem> {
-        let normalized = Url::parse(url.trim()).ok()?.to_string();
+        let parsed = Url::parse(url.trim()).ok()?;
+        let normalized = sanitize_stored_url(parsed.as_str()).0;
         // WHY: `is_file()` is disk I/O; collect the matches under the lock and probe the
         // filesystem only after the guard is dropped (this runs on the UI thread).
         let candidates: Vec<DownloadItem> = {
@@ -782,11 +813,15 @@ impl DownloadEngine {
         if let Some(message) = self.proxy_config_error() {
             return Err(EngineError::ProxyInvalid(message));
         }
-        let parsed =
+        let mut parsed =
             Url::parse(req.url.trim()).map_err(|e| EngineError::InvalidUrl(e.to_string()))?;
         if !matches!(parsed.scheme(), "http" | "https") {
             return Err(EngineError::UnsupportedScheme);
         }
+        // LG-019: credentials in URL userinfo move to a memory-only Authorization header;
+        // the persisted URL never carries them.
+        let url_auth_header = strip_url_userinfo(&mut parsed);
+        let had_url_auth = url_auth_header.is_some();
 
         let initial_name = resolve_filename(None, parsed.as_str(), req.filename.as_deref());
         let poisoned =
@@ -850,12 +885,17 @@ impl DownloadEngine {
             last_modified: None,
             referrer: req
                 .referrer
-                .filter(|s| !s.trim().is_empty() && header_value_is_valid(s)),
+                .filter(|s| !s.trim().is_empty() && header_value_is_valid(s))
+                .map(|value| strip_url_userinfo_str(&value)),
             user_agent: req
                 .user_agent
                 .filter(|s| !s.trim().is_empty() && header_value_is_valid(s)),
             cookies,
             had_cookies,
+            url_auth_header,
+            had_url_auth,
+            post_phase: None,
+            post_started_unix: None,
             created_at_unix: unix_now(),
             segment_progress: Vec::new(),
             expected_sha256,
@@ -1000,15 +1040,24 @@ impl DownloadEngine {
         new_url: String,
         new_cookies: Option<String>,
     ) -> Result<(), EngineError> {
-        let parsed =
+        let mut parsed =
             Url::parse(new_url.trim()).map_err(|e| EngineError::InvalidUrl(e.to_string()))?;
         if !matches!(parsed.scheme(), "http" | "https") {
             return Err(EngineError::UnsupportedScheme);
         }
+        // LG-019: the new URL's userinfo becomes the memory-only Authorization header.
+        let next_auth_header = strip_url_userinfo(&mut parsed);
         let next_url = parsed.to_string();
         let next_origin = parsed.origin();
 
-        let (meta_path, previous_url, previous_cookies, previous_had_cookies) = {
+        let (
+            meta_path,
+            previous_url,
+            previous_cookies,
+            previous_had_cookies,
+            previous_auth_header,
+            previous_had_url_auth,
+        ) = {
             let mut guard = self.state.lock().map_err(|_| EngineError::NotFound(id))?;
             if guard.active.contains_key(&id) {
                 return Err(EngineError::InvalidUrl(
@@ -1034,6 +1083,8 @@ impl DownloadEngine {
             let previous_url = item.url.clone();
             let previous_cookies = item.cookies.clone();
             let previous_had_cookies = item.had_cookies;
+            let previous_auth_header = item.url_auth_header.clone();
+            let previous_had_url_auth = item.had_url_auth;
             let origin_changed = Url::parse(&item.url)
                 .map(|old| old.origin() != next_origin)
                 .unwrap_or(true);
@@ -1052,6 +1103,8 @@ impl DownloadEngine {
             item.speed_bps = 0;
             item.eta_secs = None;
             item.had_cookies = item.cookies.is_some();
+            item.url_auth_header = next_auth_header.clone();
+            item.had_url_auth = next_auth_header.is_some();
             let meta_path = item.meta_path.clone();
             guard.relinking.insert(id);
             (
@@ -1059,6 +1112,8 @@ impl DownloadEngine {
                 previous_url,
                 previous_cookies,
                 previous_had_cookies,
+                previous_auth_header,
+                previous_had_url_auth,
             )
         };
 
@@ -1089,6 +1144,8 @@ impl DownloadEngine {
                     item.url = previous_url;
                     item.cookies = previous_cookies;
                     item.had_cookies = previous_had_cookies;
+                    item.url_auth_header = previous_auth_header;
+                    item.had_url_auth = previous_had_url_auth;
                     item.status = DownloadStatus::Paused;
                     item.speed_bps = 0;
                     item.eta_secs = None;
@@ -1530,6 +1587,12 @@ impl DownloadEngine {
     pub fn flush_state(&self) -> Result<(), String> {
         self.state_persister.flush()
     }
+
+    /// Bounded quit wait for the detached state writer (LG-025), called while this process
+    /// still owns the IPC pipe so no older snapshot can land after a successor writes.
+    pub fn wait_for_state_writer(&self, timeout: Duration) -> bool {
+        self.state_persister.shutdown_bounded(timeout)
+    }
 }
 
 /// Folder for a new download: the caller's, else a matching site rule's subfolder, else the
@@ -1568,6 +1631,7 @@ fn build_snapshot(state: &EngineState, speed_limit_bps: u64) -> EngineSnapshot {
     let mut any_running = false;
     let mut has_error = false;
     let mut has_completed = false;
+    let mut has_queued = false;
 
     for item in state.items.iter() {
         if item.status.is_active() {
@@ -1584,8 +1648,17 @@ fn build_snapshot(state: &EngineState, speed_limit_bps: u64) -> EngineSnapshot {
             has_error = true;
         } else if matches!(item.status, DownloadStatus::Completed) {
             has_completed = true;
+        } else if matches!(item.status, DownloadStatus::Queued) {
+            has_queued = true;
         }
     }
+
+    let schedule_waiting = has_queued
+        && state.schedule.enabled
+        && state.schedule.queue_only_in_window
+        && !state
+            .schedule
+            .is_active_at_hour(win32_window::current_local_hour());
 
     let aggregate_progress = if sum_total > 0 {
         Some((sum_downloaded as f64 / sum_total as f64).clamp(0.0, 1.0) as f32)
@@ -1603,6 +1676,9 @@ fn build_snapshot(state: &EngineState, speed_limit_bps: u64) -> EngineSnapshot {
         all_paused: !any_running && any_paused,
         has_error,
         has_completed,
+        has_queued,
+        schedule_waiting,
+        schedule_start_hour: state.schedule.start_hour,
         ids_revision: state.ids_revision,
         stats: state.stats,
     }
@@ -2369,6 +2445,10 @@ mod tests {
             user_agent: None,
             cookies: None,
             had_cookies: false,
+            url_auth_header: None,
+            had_url_auth: false,
+            post_phase: None,
+            post_started_unix: None,
             created_at_unix: 0,
             segment_progress: Vec::new(),
             expected_sha256: None,
@@ -2438,6 +2518,71 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    // LG-025: the quit path waits (bounded) for the state writer before the IPC pipe is
+    // released, so a detached worker cannot rename an older snapshot over a newer
+    // instance's state. While the save lock is wedged the wait must time out; after the
+    // release it must join the worker.
+    #[tokio::test]
+    async fn quit_wait_for_state_writer_is_bounded_and_then_joins() {
+        let dir = fresh_dir("state_writer_quit_wait");
+        let engine = engine_for(&dir, |_| {});
+        let guard = engine
+            .state_persister
+            .test_save_lock()
+            .lock()
+            .expect("hold save lock");
+        engine.request_persist_state();
+
+        assert!(
+            !engine.wait_for_state_writer(Duration::from_millis(150)),
+            "wedged writer must time out instead of hanging quit"
+        );
+        drop(guard);
+        assert!(
+            engine.wait_for_state_writer(Duration::from_secs(5)),
+            "released writer must join"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // LG-019: URL userinfo credentials live in a memory-only Authorization header; the
+    // persisted URL/referrer and the state file never carry them (or their base64 form).
+    #[tokio::test]
+    async fn url_userinfo_credentials_are_memory_only() {
+        let dir = fresh_dir("userinfo_memory_only");
+        let engine = engine_for(&dir, |_| {});
+        let id = engine
+            .add_download(AddDownloadRequest {
+                url: "https://user:pass@127.0.0.1:1/secret.zip".to_string(),
+                referrer: Some("https://user:pass@example.com/page".to_string()),
+                ..Default::default()
+            })
+            .expect("add");
+
+        let item = engine
+            .snapshot()
+            .items
+            .iter()
+            .find(|i| i.id == id)
+            .expect("row")
+            .clone();
+        assert_eq!(item.url, "https://127.0.0.1:1/secret.zip");
+        assert!(item.had_url_auth);
+        assert_eq!(item.url_auth_header.as_deref(), Some("Basic dXNlcjpwYXNz"));
+        assert_eq!(
+            item.referrer.as_deref(),
+            Some("https://example.com/page")
+        );
+
+        engine.flush_state().expect("flush");
+        let saved = fs::read_to_string(dir.join("state.toml")).expect("state file");
+        assert!(!saved.contains("user:pass"), "{saved}");
+        assert!(!saved.contains("dXNlcjpwYXNz"), "{saved}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[tokio::test]
     async fn startup_with_200_persisted_items_restores_paused_and_does_not_block() {
         let dir = fresh_dir("startup_200");
@@ -2471,6 +2616,10 @@ mod tests {
                 user_agent: Some("LeanGet-Test/1".to_string()),
                 cookies: None,
                 had_cookies: false,
+                url_auth_header: None,
+                had_url_auth: false,
+                post_phase: None,
+                post_started_unix: None,
                 created_at_unix: i,
                 segment_progress: vec![0.25, 0.5],
                 // None of the target files exist; startup must not probe or block on them.

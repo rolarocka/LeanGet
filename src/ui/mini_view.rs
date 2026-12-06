@@ -1,9 +1,10 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    Context, CursorStyle, ExternalPaths, MouseButton, Pixels, Point, ScrollDelta, SharedString,
-    Window, canvas, div, prelude::*, px, size,
+    Context, CursorStyle, ExternalPaths, FocusHandle, MouseButton, Pixels, Point, ScrollDelta,
+    SharedString, Window, canvas, div, prelude::*, px, size,
 };
 
 use crate::config::{Config, MiniBackdrop, MiniWindowPos};
@@ -17,8 +18,9 @@ use crate::io::win32_window::{
 use crate::ui::theme::{ThemeTokens, metrics};
 use crate::ui::icon;
 use crate::ui::{
-    AppMode, SharedAppContext, SpeedDisplay, extract_urls_from_external_paths, format_bytes,
-    format_eta, format_speed, hwnd_from_window, text_tooltip, tnum,
+    AppMode, SharedAppContext, SpeedDisplay, extract_urls_from_external_paths, finalizing_label,
+    format_bytes, format_eta, format_speed, hwnd_from_window, is_activation_key, text_tooltip,
+    tnum, unix_now_secs,
 };
 
 pub const MINI_WIDTH_PX: f32 = 300.0;
@@ -45,6 +47,13 @@ const DETAIL_NOTIFY_MIN_INTERVAL: Duration = Duration::from_millis(200);
 struct ResizeEdges {
     right: bool,
     bottom: bool,
+}
+
+/// Opacity wheel/keyboard step: clamps to 35..=100 and disables transparency at 100
+/// (fully opaque), mirroring the scroll-wheel behaviour.
+fn adjusted_opacity(current: u8, step: i32) -> (u8, bool) {
+    let next = (i32::from(current) + step).clamp(35, 100) as u8;
+    (next, next < 100)
 }
 
 fn compute_resized_dimensions(
@@ -81,6 +90,8 @@ pub struct MiniView {
     drag_origin: Option<(PhysicalPoint, PhysicalPoint)>,
     resize_origin: Option<(Point<Pixels>, (f32, f32), ResizeEdges)>,
     last_requested_size: Option<(f32, f32)>,
+    /// Stable tab-stop handles for the compact/pill buttons (LG-010 keyboard operation).
+    focus_handles: HashMap<SharedString, FocusHandle>,
 }
 
 impl MiniView {
@@ -185,6 +196,7 @@ impl MiniView {
             drag_origin: None,
             resize_origin: None,
             last_requested_size: None,
+            focus_handles: HashMap::new(),
         }
     }
 
@@ -273,6 +285,48 @@ impl MiniView {
         }
     }
 
+    fn mini_handle(&mut self, key: &'static str, cx: &mut Context<Self>) -> FocusHandle {
+        self.focus_handles
+            .entry(SharedString::from(key))
+            .or_insert_with(|| cx.focus_handle().tab_stop(true))
+            .clone()
+    }
+
+    fn mini_toggle_opacity(&mut self, cx: &mut Context<Self>) {
+        self.shared.update_config(|c| {
+            c.mini_opacity_enabled = !c.mini_opacity_enabled;
+        });
+        cx.notify();
+    }
+
+    fn mini_adjust_opacity(&mut self, step: i32, cx: &mut Context<Self>) {
+        self.shared.update_config(|c| {
+            let (next, enabled) = adjusted_opacity(c.mini_opacity_pct, step);
+            c.mini_opacity_pct = next;
+            c.mini_opacity_enabled = enabled;
+        });
+        cx.notify();
+    }
+
+    fn mini_toggle_pause_all(&mut self) {
+        if self.snapshot.all_paused {
+            self.shared.engine.resume_all();
+        } else {
+            self.shared.engine.pause_all();
+        }
+    }
+
+    fn mini_expand(&mut self, window: &mut Window) {
+        save_mini_position(&self.shared, window);
+        self.shared.request_mode(AppMode::Full);
+    }
+
+    /// Hide to tray (the compact bar's Escape key and hide button, LG-010).
+    fn mini_hide_to_tray(&mut self, window: &mut Window) {
+        save_mini_position(&self.shared, window);
+        self.shared.request_mode(AppMode::Tray);
+    }
+
     fn start_resize(&mut self, edges: ResizeEdges, start_pos: Point<Pixels>, window: &Window) {
         if let Some(hwnd) = hwnd_from_window(window) {
             let bounds_size = window.bounds().size;
@@ -293,7 +347,7 @@ impl Render for MiniView {
         let weak_move = cx.entity().downgrade();
         let weak_up = cx.entity().downgrade();
 
-        let cfg = self.shared.config_snapshot();
+        let cfg = self.shared.config_arc();
         if cfg.mini_backdrop != self.last_backdrop
             && let Some(hwnd) = hwnd_from_window(window)
         {
@@ -338,6 +392,8 @@ impl Render for MiniView {
         }
 
         if self.pill_collapsed {
+            let pill_handle = self.mini_handle("mini-pill", cx);
+            let pill_focused = pill_handle.is_focused(window);
             return div()
                 .id("mini-pill-root")
                 .flex()
@@ -352,6 +408,19 @@ impl Render for MiniView {
                 .text_size(px(13.0))
                 .text_color(theme.text_primary)
                 .cursor(CursorStyle::PointingHand)
+                // LG-010: the pill is tabbable; Enter/Space expands, Escape hides to tray.
+                .track_focus(&pill_handle)
+                .tab_stop(true)
+                .when(pill_focused, |el| el.border_color(theme.accent))
+                .on_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, window, cx| {
+                    if ev.keystroke.key.as_str() == "escape" {
+                        this.mini_hide_to_tray(window);
+                    } else if is_activation_key(ev) {
+                        this.last_active_at = Instant::now();
+                        this.hovered = true;
+                        cx.notify();
+                    }
+                }))
                 .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
                     this.hovered = *hovered;
                     if *hovered {
@@ -397,6 +466,15 @@ impl Render for MiniView {
         let subtitle = compact_subtitle(&self.snapshot, self.speed_display.total());
 
         let progress = self.snapshot.aggregate_progress.unwrap_or(0.0).clamp(0.0, 1.0);
+        let opacity_handle = self.mini_handle("mini-opacity", cx);
+        let opacity_focused = opacity_handle.is_focused(window);
+        let pause_handle = self.mini_handle("mini-pause", cx);
+        let pause_focused = pause_handle.is_focused(window);
+        let expand_handle = self.mini_handle("mini-expand", cx);
+        let expand_focused = expand_handle.is_focused(window);
+        let hide_handle = self.mini_handle("mini-hide", cx);
+        let hide_focused = hide_handle.is_focused(window);
+
         let pause_icon = if self.snapshot.all_paused {
             icon("icons/play.svg", theme.text_primary)
         } else {
@@ -440,6 +518,8 @@ impl Render for MiniView {
             Vec::new()
         };
 
+        let root_handle = self.mini_handle("mini-root", cx);
+        let root_focused = root_handle.is_focused(window);
         div()
             .id("mini-root")
             .relative()
@@ -452,6 +532,17 @@ impl Render for MiniView {
             .bg(theme.bg.opacity(bg_alpha))
             .when(has_intake_pulse, |el| el.border_2().border_color(theme.accent))
             .when(!has_intake_pulse, |el| el.border_1().border_color(theme.hairline))
+            .when(root_focused && !has_intake_pulse, |el| {
+                el.border_color(theme.accent)
+            })
+            // LG-010: Escape on the bar itself hides it to the tray.
+            .track_focus(&root_handle)
+            .tab_stop(true)
+            .on_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, window, _cx| {
+                if ev.keystroke.key.as_str() == "escape" {
+                    this.mini_hide_to_tray(window);
+                }
+            }))
             .px_2p5()
             .py_1p5()
             .gap_1()
@@ -656,11 +747,22 @@ impl Render for MiniView {
                                         theme,
                                         "Transparency on/off. Scroll over it to adjust",
                                     ))
+                                    .track_focus(&opacity_handle)
+                                    .tab_stop(true)
+                                    .when(opacity_focused, |el| el.border_color(theme.accent))
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.shared.update_config(|c| {
-                                            c.mini_opacity_enabled = !c.mini_opacity_enabled;
-                                        });
-                                        cx.notify();
+                                        this.mini_toggle_opacity(cx);
+                                    }))
+                                    .on_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, window, cx| {
+                                        match ev.keystroke.key.as_str() {
+                                            "escape" => this.mini_hide_to_tray(window),
+                                            "up" | "+" => this.mini_adjust_opacity(5, cx),
+                                            "down" | "-" => this.mini_adjust_opacity(-5, cx),
+                                            _ if is_activation_key(ev) => {
+                                                this.mini_toggle_opacity(cx)
+                                            }
+                                            _ => {}
+                                        }
                                     }))
                                     .on_scroll_wheel(cx.listener(
                                         |this, ev: &gpui::ScrollWheelEvent, _, cx| {
@@ -672,14 +774,7 @@ impl Render for MiniView {
                                                 return;
                                             }
                                             let step: i32 = if dy > 0.0 { 5 } else { -5 };
-                                            this.shared.update_config(|c| {
-                                                let next = (i32::from(c.mini_opacity_pct) + step)
-                                                    .clamp(35, 100)
-                                                    as u8;
-                                                c.mini_opacity_pct = next;
-                                                c.mini_opacity_enabled = next < 100;
-                                            });
-                                            cx.notify();
+                                            this.mini_adjust_opacity(step, cx);
                                         },
                                     )),
                             )
@@ -689,14 +784,20 @@ impl Render for MiniView {
                                         theme,
                                         if self.snapshot.all_paused { "Resume all" } else { "Pause all" },
                                     ))
+                                    .track_focus(&pause_handle)
+                                    .tab_stop(true)
+                                    .when(pause_focused, |el| el.border_color(theme.accent))
                                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                         cx.stop_propagation();
                                     })
                                     .on_click(cx.listener(|this, _, _, _| {
-                                        if this.snapshot.all_paused {
-                                            this.shared.engine.resume_all();
-                                        } else {
-                                            this.shared.engine.pause_all();
+                                        this.mini_toggle_pause_all();
+                                    }))
+                                    .on_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, window, _cx| {
+                                        if ev.keystroke.key.as_str() == "escape" {
+                                            this.mini_hide_to_tray(window);
+                                        } else if is_activation_key(ev) {
+                                            this.mini_toggle_pause_all();
                                         }
                                     })),
                             )
@@ -708,12 +809,22 @@ impl Render for MiniView {
                                     icon("icons/expand.svg", theme.text_primary),
                                 )
                                     .tooltip(text_tooltip(theme, "Open the full window"))
+                                    .track_focus(&expand_handle)
+                                    .tab_stop(true)
+                                    .when(expand_focused, |el| el.border_color(theme.accent))
                                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                         cx.stop_propagation();
                                     })
                                     .on_click(cx.listener(|this, _, window, _| {
-                                        save_mini_position(&this.shared, window);
-                                        this.shared.request_mode(AppMode::Full);
+                                        this.mini_expand(window);
+                                    }))
+                                    .on_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, window, cx| {
+                                        if ev.keystroke.key.as_str() == "escape" {
+                                            this.mini_hide_to_tray(window);
+                                        } else if is_activation_key(ev) {
+                                            this.mini_expand(window);
+                                            cx.notify();
+                                        }
                                     })),
                             )
                             .child(
@@ -724,12 +835,21 @@ impl Render for MiniView {
                                     icon("icons/close.svg", theme.text_primary),
                                 )
                                     .tooltip(text_tooltip(theme, "Hide to tray (downloads keep running)"))
+                                    .track_focus(&hide_handle)
+                                    .tab_stop(true)
+                                    .when(hide_focused, |el| el.border_color(theme.accent))
                                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                         cx.stop_propagation();
                                     })
                                     .on_click(cx.listener(|this, _, window, _| {
-                                        save_mini_position(&this.shared, window);
-                                        this.shared.request_mode(AppMode::Tray);
+                                        this.mini_hide_to_tray(window);
+                                    }))
+                                    .on_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, window, _cx| {
+                                        if ev.keystroke.key.as_str() == "escape"
+                                            || is_activation_key(ev)
+                                        {
+                                            this.mini_hide_to_tray(window);
+                                        }
                                     })),
                             ),
                     ),
@@ -1066,7 +1186,14 @@ fn compact_subtitle(snapshot: &EngineSnapshot, speed_bps: u64) -> String {
             .filter(|i| i.status.is_active())
             .all(|i| matches!(i.status, DownloadStatus::Finalizing));
     if only_finalizing {
-        "Finalizing…".to_string()
+        match snapshot
+            .items
+            .iter()
+            .find(|i| matches!(i.status, DownloadStatus::Finalizing))
+        {
+            Some(item) => finalizing_label(item, unix_now_secs()),
+            None => "Finalizing…".to_string(),
+        }
     } else if snapshot.active_count > 0 {
         let active_eta = snapshot
             .items
@@ -1215,6 +1342,10 @@ mod tests {
             user_agent: None,
             cookies: None,
             had_cookies: false,
+            url_auth_header: None,
+            had_url_auth: false,
+            post_phase: None,
+            post_started_unix: None,
             created_at_unix: 0,
             segment_progress: Vec::new(),
             expected_sha256: None,
@@ -1296,6 +1427,14 @@ mod tests {
     fn compact_subtitle_prefers_finalizing_over_idle() {
         let finalizing = snapshot(vec![item(DownloadStatus::Finalizing)]);
         assert_eq!(compact_subtitle(&finalizing, 0), "Finalizing…");
+    }
+
+    #[test]
+    fn adjusted_opacity_clamps_and_disables_at_full() {
+        assert_eq!(adjusted_opacity(98, 5), (100, false));
+        assert_eq!(adjusted_opacity(100, -5), (95, true));
+        assert_eq!(adjusted_opacity(36, -5), (35, true));
+        assert_eq!(adjusted_opacity(50, 0), (50, true));
     }
 
     #[test]

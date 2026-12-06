@@ -81,7 +81,7 @@ An always-on-top floating bar that snaps to screen edges, shrinks to a tiny pill
 - **Filename sanity**: RFC 5987 / `Content-Disposition` parsing, reserved-name and traversal protection, automatic de-duplication.
 
 ### Made for Windows 11
-- **Three window modes**: Full window, floating Mini View, and a Zero-VRAM tray mode where the engine keeps running with no GPU surfaces alive.
+- **Three window modes**: Full window, floating Mini View, and a tray mode that destroys its GPUI windows and DX device while the engine keeps running headless (no window or GPU surface retained).
 - **Native touches**: taskbar progress and flash, a sleep inhibitor while downloading, Explorer reveal, and an automatic Do-Not-Disturb guard that stays quiet during fullscreen games and presentations.
 - **After-completion hooks**: open the folder, sleep, or shut down, with a 15 second cancelable countdown.
 - **Clipboard sniffer, duplicate guard, retry failed, re-auth for expired browser sessions**, and a right-click menu on every row.

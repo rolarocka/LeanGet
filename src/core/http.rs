@@ -321,6 +321,87 @@ pub(in crate::core) fn header_value_is_valid(value: &str) -> bool {
     reqwest::header::HeaderValue::from_str(value).is_ok()
 }
 
+/// Percent-decodes one URL component (username/password) back to its raw bytes as text.
+fn percent_decode_component(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3])
+            && let Ok(byte) = u8::from_str_radix(hex, 16)
+        {
+            out.push(byte);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Standard-alphabet base64 with padding (for the single `Authorization: Basic` value).
+fn base64_encode(data: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
+        let n = u32::from(b[0]) << 16 | u32::from(b[1]) << 8 | u32::from(b[2]);
+        out.push(ALPHABET[(n >> 18) as usize & 63] as char);
+        out.push(ALPHABET[(n >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 {
+            ALPHABET[(n >> 6) as usize & 63] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            ALPHABET[n as usize & 63] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+/// Strips any `user:pass@` userinfo from `parsed` in place (LG-019) and returns the matching
+/// `Authorization: Basic ...` header value to keep in memory only, or `None` when the URL
+/// carried no credentials. The cleaned URL is safe to persist; the header value is not.
+pub(in crate::core) fn strip_url_userinfo(parsed: &mut Url) -> Option<String> {
+    let username = parsed.username().to_string();
+    let password = parsed.password().map(str::to_string);
+    let _ = parsed.set_username("");
+    let _ = parsed.set_password(None);
+    if username.is_empty() && password.is_none() {
+        return None;
+    }
+    let credentials = format!(
+        "{}:{}",
+        percent_decode_component(&username),
+        percent_decode_component(password.as_deref().unwrap_or(""))
+    );
+    Some(format!("Basic {}", base64_encode(credentials.as_bytes())))
+}
+
+/// Splits a stored URL into its persistable form (no userinfo) plus the memory-only
+/// Authorization header value. Unparseable input is returned unchanged with no header.
+pub(in crate::core) fn sanitize_stored_url(raw: &str) -> (String, Option<String>) {
+    match Url::parse(raw) {
+        Ok(mut parsed) => {
+            let auth = strip_url_userinfo(&mut parsed);
+            (parsed.to_string(), auth)
+        }
+        Err(_) => (raw.to_string(), None),
+    }
+}
+
+/// Persistable form of a referrer URL: userinfo removed (its credentials must never be
+/// replayed as this download's own), everything else unchanged.
+pub(in crate::core) fn strip_url_userinfo_str(raw: &str) -> String {
+    sanitize_stored_url(raw).0
+}
+
 /// Keeps the full referrer for same-origin requests. For cross-origin redirects only the origin
 /// is forwarded, so a page URL containing tokens is not leaked to another host.
 pub(in crate::core) fn referer_for_request(referrer: &str, request_url: &str) -> Option<String> {
@@ -652,6 +733,15 @@ impl DownloadEngine {
         {
             req = req.header(COOKIE, cookies);
         }
+        // URL userinfo credentials (LG-019) travel as this memory-only Authorization header,
+        // scoped to the original origin like the cookies; the manual redirect follower drops
+        // it on a cross-origin hop.
+        if same_origin(&item.url, request_url)
+            && let Some(ref auth) = item.url_auth_header
+            && header_value_is_valid(auth)
+        {
+            req = req.header(AUTHORIZATION, auth);
+        }
         req
     }
 }
@@ -762,6 +852,29 @@ mod tests {
                 "https://cdn.example.net/file"
             ),
             Some("https://example.com".to_string())
+        );
+    }
+
+    // LG-019: URL userinfo credentials are extracted into a memory-only Authorization
+    // header value and stripped from the URL that gets persisted.
+    #[test]
+    fn strip_url_userinfo_extracts_credentials_and_cleans_the_url() {
+        let mut parsed = Url::parse("https://user:p%40ss@127.0.0.1:1/x.bin").expect("parse");
+        let header = strip_url_userinfo(&mut parsed);
+        assert_eq!(parsed.as_str(), "https://127.0.0.1:1/x.bin");
+        assert_eq!(header.as_deref(), Some("Basic dXNlcjpwQHNz"));
+        assert!(!parsed.as_str().contains("user"));
+
+        let mut plain = Url::parse("https://127.0.0.1:1/x.bin").expect("parse");
+        assert_eq!(strip_url_userinfo(&mut plain), None);
+        assert_eq!(plain.as_str(), "https://127.0.0.1:1/x.bin");
+
+        let (clean, auth) = sanitize_stored_url("https://user:pass@example.com/a.zip");
+        assert_eq!(clean, "https://example.com/a.zip");
+        assert_eq!(auth.as_deref(), Some("Basic dXNlcjpwYXNz"));
+        assert_eq!(
+            strip_url_userinfo_str("https://user:pass@example.com/page"),
+            "https://example.com/page"
         );
     }
 

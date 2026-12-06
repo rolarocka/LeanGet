@@ -7,7 +7,8 @@ use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
 use reqwest::header::{
-    ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_RANGE, COOKIE, IF_RANGE, RANGE, REFERER, USER_AGENT,
+    ACCEPT_ENCODING, AUTHORIZATION, CONTENT_ENCODING, CONTENT_RANGE, COOKIE, IF_RANGE, RANGE,
+    REFERER, USER_AGENT,
 };
 use reqwest::{Response, StatusCode};
 use tokio::sync::watch;
@@ -400,6 +401,7 @@ impl DownloadEngine {
             let user_agent = item.user_agent.clone();
             let referrer = item.referrer.clone();
             let cookies = item.cookies.clone();
+            let url_auth_header = item.url_auth_header.clone();
             let validator = validator.clone();
             let file = Arc::clone(&shared_file);
             let throttle = Arc::clone(&self.throttle);
@@ -473,6 +475,12 @@ impl DownloadEngine {
                             && header_value_is_valid(c)
                         {
                             req = req.header(COOKIE, c);
+                        }
+                        if same_origin(&original_url, active_url)
+                            && let Some(ref auth) = url_auth_header
+                            && header_value_is_valid(auth)
+                        {
+                            req = req.header(AUTHORIZATION, auth);
                         }
                         req = req
                             .header(RANGE, format!("bytes={request_offset}-{end_offset}"))

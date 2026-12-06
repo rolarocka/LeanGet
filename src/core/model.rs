@@ -33,6 +33,14 @@ impl DownloadStatus {
     }
 }
 
+/// Which post-processing step a `Finalizing` row is currently in (LG-011). Memory-only:
+/// after a restart the phase is re-derived by re-running the work.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PostPhase {
+    Hashing,
+    Extracting,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SegmentState {
     pub index: u8,
@@ -134,6 +142,21 @@ pub struct DownloadItem {
     /// `.part`/`.meta`.
     #[serde(default)]
     pub had_cookies: bool,
+    /// `Authorization: Basic ...` decoded from URL userinfo at ingestion (LG-019). A
+    /// credential like the session cookies, so memory-only: never written to `state.toml`
+    /// or `.leanget.meta`. The persisted `url` never carries userinfo; after a restart the
+    /// download simply runs unauthenticated (and fails cleanly on 401) unless re-added.
+    #[serde(default, skip_serializing)]
+    pub url_auth_header: Option<String>,
+    /// True when the URL carried userinfo credentials (see `url_auth_header`).
+    #[serde(default)]
+    pub had_url_auth: bool,
+    /// Current post-processing step while `Finalizing` (LG-011), memory-only.
+    #[serde(default, skip_serializing)]
+    pub post_phase: Option<PostPhase>,
+    /// Unix seconds when the current post-processing run started (LG-011 elapsed), memory-only.
+    #[serde(default, skip_serializing)]
+    pub post_started_unix: Option<u64>,
     pub created_at_unix: u64,
     #[serde(default)]
     pub segment_progress: Vec<f32>,
@@ -194,6 +217,13 @@ pub struct EngineSnapshot {
     pub has_error: bool,
     /// True when at least one row is `Completed` (cheap summary for the toolbar actions).
     pub has_completed: bool,
+    /// True when at least one row waits in `Queued` (LG-008: O(1) for the UI instead of a
+    /// fresh scan of every snapshot).
+    pub has_queued: bool,
+    /// True when the schedule window currently excludes new starts and at least one row is
+    /// queued waiting for it (LG-011), plus the window's start hour for the row label.
+    pub schedule_waiting: bool,
+    pub schedule_start_hour: u8,
     /// Monotonic counter bumped only when rows are inserted or removed, so consumers can skip
     /// rebuilding id sets while the membership is unchanged.
     pub ids_revision: u64,
@@ -240,6 +270,10 @@ mod tests {
             user_agent: None,
             cookies: cookies.map(str::to_string),
             had_cookies: cookies.is_some(),
+            url_auth_header: None,
+            had_url_auth: false,
+            post_phase: None,
+            post_started_unix: None,
             created_at_unix: 0,
             segment_progress: Vec::new(),
             expected_sha256: None,

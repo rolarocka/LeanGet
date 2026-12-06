@@ -39,7 +39,7 @@ impl Drop for CoTaskMemGuard {
 /// Opens a native Win32 folder picker (`IFileOpenDialog` with `FOS_PICKFOLDERS`).
 /// Returns `Ok(None)` if the user cancels the dialog.
 pub fn pick_folder(owner_hwnd: Option<isize>) -> Result<Option<PathBuf>, ShellError> {
-    let _com = ComStaGuard::init();
+    let _com = ComStaGuard::init()?;
     // SAFETY: Runs the standard `FileOpenDialog` modal on an initialized COM STA thread.
     unsafe {
         let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_ALL)?;
@@ -72,7 +72,7 @@ pub fn reveal_in_explorer(target: &Path) -> Result<(), ShellError> {
         return open_folder_in_explorer(target);
     };
 
-    let _com = ComStaGuard::init();
+    let _com = ComStaGuard::init()?;
     // SAFETY: Uses `IShellFolder::ParseDisplayName` on the desktop root and frees both
     // allocated `ITEMIDLIST`s via `CoTaskMemGuard` on scope exit.
     unsafe {
@@ -150,7 +150,12 @@ pub fn open_file(target: &Path) -> Result<(), ShellError> {
 /// `SHOpenFolderAndSelectItems` COM/message pumping can never re-enter GPUI's UI thread
 /// (`RefCell` borrow panic -> process abort).
 fn spawn_shell_action(name: &'static str, action: impl FnOnce() + Send + 'static) {
-    let _ = std::thread::Builder::new().name(name.into()).spawn(action);
+    // LG-024: a failed thread spawn must not silently swallow the user's click.
+    if let Err(err) = std::thread::Builder::new().name(name.into()).spawn(action) {
+        crate::io::diag::note(&format!(
+            "could not start shell action thread {name}: {err}"
+        ));
+    }
 }
 
 /// Non-blocking `open_folder_in_explorer` safe to call from GPUI event handlers.
@@ -195,7 +200,7 @@ pub fn open_url_in_browser(url: &str) -> Result<(), ShellError> {
             "only http:// and https:// URLs can be opened".to_string(),
         ));
     }
-    let _com = ComStaGuard::init();
+    let _com = ComStaGuard::init()?;
     let wide = HSTRING::from(trimmed);
     // SAFETY: `wide` is an initialized null-terminated HTTP(S) URL string passed to `ShellExecuteW`.
     let ret = unsafe { ShellExecuteW(None, w!("open"), &wide, None, None, SW_SHOWDEFAULT) };
@@ -219,7 +224,7 @@ pub fn recycle_file(target: &Path) -> Result<(), ShellError> {
     if !target.exists() {
         return Ok(());
     }
-    let _com = ComStaGuard::init();
+    let _com = ComStaGuard::init()?;
     let wide = encode_double_nul_utf16(target);
     let mut op = SHFILEOPSTRUCTW {
         wFunc: FO_DELETE,
@@ -241,7 +246,7 @@ pub fn recycle_file(target: &Path) -> Result<(), ShellError> {
 fn open_with_shell(path: &Path) -> Result<(), ShellError> {
     // WHY: `ShellExecuteW` requires COM to be initialized on the calling thread (MSDN); the guard
     // is a no-op refcount bump when the caller already initialized it.
-    let _com = ComStaGuard::init();
+    let _com = ComStaGuard::init()?;
     let target = HSTRING::from(path.as_os_str());
     // SAFETY: `ShellExecuteW` with `"open"` and null-terminated `HSTRING` path.
     let ret = unsafe { ShellExecuteW(None, w!("open"), &target, None, None, SW_SHOWDEFAULT) };
