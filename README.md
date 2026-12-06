@@ -28,7 +28,7 @@ and a tray mode that releases every GPU surface. No Electron, no WebView, no run
 | **Light** | One self-contained ~10 MB executable plus a ~370 KB browser bridge. No .NET, no VC++ redistributable, no background service. |
 | **Tough** | Crash-safe resume with strict `If-Range` validation. Pull the plug mid-download, pick up where you left off. |
 | **Private** | Zero telemetry, no startup pings, signed URLs and tokens redacted from every log. Updates are a button you press, not a service that phones home. |
-| **Pretty** | Windows 11 Mica, rounded corners, 7 curated themes, 10 accents, and theme tokens that are unit-tested for readable contrast. |
+| **Pretty** | Windows 11 Mica, rounded corners, 10 curated presets, 10 accents, and theme tokens that are unit-tested for readable contrast. |
 
 ## Built for speed, all the way down
 

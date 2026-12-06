@@ -117,6 +117,11 @@ impl UpdateUi {
 /// Runs the whole check off the UI thread: installed copies ask the Velopack feed, everything else
 /// the GitHub release API.
 fn check_updates_blocking(engine: &DownloadEngine) -> UpdateUi {
+    // A package that is already on disk needs no network: offer the restart even when the proxy
+    // settings are broken or the machine is offline.
+    if let Some((version, manager)) = app_update::pending_restart() {
+        return UpdateUi::Ready { version, manager };
+    }
     match engine.installed_update_manager() {
         Err(err) => UpdateUi::Failed(err),
         Ok(Some(manager)) => match app_update::check(&manager) {

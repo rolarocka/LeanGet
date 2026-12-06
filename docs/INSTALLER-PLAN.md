@@ -62,6 +62,10 @@ Releases ship the Setup and the portable ZIP; the standalone exe was dropped on 
 5. **Private repository:** an access token must never ship in the binary, so in-app updates work only
    once the repository is public (or via `HttpSource` on another host). Until then: installer only,
    update check stays as today.
+   Verified 2026-12-06: both the Velopack feed under `releases/latest/download/` and
+   `api.github.com/repos/rolarocka/LeanGet/releases/latest` answer **404** anonymously while the
+   repository is private. The in-app update path is wired and unit-tested but cannot run live until
+   the repository is public.
 6. **Portable mode:** an installed copy must never honour `portable.flag`; build with `--noPortable`
    and keep our own portable ZIP.
 7. **Build machine:** only .NET runtimes 8/9/10 are installed, no SDK; Windows Sandbox is not enabled.

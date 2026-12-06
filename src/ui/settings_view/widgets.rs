@@ -196,20 +196,13 @@ pub(crate) struct AppearancePreset {
     pub(crate) custom_bg_hex: Option<&'static str>,
 }
 
-pub(crate) const APPEARANCE_PRESETS: [AppearancePreset; 7] = [
+pub(crate) const APPEARANCE_PRESETS: [AppearancePreset; 10] = [
     AppearancePreset {
         label: "Graphite",
         theme: ThemeMode::Dark,
         accent: AccentColor::Sky,
         contrast: ContrastMode::Default,
         custom_bg_hex: None,
-    },
-    AppearancePreset {
-        label: "Soft Paper",
-        theme: ThemeMode::Light,
-        accent: AccentColor::Sky,
-        contrast: ContrastMode::Default,
-        custom_bg_hex: Some("#f4f6f8"),
     },
     AppearancePreset {
         label: "OLED Cyan",
@@ -233,6 +226,20 @@ pub(crate) const APPEARANCE_PRESETS: [AppearancePreset; 7] = [
         custom_bg_hex: Some("#0F172A"),
     },
     AppearancePreset {
+        label: "Tungsten",
+        theme: ThemeMode::Dark,
+        accent: AccentColor::Orange,
+        contrast: ContrastMode::Default,
+        custom_bg_hex: Some("#171310"),
+    },
+    AppearancePreset {
+        label: "Soft Paper",
+        theme: ThemeMode::Light,
+        accent: AccentColor::Sky,
+        contrast: ContrastMode::Default,
+        custom_bg_hex: Some("#F4F6F8"),
+    },
+    AppearancePreset {
         label: "Daylight Sky",
         theme: ThemeMode::Light,
         accent: AccentColor::Sky,
@@ -240,7 +247,21 @@ pub(crate) const APPEARANCE_PRESETS: [AppearancePreset; 7] = [
         custom_bg_hex: None,
     },
     AppearancePreset {
-        label: "High-Contrast Amber",
+        label: "Blueprint",
+        theme: ThemeMode::Light,
+        accent: AccentColor::Indigo,
+        contrast: ContrastMode::Default,
+        custom_bg_hex: Some("#E9EEF4"),
+    },
+    AppearancePreset {
+        label: "Monochrome",
+        theme: ThemeMode::Light,
+        accent: AccentColor::Mono,
+        contrast: ContrastMode::Strong,
+        custom_bg_hex: Some("#FAFAF8"),
+    },
+    AppearancePreset {
+        label: "High Contrast",
         theme: ThemeMode::OledDark,
         accent: AccentColor::Amber,
         contrast: ContrastMode::Strong,
@@ -320,4 +341,86 @@ pub(crate) fn accent_swatch(
                 .font_weight(gpui::FontWeight::BOLD)
                 .when(selected, |el| el.child("✓")),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::theme::ThemeTokens;
+    use gpui::Hsla;
+
+    /// Independent WCAG luminance from the resolved colour (same method as the theme tests).
+    fn luminance(color: Hsla) -> f64 {
+        let rgba = color.to_rgb();
+        let lin = |c: f32| {
+            let c = f64::from(c);
+            if c <= 0.03928 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * lin(rgba.r) + 0.7152 * lin(rgba.g) + 0.0722 * lin(rgba.b)
+    }
+
+    fn ratio(a: Hsla, b: Hsla) -> f64 {
+        let (la, lb) = (luminance(a), luminance(b));
+        (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+    }
+
+    #[test]
+    fn appearance_presets_keep_text_and_accent_readable() {
+        for preset in &APPEARANCE_PRESETS {
+            let t = ThemeTokens::resolve_with_custom(
+                preset.theme,
+                preset.accent,
+                preset.contrast,
+                None,
+                preset.custom_bg_hex,
+            );
+            let label = preset.label;
+            for (name, fg) in [
+                ("primary", t.text_primary),
+                ("muted", t.text_muted),
+                ("accent text", t.accent_text),
+            ] {
+                for (surface, bg) in [
+                    ("bg", t.bg),
+                    ("surface", t.surface),
+                    ("surface alt", t.surface_alt),
+                ] {
+                    assert!(
+                        ratio(fg, bg) >= 4.5,
+                        "{label}: {name} on {surface} is {:.2}:1",
+                        ratio(fg, bg)
+                    );
+                }
+            }
+            assert!(
+                ratio(t.accent, t.bg) >= 3.0,
+                "{label}: accent vs bg is {:.2}:1",
+                ratio(t.accent, t.bg)
+            );
+            assert!(
+                ratio(t.on_accent, t.accent) >= 4.5,
+                "{label}: label on accent is {:.2}:1",
+                ratio(t.on_accent, t.accent)
+            );
+            assert!(
+                ratio(t.primary_fg, t.primary_bg) >= 4.5,
+                "{label}: primary label on button is {:.2}:1",
+                ratio(t.primary_fg, t.primary_bg)
+            );
+            assert!(
+                ratio(t.primary_fg, t.primary_hover) >= 4.5,
+                "{label}: primary label on hover is {:.2}:1",
+                ratio(t.primary_fg, t.primary_hover)
+            );
+            assert!(
+                ratio(t.progress_track, t.surface) >= 1.15,
+                "{label}: progress track on surface is {:.2}:1",
+                ratio(t.progress_track, t.surface)
+            );
+        }
+    }
 }

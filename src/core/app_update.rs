@@ -66,10 +66,7 @@ impl UpdateSource for ReqwestSource {
         let body = self.runtime.block_on(async move {
             let resp = request.send().await.map_err(network_error)?;
             if !resp.status().is_success() {
-                return Err(velopack::Error::Other(format!(
-                    "update feed returned HTTP {}",
-                    resp.status()
-                )));
+                return Err(http_status_error("update feed", resp.status()));
             }
             let bytes = crate::core::update::read_body_capped(
                 resp,
@@ -99,10 +96,7 @@ impl UpdateSource for ReqwestSource {
         self.runtime.block_on(async move {
             let resp = request.send().await.map_err(network_error)?;
             if !resp.status().is_success() {
-                return Err(velopack::Error::Other(format!(
-                    "update download returned HTTP {}",
-                    resp.status()
-                )));
+                return Err(http_status_error("update download", resp.status()));
             }
             if let Some(declared) = resp.content_length()
                 && declared > MAX_PACKAGE_BYTES
@@ -153,6 +147,14 @@ fn network_error(err: reqwest::Error) -> velopack::Error {
     velopack::Error::Other(format!("network error: {err}"))
 }
 
+/// User-facing error for a non-success status. The release host answers 401/403/404 when its
+/// assets are not public (GitHub does so for a private repository without a token), which is
+/// worth saying next to the bare status code.
+fn http_status_error(context: &str, status: reqwest::StatusCode) -> velopack::Error {
+    let hint = crate::core::update::status_hint(status);
+    velopack::Error::Other(format!("{context} returned HTTP {status}{hint}"))
+}
+
 fn feed_url(channel: &str) -> Result<String, velopack::Error> {
     let valid = !channel.is_empty()
         && channel
@@ -189,8 +191,39 @@ fn progress_percent(done: u64, total: u64) -> i16 {
 }
 
 /// Update manager for an installed copy, or `None` for portable and development builds.
-pub fn installed_manager(client: Client, runtime: Handle) -> Option<UpdateManager> {
-    UpdateManager::new(ReqwestSource { client, runtime }, None, None).ok()
+///
+/// A broken install must not look like a portable one: silently returning `None` would fall back
+/// to the release-page check and hide that the in-app updater cannot read its own metadata.
+pub fn installed_manager(
+    client: Client,
+    runtime: Handle,
+) -> Result<Option<UpdateManager>, String> {
+    classify_manager(UpdateManager::new(
+        ReqwestSource { client, runtime },
+        None,
+        None,
+    ))
+}
+
+fn classify_manager(
+    result: Result<UpdateManager, velopack::Error>,
+) -> Result<Option<UpdateManager>, String> {
+    match result {
+        Ok(manager) => Ok(Some(manager)),
+        Err(velopack::Error::NotInstalled(_)) => Ok(None),
+        Err(err) => Err(format!(
+            "The installed copy's update metadata is unreadable: {err}"
+        )),
+    }
+}
+
+/// A package a previous download left waiting for a restart, resolved without touching the
+/// network. Checked before the feed so an offline machine or a broken proxy still offers the
+/// update that is already on disk.
+pub fn pending_restart() -> Option<(String, UpdateManager)> {
+    let manager = UpdateManager::new(NoneSource {}, None, None).ok()?;
+    let pending = manager.get_update_pending_restart()?;
+    Some((pending.Version, manager))
 }
 
 /// Result of a check on an installed copy.
@@ -233,6 +266,36 @@ pub fn download(
         .map_err(|err| format!("Update download failed: {err}"))
 }
 
+/// How a downloaded package is handed to the Velopack updater.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ApplyMode {
+    /// From "Restart to update": apply the package and start LeanGet again.
+    RestartNow,
+    /// When LeanGet quits: apply silently and stay closed.
+    OnExit,
+}
+
+impl ApplyMode {
+    /// Velopack's `wait_exit_then_apply_updates(package, silent, restart, args)` takes two
+    /// adjacent bools, so the call sites go through this test-pinned mapping and do not repeat
+    /// literals that are easy to transpose.
+    fn velopack_flags(self) -> (bool, bool) {
+        match self {
+            Self::RestartNow => (false, true),
+            Self::OnExit => (true, false),
+        }
+    }
+}
+
+fn apply_pending(
+    manager: &UpdateManager,
+    pending: &VelopackAsset,
+    mode: ApplyMode,
+) -> Result<(), velopack::Error> {
+    let (silent, restart) = mode.velopack_flags();
+    manager.wait_exit_then_apply_updates(pending, silent, restart, Vec::<String>::new())
+}
+
 /// Starts the Velopack updater, which waits for this process to exit, applies the downloaded
 /// package and starts LeanGet again. The caller must then quit LeanGet normally (state flush).
 pub fn restart_to_apply(manager: &UpdateManager) -> Result<(), String> {
@@ -242,12 +305,10 @@ pub fn restart_to_apply(manager: &UpdateManager) -> Result<(), String> {
     if APPLY_SCHEDULED.swap(true, Ordering::SeqCst) {
         return Ok(());
     }
-    manager
-        .wait_exit_then_apply_updates(&pending, false, true, Vec::<String>::new())
-        .map_err(|err| {
-            APPLY_SCHEDULED.store(false, Ordering::SeqCst);
-            format!("Could not start the updater: {err}")
-        })
+    apply_pending(manager, &pending, ApplyMode::RestartNow).map_err(|err| {
+        APPLY_SCHEDULED.store(false, Ordering::SeqCst);
+        format!("Could not start the updater: {err}")
+    })
 }
 
 /// Called last when LeanGet exits: a downloaded but not yet applied package is installed silently
@@ -259,7 +320,7 @@ pub fn apply_pending_on_exit() -> Option<String> {
     let manager = UpdateManager::new(NoneSource {}, None, None).ok()?;
     let pending = manager.get_update_pending_restart()?;
     APPLY_SCHEDULED.store(true, Ordering::SeqCst);
-    match manager.wait_exit_then_apply_updates(&pending, true, false, Vec::<String>::new()) {
+    match apply_pending(&manager, &pending, ApplyMode::OnExit) {
         Ok(()) => Some(format!("update {} applies after exit", pending.Version)),
         Err(err) => Some(format!("update {} could not be scheduled: {err}", pending.Version)),
     }
@@ -308,6 +369,40 @@ mod tests {
             2,
             MAX_PACKAGE_BYTES
         ));
+    }
+
+    #[test]
+    fn apply_mode_matches_velopack_flag_order() {
+        // Velopack: wait_exit_then_apply_updates(package, silent, restart, args).
+        assert_eq!(ApplyMode::RestartNow.velopack_flags(), (false, true));
+        assert_eq!(ApplyMode::OnExit.velopack_flags(), (true, false));
+    }
+
+    #[test]
+    fn http_errors_name_private_or_missing_release_assets() {
+        let missing = http_status_error("update feed", reqwest::StatusCode::NOT_FOUND).to_string();
+        assert!(missing.contains("404"), "{missing}");
+        assert!(missing.contains("must be public"), "{missing}");
+        let server =
+            http_status_error("update download", reqwest::StatusCode::INTERNAL_SERVER_ERROR)
+                .to_string();
+        assert_eq!(
+            server,
+            "update download returned HTTP 500 Internal Server Error"
+        );
+    }
+
+    #[test]
+    fn manager_classification_reports_a_broken_install() {
+        let portable = classify_manager(Err(velopack::Error::NotInstalled("not installed".into())));
+        assert!(matches!(portable, Ok(None)));
+        let broken =
+            match classify_manager(Err(velopack::Error::Other("sq.version is corrupt".into()))) {
+                Err(err) => err,
+                Ok(_) => panic!("a broken install must surface"),
+            };
+        assert!(broken.contains("unreadable"), "{broken}");
+        assert!(broken.contains("sq.version is corrupt"), "{broken}");
     }
 
     #[test]

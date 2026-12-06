@@ -2,6 +2,19 @@
 
 All notable changes to **LeanGet** are documented in this file.
 
+## [Unreleased]
+
+### Added
+- **Appearance presets (`src/ui/settings_view/widgets.rs`):** *Tungsten* (warm dark, orange accent), *Blueprint* (cool light, indigo accent) and *Monochrome* (near-white, black accent, strong contrast) join the gallery, which now runs dark → light → high contrast. A new test checks every preset against the same WCAG AA contrast floors as the built-in palettes.
+
+### Changed
+- **First-run theme (`src/config.rs`):** a fresh profile starts on *Graphite* (`#0E1014`, cool tonal surfaces) instead of the flat `#151515` *Carbon*, which is the set of surface steps the rest of the app's tokens are designed against.
+- **Preset label (`src/ui/settings_view/widgets.rs`):** the dark high-contrast preset is titled *High Contrast* instead of *High-Contrast Amber*, so its tile label stays on one line.
+
+### Fixed
+- **In-app update (`src/core/app_update.rs`, `src/core/engine.rs`, `src/ui/settings_view.rs`):** a package that was already downloaded is offered for restart even when the proxy settings are invalid or the machine is offline, an install whose update metadata cannot be read is reported instead of silently falling back to the release page, and a 401/403/404 from the release host now says that release assets must be public. The Velopack apply flags (silent/restart) go through one test-pinned mapping, so *Restart to update* and *apply on quit* cannot be transposed.
+- **Update feed (`docs/RUNBOOK.md`, `docs/INSTALLER-PLAN.md`):** documented that GitHub answers 404 anonymously while the repository is private, which blocks live in-app updates until it is public.
+
 ## [0.1.5] - 2026-12-03
 
 ### Changed

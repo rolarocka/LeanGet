@@ -7,6 +7,16 @@ const LATEST_RELEASE_API: &str = "https://api.github.com/repos/rolarocka/LeanGet
 /// Maximum accepted size for release/update JSON metadata (both feeds are a few KiB).
 pub(crate) const MAX_FEED_JSON_BYTES: u64 = 1024 * 1024;
 
+/// Hint for a non-success status from the release host. A 401/403/404 usually means the release
+/// assets are not public (GitHub answers 404 for a private repository without a token).
+pub(crate) fn status_hint(status: reqwest::StatusCode) -> &'static str {
+    if matches!(status.as_u16(), 401 | 403 | 404) {
+        " (release assets must be public)"
+    } else {
+        ""
+    }
+}
+
 /// True when `incoming` more bytes would push a body past `cap`.
 pub(crate) fn body_over_cap(current: u64, incoming: u64, cap: u64) -> bool {
     current.saturating_add(incoming) > cap
@@ -89,7 +99,11 @@ pub async fn check_latest_release(
         .map_err(|e| format!("Update check failed: {e}"))?;
 
     if !resp.status().is_success() {
-        return Err(format!("GitHub returned HTTP {}", resp.status()));
+        return Err(format!(
+            "GitHub returned HTTP {}{}",
+            resp.status(),
+            status_hint(resp.status())
+        ));
     }
     let body = read_body_capped(resp, MAX_FEED_JSON_BYTES, "release").await?;
     let release: GitHubRelease =
@@ -115,6 +129,18 @@ mod tests {
         assert!(!is_newer_version("0.2.0", "v0.2.0"));
         assert!(!is_newer_version("0.2.0", "v0.1.9"));
         assert!(!is_newer_version("0.2.0", "invalid"));
+    }
+
+    #[test]
+    fn private_or_missing_release_assets_get_a_hint() {
+        assert_eq!(
+            status_hint(reqwest::StatusCode::NOT_FOUND),
+            " (release assets must be public)"
+        );
+        assert_eq!(
+            status_hint(reqwest::StatusCode::INTERNAL_SERVER_ERROR),
+            ""
+        );
     }
 
     #[test]

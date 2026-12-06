@@ -614,10 +614,7 @@ impl DownloadEngine {
                 "Downloads and network requests are blocked until the proxy configuration is fixed: {message}"
             ));
         }
-        Ok(crate::core::app_update::installed_manager(
-            self.http_client(),
-            self.runtime.clone(),
-        ))
+        crate::core::app_update::installed_manager(self.http_client(), self.runtime.clone())
     }
 
     /// Handle to the engine's Tokio runtime for UI-initiated HTTP work (Remote-ZIP inspection).

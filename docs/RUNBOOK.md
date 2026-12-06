@@ -112,6 +112,12 @@ or running `cargo clean`, is safe; the next build compiles everything again.
 
 ## 4. Release process (local, while Actions is unavailable)
 
+> **In-app updates need a public feed.** While the repository is private, GitHub answers
+> `releases/latest/download/…` and `api.github.com/…/releases/latest` with 404 for anonymous
+> clients (verified 2026-12-06), so the installed updater and the portable update check can only
+> report the failure. Make the repository public (run section 5 first) or point the source at a
+> public feed before advertising in-app updates.
+
 > **Ko-fi link stays off for this release.** `KOFI_ENABLED` in
 > `src/ui/settings_view/cards/updates.rs` is `false`, so the About card shows no support note and no
 > chip. Leave it off until the owner confirms the licensing update. The 0.1.4 Setup was rebuilt on

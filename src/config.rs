@@ -314,7 +314,7 @@ impl Default for Config {
             global_speed_limit_bps: 0,
             max_concurrent_downloads: 3,
             segments_per_download: 4,
-            theme: ThemeMode::Carbon,
+            theme: ThemeMode::Dark,
             close_behavior: CloseBehavior::MinimizeToTray,
             extension_id: crate::io::native_host_reg::DEFAULT_EXTENSION_ID.to_string(),
             mini_window_pos: None,
@@ -1033,7 +1033,7 @@ mod tests {
     fn factory_defaults_match_the_intended_first_run_setup() {
         let d = Config::default();
         assert_eq!(d.global_speed_limit_bps, 0, "unlimited speed by default");
-        assert_eq!(d.theme, ThemeMode::Carbon);
+        assert_eq!(d.theme, ThemeMode::Dark, "Graphite is the first-run look");
         assert_eq!(d.accent, AccentColor::Sky);
         assert_eq!(d.contrast, ContrastMode::Default);
         assert!(!d.use_windows_accent);
