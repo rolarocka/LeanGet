@@ -53,6 +53,9 @@ jobs:
           $bad = git grep -nI -E '[[:blank:]]+$'
           if ($LASTEXITCODE -eq 0) { throw "Trailing whitespace:`n$bad" }
           if ($LASTEXITCODE -ne 1) { throw "git grep failed with exit code $LASTEXITCODE" }
+          # git grep exits 1 for "no matches"; the runner appends `exit $LASTEXITCODE` to every
+          # pwsh step, so a clean scan would otherwise fail the job.
+          exit 0
 
       - name: Lint and test
         shell: pwsh
