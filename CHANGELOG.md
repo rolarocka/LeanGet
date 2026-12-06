@@ -33,6 +33,7 @@ All notable changes to **LeanGet** are documented in this file.
 - **Docs honesty (LG-035, LG-038):** site license wording corrected to GPL-3.0-only; icon provenance for `leanget.ico`/`extension/icons/*` recorded as undocumented in the notices; PRIVACY tabs/log inventory corrected (incognito classification, Velopack/window log notes) and manifest-key custody added to the store listing plan.
 - **Dependency audit (Wave 3):** `cargo audit` runs as the `audit-dependencies` CI job (RustSec advisories over `Cargo.lock`).
 - **DPAPI referrer sealing (Wave 3):** persisted referrers in `state.toml` are sealed with Windows DPAPI (`dpapi1:` ciphertext for the current user) and unsealed at load; pre-sealing state files migrate on the next save, and values sealed for another user/machine are dropped with a log line. Download URLs (signed query parameters) remain plaintext as documented in `PRIVACY.md` section 5.
+- **`zip` 9 dependency upgrade:** direct `zip` dependency raised from 2.6.1 to 9.9.0, clearing its six `extract()` advisories for our copy; archive extraction now feeds the raw entry name into LeanGet's own `safe_archive_target` validation instead of `enclosed_name()` (whose zip-9 sanitization silently dropped device-name/ADS entries). The transitive `zip 8.6.0` via pinned Velopack remains covered by documented `.cargo/audit.toml` ignores.
 
 ## [0.1.7] - 2026-12-06
 

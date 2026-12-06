@@ -2,7 +2,7 @@
 
 LeanGet (`leanget` and `leanget-host`) is licensed under the **GNU General Public License v3.0** (`GPL-3.0-only`). See [LICENSE](LICENSE) for the full license text.
 
-This document lists the third-party software components resolved in `Cargo.lock` (`cargo metadata`, 639 packages across all targets; **473 of them are compiled into the Windows binaries**) together with their declared SPDX license expressions and upstream repositories.
+This document lists the third-party software components resolved in `Cargo.lock` (`cargo metadata --filter-platform x86_64-pc-windows-msvc`, 476 packages in that graph; **475 of them are compiled into the Windows binaries**) together with their declared SPDX license expressions and upstream repositories.
 
 _Last verified: 2026-12-02 against `Cargo.lock`; `THIRD_PARTY_LICENSES.txt` matches a fresh run of the generator._
 
@@ -28,11 +28,11 @@ _Last verified: 2026-12-02 against `Cargo.lock`; `THIRD_PARTY_LICENSES.txt` matc
 | `url` | `2.5.9` | `MIT OR Apache-2.0` | <https://github.com/servo/rust-url> |
 | `velopack` | `1.2.161` | `MIT` | <https://github.com/velopack/velopack> |
 | `windows` | `0.61.3` | `MIT OR Apache-2.0` | <https://github.com/microsoft/windows-rs> |
-| `zip` | `2.6.1` | `MIT` | <https://github.com/zip-rs/zip2.git> |
+| `zip` | `9.9.0` | `MIT` | <https://github.com/zip-rs/zip2.git> |
 
 Note: `leanget-host` (`src/bin/leanget_host.rs`) uses only `std` plus the `windows` crate (Win32 pipe-server identity check); its JSON framing is hand-written. Both executables are linked with `/DEPENDENTLOADFLAG:0x800` (`build.rs`), which adds no third-party component.
 
-## 2. Transitive Rust Crate License Summary (`Cargo.lock`, 639 Packages)
+## 2. Transitive Rust Crate License Summary (`Cargo.lock`, Windows build graph)
 
 All resolved crates in the dependency graph carry licenses that are compatible with `GPL-3.0-only` (permissive licenses, Apache-2.0 which is one-way compatible with GPLv3, and MPL-2.0). The license families present are:
 

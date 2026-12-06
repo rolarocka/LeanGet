@@ -94,18 +94,18 @@ Integration erst verdrahten, wenn ein Zertifikat existiert: in
 `Get-AuthenticodeSignature` → `Valid` inkl. Zeitstempel prüfen, SmartScreen-
 Erwartung in README anpassen. Bis dahin bleibt „no signing“ (RUNBOOK §1).
 
-## Gate 5 — `zip`-9-Upgrade der direkten Dependency (Spike-Befund)
+## Gate 5 — `zip`-9-Upgrade der direkten Dependency (erledigt 2026-12-06)
 
-Am 2026-12-06 gespiked und bewusst **nicht** übernommen: `zip = "9"` kompiliert,
-aber `enclosed_name` sanitized anders (Device-Namen wie `CON`, kollidierende
-sanitized Namen) — zwei Archiv-Tests fallen um
-(`zip_extraction_skips_links_sanitizes_names_and_enforces_limits`,
-`colliding_sanitized_entry_names_land_under_distinct_targets`).
-Aufgabe bei Go: in `archive.rs` von `enclosed_name()` auf `name()` + eigene
-Enclosed-Prüfung umstellen (Traversal-/Link-Schutz der Suite muss exakt
-bestehen bleiben), Archiv-/RemoteZIP-/Task-Suiten + Extract-E2E grün fahren,
-dann die sechs Direkt‑IDs in `.cargo/audit.toml` entfernen. Der transitiv
-über Velopack kommende `zip 8.6.0` bleibt davon unberührt (Velopack-Pin).
+Erledigt: direkte Dependency auf `zip 9.9.0` gehoben. `zip` 9 verwirft
+Windows-ungültige Komponenten (Device-Namen, ADS-Doppelpunkt) bereits in
+`enclosed_name()`; `archive.rs` nutzt deshalb `entry.name()` roh und lässt die
+bestehende `safe_archive_target`-Validierung/Sanitization allein entscheiden
+(Traversal/Absolut/Prefix werden verworfen, Device-/ADS-Namen sanitized) —
+die beiden Spike-Failing-Tests und die komplette Archiv-/RemoteZIP-Suite sind
+damit grün. Verbleibend ignoriert in `.cargo/audit.toml` sind nur noch die
+Advisories gegen den transitiv über das gepinnte Velopack 1.2.161 kommenden
+`zip 8.6.0` (entpackt ausschließlich hash-verifizierte nupkgs); sie fallen mit
+einem künftigen Velopack-Upgrade weg.
 
 ## Gate 6 — Icon-Provenance (Entscheid)
 

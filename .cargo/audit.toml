@@ -3,23 +3,23 @@
 # All eight are `zip` crate advisories against ZipArchive::extract() /
 # ZipStreamReader::extract(). LeanGet never calls either API (verified by grep): archive
 # extraction (src/core/archive.rs) and Remote ZIP extraction (src/core/remote_zip.rs) use
-# ZipArchive::by_index + enclosed_name + a hand-rolled bounded copy with symlink/traversal
-# rejection, and the AES/legacy-decoder features behind several advisories are not compiled
-# (zip is used with default-features = false, features = ["deflate"]).
-# The second affected copy (zip 8.6.0) arrives only via the pinned velopack 1.2.161, whose
-# nupkg unpacking operates on hash-verified packages.
-# Tracking: upgrading the direct dependency to zip 9 was spiked 2026-12-06 - it compiles,
-# but zip 9 changed enclosed_name sanitization (2 archive tests fail on device-name and
-# colliding-name handling), so the extraction adaptation needs its own reviewed change.
-# See docs/GO-LIVE.md. Remove these ignores once the direct dep is on zip >= 9.0.5.
+# ZipArchive::by_index + manual name validation/sanitization + a hand-rolled bounded copy
+# with symlink/traversal rejection, and the AES/legacy-decoder features behind several
+# advisories are not compiled (zip is used with default-features = false,
+# features = ["deflate"]).
+#
+# The direct dependency was upgraded to zip 9.9.0 on 2026-12-06 (patched line >= 9.0.5);
+# the copy still affected is zip 8.6.0, arriving only via the pinned velopack 1.2.161,
+# whose nupkg unpacking operates on hash-verified packages. Remove these ignores once
+# Velopack moves to a patched zip.
 [advisories]
 ignore = [
-    "RUSTSEC-2026-0367", # zip extract() SUID/SGID preservation; extract() APIs unused
-    "RUSTSEC-2026-0368", # zip extract() symlink targets escape destination; extract() unused
-    "RUSTSEC-2026-0369", # zip extract() Unix permissions through symlinks; extract() unused
-    "RUSTSEC-2026-0429", # zip extract() abort on large declared symlink size; extract() unused
-    "RUSTSEC-2026-0545", # zip AES auth-code skip; AES feature not compiled, extract() unused
-    "RUSTSEC-2026-0546", # zip 8.6.0 via pinned velopack 1.2.161; unpacks hash-verified nupkgs
-    "RUSTSEC-2026-0547", # zip 8.6.0 via pinned velopack 1.2.161; legacy decoder preallocation
-    "RUSTSEC-2026-0548", # zip ZipStreamReader name mismatch; stream-reader extraction unused
+    "RUSTSEC-2026-0367", # zip 8.6.0 via pinned velopack 1.2.161; extract() APIs unused by LeanGet
+    "RUSTSEC-2026-0368", # zip 8.6.0 via pinned velopack 1.2.161; extract() APIs unused by LeanGet
+    "RUSTSEC-2026-0369", # zip 8.6.0 via pinned velopack 1.2.161; extract() APIs unused by LeanGet
+    "RUSTSEC-2026-0429", # zip 8.6.0 via pinned velopack 1.2.161; extract() APIs unused by LeanGet
+    "RUSTSEC-2026-0545", # zip 8.6.0 via pinned velopack 1.2.161; AES feature not compiled there either
+    "RUSTSEC-2026-0546", # zip 8.6.0 via pinned velopack 1.2.161; unpacks hash-verified nupkgs only
+    "RUSTSEC-2026-0547", # zip 8.6.0 via pinned velopack 1.2.161; unpacks hash-verified nupkgs only
+    "RUSTSEC-2026-0548", # zip 8.6.0 via pinned velopack 1.2.161; stream-reader extraction unused
 ]

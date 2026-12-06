@@ -54,7 +54,7 @@ toml = "0.8"
 thiserror = "2"
 url = "2"
 futures-util = "0.3"
-zip = { version = "2", default-features = false, features = ["deflate"] }
+zip = { version = "9", default-features = false, features = ["deflate"] }
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 tar = { version = "0.4", default-features = false }
 # WHY pinned: the installer/update integration is verified against exactly this version

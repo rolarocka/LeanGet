@@ -387,10 +387,14 @@ fn extract_into(
             if entry.is_symlink() {
                 continue;
             }
-            let Some(rel) = entry.enclosed_name() else {
+            // zip 9's enclosed_name() rejects Windows-invalid components outright (device
+            // names, ADS colons); safe_archive_target below sanitizes those instead of
+            // dropping the entry, and rejects traversal/absolute paths itself — so feed it
+            // the raw entry name and let our validation decide.
+            let Ok(raw_name) = entry.name().map(|n| n.into_owned()) else {
                 continue;
             };
-            let Some(out_path) = safe_archive_target(dest_root, &rel) else {
+            let Some(out_path) = safe_archive_target(dest_root, Path::new(&raw_name)) else {
                 continue;
             };
             if entry.is_dir() {
@@ -403,7 +407,7 @@ fn extract_into(
             let target = unique_extracted_target(&out_path).ok_or_else(|| {
                 format!(
                     "archive entry '{}' has no free target name",
-                    rel.to_string_lossy()
+                    raw_name
                 )
             })?;
             let mut out_file = create_extracted_file(&target, zone)?;
@@ -411,7 +415,7 @@ fn extract_into(
                 &mut entry,
                 &mut out_file,
                 &mut remaining,
-                &rel.to_string_lossy(),
+                &raw_name,
                 cancelled,
             )?;
         }
