@@ -5,16 +5,16 @@ checked for personal data, what went wrong before, and what is still open. Read 
 [AGENTS.md](../AGENTS.md) (coding rules) and [INDEX.md](../INDEX.md) (file map). Keep this file
 current: when you change a process or learn a trap, update it in the same commit.
 
-_Last updated: 2026-12-03 (hardening pass `6f9918f`: tray retry, remote-ZIP streaming,
-persistence, updater and IPC bounds; 0.1.5 assets built locally; section 21)._
+_Last updated: 2026-12-06 (0.1.7 Mini-View and status-bar pass `28590ec`/`18768b0`, version
+bump `7e57c98`, gates green; `v0.1.5`-`v0.1.7` are still untagged; section 22)._
 
 ## 1. Status snapshot
 
 | Item | State |
 |---|---|
-| Version | `main` is at `0.1.5` (`Cargo.toml`, extension `manifest.json`, `packaging/leanget.iss`), built locally on 2026-12-03 from the hardening commit `6f9918f`; **not yet tagged or published**. The previous release is **GitHub Release `v0.1.4`** on 2026-12-02 from `45a6bb2` (private repository), Setup SHA-256 `959a4117…e11baf`; the uploaded assets match `SHA256SUMS.txt`, and a downloaded copy was re-hashed. The Setup is installed on the owner's machine. `v0.1.0`–`v0.1.3` remain as earlier releases (0.1.0–0.1.2 need the VC++ runtime, see section 10). |
+| Version | `main` is at **0.1.7** (`Cargo.toml`, `Cargo.lock`, extension `manifest.json`, `packaging/leanget.iss`), bumped in `7e57c98` on 2026-12-06 on top of the Mini-View/status-bar commits `28590ec`/`18768b0` and the 0.1.6 appearance/updater pass `8bc375e`; gates are green (section 22), but **no tag or release exists for 0.1.5, 0.1.6 or 0.1.7** (the 0.1.5 assets were built locally on 2026-12-03, section 21, and never published). The latest release is still **GitHub Release `v0.1.4`** on 2026-12-02 from `45a6bb2` (private repository), Setup SHA-256 `959a4117…e11baf`; the uploaded assets match `SHA256SUMS.txt`, and a downloaded copy was re-hashed. The Setup is installed on the owner's machine. `v0.1.0`–`v0.1.3` remain as earlier releases (0.1.0–0.1.2 need the VC++ runtime, see section 10). |
 | Repository | GitHub `rolarocka/LeanGet`, **private**. The owner decided (2026-11-28) to keep it private until the Actions quota returns and will say when to make it public. Only `main` exists; work lands there directly (section 2). |
-| GitHub Actions | Last seen **blocked** (2026-11-29: the account's Actions quota/billing was exhausted; every pushed tag started a run that failed with a billing message). Not re-checked in December. Releases are built locally (section 4). |
+| GitHub Actions | **Blocked** as of the last observed run: the `v0.1.4` push on 2026-12-02 started a workflow that failed with the billing message, and no tag has been pushed since (checked 2026-12-06). Releases are built locally (section 4). |
 | Release assets | `LeanGet.App-win-Setup.exe`, `LeanGet.App-<version>-full.nupkg` (plus `-delta.nupkg` when the previous Velopack release could be downloaded), `releases.win.json`, `assets.win.json`, `RELEASES`, `LeanGet-v<version>-win64-portable.zip`, `SHA256SUMS.txt`, built by `packaging/release-local.ps1`. The standalone exe is no longer published (decided 2026-12-01). |
 | In-app update | Installed copies: Velopack via `github.com/rolarocka/LeanGet/releases/latest/download/releases.win.json` (`src/core/app_update.rs`); portable/dev: `api.github.com/.../releases/latest`. Both fail (404) until the repository is public. Not a bug. **Every release must carry the Velopack feed files**, or installed copies stop seeing updates. |
 | Code signing | **Decided 2026-12-01: no signing.** The README explains the SmartScreen dialog and the `SHA256SUMS.txt` check. A later Microsoft Store listing would be signed by the Store. |
@@ -124,7 +124,10 @@ or running `cargo clean`, is safe; the next build compiles everything again.
 > 2026-12-02 with the link hidden; a copy of an older 0.1.4 Setup still shows it and must not be
 > shipped.
 
-1. Bump `version` in `Cargo.toml`, add a section to `CHANGELOG.md`, commit, push `main`.
+1. Bump `version` in `Cargo.toml`, keep `Cargo.lock` in sync, set the same version in
+   `extension/manifest.json` and `packaging/leanget.iss` (a mismatch was shipped once, section 21),
+   rename the `CHANGELOG.md` `[Unreleased]` section to the new version, refresh the section 1
+   status snapshot, commit and push `main`.
 2. Build and package:
    ```powershell
    pwsh -File packaging\release-local.ps1            # lint, tests, clean build, scan, portable ZIP, Velopack Setup, checksums, smoke test
@@ -704,3 +707,30 @@ Open:
   (extension `manifest.json` and `packaging/leanget.iss` back on 0.1.5) in `7ed1cc3`
   (pushed to `main`). Not tagged or published; live UI/update
   verification beyond the smoke run is still open.
+
+## 22. Mini-View and status-bar pass - 0.1.7, not yet tagged (2026-12-06)
+
+- **Base:** `main` at `7e57c98` ("chore(release): bump to 0.1.7"), on top of `28590ec`
+  ("fix(mini-view): keep the floating window visible and unclipped") and `18768b0`
+  ("feat(ui): drop the completed-download statistic from the status bar"); `8bc375e` (appearance
+  presets, in-app updater hardening) is the 0.1.6 feature commit below them.
+- **Mini-View (`src/ui/mini_view.rs`, `src/main.rs`, `src/io/win32_window.rs`):** the compact height
+  grows from 64 to 76 px so the progress track and the grip are no longer clipped; drags, the pill
+  expansion and restored sizes clamp to the monitor work area (including the invisible DWM border);
+  the subtitle says "N paused" instead of "Ready"; the platform hover flag drives the Dynamic
+  Pill again; the native resize frame is off so a frame drag cannot go below 280x76, while the
+  in-app grip still resizes. Unit tests cover the drag offset, the border inset and the subtitle
+  wording.
+- **Version sources:** `Cargo.toml`, `Cargo.lock`, `extension/manifest.json`, `packaging/leanget.iss`
+  and `CHANGELOG.md` all moved to 0.1.7 in `7e57c98`; `CHANGELOG.md` keeps an `[Unreleased]`
+  section for the next change.
+- **Gates (2026-12-06, repository root):** `cargo clippy --all-targets -- -D warnings` PASS (0
+  warnings, only the pre-existing `proc-macro-error2` future-incompat note); `cargo test` PASS
+  (327 lib, 4 main, 9 host, 9 `remote_zip_ranges`, 0 failed, 0 ignored); `batch.test.js`,
+  `sender.test.js`, `protocol.test.js` and `eligibility.test.js` PASS in `extension/`;
+  the trailing-whitespace `git grep` returned no matches.
+- **Not run:** `cargo build --release` and the portable smoke copy, `packaging\release-local.ps1`,
+  and a live UI check of the Mini-View changes.
+- **Open:** no `v0.1.5`-`v0.1.7` tag or release exists (`gh release list` still shows `v0.1.4` as
+  *Latest*), so installed and portable copies keep updating against 0.1.4. Publishing 0.1.7 means
+  section 4 steps 2-4, and 0.1.6 ends up with no release of its own.
