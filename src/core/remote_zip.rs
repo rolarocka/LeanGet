@@ -16,7 +16,8 @@ use crate::core::archive::safe_archive_target;
 pub use crate::core::archive::ZoneMark;
 use crate::core::filename::deduplicate_path;
 use crate::core::http::{
-    RedirectError, header_str, send_with_origin_guarded_redirects, strong_validator,
+    RedirectError, header_str, parse_content_range, send_with_origin_guarded_redirects,
+    strong_validator,
 };
 use crate::io::atomic_fs::rename_with_retry;
 
@@ -361,26 +362,10 @@ fn resolve_zip64_fields(
     Ok((uncompressed, compressed, local_offset))
 }
 
+/// Delegates to the canonical parser in `crate::core::http`; kept under this name for the
+/// existing remote-ZIP callers and tests.
 fn parse_content_range_bounds(header: &str) -> Option<(u64, u64, Option<u64>)> {
-    let trimmed = header.trim();
-    let unit = trimmed.get(..5)?;
-    if !unit.eq_ignore_ascii_case("bytes") {
-        return None;
-    }
-    let rest = trimmed[5..].trim_start();
-    let (span, total_str) = rest.split_once('/')?;
-    let (start_str, end_str) = span.split_once('-')?;
-    let start = start_str.trim().parse::<u64>().ok()?;
-    let end = end_str.trim().parse::<u64>().ok()?;
-    let total = match total_str.trim() {
-        "*" => None,
-        value => Some(value.parse::<u64>().ok()?),
-    };
-    if start <= end && total.is_none_or(|t| end < t) {
-        Some((start, end, total))
-    } else {
-        None
-    }
+    parse_content_range(header)
 }
 
 async fn with_cancel<T, F>(

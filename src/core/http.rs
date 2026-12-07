@@ -432,17 +432,59 @@ pub(in crate::core) fn header_str(headers: &reqwest::header::HeaderMap, name: re
         .filter(|s| !s.is_empty())
 }
 
-pub(in crate::core) fn parse_content_range_total(value: &str) -> Option<u64> {
-    let (_, total_str) = value.rsplit_once('/')?;
-    if total_str.trim() == "*" {
+/// Canonical parser for a satisfied `Content-Range: bytes <start>-<end>/<total|*>` value
+/// (case-insensitive unit, RFC 7233). Returns `(start, end, total)` with `total == None` for
+/// `*`, or `None` when the header is malformed or inconsistent (`start > end` or
+/// `end >= total`). The unsatisfied form `bytes */<total>` (sent with `416`) is not a
+/// satisfied range and yields `None` here; see [`parse_content_range_total`].
+pub(in crate::core) fn parse_content_range(value: &str) -> Option<(u64, u64, Option<u64>)> {
+    let trimmed = value.trim();
+    let unit = trimmed.get(..5)?;
+    if !unit.eq_ignore_ascii_case("bytes") {
         return None;
     }
-    total_str.trim().parse::<u64>().ok()
+    let rest = trimmed[5..].trim_start();
+    let (span, total_str) = rest.split_once('/')?;
+    let (start_str, end_str) = span.split_once('-')?;
+    let start = start_str.trim().parse::<u64>().ok()?;
+    let end = end_str.trim().parse::<u64>().ok()?;
+    let total = match total_str.trim() {
+        "*" => None,
+        value => Some(value.parse::<u64>().ok()?),
+    };
+    if start <= end && total.is_none_or(|t| end < t) {
+        Some((start, end, total))
+    } else {
+        None
+    }
+}
+
+/// Total from a `Content-Range` value, preserving the historical permissive contract its
+/// callers rely on: the unsatisfied form `bytes */<total>` (the `416` probe for an empty or
+/// unsatisfiable range) yields its total, and no unit/range validation is applied. Satisfied
+/// ranges delegate to [`parse_content_range`].
+pub(in crate::core) fn parse_content_range_total(value: &str) -> Option<u64> {
+    match parse_content_range(value) {
+        Some((_, _, total)) => total,
+        None => {
+            let (_, total_str) = value.rsplit_once('/')?;
+            if total_str.trim() == "*" {
+                return None;
+            }
+            total_str.trim().parse::<u64>().ok()
+        }
+    }
 }
 
 /// Returns the first byte offset of a `Content-Range: bytes <start>-<end>/<total>` value.
-/// The range unit is case-insensitive per RFC 7233.
+/// The range unit is case-insensitive per RFC 7233. Satisfied ranges delegate to
+/// [`parse_content_range`]; the historical lax parse (unit and start only, with the
+/// end/total re-validated by the caller) is kept as a fallback so existing callers keep
+/// their exact outcome for malformed end/total values.
 pub(in crate::core) fn parse_content_range_start(value: &str) -> Option<u64> {
+    if let Some((start, _, _)) = parse_content_range(value) {
+        return Some(start);
+    }
     let trimmed = value.trim();
     let unit = trimmed.get(..5)?;
     if !unit.eq_ignore_ascii_case("bytes") {
