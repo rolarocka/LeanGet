@@ -21,7 +21,7 @@ sections 24, 22 and 23._
 | In-app update | Installed copies: Velopack via `github.com/rolarocka/LeanGet/releases/latest/download/releases.win.json` (`src/core/app_update.rs`); portable/dev: `api.github.com/.../releases/latest`. Both fail (404) until the repository is public. Not a bug. **Every release must carry the Velopack feed files**, or installed copies stop seeing updates. |
 | Code signing | **Decided 2026-12-01: no signing.** The README explains the SmartScreen dialog and the `SHA256SUMS.txt` check. A later Microsoft Store listing would be signed by the Store. **Revisit due 2026-12-06 (LG-004 outcome):** Velopack verifies the feed SHA-256 at download and LeanGet re-verifies before apply — sound against transport/local tampering, but a compromised feed+release still passes (single trust anchor in `PRIVACY.md` section 2), so the signing decision is triggered for revisit (Azure Trusted Signing / OV certificate / SignPath). Blocked on an owner-provided certificate; no code change until one exists. |
 | Wave 3 decisions (2026-12-06) | **Repository public:** owner decision, not yet — the owner estimates ~1 week from 2026-12-06 before the repository (and its releases) go public; until then the live feed/store links stay 404-by-design and nothing in code changes either way. **Store IDs:** stay `None` until both listings are live (`STORE-LISTING.md` section 3 go-live steps, incl. manifest-key custody). **DPAPI:** referrer sealing implemented 2026-12-06 (`src/io/dpapi.rs`, migration-safe, drop-on-unseal-failure); download URLs incl. signed query tokens remain plaintext per `PRIVACY.md` section 5 (accepted risk since S-01). |
-| Refactor waves 1-3 (2026-12-07) | Shared `DebouncedWriter` for config + state persistence (facade API unchanged, `shutdown_bounded` asymmetry kept), one canonical `Content-Range` parser in `src/core/http.rs` with lax fallbacks for legacy callers, and blocking filesystem probes/deletes moved off the state lock and GPUI handlers (`spawn_blocking`, fire-and-forget). Windows runtime gates still outstanding; section 25 and `HANDOFF-2026-12-07.md`. |
+| Refactor waves 1-3 (2026-12-07) | Shared `DebouncedWriter` for config + state persistence (facade API unchanged, `shutdown_bounded` asymmetry kept), one canonical `Content-Range` parser in `src/core/http.rs` with lax fallbacks for legacy callers, and blocking filesystem probes/deletes moved off the state lock and GPUI handlers (`spawn_blocking`, fire-and-forget). Windows gates verified on 2026-12-07 (clippy, `cargo test`, node suites, release build, Full/Tray smokes); live UI walks outstanding. Section 25 and `HANDOFF-2026-12-07.md`. |
 | Website | `site/` is on `main`. GitHub showed no deployment or check for `df10d84` (2026-12-02), so the Cloudflare Pages project is probably not connected yet (unverified). Its links point at the private repository. |
 
 ## 2. Rules for agents working on this repo
@@ -829,8 +829,11 @@ Three behavior-preserving refactors, one source commit per wave, so each can be 
 (`git revert <hash>`; the docs commit is independent). Checks recorded for this change set:
 `cargo check` across the Linux host and `x86_64-pc-windows-gnu`, clippy on the Windows target
 with `-D warnings` (0 warnings), the Wave 1 / Wave 3 / Wave 2 harnesses, and `git diff --check`.
-`cargo test`, the release build, the portable Full/Tray smokes, the `node` extension tests and
-the live Windows UI walks were **not** run; they remain the outstanding gates
+On the Windows PC (2026-12-07) the remaining gates also passed: `cargo clippy --all-targets --
+-D warnings` (0 warnings), `cargo test` (lib, main, host, `crash_resume`, `remote_zip_ranges`,
+doc-tests - all green), the four `node extension\*.test.js` suites, the trailing-whitespace
+scan, `cargo build --release`, and the portable Full and Tray smokes (both exit 0; the tray log
+shows `tray mode: waiting`). Only the live UI walks remain
 ([HANDOFF-2026-12-07.md](../HANDOFF-2026-12-07.md) section 5).
 
 - **Wave 1 - persister dedup (`src/io/persist.rs`, `src/core/state_persist.rs`).** Both the
@@ -856,6 +859,6 @@ the live Windows UI walks were **not** run; they remain the outstanding gates
   fresh `.meta` (the delete may land after the re-add wrote it). That is accepted so no GPUI
   handler ever blocks on a slow or network volume; do not "fix" it by returning to a synchronous
   delete under the state lock. Active rows still clean up after their task drops `shared_file`.
-- **Still unverified:** everything Windows-runtime-specific (live post-processing resume and
-  cancel, the fire-and-forget cleanup timing, Full/Tray smokes) needs the Windows PC gates from
-  section 3 before this refactor counts as verified end-to-end.
+- **Still unverified:** the live UI walks (MiniView tab walk, Finalizing-cancel click) need an
+  interactive Windows session; the smokes only prove that the windows open and the lifecycle
+  exits cleanly.
