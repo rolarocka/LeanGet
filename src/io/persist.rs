@@ -10,51 +10,101 @@ use std::time::{Duration, Instant};
 use crate::config::Config;
 
 /// Quiet period before the worker writes the latest config snapshot.
-const DEBOUNCE: Duration = Duration::from_millis(300);
-const FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const DEBOUNCE: Duration = Duration::from_millis(300);
+pub(crate) const FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
 
-enum Command {
+pub(crate) enum DebouncedCommand {
     Dirty,
     Flush(Sender<Result<(), String>>),
     Shutdown(Sender<Result<(), String>>),
 }
 
-/// Owns the background writer thread. `SharedAppContext` drops it after an explicit flush on
-/// shutdown; dropping the value also asks the worker to write one final snapshot.
-pub struct ConfigPersister {
+type Command = DebouncedCommand;
+
+/// Owns the background writer thread shared by the config and state persisters.
+///
+/// The facades differ only in their persist closure, thread name, and diagnostic
+/// strings; those are supplied at spawn so behaviour (debounce, flush, and the
+/// bounded detach on drop) stays identical for both.
+pub(crate) struct DebouncedWriter {
     tx: Sender<Command>,
     join: Mutex<Option<JoinHandle<()>>>,
+    stopped_message: &'static str,
+    flush_timeout_message: &'static str,
+    detach_message: &'static str,
 }
 
-impl ConfigPersister {
-    pub fn new(config: Arc<Mutex<Config>>, path: PathBuf) -> Result<Self, std::io::Error> {
+impl DebouncedWriter {
+    pub(crate) fn spawn(
+        thread_name: &str,
+        debounce: Duration,
+        stopped_message: &'static str,
+        flush_timeout_message: &'static str,
+        detach_message: &'static str,
+        persist: impl FnMut() -> Result<(), String> + Send + 'static,
+    ) -> Result<Self, std::io::Error> {
         let (tx, rx) = mpsc::channel();
         let join = std::thread::Builder::new()
-            .name("leanget-config-persist".to_string())
-            .spawn(move || run_worker(config, path, rx))?;
+            .name(thread_name.to_string())
+            .spawn(move || run_debounced_worker_with(rx, debounce, persist))?;
         Ok(Self {
             tx,
             join: Mutex::new(Some(join)),
+            stopped_message,
+            flush_timeout_message,
+            detach_message,
         })
     }
 
-    /// Marks the in-memory config as needing a write. Never touches the filesystem.
-    pub fn mark_dirty(&self) {
+    pub(crate) fn mark_dirty(&self) {
         let _ = self.tx.send(Command::Dirty);
     }
 
-    /// Writes the current in-memory snapshot immediately and waits for the worker.
-    pub fn flush(&self) -> Result<(), String> {
+    pub(crate) fn flush(&self) -> Result<(), String> {
         let (tx, rx) = mpsc::channel();
         self.tx
             .send(Command::Flush(tx))
-            .map_err(|_| "config writer stopped".to_string())?;
+            .map_err(|_| self.stopped_message.to_string())?;
         rx.recv_timeout(FLUSH_TIMEOUT)
-            .unwrap_or_else(|_| Err("timed out waiting for config write".to_string()))
+            .unwrap_or_else(|_| Err(self.flush_timeout_message.to_string()))
+    }
+
+    /// Asks the worker to shut down and waits at most `timeout` for it to acknowledge
+    /// and exit. Returns `false` when it is still wedged at the deadline (the caller
+    /// logs and detaches it); `true` once the thread is joined.
+    pub(crate) fn shutdown_bounded(&self, timeout: Duration, not_stopped_message: &str) -> bool {
+        let (tx, rx) = mpsc::channel();
+        let acked = self.tx.send(Command::Shutdown(tx)).is_ok()
+            && rx.recv_timeout(timeout).is_ok();
+        let deadline = Instant::now() + timeout;
+        loop {
+            let finished = {
+                let mut join = self
+                    .join
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                match join.as_ref() {
+                    None => return true,
+                    Some(handle) if handle.is_finished() => join.take(),
+                    Some(_) => None,
+                }
+            };
+            if let Some(handle) = finished {
+                let _ = handle.join();
+                return true;
+            }
+            if Instant::now() >= deadline {
+                if !acked {
+                    crate::io::diag::note(not_stopped_message);
+                }
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 }
 
-impl Drop for ConfigPersister {
+impl Drop for DebouncedWriter {
     fn drop(&mut self) {
         let (tx, rx) = mpsc::channel();
         let acknowledged = self.tx.send(Command::Shutdown(tx)).is_ok()
@@ -69,25 +119,54 @@ impl Drop for ConfigPersister {
             if acknowledged || handle.is_finished() {
                 let _ = handle.join();
             } else {
-                crate::io::diag::note(
-                    "config writer did not acknowledge shutdown; detaching its thread",
-                );
+                crate::io::diag::note(self.detach_message);
             }
         }
     }
 }
 
-fn run_worker(config: Arc<Mutex<Config>>, path: PathBuf, rx: Receiver<Command>) {
-    run_worker_with(rx, move || persist_latest(&config, &path));
+/// Owns the background writer thread. `SharedAppContext` drops it after an explicit flush on
+/// shutdown; dropping the value also asks the worker to write one final snapshot.
+pub struct ConfigPersister {
+    writer: DebouncedWriter,
 }
 
-fn run_worker_with(rx: Receiver<Command>, mut persist: impl FnMut() -> Result<(), String>) {
+impl ConfigPersister {
+    pub fn new(config: Arc<Mutex<Config>>, path: PathBuf) -> Result<Self, std::io::Error> {
+        Ok(Self {
+            writer: DebouncedWriter::spawn(
+                "leanget-config-persist",
+                DEBOUNCE,
+                "config writer stopped",
+                "timed out waiting for config write",
+                "config writer did not acknowledge shutdown; detaching its thread",
+                move || persist_latest(&config, &path),
+            )?,
+        })
+    }
+
+    /// Marks the in-memory config as needing a write. Never touches the filesystem.
+    pub fn mark_dirty(&self) {
+        self.writer.mark_dirty();
+    }
+
+    /// Writes the current in-memory snapshot immediately and waits for the worker.
+    pub fn flush(&self) -> Result<(), String> {
+        self.writer.flush()
+    }
+}
+
+pub(crate) fn run_debounced_worker_with(
+    rx: Receiver<Command>,
+    debounce: Duration,
+    mut persist: impl FnMut() -> Result<(), String>,
+) {
     let mut dirty = false;
     loop {
         match rx.recv() {
             Ok(Command::Dirty) => {
                 dirty = true;
-                let mut deadline = Instant::now() + DEBOUNCE;
+                let mut deadline = Instant::now() + debounce;
                 let mut shutdown = None;
                 let mut flush = None;
                 loop {
@@ -98,7 +177,7 @@ fn run_worker_with(rx: Receiver<Command>, mut persist: impl FnMut() -> Result<()
                     match rx.recv_timeout(deadline - now) {
                         Ok(Command::Dirty) => {
                             dirty = true;
-                            deadline = Instant::now() + DEBOUNCE;
+                            deadline = Instant::now() + debounce;
                         }
                         Ok(Command::Flush(ack)) => {
                             flush = Some(ack);
@@ -145,6 +224,11 @@ fn run_worker_with(rx: Receiver<Command>, mut persist: impl FnMut() -> Result<()
             Err(_) => return,
         }
     }
+}
+
+#[cfg(test)]
+fn run_worker_with(rx: Receiver<Command>, persist: impl FnMut() -> Result<(), String>) {
+    run_debounced_worker_with(rx, DEBOUNCE, persist);
 }
 
 fn persist_latest(config: &Mutex<Config>, path: &Path) -> Result<(), String> {

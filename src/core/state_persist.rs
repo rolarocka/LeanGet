@@ -2,31 +2,26 @@
 //! dirty; critical completion paths write immediately and wait before proceeding.
 
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+#[cfg(test)]
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
+#[cfg(test)]
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use crate::config::PersistedState;
 use crate::core::engine::EngineState;
 use crate::core::log_redact::redact_log_text;
 use crate::core::model::{DownloadStatus, PendingPostProcessing};
-
-const DEBOUNCE: Duration = Duration::from_millis(300);
-const FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
-
-enum Command {
-    Dirty,
-    Flush(Sender<Result<(), String>>),
-    Shutdown(Sender<Result<(), String>>),
-}
+use crate::io::persist::{DEBOUNCE, DebouncedWriter};
+#[cfg(test)]
+use crate::io::persist::{DebouncedCommand as Command, FLUSH_TIMEOUT};
 
 pub(in crate::core) struct StatePersister {
     state: Arc<Mutex<EngineState>>,
     path: PathBuf,
     save_lock: Arc<Mutex<()>>,
-    tx: Sender<Command>,
-    join: Mutex<Option<JoinHandle<()>>>,
+    writer: DebouncedWriter,
 }
 
 impl StatePersister {
@@ -35,33 +30,30 @@ impl StatePersister {
         path: PathBuf,
         save_lock: Arc<Mutex<()>>,
     ) -> Result<Self, std::io::Error> {
-        let (tx, rx) = mpsc::channel();
         let worker_state = Arc::clone(&state);
         let worker_path = path.clone();
         let worker_lock = Arc::clone(&save_lock);
-        let join = std::thread::Builder::new()
-            .name("leanget-state-persist".to_string())
-            .spawn(move || run_worker(worker_state, worker_path, worker_lock, rx))?;
         Ok(Self {
             state,
             path,
             save_lock,
-            tx,
-            join: Mutex::new(Some(join)),
+            writer: DebouncedWriter::spawn(
+                "leanget-state-persist",
+                DEBOUNCE,
+                "state writer stopped",
+                "timed out waiting for state write",
+                "state writer did not acknowledge shutdown; detaching its thread",
+                move || persist_snapshot(&worker_state, &worker_path, &worker_lock),
+            )?,
         })
     }
 
     pub fn mark_dirty(&self) {
-        let _ = self.tx.send(Command::Dirty);
+        self.writer.mark_dirty();
     }
 
     pub fn flush(&self) -> Result<(), String> {
-        let (tx, rx) = mpsc::channel();
-        self.tx
-            .send(Command::Flush(tx))
-            .map_err(|_| "state writer stopped".to_string())?;
-        rx.recv_timeout(FLUSH_TIMEOUT)
-            .unwrap_or_else(|_| Err("timed out waiting for state write".to_string()))
+        self.writer.flush()
     }
 
     /// Quit path (LG-025): ask the worker to shut down and wait at most `timeout` for it to
@@ -70,36 +62,10 @@ impl StatePersister {
     /// bound is long because the caller still holds the IPC pipe: a detached worker must
     /// not be able to rename an older snapshot over a newer instance's `state.toml`.
     pub fn shutdown_bounded(&self, timeout: Duration) -> bool {
-        let (tx, rx) = mpsc::channel();
-        let acked = self.tx.send(Command::Shutdown(tx)).is_ok()
-            && rx.recv_timeout(timeout).is_ok();
-        let deadline = Instant::now() + timeout;
-        loop {
-            let finished = {
-                let mut join = self
-                    .join
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                match join.as_ref() {
-                    None => return true,
-                    Some(handle) if handle.is_finished() => join.take(),
-                    Some(_) => None,
-                }
-            };
-            if let Some(handle) = finished {
-                let _ = handle.join();
-                return true;
-            }
-            if Instant::now() >= deadline {
-                if !acked {
-                    crate::io::diag::note(&format!(
-                        "state writer did not stop within {timeout:?}; detaching its thread"
-                    ));
-                }
-                return false;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        self.writer.shutdown_bounded(
+            timeout,
+            &format!("state writer did not stop within {timeout:?}; detaching its thread"),
+        )
     }
 
     /// Test hook: lets the engine test hold the same lock the worker uses.
@@ -125,102 +91,9 @@ impl StatePersister {
     }
 }
 
-impl Drop for StatePersister {
-    fn drop(&mut self) {
-        let (tx, rx) = mpsc::channel();
-        let acknowledged = self.tx.send(Command::Shutdown(tx)).is_ok()
-            && rx.recv_timeout(FLUSH_TIMEOUT).is_ok();
-        let handle = self
-            .join
-            .lock()
-            .ok()
-            .and_then(|mut join| join.take());
-        if let Some(handle) = handle {
-            // WHY: A wedged fsync must not hang process exit for longer than FLUSH_TIMEOUT.
-            if acknowledged || handle.is_finished() {
-                let _ = handle.join();
-            } else {
-                crate::io::diag::note(
-                    "state writer did not acknowledge shutdown; detaching its thread",
-                );
-            }
-        }
-    }
-}
-
-fn run_worker(
-    state: Arc<Mutex<EngineState>>,
-    path: PathBuf,
-    save_lock: Arc<Mutex<()>>,
-    rx: Receiver<Command>,
-) {
-    run_worker_with(rx, move || persist_snapshot(&state, &path, &save_lock));
-}
-
-fn run_worker_with(rx: Receiver<Command>, mut persist: impl FnMut() -> Result<(), String>) {
-    let mut dirty = false;
-    loop {
-        match rx.recv() {
-            Ok(Command::Dirty) => {
-                dirty = true;
-                let mut deadline = Instant::now() + DEBOUNCE;
-                let mut shutdown = None;
-                let mut flush = None;
-                loop {
-                    let now = Instant::now();
-                    if now >= deadline {
-                        break;
-                    }
-                    match rx.recv_timeout(deadline - now) {
-                        Ok(Command::Dirty) => {
-                            dirty = true;
-                            deadline = Instant::now() + DEBOUNCE;
-                        }
-                        Ok(Command::Flush(ack)) => {
-                            flush = Some(ack);
-                            break;
-                        }
-                        Ok(Command::Shutdown(ack)) => {
-                            shutdown = Some(ack);
-                            break;
-                        }
-                        Err(RecvTimeoutError::Timeout) => break,
-                        Err(RecvTimeoutError::Disconnected) => return,
-                    }
-                }
-                if let Some(ack) = flush {
-                    // WHY: The debounce write is superseded by this immediate write; clearing
-                    // `dirty` prevents the timer path from writing the same snapshot twice.
-                    let result = persist();
-                    dirty = false;
-                    let _ = ack.send(result);
-                    continue;
-                }
-                if dirty {
-                    let result = persist();
-                    dirty = false;
-                    if let Some(ack) = shutdown {
-                        let _ = ack.send(result);
-                        return;
-                    }
-                } else if let Some(ack) = shutdown {
-                    let _ = ack.send(Ok(()));
-                    return;
-                }
-            }
-            Ok(Command::Flush(ack)) => {
-                let result = persist();
-                dirty = false;
-                let _ = ack.send(result);
-            }
-            Ok(Command::Shutdown(ack)) => {
-                let result = if dirty { persist() } else { Ok(()) };
-                let _ = ack.send(result);
-                return;
-            }
-            Err(_) => return,
-        }
-    }
+#[cfg(test)]
+fn run_worker_with(rx: Receiver<Command>, persist: impl FnMut() -> Result<(), String>) {
+    crate::io::persist::run_debounced_worker_with(rx, DEBOUNCE, persist);
 }
 
 /// Running post-processing plus the loaded entries nobody picked up whose row still exists.
