@@ -5,10 +5,10 @@ checked for personal data, what went wrong before, and what is still open. Read 
 [AGENTS.md](../AGENTS.md) (coding rules) and [INDEX.md](../INDEX.md) (file map). Keep this file
 current: when you change a process or learn a trap, update it in the same commit.
 
-_Last updated: 2026-12-06 (external-review fixes LG-001–LG-015 implemented; local rebuild
-with Ed25519-signed feed and refreshed Downloads installer; section 24). Previous:
-0.1.7 Mini-View/status-bar pass, local release published as `v0.1.7`, CI whitespace gate
-fixed; sections 22 and 23._
+_Last updated: 2026-12-07 (refactor waves 1-3: shared debounced persister, canonical
+`Content-Range` parser, blocking filesystem work off the state lock; section 25). Previous:
+external review fixes LG-001–LG-015 implemented and a local rebuild with Ed25519-signed feed;
+sections 24, 22 and 23._
 
 ## 1. Status snapshot
 
@@ -21,6 +21,7 @@ fixed; sections 22 and 23._
 | In-app update | Installed copies: Velopack via `github.com/rolarocka/LeanGet/releases/latest/download/releases.win.json` (`src/core/app_update.rs`); portable/dev: `api.github.com/.../releases/latest`. Both fail (404) until the repository is public. Not a bug. **Every release must carry the Velopack feed files**, or installed copies stop seeing updates. |
 | Code signing | **Decided 2026-12-01: no signing.** The README explains the SmartScreen dialog and the `SHA256SUMS.txt` check. A later Microsoft Store listing would be signed by the Store. **Revisit due 2026-12-06 (LG-004 outcome):** Velopack verifies the feed SHA-256 at download and LeanGet re-verifies before apply — sound against transport/local tampering, but a compromised feed+release still passes (single trust anchor in `PRIVACY.md` section 2), so the signing decision is triggered for revisit (Azure Trusted Signing / OV certificate / SignPath). Blocked on an owner-provided certificate; no code change until one exists. |
 | Wave 3 decisions (2026-12-06) | **Repository public:** owner decision, not yet — the owner estimates ~1 week from 2026-12-06 before the repository (and its releases) go public; until then the live feed/store links stay 404-by-design and nothing in code changes either way. **Store IDs:** stay `None` until both listings are live (`STORE-LISTING.md` section 3 go-live steps, incl. manifest-key custody). **DPAPI:** referrer sealing implemented 2026-12-06 (`src/io/dpapi.rs`, migration-safe, drop-on-unseal-failure); download URLs incl. signed query tokens remain plaintext per `PRIVACY.md` section 5 (accepted risk since S-01). |
+| Refactor waves 1-3 (2026-12-07) | Shared `DebouncedWriter` for config + state persistence (facade API unchanged, `shutdown_bounded` asymmetry kept), one canonical `Content-Range` parser in `src/core/http.rs` with lax fallbacks for legacy callers, and blocking filesystem probes/deletes moved off the state lock and GPUI handlers (`spawn_blocking`, fire-and-forget). Windows runtime gates still outstanding; section 25 and `HANDOFF-2026-12-07.md`. |
 | Website | `site/` is on `main`. GitHub showed no deployment or check for `df10d84` (2026-12-02), so the Cloudflare Pages project is probably not connected yet (unverified). Its links point at the private repository. |
 
 ## 2. Rules for agents working on this repo
@@ -821,3 +822,40 @@ Open:
 - **Still unverified:** live MiniView tab walk and Finalizing-cancel click (needs an
   interactive Windows session; smoke proves only that the windows open), and the 3-version
   delta chain in a sandbox (needs Gate 1 public feed).
+
+## 25. Refactor waves 1-3 - 2026-12-07
+
+Three behavior-preserving refactors, one source commit per wave, so each can be reverted alone
+(`git revert <hash>`; the docs commit is independent). Checks recorded for this change set:
+`cargo check` across the Linux host and `x86_64-pc-windows-gnu`, clippy on the Windows target
+with `-D warnings` (0 warnings), the Wave 1 / Wave 3 / Wave 2 harnesses, and `git diff --check`.
+`cargo test`, the release build, the portable Full/Tray smokes, the `node` extension tests and
+the live Windows UI walks were **not** run; they remain the outstanding gates
+([HANDOFF-2026-12-07.md](../HANDOFF-2026-12-07.md) section 5).
+
+- **Wave 1 - persister dedup (`src/io/persist.rs`, `src/core/state_persist.rs`).** Both the
+  config and the state persister now share one `DebouncedWriter`; thread name, debounce and the
+  three diagnostic strings are supplied at spawn, so debounce/flush/acknowledge behavior is
+  identical. `ConfigPersister::new`/`mark_dirty`/`flush` and the `StatePersister` facade keep
+  their API. The asymmetry is deliberate: only `StatePersister` exposes `shutdown_bounded`
+  (quit holds the IPC pipe and must bound the wait, LG-025); the config persister stays
+  drop-only. Do not "unify" that difference.
+- **Wave 3 - canonical `Content-Range` (`src/core/http.rs`, `src/core/remote_zip.rs`).**
+  `parse_content_range` (`bytes <start>-<end>/<total|*>`, case-insensitive unit) is the single
+  implementation; `remote_zip::parse_content_range_bounds` only delegates. The legacy wrappers
+  `parse_content_range_total`/`parse_content_range_start` keep their historical lax fallbacks
+  (the unsatisfied `bytes */<total>` `416` form and the old unit/start-only parse), so existing
+  callers see byte-identical outcomes on malformed end/total values.
+- **Wave 2 - blocking filesystem work (`src/core/engine.rs`).** `resume_interrupted_post_processing`
+  probes `is_file()` with the state lock released and re-validates the row before starting work
+  (P3 fix); an orphaned `.meta` after a `cancel_remove` race is deleted after the lock is
+  dropped; and `cancel_remove` deletes `.part`/`.meta`/target on `runtime.spawn_blocking`,
+  fire-and-forget, in the old order.
+- **Trap - fire-and-forget `.meta` delete (decision D2).** The orphaned-`.meta` delete is
+  best-effort by design. There is a short window in which a re-add of the same URL can lose its
+  fresh `.meta` (the delete may land after the re-add wrote it). That is accepted so no GPUI
+  handler ever blocks on a slow or network volume; do not "fix" it by returning to a synchronous
+  delete under the state lock. Active rows still clean up after their task drops `shared_file`.
+- **Still unverified:** everything Windows-runtime-specific (live post-processing resume and
+  cancel, the fire-and-forget cleanup timing, Full/Tray smokes) needs the Windows PC gates from
+  section 3 before this refactor counts as verified end-to-end.

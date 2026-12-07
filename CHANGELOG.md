@@ -4,6 +4,11 @@ All notable changes to **LeanGet** are documented in this file.
 
 ## [Unreleased]
 
+### Changed
+- **Persister dedup (Wave 1, `src/io/persist.rs`, `src/core/state_persist.rs`):** the config and state persisters share one debounced writer thread; the facade API and the state-only bounded shutdown wait are unchanged.
+- **Canonical `Content-Range` parser (Wave 3, `src/core/http.rs`, `src/core/remote_zip.rs`):** one parser for `bytes <start>-<end>/<total|*>`, Remote ZIP delegates to it, and the legacy wrappers keep their lax fallbacks for the `416` and malformed-total forms.
+- **Blocking I/O offloaded (Wave 2, `src/core/engine.rs`):** post-processing `is_file()` probes run outside the state lock (the row is re-validated before start), and orphan-`.meta` plus `cancel_remove` deletes run on the blocking pool, fire-and-forget. See `HANDOFF-2026-12-07.md` for the deliberately accepted re-add race.
+
 ### Fixed
 - **Remote ZIP idle timeout (LG-003):** body reads use a per-chunk idle timeout like the download engine; a slow-but-progressing transfer no longer fails at an arbitrary total budget (a true stall still times out).
 - **Task panic guard (LG-007):** `run_download_task` carries an RAII guard — a panicking task frees its active slot and marks the row `Failed("internal error")` instead of leaking both (unwind path; release `panic="abort"` still ends the process, where no slot can leak anywhere).
