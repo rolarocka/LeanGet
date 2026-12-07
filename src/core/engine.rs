@@ -415,24 +415,56 @@ impl DownloadEngine {
     /// instances without IPC share it. The attempt is saved before any work starts. Returns how
     /// many downloads were given up after [`MAX_POST_PROCESSING_RESUMES`] interrupted attempts.
     pub fn resume_interrupted_post_processing(self: &Arc<Self>) -> usize {
-        let mut started = Vec::new();
-        let mut given_up = 0usize;
-        let mut taken = false;
-        if let Ok(mut guard) = self.state.lock() {
+        // WHY: `is_file()` is disk I/O; collect the pending entries and their rows under the
+        // lock, probe the filesystem only after the guard is dropped (see
+        // `find_existing_completed`), then take the lock again for the state updates.
+        let (taken, candidates) = {
+            let Ok(mut guard) = self.state.lock() else {
+                return 0;
+            };
             let pending = std::mem::take(&mut guard.deferred_post_processing);
-            taken = !pending.is_empty();
-            for entry in &pending {
+            let candidates: Vec<(PendingPostProcessing, PathBuf)> = pending
+                .iter()
+                .filter_map(|entry| {
+                    guard
+                        .items
+                        .iter()
+                        .find(|item| {
+                            item.id == entry.id && matches!(item.status, DownloadStatus::Completed)
+                        })
+                        .map(|item| (*entry, item.target_path.clone()))
+                })
+                .collect();
+            (!pending.is_empty(), candidates)
+        };
+
+        let mut given_up = 0usize;
+        let mut ready = Vec::with_capacity(candidates.len());
+        for (entry, target_path) in candidates {
+            if !target_path.is_file() {
+                continue;
+            }
+            if entry.resumes >= MAX_POST_PROCESSING_RESUMES {
+                given_up += 1;
+                continue;
+            }
+            ready.push((entry, target_path));
+        }
+
+        let mut started = Vec::new();
+        if !ready.is_empty()
+            && let Ok(mut guard) = self.state.lock()
+        {
+            for (entry, probed_path) in ready {
+                // The probe ran without the lock: a row may have been removed or re-targeted
+                // since. Never start work for a row that is no longer the probed one.
                 let Some(idx) = guard.items.iter().position(|item| {
                     item.id == entry.id
                         && matches!(item.status, DownloadStatus::Completed)
-                        && item.target_path.is_file()
+                        && item.target_path == probed_path
                 }) else {
                     continue;
                 };
-                if entry.resumes >= MAX_POST_PROCESSING_RESUMES {
-                    given_up += 1;
-                    continue;
-                }
                 guard.post_resumes.insert(entry.id, entry.resumes + 1);
                 let items = Arc::make_mut(&mut guard.items);
                 items[idx].status = DownloadStatus::Finalizing;
@@ -1185,6 +1217,7 @@ impl DownloadEngine {
             ))));
         }
 
+        let mut orphaned_meta = false;
         if let Ok(mut guard) = self.state.lock() {
             guard.relinking.remove(&id);
             let found = Arc::make_mut(&mut guard.items)
@@ -1195,10 +1228,17 @@ impl DownloadEngine {
                     item.status = DownloadStatus::Queued;
                 }
             } else {
-                // A `cancel_remove` raced with the meta rewrite. Do not leave the freshly
-                // updated `.leanget.meta` behind for a row that no longer exists.
-                let _ = fs::remove_file(&meta_path);
+                orphaned_meta = true;
             }
+        }
+        if orphaned_meta {
+            // A `cancel_remove` raced with the meta rewrite. Do not leave the freshly updated
+            // `.leanget.meta` behind for a row that no longer exists. WHY: `remove_file` is disk
+            // I/O; the callers are GPUI handlers, so run it on the blocking pool and never make
+            // them wait (fire-and-forget, same pattern as `cancel_remove`).
+            self.runtime.spawn_blocking(move || {
+                let _ = fs::remove_file(meta_path);
+            });
         }
 
         self.request_persist_state();
@@ -1325,11 +1365,18 @@ impl DownloadEngine {
         if let Some(item) = removed {
             // Active tasks clean up `.part`/`.meta` after dropping `shared_file` to avoid sharing violations.
             if !was_active {
-                let _ = fs::remove_file(&item.part_path);
-                let _ = fs::remove_file(&item.meta_path);
+                let mut stale = vec![item.part_path.clone(), item.meta_path.clone()];
                 if delete_completed_file && item.status.is_terminal() {
-                    let _ = fs::remove_file(&item.target_path);
+                    stale.push(item.target_path.clone());
                 }
+                // WHY: the callers are GPUI handlers; `remove_file` on a slow or network volume
+                // must not freeze the UI thread. Best-effort and fire-and-forget, in the same
+                // order as the former synchronous cleanup (part, meta, target).
+                self.runtime.spawn_blocking(move || {
+                    for path in stale {
+                        let _ = fs::remove_file(path);
+                    }
+                });
             }
             self.request_persist_state();
             self.publish_snapshot();
