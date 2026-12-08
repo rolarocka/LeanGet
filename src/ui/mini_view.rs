@@ -417,14 +417,21 @@ impl Render for MiniView {
             window.resize(size(px(rw), px(rh)));
         }
 
+        // LG-006: a handle from the hidden shape stays marked focused after the resize,
+        // although its element is no longer rendered. Re-seed the visible shape's tab stop
+        // explicitly so Tab/Escape/Enter work without a mouse click after every collapse.
+        let pill_focused = self.mini_handle("mini-pill", cx).is_focused(window);
+        let bar_focused = self.focus_handles.iter().any(|(key, handle)| {
+            key.as_str() != "mini-pill" && handle.is_focused(window)
+        });
+        if let Some(target) = focus_target_for_mode(self.pill_collapsed, pill_focused, bar_focused)
+        {
+            window.focus(&self.mini_handle(target, cx));
+        }
+
         if self.pill_collapsed {
             let pill_handle = self.mini_handle("mini-pill", cx);
             let pill_focused = pill_handle.is_focused(window);
-            // LG-006: when the pill replaces the bar, move keyboard focus to the pill
-            // root if no mini handle currently holds it (Escape/Enter must keep working).
-            if !self.focus_handles.values().any(|h| h.is_focused(window)) {
-                window.focus(&pill_handle);
-            }
             return div()
                 .id("mini-pill-root")
                 .flex()
@@ -554,11 +561,6 @@ impl Render for MiniView {
 
         let root_handle = self.mini_handle("mini-root", cx);
         let root_focused = root_handle.is_focused(window);
-        // LG-006: after expanding from the pill, re-seed focus on the bar root when no
-        // mini handle holds it, so Tab/Escape work without a mouse click first.
-        if !self.focus_handles.values().any(|h| h.is_focused(window)) {
-            window.focus(&root_handle);
-        }
         div()
             .id("mini-root")
             .relative()
@@ -1360,6 +1362,23 @@ fn save_mini_position(shared: &SharedAppContext, window: &Window) {
     }
 }
 
+/// Which tab stop should own keyboard focus in the current Mini-View shape (LG-006).
+/// A handle from the other shape is stale because its element is no longer rendered, so it
+/// must not block re-seeding after a collapse or an expansion.
+fn focus_target_for_mode(
+    pill_collapsed: bool,
+    pill_focused: bool,
+    bar_focused: bool,
+) -> Option<&'static str> {
+    if pill_collapsed {
+        (!pill_focused).then_some("mini-pill")
+    } else if pill_focused || !bar_focused {
+        Some("mini-root")
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1538,5 +1557,25 @@ mod tests {
             ),
             (MINI_MIN_WIDTH, MINI_MIN_HEIGHT)
         );
+    }
+
+    #[test]
+    fn collapsed_pill_takes_focus_even_when_a_bar_handle_is_still_marked_focused() {
+        // LG-006 live walk: after auto-collapse the bar root keeps its FocusHandle even
+        // though the bar is no longer rendered, so the pill must claim focus itself.
+        assert_eq!(
+            focus_target_for_mode(true, false, true),
+            Some("mini-pill")
+        );
+        assert_eq!(focus_target_for_mode(true, false, false), Some("mini-pill"));
+        assert_eq!(focus_target_for_mode(true, true, false), None);
+    }
+
+    #[test]
+    fn expanded_bar_reseeds_root_when_only_the_pill_is_focused() {
+        assert_eq!(focus_target_for_mode(false, true, false), Some("mini-root"));
+        assert_eq!(focus_target_for_mode(false, false, false), Some("mini-root"));
+        assert_eq!(focus_target_for_mode(false, false, true), None);
+        assert_eq!(focus_target_for_mode(false, true, true), Some("mini-root"));
     }
 }

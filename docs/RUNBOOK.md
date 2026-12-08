@@ -5,10 +5,10 @@ checked for personal data, what went wrong before, and what is still open. Read 
 [AGENTS.md](../AGENTS.md) (coding rules) and [INDEX.md](../INDEX.md) (file map). Keep this file
 current: when you change a process or learn a trap, update it in the same commit.
 
-_Last updated: 2026-12-07 (refactor waves 1-3: shared debounced persister, canonical
-`Content-Range` parser, blocking filesystem work off the state lock; section 25). Previous:
-external review fixes LG-001–LG-015 implemented and a local rebuild with Ed25519-signed feed;
-sections 24, 22 and 23._
+_Last updated: 2026-12-08 (live UI walks and the MiniView pill-focus fix; section 25).
+Previous: 2026-12-07 refactor waves 1-3 - shared debounced persister, canonical `Content-Range`
+parser, blocking filesystem work off the state lock; external review fixes LG-001–LG-015 and a
+local rebuild with an Ed25519-signed feed (sections 24, 22 and 23)._
 
 ## 1. Status snapshot
 
@@ -21,7 +21,7 @@ sections 24, 22 and 23._
 | In-app update | Installed copies: Velopack via `github.com/rolarocka/LeanGet/releases/latest/download/releases.win.json` (`src/core/app_update.rs`); portable/dev: `api.github.com/.../releases/latest`. Both fail (404) until the repository is public. Not a bug. **Every release must carry the Velopack feed files**, or installed copies stop seeing updates. |
 | Code signing | **Decided 2026-12-01: no signing.** The README explains the SmartScreen dialog and the `SHA256SUMS.txt` check. A later Microsoft Store listing would be signed by the Store. **Revisit due 2026-12-06 (LG-004 outcome):** Velopack verifies the feed SHA-256 at download and LeanGet re-verifies before apply — sound against transport/local tampering, but a compromised feed+release still passes (single trust anchor in `PRIVACY.md` section 2), so the signing decision is triggered for revisit (Azure Trusted Signing / OV certificate / SignPath). Blocked on an owner-provided certificate; no code change until one exists. |
 | Wave 3 decisions (2026-12-06) | **Repository public:** owner decision, not yet — the owner estimates ~1 week from 2026-12-06 before the repository (and its releases) go public; until then the live feed/store links stay 404-by-design and nothing in code changes either way. **Store IDs:** stay `None` until both listings are live (`STORE-LISTING.md` section 3 go-live steps, incl. manifest-key custody). **DPAPI:** referrer sealing implemented 2026-12-06 (`src/io/dpapi.rs`, migration-safe, drop-on-unseal-failure); download URLs incl. signed query tokens remain plaintext per `PRIVACY.md` section 5 (accepted risk since S-01). |
-| Refactor waves 1-3 (2026-12-07) | Shared `DebouncedWriter` for config + state persistence (facade API unchanged, `shutdown_bounded` asymmetry kept), one canonical `Content-Range` parser in `src/core/http.rs` with lax fallbacks for legacy callers, and blocking filesystem probes/deletes moved off the state lock and GPUI handlers (`spawn_blocking`, fire-and-forget). Windows gates verified on 2026-12-07 (clippy, `cargo test`, node suites, release build, Full/Tray smokes); live UI walks outstanding. Section 25 and `HANDOFF-2026-12-07.md`. |
+| Refactor waves 1-3 (2026-12-07) | Shared `DebouncedWriter` for config + state persistence (facade API unchanged, `shutdown_bounded` asymmetry kept), one canonical `Content-Range` parser in `src/core/http.rs` with lax fallbacks for legacy callers, and blocking filesystem probes/deletes moved off the state lock and GPUI handlers (`spawn_blocking`, fire-and-forget). Windows gates verified on 2026-12-07 and both live UI walks on 2026-12-08 (Finalizing-cancel click, MiniView tab walk and pill keyboard). The pill walk exposed a stale focus handle and was fixed in `src/ui/mini_view.rs`. Section 25 and `HANDOFF-2026-12-07.md`. |
 | Website | `site/` is on `main`. GitHub showed no deployment or check for `df10d84` (2026-12-02), so the Cloudflare Pages project is probably not connected yet (unverified). Its links point at the private repository. |
 
 ## 2. Rules for agents working on this repo
@@ -819,9 +819,8 @@ Open:
   pinned key before any new signed feed can be trusted. `workflow_dispatch` and tag runs now
   fail loudly when the secret is missing — set it before the next CI run. Back the key up
   offline; never commit it.
-- **Still unverified:** live MiniView tab walk and Finalizing-cancel click (needs an
-  interactive Windows session; smoke proves only that the windows open), and the 3-version
-  delta chain in a sandbox (needs Gate 1 public feed).
+- **Still unverified:** the 3-version delta chain in a sandbox (needs Gate 1 public feed).
+  The live MiniView tab walk and Finalizing-cancel click passed on 2026-12-08 (section 25).
 
 ## 25. Refactor waves 1-3 - 2026-12-07
 
@@ -833,8 +832,8 @@ On the Windows PC (2026-12-07) the remaining gates also passed: `cargo clippy --
 -D warnings` (0 warnings), `cargo test` (lib, main, host, `crash_resume`, `remote_zip_ranges`,
 doc-tests - all green), the four `node extension\*.test.js` suites, the trailing-whitespace
 scan, `cargo build --release`, and the portable Full and Tray smokes (both exit 0; the tray log
-shows `tray mode: waiting`). Only the live UI walks remain
-([HANDOFF-2026-12-07.md](../HANDOFF-2026-12-07.md) section 5).
+shows `tray mode: waiting`). Both live UI walks passed on 2026-12-08; see below and
+[HANDOFF-2026-12-07.md](../HANDOFF-2026-12-07.md) section 5.
 
 - **Wave 1 - persister dedup (`src/io/persist.rs`, `src/core/state_persist.rs`).** Both the
   config and the state persister now share one `DebouncedWriter`; thread name, debounce and the
@@ -859,6 +858,16 @@ shows `tray mode: waiting`). Only the live UI walks remain
   fresh `.meta` (the delete may land after the re-add wrote it). That is accepted so no GPUI
   handler ever blocks on a slow or network volume; do not "fix" it by returning to a synchronous
   delete under the state lock. Active rows still clean up after their task drops `shared_file`.
-- **Still unverified:** the live UI walks (MiniView tab walk, Finalizing-cancel click) need an
-  interactive Windows session; the smokes only prove that the windows open and the lifecycle
-  exits cleanly.
+- **Live walks (2026-12-08), PASS:** with a portable copy and a seeded `Finalizing` row (64 GiB
+hash), the row showed `Hashing…` and **Cancel**; clicking Cancel ended post-processing, kept the
+file and moved the row to `Completed`. A control run of the same length without the click stayed
+`Finalizing` (`post_processing.resumes = 1`), so the click is the cause. MiniView bar walk:
+root → opacity → pause → expand → hide → root, `Shift+Tab` back to hide, focus ring at every stop.
+Post-fix gates: clippy `-D warnings` (0 own warnings), `cargo test` 370 lib + 4 + 9 + 1 + 9 +
+doc-tests green, four node suites, whitespace and `git diff --check` clean, release build exit 0.
+- **Trap - stale FocusHandle on collapse (LG-006 follow-up, fixed 2026-12-08):** the old re-seed
+  guard asked whether *any* mini handle was focused. After auto-collapse the bar root kept its
+  `FocusHandle` although its element was gone, so the pill never got focus and Enter/Space/Escape
+  were ignored. `focus_target_for_mode` in `src/ui/mini_view.rs` now re-seeds the visible tab stop
+  on both transitions, with two regression tests. Live proof: collapsed pill shows the focus ring,
+  Enter expands, Tab focuses opacity, Escape hides to tray (`tray mode: waiting`).
