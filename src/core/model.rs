@@ -166,6 +166,11 @@ pub struct DownloadItem {
     /// Outcome of post-download automatic SHA-256 check (`Some(true)` = match, `Some(false)` = mismatch).
     #[serde(default)]
     pub sha256_verified: Option<bool>,
+    /// Why the requested SHA-256 check could not run (unreadable file, locked disk, failed
+    /// worker task). Redacted before it is stored, so the row can show a failure instead of the
+    /// plain "SHA256" chip. Persisted with the row so it survives a restart.
+    #[serde(default)]
+    pub sha256_error: Option<String>,
 }
 
 impl DownloadItem {
@@ -278,6 +283,7 @@ mod tests {
             segment_progress: Vec::new(),
             expected_sha256: None,
             sha256_verified: None,
+            sha256_error: None,
         }
     }
 

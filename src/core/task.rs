@@ -5,6 +5,7 @@ use std::fs::{self, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime};
 
 use reqwest::StatusCode;
 use reqwest::header::{ACCEPT_ENCODING, CONTENT_DISPOSITION, CONTENT_TYPE};
@@ -57,10 +58,11 @@ impl Drop for TaskPanicGuard {
         if !self.armed {
             return;
         }
-        eprintln!(
-            "[leanget] download task for {:?} panicked; freeing its slot and marking it Failed",
+        // WHY: release builds have no console; `diag` is the only durable channel (P3-5).
+        crate::io::diag::note(&format!(
+            "download task for {:?} panicked; freeing its slot and marking it Failed",
             self.id
-        );
+        ));
         {
             let mut guard = match self.engine.state.lock() {
                 Ok(guard) => guard,
@@ -619,8 +621,15 @@ impl DownloadEngine {
             if is_cancelled() || flag.load(Ordering::SeqCst) {
                 return;
             }
-            if let Ok(Ok(actual)) = hashed {
-                item.sha256_verified = Some(actual.eq_ignore_ascii_case(&expected));
+            let outcome = match hashed {
+                Ok(Ok(actual)) => Ok(actual),
+                Ok(Err(err)) => Err(err.to_string()),
+                Err(err) => Err(format!("hash task failed: {err}")),
+            };
+            if let Some(message) = apply_expected_hash(item, &expected, outcome) {
+                // WHY: release builds have no console; a user-requested verification must not
+                // fail silently (P3-6).
+                crate::io::diag::note(&message);
             }
         }
 
@@ -652,11 +661,11 @@ impl DownloadEngine {
             match outcome {
                 Ok(Ok(true)) if recycle_archive && !was_cancelled => {
                     if let Err(err) = win32_shell::recycle_file(&archive_path) {
-                        eprintln!(
-                            "[leanget] recycle after extract failed for {}: {}",
+                        crate::io::diag::note(&format!(
+                            "recycle after extract failed for {}: {}",
                             archive_path.display(),
                             redact_log_text(&err.to_string())
-                        );
+                        ));
                     }
                 }
                 Ok(Ok(_)) => {}
@@ -667,19 +676,19 @@ impl DownloadEngine {
                             archive_path.display()
                         ));
                     } else {
-                        eprintln!(
-                            "[leanget] auto-extract skipped for {}: {}",
+                        crate::io::diag::note(&format!(
+                            "auto-extract skipped for {}: {}",
                             archive_path.display(),
                             redact_log_text(&err)
-                        );
+                        ));
                     }
                 }
                 Err(err) => {
-                    eprintln!(
-                        "[leanget] auto-extract task failed for {}: {}",
+                    crate::io::diag::note(&format!(
+                        "auto-extract task failed for {}: {}",
                         archive_path.display(),
                         redact_log_text(&err.to_string())
-                    );
+                    ));
                 }
             }
         }
@@ -714,6 +723,7 @@ impl DownloadEngine {
             entry.post_phase = item.post_phase;
             entry.post_started_unix = item.post_started_unix;
             entry.sha256_verified = item.sha256_verified;
+            entry.sha256_error = item.sha256_error.clone();
             if matches!(entry.status, DownloadStatus::Finalizing) {
                 entry.speed_bps = 0;
                 entry.eta_secs = Some(0);
@@ -722,6 +732,75 @@ impl DownloadEngine {
             }
         }
         self.publish_snapshot();
+    }
+}
+
+/// Crashed finalization and Remote-ZIP writes are only leftovers once they are this old.
+const STALE_DOWNLOAD_ARTIFACT_AGE: Duration = Duration::from_secs(60 * 60);
+const MAX_SWEEP_ENTRIES: usize = 4096;
+
+/// Best-effort startup sweep of crashed finalization and Remote-ZIP leftovers in `dir`:
+/// `*.leanget.claim` sidecars and `<name>.tmp.<pid>.<seq>` entry files older than an hour.
+/// Only the single-instance primary calls this; a live writer always writes a younger file.
+pub(in crate::core) fn sweep_stale_download_artifacts(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let now = SystemTime::now();
+    for entry in entries.flatten().take(MAX_SWEEP_ENTRIES) {
+        let file_name = entry.file_name();
+        let file_name = file_name.to_string_lossy();
+        if !file_name.ends_with(".leanget.claim") && !is_remote_zip_temp_name(&file_name) {
+            continue;
+        }
+        let is_stale = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|modified| now.duration_since(modified).ok())
+            .is_some_and(|age| age >= STALE_DOWNLOAD_ARTIFACT_AGE);
+        if is_stale {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// `<file>.tmp.<pid>.<seq>` with numeric pid and sequence: the shape
+/// `remote_zip::entry_temp_path` writes, never an ordinary user file.
+fn is_remote_zip_temp_name(name: &str) -> bool {
+    let mut parts = name.rsplit('.');
+    let (Some(seq), Some(pid), Some("tmp")) = (parts.next(), parts.next(), parts.next()) else {
+        return false;
+    };
+    !seq.is_empty()
+        && !pid.is_empty()
+        && seq.bytes().all(|b| b.is_ascii_digit())
+        && pid.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Records the requested SHA-256 verdict, or a redacted failure reason when the check could not
+/// run (unreadable/locked file, panicked worker). Returns the line to log on failure, `None` on
+/// success. Pure apart from the item update so the error path is testable without a filesystem.
+fn apply_expected_hash(
+    item: &mut DownloadItem,
+    expected: &str,
+    outcome: Result<String, String>,
+) -> Option<String> {
+    match outcome {
+        Ok(actual) => {
+            item.sha256_verified = Some(actual.eq_ignore_ascii_case(expected));
+            item.sha256_error = None;
+            None
+        }
+        Err(error) => {
+            let error = redact_log_text(&error);
+            item.sha256_verified = None;
+            item.sha256_error = Some(error.clone());
+            Some(format!(
+                "SHA-256 verification failed for {}: {error}",
+                item.filename
+            ))
+        }
     }
 }
 
@@ -852,6 +931,66 @@ mod tests {
     use crate::config::*;
     use crate::core::model::*;
 
+    fn item_for_hash(filename: &str) -> DownloadItem {
+        DownloadItem {
+            id: DownloadId(1),
+            url: format!("https://example.com/{filename}"),
+            filename: filename.to_string(),
+            target_path: PathBuf::from(filename),
+            part_path: PathBuf::from(format!("{filename}.leanget.part")),
+            meta_path: PathBuf::from(format!("{filename}.leanget.meta")),
+            status: DownloadStatus::Completed,
+            total_bytes: Some(10),
+            downloaded_bytes: 10,
+            speed_bps: 0,
+            eta_secs: None,
+            supports_ranges: false,
+            etag: None,
+            last_modified: None,
+            referrer: None,
+            user_agent: None,
+            cookies: None,
+            had_cookies: false,
+            url_auth_header: None,
+            had_url_auth: false,
+            post_phase: None,
+            post_started_unix: None,
+            created_at_unix: 0,
+            segment_progress: Vec::new(),
+            expected_sha256: Some("abcd".to_string()),
+            sha256_verified: None,
+            sha256_error: None,
+        }
+    }
+
+    // P3-6: a requested verification that cannot run must be visible, not a neutral chip.
+    #[test]
+    fn a_requested_hash_that_cannot_run_sets_a_visible_error() {
+        let mut item = item_for_hash("locked.bin");
+        let message = apply_expected_hash(&mut item, "abcd", Err("access denied".to_string()))
+            .expect("a failure must produce a log line");
+        assert_eq!(item.sha256_verified, None);
+        assert_eq!(item.sha256_error.as_deref(), Some("access denied"));
+        assert!(message.contains("locked.bin"), "{message}");
+    }
+
+    #[test]
+    fn a_successful_hash_clears_a_previous_error() {
+        let mut item = item_for_hash("ok.bin");
+        item.sha256_error = Some("old failure".to_string());
+        assert!(apply_expected_hash(&mut item, "ABCD", Ok("abcd".to_string())).is_none());
+        assert_eq!(item.sha256_verified, Some(true));
+        assert_eq!(item.sha256_error, None);
+    }
+
+    #[test]
+    fn a_hash_mismatch_is_a_verdict_not_an_error() {
+        let mut item = item_for_hash("bad.bin");
+        assert!(apply_expected_hash(&mut item, "abcd", Ok("ffff".to_string())).is_none());
+        assert_eq!(item.sha256_verified, Some(false));
+        assert_eq!(item.sha256_error, None);
+    }
+
     #[tokio::test]
     async fn content_disposition_rename_removes_stale_part_file() {
         let dir = fresh_dir("cd_cleanup");
@@ -890,6 +1029,55 @@ mod tests {
         assert_eq!(fs::read(&done.target_path).expect("target"), body);
 
         server.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Ages a test file without a `filetime` dependency so the sweep's stale check can fire.
+    fn set_age(path: &Path, age: Duration) {
+        let modified = SystemTime::now() - age;
+        fs::File::options()
+            .write(true)
+            .open(path)
+            .expect("open for mtime")
+            .set_modified(modified)
+            .expect("set mtime");
+    }
+
+    // P3-4: a crash between claim and rename (or during Remote-ZIP extraction) must not leave
+    // permanent droppings, and the sweep must never touch a live or ordinary file.
+    #[test]
+    fn startup_sweep_removes_only_stale_claim_and_remote_zip_temp_files() {
+        let dir = fresh_dir("sweep_artifacts");
+        let old = STALE_DOWNLOAD_ARTIFACT_AGE + Duration::from_secs(60);
+        let stale_claim = dir.join("a.bin.leanget.claim");
+        let fresh_claim = dir.join("b.bin.leanget.claim");
+        let stale_tmp = dir.join("c.bin.tmp.123.7");
+        let fresh_tmp = dir.join("d.bin.tmp.123.7");
+        let foreign_tmp = dir.join("e.bin.tmp.pid.7");
+        let ordinary = dir.join("f.bin");
+        for path in [
+            &stale_claim,
+            &fresh_claim,
+            &stale_tmp,
+            &fresh_tmp,
+            &foreign_tmp,
+            &ordinary,
+        ] {
+            fs::write(path, b"").expect("seed");
+        }
+        set_age(&stale_claim, old);
+        set_age(&stale_tmp, old);
+        set_age(&foreign_tmp, old);
+        set_age(&ordinary, old);
+
+        sweep_stale_download_artifacts(&dir);
+
+        assert!(!stale_claim.exists(), "stale claim marker must be swept");
+        assert!(!stale_tmp.exists(), "stale Remote-ZIP temp must be swept");
+        assert!(fresh_claim.exists(), "a recent claim marker may belong to a live finalize");
+        assert!(fresh_tmp.exists(), "a recent temp may belong to a live extraction");
+        assert!(foreign_tmp.exists(), "only <name>.tmp.<pid>.<seq> is ours");
+        assert!(ordinary.exists(), "ordinary user files are never swept");
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1451,6 +1639,34 @@ mod tests {
         engine.flush_state().expect("flush");
         let saved = PersistedState::load_from(&dir.join("state-restarted.toml"));
         assert_eq!(saved.post_processing.len(), 1);
+        assert_eq!(saved.post_processing[0].resumes, 0);
+        assert!(!dir.join("bundle").exists());
+        drop(held);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // A download folder that is not mounted at startup must not lose the pending verification:
+    // the entry stays while the row exists, so a later start can still finish it.
+    #[tokio::test]
+    async fn post_processing_waits_when_the_target_file_is_missing() {
+        let (dir, held, _body) = interrupted_in_post_processing("resume_missing", false).await;
+        let persisted = PersistedState::load_from(&dir.join("state.toml"));
+        assert_eq!(persisted.post_processing.len(), 1);
+        let target = persisted.items[0].target_path.clone();
+        fs::remove_file(&target).expect("remove target");
+
+        let engine = restart(&dir, persisted);
+        assert_eq!(engine.resume_interrupted_post_processing(), 0);
+        let snap = engine.snapshot();
+        assert_eq!(snap.active_count, 0, "a missing file must not start work");
+        assert_eq!(snap.items[0].status, DownloadStatus::Completed);
+        engine.flush_state().expect("flush");
+        let saved = PersistedState::load_from(&dir.join("state-restarted.toml"));
+        assert_eq!(
+            saved.post_processing.len(),
+            1,
+            "the pending entry must survive a missing target"
+        );
         assert_eq!(saved.post_processing[0].resumes, 0);
         assert!(!dir.join("bundle").exists());
         drop(held);

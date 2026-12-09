@@ -5,8 +5,10 @@ const CONTEXT_MENU_ID = "leanget-download-link";
 const CLEAR_BADGE_ALARM = "leanget-clear-badge";
 // Chrome clamps alarms to a 30 s minimum, so ask for exactly that instead of an unsupported 6 s.
 const CLEAR_BADGE_DELAY_MINUTES = 0.5;
-// Must exceed the native host's own pipe timeout (15 s) so the host reports its error first.
-const NATIVE_TIMEOUT_MS = 20000;
+// Must exceed the native host's whole worst-case budget (3 s probe + 8 s discovery + 15 s pipe
+// exchange = 26 s) so the host reports its own error first; `extension/timeout.test.js` enforces
+// the relationship against the constants in `src/bin/leanget_host.rs`.
+const NATIVE_TIMEOUT_MS = 30000;
 const PING_TIMEOUT_MS = 10000;
 
 const DEFAULT_SETTINGS = {

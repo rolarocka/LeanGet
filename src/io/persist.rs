@@ -73,10 +73,13 @@ impl DebouncedWriter {
     /// and exit. Returns `false` when it is still wedged at the deadline (the caller
     /// logs and detaches it); `true` once the thread is joined.
     pub(crate) fn shutdown_bounded(&self, timeout: Duration, not_stopped_message: &str) -> bool {
+        // WHY: one deadline covers both waits. A fresh deadline after a full ack timeout made a
+        // wedged fsync cost twice the documented bound (P3-3).
+        let started = Instant::now();
+        let deadline = started + timeout;
         let (tx, rx) = mpsc::channel();
         let acked = self.tx.send(Command::Shutdown(tx)).is_ok()
             && rx.recv_timeout(timeout).is_ok();
-        let deadline = Instant::now() + timeout;
         loop {
             let finished = {
                 let mut join = self
@@ -94,12 +97,17 @@ impl DebouncedWriter {
                 return true;
             }
             if Instant::now() >= deadline {
-                if !acked {
-                    crate::io::diag::note(not_stopped_message);
-                }
+                // Record the real elapsed time so a slow-but-not-hung quit is visible too.
+                crate::io::diag::note(&format!(
+                    "{}{} (waited {:.1} s)",
+                    not_stopped_message,
+                    if acked { "" } else { "; the writer never acknowledged" },
+                    started.elapsed().as_secs_f64()
+                ));
                 return false;
             }
-            std::thread::sleep(Duration::from_millis(10));
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            std::thread::sleep(remaining.min(Duration::from_millis(10)));
         }
     }
 }
@@ -248,7 +256,7 @@ fn record_save_outcome(outcome: Result<(), String>) {
     match outcome {
         Ok(()) => *slot = None,
         Err(err) => {
-            eprintln!("LeanGet: could not save config: {err}");
+            crate::io::diag::note(&format!("could not save config: {err}"));
             *slot = Some(err);
         }
     }
@@ -331,6 +339,46 @@ mod tests {
             })
         });
         (tx, writes, handle)
+    }
+
+    #[test]
+    fn bounded_shutdown_keeps_one_deadline_when_the_worker_is_wedged() {
+        use std::sync::atomic::AtomicBool;
+
+        let release = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&release);
+        let writer = DebouncedWriter::spawn(
+            "leanget-test-wedged-persist",
+            Duration::from_millis(1),
+            "stopped",
+            "flush timed out",
+            "detached",
+            move || {
+                while !flag.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Ok(())
+            },
+        )
+        .expect("worker");
+        writer.mark_dirty();
+        // Give the worker time to enter the blocking persist call.
+        std::thread::sleep(Duration::from_millis(40));
+
+        let timeout = Duration::from_millis(300);
+        let started = Instant::now();
+        let joined = writer.shutdown_bounded(timeout, "test writer wedged");
+        let elapsed = started.elapsed();
+
+        assert!(!joined, "a wedged writer must not be reported as joined");
+        assert!(
+            elapsed < timeout + Duration::from_millis(200),
+            "shutdown waited {elapsed:?}; the ack and join waits must share one deadline"
+        );
+
+        release.store(true, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(50));
+        drop(writer);
     }
 
     #[test]

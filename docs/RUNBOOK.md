@@ -5,10 +5,11 @@ checked for personal data, what went wrong before, and what is still open. Read 
 [AGENTS.md](../AGENTS.md) (coding rules) and [INDEX.md](../INDEX.md) (file map). Keep this file
 current: when you change a process or learn a trap, update it in the same commit.
 
-_Last updated: 2026-12-08 (live UI walks and the MiniView pill-focus fix; section 25).
-Previous: 2026-12-07 refactor waves 1-3 - shared debounced persister, canonical `Content-Range`
-parser, blocking filesystem work off the state lock; external review fixes LG-001–LG-015 and a
-local rebuild with an Ed25519-signed feed (sections 24, 22 and 23)._
+_Last updated: 2026-12-09 (AIO review Wave 1 quick wins; section 26).
+Previous: 2026-12-08 live UI walks and the MiniView pill-focus fix; 2026-12-07 refactor waves 1-3 -
+shared debounced persister, canonical `Content-Range` parser, blocking filesystem work off the
+state lock; external review fixes LG-001–LG-015 and a local rebuild with an Ed25519-signed feed
+(sections 24, 22 and 23)._
 
 ## 1. Status snapshot
 
@@ -634,7 +635,7 @@ Source: an external review of `2b6c4c5`. On `main` since 2026-12-02 (`7c6f9ca`..
 
 | Area | Change |
 |---|---|
-| Post-processing | `DownloadStatus::Finalizing` counts as active until hashing and extraction end. `state.toml` stores it as `Completed` plus a `[[post_processing]]` entry, so older builds can read the file; the next start finishes the work. Only the single-instance primary resumes (`resume_interrupted_post_processing` in `main`): smoke runs and NoIpc instances share the state file and just keep the entry. After `MAX_POST_PROCESSING_RESUMES` (2) attempts without an orderly quit it is dropped with a log line. |
+| Post-processing | `DownloadStatus::Finalizing` counts as active until hashing and extraction end. `state.toml` stores it as `Completed` plus a `[[post_processing]]` entry, so older builds can read the file; the next start finishes the work. Only the single-instance primary resumes (`resume_interrupted_post_processing` in `main`): smoke runs and NoIpc instances share the state file and just keep the entry. After `MAX_POST_PROCESSING_RESUMES` (2) attempts without an orderly quit it is dropped with a log line (a missing target file keeps the entry while the row exists, AIO P3-2). |
 | Mark of the Web | Written on the `.part` before the final rename. |
 | Remote ZIP | CRC-32 from the Central Directory, `If-Range` between inspect and extract, `PartialExtraction` when a later entry fails. |
 | Single stream | Same status and web-page checks as the probe. |
@@ -650,7 +651,9 @@ owner installed the rebuilt Setup; log, bridge and installed files show the new 
 
 Closed the same evening (section 20): extraction stages into `<dest>.leanget-extracting` and is
 renamed only when complete, and `EngineSnapshot::running_tasks` keeps quit and power decisions
-honest while a removed `Finalizing` row is still hashing or extracting.
+honest while a removed `Finalizing` row is still hashing or extracting. A pending post-processing
+entry whose target file is missing (unmounted network/removable folder) is kept while its row
+exists and retried at a later start; only a removed row discards it (AIO P3-2).
 
 Open:
 
@@ -871,3 +874,20 @@ doc-tests green, four node suites, whitespace and `git diff --check` clean, rele
   were ignored. `focus_target_for_mode` in `src/ui/mini_view.rs` now re-seeds the visible tab stop
   on both transitions, with two regression tests. Live proof: collapsed pill shows the focus ring,
   Enter expands, Tab focuses opacity, Escape hides to tray (`tray mode: waiting`).
+
+## 26. AIO review Wave 1 quick wins (2026-12-09, uncommitted)
+
+Source: AIO review of `d6341b4`, section 5, Wave 1; base `cd4713b` (Wave 0 already landed).
+
+| Finding | Change |
+|---|---|
+| P3-1 native-host budget | `NATIVE_TIMEOUT_MS` is 30 s; the host's worst case is 3 s probe + 8 s discovery + 15 s exchange = 26 s. `extension/timeout.test.js` parses both sides, and a host unit test parses `background.js`, so neither constant can drift alone. Do not lower `PIPE_EXCHANGE_TIMEOUT_SECS` below the 10 s handler-ready hold. |
+| P3-2 missing post-processing target | `resume_interrupted_post_processing` keeps the pending entry while its row exists when the target file is absent (unmounted network/removable folder) and persists it again; the resume counter is not incremented, so a folder that comes back later still gets the work. Only a removed row discards it. |
+| P3-3 one quit deadline | `DebouncedWriter::shutdown_bounded` computes one deadline for the ack wait and the join loop and logs the actual elapsed time. The 30 s bound in `CHANGELOG`/`main` now holds; the preceding `flush_state` (5 s) is still separate. |
+| P3-4 stale artifacts | `cancel_remove` also deletes `<name>.leanget.claim`; the single-instance primary sweeps `*.leanget.claim` and Remote-ZIP `<name>.tmp.<pid>.<seq>` files older than one hour in the download folder at startup. Recent files and non-numeric `.tmp.` names are never touched; smoke runs skip the sweep. Custom per-download target folders are only covered by the `cancel_remove` path. |
+| P3-5 diagnostics | Task panic, resume-meta save/encode, auto-extract/recycle, and config/state save failures use `diag::note` (redacted centrally) instead of `eprintln!`, which the release build drops. |
+| P3-6 hash failure state | `DownloadItem::sha256_error` records a redacted reason when the requested SHA-256 check cannot run; the row shows `Hash failed` (danger) with the reason as a tooltip and the log gets one line. A mismatch stays a verdict (`sha256_verified = Some(false)`), not an error. |
+| P3-9 config retry | One 500 ms retry (was 10 x 500 ms) plus a log line; a regression test pins the budget under one second. The long tail is no longer spent before the UI exists. |
+
+Not changed here: P2-1/P2-2/P3-7/P3-10b (Wave 2), `cargo test`/release smoke/Windows runs (no
+Windows host), and any runtime proof of the sweep against a real Explorer view.

@@ -11,8 +11,21 @@ const MAX_MESSAGE_BYTES: usize = 256 * 1024;
 const MAX_RESPONSE_BYTES: u64 = 256 * 1024;
 /// Prefix of this user's IPC pipe; the live name is read from the discovery file.
 const PIPE_NAME_PREFIX: &str = r"\\.\pipe\LeanGet.IPC.";
+/// First probe of an already-published pipe (warm start).
+const INITIAL_PROBE_TIMEOUT_SECS: u64 = 3;
+/// Discovery loop after launching LeanGet.
+const DISCOVERY_TIMEOUT_SECS: u64 = 8;
 /// Must exceed LeanGet's own startup-hold window (10 s) and stay below the extension's timeout.
-const PIPE_EXCHANGE_TIMEOUT: Duration = Duration::from_secs(15);
+const PIPE_EXCHANGE_TIMEOUT_SECS: u64 = 15;
+/// Worst case one forward attempt can wait. `NATIVE_TIMEOUT_MS` in `extension/background.js`
+/// must stay above this total (enforced by `extension/timeout.test.js` and
+/// `worst_case_host_budget_stays_below_the_extension_timeout`). Test-only because the runtime
+/// path uses the three named budgets directly.
+#[cfg(test)]
+const WORST_CASE_BUDGET_SECS: u64 =
+    INITIAL_PROBE_TIMEOUT_SECS + DISCOVERY_TIMEOUT_SECS + PIPE_EXCHANGE_TIMEOUT_SECS;
+
+const PIPE_EXCHANGE_TIMEOUT: Duration = Duration::from_secs(PIPE_EXCHANGE_TIMEOUT_SECS);
 
 /// Why a forward attempt did not produce a response.
 #[derive(Debug)]
@@ -168,7 +181,7 @@ fn forward_with_discovery(payload: &[u8]) -> Result<String, ForwardError> {
         match classify_probe(forward_to_pipe(
             &name,
             payload,
-            Duration::from_secs(3),
+            Duration::from_secs(INITIAL_PROBE_TIMEOUT_SECS),
             false,
         )) {
             ProbeOutcome::Done(response) => return Ok(response),
@@ -178,7 +191,7 @@ fn forward_with_discovery(payload: &[u8]) -> Result<String, ForwardError> {
     }
 
     launch_leanget_if_needed().map_err(ForwardError::Fatal)?;
-    let deadline = Instant::now() + Duration::from_secs(8);
+    let deadline = Instant::now() + Duration::from_secs(DISCOVERY_TIMEOUT_SECS);
     loop {
         if let Some(name) = published_pipe_name() {
             match classify_probe(forward_to_pipe(
@@ -438,6 +451,30 @@ fn escape_json_str(input: &str) -> String {
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    /// The extension's `NATIVE_TIMEOUT_MS`, parsed from the file the browser actually loads so
+    /// the host budget cannot silently outgrow the browser's wait (P3-1).
+    fn extension_native_timeout() -> Duration {
+        const BACKGROUND_JS: &str = include_str!("../../extension/background.js");
+        let millis = BACKGROUND_JS
+            .lines()
+            .find_map(|line| line.trim().strip_prefix("const NATIVE_TIMEOUT_MS = "))
+            .and_then(|value| value.trim_end_matches(';').trim().parse::<u64>().ok())
+            .expect("background.js must keep NATIVE_TIMEOUT_MS as a plain millisecond constant");
+        Duration::from_millis(millis)
+    }
+
+    #[test]
+    fn worst_case_host_budget_stays_below_the_extension_timeout() {
+        let budget = Duration::from_secs(WORST_CASE_BUDGET_SECS);
+        assert!(
+            budget < extension_native_timeout(),
+            "host worst case {budget:?} must stay below the extension timeout"
+        );
+        // LeanGet only answers once its IPC handler is ready (HANDLER_READY_TIMEOUT = 10 s in
+        // src/io/ipc.rs); a shorter exchange would fail a cold start that is still coming up.
+        assert!(PIPE_EXCHANGE_TIMEOUT > Duration::from_secs(10));
+    }
 
     #[test]
     fn rejects_foreign_or_malformed_pipe_names() {

@@ -440,8 +440,13 @@ impl DownloadEngine {
 
         let mut given_up = 0usize;
         let mut ready = Vec::with_capacity(candidates.len());
+        let mut kept = Vec::new();
         for (entry, target_path) in candidates {
             if !target_path.is_file() {
+                // WHY: the download folder can be a network or removable volume that is not
+                // mounted yet. Dropping the entry here would lose the requested verification or
+                // extraction forever; keep it while the row still exists and retry next start.
+                kept.push(entry);
                 continue;
             }
             if entry.resumes >= MAX_POST_PROCESSING_RESUMES {
@@ -474,6 +479,23 @@ impl DownloadEngine {
                     Self::register_task(&mut guard, item.id, item.downloaded_bytes);
                 started.push((item, cancel_rx, live_bytes));
             }
+        }
+        if !kept.is_empty()
+            && let Ok(mut guard) = self.state.lock()
+        {
+            // A row removed while the file was probed must discard its entry (the user
+            // cancelled); a row that still exists keeps waiting for its file.
+            let kept: Vec<_> = kept
+                .into_iter()
+                .filter(|entry| guard.items.iter().any(|item| item.id == entry.id))
+                .collect();
+            if !kept.is_empty() {
+                crate::io::diag::note(&format!(
+                    "post-processing kept for {} download(s) whose file is not available yet",
+                    kept.len()
+                ));
+            }
+            guard.deferred_post_processing = kept;
         }
         if taken {
             self.persist_state();
@@ -940,6 +962,7 @@ impl DownloadEngine {
             segment_progress: Vec::new(),
             expected_sha256,
             sha256_verified: None,
+            sha256_error: None,
         };
 
         Arc::make_mut(&mut guard.items).push_front(item);
@@ -1365,7 +1388,11 @@ impl DownloadEngine {
         if let Some(item) = removed {
             // Active tasks clean up `.part`/`.meta` after dropping `shared_file` to avoid sharing violations.
             if !was_active {
-                let mut stale = vec![item.part_path.clone(), item.meta_path.clone()];
+                let mut stale = vec![
+                    item.part_path.clone(),
+                    item.meta_path.clone(),
+                    DownloadEngine::claim_marker_for(&item.target_path),
+                ];
                 if delete_completed_file && item.status.is_terminal() {
                     stale.push(item.target_path.clone());
                 }
@@ -1667,6 +1694,20 @@ impl DownloadEngine {
     /// still owns the IPC pipe so no older snapshot can land after a successor writes.
     pub fn wait_for_state_writer(&self, timeout: Duration) -> bool {
         self.state_persister.shutdown_bounded(timeout)
+    }
+
+    /// Best-effort sweep of crashed finalization (`*.leanget.claim`) and Remote-ZIP
+    /// (`<name>.tmp.<pid>.<seq>`) leftovers in the download folder (P3-4). Only the
+    /// single-instance primary calls this; the scan runs on the blocking pool.
+    pub fn sweep_stale_download_artifacts(self: &Arc<Self>) {
+        let dir = match self.state.lock() {
+            Ok(guard) => guard.download_dir.clone(),
+            Err(_) => return,
+        };
+        let handle = self.runtime.spawn_blocking(move || {
+            crate::core::task::sweep_stale_download_artifacts(&dir);
+        });
+        drop(handle);
     }
 }
 
@@ -2556,6 +2597,7 @@ mod tests {
             segment_progress: Vec::new(),
             expected_sha256: None,
             sha256_verified: None,
+            sha256_error: None,
         };
         let engine = DownloadEngine::new(
             tokio::runtime::Handle::current(),
@@ -2728,6 +2770,7 @@ mod tests {
                 // None of the target files exist; startup must not probe or block on them.
                 expected_sha256: None,
                 sha256_verified: None,
+                sha256_error: None,
             });
         }
         PersistedState {
@@ -3016,5 +3059,67 @@ mod tests {
             idle_row.downloaded_bytes, 0,
             "a row without an active control must stay untouched"
         );
+    }
+
+    // P3-4: removing a row that still had a crash-left claim marker must not leave it behind.
+    #[tokio::test]
+    async fn cancel_remove_deletes_a_leftover_claim_marker() {
+        let dir = fresh_dir("cancel_claim_marker");
+        let target = dir.join("claimed.bin");
+        let marker = DownloadEngine::claim_marker_for(&target);
+        fs::write(&target, b"").expect("placeholder");
+        fs::write(&marker, b"").expect("marker");
+        let engine = DownloadEngine::new(
+            tokio::runtime::Handle::current(),
+            &test_config(&dir),
+            PersistedState {
+                items: vec![DownloadItem {
+                    id: DownloadId(1),
+                    url: "https://example.com/claimed.bin".to_string(),
+                    filename: "claimed.bin".to_string(),
+                    target_path: target.clone(),
+                    part_path: dir.join("claimed.bin.leanget.part"),
+                    meta_path: dir.join("claimed.bin.leanget.meta"),
+                    status: DownloadStatus::Completed,
+                    total_bytes: Some(0),
+                    downloaded_bytes: 0,
+                    speed_bps: 0,
+                    eta_secs: None,
+                    supports_ranges: false,
+                    etag: None,
+                    last_modified: None,
+                    referrer: None,
+                    user_agent: None,
+                    cookies: None,
+                    had_cookies: false,
+                    url_auth_header: None,
+                    had_url_auth: false,
+                    post_phase: None,
+                    post_started_unix: None,
+                    created_at_unix: 0,
+                    segment_progress: Vec::new(),
+                    expected_sha256: None,
+                    sha256_verified: None,
+                    sha256_error: None,
+                }],
+                ..Default::default()
+            },
+            dir.join("state.toml"),
+        )
+        .expect("engine");
+
+        engine.cancel_remove(DownloadId(1), false);
+        for _ in 0..100 {
+            if !marker.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(!marker.exists(), "the claim marker must be swept with the row");
+        assert!(
+            target.exists(),
+            "delete_completed_file=false must keep the target"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }

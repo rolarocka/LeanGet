@@ -134,10 +134,10 @@ fn persist_snapshot(
     };
     let result = persisted.save_to(path).map_err(|err| err.to_string());
     if let Err(err) = &result {
-        eprintln!(
-            "[leanget] failed to persist download state: {}",
+        crate::io::diag::note(&format!(
+            "failed to persist download state: {}",
             redact_log_text(err)
-        );
+        ));
     }
     result
 }

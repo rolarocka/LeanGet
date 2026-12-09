@@ -381,6 +381,9 @@ fn main() -> ExitCode {
                 "post-processing given up for {given_up} download(s) after repeated interruptions"
             ));
         }
+        // Crashed finalization/Remote-ZIP leftovers look like malware droppings; sweep them
+        // only from the owning instance (a smoke run must not touch the real folder).
+        engine.sweep_stale_download_artifacts();
     }
 
     if let Some(url) = cli.initial_url {

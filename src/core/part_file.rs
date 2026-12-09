@@ -119,14 +119,17 @@ pub(in crate::core) fn save_part_meta(path: &Path, meta: &PartMeta) -> bool {
     let bytes = match serde_json::to_vec(meta) {
         Ok(bytes) => bytes,
         Err(err) => {
-            eprintln!("[leanget] failed to encode resume metadata: {err}");
+            crate::io::diag::note(&format!("failed to encode resume metadata: {err}"));
             return false;
         }
     };
     match atomic_fs::write_atomic(path, &bytes) {
         Ok(()) => true,
         Err(err) => {
-            eprintln!("[leanget] failed to save resume metadata: {err}");
+            crate::io::diag::note(&format!(
+                "failed to save resume metadata for {}: {err}",
+                path.display()
+            ));
             false
         }
     }

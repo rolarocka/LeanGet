@@ -1411,6 +1411,7 @@ mod tests {
             segment_progress: Vec::new(),
             expected_sha256: None,
             sha256_verified: None,
+            sha256_error: None,
         }
     }
 

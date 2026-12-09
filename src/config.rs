@@ -590,18 +590,23 @@ fn seal_referrers(items: &mut [DownloadItem]) {
     }
 }
 
+/// One short retry covers the AV/indexer lock case; the former 10 x 500 ms could hold every
+/// start for five seconds (P3-9).
+const READ_ATTEMPTS: u32 = 2;
+const READ_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(500);
+
 /// Reads a config/state file as UTF-8 text. `None` means "use defaults": either the file does
-/// not exist (first run) or it could not be read. Transient sharing/permission errors are
-/// retried for several seconds before the original is moved aside as a backup, so an antivirus
-/// or indexer holding the file for a moment cannot reset the user's settings.
+/// not exist (first run) or it could not be read. One short retry covers the transient
+/// sharing/permission window while an antivirus or indexer holds the file; the former ten
+/// attempts could delay every start by five seconds (P3-9). Structural errors are preserved
+/// immediately.
 fn read_text_or_preserve(path: &Path) -> Option<String> {
     // A directory can never be a config/state file; preserve it without retry storms.
     if path.is_dir() {
         backup_corrupt_file(path);
         return None;
     }
-    const ATTEMPTS: u32 = 10;
-    for attempt in 1..=ATTEMPTS {
+    for attempt in 1..=READ_ATTEMPTS {
         match fs::read(path) {
             Ok(bytes) => match String::from_utf8(bytes) {
                 Ok(text) => return Some(text),
@@ -613,9 +618,13 @@ fn read_text_or_preserve(path: &Path) -> Option<String> {
             },
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return None,
             Err(err) => {
-                if attempt < ATTEMPTS && is_retryable_read_error(&err) {
+                if attempt < READ_ATTEMPTS && is_retryable_read_error(&err) {
                     // Possibly transient (antivirus / indexer holding the file).
-                    std::thread::sleep(std::time::Duration::from_millis(500));
+                    crate::io::diag::note(&format!(
+                        "{} is temporarily unreadable ({err}); retrying once",
+                        path.display()
+                    ));
+                    std::thread::sleep(READ_RETRY_DELAY);
                     continue;
                 }
                 eprintln!("[leanget] cannot read {}: {err}; preserving it", path.display());
@@ -887,6 +896,16 @@ mod tests {
         assert!(!is_retryable_read_error(&Error::from(ErrorKind::InvalidData)));
     }
 
+    // P3-9: a locked config must not stall startup for five seconds before the UI exists.
+    #[test]
+    fn startup_read_retry_budget_stays_under_one_second() {
+        assert_eq!(READ_ATTEMPTS, 2);
+        assert!(
+            READ_RETRY_DELAY * (READ_ATTEMPTS - 1) <= std::time::Duration::from_secs(1),
+            "the startup read retry must stay short"
+        );
+    }
+
     #[test]
     fn missing_config_is_not_backed_up() {
         let dir = fresh_dir("cfg_missing");
@@ -978,6 +997,7 @@ mod tests {
                 segment_progress: Vec::new(),
                 expected_sha256: None,
                 sha256_verified: None,
+                sha256_error: None,
             }],
             stats: PersistedStats::default(),
             ..Default::default()
@@ -1048,6 +1068,7 @@ mod tests {
                 segment_progress: Vec::new(),
                 expected_sha256: None,
                 sha256_verified: None,
+                sha256_error: None,
             }],
             stats: PersistedStats::default(),
             ..Default::default()

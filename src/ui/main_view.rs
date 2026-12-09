@@ -1484,10 +1484,13 @@ impl MainView {
                 (format!("SHA: {short}…"), theme.accent)
             }
             Some(HashVerifyState::Error) => ("Hash Err".to_string(), theme.danger),
-            None => match item.sha256_verified {
-                Some(true) => ("✓ Verified".to_string(), theme.success),
-                Some(false) => ("✗ Mismatch".to_string(), theme.danger),
-                None => ("SHA256".to_string(), theme.text_primary),
+            None => match (item.sha256_error.as_deref(), item.sha256_verified) {
+                // The check was requested but could not run (deleted/locked file, worker
+                // failure): show the failure instead of the neutral "SHA256" chip (P3-6).
+                (Some(_), _) => ("Hash failed".to_string(), theme.danger),
+                (None, Some(true)) => ("✓ Verified".to_string(), theme.success),
+                (None, Some(false)) => ("✗ Mismatch".to_string(), theme.danger),
+                (None, None) => ("SHA256".to_string(), theme.text_primary),
             },
         };
         let reauth_target = item
@@ -1621,6 +1624,9 @@ impl MainView {
                                         SharedString::from(sha_label),
                                     )
                                     .text_color(sha_color)
+                                    .when_some(item.sha256_error.clone(), |el, error| {
+                                        el.tooltip(text_tooltip(theme, error))
+                                    })
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.verify_sha256(id, hash_path.clone(), cx);
                                     })),
