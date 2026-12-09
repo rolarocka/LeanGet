@@ -887,7 +887,7 @@ doc-tests green, four node suites, whitespace and `git diff --check` clean, rele
   on both transitions, with two regression tests. Live proof: collapsed pill shows the focus ring,
   Enter expands, Tab focuses opacity, Escape hides to tray (`tray mode: waiting`).
 
-## 26. AIO review Wave 1 quick wins (2026-12-09, uncommitted)
+## 26. AIO review Wave 1 quick wins (2026-12-09, commit e8d33cb)
 
 Source: AIO review of `d6341b4`, section 5, Wave 1; base `cd4713b` (Wave 0 already landed).
 
@@ -901,13 +901,14 @@ Source: AIO review of `d6341b4`, section 5, Wave 1; base `cd4713b` (Wave 0 alrea
 | P3-6 hash failure state | `DownloadItem::sha256_error` records a redacted reason when the requested SHA-256 check cannot run; the row shows `Hash failed` (danger) with the reason as a tooltip and the log gets one line. A mismatch stays a verdict (`sha256_verified = Some(false)`), not an error. |
 | P3-9 config retry | One 500 ms retry (was 10 x 500 ms) plus a log line; a regression test pins the budget under one second. The long tail is no longer spent before the UI exists. |
 
-Not changed here: P2-1/P2-2/P3-7/P3-10b (Wave 2), `cargo test`/release smoke/Windows runs (no
-Windows host), and any runtime proof of the sweep against a real Explorer view.
+Not changed here: P2-1/P2-2/P3-7/P3-10b (Wave 2) and any runtime proof of the sweep against a real
+Explorer view. `cargo test`, the release build, the portable smokes and the Windows runtime checks
+were done on the PC on 2026-12-09 (section 28).
 
-## 27. AIO review Wave 2 (2026-12-09, uncommitted)
+## 27. AIO review Wave 2 (2026-12-09, commit 9f0549a)
 
 Source: AIO review of `d6341b4`, section 5, Wave 2; base `e8d33cb` (Waves 0 and 1 already
-landed). All changes are uncommitted for owner review; no commit, tag or release was made.
+landed). The changes landed as commit `9f0549a`; no tag or release was made.
 
 | Item | Change |
 |---|---|
@@ -921,4 +922,39 @@ landed). All changes are uncommitted for owner review; no commit, tag or release
 Checks on this host: `cargo clippy --target x86_64-pc-windows-gnu --all-targets --offline --
 -D warnings`, `cargo test --target x86_64-pc-windows-gnu --no-run --offline`, the five
 `node extension/*.test.js` suites, trailing-whitespace and `git diff --check`. The Rust tests are
-built but cannot execute here; Windows runtime behaviour stays UNVERIFIED.
+built but could not execute there; the Windows runtime checks were done on the PC on
+2026-12-09 (section 28).
+
+## 28. Windows PC gates after AIO Waves 1-2 - 2026-12-09
+
+Host: Windows 11, commit `9f0549a`, clean tree before these notes. No install, registry change,
+tag, release or run against the owner's real `%APPDATA%\LeanGet` profile.
+
+- **Repo gates PASS:** `cargo clippy --all-targets -- -D warnings` exit 0 (0 own warnings; cargo
+  prints one future-incompat note for the dependency `proc-macro-error2 v2.0.1`), `cargo test`
+  399 lib + 4 main + 10 host + 1 `crash_resume` + 9 `remote_zip_ranges` + 0 doc-tests, 0 failed,
+  all five `node extension/*.test.js` suites, `git grep -nI -E '[[:blank:]]+$'` (no matches),
+  `git diff --check` clean, `cargo build --release` exit 0.
+- **Portable smokes PASS:** Full and Tray (`--smoke-exit-ms 1200`, plus `--tray` for the second)
+  both exited 0 from a portable copy in `%TEMP%`; the log showed `full view open`,
+  `tray mode: waiting for a mode change` and `tray mode: quit requested`.
+- **Startup artifact sweep PASS:** in an isolated portable copy (`LOCALAPPDATA`, `APPDATA` and
+  `USERPROFILE` redirected to `%TEMP%\opencode\...`, `portable.flag`, `download_dir` pointed at a
+  throwaway folder), a non-smoke primary removed a two-hour-old `<name>.leanget.claim` and
+  `<name>.tmp.<pid>.<seq>` while fresh versions and a stale non-numeric `*.tmp.*` name survived.
+  The seeded files are not a real finalization crash, so the crash-leftover case stays UNVERIFIED.
+- **IPC/DACL PASS:** the isolated pipe's discovery file and the live pipe both listed only the
+  current user plus inherited SYSTEM/Administrators (`icacls`, `Get-Acl`; `accesschk.exe` is not
+  installed). A direct newline-framed `{"cmd":"ping","v":1}` and a full 4-byte-LE-framed Native
+  Messaging round trip through `leanget-host.exe` both returned
+  `{"ok":true,...,"protocol":1,"app_version":"0.1.7"}`. Auto-launch from a closed app and
+  cross-user refusal were not exercised.
+- **Tray lifecycle PASS (synthetic messages):** close-button equivalent (`WM_CLOSE` on the Full
+  window) left `MainWindowHandle = 0` with `tray mode: waiting for a mode change`; the tray-icon
+  left-click equivalent restored the Full window (`full view open`); the tray Quit equivalent
+  exited 0 with `quit requested` + `exit`. Popup-menu visuals, Mini View from the tray,
+  balloon/tooltip, taskbar progress and the M2 GPU-memory number remain UNVERIFIED.
+- The sweep/IPC runs ended with a forced stop after the observation (no orderly quit needed);
+  the tray walk used the app's own Quit path. Nothing touched the installed copy or the real profile.
+
+Per-checkbox evidence: [WINDOWS-VERIFICATION.md](./WINDOWS-VERIFICATION.md).
