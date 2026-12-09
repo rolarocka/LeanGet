@@ -16,7 +16,7 @@
 //! (`Handle::block_on` panics there) or the UI thread.
 
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::time::Duration;
@@ -399,7 +399,9 @@ pub fn download(
 ) -> Result<(), String> {
     manager
         .download_updates(update, Some(progress))
-        .map_err(|err| format!("Update download failed: {err}"))
+        .map_err(|err| format!("Update download failed: {err}"))?;
+    record_staged_package(update);
+    Ok(())
 }
 
 /// How a downloaded package is handed to the Velopack updater.
@@ -423,46 +425,169 @@ impl ApplyMode {
     }
 }
 
-/// Case-insensitive SHA-256 hex comparison; an empty expected hash never matches (LG-004):
-/// a feed that carries no digest gives the apply step nothing to trust.
+/// Case-insensitive SHA-256 hex comparison; an empty expected hash never matches (LG-004).
 fn package_hash_matches(expected: &str, actual: &str) -> bool {
     !expected.trim().is_empty() && expected.eq_ignore_ascii_case(actual)
 }
 
-/// Re-verifies the pending package on disk against the feed SHA-256 immediately before it
-/// is applied (LG-004). Velopack 1.2.161 already checks the same digest at download time
-/// (`verify_package_checksum`); this second check closes the window in which the staged
-/// package in `%LOCALAPPDATA%\LeanGet.App\packages\` could be swapped between download and
-/// restart/exit-apply. The feed itself is authenticated by the pinned Ed25519 signature
-/// (LG-002, verified in 'get_release_feed'); this re-check covers a staged package swapped
-/// on disk between download and apply. Applying a package that was downloaded by an older
-/// build (before feed signatures) still relies on this digest alone — see `PRIVACY.md` §2.
-fn verify_pending_package(pending: &VelopackAsset) -> Result<(), String> {
-    if !package_hash_matches(&pending.SHA256, &pending.SHA256) {
-        return Err(
-            "update package carries no SHA-256 digest in the feed; refusing to apply"
-                .to_string(),
-        );
+/// Size and SHA-256 that the authenticated update feed announced for one package.
+///
+/// Velopack's `get_update_pending_restart` rebuilds its asset from the package on disk with
+/// `local_path_to_asset`, which hard-codes `SHA256: String::new()` (velopack 1.2.161), so the
+/// pending asset itself carries no digest to compare against at apply time (P1-1). LeanGet
+/// records the signed-feed values here after a successful download and re-checks the staged
+/// package against them immediately before applying.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct StagedPackage {
+    version: String,
+    file_name: String,
+    sha256: String,
+    size: u64,
+}
+
+/// LeanGet-owned record written next to `config.toml` after a successful update download.
+const STAGED_PACKAGE_FILE: &str = "pending_update.toml";
+
+fn staged_package_path() -> PathBuf {
+    crate::config::app_data_dir().join(STAGED_PACKAGE_FILE)
+}
+
+/// The signed-feed digest for `update`, or `None` when the feed carries no SHA-256.
+/// `packaging/verify-release-feed.ps1` requires a non-empty SHA-256 on every published asset.
+fn staged_package_for(update: &PackageUpdate) -> Option<StagedPackage> {
+    let asset = &update.TargetFullRelease;
+    let sha256 = asset.SHA256.trim();
+    if sha256.is_empty() {
+        return None;
     }
+    Some(StagedPackage {
+        version: asset.Version.clone(),
+        file_name: asset.FileName.clone(),
+        sha256: sha256.to_ascii_lowercase(),
+        size: asset.Size,
+    })
+}
+
+/// Persists the authenticated-feed digest after a successful download. A failed write is logged,
+/// not fatal: Velopack already verified the package against the same feed at download time, and
+/// the apply step falls back to that check instead of refusing a downloaded update.
+fn record_staged_package(update: &PackageUpdate) {
+    let Some(staged) = staged_package_for(update) else {
+        crate::io::diag::note(
+            "velopack: update feed carries no SHA-256 for the package; the pre-apply re-check is skipped",
+        );
+        return;
+    };
+    let bytes = match toml::to_string(&staged) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            crate::io::diag::note(&format!(
+                "velopack: could not serialise the staged-package digest: {err}"
+            ));
+            return;
+        }
+    };
+    if let Err(err) = crate::io::atomic_fs::write_atomic(&staged_package_path(), bytes.as_bytes()) {
+        crate::io::diag::note(&format!(
+            "velopack: could not persist the staged-package digest: {err}"
+        ));
+    }
+}
+
+fn read_staged_package() -> Option<StagedPackage> {
+    let raw = std::fs::read_to_string(staged_package_path()).ok()?;
+    toml::from_str(&raw).ok()
+}
+
+/// Picks the digest the staged package must match: the signed-feed digest recorded at download
+/// time, or a non-empty digest on the pending asset (test/legacy seam). `None` means no
+/// authenticated digest is available and must not fail the apply on its own: a required digest
+/// made every installed update abort because the pending asset's `SHA256` is always empty (P1-1).
+fn expected_staged_digest(
+    pending: &VelopackAsset,
+    record: Option<&StagedPackage>,
+) -> Option<StagedPackage> {
+    if let Some(record) = record
+        && record.version == pending.Version
+        && record.file_name == pending.FileName
+        && !record.sha256.trim().is_empty()
+    {
+        return Some(record.clone());
+    }
+    let sha256 = pending.SHA256.trim();
+    if sha256.is_empty() {
+        return None;
+    }
+    Some(StagedPackage {
+        version: pending.Version.clone(),
+        file_name: pending.FileName.clone(),
+        sha256: sha256.to_ascii_lowercase(),
+        size: pending.Size,
+    })
+}
+
+/// Digest rule for the package that is about to be applied. An unreadable package is an error;
+/// with an authenticated digest, a size or SHA-256 mismatch is an error; without one the package
+/// is accepted and the trust decision stays with Velopack's download-time verification
+/// (`verify_package_checksum` in velopack 1.2.161).
+fn verify_staged_package(
+    path: &Path,
+    file_name: &str,
+    expected: Option<&StagedPackage>,
+) -> Result<(), String> {
+    let actual = crate::core::hash::compute_sha256_hex(path).map_err(|err| {
+        format!(
+            "could not read downloaded update package {file_name} for its integrity check: {err}"
+        )
+    })?;
+    let Some(expected) = expected else {
+        return Ok(());
+    };
+    let size = std::fs::metadata(path).map(|meta| meta.len()).map_err(|err| {
+        format!(
+            "could not read downloaded update package {file_name} for its integrity check: {err}"
+        )
+    })?;
+    if expected.size != 0 && expected.size != size {
+        return Err(format!(
+            "downloaded update package {file_name} has {size} bytes, but the signed feed announced {}; refusing to apply",
+            expected.size
+        ));
+    }
+    if !package_hash_matches(&expected.sha256, &actual) {
+        return Err(format!(
+            "downloaded update package {file_name} failed its integrity check (expected {}, got {actual}); refusing to apply",
+            expected.sha256
+        ));
+    }
+    Ok(())
+}
+
+/// Re-verifies the pending package on disk against the SHA-256 the authenticated feed announced
+/// when LeanGet downloaded it (LG-004). Velopack 1.2.161 checks the same digest at download time
+/// (`verify_package_checksum`), but `get_update_pending_restart` rebuilds the asset with an empty
+/// `SHA256`, so that value cannot be the pre-apply source (P1-1). This second check closes the
+/// window in which the staged package in `%LOCALAPPDATA%\LeanGet.App\packages\` could be swapped
+/// between download and restart/exit-apply. A package staged by an older LeanGet build has no
+/// `pending_update.toml`; it relies on Velopack's download-time verification instead of a guard
+/// that could only fail. The feed itself is authenticated by the pinned Ed25519 signature
+/// (LG-002, verified in 'get_release_feed').
+fn verify_pending_package(pending: &VelopackAsset) -> Result<(), String> {
     // Same public locator Velopack's own manager builds from the current exe.
     let locator = velopack::locator::auto_locate_app_manifest(
         velopack::locator::LocationContext::FromCurrentExe,
     )
     .map_err(|err| format!("could not locate the Velopack install: {err}"))?;
     let path = locator.get_packages_dir().join(&pending.FileName);
-    let actual = crate::core::hash::compute_sha256_hex(&path).map_err(|err| {
-        format!(
-            "could not read downloaded update package {} for its integrity check: {err}",
+    let record = read_staged_package();
+    let expected = expected_staged_digest(pending, record.as_ref());
+    if expected.is_none() {
+        crate::io::diag::note(&format!(
+            "velopack: no signed-feed digest recorded for {}; relying on Velopack's download-time verification",
             pending.FileName
-        )
-    })?;
-    if !package_hash_matches(&pending.SHA256, &actual) {
-        return Err(format!(
-            "downloaded update package {} failed its integrity check (expected {}, got {actual}); refusing to apply",
-            pending.FileName, pending.SHA256
         ));
     }
-    Ok(())
+    verify_staged_package(&path, &pending.FileName, expected.as_ref())
 }
 
 fn apply_pending(
@@ -663,5 +788,124 @@ mod tests {
     fn development_builds_are_not_installed() {
         // Test binaries never live in a Velopack install folder.
         assert!(UpdateManager::new(NoneSource {}, None, None).is_err());
+    }
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("leanget_app_update_{tag}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        dir
+    }
+
+    fn staged(version: &str, file_name: &str, sha256: &str, size: u64) -> StagedPackage {
+        StagedPackage {
+            version: version.to_string(),
+            file_name: file_name.to_string(),
+            sha256: sha256.to_string(),
+            size,
+        }
+    }
+
+    #[test]
+    fn pending_asset_rebuilt_by_velopack_has_no_digest() {
+        // `local_path_to_asset` in velopack 1.2.161 always builds the pending asset this way.
+        let pending = asset("0.1.8", "LeanGet.App-0.1.8-full.nupkg");
+        assert_eq!(pending.SHA256, "");
+        assert_eq!(expected_staged_digest(&pending, None), None);
+    }
+
+    #[test]
+    fn staged_digest_prefers_the_recorded_feed_digest() {
+        let pending = asset("0.1.8", "LeanGet.App-0.1.8-full.nupkg");
+        let record = staged("0.1.8", "LeanGet.App-0.1.8-full.nupkg", "AABB", 42);
+        assert_eq!(
+            expected_staged_digest(&pending, Some(&record)),
+            Some(record)
+        );
+    }
+
+    #[test]
+    fn staged_digest_ignores_records_for_other_packages() {
+        let pending = asset("0.1.8", "LeanGet.App-0.1.8-full.nupkg");
+        let wrong_name = staged("0.1.8", "LeanGet.App-0.1.7-full.nupkg", "aabb", 42);
+        let wrong_version = staged("0.1.7", "LeanGet.App-0.1.8-full.nupkg", "aabb", 42);
+        assert_eq!(expected_staged_digest(&pending, Some(&wrong_name)), None);
+        assert_eq!(expected_staged_digest(&pending, Some(&wrong_version)), None);
+    }
+
+    #[test]
+    fn staged_digest_falls_back_to_a_non_empty_asset_digest() {
+        let mut pending = asset("0.1.8", "LeanGet.App-0.1.8-full.nupkg");
+        pending.SHA256 = "AABB".to_string();
+        pending.Size = 42;
+        assert_eq!(
+            expected_staged_digest(&pending, None),
+            Some(staged("0.1.8", "LeanGet.App-0.1.8-full.nupkg", "aabb", 42))
+        );
+    }
+
+    #[test]
+    fn staged_package_record_round_trips_through_toml() {
+        let record = staged("0.1.8", "LeanGet.App-0.1.8-full.nupkg", "aabb", 42);
+        let text = toml::to_string(&record).expect("serialise");
+        assert_eq!(
+            toml::from_str::<StagedPackage>(&text).expect("parse"),
+            record
+        );
+    }
+
+    #[test]
+    fn missing_package_is_reported_even_without_a_digest() {
+        let dir = temp_dir("missing");
+        let path = dir.join("missing.nupkg");
+        let err = verify_staged_package(&path, "missing.nupkg", None).expect_err("missing package");
+        assert!(err.contains("could not read"), "{err}");
+    }
+
+    #[test]
+    fn package_without_a_recorded_digest_is_accepted() {
+        let dir = temp_dir("no_digest");
+        let path = dir.join("pkg.nupkg");
+        std::fs::write(&path, b"package bytes").expect("write package");
+        assert!(verify_staged_package(&path, "pkg.nupkg", None).is_ok());
+    }
+
+    #[test]
+    fn matching_package_matches_a_case_insensitive_feed_digest() {
+        let dir = temp_dir("match");
+        let path = dir.join("pkg.nupkg");
+        std::fs::write(&path, b"package bytes").expect("write package");
+        let digest = crate::core::hash::compute_sha256_hex(&path).expect("hash");
+        let size = std::fs::metadata(&path).expect("metadata").len();
+        let expected = staged("0.1.8", "pkg.nupkg", &digest.to_ascii_uppercase(), size);
+        assert!(verify_staged_package(&path, "pkg.nupkg", Some(&expected)).is_ok());
+    }
+
+    #[test]
+    fn tampered_package_fails_its_integrity_check() {
+        let dir = temp_dir("tamper");
+        let path = dir.join("pkg.nupkg");
+        std::fs::write(&path, b"tampered bytes").expect("write package");
+        let size = std::fs::metadata(&path).expect("metadata").len();
+        let zero_digest = "0".repeat(64);
+        let expected = staged("0.1.8", "pkg.nupkg", &zero_digest, size);
+        let err = verify_staged_package(&path, "pkg.nupkg", Some(&expected)).expect_err("tampered");
+        assert!(err.contains("integrity check"), "{err}");
+    }
+
+    #[test]
+    fn size_mismatch_is_rejected_even_when_the_digest_matches() {
+        let dir = temp_dir("size");
+        let path = dir.join("pkg.nupkg");
+        std::fs::write(&path, b"package bytes").expect("write package");
+        let digest = crate::core::hash::compute_sha256_hex(&path).expect("hash");
+        let size = std::fs::metadata(&path).expect("metadata").len();
+        let expected = staged("0.1.8", "pkg.nupkg", &digest, size + 1);
+        let err = verify_staged_package(&path, "pkg.nupkg", Some(&expected)).expect_err("size");
+        assert!(
+            err.contains("bytes, but the signed feed announced"),
+            "{err}"
+        );
     }
 }
