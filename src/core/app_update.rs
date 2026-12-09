@@ -580,14 +580,26 @@ fn verify_pending_package(pending: &VelopackAsset) -> Result<(), String> {
     .map_err(|err| format!("could not locate the Velopack install: {err}"))?;
     let path = locator.get_packages_dir().join(&pending.FileName);
     let record = read_staged_package();
-    let expected = expected_staged_digest(pending, record.as_ref());
+    verify_staged_package_with_record(pending, &path, record.as_ref())
+}
+
+/// The apply-path rule with the staged path and recorded digest injected, so the
+/// empty-digest / matching / wrong / missing-package cases are testable without a Velopack install
+/// (AIO P3-10). [`verify_pending_package`] is the only production caller and only supplies the
+/// locator path and LeanGet's `pending_update.toml` record.
+fn verify_staged_package_with_record(
+    pending: &VelopackAsset,
+    path: &Path,
+    record: Option<&StagedPackage>,
+) -> Result<(), String> {
+    let expected = expected_staged_digest(pending, record);
     if expected.is_none() {
         crate::io::diag::note(&format!(
             "velopack: no signed-feed digest recorded for {}; relying on Velopack's download-time verification",
             pending.FileName
         ));
     }
-    verify_staged_package(&path, &pending.FileName, expected.as_ref())
+    verify_staged_package(path, &pending.FileName, expected.as_ref())
 }
 
 fn apply_pending(
@@ -906,6 +918,86 @@ mod tests {
         assert!(
             err.contains("bytes, but the signed feed announced"),
             "{err}"
+        );
+    }
+
+    /// AIO P3-10: the apply-path harness around the exact rule production uses. A pending asset
+    /// rebuilt by Velopack carries an empty `SHA256`; with no LeanGet record the package is
+    /// accepted (Velopack verified it at download time), and only an unreadable package fails.
+    #[test]
+    fn apply_path_accepts_a_digestless_pending_asset_without_a_record() {
+        let dir = temp_dir("harness_empty");
+        let path = dir.join("LeanGet.App-0.1.8-full.nupkg");
+        std::fs::write(&path, b"package bytes").expect("write package");
+        let pending = asset("0.1.8", "LeanGet.App-0.1.8-full.nupkg");
+
+        assert_eq!(
+            verify_staged_package_with_record(&pending, &path, None),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn apply_path_reports_a_missing_package_even_for_a_digestless_asset() {
+        let dir = temp_dir("harness_missing");
+        let path = dir.join("missing.nupkg");
+        let pending = asset("0.1.8", "missing.nupkg");
+
+        let err = verify_staged_package_with_record(&pending, &path, None)
+            .expect_err("a missing package must not be applied");
+        assert!(err.contains("could not read"), "{err}");
+    }
+
+    #[test]
+    fn apply_path_accepts_a_package_matching_the_recorded_feed_digest() {
+        let dir = temp_dir("harness_match");
+        let path = dir.join("pkg.nupkg");
+        std::fs::write(&path, b"package bytes").expect("write package");
+        let digest = crate::core::hash::compute_sha256_hex(&path).expect("hash");
+        let size = std::fs::metadata(&path).expect("metadata").len();
+        let pending = asset("0.1.8", "pkg.nupkg");
+        let record = staged("0.1.8", "pkg.nupkg", &digest.to_ascii_uppercase(), size);
+
+        assert_eq!(
+            verify_staged_package_with_record(&pending, &path, Some(&record)),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn apply_path_rejects_a_package_that_no_longer_matches_the_recorded_digest() {
+        let dir = temp_dir("harness_swap");
+        let path = dir.join("pkg.nupkg");
+        std::fs::write(&path, b"package bytes").expect("write package");
+        let size = std::fs::metadata(&path).expect("metadata").len();
+        let pending = asset("0.1.8", "pkg.nupkg");
+        // The signed feed announced a different package than the one now on disk.
+        let record = staged("0.1.8", "pkg.nupkg", &"0".repeat(64), size);
+
+        let err = verify_staged_package_with_record(&pending, &path, Some(&record))
+            .expect_err("a swapped package must be refused");
+        assert!(err.contains("integrity check"), "{err}");
+    }
+
+    #[test]
+    fn apply_path_ignores_a_record_for_another_version_or_an_empty_digest() {
+        let dir = temp_dir("harness_stale_record");
+        let path = dir.join("pkg.nupkg");
+        std::fs::write(&path, b"package bytes").expect("write package");
+        let size = std::fs::metadata(&path).expect("metadata").len();
+        let pending = asset("0.1.8", "pkg.nupkg");
+
+        // A stale record (another version) and an empty digest both fall back to Velopack's
+        // authenticated download-time verification instead of failing every apply (P1-1).
+        let stale = staged("0.1.7", "pkg.nupkg", &"0".repeat(64), size);
+        assert_eq!(
+            verify_staged_package_with_record(&pending, &path, Some(&stale)),
+            Ok(())
+        );
+        let empty = staged("0.1.8", "pkg.nupkg", "", size);
+        assert_eq!(
+            verify_staged_package_with_record(&pending, &path, Some(&empty)),
+            Ok(())
         );
     }
 }

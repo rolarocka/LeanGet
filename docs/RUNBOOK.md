@@ -5,11 +5,11 @@ checked for personal data, what went wrong before, and what is still open. Read 
 [AGENTS.md](../AGENTS.md) (coding rules) and [INDEX.md](../INDEX.md) (file map). Keep this file
 current: when you change a process or learn a trap, update it in the same commit.
 
-_Last updated: 2026-12-09 (AIO review Wave 1 quick wins; section 26).
-Previous: 2026-12-08 live UI walks and the MiniView pill-focus fix; 2026-12-07 refactor waves 1-3 -
-shared debounced persister, canonical `Content-Range` parser, blocking filesystem work off the
-state lock; external review fixes LG-001–LG-015 and a local rebuild with an Ed25519-signed feed
-(sections 24, 22 and 23)._
+_Last updated: 2026-12-09 (AIO review Wave 2 structural work; section 27).
+Previous: 2026-12-09 AIO review Wave 1 quick wins (section 26); 2026-12-08 live UI walks and the
+MiniView pill-focus fix; 2026-12-07 refactor waves 1-3 - shared debounced persister, canonical
+`Content-Range` parser, blocking filesystem work off the state lock; external review fixes
+LG-001–LG-015 and a local rebuild with an Ed25519-signed feed (sections 25, 24, 22 and 23)._
 
 ## 1. Status snapshot
 
@@ -17,12 +17,13 @@ state lock; external review fixes LG-001–LG-015 and a local rebuild with an Ed
 |---|---|
 | Version | `main` is at **0.1.7** (`Cargo.toml`, `Cargo.lock`, extension `manifest.json`, `packaging/leanget.iss`). **GitHub Release `v0.1.7`** exists since 2026-12-06: tag `v0.1.7` -> `a29451e`, built locally (section 23), marked *Latest*; its assets were replaced on 2026-12-07 with a build of the current `main` (Setup SHA-256 `20690bb6…`, portable ZIP `55529fe3…`, all digests verified against `SHA256SUMS.txt`, signed feed incl. `releases.win.json.sig`). 0.1.5 and 0.1.6 never had a release of their own and are contained in 0.1.7. `v0.1.4` (2026-12-02, `45a6bb2`, Setup `959a4117…e11baf`) and `v0.1.0`–`v0.1.3` remain as earlier releases (0.1.0–0.1.2 need the VC++ runtime, see section 10). A local rebuild from current `main` (2026-12-06, incl. zip 9.9.0 + DPAPI referrer sealing) refreshed `Downloads\LeanGet.App-0.1.7-win-Setup.exe` (SHA-256 `f26af871…` of that run, see `SHA256SUMS.txt`); the published v0.1.7 GitHub assets predate it. A further local rebuild on 2026-12-06 (external-review fixes LG-001–LG-015, Ed25519-signed feed, still no delta while the repo is private) refreshed the Downloads installer again (SHA-256 `c2dbb094…`, section 24). Go-live preparation (gated steps, audit ignores, store package) lives in `docs/GO-LIVE.md`, state in `HANDOFF-2026-12-06.md`. |
 | Repository | GitHub `rolarocka/LeanGet`, **private**. The owner decided (2026-11-28) to keep it private until the Actions quota returns and will say when to make it public. Only `main` exists; work lands there directly (section 2). |
-| GitHub Actions | **Working again (2026-12-06).** The `v0.1.7` tag run `47649964205` executed the pipeline and failed only in *Tracked-file whitespace*, because the runner appends `exit $LASTEXITCODE` to every pwsh step and `git grep` exits 1 on a clean scan; fixed in `0266bff`. The billing block from November no longer applies. A tag push now starts a real build whose upload step replaces same-named release assets (section 23). |
+| GitHub Actions | **Working again (2026-12-06).** The `v0.1.7` tag run `47649964205` executed the pipeline and failed only in *Tracked-file whitespace*, because the runner appends `exit $LASTEXITCODE` to every pwsh step and `git grep` exits 1 on a clean scan; fixed in `0266bff`. The billing block from November no longer applies. A tag push now starts a real build; since 2026-12-09 the job refuses to publish when the tag already has release assets (asset immutability, AIO P2-2), and `SHA256SUMS.txt` records the source commit (section 27). |
 | Release assets | `LeanGet.App-win-Setup.exe`, `LeanGet.App-<version>-full.nupkg` (plus `-delta.nupkg` when the previous Velopack release could be downloaded), `releases.win.json`, `assets.win.json`, `RELEASES`, `LeanGet-v<version>-win64-portable.zip`, `SHA256SUMS.txt`, built by `packaging/release-local.ps1`. The standalone exe is no longer published (decided 2026-12-01). |
 | In-app update | Installed copies: Velopack via `github.com/rolarocka/LeanGet/releases/latest/download/releases.win.json` (`src/core/app_update.rs`); portable/dev: `api.github.com/.../releases/latest`. Both fail (404) until the repository is public. Not a bug. **Every release must carry the Velopack feed files**, or installed copies stop seeing updates. |
 | Code signing | **Decided 2026-12-01: no signing.** The README explains the SmartScreen dialog and the `SHA256SUMS.txt` check. A later Microsoft Store listing would be signed by the Store. **Revisit due 2026-12-06 (LG-004 outcome):** Velopack verifies the feed size/SHA-256 at download and LeanGet re-checks the staged package against that signed-feed digest recorded in `%APPDATA%\LeanGet\pending_update.toml` before apply (a package staged without the record falls back to the download-time check) — sound against transport/local tampering, but a compromised feed+release still passes (single trust anchor in `PRIVACY.md` section 2), so the signing decision is triggered for revisit (Azure Trusted Signing / OV certificate / SignPath). Blocked on an owner-provided certificate; no code change until one exists. |
 | Wave 3 decisions (2026-12-06) | **Repository public:** owner decision, not yet — the owner estimates ~1 week from 2026-12-06 before the repository (and its releases) go public; until then the live feed/store links stay 404-by-design and nothing in code changes either way. **Store IDs:** stay `None` until both listings are live (`STORE-LISTING.md` section 3 go-live steps, incl. manifest-key custody). **DPAPI:** referrer sealing implemented 2026-12-06 (`src/io/dpapi.rs`, migration-safe, drop-on-unseal-failure); download URLs incl. signed query tokens remain plaintext per `PRIVACY.md` section 5 (accepted risk since S-01). |
 | Refactor waves 1-3 (2026-12-07) | Shared `DebouncedWriter` for config + state persistence (facade API unchanged, `shutdown_bounded` asymmetry kept), one canonical `Content-Range` parser in `src/core/http.rs` with lax fallbacks for legacy callers, and blocking filesystem probes/deletes moved off the state lock and GPUI handlers (`spawn_blocking`, fire-and-forget). Windows gates verified on 2026-12-07 and both live UI walks on 2026-12-08 (Finalizing-cancel click, MiniView tab walk and pill keyboard). The pill walk exposed a stale focus handle and was fixed in `src/ui/mini_view.rs`. Section 25 and `HANDOFF-2026-12-07.md`. |
+| AIO Wave 2 (2026-12-09) | Ranged resume-metadata snapshots now wait on the blocking pool instead of a Tokio worker (P2-1); ingestion, duplicate lookup and the clipboard chip share one URL canonicalization and a clipboard digest binds to one URL only (P3-7); the apply-path digest rule has an injectable test harness (P3-10); published assets are immutable and CI records the source commit in `SHA256SUMS.txt` (P2-2, code prep only - the next tag/release is an owner decision). Windows-only verification is listed in [WINDOWS-VERIFICATION.md](./WINDOWS-VERIFICATION.md) and is **UNVERIFIED**. Section 27. |
 | Website | `site/` is on `main`. GitHub showed no deployment or check for `df10d84` (2026-12-02), so the Cloudflare Pages project is probably not connected yet (unverified). Its links point at the private repository. |
 
 ## 2. Rules for agents working on this repo
@@ -104,6 +105,7 @@ node extension\batch.test.js
 node extension\sender.test.js
 node extension\protocol.test.js
 node extension\eligibility.test.js
+node extension\timeout.test.js
 cargo audit                                    # RustSec advisories; CI job audit-dependencies (local: cargo install cargo-audit first)
 git grep -nI -E '[[:blank:]]+$'              # must return no matches
 cargo build --release
@@ -114,7 +116,8 @@ Copy-Item target\release\leanget.exe $smoke -Force; Set-Content "$smoke\portable
 (Start-Process "$smoke\leanget.exe" -ArgumentList '--smoke-exit-ms','1200','--tray' -Wait -PassThru).ExitCode   # 0, tray smoke; log must contain "tray mode: waiting" (LG-009)
 ```
 
-The tray smoke proves the headless lifecycle (start, wait, clean quit). The "Zero-VRAM" byte claim itself stays **unmeasured** until the M2 harness (dedicated GPU memory ~5 s after close, reopen latency) is run — wording therefore says only that no window/DX device is retained.
+The tray smoke proves the headless lifecycle (start, wait, clean quit). The "Zero-VRAM" byte claim itself stays **unmeasured** until the M2 harness (dedicated GPU memory ~5 s after close, reopen latency) is run — wording therefore says only that no window/DX device is retained. Update, tray and IPC/DACL behaviour that only a real Windows host can prove is itemised in
+[WINDOWS-VERIFICATION.md](./WINDOWS-VERIFICATION.md); anything not run there stays UNVERIFIED.
 
 `cargo fmt --check` is part of the release workflow but is currently advisory until the pending
 repo-wide formatting cleanup lands; do not mix that mechanical cleanup into functional fixes.
@@ -180,9 +183,14 @@ or running `cargo clean`, is safe; the next build compiles everything again.
    elevation), that the portable ZIP has both exes, and that the standalone exe has no browser
    extension or `leanget-host.exe`. Keep `releases.win.json`, `assets.win.json`, `RELEASES` and the
    `.nupkg` assets: the in-app update flow and `vpk upload github` read them.
-5. **Replacing a published release** (for example after a fix before anyone used it):
-   `gh release delete v0.1.0 --yes`, `git push origin :refs/tags/v0.1.0`, `git tag -d v0.1.0`,
-   re-tag the new commit, push the tag, `gh release create ...` again. Owner approval required.
+5. **Never replace a published release.** Published assets are immutable (AIO P2-2): ship a fix
+   as a new patch version from the new commit instead of deleting/re-tagging a release whose
+   binaries users may already have verified. The CI workflow refuses a tag whose release already
+   has assets. If an unpublished release draft must be discarded, delete only the draft/release
+   and its tag with the owner's explicit OK; never re-upload different bytes under the same tag
+   or filename. If a publish run fails after the release object exists but before every asset
+   uploaded, recovery is to delete that release **and** its tag with the owner's OK and re-tag the
+   same commit once — the gate then sees a release without assets.
 
 What the user sees on GitHub: no setting is needed. The newest published, non-draft,
 non-prerelease release gets the "Latest" label in the repository sidebar. Keep the tag equal to the
@@ -538,8 +546,12 @@ Intentionally open:
 
 - **R-02 (Stats card 1 behind):** existing documented behavior; the R4 Windows test depends on it;
   no change in this run.
-- **R-03 (blocking `fs` calls on the 2-worker runtime):** structural refactor that cannot be
-  sufficiently verified without a Windows runtime; remains open.
+- **R-03 (blocking `fs` calls on the 2-worker runtime):** the ranged resume-metadata snapshot
+  was the last concrete runtime instance and now runs on the blocking pool (AIO P2-1, section
+  27); `flush_segment_buf`, resume-meta load/save, finalization and Remote-ZIP writes already ran
+  there. `Engine::add_download` still probes the destination folder for name collisions on the
+  calling thread (GPUI, the IPC pipe worker or the CLI thread, never a Tokio worker); that probe
+  can stall on a network volume and stays an accepted trade-off measurable only on Windows.
 - **S-03 (extraction TOCTOU):** already `accepted-risk` (requires local same-user access); the
   `create_new` refactor is a separate change; remains open.
 - **A-01..A-04:** product/architecture decisions with no implementation in this run.
@@ -891,3 +903,22 @@ Source: AIO review of `d6341b4`, section 5, Wave 1; base `cd4713b` (Wave 0 alrea
 
 Not changed here: P2-1/P2-2/P3-7/P3-10b (Wave 2), `cargo test`/release smoke/Windows runs (no
 Windows host), and any runtime proof of the sweep against a real Explorer view.
+
+## 27. AIO review Wave 2 (2026-12-09, uncommitted)
+
+Source: AIO review of `d6341b4`, section 5, Wave 2; base `e8d33cb` (Waves 0 and 1 already
+landed). All changes are uncommitted for owner review; no commit, tag or release was made.
+
+| Item | Change |
+|---|---|
+| P2-1 snapshot off the runtime | `part_file::sync_meta_from_work_async` runs the segment-counter snapshot through `spawn_blocking`, and `run_ranged_segments` uses it for the 5 s tick and the final snapshot. `sync_meta_from_work` also clones the segment list under the table lock and releases it before waiting on any `bounds` lock, so a slow write cannot block `claim_or_steal_segment` through the table mutex. The helper still snapshots before `sync_part_file` and before the meta write, so a saved `.meta` never claims bytes the disk may not hold. A regression test holds both segment `bounds` locks from a plain thread and proves a 2-worker runtime keeps servicing another task (old inline code stalled both workers). |
+| P2-1 remaining R-03 audit | Blocking filesystem work on the 2-worker runtime is now only in `spawn_blocking` closures (resume-meta load/save/remove, directory create, positional writes, finalization, post-processing, Remote-ZIP writes/sweep). `Engine::add_download` still probes the destination folder on its caller (GPUI, IPC pipe worker or CLI thread) and is still an accepted trade-off on slow network volumes; it is not on a Tokio worker. |
+| P2-2 asset immutability + provenance (CI prep) | `release.yml` refuses to publish when the pushed tag already has release assets, and fails when the checked-out commit is not the tag commit. `SHA256SUMS.txt` now starts with `# LeanGet <tag>`, `# source-commit: <sha>` and `# workflow-run: <id>` lines (GNU `sha256sum -c` ignores them) and is rebuilt over every asset plus `RELEASE-NOTES.md`; a digest gate re-hashes and compares each file. **No tag or release was created in this session** - the next version/tag remains an owner decision. |
+| P3-7 one URL canonicalization | `sanitize_stored_url` (now `pub(crate)`) strips userinfo and the `#fragment`; the `url` crate lower-cases scheme/host, drops a default port and turns an empty path into `/`. Ingestion (`add_download`, `replace_url_and_cookies`), duplicate lookup (`find_existing_completed`, comparing both sides), the clipboard chip filter and the state-load scrub all use this form. `canonical_url` is the raw-string entry point for the UI. A clipboard digest is bound to a single pasted URL only (`expected_hash_for_urls`), so a multi-URL paste no longer shows false hash mismatches. |
+| P3-10 apply-path harness | `verify_staged_package_with_record(pending, path, record)` is the production digest rule with the staged path and LeanGet record injected; `verify_pending_package` only supplies the Velopack locator path and `pending_update.toml`. Tests cover digestless pending asset (accepted), missing package (error), matching record (accepted), swapped package (refused), and stale/empty record (falls back to Velopack's download-time verification). The final `wait_exit_then_apply_updates` call still needs a Windows Sandbox run. |
+| Windows-only checklist | New [WINDOWS-VERIFICATION.md](./WINDOWS-VERIFICATION.md): install -> check -> download -> restart-to-apply, apply-on-exit, tray lifecycle, IPC pipe DACL/SID walk and the artifact sweep. Everything in it is **UNVERIFIED** on this Linux/aarch64 host. |
+
+Checks on this host: `cargo clippy --target x86_64-pc-windows-gnu --all-targets --offline --
+-D warnings`, `cargo test --target x86_64-pc-windows-gnu --no-run --offline`, the five
+`node extension/*.test.js` suites, trailing-whitespace and `git diff --check`. The Rust tests are
+built but cannot execute here; Windows runtime behaviour stays UNVERIFIED.

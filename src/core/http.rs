@@ -384,20 +384,36 @@ pub(in crate::core) fn strip_url_userinfo(parsed: &mut Url) -> Option<String> {
     Some(format!("Basic {}", base64_encode(credentials.as_bytes())))
 }
 
-/// Splits a stored URL into its persistable form (no userinfo) plus the memory-only
-/// Authorization header value. Unparseable input is returned unchanged with no header.
-pub(in crate::core) fn sanitize_stored_url(raw: &str) -> (String, Option<String>) {
+/// Splits a stored URL into its persistable, comparable form plus the memory-only
+/// Authorization header value. The form drops userinfo (LG-019) and the `#fragment` that is
+/// never sent on the wire; the `url` crate already lower-cases scheme/host, removes a default
+/// port and turns an empty path into `/`. Ingestion, duplicate lookup and the clipboard chip all
+/// compare through this one canonicalization (AIO P3-7). Unparseable input is returned unchanged
+/// with no header.
+pub(crate) fn sanitize_stored_url(raw: &str) -> (String, Option<String>) {
     match Url::parse(raw) {
         Ok(mut parsed) => {
             let auth = strip_url_userinfo(&mut parsed);
+            parsed.set_fragment(None);
             (parsed.to_string(), auth)
         }
         Err(_) => (raw.to_string(), None),
     }
 }
 
+/// Canonical comparable form of a download URL, or `None` when it does not parse. Shares the
+/// exact normalization of [`sanitize_stored_url`], so a UI-side lookup cannot disagree with the
+/// stored URL about fragments, default ports or an empty path.
+pub(crate) fn canonical_url(raw: &str) -> Option<String> {
+    let mut parsed = Url::parse(raw.trim()).ok()?;
+    let _ = strip_url_userinfo(&mut parsed);
+    parsed.set_fragment(None);
+    Some(parsed.to_string())
+}
+
 /// Persistable form of a referrer URL: userinfo removed (its credentials must never be
-/// replayed as this download's own), everything else unchanged.
+/// replayed as this download's own) and the fragment dropped, which a referrer header never
+/// carries anyway.
 pub(in crate::core) fn strip_url_userinfo_str(raw: &str) -> String {
     sanitize_stored_url(raw).0
 }
@@ -920,6 +936,27 @@ mod tests {
             strip_url_userinfo_str("https://user:pass@example.com/page"),
             "https://example.com/page"
         );
+    }
+
+    #[test]
+    fn stored_url_canonicalization_strips_fragment_userinfo_and_defaults() {
+        // AIO P3-7: one canonical form for ingestion, duplicate lookup and the clipboard chip.
+        assert_eq!(
+            sanitize_stored_url("https://Example.COM:443/a.zip#download").0,
+            "https://example.com/a.zip"
+        );
+        assert_eq!(
+            sanitize_stored_url("https://example.com#download").0,
+            "https://example.com/"
+        );
+        assert_eq!(
+            canonical_url("https://user:pw@Example.com:443#download").as_deref(),
+            Some("https://example.com/")
+        );
+        assert_eq!(canonical_url("  https://example.com/a.zip  ").as_deref(), Some("https://example.com/a.zip"));
+        assert_eq!(canonical_url("not a url"), None);
+        // Legacy/unparseable stored values keep their old passthrough form.
+        assert_eq!(sanitize_stored_url("not a url").0, "not a url");
     }
 
     #[test]

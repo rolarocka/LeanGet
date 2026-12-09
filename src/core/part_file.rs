@@ -26,11 +26,17 @@ pub(in crate::core) fn write_all_at(file: &File, mut buf: &[u8], mut offset: u64
 }
 
 pub(in crate::core) fn sync_meta_from_work(table: &Mutex<WorkTable>, meta: &mut PartMeta) {
-    let Ok(wt) = table.lock() else {
-        return;
+    // Clone the segment list under the table lock and release it before waiting on any segment's
+    // `bounds` lock: a positional write can hold that lock for seconds on a slow volume, and the
+    // table lock must not block `claim_or_steal_segment` on an async worker in the meantime.
+    let work_segments = {
+        let Ok(wt) = table.lock() else {
+            return;
+        };
+        wt.segments.clone()
     };
-    let mut segments = Vec::with_capacity(wt.segments.len());
-    for (idx, seg) in wt.segments.iter().enumerate() {
+    let mut segments = Vec::with_capacity(work_segments.len());
+    for (idx, seg) in work_segments.iter().enumerate() {
         if let Ok(b) = seg.bounds.lock() {
             segments.push(SegmentState {
                 index: idx as u8,
@@ -42,6 +48,35 @@ pub(in crate::core) fn sync_meta_from_work(table: &Mutex<WorkTable>, meta: &mut 
     }
     if !segments.is_empty() {
         meta.segments = segments;
+    }
+}
+
+/// Snapshots the live segment counters onto the blocking pool (AIO P2-1).
+///
+/// [`sync_meta_from_work`] waits for each segment's `bounds` mutex, which
+/// [`flush_segment_buf`](crate::core::ranged::flush_segment_buf) holds across a positional write
+/// on a potentially slow/network volume for seconds. Running that wait on one of the two Tokio
+/// worker threads would stall body processing of the other download and the 5 s snapshot ticker,
+/// so the wait belongs to the blocking pool. The returned meta keeps the previous counters when
+/// the snapshot task cannot run; a later tick retries.
+pub(in crate::core) async fn sync_meta_from_work_async(
+    table: Arc<Mutex<WorkTable>>,
+    mut meta: PartMeta,
+) -> PartMeta {
+    let fallback = meta.clone();
+    match tokio::task::spawn_blocking(move || {
+        sync_meta_from_work(&table, &mut meta);
+        meta
+    })
+    .await
+    {
+        Ok(snapshot) => snapshot,
+        Err(err) => {
+            crate::io::diag::note(&format!(
+                "resume-metadata snapshot task failed; keeping the previous counters: {err}"
+            ));
+            fallback
+        }
     }
 }
 
@@ -146,6 +181,7 @@ pub(in crate::core) fn unix_now() -> u64 {
 mod tests {
     use super::*;
     use crate::core::model::SegmentState;
+    use crate::core::ranged::{ActiveSegment, SegmentBounds, WorkTable};
 
     fn sample_meta() -> PartMeta {
         PartMeta {
@@ -214,5 +250,121 @@ mod tests {
         assert_eq!(&written[..4], &[0, 0, 0, 0], "bytes before the offset stay zero");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn active_segment(start: u64, pos: u64, end: u64) -> Arc<ActiveSegment> {
+        Arc::new(ActiveSegment {
+            bounds: Mutex::new(SegmentBounds { start, pos, end }),
+            downloaded: Arc::new(std::sync::atomic::AtomicU64::new(
+                pos.saturating_sub(start),
+            )),
+            len: Arc::new(std::sync::atomic::AtomicU64::new(
+                end.saturating_sub(start).saturating_add(1),
+            )),
+        })
+    }
+
+    #[tokio::test]
+    async fn meta_snapshot_copies_the_live_segment_counters() {
+        let table = Arc::new(Mutex::new(WorkTable {
+            segments: vec![active_segment(0, 128, 255), active_segment(256, 300, 511)],
+            next_unclaimed: 0,
+        }));
+
+        let updated = sync_meta_from_work_async(table, sample_meta()).await;
+        assert_eq!(
+            updated.segments,
+            vec![
+                SegmentState {
+                    index: 0,
+                    start: 0,
+                    end: 255,
+                    downloaded: 128,
+                },
+                SegmentState {
+                    index: 1,
+                    start: 256,
+                    end: 511,
+                    downloaded: 44,
+                },
+            ]
+        );
+    }
+
+    /// AIO P2-1: a slow positional write holds the segment `bounds` lock. With both worker
+    /// threads busy, an inline snapshot would stall the whole 2-worker runtime; the snapshot
+    /// must wait on the blocking pool instead. The probe task is the canary: it only runs when
+    /// a runtime worker is still free while both locks are held.
+    #[test]
+    fn meta_snapshot_waits_on_the_blocking_pool_not_on_the_runtime() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_time()
+            .build()
+            .expect("2-worker runtime");
+
+        runtime.block_on(async {
+            let table_a = Arc::new(Mutex::new(WorkTable {
+                segments: vec![active_segment(0, 64, 255)],
+                next_unclaimed: 0,
+            }));
+            let table_b = Arc::new(Mutex::new(WorkTable {
+                segments: vec![active_segment(0, 32, 255)],
+                next_unclaimed: 0,
+            }));
+
+            // A stand-in for `flush_segment_buf`: both writers hold their bounds lock until the
+            // test releases them, as a slow/network-volume write would.
+            let (locked_tx, locked_rx) = std::sync::mpsc::channel::<()>();
+            let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+            let writer_table_a = Arc::clone(&table_a);
+            let writer_table_b = Arc::clone(&table_b);
+            let writer = std::thread::spawn(move || {
+                let segment_a = Arc::clone(&writer_table_a.lock().expect("table a").segments[0]);
+                let segment_b = Arc::clone(&writer_table_b.lock().expect("table b").segments[0]);
+                let _guard_a = segment_a.bounds.lock().expect("bounds a");
+                let _guard_b = segment_b.bounds.lock().expect("bounds b");
+                let _ = locked_tx.send(());
+                let _ = release_rx.recv_timeout(Duration::from_secs(10));
+            });
+            locked_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("the writer must hold both segment locks before the snapshot starts");
+
+            let probe_ran = Arc::new(AtomicBool::new(false));
+            let probe_flag = Arc::clone(&probe_ran);
+            let probe = tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                probe_flag.store(true, Ordering::SeqCst);
+            });
+
+            let snapshots = async {
+                tokio::join!(
+                    sync_meta_from_work_async(Arc::clone(&table_a), sample_meta()),
+                    sync_meta_from_work_async(Arc::clone(&table_b), sample_meta())
+                )
+            };
+            tokio::pin!(snapshots);
+            tokio::select! {
+                _ = &mut snapshots => {
+                    panic!("the snapshot must wait for the held segment locks, not finish early");
+                }
+                _ = tokio::time::sleep(Duration::from_secs(1)) => {
+                    assert!(
+                        probe_ran.load(Ordering::SeqCst),
+                        "the 2-worker runtime must keep servicing other tasks while both writers hold their locks"
+                    );
+                }
+            }
+
+            release_tx.send(()).expect("release the writers");
+            let (meta_a, _meta_b) = snapshots.await;
+            assert_eq!(meta_a.segments[0].downloaded, 64);
+            probe.await.expect("probe task");
+            writer.join().expect("writer thread");
+        });
     }
 }

@@ -55,6 +55,29 @@ jobs:
             throw "Tag $env:GITHUB_REF_NAME does not match Cargo.toml version $version"
           }
 
+      # AIO P2-2: published release assets are immutable. A re-run/retag of an already published
+      # version is refused here instead of silently replacing binaries that users and
+      # SHA256SUMS.txt already reference. A fix must ship as a new patch version.
+      - name: Refuse to replace an already published release
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $repo = $env:GITHUB_REPOSITORY
+          $existing = gh api "repos/$repo/releases/tags/$tag" 2>$null
+          if ($LASTEXITCODE -eq 0 -and $existing) {
+            $release = $existing | ConvertFrom-Json
+            $assetCount = @($release.assets | Where-Object { $_ }).Count
+            if ($assetCount -gt 0) {
+              throw "Release $tag already has $assetCount published asset(s). Published assets are immutable (AIO P2-2): ship the change as a new patch version instead of rebuilding or replacing them."
+            }
+            Write-Host "Release $tag exists without assets; publishing its first and only assets."
+          } else {
+            Write-Host "No published release for $tag yet."
+          }
+
       - name: Formatting (advisory until repo-wide cleanup)
         continue-on-error: true
         shell: pwsh
@@ -190,6 +213,74 @@ jobs:
             "$($_.Hash.ToLowerInvariant())  $(Split-Path $_.Path -Leaf)"
           } | Set-Content -Path "release-assets\SHA256SUMS.txt" -Encoding utf8
 
+      # AIO P2-2: bind the published digests to the source commit and fail if the manifest and
+      # the built files ever disagree. `sha256sum -c` skips the leading `#` provenance lines.
+      - name: Record source commit and verify the digest manifest
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $commit = (git rev-parse HEAD).Trim()
+          if ($LASTEXITCODE -ne 0 -or $commit -notmatch '^[0-9a-f]{40}$') {
+            throw "could not resolve the checked-out source commit"
+          }
+          # A tag-triggered run is checked out at the commit the pushed tag points to.
+          # GITHUB_SHA is that commit for lightweight tags and may be the tag object for
+          # annotated tags, so peel it to a commit before comparing.
+          if ($env:GITHUB_SHA) {
+            $shaCommit = (git rev-parse "$($env:GITHUB_SHA)^{commit}" 2>$null)
+            if ($LASTEXITCODE -ne 0 -or $shaCommit.Trim() -ne $commit) {
+              throw "checked-out commit $commit does not match the pushed tag's commit $($env:GITHUB_SHA); refusing to label the artifacts with the wrong source commit"
+            }
+          }
+
+          @(
+            "Built from commit ``$commit`` (tag ``$tag``) by GitHub Actions run $env:GITHUB_RUN_ID.",
+            "",
+            "The installers are not code-signed. Verify the downloaded files against ``SHA256SUMS.txt``;",
+            "published assets are immutable, so a changed digest means a new release, never a replaced file."
+          ) | Set-Content -Path "release-assets\RELEASE-NOTES.md" -Encoding utf8
+
+          $manifest = "release-assets\SHA256SUMS.txt"
+          Remove-Item $manifest -ErrorAction SilentlyContinue
+          $lines = @(
+            "# LeanGet $tag",
+            "# source-commit: $commit",
+            "# workflow-run: $env:GITHUB_RUN_ID"
+          )
+          Get-ChildItem "release-assets" -File |
+            Where-Object { $_.Name -ne "SHA256SUMS.txt" } |
+            Sort-Object Name |
+            ForEach-Object {
+              $hash = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+              $lines += "$hash  $($_.Name)"
+            }
+          Set-Content -Path $manifest -Value $lines -Encoding utf8
+
+          # Digest gate: every asset except the manifest itself is listed exactly once and matches.
+          $listed = @{}
+          foreach ($line in Get-Content $manifest) {
+            if ($line -match '^([0-9a-f]{64})  (.+)$') {
+              $listed[$Matches[2]] = $Matches[1]
+            }
+          }
+          $problems = [System.Collections.Generic.List[string]]::new()
+          Get-ChildItem "release-assets" -File | Where-Object { $_.Name -ne "SHA256SUMS.txt" } | ForEach-Object {
+            $name = $_.Name
+            if (-not $listed.ContainsKey($name)) {
+              $problems.Add("$name is not listed in SHA256SUMS.txt")
+              return
+            }
+            $actual = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($actual -ne $listed[$name]) {
+              $problems.Add("$name hashes to $actual but SHA256SUMS.txt says $($listed[$name])")
+            }
+          }
+          if ($problems.Count -gt 0) {
+            throw "digest manifest problems:`n$($problems -join "`n")"
+          }
+          Write-Host "SHA256SUMS.txt lists $($listed.Count) asset(s) for $tag at $commit."
+
       # LG-034: a workflow_dispatch run builds and verifies everything but publishes
       # nothing (the Publish step below is tag-gated). Say so loudly in the log and the
       # job summary instead of looking like a successful release verification.
@@ -207,5 +298,6 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
+          body_path: release-assets/RELEASE-NOTES.md
           files: |
             release-assets/*

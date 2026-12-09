@@ -12,6 +12,7 @@ use crate::config::{AfterCompletionAction, CloseBehavior, MainWindowSize};
 use crate::core::engine::remote_zip_headers;
 use crate::core::filename::sanitize_windows_filename;
 use crate::core::hash::{compute_sha256_hex, extract_sha256_from_text};
+use crate::core::http::canonical_url;
 use crate::core::model::{
     AddDownloadRequest, DownloadId, DownloadItem, DownloadStatus, EngineSnapshot,
 };
@@ -92,6 +93,36 @@ fn usable_clipboard_hash(clipboard_text: Option<&str>, last_copied: Option<&str>
     } else {
         Some(found)
     }
+}
+
+/// A clipboard digest is bound to a single pasted URL only. In a multi-URL paste there is no way
+/// to tell which file it belongs to, and attaching it to every URL produced false "hash mismatch"
+/// rows for all but one (AIO P3-7).
+fn expected_hash_for_urls(
+    url_count: usize,
+    clipboard_text: Option<&str>,
+    last_copied: Option<&str>,
+) -> Option<String> {
+    if url_count != 1 {
+        return None;
+    }
+    usable_clipboard_hash(clipboard_text, last_copied)
+}
+
+/// Whether the clipboard chip's URL is already listed, compared on the shared canonical form so a
+/// fragment or default port does not make the same resource look new (AIO P3-7). The raw string
+/// comparison comes first: rows ingested after this change already store the canonical form, so
+/// the common case stays allocation-free on the render path; only legacy rows are re-canonicalized.
+fn clipboard_url_is_listed<'a>(
+    url: &str,
+    known_urls: impl Iterator<Item = &'a str>,
+) -> bool {
+    let Some(candidate) = canonical_url(url) else {
+        return false;
+    };
+    known_urls.into_iter().any(|known| {
+        known == candidate || canonical_url(known).as_deref() == Some(candidate.as_str())
+    })
 }
 
 /// Parses the custom speed box (MB/s, `,` or `.` decimal). `0` means unlimited; tiny positive
@@ -986,7 +1017,8 @@ impl MainView {
             return AddOutcome::Done { failed: Vec::new() };
         }
         self.duplicate_prompt = None;
-        let expected_sha = usable_clipboard_hash(
+        let expected_sha = expected_hash_for_urls(
+            urls.len(),
             self.last_clipboard_text.as_deref(),
             self.last_copied_hash.as_deref(),
         );
@@ -2051,7 +2083,10 @@ impl Render for MainView {
         // Detection result is cached by the poller; render only applies the cheap filters.
         let clipboard_suggestion = self.clipboard_candidate.clone().filter(|(url, _)| {
             !self.dismissed_clipboard.contains(url)
-                && !self.snapshot.items.iter().any(|i| i.url == *url)
+                && !clipboard_url_is_listed(
+                    url,
+                    self.snapshot.items.iter().map(|item| item.url.as_str()),
+                )
         });
 
         let max_speed = self
@@ -3539,6 +3574,39 @@ mod tests {
         assert_eq!(usable_clipboard_hash(Some(HASH_A), Some(HASH_A)), None);
         assert_eq!(usable_clipboard_hash(None, None), None);
         assert_eq!(usable_clipboard_hash(Some("no hash here"), None), None);
+    }
+
+    #[test]
+    fn a_clipboard_hash_is_bound_to_a_single_url_only() {
+        // AIO P3-7: a multi-URL paste has no unambiguous file for the digest.
+        assert_eq!(
+            expected_hash_for_urls(1, Some(HASH_A), None),
+            Some(HASH_A.to_string())
+        );
+        assert_eq!(expected_hash_for_urls(2, Some(HASH_A), None), None);
+        assert_eq!(expected_hash_for_urls(0, Some(HASH_A), None), None);
+        assert_eq!(expected_hash_for_urls(1, None, None), None);
+    }
+
+    #[test]
+    fn the_clipboard_chip_matches_rows_on_the_canonical_url() {
+        let known = [
+            "https://example.com/file.zip",
+            "https://example.com:443/other.zip#old",
+        ];
+        assert!(clipboard_url_is_listed(
+            "https://EXAMPLE.com:443/file.zip#new",
+            known.iter().copied()
+        ));
+        assert!(clipboard_url_is_listed(
+            "https://example.com/other.zip",
+            known.iter().copied()
+        ));
+        assert!(!clipboard_url_is_listed(
+            "https://example.com/third.zip",
+            known.iter().copied()
+        ));
+        assert!(!clipboard_url_is_listed("not a url", known.iter().copied()));
     }
 
     #[test]

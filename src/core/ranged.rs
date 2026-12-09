@@ -907,7 +907,10 @@ impl DownloadEngine {
                 _ = meta_interval.tick() => {
                     // WHY: snapshot the counters first, then make those bytes durable, and only
                     // then persist the meta: it must never claim bytes the disk may not hold.
-                    sync_meta_from_work(&work_table, meta);
+                    // WHY (AIO P2-1): the snapshot waits on segment locks that a slow positional
+                    // write can hold for seconds; it runs on the blocking pool so the two Tokio
+                    // workers keep servicing body reads.
+                    *meta = sync_meta_from_work_async(Arc::clone(&work_table), meta.clone()).await;
                     if sync_part_file(&shared_file).await {
                         let _ = save_part_meta_async(item.meta_path.clone(), meta.clone()).await;
                     }
@@ -944,7 +947,7 @@ impl DownloadEngine {
             }
         }
 
-        sync_meta_from_work(&work_table, meta);
+        *meta = sync_meta_from_work_async(Arc::clone(&work_table), meta.clone()).await;
         let part_synced = sync_part_file(&shared_file).await;
 
         if let Some(resp) = restart_resp {

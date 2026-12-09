@@ -17,9 +17,9 @@ use crate::core::filename::{
 };
 use crate::core::hash::extract_sha256_from_text;
 use crate::core::http::{
-    ProbeResult, build_http_client, build_redirectless_http_client, header_value_is_valid,
-    referer_for_request, same_origin, sanitize_stored_url, strip_url_userinfo,
-    strip_url_userinfo_str,
+    ProbeResult, build_http_client, build_redirectless_http_client, canonical_url,
+    header_value_is_valid, referer_for_request, same_origin, sanitize_stored_url,
+    strip_url_userinfo, strip_url_userinfo_str,
 };
 use crate::core::model::{
     AddDownloadRequest, DownloadId, DownloadItem, DownloadStatus, EngineSnapshot,
@@ -776,8 +776,9 @@ impl DownloadEngine {
 
     /// Returns a completed item matching `url` whose destination file still exists on disk.
     pub fn find_existing_completed(&self, url: &str) -> Option<DownloadItem> {
-        let parsed = Url::parse(url.trim()).ok()?;
-        let normalized = sanitize_stored_url(parsed.as_str()).0;
+        // AIO P3-7: compare the shared canonical form so a fragment, default port or legacy
+        // non-canonical stored URL does not make the same resource look new.
+        let normalized = canonical_url(url)?;
         // WHY: `is_file()` is disk I/O; collect the matches under the lock and probe the
         // filesystem only after the guard is dropped (this runs on the UI thread).
         let candidates: Vec<DownloadItem> = {
@@ -789,7 +790,8 @@ impl DownloadEngine {
                     matches!(
                         item.status,
                         DownloadStatus::Finalizing | DownloadStatus::Completed
-                    ) && item.url == normalized
+                    ) && (item.url == normalized
+                        || canonical_url(&item.url).as_deref() == Some(normalized.as_str()))
                 })
                 .cloned()
                 .collect()
@@ -884,6 +886,9 @@ impl DownloadEngine {
         // the persisted URL never carries them.
         let url_auth_header = strip_url_userinfo(&mut parsed);
         let had_url_auth = url_auth_header.is_some();
+        // AIO P3-7: the fragment is never sent on the wire; dropping it at ingestion keeps the
+        // stored URL identical to the form `find_existing_completed` compares against.
+        parsed.set_fragment(None);
 
         let initial_name = resolve_filename(None, parsed.as_str(), req.filename.as_deref());
         let poisoned =
@@ -1130,6 +1135,8 @@ impl DownloadEngine {
         }
         // LG-019: the new URL's userinfo becomes the memory-only Authorization header.
         let next_auth_header = strip_url_userinfo(&mut parsed);
+        // AIO P3-7: keep the stored form fragment-free, like ingestion.
+        parsed.set_fragment(None);
         let next_url = parsed.to_string();
         let next_origin = parsed.origin();
 
@@ -2885,6 +2892,37 @@ mod tests {
         assert!(done.target_path.to_string_lossy().contains("LocalHost"));
         assert!(engine.find_existing_completed(&url).is_some());
         assert!(engine.snapshot().stats.total_completed_count >= 1);
+
+        server.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn duplicate_guard_uses_the_canonical_url_without_fragments() {
+        // AIO P3-7: ingestion stores the canonical URL and the duplicate lookup compares the
+        // same form, so a `#fragment` no longer hides an existing completed download.
+        let dir = fresh_dir("canonical_duplicate");
+        let (url, _log, server) = spawn_script_server(ranged_handler(payload(2048), "")).await;
+        let engine = engine_for(&dir, |_| {});
+        let mut rx = engine.subscribe();
+
+        let id = add_url(&engine, &format!("{url}#section-2"));
+        let done = wait_within(&mut rx, id, is_final, 10)
+            .await
+            .expect("final");
+        assert!(matches!(done.status, DownloadStatus::Completed), "{:?}", done.status);
+        assert_eq!(
+            done.url, url,
+            "the stored URL must drop the fragment that is never sent on the wire"
+        );
+        assert!(
+            engine.find_existing_completed(&url).is_some(),
+            "a fragment-less lookup must find the completed row"
+        );
+        assert!(
+            engine.find_existing_completed(&format!("{url}#another")).is_some(),
+            "a new fragment must not make the same resource look new"
+        );
 
         server.abort();
         let _ = fs::remove_dir_all(&dir);
