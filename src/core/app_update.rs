@@ -155,45 +155,66 @@ impl UpdateSource for ReqwestSource {
     ) -> Result<VelopackAssetFeed, velopack::Error> {
         let url = feed_url(channel)?;
         let signature_url = format!("{url}.sig");
-        let request = self
-            .client
-            .get(&url)
-            .header(USER_AGENT, Self::user_agent())
-            .timeout(FEED_TIMEOUT);
+        let request = self.client.get(&url).header(USER_AGENT, Self::user_agent());
         let signature_request = self
             .client
             .get(&signature_url)
-            .header(USER_AGENT, Self::user_agent())
-            .timeout(FEED_TIMEOUT);
+            .header(USER_AGENT, Self::user_agent());
+        let client = self.client.clone();
         let body = self.runtime.block_on(async move {
-            let resp = request.send().await.map_err(network_error)?;
-            if !resp.status().is_success() {
-                return Err(http_status_error("update feed", resp.status()));
-            }
-            let bytes = crate::core::update::read_body_capped(
-                resp,
-                crate::core::update::MAX_FEED_JSON_BYTES,
-                "update feed",
-            )
+            // Redirectless client + origin-guarded manual redirects: an
+            // https -> http downgrade or non-http scheme on the feed chain
+            // is rejected instead of being followed silently (LG-008).
+            // One timeout covers send + body: a prompt-headers-then-stall
+            // body must not hang the update thread unbounded (review P2-1).
+            let bytes = tokio::time::timeout(FEED_TIMEOUT, async {
+                let resp = crate::core::http::send_with_origin_guarded_redirects(
+                    &client,
+                    request,
+                )
+                .await
+                .map_err(redirect_network_error)?;
+                if !resp.status().is_success() {
+                    return Err(http_status_error("update feed", resp.status()));
+                }
+                crate::core::update::read_body_capped(
+                    resp,
+                    crate::core::update::MAX_FEED_JSON_BYTES,
+                    "update feed",
+                )
+                .await
+                .map_err(velopack::Error::Other)
+            })
             .await
-            .map_err(velopack::Error::Other)?;
+            .map_err(|_| velopack::Error::Other("update feed request timed out".into()))??;
             // LG-002: the feed is trusted only with a valid offline Ed25519 signature
             // over its exact bytes. A compromised GitHub release that rewrites both the
             // feed and the package SHA-256 still cannot forge this signature.
-            let sig_resp = signature_request.send().await.map_err(network_error)?;
-            if !sig_resp.status().is_success() {
-                return Err(http_status_error(
+            let sig_bytes = tokio::time::timeout(FEED_TIMEOUT, async {
+                let sig_resp = crate::core::http::send_with_origin_guarded_redirects(
+                    &client,
+                    signature_request,
+                )
+                .await
+                .map_err(redirect_network_error)?;
+                if !sig_resp.status().is_success() {
+                    return Err(http_status_error(
+                        "update feed signature",
+                        sig_resp.status(),
+                    ));
+                }
+                crate::core::update::read_body_capped(
+                    sig_resp,
+                    4096,
                     "update feed signature",
-                    sig_resp.status(),
-                ));
-            }
-            let sig_bytes = crate::core::update::read_body_capped(
-                sig_resp,
-                4096,
-                "update feed signature",
-            )
+                )
+                .await
+                .map_err(velopack::Error::Other)
+            })
             .await
-            .map_err(velopack::Error::Other)?;
+            .map_err(|_| {
+                velopack::Error::Other("update feed signature request timed out".into())
+            })??;
             let sig_text = String::from_utf8(sig_bytes).map_err(|err| {
                 velopack::Error::Other(format!("update feed signature is not UTF-8: {err}"))
             })?;
@@ -213,13 +234,16 @@ impl UpdateSource for ReqwestSource {
         progress_sender: Option<Sender<i16>>,
     ) -> Result<(), velopack::Error> {
         let url = asset_url(asset)?;
-        let request = self
-            .client
-            .get(url)
-            .header(USER_AGENT, Self::user_agent())
-            .timeout(PACKAGE_TIMEOUT);
+        let request = self.client.get(url).header(USER_AGENT, Self::user_agent());
+        let client = self.client.clone();
         self.runtime.block_on(async move {
-            let resp = request.send().await.map_err(network_error)?;
+            let resp = tokio::time::timeout(
+                FEED_TIMEOUT,
+                crate::core::http::send_with_origin_guarded_redirects(&client, request),
+            )
+            .await
+            .map_err(|_| velopack::Error::Other("update download request timed out".into()))?
+            .map_err(redirect_network_error)?;
             if !resp.status().is_success() {
                 return Err(http_status_error("update download", resp.status()));
             }
@@ -271,7 +295,11 @@ impl UpdateSource for ReqwestSource {
                     )))
                 }
             };
-            let write_result: Result<(), velopack::Error> = async {
+            // Whole-body budget: a stalled CDN leg can never hang the
+            // download (or quit's bounded wait for it) indefinitely.
+            let write_result: Result<(), velopack::Error> = match tokio::time::timeout(
+                PACKAGE_TIMEOUT,
+                async {
                 let mut done: u64 = 0;
                 let mut last_percent: i16 = -1;
                 let mut body = resp.bytes_stream();
@@ -295,18 +323,46 @@ impl UpdateSource for ReqwestSource {
                     }
                 }
                 file.flush()?;
+                file.sync_data()?;
                 Ok(())
-            }
-            .await;
+                },
+            )
+            .await
+            {
+                Ok(result) => result,
+                Err(_elapsed) => Err(velopack::Error::Other(format!(
+                    "update download timed out after {} seconds",
+                    PACKAGE_TIMEOUT.as_secs()
+                ))),
+            };
             if write_result.is_err() {
                 drop(file);
                 let _ = std::fs::remove_file(&tmp_file);
             } else {
                 drop(file);
-                std::fs::rename(&tmp_file, local_file)?;
+                // Defender-retry rename like every other publish; a failed
+                // rename removes the temp best-effort instead of leaving a
+                // complete-looking package behind (LG-008).
+                if let Err(err) = crate::io::atomic_fs::rename_with_retry(&tmp_file, local_file) {
+                    let _ = std::fs::remove_file(&tmp_file);
+                    return Err(velopack::Error::Other(format!(
+                        "could not publish update package: {}",
+                        redact_log_text(&err.to_string())
+                    )));
+                }
             }
             write_result
         })
+    }
+}
+
+fn redirect_network_error(err: crate::core::http::RedirectError) -> velopack::Error {
+    match err {
+        crate::core::http::RedirectError::Http(http_err) => network_error(http_err),
+        other => velopack::Error::Other(format!(
+            "network error: {}",
+            redact_log_text(&other.to_string())
+        )),
     }
 }
 

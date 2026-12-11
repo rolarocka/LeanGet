@@ -1,4 +1,5 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
 use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -149,7 +150,13 @@ fn valid_pipe_name(name: &str) -> bool {
 /// prefix, forward slashes folded to backslashes, case folded.
 fn normalize_image_path(path: &str) -> String {
     let trimmed = path.trim();
-    let without_prefix = trimmed.strip_prefix(r"\\?\").unwrap_or(trimmed);
+    // Extended-length prefixes: `\\?\UNC\server\share` denotes the plain
+    // UNC path `\\server\share`; a plain `\\?\` prefix is simply dropped.
+    let without_prefix = if trimmed.get(..8).is_some_and(|p| p.eq_ignore_ascii_case(r"\\?\UNC\")) {
+        format!(r"\\{}", &trimmed[8..])
+    } else {
+        trimmed.strip_prefix(r"\\?\").unwrap_or(trimmed).to_string()
+    };
     without_prefix.replace('/', "\\").to_ascii_lowercase()
 }
 
@@ -364,6 +371,24 @@ fn verify_pipe_server(pipe: &std::fs::File) -> Result<(), String> {
     Ok(())
 }
 
+/// Mirror of `src/io/ipc.rs::validate_response_line`: the framing newline
+/// is not payload, so exactly `MAX_RESPONSE_BYTES` of payload plus `\n` is
+/// valid while one more payload byte (or a missing newline at the cap) is
+/// not (LG-012).
+fn validate_pipe_response(line: &str) -> Result<String, String> {
+    let Some(payload) = line.strip_suffix('\n') else {
+        return Err("response from LeanGet exceeds the size cap".to_string());
+    };
+    if payload.len() as u64 > MAX_RESPONSE_BYTES {
+        return Err("response from LeanGet exceeds the size cap".to_string());
+    }
+    let trimmed = payload.trim();
+    if trimmed.is_empty() {
+        return Err("empty response from LeanGet".to_string());
+    }
+    Ok(trimmed.to_string())
+}
+
 fn forward_to_pipe(
     pipe_name: &str,
     payload: &[u8],
@@ -384,19 +409,15 @@ fn forward_to_pipe(
         pipe.flush()
             .map_err(|e| format!("pipe flush failed: {e}"))?;
 
-        let mut reader = BufReader::new(pipe.take(MAX_RESPONSE_BYTES));
+        // Read one byte past the payload cap so a response of exactly
+        // MAX_RESPONSE_BYTES plus its framing newline fits whole; anything
+        // longer is then rejected by `validate_pipe_response` (LG-012).
+        let mut reader = BufReader::new(pipe.take(MAX_RESPONSE_BYTES + 1));
         let mut line = String::new();
         reader
             .read_line(&mut line)
             .map_err(|e| format!("pipe read failed: {e}"))?;
-        if !line.ends_with('\n') && line.len() as u64 >= MAX_RESPONSE_BYTES {
-            return Err("response from LeanGet exceeds the size cap".to_string());
-        }
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            return Err("empty response from LeanGet".to_string());
-        }
-        Ok(trimmed.to_string())
+        validate_pipe_response(&line)
     })
     .map_err(ForwardError::Fatal)
 }
@@ -504,6 +525,25 @@ mod tests {
     }
 
     #[test]
+    fn response_line_boundary_exactly_at_cap_is_valid() {
+        let cap = MAX_RESPONSE_BYTES as usize;
+        let at_cap = format!("{}\n", "a".repeat(cap));
+        let validated = validate_pipe_response(&at_cap).expect("exactly cap payload + newline");
+        assert_eq!(validated.len(), cap);
+        let over_cap = format!("{}\n", "a".repeat(cap + 1));
+        assert!(
+            validate_pipe_response(&over_cap).is_err(),
+            "cap + 1 payload bytes must be rejected"
+        );
+        let no_newline_at_cap = "a".repeat(cap + 1);
+        assert!(
+            validate_pipe_response(&no_newline_at_cap).is_err(),
+            "a capped read without its framing newline must be rejected"
+        );
+        assert!(validate_pipe_response("\n").is_err(), "empty payload rejected");
+    }
+
+    #[test]
     fn worst_case_host_budget_stays_below_the_extension_timeout() {
         let budget = Duration::from_secs(WORST_CASE_BUDGET_SECS);
         assert!(
@@ -531,6 +571,10 @@ mod tests {
             r"C:\LeanGet\leanget.exe",
             Path::new(r"c:/leanget/leanget.exe")
         ));
+        assert!(pipe_image_matches_expected(
+            r"\\?\UNC\Server\Share\LeanGet\leanget.exe",
+            Path::new(r"\\Server\Share\LeanGet\leanget.exe")
+        ), "extended-length UNC prefix must normalize to the plain UNC path");
         assert!(
             !pipe_image_matches_expected(r"C:\Temp\leanget.exe", Path::new(r"C:\LeanGet\leanget.exe")),
             "same basename in another directory must not pass"

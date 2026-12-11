@@ -85,7 +85,7 @@ An always-on-top floating bar that snaps to screen edges, shrinks to a tiny pill
 - **Native touches**: taskbar progress and flash, a sleep inhibitor while downloading, Explorer reveal, and an automatic Do-Not-Disturb guard that stays quiet during fullscreen games and presentations.
 - **After-completion hooks**: open the folder, sleep, or shut down, with a 15 second cancelable countdown.
 - **Clipboard sniffer, duplicate guard, retry failed, re-auth for expired browser sessions**, and a right-click menu on every row.
-- **Keyboard**: Tab/Enter/Space navigation with visible focus rings in the main, mini and settings views (scroll to bring more rows into view). The ZIP picker and notification banners are keyboard-operable; the row context menu is mouse-driven for now. Icon-only buttons explain themselves in a tooltip.
+- **Keyboard**: Tab/Enter/Space navigation with visible focus rings in the main, mini and settings views (scroll to bring more rows into view). The ZIP picker and notification banners are keyboard-operable, and the row context menu is keyboard-operable too (Tab/arrow keys move through the items, Enter/Space activates, Escape closes). Icon-only buttons explain themselves in a tooltip.
 
 ### Browser integration
 A small Manifest V3 extension for Chrome, Brave and Edge hands downloads to LeanGet through Native Messaging.
@@ -134,7 +134,7 @@ flowchart LR
 ```
 
 - The engine is headless and knows nothing about the UI. It publishes immutable snapshots, and the views render them.
-- All `unsafe` Win32 and COM code is contained in `src/io/`, each call with a `// SAFETY:` comment.
+- All `unsafe` Win32 and COM code is contained in `src/io/`, each call with a `// SAFETY:` comment. The only exception is the standalone native-messaging host (`src/bin/leanget_host.rs`), whose narrowly scoped Win32 calls carry the same per-block `// SAFETY:` comments.
 - Config, state and meta files are always written atomically (temp file, then replace).
 
 For a complete file and intent map, see [INDEX.md](INDEX.md). Contributors and coding agents should start with [AGENTS.md](AGENTS.md).

@@ -535,8 +535,10 @@ impl Render for MiniView {
         };
 
         let mut detail_overflow = 0usize;
-        let detail_items: Vec<DownloadItem> = if detail_mode {
-            let refs: Vec<&DownloadItem> = self
+        // Rows stay `Arc`-shared here too (LG-005): rendering borrows the
+        // shared allocation instead of deep-cloning up to 64 rows per frame.
+        let detail_items: Vec<Arc<DownloadItem>> = if detail_mode {
+            let refs: Vec<Arc<DownloadItem>> = self
                 .snapshot
                 .items
                 .iter()
@@ -550,10 +552,10 @@ impl Render for MiniView {
                             | DownloadStatus::Paused
                     )
                 })
+                .cloned()
                 .collect();
             detail_overflow = refs.len().saturating_sub(64);
-            let mut list: Vec<DownloadItem> =
-                refs.into_iter().take(64).cloned().collect();
+            let mut list: Vec<Arc<DownloadItem>> = refs.into_iter().take(64).collect();
             if list.is_empty() {
                 list = self.snapshot.items.iter().take(5).cloned().collect();
             }
@@ -1442,7 +1444,12 @@ mod tests {
         EngineSnapshot {
             active_count,
             all_paused,
-            items: Arc::new(items.into()),
+            items: Arc::new(
+                items
+                    .into_iter()
+                    .map(Arc::new)
+                    .collect::<std::collections::VecDeque<_>>(),
+            ),
             ..EngineSnapshot::default()
         }
     }

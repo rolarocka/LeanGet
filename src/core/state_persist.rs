@@ -128,7 +128,9 @@ fn persist_snapshot(
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         PersistedState {
-            items: guard.items.iter().cloned().collect(),
+            // Persisted format stays owned rows; this deep clone runs on the
+            // debounced persist path only, never on the 20 Hz ticker (LG-005).
+            items: guard.items.iter().map(|i| (**i).clone()).collect(),
             stats: guard.stats,
             post_processing: pending_post_processing(&guard),
         }

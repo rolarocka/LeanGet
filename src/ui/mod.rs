@@ -1048,7 +1048,12 @@ mod tests {
                 .sum(),
             active_count: active,
             ids_revision,
-            items: Arc::new(items.into()),
+            items: Arc::new(
+                items
+                    .into_iter()
+                    .map(Arc::new)
+                    .collect::<std::collections::VecDeque<_>>(),
+            ),
             ..EngineSnapshot::default()
         }
     }

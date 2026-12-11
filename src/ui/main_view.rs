@@ -3291,7 +3291,7 @@ impl Render for MainView {
                                         ))
                                     })
                                     .when(looks_like_zip_url(&item_url), |m| {
-                                        let zip_item = item.clone();
+                                        let zip_item = (*item).clone();
                                         m.child(context_menu_item(
                                             theme,
                                             "ctx-inspect-zip",
@@ -3633,10 +3633,10 @@ impl Render for MainView {
 }
 
 /// Focus handle for a context-menu item, built when the menu opened.
-fn ctx_handle<'a>(menu: &'a RowContextMenu, id: &'static str) -> &'a FocusHandle {
-    menu.handles
-        .get(id)
-        .expect("all context menu item handles are built at open")
+/// Returns `None` if the item was not built for this menu state; rendering
+/// then skips focus tracking for that item instead of panicking (LG-004).
+fn ctx_handle<'a>(menu: &'a RowContextMenu, id: &'static str) -> Option<&'a FocusHandle> {
+    menu.handles.get(id)
 }
 
 fn ctx_focused(menu: &RowContextMenu, id: &'static str, window: &Window) -> bool {
@@ -3652,7 +3652,7 @@ fn context_menu_item(
     id: impl Into<gpui::ElementId>,
     label: impl Into<SharedString>,
     text_color: gpui::Hsla,
-    handle: &FocusHandle,
+    handle: Option<&FocusHandle>,
     focused: bool,
     cx: &Context<MainView>,
     on_activate: impl Fn(&mut MainView, &mut Window, &mut Context<MainView>) + 'static,
@@ -3671,8 +3671,7 @@ fn context_menu_item(
         .text_xs()
         .text_color(text_color)
         .cursor_pointer()
-        .track_focus(handle)
-        .tab_stop(true)
+        .when_some(handle, |el, h| el.track_focus(h).tab_stop(true))
         .when(focused, |el| el.border_color(theme.text_primary))
         .hover(move |s| s.bg(theme.surface_hover))
         .on_click(cx.listener(move |this, _, window, cx| {

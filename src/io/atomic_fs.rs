@@ -168,13 +168,69 @@ pub fn read_capped(path: &Path, cap: usize) -> Option<Vec<u8>> {
     Some(buf)
 }
 
-/// Opens `path` for writing without ever following a reparse point
-/// (symlink/junction), and verifies the opened handle itself: the
-/// decision is made on the handle, not on a path check that a racing
-/// planter could swap between check and open (the `.part` TOCTOU).
-/// `FILE_FLAG_OPEN_REPARSE_POINT` makes the open bind the link itself;
-/// a reparse handle is then refused outright. Callers keep their cheap
-/// `symlink_metadata` pre-check as defense in depth.
+/// Microsoft cloud-filter reparse tags (`IO_REPARSE_TAG_CLOUD*`,
+/// `0x9000_001A`..=`0x9000_F01A`): the varying provider digit sits in bits
+/// 12-15, so masking those bits classifies every documented cloud tag.
+/// Only these tags may take the identity-verified re-open path in
+/// `open_no_reparse`; every other non-link tag stays refused (fail closed).
+fn is_cloud_reparse_tag(tag: u32) -> bool {
+    tag & 0xFFFF_0FFF == 0x9000_001A
+}
+
+/// Reparse tag of an open handle, via `GetFileInformationByHandleEx`.
+/// The caller passes a valid open file HANDLE owned for the call duration.
+fn reparse_tag_of(handle: windows::Win32::Foundation::HANDLE) -> std::io::Result<u32> {
+    use windows::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_TAG_INFO, FileAttributeTagInfo, GetFileInformationByHandleEx,
+    };
+    let mut info = FILE_ATTRIBUTE_TAG_INFO::default();
+    // SAFETY: `handle` is a valid open file handle; `info` is a correctly
+    // sized out-parameter for `FileAttributeTagInfo`.
+    unsafe {
+        GetFileInformationByHandleEx(
+            handle,
+            FileAttributeTagInfo,
+            &mut info as *mut _ as *mut std::ffi::c_void,
+            std::mem::size_of_val(&info) as u32,
+        )
+    }
+    .map_err(std::io::Error::from)?;
+    Ok(info.ReparseTag)
+}
+
+/// `(volume serial, file index high, file index low)` of an open handle:
+/// the identity used to prove a re-opened handle is the same file object.
+fn file_id_of(
+    handle: windows::Win32::Foundation::HANDLE,
+) -> std::io::Result<(u32, u32, u32)> {
+    use windows::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+    };
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: `handle` is a valid open file handle; `info` is a valid
+    // out-parameter for `GetFileInformationByHandle`.
+    unsafe { GetFileInformationByHandle(handle, &mut info) }.map_err(std::io::Error::from)?;
+    Ok((
+        info.dwVolumeSerialNumber,
+        info.nFileIndexHigh,
+        info.nFileIndexLow,
+    ))
+}
+
+/// Opens `path` for writing without ever following a symlink/junction,
+/// and verifies the opened handle itself: the decision is made on the
+/// handle, not on a path check that a racing planter could swap between
+/// check and open (the `.part` TOCTOU).
+/// `FILE_FLAG_OPEN_REPARSE_POINT` makes the open bind the reparse point
+/// itself. Symlink (`IO_REPARSE_TAG_SYMLINK`) and mount-point
+/// (`IO_REPARSE_TAG_MOUNT_POINT`) handles are refused outright. Other
+/// reparse tags (e.g. OneDrive cloud placeholders, whose `.part` files
+/// would otherwise become unresumable once dehydrated) are re-opened
+/// without the flag ONLY when the new handle proves to be the same file
+/// object (volume serial + file index) and does not itself resolve to a
+/// symlink/mount-point tag — the identity check is what keeps the
+/// re-open from reopening the symlink-swap window (LG-010 part 2).
+/// Callers keep their cheap `symlink_metadata` pre-check as defense in depth.
 pub(crate) fn open_no_reparse(
     path: &Path,
     read: bool,
@@ -186,14 +242,27 @@ pub(crate) fn open_no_reparse(
 
     const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+    const IO_REPARSE_TAG_SYMLINK: u32 = 0xA000_000C;
+    const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
+    let refuse_link = || {
+        std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "part path is a symbolic link; refusing to follow it",
+        )
+    };
+    let build_opts = |open_reparse: bool| {
+        let mut opts = OpenOptions::new();
+        opts.write(true).create(true).truncate(truncate);
+        if read {
+            opts.read(true);
+        }
+        if open_reparse {
+            opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        }
+        opts
+    };
 
-    let mut opts = OpenOptions::new();
-    opts.write(true).create(true).truncate(truncate);
-    if read {
-        opts.read(true);
-    }
-    opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-    let file = opts.open(path)?;
+    let file = build_opts(true).open(path)?;
     let mut info = BY_HANDLE_FILE_INFORMATION::default();
     // SAFETY: `file` is a valid open handle owned by this scope for the
     // call; `info` is a valid out-parameter.
@@ -204,13 +273,43 @@ pub(crate) fn open_no_reparse(
         )
     }
     .map_err(std::io::Error::from)?;
-    if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+    if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT == 0 {
+        return Ok(file);
+    }
+    let tag = reparse_tag_of(windows::Win32::Foundation::HANDLE(
+        file.as_raw_handle(),
+    ))?;
+    if tag == IO_REPARSE_TAG_SYMLINK || tag == IO_REPARSE_TAG_MOUNT_POINT {
+        return Err(refuse_link());
+    }
+    if !is_cloud_reparse_tag(tag) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::AlreadyExists,
-            "part path is a symbolic link; refusing to follow it",
+            "part path is an unsupported reparse point; refusing to follow it",
         ));
     }
-    Ok(file)
+    // Cloud placeholder tag (e.g. a dehydrated OneDrive `.part`): drop the
+    // reparse-bound handle and re-open plainly, then prove the new handle
+    // is the same file object before trusting it.
+    let first_id = (
+        info.dwVolumeSerialNumber,
+        info.nFileIndexHigh,
+        info.nFileIndexLow,
+    );
+    drop(file);
+    let reopened = build_opts(false).open(path)?;
+    let reopened_handle = windows::Win32::Foundation::HANDLE(reopened.as_raw_handle());
+    if file_id_of(reopened_handle)? != first_id {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "part path changed identity while opening; refusing to follow it",
+        ));
+    }
+    let reopened_tag = reparse_tag_of(reopened_handle)?;
+    if reopened_tag == IO_REPARSE_TAG_SYMLINK || reopened_tag == IO_REPARSE_TAG_MOUNT_POINT {
+        return Err(refuse_link());
+    }
+    Ok(reopened)
 }
 
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), FsError> {
@@ -274,7 +373,7 @@ where
             path: tmp_path.clone(),
             source,
         })?;
-        before_rename(&tmp_path)
+        Ok(())
     })();
 
     if let Err(err) = write_result {
@@ -282,6 +381,14 @@ where
         return Err(err);
     }
 
+    // Close the handle explicitly before the hook and the rename: on
+    // Windows neither the Mark-of-the-Web writer nor the rename must race
+    // our own still-open temp-file handle (LG-012).
+    drop(file);
+    if let Err(err) = before_rename(&tmp_path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
     if let Err(err) = rename_with_retry(&tmp_path, path) {
         let _ = fs::remove_file(&tmp_path);
         return Err(err);
@@ -303,8 +410,10 @@ pub fn is_executable_extension(path: &Path) -> bool {
             matches!(
                 e.as_str(),
                 "exe" | "msi" | "msix" | "appx" | "jar" | "inf" | "cpl" | "msc" | "bat" | "cmd"
-                    | "ps1" | "scr" | "com" | "pif" | "reg" | "hta" | "js" | "vbs" | "jse" | "wsf"
-                    | "wsh" | "lnk" | "dll" | "sys" | "ocx" | "drv"
+                    | "ps1" | "psm1" | "psd1" | "scr" | "com" | "pif" | "reg" | "hta" | "js" | "vbs"
+                    | "vbe" | "jse" | "wsf" | "wsh" | "lnk" | "dll" | "sys" | "ocx" | "drv"
+                    | "iso" | "img" | "vhd" | "vhdx" | "chm" | "url" | "docm" | "xlsm" | "pptm"
+                    | "appref-ms" | "diagcab"
             )
         })
 }
@@ -375,6 +484,51 @@ fn strip_zone_control_chars(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn executable_extension_list_covers_legacy_and_motw_sensitive_types() {
+        for ext in [
+            // Legacy list.
+            "exe", "msi", "msix", "appx", "jar", "inf", "cpl", "msc", "bat", "cmd", "ps1",
+            "scr", "com", "pif", "reg", "hta", "js", "vbs", "jse", "wsf", "wsh", "lnk", "dll",
+            "sys", "ocx", "drv",
+            // LG-009 additions: disk images / containers, help + shortcuts,
+            // macro-enabled Office formats, extra script formats.
+            "iso", "img", "vhd", "vhdx", "chm", "url", "docm", "xlsm", "pptm", "vbe", "psm1",
+            "psd1", "appref-ms", "diagcab",
+        ] {
+            assert!(
+                is_executable_extension(Path::new(&format!("file.{ext}"))),
+                ".{ext} must fail closed without Mark-of-the-Web"
+            );
+            assert!(
+                is_executable_extension(Path::new(&format!("FILE.{}", ext.to_ascii_uppercase()))),
+                ".{ext} matching must be case-insensitive"
+            );
+        }
+        for benign in ["file.txt", "image.png", "doc.pdf", "archive.zip", "noext"] {
+            assert!(
+                !is_executable_extension(Path::new(benign)),
+                "{benign} must not fail closed"
+            );
+        }
+    }
+
+    #[test]
+    fn cloud_reparse_tag_classifier_accepts_only_microsoft_cloud_tags() {
+        for tag in [0x9000_001A, 0x9000_101A, 0x9000_801A, 0x9000_F01A] {
+            assert!(is_cloud_reparse_tag(tag), "{tag:#010x} must classify as cloud");
+        }
+        for tag in [
+            0xA000_000C, // symlink
+            0xA000_0003, // mount point
+            0x0000_0000,
+            0x9000_001B,
+            0x1234_5678,
+        ] {
+            assert!(!is_cloud_reparse_tag(tag), "{tag:#010x} must not classify as cloud");
+        }
+    }
 
     #[test]
     fn write_atomic_creates_and_overwrites_file() {

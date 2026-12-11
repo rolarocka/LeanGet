@@ -1160,18 +1160,7 @@ fn write_entry_from_stream(
         {
             std::thread::sleep(std::time::Duration::from_millis(100));
             if let Err(err) = zone.apply(&tmp) {
-                let executable = target
-                    .extension()
-                    .map(|e| e.to_string_lossy().to_ascii_lowercase())
-                    .is_some_and(|e| {
-                        matches!(
-                            e.as_str(),
-                            "exe" | "msi" | "msix" | "appx" | "bat" | "cmd" | "ps1" | "scr"
-                                | "com" | "pif" | "reg" | "hta" | "js" | "vbs" | "jse" | "wsf"
-                                | "wsh" | "lnk" | "jar" | "inf" | "cpl" | "msc" | "dll" | "sys"
-                                | "ocx" | "drv"
-                        )
-                    });
+                let executable = crate::io::atomic_fs::is_executable_extension(&target);
                 if executable {
                     return Err(RemoteZipError::Write(
                         target.clone(),

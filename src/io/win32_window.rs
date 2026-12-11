@@ -713,12 +713,11 @@ impl SleepInhibitor {
             ES_CONTINUOUS
         };
         // SAFETY: `SetThreadExecutionState` updates only the calling thread's power-request flags.
-        // WHY: clear the last error first — the return value is the *previous*
-        // state, so a first-ever successful call legitimately returns 0;
-        // only `0` *with* a set last error is a failure.
-        unsafe { SetLastError(ERROR_SUCCESS) };
+        // WHY: per MSDN the return value is 0 strictly on failure and the
+        // call does not guarantee `SetLastError`, so a zero return is the
+        // failure signal by itself (LG-012).
         let previous = unsafe { SetThreadExecutionState(flags) };
-        let failed = previous.0 == 0 && unsafe { GetLastError() } != ERROR_SUCCESS;
+        let failed = previous.0 == 0;
         // WHY: on failure keep `active` unchanged so `is_active` stays
         // truthful and the next `set_active` call retries instead of
         // early-returning.

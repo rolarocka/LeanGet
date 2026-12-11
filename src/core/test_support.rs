@@ -132,7 +132,12 @@ pub(crate) async fn wait_for_status(
 ) -> DownloadItem {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
-        if let Some(item) = rx.borrow().items.iter().find(|i| i.id == id).cloned()
+        if let Some(item) = rx
+            .borrow()
+            .items
+            .iter()
+            .find(|i| i.id == id)
+            .map(|i| (**i).clone())
             && pred(&item.status)
         {
             return item;
@@ -322,7 +327,12 @@ pub(crate) async fn wait_for_item_within(
 ) -> Option<DownloadItem> {
     let deadline = Instant::now() + Duration::from_secs(secs);
     loop {
-        if let Some(item) = rx.borrow().items.iter().find(|i| i.id == id).cloned()
+        if let Some(item) = rx
+            .borrow()
+            .items
+            .iter()
+            .find(|i| i.id == id)
+            .map(|i| (**i).clone())
             && pred(&item)
         {
             return Some(item);

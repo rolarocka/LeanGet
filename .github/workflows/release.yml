@@ -69,9 +69,15 @@ jobs:
           if (-not (Select-String -Path CHANGELOG.md -Pattern "^## \[${version}\]")) {
             throw "CHANGELOG.md has no ## [$version] section"
           }
-          $cargoPin = (Select-String -Path 'Cargo.toml' -Pattern 'velopack\s*=\s*"=([0-9.]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
-          $ciPin = (Select-String -Path '.github\workflows\release.yml' -Pattern '--version\s+([0-9.]+)' | Select-Object -First 1).Matches[0].Groups[1].Value
-          $localPin = (Select-String -Path 'packaging\release-local.ps1' -Pattern '\$VpkVersion\s*=\s*''([0-9.]+)''' | Select-Object -First 1).Matches[0].Groups[1].Value
+          $cargoMatch = Select-String -Path 'Cargo.toml' -Pattern 'velopack\s*=\s*(?:\{[^}]*version\s*=\s*)?"=([0-9.]+)"' | Select-Object -First 1
+          if (-not $cargoMatch) { throw 'Velopack pin not found in Cargo.toml (expected velopack version = "=<x.y.z>")' }
+          $cargoPin = $cargoMatch.Matches[0].Groups[1].Value
+          $ciMatch = Select-String -Path '.github\workflows\release.yml' -Pattern '--version\s+([0-9.]+)' | Select-Object -First 1
+          if (-not $ciMatch) { throw 'Velopack pin not found in .github/workflows/release.yml (expected vpk --version <x.y.z>)' }
+          $ciPin = $ciMatch.Matches[0].Groups[1].Value
+          $localMatch = Select-String -Path 'packaging\release-local.ps1' -Pattern '\$VpkVersion\s*=\s*''([0-9.]+)''' | Select-Object -First 1
+          if (-not $localMatch) { throw 'Velopack pin not found in packaging/release-local.ps1 (expected $VpkVersion = ''<x.y.z>'')' }
+          $localPin = $localMatch.Matches[0].Groups[1].Value
           if ($cargoPin -ne $ciPin -or $cargoPin -ne $localPin) { throw "Velopack pin mismatch (Cargo.toml=$cargoPin, workflow=$ciPin, release-local=$localPin)" }
 
       # AIO P2-2: published release assets are immutable. A re-run/retag of an already published

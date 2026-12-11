@@ -186,9 +186,11 @@ pub(in crate::core) const MAX_POST_PROCESSING_RESUMES: u8 = 2;
 pub(in crate::core) const HOST_CAP_LIMIT: usize = 64;
 
 pub(in crate::core) struct EngineState {
-    /// Copy-on-write download rows. `Arc::make_mut` clones only when a published snapshot still
-    /// holds the previous list, so a 20 Hz snapshot does not copy the rows a second time.
-    pub(in crate::core) items: Arc<VecDeque<DownloadItem>>,
+    /// Copy-on-write download rows, each row individually `Arc`-shared (LG-005).
+    /// `Arc::make_mut` on the deque clones only the pointer spine when a published
+    /// snapshot still holds the previous list, and `Arc::make_mut` per row clones
+    /// solely the actively-updated rows, so a 20 Hz sample never deep-clones history.
+    pub(in crate::core) items: Arc<VecDeque<Arc<DownloadItem>>>,
     /// Bumped only when rows are inserted or removed (not on progress updates).
     pub(in crate::core) ids_revision: u64,
     pub(in crate::core) next_id: u64,
@@ -212,6 +214,18 @@ pub(in crate::core) struct EngineState {
     pub(in crate::core) deferred_post_processing: Vec<PendingPostProcessing>,
     /// Rows whose resume metadata is being rewritten for a new URL; they must not start.
     pub(in crate::core) relinking: HashSet<DownloadId>,
+}
+
+impl EngineState {
+    /// Mutable access to one shared row: the deque spine is cloned only
+    /// when a published snapshot still holds it, and the row itself only
+    /// when it is still shared (LG-005).
+    pub(in crate::core) fn item_mut(&mut self, id: DownloadId) -> Option<&mut DownloadItem> {
+        Arc::make_mut(&mut self.items)
+            .iter_mut()
+            .find(|i| i.id == id)
+            .map(Arc::make_mut)
+    }
 }
 
 pub struct DownloadEngine {
@@ -401,7 +415,12 @@ impl DownloadEngine {
         }
 
         let initial_state = EngineState {
-            items: Arc::new(persisted_items.into()),
+            items: Arc::new(
+                persisted_items
+                    .into_iter()
+                    .map(Arc::new)
+                    .collect::<std::collections::VecDeque<_>>(),
+            ),
             ids_revision: 0,
             next_id: max_id.saturating_add(1),
             max_concurrent: config.max_concurrent_downloads.clamp(1, 6),
@@ -561,9 +580,10 @@ impl DownloadEngine {
                 };
                 guard.post_resumes.insert(entry.id, entry.resumes + 1);
                 let items = Arc::make_mut(&mut guard.items);
-                items[idx].status = DownloadStatus::Finalizing;
-                items[idx].eta_secs = Some(0);
-                let item = items[idx].clone();
+                let item = Arc::make_mut(&mut items[idx]);
+                item.status = DownloadStatus::Finalizing;
+                item.eta_secs = Some(0);
+                let item = item.clone();
                 let (cancel_rx, live_bytes) =
                     Self::register_task(&mut guard, item.id, item.downloaded_bytes);
                 started.push((item, cancel_rx, live_bytes));
@@ -893,7 +913,7 @@ impl DownloadEngine {
                 "Downloads and network requests are blocked until the proxy configuration is fixed: {message}"
             ));
         }
-        let client = self.http_client();
+        let client = self.transfer_http_client();
         check_latest_release(&client, env!("CARGO_PKG_VERSION")).await
     }
 
@@ -906,7 +926,10 @@ impl DownloadEngine {
                 "Downloads and network requests are blocked until the proxy configuration is fixed: {message}"
             ));
         }
-        crate::core::app_update::installed_manager(self.http_client(), self.runtime.clone())
+        crate::core::app_update::installed_manager(
+            self.transfer_http_client(),
+            self.runtime.clone(),
+        )
     }
 
     /// Handle to the engine's Tokio runtime for UI-initiated HTTP work (Remote-ZIP inspection).
@@ -1032,7 +1055,7 @@ impl DownloadEngine {
                     ) && (item.url == normalized
                         || canonical_url(&item.url).as_deref() == Some(normalized.as_str()))
                 })
-                .cloned()
+                .map(|i| (**i).clone())
                 .collect()
         };
         candidates
@@ -1307,7 +1330,7 @@ impl DownloadEngine {
         if self.power_firing.load(Ordering::SeqCst) {
             return Err(EngineError::PowerActionFiring);
         }
-        Arc::make_mut(&mut guard.items).push_front(item);
+        Arc::make_mut(&mut guard.items).push_front(Arc::new(item));
         guard.ids_revision = guard.ids_revision.wrapping_add(1);
         drop(guard);
 
@@ -1323,9 +1346,7 @@ impl DownloadEngine {
             if let Some(ctrl) = guard.active.get_mut(&id) {
                 ctrl.resume_after_stop = false;
                 let _ = ctrl.cancel_tx.send_replace(StopReason::Pause);
-            } else if let Some(item) = Arc::make_mut(&mut guard.items)
-                .iter_mut()
-                .find(|i| i.id == id)
+            } else if let Some(item) = guard.item_mut(id)
                 && matches!(item.status, DownloadStatus::Queued)
             {
                 item.status = DownloadStatus::Paused;
@@ -1378,9 +1399,7 @@ impl DownloadEngine {
                 if *ctrl.cancel_tx.borrow() == StopReason::Pause {
                     ctrl.resume_after_stop = true;
                 }
-            } else if let Some(item) = Arc::make_mut(&mut guard.items)
-                .iter_mut()
-                .find(|i| i.id == id)
+            } else if let Some(item) = guard.item_mut(id)
                 && matches!(
                     item.status,
                     DownloadStatus::Paused | DownloadStatus::Failed { .. }
@@ -1429,8 +1448,9 @@ impl DownloadEngine {
             {
                 {
                     let items = Arc::make_mut(&mut guard.items);
-                    items[idx].speed_bps = 0;
-                    items[idx].eta_secs = None;
+                    let item = Arc::make_mut(&mut items[idx]);
+                    item.speed_bps = 0;
+                    item.eta_secs = None;
                 }
                 spawned = Some(Self::activate_item(&mut guard, &self.host_caps, idx));
             }
@@ -1464,9 +1484,7 @@ impl DownloadEngine {
             {
                 return false;
             }
-            if let Some(item) = Arc::make_mut(&mut guard.items)
-                .iter_mut()
-                .find(|i| i.id == id)
+            if let Some(item) = guard.item_mut(id)
                 && matches!(
                     item.status,
                     DownloadStatus::Queued
@@ -1535,9 +1553,7 @@ impl DownloadEngine {
                     "the URL of this download is already being updated".to_string(),
                 ));
             }
-            let Some(item) = Arc::make_mut(&mut guard.items)
-                .iter_mut()
-                .find(|i| i.id == id)
+            let Some(item) = guard.item_mut(id)
             else {
                 return Err(EngineError::NotFound(id));
             };
@@ -1603,9 +1619,7 @@ impl DownloadEngine {
             // keeps the next start from deleting the valid partial data.
             if let Ok(mut guard) = self.state.lock() {
                 guard.relinking.remove(&id);
-                if let Some(item) = Arc::make_mut(&mut guard.items)
-                    .iter_mut()
-                    .find(|i| i.id == id)
+                if let Some(item) = guard.item_mut(id)
                 {
                     item.url = previous_url;
                     item.cookies = previous_cookies;
@@ -1635,9 +1649,7 @@ impl DownloadEngine {
                 // rollback below clears it after restoring, so start_now
                 // cannot race the rollback with the new URL.
                 guard.relinking.remove(&id);
-                let found = Arc::make_mut(&mut guard.items)
-                    .iter_mut()
-                    .find(|i| i.id == id);
+                let found = guard.item_mut(id);
                 if let Some(item) = found {
                     if matches!(item.status, DownloadStatus::Paused) {
                         item.status = DownloadStatus::Queued;
@@ -1660,9 +1672,7 @@ impl DownloadEngine {
                     let _ = save_part_meta(&meta_path, &meta);
                 }
                 if let Ok(mut guard) = self.state.lock()
-                    && let Some(item) = Arc::make_mut(&mut guard.items)
-                        .iter_mut()
-                        .find(|i| i.id == id)
+                    && let Some(item) = guard.item_mut(id)
                 {
                     item.url = previous_url;
                     item.cookies = previous_cookies;
@@ -1730,8 +1740,9 @@ impl DownloadEngine {
                 ctrl.resume_after_stop = false;
                 let _ = ctrl.cancel_tx.send_replace(StopReason::Pause);
             }
-            for item in Arc::make_mut(&mut guard.items).iter_mut() {
-                if matches!(item.status, DownloadStatus::Queued) {
+            for row in Arc::make_mut(&mut guard.items).iter_mut() {
+                if matches!(row.status, DownloadStatus::Queued) {
+                    let item = Arc::make_mut(row);
                     item.status = DownloadStatus::Paused;
                     item.speed_bps = 0;
                     item.eta_secs = None;
@@ -1759,8 +1770,9 @@ impl DownloadEngine {
             {
                 return 0;
             }
-            for item in Arc::make_mut(&mut guard.items).iter_mut() {
-                if matches!(item.status, DownloadStatus::Failed { .. }) {
+            for row in Arc::make_mut(&mut guard.items).iter_mut() {
+                if matches!(row.status, DownloadStatus::Failed { .. }) {
+                    let item = Arc::make_mut(row);
                     item.status = DownloadStatus::Queued;
                     item.speed_bps = 0;
                     item.eta_secs = None;
@@ -1794,11 +1806,12 @@ impl DownloadEngine {
                     ctrl.resume_after_stop = true;
                 }
             }
-            for item in Arc::make_mut(&mut guard.items).iter_mut() {
+            for row in Arc::make_mut(&mut guard.items).iter_mut() {
                 if matches!(
-                    item.status,
+                    row.status,
                     DownloadStatus::Paused | DownloadStatus::Failed { .. }
                 ) {
+                    let item = Arc::make_mut(row);
                     item.status = DownloadStatus::Queued;
                     changed = true;
                 }
@@ -1918,8 +1931,9 @@ impl DownloadEngine {
         let items = Arc::make_mut(&mut guard.items);
         let id = items[idx].id;
         let initial_bytes = items[idx].downloaded_bytes;
-        items[idx].status = DownloadStatus::Probing;
-        let item = items[idx].clone();
+        let row = Arc::make_mut(&mut items[idx]);
+        row.status = DownloadStatus::Probing;
+        let item = row.clone();
         let (cancel_rx, live_bytes) = Self::register_task(guard, id, initial_bytes);
         (item, segments, cancel_rx, live_bytes)
     }
@@ -1943,13 +1957,6 @@ impl DownloadEngine {
             let Ok(mut guard) = self.state.lock() else {
                 return;
             };
-            // Re-check under the lock: the entry check above races claims made
-            // while this thread waited for the lock (power gate / shutdown).
-            if self.shutting_down.load(Ordering::SeqCst)
-                || self.power_firing.load(Ordering::SeqCst)
-            {
-                return;
-            }
             // Re-check under the lock: the entry check above races claims made
             // while this thread waited for the lock (power gate / shutdown).
             if self.shutting_down.load(Ordering::SeqCst)
@@ -2127,14 +2134,17 @@ impl DownloadEngine {
         let state = &mut *guard;
         let mut total_sample_speed = 0u64;
         let items = Arc::make_mut(&mut state.items);
-        for item in items.iter_mut() {
-            let Some((downloaded, speed_bps, eta_bps, seg_fracs)) = updates.remove(&item.id) else {
+        for row in items.iter_mut() {
+            let Some((downloaded, speed_bps, eta_bps, seg_fracs)) = updates.remove(&row.id) else {
                 continue;
             };
             // Nothing is transferred any more; a decaying speed average must not show up.
-            if matches!(item.status, DownloadStatus::Finalizing) {
+            if matches!(row.status, DownloadStatus::Finalizing) {
                 continue;
             }
+            // Only the actively-updated row is cloned in full; every other
+            // row keeps its shared allocation (LG-005).
+            let item = Arc::make_mut(row);
             total_sample_speed = total_sample_speed.saturating_add(speed_bps);
             item.downloaded_bytes = downloaded;
             item.speed_bps = speed_bps;
@@ -2508,8 +2518,10 @@ mod tests {
     use std::fs;
     use std::sync::atomic::AtomicUsize;
 
-    /// Measurement harness (AR-038): times `publish_snapshot` - the 20 Hz tick
-    /// path deep-clones every row into the snapshot when a snapshot is retained.
+    /// Measurement harness (AR-038, LG-005): times one 20 Hz tick
+    /// (`sample_active_progress` with active rows + `publish_snapshot`) while
+    /// a published snapshot is retained. Rows are `Arc`-shared, so the tick
+    /// copies only the deque spine plus the few active rows.
     /// Run with: cargo test --release --lib measure_publish_snapshot_cost -- --ignored --nocapture
     #[tokio::test]
     #[ignore = "measurement harness; run with --ignored --nocapture"]
@@ -2559,13 +2571,36 @@ mod tests {
             )
             .expect("engine");
             engine.publish_snapshot();
+            // A held subscriber snapshot keeps the rows' Arc refcount >= 2,
+            // like the real UI/tray subscribers on the 20 Hz tick.
+            let _held_snapshot = engine.snapshot();
+            let live_handles: Vec<Arc<AtomicU64>> = {
+                // Two active downloading rows: the sample path must touch
+                // only these rows in full, never the paused history.
+                let mut guard = engine.state.lock().expect("state lock");
+                let mut handles = Vec::new();
+                for id in 1..=2.min(count) {
+                    let mut ctrl = test_control();
+                    let live = Arc::new(AtomicU64::new(4_096));
+                    ctrl.live_bytes = Arc::clone(&live);
+                    ctrl.last_sample_bytes = 0;
+                    ctrl.last_sample_at = std::time::Instant::now() - Duration::from_secs(1);
+                    guard.active.insert(DownloadId(id as u64), ctrl);
+                    handles.push(live);
+                }
+                handles
+            };
             let start = std::time::Instant::now();
             for _ in 0..200 {
+                for live in &live_handles {
+                    live.fetch_add(4_096, Ordering::Relaxed);
+                }
+                engine.sample_active_progress();
                 engine.publish_snapshot();
             }
             let elapsed = start.elapsed();
             eprintln!(
-                "publish_snapshot rows={count} avg={:?} per publish (200 publishes in {:?})",
+                "tick(sample+publish) rows={count} avg={:?} per tick (200 ticks in {:?})",
                 elapsed / 200,
                 elapsed
             );
@@ -3395,7 +3430,7 @@ mod tests {
         if let Ok(mut guard) = engine.state.lock()
             && let Some(item) = Arc::make_mut(&mut guard.items).front_mut()
         {
-            item.status = DownloadStatus::Completed;
+            Arc::make_mut(item).status = DownloadStatus::Completed;
         }
         engine.wait_for_active_tasks(Duration::from_millis(200));
         assert!(

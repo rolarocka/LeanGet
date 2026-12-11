@@ -109,27 +109,46 @@ pub fn is_newer_version(current: &str, latest_tag: &str) -> bool {
 }
 
 /// Opt-in manual check against GitHub Releases using the caller's HTTP client (proxy-aware).
+/// The caller passes the engine's redirectless transfer client; redirects are
+/// followed through the origin-guarded manual loop so an https -> http
+/// downgrade or a non-http scheme is rejected (LG-008).
 pub async fn check_latest_release(
     client: &Client,
     current_version: &str,
 ) -> Result<UpdateInfo, String> {
-    let ua = format!("LeanGet/{current_version}");
-    let resp = client
-        .get(LATEST_RELEASE_API)
-        .header(USER_AGENT, ua)
-        .timeout(std::time::Duration::from_secs(10))
-        .send()
-        .await
-        .map_err(|e| format!("Update check failed: {}", redact_log_text(&e.to_string())))?;
+    check_latest_release_at(client, LATEST_RELEASE_API, current_version).await
+}
 
-    if !resp.status().is_success() {
-        return Err(format!(
-            "GitHub returned HTTP {}{}",
-            resp.status(),
-            status_hint(resp.status())
-        ));
-    }
-    let body = read_body_capped(resp, MAX_FEED_JSON_BYTES, "release").await?;
+async fn check_latest_release_at(
+    client: &Client,
+    api_url: &str,
+    current_version: &str,
+) -> Result<UpdateInfo, String> {
+    let ua = format!("LeanGet/{current_version}");
+    // The guarded-redirect loop does not carry the builder timeout onto
+    // later hops, so send + body read share one explicit budget (LG-008):
+    // prompt headers followed by a stalled body cannot hang unbounded.
+    let body = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        async {
+            let resp = crate::core::http::send_with_origin_guarded_redirects(
+                client,
+                client.get(api_url).header(USER_AGENT, ua),
+            )
+            .await
+            .map_err(|e| format!("Update check failed: {}", redact_log_text(&e.to_string())))?;
+            if !resp.status().is_success() {
+                return Err(format!(
+                    "GitHub returned HTTP {}{}",
+                    resp.status(),
+                    status_hint(resp.status())
+                ));
+            }
+            read_body_capped(resp, MAX_FEED_JSON_BYTES, "release").await
+        },
+    )
+    .await
+    .map_err(|_| "Update check failed: timed out after 10 seconds".to_string())??;
     let release: GitHubRelease =
         serde_json::from_slice(&body).map_err(|e| format!("Invalid release metadata: {e}"))?;
 
@@ -144,6 +163,56 @@ pub async fn check_latest_release(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn update_check_rejects_unsupported_redirect_scheme_and_follows_https_redirects() {
+        use crate::core::http::build_redirectless_http_client;
+        use crate::core::test_support::{Handler, ParsedReq, Step, head_ok, spawn_script_server};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        // Unsupported scheme on the redirect chain is rejected (LG-008).
+        let (url, _log, server) = spawn_script_server(Arc::new(|_req: &ParsedReq| {
+            vec![Step::Write(
+                b"HTTP/1.1 302 Found\r\nLocation: file:///etc/passwd\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    .to_vec(),
+            )]
+        }) as Handler)
+            .await;
+        let client = build_redirectless_http_client(None).expect("client");
+        let err = check_latest_release_at(&client, &url, "0.1.0")
+            .await
+            .expect_err("a file-scheme redirect must be rejected on the update path");
+        assert!(
+            err.contains("unsupported URL scheme"),
+            "unexpected error: {err}"
+        );
+        server.abort();
+
+        // A normal http(s) redirect is still followed to the release JSON.
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits2 = Arc::clone(&hits);
+        let body: Vec<u8> =
+            br#"{"tag_name":"v9.9.9","html_url":"https://github.com/rolarocka/LeanGet/releases/tag/v9.9.9"}"#
+                .to_vec();
+        let (url, _log, server) = spawn_script_server(Arc::new(move |_req: &ParsedReq| {
+            if hits2.fetch_add(1, Ordering::SeqCst) == 0 {
+                vec![Step::Write(
+                    b"HTTP/1.1 302 Found\r\nLocation: /final\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_vec(),
+                )]
+            } else {
+                vec![Step::Write(head_ok(body.len(), "")), Step::Write(body.clone())]
+            }
+        }) as Handler)
+            .await;
+        let info = check_latest_release_at(&client, &url, "0.1.0")
+            .await
+            .expect("redirected release JSON must be accepted");
+        assert_eq!(info.latest_tag, "v9.9.9");
+        assert!(info.is_newer);
+        server.abort();
+    }
 
     #[test]
     fn semver_comparison_handles_v_prefix_and_prereleases() {

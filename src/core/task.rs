@@ -73,9 +73,7 @@ impl Drop for TaskPanicGuard {
             };
             guard.active.remove(&self.id);
             guard.post_resumes.remove(&self.id);
-            if let Some(entry) = Arc::make_mut(&mut guard.items)
-                .iter_mut()
-                .find(|i| i.id == self.id)
+            if let Some(entry) = guard.item_mut(self.id)
             {
                 entry.status = DownloadStatus::Failed {
                     error: "internal error".to_string(),
@@ -181,9 +179,7 @@ impl DownloadEngine {
                 let items = Arc::make_mut(&mut guard.items);
                 items.retain(|i| i.id != item.id);
                 guard.ids_revision = guard.ids_revision.wrapping_add(1);
-            } else if let Some(entry) = Arc::make_mut(&mut guard.items)
-                .iter_mut()
-                .find(|i| i.id == item.id)
+            } else if let Some(entry) = guard.item_mut(item.id)
             {
                 // The 20 Hz ticker owns the live counters on the shared row; the
                 // task's clone never sees those writes. Preserve them across the
@@ -300,15 +296,19 @@ impl DownloadEngine {
             StopReason::Running | StopReason::CancelPostProcessing => {}
         }
 
-        let part_exists = {
+        // One blocking probe serves both questions (exists + length): no
+        // synchronous metadata call on the Tokio worker (LG-007).
+        let part_len: Option<u64> = {
             let part_path = item.part_path.clone();
-            tokio::task::spawn_blocking(move || part_path.exists())
-                .await
-                .unwrap_or(false)
+            tokio::task::spawn_blocking(move || {
+                fs::metadata(&part_path).ok().map(|md| md.len())
+            })
+            .await
+            .unwrap_or(None)
         };
         let existing_meta = load_part_meta_async(item.meta_path.clone())
             .await
-            .filter(|m| m.url == item.url && part_exists);
+            .filter(|m| m.url == item.url && part_len.is_some());
 
         if item.had_cookies && item.cookies.is_none() {
             return Err(TaskAbort::Failed(
@@ -362,9 +362,7 @@ impl DownloadEngine {
                                 .file_name()
                                 .map(|n| n.to_string_lossy().into_owned())
                                 .unwrap_or_else(|| sanitized.clone());
-                            if let Some(entry) = Arc::make_mut(&mut guard.items)
-                                .iter_mut()
-                                .find(|i| i.id == item.id)
+                            if let Some(entry) = guard.item_mut(item.id)
                             {
                                 entry.filename = new_name;
                                 entry.part_path = part_path_for(&candidate);
@@ -401,9 +399,7 @@ impl DownloadEngine {
             Some(m)
                 if can_resume_meta(&m, &probe)
                     && m.segments_form_partition()
-                    && std::fs::metadata(&item.part_path)
-                        .map(|md| Some(md.len()) == m.total_bytes)
-                        .unwrap_or(false)
+                    && part_len == m.total_bytes
                     && Self::validate_relink_probe(&probe, m.total_bytes).is_ok() =>
             {
                 m
@@ -503,10 +499,16 @@ impl DownloadEngine {
             match result {
                 Ok(()) => {}
                 Err(RangedOutcome::ServerRestarted(resp)) => {
-                    if is_html_interstitial(
-                        header_str(resp.headers(), CONTENT_TYPE).as_deref(),
-                        &item.filename,
-                    ) {
+                    // Mirror the single-stream gate: an explicit attachment
+                    // disposition wins over a text/html content type (LG-007).
+                    let has_attachment = header_str(resp.headers(), CONTENT_DISPOSITION)
+                        .is_some_and(|d| d.to_ascii_lowercase().contains("attachment"));
+                    if !has_attachment
+                        && is_html_interstitial(
+                            header_str(resp.headers(), CONTENT_TYPE).as_deref(),
+                            &item.filename,
+                        )
+                    {
                         return Err(TaskAbort::Failed(
                             "Server returned an HTML page instead of the file - partial data kept"
                                 .to_string(),
@@ -828,9 +830,7 @@ impl DownloadEngine {
 
     pub(in crate::core) fn sync_item_metadata(&self, item: &DownloadItem) {
         if let Ok(mut guard) = self.state.lock()
-            && let Some(entry) = Arc::make_mut(&mut guard.items)
-                .iter_mut()
-                .find(|i| i.id == item.id)
+            && let Some(entry) = guard.item_mut(item.id)
         {
             entry.filename = item.filename.clone();
             entry.target_path = item.target_path.clone();
@@ -1025,6 +1025,11 @@ fn finalize_on_disk(
         // The placeholder is the empty file claiming just created.
         let _ = fs::remove_file(&item.target_path);
         let _ = fs::remove_file(marker);
+        // A gate claimed during the rename backoff must stay a pause, not a
+        // failure: the .part/.meta pair is intact for the next start (LG-006).
+        if aborted() {
+            return (pre_claim_item, Err(TaskAbort::Paused));
+        }
         let message = err.to_string();
         return (pre_claim_item, Err(TaskAbort::Failed(message)));
     }
@@ -1189,6 +1194,75 @@ mod tests {
         assert!(apply_expected_hash(&mut item, "abcd", Ok("ffff".to_string())).is_none());
         assert_eq!(item.sha256_verified, Some(false));
         assert_eq!(item.sha256_error, None);
+    }
+
+    // LG-006: a gate claimed while the finalization rename backs off on a
+    // transient (Defender-style) lock must surface as Paused, not Failed,
+    // with .part/.meta intact and the claim placeholder/marker removed.
+    #[tokio::test]
+    async fn finalize_abort_during_rename_backoff_returns_paused_and_keeps_part() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = fresh_dir("finalize_abort_rename");
+        let engine = engine_for(&dir, |_| {});
+        let mut item = item_for_hash("payload.bin");
+        item.target_path = dir.join("payload.bin");
+        item.part_path = dir.join("payload.bin.leanget.part");
+        item.meta_path = dir.join("payload.bin.leanget.meta");
+        item.total_bytes = None;
+        let target_path = item.target_path.clone();
+        let part_path = item.part_path.clone();
+        let meta_path = item.meta_path.clone();
+        let marker = DownloadEngine::claim_marker_for(&target_path);
+        fs::write(&part_path, b"complete payload").expect("write part");
+        fs::write(&meta_path, b"meta").expect("write meta");
+
+        let shutting_down = Arc::new(AtomicBool::new(false));
+        let power_firing = Arc::new(AtomicBool::new(false));
+        let final_flush_done = Arc::new(AtomicBool::new(false));
+        let ready = Arc::new(AtomicBool::new(false));
+        let holder = {
+            let lock_part = part_path.clone();
+            let ready = Arc::clone(&ready);
+            let abort_flag = Arc::clone(&shutting_down);
+            std::thread::spawn(move || {
+                // No sharing at all: renaming this .part fails with a
+                // sharing violation for as long as the holder lives.
+                let file = std::fs::OpenOptions::new()
+                    .read(true)
+                    .share_mode(0)
+                    .open(&lock_part)
+                    .expect("hold part open");
+                ready.store(true, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(200));
+                abort_flag.store(true, Ordering::SeqCst);
+                drop(file);
+            })
+        };
+        while !ready.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let (_returned, result) = finalize_on_disk(
+            &engine.state,
+            item,
+            false,
+            &shutting_down,
+            &power_firing,
+            &final_flush_done,
+        );
+        holder.join().expect("holder thread");
+        assert!(
+            matches!(result, Err(TaskAbort::Paused)),
+            "abort during rename backoff must return Paused"
+        );
+        assert_eq!(
+            fs::read(&part_path).expect("part read"),
+            b"complete payload",
+            ".part must stay intact for the next start"
+        );
+        assert!(meta_path.exists(), ".meta must stay intact");
+        assert!(!target_path.exists(), "claim placeholder must be removed");
+        assert!(!marker.exists(), "claim marker must be removed");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
@@ -1582,6 +1656,94 @@ mod tests {
     }
 
 
+    // LG-007: a ranged restart (200 instead of 206) whose response is
+    // text/html but carries an attachment disposition must complete via the
+    // single-stream restart, not fail as an HTML interstitial.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ranged_restart_attachment_html_completes_instead_of_failing() {
+        let dir = fresh_dir("ranged_restart_attach");
+        let body = payload(4 * 1024 * 1024);
+        let restart_mode = Arc::new(AtomicBool::new(false));
+        let handler_body = body.clone();
+        let flag = Arc::clone(&restart_mode);
+        let handler: Handler = Arc::new(move |req: &ParsedReq| {
+            if req.method.eq_ignore_ascii_case("HEAD") {
+                return vec![Step::Write(head_ok(
+                    handler_body.len(),
+                    "Accept-Ranges: bytes\r\nETag: \"v1\"\r\n",
+                ))];
+            }
+            if flag.load(Ordering::SeqCst) {
+                // Server ignores Range/If-Range and answers 200 with an HTML
+                // content type but an explicit attachment disposition.
+                return vec![
+                    Step::Write(head_ok(
+                        handler_body.len(),
+                        "Content-Type: text/html\r\nContent-Disposition: attachment; filename=\"export.dat\"\r\n",
+                    )),
+                    Step::Write(handler_body.clone()),
+                ];
+            }
+            match req.range() {
+                Some((s, e)) => {
+                    let e = e.min(handler_body.len() - 1);
+                    let mut steps = vec![Step::Write(partial_head(
+                        s,
+                        e,
+                        handler_body.len(),
+                        "ETag: \"v1\"\r\n",
+                    ))];
+                    for chunk in handler_body[s..=e].chunks(8192) {
+                        steps.push(Step::Write(chunk.to_vec()));
+                        steps.push(Step::Sleep(Duration::from_millis(50)));
+                    }
+                    steps
+                }
+                None => vec![
+                    Step::Write(head_ok(
+                        handler_body.len(),
+                        "ETag: \"v1\"\r\n",
+                    )),
+                    Step::Write(handler_body.clone()),
+                ],
+            }
+        });
+        let (url, _log, server) = spawn_script_server(handler).await;
+        let engine = engine_for(&dir, |_| {});
+        let mut rx = engine.subscribe();
+        let id = add_url(&engine, &url);
+        let running = wait_for_status(&mut rx, id, |s| {
+            matches!(s, DownloadStatus::Downloading)
+        })
+        .await;
+        engine.pause_all();
+        {
+            let engine = Arc::clone(&engine);
+            tokio::task::spawn_blocking(move || {
+                engine.wait_for_active_tasks(Duration::from_secs(10))
+            })
+            .await
+            .expect("waiter");
+        }
+        assert!(
+            load_part_meta(&running.meta_path).is_some(),
+            "paused ranged transfer must leave resume metadata"
+        );
+        restart_mode.store(true, Ordering::SeqCst);
+        engine.resume_all();
+        let done = wait_within(
+            &mut rx,
+            id,
+            |s| matches!(s, DownloadStatus::Completed),
+            15,
+        )
+        .await
+        .expect("ranged restart with attachment disposition must complete");
+        assert_eq!(fs::read(&done.target_path).expect("read target"), body);
+        server.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     // Hashing and extraction run after the final rename. Until they finish the download must
     // still count as active (sleep inhibitor, "after completion" actions) and stay in the list.
     #[tokio::test]
@@ -1798,7 +1960,7 @@ mod tests {
         add_url(&engine, &url);
         let item = {
             let mut guard = engine.state.lock().expect("state");
-            let entry = &mut Arc::make_mut(&mut guard.items)[0];
+            let entry = Arc::make_mut(&mut Arc::make_mut(&mut guard.items)[0]);
             entry.status = DownloadStatus::Finalizing;
             entry.segment_progress = vec![0.4, 0.9];
             entry.speed_bps = 5;
@@ -2056,7 +2218,8 @@ mod tests {
             spawn_script_server(Arc::new(|_req| vec![Step::Hang])).await;
         let id = add_url(&engine, &url);
         if let Ok(mut guard) = engine.state.lock() {
-            Arc::make_mut(&mut guard.items)[0].status = DownloadStatus::Finalizing;
+            Arc::make_mut(&mut Arc::make_mut(&mut guard.items)[0]).status =
+                DownloadStatus::Finalizing;
         }
         engine.publish_snapshot();
 

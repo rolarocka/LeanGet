@@ -55,17 +55,7 @@ fn create_extracted_file(path: &Path, zone: Option<&ZoneMark>) -> Result<File, S
         // (non-NTFS targets can never carry the stream).
         std::thread::sleep(std::time::Duration::from_millis(100));
         if let Err(err) = zone.apply(path) {
-            let executable = path
-                .extension()
-                .map(|e| e.to_string_lossy().to_ascii_lowercase())
-                .is_some_and(|e| {
-                    matches!(
-                        e.as_str(),
-                        "exe" | "msi" | "msix" | "appx" | "jar" | "inf" | "cpl" | "msc" | "bat" | "cmd" | "ps1" | "scr" | "com" | "pif" | "reg"
-                            | "hta" | "js" | "vbs" | "jse" | "wsf" | "wsh" | "lnk" | "dll"
-                            | "sys" | "ocx" | "drv"
-                    )
-                });
+            let executable = crate::io::atomic_fs::is_executable_extension(path);
             if executable {
                 return Err(format!(
                     "Mark-of-the-Web could not be applied to {}: {err}",
@@ -107,6 +97,11 @@ pub(in crate::core) fn is_supported_archive(path: &Path) -> bool {
         || name.ends_with(".tgz")
         || name.ends_with(".tar")
 }
+
+/// Upper bound for a local ZIP64/normal central directory, applied before
+/// `zip::ZipArchive::new` parses it: a crafted archive with a small declared
+/// entry count but a huge declared CD size is rejected by size alone (LG-003).
+pub(in crate::core) const MAX_LOCAL_ZIP_CD_BYTES: u64 = 32 * 1024 * 1024;
 
 /// Limits for automatic archive extraction. Downloaded archives are untrusted input, so the
 /// extractor refuses decompression bombs instead of filling the disk: at most `max_entries`
@@ -449,6 +444,158 @@ fn extract_archive_with_limits_cancellable(
     Ok(true)
 }
 
+/// Entry-count / central-directory-size precheck from the EOCD record before
+/// the zip crate parses the whole central directory into memory (LG-003).
+///
+/// A real EOCD ends exactly at EOF (22 + comment length); a signature planted
+/// mid-tail is not one. When neither 16/32-bit field carries the ZIP64
+/// sentinel, both are validated directly. When either field IS a sentinel,
+/// the real values live in the ZIP64 EOCD Record, located via the ZIP64 EOCD
+/// Locator immediately preceding the EOCD: a valid small ZIP64 archive (real
+/// count far below the sentinel) passes, while a sentinel without a locator,
+/// a truncated/out-of-bounds record, or real values over the limits fail
+/// closed. When no EOCD is found in the tail window this is a no-op and the
+/// zip crate's own parse error decides, as before.
+fn precheck_zip_eocd(file: &mut File, max_entries: usize, max_cd_bytes: u64) -> Result<(), String> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let u16_at = |slice: &[u8], at: usize| -> Option<u16> {
+        slice
+            .get(at..at + 2)
+            .map(|b| u16::from_le_bytes([b[0], b[1]]))
+    };
+    let u32_at = |slice: &[u8], at: usize| -> Option<u32> {
+        slice
+            .get(at..at + 4)
+            .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    };
+    let u64_at = |slice: &[u8], at: usize| -> Option<u64> {
+        slice
+            .get(at..at + 8)
+            .map(|b| u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]))
+    };
+
+    let file_len = file.metadata().map_err(|e| e.to_string())?.len();
+    let tail_len = file_len.min(65_557);
+    if tail_len < 22 {
+        return Ok(());
+    }
+    let tail_start = file_len - tail_len;
+    if file.seek(SeekFrom::Start(tail_start)).is_err() {
+        return Ok(());
+    }
+    let mut tail = vec![0u8; tail_len as usize];
+    if file.read_exact(&mut tail).is_err() {
+        return Ok(());
+    }
+
+    let mut pos = tail.len() - 22;
+    let eocd_pos = loop {
+        let comment_len = u16_at(&tail, pos + 20).unwrap_or(u16::MAX);
+        let eocd_here = tail.get(pos..pos + 4) == Some(&[0x50, 0x4B, 0x05, 0x06][..])
+            && pos + 22 + usize::from(comment_len) == tail.len();
+        if eocd_here {
+            break Some(pos);
+        }
+        if pos == 0 {
+            break None;
+        }
+        pos -= 1;
+    };
+    let Some(pos) = eocd_pos else {
+        return Ok(());
+    };
+    let (Some(entries_16), Some(cd_size_32), Some(cd_offset_32)) = (
+        u16_at(&tail, pos + 10),
+        u32_at(&tail, pos + 12),
+        u32_at(&tail, pos + 16),
+    ) else {
+        return Ok(());
+    };
+    let needs_zip64 =
+        entries_16 == u16::MAX || cd_size_32 == u32::MAX || cd_offset_32 == u32::MAX;
+
+    if !needs_zip64 {
+        if usize::from(entries_16) > max_entries {
+            return Err(format!(
+                "archive has {entries_16} entries; limit is {max_entries}"
+            ));
+        }
+        if u64::from(cd_size_32) > max_cd_bytes {
+            return Err(format!(
+                "archive central directory is {cd_size_32} bytes; limit is {max_cd_bytes} bytes"
+            ));
+        }
+        return Ok(());
+    }
+
+    // ZIP64 sentinel in at least one field: the real values are in the ZIP64
+    // EOCD Record, reachable only through its locator directly before the EOCD.
+    // The locator is addressed by absolute file offset: with a near-max-size
+    // archive comment it can sit before the tail window (review P3-1).
+    let Some(locator_abs) = (tail_start + pos as u64).checked_sub(20) else {
+        return Err("archive uses ZIP64 sentinels without a ZIP64 locator".to_string());
+    };
+    let mut locator_bytes = [0u8; 20];
+    if locator_abs >= tail_start {
+        let start = (locator_abs - tail_start) as usize;
+        let Some(locator_slice) = tail.get(start..start + 20) else {
+            return Err("archive uses ZIP64 sentinels without a ZIP64 locator".to_string());
+        };
+        locator_bytes.copy_from_slice(locator_slice);
+    } else if file.seek(SeekFrom::Start(locator_abs)).is_err()
+        || file.read_exact(&mut locator_bytes).is_err()
+    {
+        return Err("archive ZIP64 locator could not be read".to_string());
+    }
+    if locator_bytes.get(..4) != Some(&[0x50, 0x4B, 0x06, 0x07][..]) {
+        return Err("archive uses ZIP64 sentinels without a ZIP64 locator".to_string());
+    }
+    let Some(zip64_offset) = u64_at(&locator_bytes, 8) else {
+        return Err("archive has a truncated ZIP64 locator".to_string());
+    };
+    let Some(record_end) = zip64_offset.checked_add(56) else {
+        return Err("archive ZIP64 record offset overflows".to_string());
+    };
+    if record_end > file_len {
+        return Err(
+            "archive ZIP64 record extends past the end of the file".to_string(),
+        );
+    }
+    let mut record = [0u8; 56];
+    if zip64_offset >= tail_start {
+        let start = (zip64_offset - tail_start) as usize;
+        let Some(record_slice) = tail.get(start..start + 56) else {
+            return Err("archive ZIP64 record is outside the readable tail".to_string());
+        };
+        record.copy_from_slice(record_slice);
+    } else {
+        if file.seek(SeekFrom::Start(zip64_offset)).is_err() {
+            return Err("archive ZIP64 record could not be read".to_string());
+        }
+        if file.read_exact(&mut record).is_err() {
+            return Err("archive ZIP64 record could not be read".to_string());
+        }
+    }
+    if record.get(..4) != Some(&[0x50, 0x4B, 0x06, 0x06][..]) {
+        return Err("archive ZIP64 record has an invalid signature".to_string());
+    }
+    let (Some(entries_64), Some(cd_size_64)) = (u64_at(&record, 32), u64_at(&record, 40)) else {
+        return Err("archive ZIP64 record is truncated".to_string());
+    };
+    if entries_64 > max_entries as u64 {
+        return Err(format!(
+            "archive has {entries_64} entries; limit is {max_entries}"
+        ));
+    }
+    if cd_size_64 > max_cd_bytes {
+        return Err(format!(
+            "archive central directory is {cd_size_64} bytes; limit is {max_cd_bytes} bytes"
+        ));
+    }
+    Ok(())
+}
+
 fn extract_into(
     archive_path: &Path,
     dest_root: &Path,
@@ -475,56 +622,11 @@ fn extract_into(
 
     if lower.ends_with(".zip") {
         let file = File::open(archive_path).map_err(|e| e.to_string())?;
-        // Entry-count precheck from the EOCD record before the zip crate
-        // parses the whole central directory into memory: a crafted local
-        // zip with a huge CD is rejected by its declared count first.
+        // Entry-count / CD-size precheck from the EOCD (and ZIP64) record
+        // before the zip crate parses the whole central directory (LG-003).
         {
-            use std::io::{Read, Seek, SeekFrom};
             let mut tail_file = File::open(archive_path).map_err(|e| e.to_string())?;
-            let file_len = tail_file.metadata().map(|m| m.len()).unwrap_or(0);
-            let tail_len = file_len.min(65_557);
-            if tail_len >= 22 {
-                let _ = tail_file.seek(SeekFrom::End(-(tail_len as i64)));
-                let mut tail = vec![0u8; tail_len as usize];
-                if tail_file.read_exact(&mut tail).is_ok() {
-                    let mut pos = tail.len() - 22;
-                    loop {
-                        // A real EOCD ends exactly at EOF (22 + comment
-                        // length); a signature planted mid-tail is not one.
-                        let eocd_here = tail[pos..pos + 4] == [0x50, 0x4B, 0x05, 0x06]
-                            && pos + 22
-                                + usize::from(u16::from_le_bytes([
-                                    tail[pos + 20],
-                                    tail[pos + 21],
-                                ]))
-                                == tail.len();
-                        if eocd_here {
-                            let count = u16::from_le_bytes([tail[pos + 10], tail[pos + 11]]);
-                            // 0xFFFF is the ZIP64 sentinel: the real count is
-                            // ≥ 0xFFFF, above any in-limit archive (the cap is
-                            // 50k) — reject here instead of letting the zip
-                            // crate parse the whole crafted central directory.
-                            if count == 0xFFFF {
-                                return Err(format!(
-                                    "archive has ZIP64-scale entry count; limit is {}",
-                                    limits.max_entries
-                                ));
-                            }
-                            if usize::from(count) > limits.max_entries {
-                                return Err(format!(
-                                    "archive has {count} entries; limit is {}",
-                                    limits.max_entries
-                                ));
-                            }
-                            break;
-                        }
-                        if pos == 0 {
-                            break;
-                        }
-                        pos -= 1;
-                    }
-                }
-            }
+            precheck_zip_eocd(&mut tail_file, limits.max_entries, MAX_LOCAL_ZIP_CD_BYTES)?;
         }
         let mut archive = zip::ZipArchive::new(file).map_err(|e| e.to_string())?;
         if archive.len() > limits.max_entries {
@@ -719,6 +821,136 @@ mod tests {
         );
         assert!(size_limited.is_err(), "size cap must reject the archive");
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Rewrite a small normal ZIP into a ZIP64-shaped one: EOCD fields carry
+    /// the 0xFFFF/0xFFFFFFFF sentinels while the real entry count lives in a
+    /// valid ZIP64 EOCD Record + Locator inserted before the EOCD (LG-003).
+    fn zip64_patched(bytes: &[u8], entries_64: u64) -> Vec<u8> {
+        let eocd = bytes.len() - 22;
+        assert_eq!(&bytes[eocd..eocd + 4], b"PK\x05\x06");
+        let cd_size = u32::from_le_bytes(bytes[eocd + 12..eocd + 16].try_into().expect("cd size"));
+        let cd_offset =
+            u32::from_le_bytes(bytes[eocd + 16..eocd + 20].try_into().expect("cd offset"));
+        let mut record = vec![0u8; 56];
+        record[0..4].copy_from_slice(b"PK\x06\x06");
+        record[4..12].copy_from_slice(&44u64.to_le_bytes());
+        record[12..14].copy_from_slice(&45u16.to_le_bytes());
+        record[14..16].copy_from_slice(&45u16.to_le_bytes());
+        record[24..32].copy_from_slice(&entries_64.to_le_bytes());
+        record[32..40].copy_from_slice(&entries_64.to_le_bytes());
+        record[40..48].copy_from_slice(&u64::from(cd_size).to_le_bytes());
+        record[48..56].copy_from_slice(&u64::from(cd_offset).to_le_bytes());
+        let mut locator = vec![0u8; 20];
+        locator[0..4].copy_from_slice(b"PK\x06\x07");
+        locator[8..16].copy_from_slice(&(eocd as u64).to_le_bytes());
+        locator[16..20].copy_from_slice(&1u32.to_le_bytes());
+        let mut eocd_mut = bytes[eocd..].to_vec();
+        eocd_mut[10..12].copy_from_slice(&u16::MAX.to_le_bytes());
+        eocd_mut[12..16].copy_from_slice(&u32::MAX.to_le_bytes());
+        eocd_mut[16..20].copy_from_slice(&u32::MAX.to_le_bytes());
+        let mut out = bytes[..eocd].to_vec();
+        out.extend_from_slice(&record);
+        out.extend_from_slice(&locator);
+        out.extend_from_slice(&eocd_mut);
+        out
+    }
+
+    fn eocd_only(entries_16: u16, cd_size_32: u32) -> Vec<u8> {
+        let mut bytes = vec![0u8; 22];
+        bytes[0..4].copy_from_slice(b"PK\x05\x06");
+        bytes[10..12].copy_from_slice(&entries_16.to_le_bytes());
+        bytes[12..16].copy_from_slice(&cd_size_32.to_le_bytes());
+        bytes
+    }
+
+    #[test]
+    fn zip64_with_ffff_sentinel_and_small_entry_count_extracts_cleanly() {
+        let dir = fresh_dir("zip64_small");
+        let plain_path = dir.join("plain.zip");
+        write_test_zip(
+            &plain_path,
+            &[("a.txt", b"aaaa"), ("b.txt", b"bbbb")],
+            &[],
+        );
+        let patched = zip64_patched(&fs::read(&plain_path).expect("read zip"), 2);
+        let zip_path = dir.join("bundle64.zip");
+        fs::write(&zip_path, &patched).expect("write patched zip");
+
+        let mut precheck_file = File::open(&zip_path).expect("open patched");
+        assert!(
+            precheck_zip_eocd(&mut precheck_file, 10, MAX_LOCAL_ZIP_CD_BYTES).is_ok(),
+            "0xFFFF sentinel with a valid ZIP64 locator/record and small real count must pass"
+        );
+        assert!(extract_archive_with_limits(
+            &zip_path,
+            ExtractLimits {
+                max_entries: 10,
+                max_total_bytes: 1024,
+            },
+            None,
+        )
+        .expect("extract patched zip64"));
+        let root = dir.join("bundle64");
+        assert_eq!(fs::read(root.join("a.txt")).expect("a.txt"), b"aaaa");
+        assert_eq!(fs::read(root.join("b.txt")).expect("b.txt"), b"bbbb");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn zip64_with_entry_count_over_limit_is_rejected_by_precheck() {
+        let dir = fresh_dir("zip64_over");
+        let plain_path = dir.join("plain.zip");
+        write_test_zip(&plain_path, &[("a.txt", b"aaaa")], &[]);
+        let patched = zip64_patched(&fs::read(&plain_path).expect("read zip"), 100);
+        let zip_path = dir.join("over.zip");
+        fs::write(&zip_path, &patched).expect("write patched zip");
+
+        let err = extract_archive_with_limits(
+            &zip_path,
+            ExtractLimits {
+                max_entries: 10,
+                max_total_bytes: 1024,
+            },
+            None,
+        )
+        .expect_err("real ZIP64 count above the cap must be rejected by the precheck");
+        assert!(err.contains("100 entries"), "unexpected error: {err}");
+        let mut precheck_file = File::open(&zip_path).expect("open patched");
+        assert!(
+            precheck_zip_eocd(&mut precheck_file, 10, MAX_LOCAL_ZIP_CD_BYTES).is_err(),
+            "real ZIP64 count 100 must fail the precheck at limit 10"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn zip_with_oversized_central_directory_is_rejected_by_precheck() {
+        let dir = fresh_dir("zip_precheck_cd");
+        // Declared count 1, but a 64 MiB central directory (cap is 32 MiB).
+        let oversized_cd = dir.join("oversized.zip");
+        fs::write(&oversized_cd, eocd_only(1, 64 * 1024 * 1024)).expect("write crafted");
+        let mut file = File::open(&oversized_cd).expect("open crafted");
+        let err = precheck_zip_eocd(&mut file, 10, MAX_LOCAL_ZIP_CD_BYTES)
+            .expect_err("cd_size above the cap must be rejected before ZipArchive::new");
+        assert!(
+            err.contains("central directory"),
+            "unexpected error: {err}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn zip64_sentinel_without_locator_is_rejected_without_panicking() {
+        let dir = fresh_dir("zip_precheck_bare");
+        // 0xFFFF sentinel with no ZIP64 locator in front of the EOCD.
+        let bare_sentinel = dir.join("bare.zip");
+        fs::write(&bare_sentinel, eocd_only(u16::MAX, 0)).expect("write sentinel");
+        let mut file = File::open(&bare_sentinel).expect("open sentinel");
+        let err = precheck_zip_eocd(&mut file, 10, MAX_LOCAL_ZIP_CD_BYTES)
+            .expect_err("bare sentinel without locator must be rejected cleanly");
+        assert!(err.contains("ZIP64 locator"), "unexpected error: {err}");
         let _ = fs::remove_dir_all(&dir);
     }
 

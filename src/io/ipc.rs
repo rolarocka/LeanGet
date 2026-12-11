@@ -254,7 +254,13 @@ pub fn valid_pipe_name(name: &str) -> bool {
 /// prefix, forward slashes folded to backslashes, case folded.
 fn normalize_image_path(path: &str) -> String {
     let trimmed = path.trim();
-    let without_prefix = trimmed.strip_prefix(r"\\?\").unwrap_or(trimmed);
+    // Extended-length prefixes: `\\?\UNC\server\share` denotes the plain
+    // UNC path `\\server\share`; a plain `\\?\` prefix is simply dropped.
+    let without_prefix = if trimmed.get(..8).is_some_and(|p| p.eq_ignore_ascii_case(r"\\?\UNC\")) {
+        format!(r"\\{}", &trimmed[8..])
+    } else {
+        trimmed.strip_prefix(r"\\?\").unwrap_or(trimmed).to_string()
+    };
     without_prefix.replace('/', "\\").to_ascii_lowercase()
 }
 
@@ -263,6 +269,21 @@ fn normalize_image_path(path: &str) -> String {
 /// lookalike beside it, does not match.
 fn pipe_image_matches_expected(image_path: &str, expected: &Path) -> bool {
     normalize_image_path(image_path) == normalize_image_path(&expected.to_string_lossy())
+}
+
+/// The native host is the sibling binary beside the app exe. Delegates to the
+/// exact-path normalized comparison so casing, slash direction and an
+/// extended-length prefix on either side never reject the real bridge
+/// (LG-002), while a host-named binary elsewhere still fails.
+fn pipe_client_is_sibling_host(image_path: &str, expected_app_exe: &Path) -> bool {
+    let Some(parent) = expected_app_exe.parent() else {
+        return false;
+    };
+    if parent.as_os_str().is_empty() {
+        return false;
+    }
+    let expected_host = expected_app_exe.with_file_name("leanget-host.exe");
+    pipe_image_matches_expected(image_path, &expected_host)
 }
 
 /// Full gate used by `verify_pipe_server`. Outside tests the exact-path check above
@@ -537,13 +558,7 @@ fn verify_pipe_client(pipe: &OwnedPipeHandle) -> Result<(), IpcError> {
             return Ok(());
         }
         // The native host is a sibling binary beside this exe.
-        let image_path = Path::new(&image);
-        let sibling_host = image_path
-            .parent()
-            .is_some_and(|dir| Some(dir) == expected.parent())
-            && image_path
-                .file_name()
-                .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case("leanget-host.exe"));
+        let sibling_host = pipe_client_is_sibling_host(&image, &expected);
         #[cfg(test)]
         let sibling_host = sibling_host
             || image
@@ -1576,6 +1591,55 @@ mod tests {
             ),
             "a leanget-*.exe lookalike beside the real exe must not pass"
         );
+    }
+
+    #[test]
+    fn pipe_client_sibling_host_matching_normalizes_case_slashes_and_verbatim_prefix() {
+        let expected = Path::new(r"C:\Apps\LeanGet\leanget.exe");
+        assert!(pipe_client_is_sibling_host(
+            r"C:\Apps\LeanGet\leanget-host.exe",
+            expected
+        ));
+        assert!(pipe_client_is_sibling_host(
+            r"c:\apps\leanget\LEANGET-HOST.EXE",
+            expected
+        ), "mixed ASCII case must match");
+        assert!(pipe_client_is_sibling_host(
+            "C:/Apps/LeanGet/leanget-host.exe",
+            expected
+        ), "forward slashes must match");
+        assert!(pipe_client_is_sibling_host(
+            r"\\?\C:\Apps\LeanGet\leanget-host.exe",
+            expected
+        ), "extended-length prefix on the image must match");
+        assert!(pipe_client_is_sibling_host(
+            r"C:\Apps\LeanGet\leanget-host.exe",
+            Path::new(r"\\?\C:\Apps\LeanGet\leanget.exe")
+        ), "extended-length prefix on the expected path must match");
+        assert!(!pipe_client_is_sibling_host(
+            r"C:\Other\leanget-host.exe",
+            expected
+        ), "host in a different directory must not pass");
+        assert!(!pipe_client_is_sibling_host(
+            r"C:\Apps\LeanGet\leanget.exe",
+            expected
+        ), "the app exe itself is not the sibling host");
+        assert!(!pipe_client_is_sibling_host(
+            r"C:\Apps\LeanGet\evil.exe",
+            expected
+        ), "a foreign exe in the same directory must not pass");
+        assert!(!pipe_client_is_sibling_host(
+            r"C:\Apps\LeanGet\leanget-host.exe",
+            Path::new("leanget.exe")
+        ), "a bare expected name has no parent directory");
+        assert!(pipe_client_is_sibling_host(
+            r"\\?\UNC\Server\Share\LeanGet\leanget-host.exe",
+            Path::new(r"\\Server\Share\LeanGet\leanget.exe")
+        ), "extended-length UNC prefix must normalize to the plain UNC path");
+        assert!(pipe_client_is_sibling_host(
+            r"\\Server\Share\LeanGet\leanget-host.exe",
+            Path::new(r"\\?\UNC\Server\Share\LeanGet\leanget.exe")
+        ), "plain UNC image must match an extended-length UNC expected path");
     }
 
     #[test]

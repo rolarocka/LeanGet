@@ -5,8 +5,9 @@ checked for personal data, what went wrong before, and what is still open. Read 
 [AGENTS.md](../AGENTS.md) (coding rules) and [INDEX.md](../INDEX.md) (file map). Keep this file
 current: when you change a process or learn a trap, update it in the same commit.
 
-_Last updated: 2026-12-09 (AIO review Wave 2 structural work; section 27).
-Previous: 2026-12-09 AIO review Wave 1 quick wins (section 26); 2026-12-08 live UI walks and the
+_Last updated: 2026-12-11 (PC remediation waves LG-001-LG-012; section 59).
+Previous: 2026-12-09 (AIO review Wave 2 structural work; section 27).
+2026-12-09 AIO review Wave 1 quick wins (section 26); 2026-12-08 live UI walks and the
 MiniView pill-focus fix; 2026-12-07 refactor waves 1-3 - shared debounced persister, canonical
 `Content-Range` parser, blocking filesystem work off the state lock; external review fixes
 LG-001–LG-015 and a local rebuild with an Ed25519-signed feed (sections 25, 24, 22 and 23)._
@@ -2928,3 +2929,7 @@ Options (owner decision, not taken autonomously):
 Continuation: this section is the decision record; pick 1/2/3 (or 1+3)
 and the restructure, if chosen, becomes its own scoped project with a
 fresh GUI walk.
+
+Follow-up (2026-12-11): reported upstream as zed-industries/zed#68164 -
+https://github.com/zed-industries/zed/issues/68164 (GPUI 0.2.2 Windows
+platform lifecycle; minimal repro + per-cycle measurements in the issue).

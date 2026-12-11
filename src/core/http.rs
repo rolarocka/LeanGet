@@ -85,6 +85,20 @@ pub(in crate::core) enum RedirectError {
 /// `Referer`, `Cookie` and `Authorization` are dropped as soon as a hop changes origin, so a full
 /// same-origin referrer or credentials cannot follow a cross-origin redirect of the already-resolved
 /// download URL.
+/// Scheme rejection for one redirect hop: foreign schemes are unsupported,
+/// and an https -> http hop is a downgrade (the signed query token would
+/// leak and the response could be tampered with in transit). Returns the
+/// `UnsupportedScheme` payload, or `None` when the hop may proceed (LG-008).
+fn redirect_scheme_rejection(from: &reqwest::Url, to: &reqwest::Url) -> Option<String> {
+    if !matches!(to.scheme(), "http" | "https") {
+        return Some(to.scheme().to_string());
+    }
+    if from.scheme() == "https" && to.scheme() == "http" {
+        return Some("https->http downgrade".to_string());
+    }
+    None
+}
+
 pub(in crate::core) async fn send_with_origin_guarded_redirects(
     client: &Client,
     request: reqwest::RequestBuilder,
@@ -120,18 +134,8 @@ pub(in crate::core) async fn send_with_origin_guarded_redirects(
         let Ok(next_url) = url.join(location) else {
             return Ok(response);
         };
-        if !matches!(next_url.scheme(), "http" | "https") {
-            return Err(RedirectError::UnsupportedScheme(
-                next_url.scheme().to_string(),
-            ));
-        }
-        // Never let a hop downgrade HTTPS to plaintext HTTP: the signed query
-        // token would leak to the network and the response could be tampered
-        // with in transit (unless an expected SHA-256 guards integrity).
-        if url.scheme() == "https" && next_url.scheme() == "http" {
-            return Err(RedirectError::UnsupportedScheme(
-                "https->http downgrade".to_string(),
-            ));
+        if let Some(rejected) = redirect_scheme_rejection(&url, &next_url) {
+            return Err(RedirectError::UnsupportedScheme(rejected));
         }
         if hops >= MAX_REDIRECTS {
             return Err(RedirectError::TooManyRedirects(MAX_REDIRECTS));
@@ -1991,6 +1995,21 @@ mod tests {
         assert_eq!(response.status(), StatusCode::NOT_MODIFIED);
         assert_eq!(log.lock().expect("log").len(), 1, "304 must not be re-requested");
         server.abort();
+    }
+
+    #[test]
+    fn redirect_scheme_rejection_covers_https_downgrade_and_foreign_schemes() {
+        let https = reqwest::Url::parse("https://api.github.com/repos/x/y/releases/latest").expect("https url");
+        let http = reqwest::Url::parse("http://api.github.com/insecure").expect("http url");
+        let file = reqwest::Url::parse("file:///C:/Windows/win.ini").expect("file url");
+        let https_next = reqwest::Url::parse("https://objects.githubusercontent.com/asset").expect("https next");
+        assert_eq!(
+            redirect_scheme_rejection(&https, &http).as_deref(),
+            Some("https->http downgrade")
+        );
+        assert_eq!(redirect_scheme_rejection(&https, &file).as_deref(), Some("file"));
+        assert_eq!(redirect_scheme_rejection(&https, &https_next), None);
+        assert_eq!(redirect_scheme_rejection(&http, &https_next), None);
     }
 
     #[tokio::test]

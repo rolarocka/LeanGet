@@ -211,8 +211,10 @@ pub struct AddDownloadRequest {
 pub struct EngineSnapshot {
     /// Download rows shared copy-on-write with the engine. Cloning a snapshot is O(1): the UI,
     /// the tray monitor and `build_snapshot` all clone this `Arc` instead of the whole list.
-    /// Newest rows sit at the front; `VecDeque` keeps insertion at index 0 O(1).
-    pub items: Arc<VecDeque<DownloadItem>>,
+    /// Rows are individually `Arc`-shared (LG-005), so copying the deque spine during a
+    /// 20 Hz progress sample bumps refcounts only; solely an actively-updated row is
+    /// cloned in full. Newest rows sit at the front; `VecDeque` keeps insertion at index 0 O(1).
+    pub items: Arc<VecDeque<Arc<DownloadItem>>>,
     pub total_speed_bps: u64,
     pub active_count: usize,
     /// Number of tasks that are still running, including post-processing whose row was already

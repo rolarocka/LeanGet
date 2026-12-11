@@ -4,6 +4,12 @@
 #define MyAppURL "https://github.com/rolarocka/LeanGet"
 #define MyAppExeName "leanget.exe"
 
+; Binary source directory for the two exes.
+; Pass /DBinDir=... from release-local.ps1's remapped build for clean release builds.
+#ifndef BinDir
+  #define BinDir "..\target\release"
+#endif
+
 [Setup]
 AppId={{8F6E6E8B-13D9-4810-9F7A-9B0D3F97C4E1}
 AppName={#MyAppName}
@@ -29,8 +35,8 @@ UninstallDisplayIcon={app}\{#MyAppExeName}
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 
 [Files]
-Source: "..\target\release\leanget.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\target\release\leanget-host.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#BinDir}\leanget.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#BinDir}\leanget-host.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\extension\*"; DestDir: "{app}\extension"; Excludes: "*.test.js"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\PRIVACY.md"; DestDir: "{app}"; Flags: ignoreversion

@@ -1,7 +1,7 @@
 use std::ffi::OsStr;
 use std::fs;
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use url::Url;
@@ -512,6 +512,51 @@ pub struct PersistedState {
     pub post_processing: Vec<PendingPostProcessing>,
 }
 
+/// Re-sanitize one loaded row's stored filename/target (LG-010): a tampered
+/// state file must not resurrect a traversal leaf, a reserved device name,
+/// or an ADS stream name. A legitimate custom download folder (absolute
+/// parent, no `..`, already-safe leaf — including deduplicated names like
+/// `file (1).zip`) is left 100% untouched; anything else with a valid
+/// parent is rebuilt with its sanitized leaf, and rows without one are
+/// reset under the default download directory.
+fn sanitize_loaded_item_paths(item: &mut DownloadItem) {
+    item.filename = crate::core::filename::sanitize_windows_filename(&item.filename);
+    let has_parent_dir = item
+        .target_path
+        .components()
+        .any(|c| matches!(c, Component::ParentDir));
+    // Leaf from the raw string, not `Path::file_name`: the std parser reads
+    // `a:stream.exe` as a drive-relative component and would silently drop
+    // the ADS stem before sanitizing.
+    let raw_leaf = item
+        .target_path
+        .to_string_lossy()
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or("")
+        .to_string();
+    let valid_parent = if has_parent_dir {
+        None
+    } else {
+        item.target_path
+            .parent()
+            .filter(|p| p.is_absolute())
+            .map(Path::to_path_buf)
+    };
+    match valid_parent {
+        Some(parent) if !raw_leaf.is_empty() => {
+            let safe_leaf = crate::core::filename::sanitize_windows_filename(&raw_leaf);
+            if safe_leaf != raw_leaf {
+                item.filename = safe_leaf.clone();
+                item.target_path = parent.join(safe_leaf);
+            }
+        }
+        _ => {
+            item.target_path = default_download_dir().join(&item.filename);
+        }
+    }
+}
+
 impl PersistedState {
     pub fn load_from(path: &Path) -> Self {
         let Some(raw) = read_text_or_preserve(path) else {
@@ -535,6 +580,7 @@ impl PersistedState {
                             }
                         }
                     }
+                    sanitize_loaded_item_paths(item);
                     // Stored part/meta paths are never trusted: both are always
                     // derived from the target path at creation time, so re-derive
                     // them instead of letting a tampered state file point resume
@@ -561,6 +607,25 @@ impl PersistedState {
                                 target_path: item.target_path.clone(),
                             });
                         }
+                    }
+                }
+                // Pending post-processing entries follow the same rule: a
+                // traversal target is dropped, and a surviving entry is
+                // repointed at its row's sanitized target (LG-010).
+                state.post_processing.retain(|pending| {
+                    !pending
+                        .target_path
+                        .components()
+                        .any(|c| matches!(c, Component::ParentDir))
+                });
+                for pending in &mut state.post_processing {
+                    let sanitized = state
+                        .items
+                        .iter()
+                        .find(|item| item.id == pending.id)
+                        .map(|item| item.target_path.clone());
+                    if let Some(sanitized) = sanitized {
+                        pending.target_path = sanitized;
                     }
                 }
                 // Duplicate ids would make finish/cancel hit the wrong row;
@@ -1185,6 +1250,198 @@ mod tests {
         assert_eq!(loaded.items[0].eta_secs, Some(0));
         assert_eq!(loaded.post_processing.len(), 1);
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn persisted_state_resanitizes_traversal_and_reserved_targets_on_load() {
+        // LG-010: stored filename/target are never trusted. Legitimate custom
+        // folders load unchanged; traversal, device-name and ADS leaves are
+        // rebuilt sanitized, and part/meta follow the sanitized target.
+        let dir = std::env::temp_dir().join(format!(
+            "leanget_state_sanitize_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        let path = dir.join("state.toml");
+        let row = |id: u64, filename: &str, target_path: PathBuf| DownloadItem {
+            id: DownloadId(id),
+            url: "https://example.com/file.zip".into(),
+            filename: filename.into(),
+            part_path: PathBuf::from("stored.part"),
+            meta_path: PathBuf::from("stored.meta"),
+            target_path,
+            status: DownloadStatus::Paused,
+            total_bytes: Some(1000),
+            downloaded_bytes: 0,
+            speed_bps: 0,
+            eta_secs: None,
+            supports_ranges: false,
+            etag: None,
+            last_modified: None,
+            referrer: None,
+            user_agent: None,
+            cookies: None,
+            had_cookies: false,
+            url_auth_header: None,
+            had_url_auth: false,
+            post_phase: None,
+            post_started_unix: None,
+            created_at_unix: 1,
+            segment_progress: Vec::new(),
+            expected_sha256: None,
+            sha256_verified: None,
+            sha256_error: None,
+        };
+        let state = PersistedState {
+            items: vec![
+                row(1, "file.zip", PathBuf::from(r"C:\Custom\Sub\file.zip")),
+                row(2, r"..\evil.exe", PathBuf::from(r"C:\Dl\..\evil.exe")),
+                row(3, "CON.txt", dir.join("CON.txt")),
+                // String-built, like a tampered state.toml row: `dir.join` would
+                // treat `a:` as a drive prefix and replace the whole path.
+                row(
+                    4,
+                    "a:stream.exe",
+                    PathBuf::from(format!("{}\\a:stream.exe", dir.display())),
+                ),
+                row(5, "rel.zip", PathBuf::from(r"C:rel.zip")),
+            ],
+            post_processing: vec![
+                PendingPostProcessing {
+                    id: DownloadId(2),
+                    resumes: 0,
+                    target_path: PathBuf::from(r"C:\Dl\..\evil.exe"),
+                },
+                PendingPostProcessing {
+                    id: DownloadId(3),
+                    resumes: 1,
+                    target_path: PathBuf::from(r"C:\wrong\CON.txt"),
+                },
+            ],
+            ..Default::default()
+        };
+        state.save_to(&path).expect("save state");
+        let loaded = PersistedState::load_from(&path);
+        assert_eq!(loaded.items.len(), 5);
+
+        let legit = &loaded.items[0];
+        assert_eq!(legit.filename, "file.zip");
+        assert_eq!(legit.target_path, PathBuf::from(r"C:\Custom\Sub\file.zip"));
+        assert_eq!(
+            legit.part_path.file_name().map(|n| n.to_string_lossy().into_owned()),
+            Some("file.zip.leanget.part".to_string())
+        );
+        assert_eq!(
+            legit.meta_path.file_name().map(|n| n.to_string_lossy().into_owned()),
+            Some("file.zip.leanget.meta".to_string())
+        );
+
+        let traversal = &loaded.items[1];
+        assert_eq!(traversal.filename, "evil.exe");
+        assert_eq!(
+            traversal.target_path.file_name().map(|n| n.to_string_lossy().into_owned()),
+            Some("evil.exe".to_string())
+        );
+        assert_eq!(traversal.target_path.parent(), Some(default_download_dir().as_path()));
+        assert!(
+            !traversal
+                .target_path
+                .components()
+                .any(|c| matches!(c, Component::ParentDir)),
+            "no parent-dir component may survive load"
+        );
+        assert_eq!(
+            traversal.part_path.file_name().map(|n| n.to_string_lossy().into_owned()),
+            Some("evil.exe.leanget.part".to_string())
+        );
+
+        let device = &loaded.items[2];
+        assert_eq!(device.filename, "_CON.txt");
+        assert_eq!(device.target_path, dir.join("_CON.txt"));
+        assert_eq!(
+            device.part_path.file_name().map(|n| n.to_string_lossy().into_owned()),
+            Some("_CON.txt.leanget.part".to_string())
+        );
+
+        let ads = &loaded.items[3];
+        assert_eq!(ads.filename, "a_stream.exe");
+        assert_eq!(ads.target_path, dir.join("a_stream.exe"));
+        assert_eq!(
+            ads.meta_path.file_name().map(|n| n.to_string_lossy().into_owned()),
+            Some("a_stream.exe.leanget.meta".to_string())
+        );
+
+        // Drive-relative targets have no absolute parent and reset to the
+        // default download directory (review P3-2).
+        let drive_relative = &loaded.items[4];
+        assert_eq!(drive_relative.filename, "rel.zip");
+        assert_eq!(
+            drive_relative.target_path,
+            default_download_dir().join("rel.zip")
+        );
+
+        // Pending entries: traversal target dropped, surviving entry synced
+        // to its row's sanitized target.
+        assert_eq!(loaded.post_processing.len(), 1, "traversal pending entry must be dropped");
+        assert_eq!(loaded.post_processing[0].id, DownloadId(3));
+        assert_eq!(loaded.post_processing[0].target_path, dir.join("_CON.txt"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn persisted_state_preserves_valid_custom_target_paths() {
+        let dir = std::env::temp_dir().join(format!(
+            "leanget_state_preserve_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        let path = dir.join("state.toml");
+        let target = PathBuf::from(r"C:\Downloads\Sub\archive (1).zip");
+        let state = PersistedState {
+            items: vec![DownloadItem {
+                id: DownloadId(1),
+                url: "https://example.com/archive (1).zip".into(),
+                filename: "archive (1).zip".into(),
+                target_path: target.clone(),
+                part_path: PathBuf::from("stored.part"),
+                meta_path: PathBuf::from("stored.meta"),
+                status: DownloadStatus::Paused,
+                total_bytes: Some(1000),
+                downloaded_bytes: 0,
+                speed_bps: 0,
+                eta_secs: None,
+                supports_ranges: false,
+                etag: None,
+                last_modified: None,
+                referrer: None,
+                user_agent: None,
+                cookies: None,
+                had_url_auth: false,
+                had_cookies: false,
+                url_auth_header: None,
+                post_phase: None,
+                post_started_unix: None,
+                created_at_unix: 1,
+                segment_progress: Vec::new(),
+                expected_sha256: None,
+                sha256_verified: None,
+                sha256_error: None,
+            }],
+            ..Default::default()
+        };
+        state.save_to(&path).expect("save state");
+        let loaded = PersistedState::load_from(&path);
+        assert_eq!(loaded.items.len(), 1);
+        assert_eq!(loaded.items[0].filename, "archive (1).zip");
+        assert_eq!(loaded.items[0].target_path, target, "valid custom path must load unchanged");
+        assert_eq!(
+            loaded.items[0].part_path.file_name().map(|n| n.to_string_lossy().into_owned()),
+            Some("archive (1).zip.leanget.part".to_string())
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
