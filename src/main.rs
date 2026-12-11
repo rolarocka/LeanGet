@@ -183,8 +183,11 @@ fn claim_single_instance(cli: &CliArgs) -> InstanceRole {
     // LG-014: three attempts so a stale-empty-discovery discard (which burns one
     // iteration via 'continue') still leaves a full claim attempt plus a forward
     // attempt to the winner.
+    // One global deadline across attempts: a wedged forward must not burn a
+    // fresh 5 s per retry and stall startup for 15 s.
+    let global_deadline = Instant::now() + Duration::from_secs(5);
     for _attempt in 0..3 {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = global_deadline;
         if let Some(existing) = published_pipe_name() {
             match forward_to_running(&existing, &forward_cmd, deadline) {
                 ForwardOutcome::Delivered => return InstanceRole::AlreadyRunning,

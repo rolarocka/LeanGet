@@ -49,10 +49,33 @@ fn create_extracted_file(path: &Path, zone: Option<&ZoneMark>) -> Result<File, S
     if let Some(zone) = zone
         && let Err(err) = zone.apply(path)
     {
-        crate::io::diag::note(&format!(
-            "Mark-of-the-Web skipped for extracted file {}: {err}",
-            path.display()
-        ));
+        // One retry: a transient AV/indexer lock on the fresh file is the
+        // usual cause. Executable-looking entries fail closed instead of
+        // landing unmarked; other files keep the logged best-effort path
+        // (non-NTFS targets can never carry the stream).
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        if let Err(err) = zone.apply(path) {
+            let executable = path
+                .extension()
+                .map(|e| e.to_string_lossy().to_ascii_lowercase())
+                .is_some_and(|e| {
+                    matches!(
+                        e.as_str(),
+                        "exe" | "msi" | "bat" | "cmd" | "ps1" | "scr" | "com" | "pif" | "reg"
+                            | "hta" | "js" | "vbs" | "jse" | "wsf" | "wsh" | "lnk"
+                    )
+                });
+            if executable {
+                return Err(format!(
+                    "Mark-of-the-Web could not be applied to {}: {err}",
+                    path.display()
+                ));
+            }
+            crate::io::diag::note(&format!(
+                "Mark-of-the-Web skipped for extracted file {}: {err}",
+                path.display()
+            ));
+        }
     }
     Ok(file)
 }

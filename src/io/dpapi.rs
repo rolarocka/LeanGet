@@ -166,7 +166,13 @@ fn base64_decode(input: &str) -> Result<Vec<u8>, String> {
 /// Seals `plain` for storage. Empty text and already-sealed text pass through unchanged
 /// (idempotent, so re-saving a loaded state never double-seals).
 pub(crate) fn seal_for_storage(plain: &str) -> Result<String, String> {
-    if plain.is_empty() || plain.starts_with(SEALED_PREFIX) {
+    if plain.is_empty() {
+        return Ok(plain.to_string());
+    }
+    // Already-sealed values pass through only if they actually unprotect:
+    // a crafted plaintext starting with the prefix must be sealed like any
+    // other secret instead of being stored verbatim.
+    if plain.starts_with(SEALED_PREFIX) && unseal_from_storage(plain).is_ok() {
         return Ok(plain.to_string());
     }
     Ok(format!(

@@ -38,6 +38,12 @@ $issVersion = (Select-String -Path 'packaging\leanget.iss' -Pattern '#define MyA
 if ("v$issVersion" -ne $Tag) { throw "packaging/leanget.iss version $issVersion does not match tag $Tag" }
 $changelogVersion = $Tag.TrimStart('v')
 if (-not (Select-String -Path 'CHANGELOG.md' -Pattern "\[${changelogVersion}\]")) { throw "CHANGELOG.md has no [$changelogVersion] section" }
+$manifestVersion = (Get-Content 'extension\manifest.json' -Raw | ConvertFrom-Json).version
+if ("v$manifestVersion" -ne $Tag) { throw "extension/manifest.json version $manifestVersion does not match tag $Tag" }
+$issVersion = (Select-String -Path 'packaging\leanget.iss' -Pattern '#define MyAppVersion "([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+if ("v$issVersion" -ne $Tag) { throw "packaging/leanget.iss version $issVersion does not match tag $Tag" }
+$changelogVersion = $Tag.TrimStart('v')
+if (-not (Select-String -Path 'CHANGELOG.md' -Pattern "\[${changelogVersion}\]")) { throw "CHANGELOG.md has no [$changelogVersion] section" }
 Write-Host "Release tag: $Tag"
 
 if (-not $SkipChecks) {
@@ -49,6 +55,13 @@ if (-not $SkipChecks) {
         node $jsTest.FullName
         if ($LASTEXITCODE -ne 0) { throw "$($jsTest.Name) failed" }
     }
+    $freshLicenses = Join-Path $env:TEMP 'leanget-THIRD_PARTY_LICENSES.fresh.txt'
+    cargo metadata --format-version 1 --locked --filter-platform x86_64-pc-windows-msvc | node packaging\gen-third-party-licenses.js $freshLicenses
+    if ($LASTEXITCODE -ne 0) { throw 'license generator failed' }
+    if ((Get-FileHash 'THIRD_PARTY_LICENSES.txt' -Algorithm SHA256).Hash -ne (Get-FileHash $freshLicenses -Algorithm SHA256).Hash) {
+        throw 'THIRD_PARTY_LICENSES.txt is stale; regenerate and commit'
+    }
+    Remove-Item $freshLicenses -ErrorAction SilentlyContinue
     cargo fmt --check
     if ($LASTEXITCODE -ne 0) {
         Write-Warning 'cargo fmt --check failed; repo-wide formatting cleanup is still pending'

@@ -727,6 +727,9 @@ impl SleepInhibitor {
             if !should_inhibit {
                 self.owner = None;
             }
+            if !should_inhibit {
+                self.owner = None;
+            }
         }
     }
 }

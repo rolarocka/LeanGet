@@ -385,6 +385,10 @@ pub struct MainView {
     power_countdown: Option<(AfterCompletionAction, u8)>,
     /// Stable focus handles for toolbar/footer/row controls (tab navigation).
     focus_handles: HashMap<SharedString, FocusHandle>,
+    /// Invoker handle to refocus when the ZIP preview closes.
+    zip_return_focus: Option<FocusHandle>,
+    /// Handle to focus at the next render (consumed once).
+    pending_focus_restore: Option<FocusHandle>,
     /// Anchored right-click context menu for a download row.
     context_menu: Option<RowContextMenu>,
     /// Remote-ZIP picker overlay (inspect a `.zip` URL and extract selected entries).
@@ -744,6 +748,8 @@ impl MainView {
             seen_completed,
             power_countdown: None,
             focus_handles: HashMap::new(),
+        zip_return_focus: None,
+        pending_focus_restore: None,
             context_menu: None,
             zip_preview: ZipPreviewController::new(),
         };
@@ -1160,6 +1166,11 @@ impl MainView {
             self.zip_preview
                 .open(url.clone(), display_name, headers.clone());
         self.context_menu = None;
+        self.prune_zip_handles();
+        self.zip_return_focus = self
+            .focus_handles
+            .get(&gpui::SharedString::from(format!("open-{}", item.id.0)))
+            .cloned();
         // Land keyboard focus inside the picker so Tab reaches entries and
         // actions immediately instead of cycling the controls behind it.
         let close_handle = self.control_handle("zip-close-btn", cx);
@@ -1311,8 +1322,26 @@ impl MainView {
     }
 
     fn close_zip_preview(&mut self, cx: &mut Context<Self>) {
+        self.prune_zip_handles();
         self.zip_preview.close();
+        let handle = self
+            .zip_return_focus
+            .take()
+            .unwrap_or_else(|| self.url_input.read(cx).focus_handle(cx));
+        self.pending_focus_restore = Some(handle);
         cx.notify();
+    }
+
+    fn prune_zip_handles(&mut self) {
+        let count = self
+            .zip_preview
+            .current()
+            .map(|s| s.entries.len())
+            .unwrap_or(0);
+        for i in 0..count {
+            self.focus_handles
+                .remove(&gpui::SharedString::from(format!("zip-entry-{i}")));
+        }
     }
 
     fn run_empty_action(&mut self, cx: &mut Context<Self>) {
@@ -1957,6 +1986,9 @@ impl Focusable for MainView {
 
 impl Render for MainView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(handle) = self.pending_focus_restore.take() {
+            window.focus(&handle);
+        }
         self.sync_taskbar_progress(window);
 
         let cfg = self.shared.config_arc();
@@ -2002,6 +2034,8 @@ impl Render for MainView {
                         move |_, app| {
                             let _ = weak_main.update(app, |main, cx| {
                                 main.show_settings = false;
+                                let handle = main.url_input.read(cx).focus_handle(cx);
+                                main.pending_focus_restore = Some(handle);
                                 cx.notify();
                             });
                         },
@@ -3214,6 +3248,7 @@ impl Render for MainView {
                                                 .text_size(px(12.0))
                                                 .line_clamp(1)
                                                 .text_ellipsis()
+                                                .tooltip(text_tooltip(theme, name.clone()))
                                                 .child(name),
                                         )
                                         .child(

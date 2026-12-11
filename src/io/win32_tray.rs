@@ -437,6 +437,9 @@ fn run_tray_loop(shared: Arc<TrayShared>, ready_tx: std::sync::mpsc::SyncSender<
         // Destroy while the userdata pointer is still valid: thread-exit
         // teardown would otherwise dispatch WM_DESTROY after the reclaim.
         let _ = DestroyWindow(hwnd);
+        // Destroy while the userdata pointer is still valid: thread-exit
+        // teardown would otherwise dispatch WM_DESTROY after the reclaim.
+        let _ = DestroyWindow(hwnd);
         // Reclaim the `Arc` stored in `GWLP_USERDATA` directly (HWND may already be destroyed).
         drop(Arc::from_raw(shared_ptr));
     }

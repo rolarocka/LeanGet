@@ -266,6 +266,9 @@ fn verify_pipe_server(pipe: &std::fs::File) -> Result<(), String> {
                 &mut needed,
             )
             .map_err(|e| format!("cannot read the token user SID: {e}"))?;
+            if (needed as usize) < std::mem::size_of::<TOKEN_USER>() {
+                return Err("token user SID buffer too small".to_string());
+            }
             Ok(buffer)
         }
     }

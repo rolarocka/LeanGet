@@ -233,11 +233,7 @@ fn read_discovery_capped(path: &Path) -> Option<String> {
 
 /// Reads and validates the published pipe name. `None` means missing, stale or tampered.
 pub fn published_pipe_name() -> Option<String> {
-    let path = pipe_name_file();
-    if fs::metadata(&path).map(|m| m.len()).unwrap_or(0) > 4096 {
-        return None;
-    }
-    let raw = fs::read_to_string(path).ok()?;
+    let raw = read_discovery_capped(&pipe_name_file())?;
     let name = raw.trim();
     valid_pipe_name(name).then(|| name.to_string())
 }

@@ -498,6 +498,23 @@ impl DownloadEngine {
             }
             return given_up;
         }
+        if self.shutting_down.load(Ordering::SeqCst)
+            || self.power_firing.load(Ordering::SeqCst)
+        {
+            // Quit/power began while probing: hand every unstarted entry back
+            // so the final flush persists it instead of losing the work.
+            if let Ok(mut guard) = self.state.lock() {
+                guard
+                    .deferred_post_processing
+                    .extend(ready.into_iter().map(|(entry, _)| entry));
+                guard
+                    .deferred_post_processing
+                    .extend(kept.into_iter().filter(|entry| {
+                        guard.items.iter().any(|item| item.id == entry.id)
+                    }));
+            }
+            return given_up;
+        }
         let mut started = Vec::new();
         if !ready.is_empty()
             && let Ok(mut guard) = self.state.lock()
@@ -1553,6 +1570,13 @@ impl DownloadEngine {
             let Ok(mut guard) = self.state.lock() else {
                 return;
             };
+            // Re-check under the lock: the entry check above races claims made
+            // while this thread waited for the lock (power gate / shutdown).
+            if self.shutting_down.load(Ordering::SeqCst)
+                || self.power_firing.load(Ordering::SeqCst)
+            {
+                return;
+            }
             // Re-check under the lock: the entry check above races claims made
             // while this thread waited for the lock (power gate / shutdown).
             if self.shutting_down.load(Ordering::SeqCst)

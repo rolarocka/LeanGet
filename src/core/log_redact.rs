@@ -180,7 +180,7 @@ fn mask_bare_assignments(text: &str) -> String {
     fn name_is_sensitive(normalized: &str) -> bool {
         [
             "token", "secret", "session", "auth", "key", "sig", "passwd", "password",
-            "credential", "jwt", "bearer", "sid", "apikey", "accesstoken",
+            "credential", "jwt", "bearer", "sid", "apikey", "accesstoken", "cookie",
         ]
         .iter()
         .any(|marker| normalized.contains(marker))
@@ -281,7 +281,15 @@ fn mask_header_literals(text: &str) -> String {
             let Some(rel) = lower[search_from..].find(header) else {
                 break;
             };
-            let value_start = search_from + rel + header.len();
+            let mut value_start = search_from + rel + header.len();
+            while value_start < out.len()
+                && matches!(out.as_bytes()[value_start], b' ' | b'\t')
+            {
+                value_start += 1;
+            }
+            if value_start < out.len() && out.as_bytes()[value_start] == b'"' {
+                value_start += 1;
+            }
             let value_end = out[value_start..]
                 .find(['\n', '\r', '"', '\''])
                 .map(|i| value_start + i)
