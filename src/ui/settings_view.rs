@@ -656,14 +656,23 @@ impl SettingsView {
         // the apply is even registered with the updater. The thread owns
         // the Quit request; the poller below only surfaces errors while
         // this view is still alive.
-        let _ = std::thread::Builder::new()
+        // Spawn failure must surface (and clear the intent): swallowing it
+        // would strand the UI in Restarting and suppress the on-exit apply.
+        if let Err(err) = std::thread::Builder::new()
             .name("leanget-update-apply".to_string())
             .spawn(move || match app_update::restart_to_apply(&manager) {
                 Ok(()) => shared.request_mode(AppMode::Quit),
                 Err(err) => {
                     let _ = tx.send(err);
                 }
-            });
+            })
+        {
+            app_update::clear_restart_intent();
+            self.update_ui =
+                UpdateUi::Failed(format!("could not start the updater thread: {err}"));
+            cx.notify();
+            return;
+        }
         cx.spawn(async move |weak_self, cx| {
             loop {
                 match rx.try_recv() {
@@ -679,7 +688,12 @@ impl SettingsView {
                             .timer(Duration::from_millis(100))
                             .await;
                     }
-                    Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        // Apply thread ended without reporting (should not
+                        // happen): unstick the intent so quit can apply.
+                        app_update::clear_restart_intent();
+                        break;
+                    }
                 }
             }
         })

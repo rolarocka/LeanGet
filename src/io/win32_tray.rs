@@ -602,6 +602,13 @@ unsafe extern "system" fn tray_wnd_proc(
             if let Some(shared) = shared_opt {
                 (shared.on_event)(TrayEvent::Quit);
             }
+            // Destroy ourselves: relying on the owner dropping the
+            // controller would ghost the tray if that never happens
+            // (WM_DESTROY completes the teardown).
+            // SAFETY: `hwnd` is this thread's own tray window.
+            unsafe {
+                let _ = DestroyWindow(hwnd);
+            }
             LRESULT(0)
         }
         WM_ENDSESSION => {

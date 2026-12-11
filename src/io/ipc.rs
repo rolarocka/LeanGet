@@ -1178,6 +1178,14 @@ fn read_pipe_line(
         }
     }
 
+    // Framing: the host always newline-terminates its request. A partial
+    // line at hangup (crash mid-write) must not be dispatched as if complete.
+    if !acc.contains(&b'\n') {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "unterminated request line",
+        ));
+    }
     Ok(String::from_utf8_lossy(&acc).into_owned())
 }
 

@@ -69,6 +69,12 @@ pub fn note_restart_intent() {
     RESTART_INTENT.store(true, Ordering::SeqCst);
 }
 
+/// Clears a recorded restart intent whose apply thread never ran (spawn
+/// failure) so the on-exit apply is not suppressed for the whole session.
+pub fn clear_restart_intent() {
+    RESTART_INTENT.store(false, Ordering::SeqCst);
+}
+
 /// Set while the restart-apply thread runs (cleared by guard on every exit).
 static RESTART_APPLY_RUNNING: AtomicBool = AtomicBool::new(false);
 

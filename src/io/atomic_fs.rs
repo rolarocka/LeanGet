@@ -60,6 +60,16 @@ pub fn rename_with_retry_unless<F: Fn() -> bool>(
     }
 
     let mut last_err = None;
+    if aborted() {
+        return Err(FsError::RenameFailed {
+            from: from.to_path_buf(),
+            to: to.to_path_buf(),
+            source: std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "rename aborted before first attempt",
+            ),
+        });
+    }
     for (attempt, delay_ms) in BACKOFF_MS.iter().enumerate() {
         match fs::rename(from, to) {
             Ok(()) => return Ok(()),
@@ -267,12 +277,12 @@ pub fn write_zone_identifier(
     if let Some(ref_url) = referrer.map(str::trim).filter(|s| !s.is_empty()) {
         let safe_ref = strip_zone_control_chars(&crate::core::log_redact::redact_log_text(ref_url));
         let safe_ref = safe_ref.split(['?', '#']).next().unwrap_or(&safe_ref);
-        content.push_str(&format!("ReferrerUrl={safe_ref}\r\n"));
+        content.push_str(&format!("ReferrerUrl={}\r\n", origin_only(safe_ref)));
     }
     if let Some(host) = host_url.map(str::trim).filter(|s| !s.is_empty()) {
         let safe_host = strip_zone_control_chars(&crate::core::log_redact::redact_log_text(host));
         let safe_host = safe_host.split(['?', '#']).next().unwrap_or(&safe_host);
-        content.push_str(&format!("HostUrl={safe_host}\r\n"));
+        content.push_str(&format!("HostUrl={}\r\n", origin_only(safe_host)));
     }
 
     let mut file = File::create(&ads_path).map_err(|err| {
@@ -288,6 +298,21 @@ pub fn write_zone_identifier(
         )
     })?;
     Ok(())
+}
+
+/// Keeps only `scheme://authority`: URL paths can carry opaque per-download
+/// tokens (`/dl/<token>/file`) that redaction (query-focused) would leave in
+/// the Mark-of-the-Web. Scheme-less values pass through unchanged.
+fn origin_only(value: &str) -> &str {
+    if let Some(scheme_end) = value.find("://") {
+        let after = &value[scheme_end + 3..];
+        match after.find('/') {
+            Some(i) => &value[..scheme_end + 3 + i],
+            None => value,
+        }
+    } else {
+        value
+    }
 }
 
 /// Removes CR/LF/NUL so a crafted referrer/host cannot inject extra `Zone.Identifier` lines.

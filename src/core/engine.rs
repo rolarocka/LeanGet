@@ -1018,6 +1018,27 @@ impl DownloadEngine {
         self.snapshot_tx.borrow().clone()
     }
 
+    /// Live (lock-read) unfinished-work check for the power-action
+    /// revalidation: the published snapshot can lag an activation that
+    /// happened after the last publish.
+    pub fn has_unfinished_work(&self) -> bool {
+        match self.state.lock() {
+            Ok(guard) => {
+                !guard.active.is_empty()
+                    || guard.items.iter().any(|i| {
+                        matches!(
+                            i.status,
+                            DownloadStatus::Queued
+                                | DownloadStatus::Probing
+                                | DownloadStatus::Downloading
+                                | DownloadStatus::Finalizing
+                        )
+                    })
+            }
+            Err(_) => false,
+        }
+    }
+
     pub fn set_speed_limit(&self, bytes_per_sec: u64) {
         if self.shutting_down.load(Ordering::SeqCst)
             || self.power_firing.load(Ordering::SeqCst)
@@ -1699,8 +1720,8 @@ impl DownloadEngine {
     pub fn cancel_remove(self: &Arc<Self>, id: DownloadId, delete_completed_file: bool) {
         // After the final flush a removal would be both unpersisted
         // (the row resurrects next start) and file-deleting behind the
-        // successor's back — refuse during teardown.
-        if self.is_shutting_down() {
+        // successor's back — refuse during teardown/power firing.
+        if self.is_shutting_down() || self.power_firing.load(Ordering::SeqCst) {
             return;
         }
         let (removed, was_active) = if let Ok(mut guard) = self.state.lock() {
@@ -1745,7 +1766,7 @@ impl DownloadEngine {
     }
 
     pub fn clear_completed(self: &Arc<Self>) {
-        if self.is_shutting_down() {
+        if self.is_shutting_down() || self.power_firing.load(Ordering::SeqCst) {
             return;
         }
         let mut changed = false;

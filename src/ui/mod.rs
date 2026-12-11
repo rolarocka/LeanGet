@@ -230,7 +230,12 @@ impl SharedAppContext {
             };
             self.update_config(|cfg| cfg.last_visible_mode = last);
         }
-        self.mode_tx.send_replace(mode);
+        let previous = self.mode_tx.send_replace(mode);
+        // Lost-update guard: a Quit sent concurrently between our entry
+        // check and this send_replace must win — restore it.
+        if previous == AppMode::Quit && mode != AppMode::Quit {
+            self.mode_tx.send_replace(AppMode::Quit);
+        }
     }
 
     pub fn current_mode(&self) -> AppMode {

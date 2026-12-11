@@ -90,9 +90,23 @@ pub(in crate::core) async fn sync_part_file(file: &Arc<File>) -> bool {
 }
 
 pub(in crate::core) fn load_part_meta(path: &Path) -> Option<PartMeta> {
-    // Resume metadata is a few KiB of JSON; never load a huge/corrupt file whole.
-    let raw = crate::io::atomic_fs::read_capped(path, 16 * 1024 * 1024)?;
-    serde_json::from_slice(&raw).ok()
+    // Resume metadata is a few KiB of JSON (≤64 segment records); never load
+    // a huge/corrupt file whole, and reject absurd segment counts before
+    // any downstream sort/partition work runs on them.
+    let raw = crate::io::atomic_fs::read_capped(path, 256 * 1024)?;
+    let meta: PartMeta = serde_json::from_slice(&raw).ok()?;
+    if meta.segments.len() > 64 {
+        return None;
+    }
+    if meta.segments.iter().any(|seg| {
+        seg.start > seg.end
+            || (seg.end - seg.start)
+                .checked_add(1)
+                .is_none_or(|len| seg.downloaded > len)
+    }) {
+        return None;
+    }
+    Some(meta)
 }
 
 /// Reads resume metadata on the blocking pool so the 2-worker network runtime keeps servicing

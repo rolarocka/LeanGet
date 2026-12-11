@@ -197,6 +197,15 @@ impl DownloadEngine {
                             .total_bytes_downloaded
                             .saturating_add(item.downloaded_bytes);
                     }
+                    Err(TaskAbort::Paused)
+                        if matches!(entry.status, DownloadStatus::Finalizing) =>
+                    {
+                        // Gate-interrupted post-processing: stay Finalizing
+                        // (persisted state + load synthesis resume the rest).
+                        entry.speed_bps = 0;
+                        entry.eta_secs = None;
+                        entry.post_phase = None;
+                    }
                     Err(TaskAbort::Paused) if resume_after_stop => {
                         entry.status = DownloadStatus::Queued;
                         entry.speed_bps = 0;
@@ -258,8 +267,14 @@ impl DownloadEngine {
         // Picked up again after a restart: the file is already in place, so nothing is
         // transferred and a pause or removal cannot turn it back into a download.
         if matches!(item.status, DownloadStatus::Finalizing) {
-            self.post_process(item, cancel_rx).await;
-            return Ok(());
+            let finished = self.post_process(item, cancel_rx).await;
+            return if finished {
+                Ok(())
+            } else {
+                // Gate-interrupted: keep the row Finalizing (see the
+                // outcome arm) so the remaining steps resume next start.
+                Err(TaskAbort::Paused)
+            };
         }
         // Spawn-after-lock window: activation happened under the state lock
         // but this task starts polling here — a shutdown/power gate claimed
@@ -609,8 +624,12 @@ impl DownloadEngine {
         self.sync_item_metadata(item);
         self.persist_state_off_runtime().await;
 
-        self.post_process(item, cancel_rx).await;
-        Ok(())
+        let finished = self.post_process(item, cancel_rx).await;
+        if finished {
+            Ok(())
+        } else {
+            Err(TaskAbort::Paused)
+        }
     }
 
     /// SHA-256 verification and auto-extraction of a finished file. Failures are reported on the
@@ -619,11 +638,14 @@ impl DownloadEngine {
     /// skips whatever step has not started and aborts the running step cooperatively; the
     /// finished file stays and counts as completed. `Pause` is ignored here so that quitting
     /// or `Pause All` cannot silently discard the remaining steps.
+    /// Returns `false` when a gate (flush/shutdown/power) interrupted the
+    /// remaining steps — the caller must keep the row Finalizing so the
+    /// work resumes next start instead of being marked Completed.
     async fn post_process(
         &self,
         item: &mut DownloadItem,
         cancel_rx: &watch::Receiver<StopReason>,
-    ) {
+    ) -> bool {
         #[cfg(test)]
         {
             let gate = self
@@ -649,24 +671,27 @@ impl DownloadEngine {
             })
             .unwrap_or((true, false, false));
 
-        let is_cancelled = || {
-            // The final flush (and, during quit teardown, the shutdown
-            // gate itself) stops remaining steps: quit is tearing down,
-            // and the persisted Finalizing state (re-synthesized on load
-            // if needed) resumes the work next start with the file still
-            // in place. A firing power action likewise must not let
-            // hash/extract/recycle keep writing files into the OS
-            // sleep/shutdown.
+        // Explicit user cancel finishes the row as Completed (steps
+        // skipped by request). A *gate* interruption (final flush,
+        // shutdown, firing power action) must instead report
+        // "not finished" so the row stays Finalizing: only Finalizing
+        // rows get their pending post-processing synthesized at load,
+        // so marking Completed here would silently lose the remaining
+        // hash/extract steps forever.
+        let explicit_cancel = || {
+            matches!(
+                *cancel_rx.borrow(),
+                StopReason::CancelPostProcessing | StopReason::CancelRemove
+            )
+        };
+        let gate_cancelled = || {
             self.final_flush_done.load(Ordering::SeqCst)
                 || self.shutting_down.load(Ordering::SeqCst)
                 || self.power_firing.load(Ordering::SeqCst)
-                || matches!(
-                    *cancel_rx.borrow(),
-                    StopReason::CancelPostProcessing | StopReason::CancelRemove
-                )
         };
+        let is_cancelled = || explicit_cancel() || gate_cancelled();
         if is_cancelled() {
-            return;
+            return !gate_cancelled();
         }
 
         if let Some(expected) = item.expected_sha256.clone() {
@@ -686,7 +711,7 @@ impl DownloadEngine {
                 .await;
             watcher.abort();
             if is_cancelled() || flag.load(Ordering::SeqCst) {
-                return;
+                return !gate_cancelled();
             }
             let outcome = match hashed {
                 Ok(Ok(actual)) => Ok(actual),
@@ -702,7 +727,7 @@ impl DownloadEngine {
 
         if should_extract && is_supported_archive(&item.target_path) {
             if is_cancelled() {
-                return;
+                return !gate_cancelled();
             }
             item.post_phase = Some(PostPhase::Extracting);
             if item.post_started_unix.is_none() {
@@ -776,6 +801,7 @@ impl DownloadEngine {
                 }
             }
         }
+        true
     }
 
     /// Sidecar proving that a 0-byte target is LeanGet's own claim placeholder, not a foreign
@@ -910,7 +936,7 @@ fn finalize_on_disk(
     if aborted() {
         return (
             item,
-            Err(TaskAbort::Failed("shutting down".to_string())),
+            Err(TaskAbort::Paused),
         );
     }
     // A truncated/forged .part whose meta claims full segments must not be
@@ -971,7 +997,7 @@ fn finalize_on_disk(
         let _ = fs::remove_file(&marker);
         return (
             item,
-            Err(TaskAbort::Failed("shutting down".to_string())),
+            Err(TaskAbort::Paused),
         );
     }
     if let Err(err) =

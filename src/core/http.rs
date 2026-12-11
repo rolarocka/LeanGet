@@ -746,10 +746,17 @@ impl DownloadEngine {
             if !has_attachment && is_html_interstitial(ct.as_deref(), &effective_name) {
                 return Err(TaskAbort::Failed(WEB_PAGE_INSTEAD_OF_FILE.to_string()));
             }
-            let total_from_range = headers
-                .get(CONTENT_RANGE)
-                .and_then(|v| v.to_str().ok())
-                .and_then(parse_content_range_total);
+            // A Content-Range on a 200 is not authoritative for the total
+            // (the lax parse would accept any `x/<n>`); only 206/416
+            // responses carry a meaningful range total.
+            let total_from_range = if status == StatusCode::OK {
+                None
+            } else {
+                headers
+                    .get(CONTENT_RANGE)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(parse_content_range_total)
+            };
             let total_bytes = total_from_range.or_else(|| {
                 if status == StatusCode::OK {
                     headers

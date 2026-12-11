@@ -59,7 +59,9 @@ pub fn pick_folder(owner_hwnd: Option<isize>) -> Result<Option<PathBuf>, ShellEr
         let item = dialog.GetResult()?;
         let raw_pwstr: PWSTR = item.GetDisplayName(SIGDN_FILESYSPATH)?;
         let _guard = CoTaskMemGuard(raw_pwstr.0.cast());
-        let path_str = raw_pwstr.to_string().unwrap_or_default();
+        // Decode failure is an error, not a cancel: conflating the two
+        // would silently swallow the user's folder choice.
+        let path_str = raw_pwstr.to_string()?;
         if path_str.is_empty() {
             Ok(None)
         } else {

@@ -597,6 +597,12 @@ fn main() -> ExitCode {
             let mut last_completed_count = rx.borrow().stats.total_completed_count;
 
             loop {
+                // Drop the tray Arc promptly at teardown: holding it here
+                // would defer TrayController::drop (and its stop posts)
+                // until runtime shutdown, after the pipe drop.
+                if shared_monitor.engine.is_shutting_down() {
+                    break;
+                }
                 let snap = rx.borrow().clone();
                 // Throttle the body while idle: snapshots publish at 20 Hz
                 // while active, but tooltip/balloon/power decisions only
@@ -675,14 +681,10 @@ fn main() -> ExitCode {
                 }
                 if let Some(action) = shared_monitor.take_due_power_action() {
                     shared_monitor.set_after_completion_action(AfterCompletionAction::None);
-                    // Re-validate against the live snapshot: work queued during the countdown
+                    // Re-validate against live state (not the possibly-stale
+                    // published snapshot): work queued during the countdown
                     // must not be interrupted by sleep/shutdown.
-                    let live = shared_monitor.engine.snapshot();
-                    let busy = live.running_tasks > 0
-                        || live
-                            .items
-                            .iter()
-                            .any(|i| matches!(i.status, DownloadStatus::Queued));
+                    let busy = shared_monitor.engine.has_unfinished_work();
                     if !busy && shared_monitor.engine.try_begin_power_action() {
                         // Sleep/shutdown block while the OS handles the request: keep them off
                         // the two-worker network runtime. The intake gate claimed above
@@ -692,8 +694,7 @@ fn main() -> ExitCode {
                             AfterCompletionAction::Sleep => {
                                 let engine = Arc::clone(&shared_monitor.engine);
                                 tokio::task::spawn_blocking(move || {
-                                    let live = engine.snapshot();
-                                    if live.running_tasks > 0 || live.has_queued {
+                                    if engine.has_unfinished_work() {
                                         Ok(())
                                     } else {
                                         sleep_system()
@@ -704,8 +705,7 @@ fn main() -> ExitCode {
                             AfterCompletionAction::Shutdown => {
                                 let engine = Arc::clone(&shared_monitor.engine);
                                 tokio::task::spawn_blocking(move || {
-                                    let live = engine.snapshot();
-                                    if live.running_tasks > 0 || live.has_queued {
+                                    if engine.has_unfinished_work() {
                                         Ok(())
                                     } else {
                                         shutdown_system()
@@ -848,6 +848,11 @@ fn main() -> ExitCode {
     // or mutate state after the final flushes. The engine gate goes with it:
     // tray callbacks, the resume thread and the schedule tick check it in
     // schedule_queue/add_download and stay inert from here on.
+    // Auto-clear must run before the shutdown gate: clear_completed
+    // (rightly) refuses mutations during teardown.
+    if shared.config_snapshot().auto_clear_completed_on_exit {
+        engine.clear_completed();
+    }
     engine.begin_shutdown();
     if let Some(server) = &ipc_server {
         server.begin_shutdown();
@@ -856,9 +861,6 @@ fn main() -> ExitCode {
     engine.wait_for_active_tasks(QUIT_GRACE);
     if engine.snapshot().running_tasks > 0 {
         diag::note("quit: work still running after the grace period; it resumes at the next start");
-    }
-    if shared.config_snapshot().auto_clear_completed_on_exit {
-        engine.clear_completed();
     }
     engine.forgive_interrupted_post_processing();
     if let Some(handle) = &resume_handle {

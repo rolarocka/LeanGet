@@ -185,22 +185,30 @@ fn decode_percent_name(name: &str) -> String {
             _ => None,
         }
     }
-    let bytes = name.as_bytes();
-    let mut out = String::with_capacity(name.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
-        {
-            out.push(((hi << 4) | lo) as u8 as char);
-            i += 3;
-        } else {
-            out.push(bytes[i] as char);
-            i += 1;
+    // Fixpoint (bounded): multi-encoded names (%252574oken) decode level by level.
+    let mut current = name.to_string();
+    for _ in 0..6 {
+        let bytes = current.as_bytes();
+        let mut out = String::with_capacity(current.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'%'
+                && i + 2 < bytes.len()
+                && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+            {
+                out.push(((hi << 4) | lo) as u8 as char);
+                i += 3;
+            } else {
+                out.push(bytes[i] as char);
+                i += 1;
+            }
         }
+        if out == current {
+            break;
+        }
+        current = out;
     }
-    out
+    current
 }
 
 /// Masks sensitive `key=value` / `"key":"value"` assignments outside URL query
@@ -223,7 +231,7 @@ fn mask_bare_assignments(text: &str) -> String {
         let boundary = i == 0
             || matches!(
                 bytes[i - 1],
-                b' ' | b'\t' | b'"' | b'\'' | b'{' | b',' | b'.' | b';' | b'('
+                b' ' | b'\t' | b'"' | b'\'' | b'{' | b',' | b'.' | b';' | b'(' | b'[' | b':' | b'='
             );
         if boundary {
             let mut j = i;

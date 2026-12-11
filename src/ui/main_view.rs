@@ -390,8 +390,6 @@ pub struct MainView {
     zip_return_focus: Option<FocusHandle>,
     /// Settings invoker handle to refocus when the panel closes.
     settings_return_focus: Option<FocusHandle>,
-    /// Settings invoker handle to refocus when the panel closes.
-    settings_return_focus: Option<FocusHandle>,
     /// Handle to focus at the next render (consumed once).
     pending_focus_restore: Option<FocusHandle>,
     /// Anchored right-click context menu for a download row.
@@ -756,7 +754,6 @@ impl MainView {
             focus_handles: HashMap::new(),
         zip_return_focus: None,
         settings_return_focus: None,
-        settings_return_focus: None,
         pending_focus_restore: None,
             context_menu: None,
             zip_preview: ZipPreviewController::new(),
@@ -1116,18 +1113,20 @@ impl MainView {
             self.speed_input_error = None;
             let handle = self.control_handle("speed-pill", cx);
             self.pending_focus_restore = Some(handle);
-            let handle = self.control_handle("speed-pill", cx);
-            self.pending_focus_restore = Some(handle);
         } else if self.duplicate_prompt.is_some() {
             let handle = self.url_input.read(cx).focus_handle(cx);
             self.pending_focus_restore = Some(handle);
             self.duplicate_prompt = None;
         } else if self.power_countdown.is_some() {
+            let handle = self.url_input.read(cx).focus_handle(cx);
+            self.pending_focus_restore = Some(handle);
             self.shared.cancel_power_countdown();
             self.shared
                 .set_after_completion_action(AfterCompletionAction::None);
             self.power_countdown = None;
         } else if let Some((url, _)) = self.clipboard_candidate.clone() {
+            let handle = self.url_input.read(cx).focus_handle(cx);
+            self.pending_focus_restore = Some(handle);
             self.dismiss_clipboard_url(url, cx);
         } else {
             return;
@@ -1161,6 +1160,10 @@ impl MainView {
         self.shared.toggle_focus_mode();
         self.show_speed_menu = false;
         self.speed_input_error = None;
+        // Closing via the pill's mode toggle restores focus like every
+        // other speed-menu close path.
+        let handle = self.control_handle("speed-pill", cx);
+        self.pending_focus_restore = Some(handle);
         cx.notify();
     }
 

@@ -2450,3 +2450,64 @@ TOCTOU (needs handle-verified open), archive mid-extraction swap (needs
 a Windows probe), total-path length caps, Velopack verify→apply seam,
 shell verbatim paths beyond the manifest flag, tray/identity
 negative-test fixtures, PR CI quota decision.
+
+## 49. AIO review round 17 — seventeenth phone wave - 2026-12-11
+
+Fresh blind round on `9e19309`, then fixes (same compile caveat):
+
+- **Compile fix (P0):** `MainView` declared `settings_return_focus`
+  twice (field + initializer) — every build would have failed with
+  E0124. One pair removed. (Found by the round-17 R5/R9 pass; the
+  long-standing absence of pre-merge CI is exactly why it survived.)
+- **Post-processing gate regression (wave 16):** gate-interrupted
+  post-processing now reports "not finished" (`post_process` returns
+  bool; explicit user cancel still finishes as Completed) and the
+  completion arm keeps the row **Finalizing** — so load-time synthesis
+  resumes hash/extract next start instead of silently losing the
+  remaining steps by marking Completed.
+- **Finalize gate-abort:** returns `Paused` (part/meta retained,
+  resumable) instead of `Failed("shutting down")`.
+- **Auto-clear on exit:** runs before `begin_shutdown` again (the
+  wave-15 teardown gate had silently disabled the feature).
+- **Mode lost-update:** `request_mode` restores Quit if it was
+  overwritten by a concurrent send (`send_replace` previous value).
+- **Power revalidation:** uses a live lock-read
+  (`has_unfinished_work`) instead of the published snapshot, at both
+  the countdown check and inside the blocking OS-call jobs.
+- **Monitor tray lifetime:** the tray monitor breaks its loop when the
+  engine starts shutting down, so the controller drops (and posts its
+  stop) at teardown instead of after the pipe release.
+- **Restart spawn failure:** a failed apply-thread spawn surfaces
+  `Failed` and clears the intent; a disconnected poller channel also
+  clears it (`clear_restart_intent`).
+- **Clear/cancel power gate:** both now also refuse while a power
+  action fires.
+- **Rename first attempt:** `rename_with_retry_unless` checks the abort
+  predicate before the first attempt too.
+- **Escape focus restore:** power-countdown and clipboard-chip Escape
+  dismissals restore focus to the URL input; the speed menu's
+  focus-mode toggle close restores to the pill; a duplicated restore
+  assignment in the speed-menu Escape arm removed.
+- **Tray WM_CLOSE:** destroys the tray window after firing Quit instead
+  of relying on the owner dropping the controller (no ghost tray).
+- **Folder picker:** a display-name decode failure is an error, not a
+  silent cancel.
+- **MOTW origin:** `ReferrerUrl`/`HostUrl` keep only `scheme://authority`
+  — URL paths (which can carry opaque per-download tokens) no longer
+  reach the Zone.Identifier stream.
+- **Redaction:** bare-assignment boundaries include `[`, `:` and `=`;
+  parameter-name percent-decoding is a bounded fixpoint.
+- **IPC framing:** an unterminated request line (client hangup
+  mid-write) is rejected instead of dispatched as complete.
+- **Part-meta caps:** reads capped at 256 KiB (was 16 MiB); segment
+  count ≤64 and per-segment range sanity validated at load.
+
+Still open: section 33 steps 2-5 (first: the compile gate, now two
+P0-class breaks found by reading — the `this.shared` clone from round
+12 and this duplicate field), tick-clone/frame-cost designs (measure
+first), context-menu keyboard operation and virtualized-list
+scroll-to-focused (GPUI design + compile), `.part` check-then-open
+TOCTOU (needs handle-verified open), archive mid-extraction swap (needs
+a Windows probe), total-path length caps, Velopack verify→apply seam,
+shell verbatim paths beyond the manifest flag, tray/identity
+negative-test fixtures, PR CI quota decision.
