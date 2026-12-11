@@ -483,8 +483,10 @@ impl DownloadEngine {
             ready.push((entry, target_path));
         }
 
-        if self.shutting_down.load(Ordering::SeqCst) {
-            // Quit began while probing: hand every unstarted entry back so the
+        if self.shutting_down.load(Ordering::SeqCst)
+            || self.power_firing.load(Ordering::SeqCst)
+        {
+            // Quit/power began while probing: hand every unstarted entry back so the
             // final flush persists it instead of losing the work.
             if let Ok(mut guard) = self.state.lock() {
                 guard

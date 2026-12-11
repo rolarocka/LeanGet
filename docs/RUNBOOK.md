@@ -1484,3 +1484,84 @@ handle-verified open), archive mid-extraction swap (needs a Windows probe),
 finalize/cancel orphan races (hypotheses), apply-path staging TOCTOU inside
 Velopack (needs a seam), shell verbatim paths beyond the manifest flag,
 tray/identity negative-test fixtures, PR CI quota decision.
+
+## 39. AIO review round 7 — eighth phone wave - 2026-12-11
+
+Fresh blind round on `20b480a`, then fixes (same compile caveat):
+
+- **Compile fix:** settings restart-update cloned `this.shared` where no
+  `this` exists in that method (`&self.shared` now) — would have failed the
+  PC compile gate.
+- **Engine gates:** `start_now`/`download_next`/`retry_failed`/`resume_all`
+  honor `shutting_down` + `power_firing` like `add_download` already did;
+  `schedule_queue` re-checks both flags under the state lock before
+  activating; resume re-checks after its disk probes and hands unstarted
+  deferred entries back instead of losing them when quit/power began.
+- **Resume thread:** quit joins it boundedly (10 s) before the final
+  flushes (handle kept instead of discarded).
+- **Power claim:** `try_begin_power_action` refuses while `shutting_down`,
+  so a due countdown cannot fire into quit teardown.
+- **Apply claims:** `apply_pending_on_exit` claims the download gate itself
+  (CAS enter, held across verify) instead of only loading the flag;
+  `restart_to_apply` already claimed first (round 6) — pending is now
+  fetched only after both claims.
+- **Mismatch quarantine widened:** size-mismatch errors (not only hash
+  mismatches) delete package + record at verify time.
+- **Live persist jobs:** `flush_state` marks the final flush; late
+  off-runtime persist jobs and dirty marks become no-ops after it, so a
+  wedged task finishing after the quit waits cannot rename a stale
+  snapshot over a successor's file.
+- **Exclusive-create writes:** atomic temps and the finalize claim marker
+  already used `create_new` (section 35); update-package downloads and
+  the diag log now unlink a planted symlink at their target before
+  opening. The `.part` check-then-open TOCTOU residual remains (needs a
+  handle-verified open; PC wave).
+- **IDs:** duplicate ids in loaded state keep only the first row;
+  `add_download` rejects with `IdSpaceExhausted` instead of colliding on
+  `u64::MAX` forever.
+- **Read caps before allocation:** discovery/record/config/meta reads go
+  through `atomic_fs::read_capped` (open + `take(cap+1)`) or an inline
+  bounded read; `peek_extension_id` capped at 64 KiB.
+- **Redaction residuals:** valueless parameters mask the whole parameter,
+  double-encoded separators are decoded between two mask passes, dotted
+  parameter names are recognized, bare/`"key":"value"` assignments and
+  `Proxy-Authorization:`/`Set-Cookie:`/`Bearer`/`Basic`/JWT shapes are
+  masked (+ unit asserts).
+- **Archive staging:** failure cleanups use `remove_staging_dir` (link
+  itself removed, never followed) and per-entry directory creation goes
+  through `create_dir_all_checked` (no-symlink-component below staging).
+- **Remote-ZIP symlinks:** external attributes parsed; symlink entries
+  are unselectable and refused at extraction.
+- **Stored filename/target:** re-sanitized and rebuilt on load.
+- **Tray stop:** `DestroyWindow` on the stop path and before the Arc
+  reclaim on every loop exit; stop-check timer result is logged.
+- **SleepInhibitor:** owner resets on successful deactivate.
+- **Image lookups:** growth retry only on `ERROR_INSUFFICIENT_BUFFER`;
+  token-user SID reads validate the reported length before dereferencing
+  (app and host).
+- **Pipe-client SID** (round 5) verified present; **taskbar `IsWindow`**
+  gates added at the remaining raw-HWND entry points via `checked_hwnd`.
+- **Keyboard:** ZIP picker focuses Close on open and restores invoker
+  focus on close (one-shot pending restore consumed at render; Esc goes
+  through `close_zip_preview` now, pruning row handles); Escape cancels
+  the power countdown and dismisses the clipboard chip; banner and ZIP
+  actions are keyboard-operable; speed menu focuses its first pill on
+  open; ZIP entry names and mini bar titles carry full-text tooltips.
+  Context-menu focus-on-open and roving focus remain PC-wave design work.
+- **Batch intake:** publishes coalesced via `add_downloads_batch` (IPC);
+  visible rows borrow from the snapshot Arc; SpeedDisplay skips
+  untracked inactive rows.
+- **CI/release:** license-freshness step in the release workflow (hard
+  fail), tag check also requires a CHANGELOG section, `release-local.ps1`
+  verifies manifest/ISS/CHANGELOG versions against the tag and license
+  freshness inside its checks block (duplicate block removed), and
+  `go-live-check.ps1` cross-checks the Velopack pin across
+  Cargo.toml / release.yml / release-local.ps1.
+- **Site claim:** hero subtitle no longer promises "focus everywhere".
+
+Still open: section 33 steps 2-5, tick-clone/frame-cost designs (measure
+first), context-menu focus-on-open, `.part` check-then-open TOCTOU (needs
+handle-verified open), archive mid-extraction swap (needs a Windows probe),
+finalize/cancel orphan races (hypotheses), apply-path staging TOCTOU inside
+Velopack (needs a seam), shell verbatim paths beyond the manifest flag,
+tray/identity negative-test fixtures, PR CI quota decision.

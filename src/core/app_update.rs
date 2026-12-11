@@ -624,7 +624,7 @@ fn verify_pending_package(pending: &VelopackAsset) -> Result<(), String> {
     let record = read_staged_package();
     let result = verify_staged_package_with_record(pending, &path, record.as_ref());
     if let Err(err) = &result
-        && err.contains("failed its integrity check")
+        && (err.contains("failed its integrity check") || err.contains("signed feed announced"))
     {
         // Digest mismatch: the staged bytes are not what the signed feed
         // announced. Quarantine package + record so the next check does not
@@ -702,13 +702,16 @@ pub fn apply_pending_on_exit() -> Option<String> {
     if APPLY_SCHEDULED.swap(true, Ordering::SeqCst) {
         return None;
     }
-    let result = (|| {
-        if DOWNLOAD_IN_FLIGHT.load(Ordering::SeqCst) {
-            // Quitting detached the download thread mid-flight; its digest record is
-            // written only on completion. Leave the staged package for the next start
-            // instead of applying it unverified.
+    // Claim the download gate itself (not just load it): a download starting
+    // after this check would rewrite the staged package under the verify.
+    let in_flight = match DownloadInFlight::enter() {
+        Ok(guard) => guard,
+        Err(_) => {
+            APPLY_SCHEDULED.store(false, Ordering::SeqCst);
             return None;
         }
+    };
+    let result = (|| {
         let manager = UpdateManager::new(NoneSource {}, None, None).ok()?;
         let pending = manager.get_update_pending_restart()?;
         match apply_pending(&manager, &pending, ApplyMode::OnExit) {
@@ -716,6 +719,7 @@ pub fn apply_pending_on_exit() -> Option<String> {
             Err(err) => Some(format!("update {} could not be scheduled: {err}", pending.Version)),
         }
     })();
+    drop(in_flight);
     if result.is_none() {
         APPLY_SCHEDULED.store(false, Ordering::SeqCst);
     }

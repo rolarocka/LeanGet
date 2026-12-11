@@ -230,6 +230,21 @@ pub fn clamp_rect_to_monitor_at_point(rect: PhysicalRect, point: PhysicalPoint) 
 
 /// Configures the floating Mini-View window as `HWND_TOPMOST` + `WS_EX_TOOLWINDOW`
 /// so it stays cleanly above other apps without cluttering Alt+Tab.
+/// Validates a caller-supplied raw HWND: nonzero and still a real window.
+/// A recycled handle value must never receive style/capture/flash calls.
+fn checked_hwnd(hwnd_raw: isize) -> Option<HWND> {
+    if hwnd_raw == 0 {
+        return None;
+    }
+    let hwnd = HWND(hwnd_raw as *mut _);
+    // SAFETY: IsWindow only queries validity; nothing is dereferenced.
+    if unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+        Some(hwnd)
+    } else {
+        None
+    }
+}
+
 pub fn configure_mini_window(hwnd_raw: isize) -> Result<(), Win32WindowError> {
     if hwnd_raw == 0 {
         return Err(Win32WindowError::InvalidHwnd);
@@ -280,10 +295,9 @@ pub fn configure_mini_window(hwnd_raw: isize) -> Result<(), Win32WindowError> {
 
 /// Applies Windows 11 DWM backdrop material (`None`, `Acrylic`, `Mica`) on supported builds.
 pub fn apply_mini_backdrop(hwnd_raw: isize, backdrop: MiniBackdrop) {
-    if hwnd_raw == 0 {
+    let Some(hwnd) = checked_hwnd(hwnd_raw) else {
         return;
-    }
-    let hwnd = HWND(hwnd_raw as *mut _);
+    };
     let material = match backdrop {
         MiniBackdrop::None => DWMSBT_NONE,
         MiniBackdrop::Mica => DWMSBT_MAINWINDOW,
@@ -302,10 +316,9 @@ pub fn apply_mini_backdrop(hwnd_raw: isize, backdrop: MiniBackdrop) {
 
 /// Tells DWM whether the window frame (title bar, Mica tint) should render dark.
 pub fn set_immersive_dark_mode(hwnd_raw: isize, dark: bool) {
-    if hwnd_raw == 0 {
+    let Some(hwnd) = checked_hwnd(hwnd_raw) else {
         return;
-    }
-    let hwnd = HWND(hwnd_raw as *mut _);
+    };
     let value = windows::core::BOOL::from(dark);
     // SAFETY: `hwnd` is a valid top-level window handle and `value` is a stack `BOOL`.
     unsafe {
@@ -321,10 +334,9 @@ pub fn set_immersive_dark_mode(hwnd_raw: isize, dark: bool) {
 /// Extends the DWM frame over the whole client area (`true`) so a system backdrop can render
 /// behind transparent client pixels, or restores the default frame (`false`).
 pub fn extend_frame_into_client_area(hwnd_raw: isize, extend: bool) {
-    if hwnd_raw == 0 {
+    let Some(hwnd) = checked_hwnd(hwnd_raw) else {
         return;
-    }
-    let hwnd = HWND(hwnd_raw as *mut _);
+    };
     let m = if extend { -1 } else { 0 };
     let margins = windows::Win32::UI::Controls::MARGINS {
         cxLeftWidth: m,
@@ -489,10 +501,9 @@ pub fn shutdown_system() -> Result<(), Win32WindowError> {
 
 /// Moves and resizes `hwnd_raw` to `rect` in physical pixels without changing Z-order or focus.
 pub fn set_window_bounds(hwnd_raw: isize, rect: PhysicalRect) {
-    if hwnd_raw == 0 {
+    let Some(hwnd) = checked_hwnd(hwnd_raw) else {
         return;
-    }
-    let hwnd = HWND(hwnd_raw as *mut _);
+    };
     // SAFETY: `hwnd` is a valid window handle owned by this process.
     unsafe {
         let _ = SetWindowPos(
@@ -516,10 +527,9 @@ pub fn get_cursor_pos() -> Option<PhysicalPoint> {
 }
 
 pub fn set_capture(hwnd_raw: isize) {
-    if hwnd_raw == 0 {
+    let Some(hwnd) = checked_hwnd(hwnd_raw) else {
         return;
-    }
-    let hwnd = HWND(hwnd_raw as *mut _);
+    };
     // SAFETY: `hwnd` is a valid window handle owned by this thread.
     unsafe {
         let _ = SetCapture(hwnd);
@@ -534,21 +544,20 @@ pub fn release_capture() {
 }
 
 pub fn is_window_minimized(hwnd_raw: isize) -> bool {
-    if hwnd_raw == 0 {
+    let Some(hwnd) = checked_hwnd(hwnd_raw) else {
         return false;
-    }
-    let hwnd = HWND(hwnd_raw as *mut _);
+    };
     // SAFETY: `hwnd` is checked non-null and owned by this process.
     unsafe { IsIconic(hwnd).as_bool() }
 }
 
 pub fn flash_taskbar_icon(hwnd_raw: isize) {
-    if hwnd_raw == 0 {
+    let Some(hwnd) = checked_hwnd(hwnd_raw) else {
         return;
-    }
+    };
     let info = FLASHWINFO {
         cbSize: size_of::<FLASHWINFO>() as u32,
-        hwnd: HWND(hwnd_raw as *mut _),
+        hwnd,
         dwFlags: FLASHW_TRAY,
         uCount: 3,
         dwTimeout: 0,
@@ -560,10 +569,9 @@ pub fn flash_taskbar_icon(hwnd_raw: isize) {
 }
 
 pub fn get_window_rect(hwnd_raw: isize) -> Option<PhysicalRect> {
-    if hwnd_raw == 0 {
+    let Some(hwnd) = checked_hwnd(hwnd_raw) else {
         return None;
-    }
-    let hwnd = HWND(hwnd_raw as *mut _);
+    };
     let mut rect = RECT::default();
     // SAFETY: `hwnd` is checked non-null and `rect` is a valid stack `RECT`.
     let ok = unsafe { GetWindowRect(hwnd, &mut rect).is_ok() };
@@ -576,10 +584,9 @@ pub fn get_window_rect(hwnd_raw: isize) -> Option<PhysicalRect> {
 }
 
 pub fn set_window_position(hwnd_raw: isize, pos: PhysicalPoint) {
-    if hwnd_raw == 0 {
+    let Some(hwnd) = checked_hwnd(hwnd_raw) else {
         return;
-    }
-    let hwnd = HWND(hwnd_raw as *mut _);
+    };
     // SAFETY: `hwnd` is checked non-null; `SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE` moves only.
     unsafe {
         let _ = SetWindowPos(

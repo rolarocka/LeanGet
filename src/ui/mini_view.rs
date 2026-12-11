@@ -1136,6 +1136,7 @@ fn render_mini_detail_row(
                         .text_size(px(13.0))
                         .text_color(theme.text_primary)
                         .line_clamp(1).text_ellipsis()
+                        .tooltip(text_tooltip(theme, item.filename.clone()))
                         .child(item.filename.clone()),
                 )
                 .child(
@@ -1150,6 +1151,7 @@ fn render_mini_detail_row(
                 .text_size(px(13.0))
                 .text_color(theme.text_muted)
                 .line_clamp(1).text_ellipsis()
+                .tooltip(text_tooltip(theme, status_text.clone()))
                 .child(status_text)),
         )
         .child(bar)

@@ -645,7 +645,7 @@ impl SettingsView {
         // GPUI UI thread.
         self.update_ui = UpdateUi::Restarting;
         cx.notify();
-        let shared = Arc::clone(&this.shared);
+        let shared = Arc::clone(&self.shared);
         cx.spawn(async move |weak_self, cx| {
             let result = cx
                 .background_executor()

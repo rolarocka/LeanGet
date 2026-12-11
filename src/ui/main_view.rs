@@ -337,6 +337,7 @@ pub struct MainView {
     status_filter: StatusFilter,
     show_settings: bool,
     show_speed_menu: bool,
+    speed_menu_was_open: bool,
     status_error: Option<String>,
     taskbar: Option<TaskbarProgress>,
     /// A new row arrived since the last frame; the next render flashes the taskbar icon.
@@ -720,6 +721,7 @@ impl MainView {
             status_filter: StatusFilter::All,
             show_settings: false,
             show_speed_menu: false,
+            speed_menu_was_open: false,
             status_error: None,
             taskbar,
             pending_taskbar_flash: false,
@@ -1089,7 +1091,7 @@ impl MainView {
 
     fn on_close_overlay(&mut self, _: &CloseOverlay, _: &mut Window, cx: &mut Context<Self>) {
         if self.zip_preview.current().is_some() {
-            self.zip_preview.close();
+            self.close_zip_preview(cx);
         } else if self.context_menu.is_some() {
             self.context_menu = None;
         } else if self.show_speed_menu {
@@ -2070,6 +2072,12 @@ impl Render for MainView {
         } else {
             Vec::new()
         };
+        if self.show_speed_menu && !self.speed_menu_was_open {
+            if let Some(first) = pill_handles.first() {
+                window.focus(first);
+            }
+        }
+        self.speed_menu_was_open = self.show_speed_menu;
 
         let search_query = self.search_input.read(cx).text().trim().to_ascii_lowercase();
         let has_failed = self.snapshot.has_error;
