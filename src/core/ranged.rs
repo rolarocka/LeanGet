@@ -1008,6 +1008,16 @@ impl DownloadEngine {
         let part_path = item.part_path.clone();
         let file = Arc::new(
             tokio::task::spawn_blocking(move || {
+                if part_path
+                    .symlink_metadata()
+                    .map(|m| m.file_type().is_symlink())
+                    .unwrap_or(false)
+                {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::AlreadyExists,
+                        "part path is a symbolic link; refusing to follow it",
+                    ));
+                }
                 OpenOptions::new()
                     .create(true)
                     .write(true)

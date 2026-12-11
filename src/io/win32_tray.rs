@@ -32,6 +32,8 @@ const WM_TRAY_BALLOON: u32 = WM_APP + 4;
 
 /// Timer id used to retry adding the notification icon until the shell accepts it.
 const TIMER_ICON_RETRY: usize = 1;
+/// Timer id for the periodic stop-request recheck inside the message loop.
+const TIMER_STOP_CHECK: usize = 2;
 const ICON_RETRY_INTERVAL_MS: u32 = 3_000;
 
 /// Balloons queued while the tray thread is busy (e.g. in the popup menu loop); oldest dropped first.
@@ -399,6 +401,14 @@ fn run_tray_loop(shared: Arc<TrayShared>, ready_tx: std::sync::mpsc::SyncSender<
                 "tray start timed out earlier; exiting the detached tray loop",
             );
         } else {
+            // Periodic stop recheck on this thread's own window: the ready
+            // timeout can fire after the pre-loop check above (while the loop
+            // is already blocked in GetMessageW), and the WM_TIMER arm in the
+            // wndproc then posts the quit that ends the loop.
+            // SAFETY: `hwnd` is this thread's live window; a null TIMERPROC posts WM_TIMER to it.
+            unsafe {
+                let _ = SetTimer(Some(hwnd), TIMER_STOP_CHECK, 250, None);
+            }
             let mut msg = MSG::default();
             while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
                 DispatchMessageW(&msg);
@@ -494,6 +504,17 @@ unsafe extern "system" fn tray_wnd_proc(
             {
                 cancel_icon_retry(hwnd);
                 flush_pending_balloons(hwnd, shared);
+            }
+            LRESULT(0)
+        }
+        WM_TIMER if wparam.0 == TIMER_STOP_CHECK => {
+            if let Some(shared) = shared_opt
+                && shared.stop_requested.load(Ordering::Acquire)
+            {
+                // SAFETY: PostQuitMessage only posts to this thread's own queue.
+                unsafe {
+                    PostQuitMessage(0);
+                }
             }
             LRESULT(0)
         }

@@ -645,15 +645,21 @@ impl SettingsView {
         // GPUI UI thread.
         self.update_ui = UpdateUi::Restarting;
         cx.notify();
+        let shared = Arc::clone(&this.shared);
         cx.spawn(async move |weak_self, cx| {
             let result = cx
                 .background_executor()
                 .spawn(async move { app_update::restart_to_apply(&manager) })
                 .await;
+            if result.is_ok() {
+                // Quit must not depend on this view still existing: closing to
+                // tray drops the entity, but the updater is already waiting
+                // for this process to exit and restart it.
+                shared.request_mode(AppMode::Quit);
+            }
             let _ = weak_self.update(cx, |this, cx| {
-                match result {
-                    Ok(()) => this.shared.request_mode(AppMode::Quit),
-                    Err(err) => this.update_ui = UpdateUi::Failed(err),
+                if let Err(err) = result {
+                    this.update_ui = UpdateUi::Failed(err);
                 }
                 cx.notify();
             });

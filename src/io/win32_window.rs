@@ -35,7 +35,7 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     FLASHW_TRAY, FLASHWINFO, FlashWindowEx, GWL_EXSTYLE, GetCursorPos, GetWindowLongW,
-    GetWindowRect, HWND_TOPMOST, IsIconic, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+    GetWindowRect, HWND_TOPMOST, IsIconic, IsWindow, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
     SWP_NOSIZE, SWP_NOZORDER, SetWindowLongW, SetWindowPos, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
 };
 
@@ -635,6 +635,10 @@ impl TaskbarProgress {
             return;
         }
         let hwnd = HWND(hwnd_raw as *mut _);
+        // SAFETY: IsWindow only queries validity of the caller-supplied handle.
+        if !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+            return;
+        }
         let flags = match state {
             TaskbarProgressState::NoProgress => TBPF_NOPROGRESS,
             TaskbarProgressState::Normal => TBPF_NORMAL,
@@ -652,6 +656,10 @@ impl TaskbarProgress {
             return;
         }
         let hwnd = HWND(hwnd_raw as *mut _);
+        // SAFETY: IsWindow only queries validity of the caller-supplied handle.
+        if !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+            return;
+        }
         // SAFETY: `self.list` is an initialized `ITaskbarList3` on this thread.
         unsafe {
             let _ = self.list.SetProgressValue(hwnd, completed, total);

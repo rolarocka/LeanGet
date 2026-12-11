@@ -575,13 +575,15 @@ fn main() -> ExitCode {
                 .map(|i| i.id)
                 .collect();
             let mut pruned_ids_revision = rx.borrow().ids_revision;
+            let mut last_completed_count = rx.borrow().stats.total_completed_count;
 
             loop {
                 let snap = rx.borrow().clone();
                 // Downloads are never re-added under the same id, so forgetting ids that left
                 // the list keeps this set bounded across a long session. The id set only changes
                 // when rows are inserted or removed, not on the 20 Hz progress updates.
-                if snap.ids_revision != pruned_ids_revision {
+                let membership_changed = snap.ids_revision != pruned_ids_revision;
+                if membership_changed {
                     let live_ids: HashSet<DownloadId> = snap.items.iter().map(|i| i.id).collect();
                     seen_completed.retain(|id| live_ids.contains(id));
                     pruned_ids_revision = snap.ids_revision;
@@ -606,20 +608,24 @@ fn main() -> ExitCode {
                 }
                 let notify_enabled = shared_monitor.config_arc().notify_on_complete;
                 let mut completed_now = 0usize;
-                for item in snap.items.iter() {
-                    if matches!(item.status, DownloadStatus::Completed)
-                        && seen_completed.insert(item.id)
-                    {
-                        completed_now += 1;
-                        if notify_enabled && let Some(ref t) = tray_monitor {
-                            t.show_balloon("Download completed", &item.filename);
+                // Scan only when completions or membership may have changed;
+                // progress-only snapshots (the 20 Hz common case) skip the O(n) pass.
+                if membership_changed
+                    || snap.stats.total_completed_count != last_completed_count
+                {
+                    last_completed_count = snap.stats.total_completed_count;
+                    for item in snap.items.iter() {
+                        if matches!(item.status, DownloadStatus::Completed)
+                            && seen_completed.insert(item.id)
+                        {
+                            completed_now += 1;
+                            if notify_enabled && let Some(ref t) = tray_monitor {
+                                t.show_balloon("Download completed", &item.filename);
+                            }
                         }
                     }
                 }
-                let has_queued = snap
-                    .items
-                    .iter()
-                    .any(|i| matches!(i.status, DownloadStatus::Queued));
+                let has_queued = snap.has_queued;
                 if completed_now > 0 && snap.running_tasks == 0 && !has_queued {
                     match shared_monitor.after_completion_action() {
                         AfterCompletionAction::OpenFolder => {
@@ -786,16 +792,16 @@ fn main() -> ExitCode {
     // Orderly quit: ask transfers to pause and give them a moment to flush their resume metadata
     // (including `.leanget.meta`), then record the final state. Post-processing that is already
     // past the transfer stage is allowed to finish within the same deadline.
+    // Refuse new IPC commands first: begin_shutdown waits out any in-flight
+    // dispatch, so nothing can start new work during the pause grace below
+    // or mutate state after the final flushes.
+    if let Some(server) = &ipc_server {
+        server.begin_shutdown();
+    }
     engine.pause_all();
     engine.wait_for_active_tasks(QUIT_GRACE);
     if engine.snapshot().running_tasks > 0 {
         diag::note("quit: work still running after the grace period; it resumes at the next start");
-    }
-    // Refuse new IPC commands before the final flushes: begin_shutdown waits
-    // out any in-flight dispatch, so nothing can mutate state after the
-    // config/state snapshots below are taken.
-    if let Some(server) = &ipc_server {
-        server.begin_shutdown();
     }
     if shared.config_snapshot().auto_clear_completed_on_exit {
         engine.clear_completed();
@@ -824,6 +830,12 @@ fn main() -> ExitCode {
     // started would silently resurrect stale queue state.
     if !engine.wait_for_state_writer(Duration::from_secs(30)) {
         diag::note("quit: state writer still running after the bounded wait; detaching it");
+    }
+    // Off-runtime persist jobs (spawn_blocking snapshots) are not the debounced
+    // writer: wait them out too, or the pipe could be released while one still
+    // renames a state snapshot over a successor instance's file.
+    if !engine.wait_for_persist_jobs(Duration::from_secs(10)) {
+        diag::note("quit: off-runtime persist jobs still running after the bounded wait; detaching them");
     }
 
     // Tear down tray, UI context, engine, and Tokio runtime BEFORE releasing the IPC pipe so a

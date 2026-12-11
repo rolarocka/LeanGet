@@ -124,7 +124,11 @@ fn published_pipe_name() -> Option<String> {
     let base = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
-    let raw = std::fs::read_to_string(base.join("LeanGet").join("ipc-pipe")).ok()?;
+    let path = base.join("LeanGet").join("ipc-pipe");
+    if std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0) > 4096 {
+        return None;
+    }
+    let raw = std::fs::read_to_string(path).ok()?;
     let name = raw.trim();
     valid_pipe_name(name).then(|| name.to_string())
 }

@@ -417,6 +417,18 @@ impl DownloadEngine {
             // Reserving a multi-gigabyte file can take a while: keep it off the runtime.
             let part_path = item.part_path.clone();
             let file = tokio::task::spawn_blocking(move || {
+                // A planted symlink at the predictable .part name must not
+                // redirect the reserve/truncate/set_len into another file.
+                if part_path
+                    .symlink_metadata()
+                    .map(|m| m.file_type().is_symlink())
+                    .unwrap_or(false)
+                {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::AlreadyExists,
+                        "part path is a symbolic link; refusing to follow it",
+                    ));
+                }
                 let file = OpenOptions::new()
                     .create(true)
                     .read(true)
@@ -905,7 +917,22 @@ fn claim_final_target_on_disk(
                     item.target_path = candidate;
                 }
                 let marker = DownloadEngine::claim_marker_for(&item.target_path);
-                if let Err(err) = fs::write(&marker, b"") {
+                // Exclusive-create the marker: on a taken name (stale or planted
+                // symlink) unlink the name itself first, never write through it.
+                let marker_result = OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&marker)
+                    .or_else(|err| {
+                        if err.kind() == std::io::ErrorKind::AlreadyExists {
+                            let _ = fs::remove_file(&marker);
+                            OpenOptions::new().write(true).create_new(true).open(&marker)
+                        } else {
+                            Err(err)
+                        }
+                    })
+                    .map(|_| ());
+                if let Err(err) = marker_result {
                     let _ = fs::remove_file(&item.target_path);
                     return Err(TaskAbort::Failed(format!(
                         "failed to create finalization marker: {err}"

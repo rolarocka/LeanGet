@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -49,6 +49,8 @@ pub enum EngineError {
     UnsupportedScheme,
     #[error("download {0:?} not found")]
     NotFound(DownloadId),
+    #[error("download id space exhausted")]
+    IdSpaceExhausted,
     #[error("HTTP error: {0}")]
     Http(#[from] reqwest::Error),
     #[error("unexpected HTTP status {0}")]
@@ -225,6 +227,9 @@ pub struct DownloadEngine {
     pub(in crate::core) host_caps: Arc<Mutex<HashMap<String, (u8, Instant)>>>,
     pub(in crate::core) state: Arc<Mutex<EngineState>>,
     pub(in crate::core) state_persister: StatePersister,
+    /// spawn_blocking persist jobs currently running (tracked so quit can wait
+    /// them out before releasing the IPC pipe; see `wait_for_persist_jobs`).
+    pub(in crate::core) persist_jobs_in_flight: Arc<AtomicUsize>,
     pub(in crate::core) snapshot_tx: watch::Sender<EngineSnapshot>,
     pub(in crate::core) ticker_running: AtomicBool,
     /// Lets a test hold a task between the final rename and its post-processing.
@@ -399,6 +404,7 @@ impl DownloadEngine {
             host_caps: Arc::new(Mutex::new(HashMap::new())),
             state,
             state_persister,
+            persist_jobs_in_flight: Arc::new(AtomicUsize::new(0)),
             snapshot_tx,
             ticker_running: AtomicBool::new(false),
             #[cfg(test)]
@@ -917,6 +923,11 @@ impl DownloadEngine {
                 break (guard, candidate);
             }
         };
+        if guard.next_id == u64::MAX
+            && guard.items.iter().any(|i| i.id.0 == u64::MAX)
+        {
+            return Err(EngineError::IdSpaceExhausted);
+        }
         let id = DownloadId(guard.next_id);
         guard.next_id = guard.next_id.saturating_add(1);
         let filename = target_path
@@ -1684,7 +1695,35 @@ impl DownloadEngine {
     /// Critical transitions (completion/finalization) still write immediately, on the blocking
     /// pool so the 2-worker network runtime keeps servicing other bodies.
     pub(in crate::core) async fn persist_state_off_runtime(&self) {
-        let _ = tokio::task::spawn_blocking(self.state_persister.persist_job()).await;
+        let job = self.state_persister.persist_job();
+        self.persist_jobs_in_flight.fetch_add(1, Ordering::SeqCst);
+        let counter = Arc::clone(&self.persist_jobs_in_flight);
+        let _ = tokio::task::spawn_blocking(move || {
+            struct Decrement(Arc<AtomicUsize>);
+            impl Drop for Decrement {
+                fn drop(&mut self) {
+                    self.0.fetch_sub(1, Ordering::SeqCst);
+                }
+            }
+            let _guard = Decrement(counter);
+            let _ = job();
+        })
+        .await;
+    }
+
+    /// Bounded quit wait for off-runtime persist jobs, called while this
+    /// process still owns the IPC pipe (same successor protection as
+    /// `wait_for_state_writer`): a job still writing must not rename its
+    /// snapshot over a successor instance's newer state file.
+    pub fn wait_for_persist_jobs(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        while self.persist_jobs_in_flight.load(Ordering::SeqCst) > 0 {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        true
     }
 
     /// UI-triggered mutations mark the state dirty; the worker debounces and coalesces writes.

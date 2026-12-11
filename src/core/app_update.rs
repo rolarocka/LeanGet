@@ -512,7 +512,11 @@ fn record_staged_package(update: &PackageUpdate) -> Result<(), String> {
 }
 
 fn read_staged_package() -> Option<StagedPackage> {
-    let raw = std::fs::read_to_string(staged_package_path()).ok()?;
+    let path = staged_package_path();
+    if std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0) > 64 * 1024 {
+        return None;
+    }
+    let raw = std::fs::read_to_string(path).ok()?;
     toml::from_str(&raw).ok()
 }
 

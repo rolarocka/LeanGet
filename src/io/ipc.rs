@@ -226,7 +226,11 @@ where
 
 /// Reads and validates the published pipe name. `None` means missing, stale or tampered.
 pub fn published_pipe_name() -> Option<String> {
-    let raw = fs::read_to_string(pipe_name_file()).ok()?;
+    let path = pipe_name_file();
+    if fs::metadata(&path).map(|m| m.len()).unwrap_or(0) > 4096 {
+        return None;
+    }
+    let raw = fs::read_to_string(path).ok()?;
     let name = raw.trim();
     valid_pipe_name(name).then(|| name.to_string())
 }
@@ -504,6 +508,15 @@ fn verify_pipe_client(pipe: &OwnedPipeHandle) -> Result<(), IpcError> {
         GetNamedPipeClientProcessId(pipe.0, &mut client_pid)?;
         let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, client_pid)?;
         let process = OwnedProcessHandle(process);
+        // Same-user pinning in both directions: a dropped-in copy of the
+        // native host beside a portable exe still runs as this user, but a
+        // foreign user's process must never dispatch either.
+        let mut raw_token = HANDLE::default();
+        OpenProcessToken(process.0, TOKEN_QUERY, &mut raw_token)?;
+        let token = OwnedTokenHandle(raw_token);
+        if token_user_sid_string(token.0)? != current_user_sid_string()? {
+            return Err(IpcError::WrongClientImage);
+        }
         let image = process_image_path(process.0)?;
         let expected = std::env::current_exe().map_err(|_| IpcError::WrongClientImage)?;
         if pipe_server_image_is_leanget(&image, &expected) {

@@ -562,6 +562,10 @@ impl PersistedState {
                         }
                     }
                 }
+                // Duplicate ids would make finish/cancel hit the wrong row;
+                // corrupt state keeps the first occurrence of each id.
+                let mut seen_ids = std::collections::HashSet::new();
+                state.items.retain(|item| seen_ids.insert(item.id));
                 if unseal_failures > 0 {
                     crate::io::diag::note(&format!(
                         "dropped {unseal_failures} sealed referrer(s) that could not be unsealed (different Windows user or machine?)"

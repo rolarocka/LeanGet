@@ -47,6 +47,34 @@ pub fn redact_log_text(input: &str) -> String {
             .any(|marker| normalized.contains(marker))
     };
 
+    fn decode_percent_name(name: &str) -> String {
+        fn hex_val(b: u8) -> Option<u32> {
+            match b {
+                b'0'..=b'9' => Some((b - b'0') as u32),
+                b'a'..=b'f' => Some((b - b'a' + 10) as u32),
+                b'A'..=b'F' => Some((b - b'A' + 10) as u32),
+                _ => None,
+            }
+        }
+        let bytes = name.as_bytes();
+        let mut out = String::with_capacity(name.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'%'
+                && i + 2 < bytes.len()
+                && let (Some(hi), Some(lo)) =
+                    (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+            {
+                out.push(((hi << 4) | lo) as u8 as char);
+                i += 3;
+            } else {
+                out.push(bytes[i] as char);
+                i += 1;
+            }
+        }
+        out
+    }
+
     fn normalized_param_name(name: &str) -> String {
         name.chars()
             .filter(|c| *c != '-' && *c != '_')
@@ -64,33 +92,56 @@ pub fn redact_log_text(input: &str) -> String {
         .replace("%26", "&")
         .replace("%3D", "=")
         .replace("%3d", "=");
+    let cleaned = mask_header_literals(&cleaned);
 
     let mut out = String::with_capacity(cleaned.len());
     let mut rest = cleaned.as_str();
     while !rest.is_empty() {
         // A parameter starts after '?'/'&'/'#'; its name runs until '=' or another delimiter.
         let bytes = rest.as_bytes();
-        if matches!(bytes[0], b'?' | b'&' | b'#') {
-            let name_len = rest[1..]
-                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))
-                .unwrap_or(rest.len() - 1);
+        if matches!(bytes[0], b'?' | b'&' | b'#' | b';') {
+            // Name scan also consumes %XX pairs so percent-encoded names
+            // (%74oken=…) are decoded and recognized below.
+            let name_len = {
+                let name_bytes = rest[1..].as_bytes();
+                let mut i = 0;
+                while i < name_bytes.len() {
+                    let b = name_bytes[i];
+                    if b.is_ascii_alphanumeric() || b == b'-' || b == b'_' {
+                        i += 1;
+                    } else if b == b'%'
+                        && i + 2 < name_bytes.len()
+                        && name_bytes[i + 1].is_ascii_hexdigit()
+                        && name_bytes[i + 2].is_ascii_hexdigit()
+                    {
+                        i += 3;
+                    } else {
+                        break;
+                    }
+                }
+                i
+            };
             let name_end = 1 + name_len;
             if name_len > 0
                 && name_end < rest.len()
                 && bytes[name_end] == b'='
-                && is_sensitive_param(&normalized_param_name(&rest[1..name_end]))
+                && is_sensitive_param(&normalized_param_name(&decode_percent_name(
+                    &rest[1..name_end],
+                )))
             {
                 out.push_str(&rest[..=name_end]);
                 out.push_str("***");
                 rest = &rest[name_end + 1..];
                 let end = rest
-                    .find(['&', '#', ' ', '\t', '\r', '\n', '"', '\'', ')'])
+                    .find(['&', ';', '#', ' ', '\t', '\r', '\n', '"', '\'', ')'])
                     .unwrap_or(rest.len());
                 rest = &rest[end..];
                 continue;
             }
             if name_len > 0
-                && is_sensitive_param(&normalized_param_name(&rest[1..name_end]))
+                && is_sensitive_param(&normalized_param_name(&decode_percent_name(
+                    &rest[1..name_end],
+                )))
             {
                 // Valueless sensitive parameter (?token&next=…): mask it too.
                 out.push_str(&rest[..name_end]);
@@ -105,6 +156,33 @@ pub fn redact_log_text(input: &str) -> String {
             rest = &rest[ch.len_utf8()..];
         } else {
             break;
+        }
+    }
+    out
+}
+
+/// Masks the values of `Authorization:` and `Cookie:` header literals that
+/// appear in dumped header/error text; the parameter masking in the main
+/// pass cannot see those shapes.
+fn mask_header_literals(text: &str) -> String {
+    let mut out = text.to_string();
+    for header in ["authorization:", "cookie:"] {
+        let mut search_from = 0;
+        loop {
+            let lower = out.to_ascii_lowercase();
+            let Some(rel) = lower[search_from..].find(header) else {
+                break;
+            };
+            let value_start = search_from + rel + header.len();
+            let value_end = out[value_start..]
+                .find(['\n', '\r', '"', '\''])
+                .map(|i| value_start + i)
+                .unwrap_or(out.len());
+            let value = &out[value_start..value_end];
+            let leading = value.len() - value.trim_start().len();
+            let masked = format!("{}***", &value[..leading]);
+            out.replace_range(value_start..value_end, &masked);
+            search_from = value_start + masked.len();
         }
     }
     out
@@ -187,6 +265,15 @@ mod tests {
         assert!(redacted.contains("token=***"), "{redacted}");
         assert!(redacted.contains("bearer=***"), "{redacted}");
         assert!(!redacted.contains("enc"), "{redacted}");
+        // Semicolon separators, percent-encoded names, and header literals.
+        let raw = "https://example.com/a.zip?ok=1;%74oken=pctsecret;second=keep";
+        let redacted = redact_log_text(raw);
+        assert!(!redacted.contains("pctsecret"), "{redacted}");
+        assert!(redacted.contains("second=keep"), "{redacted}");
+        let raw = "Authorization: Bearer abc123 Cookie: session=xyz789";
+        let redacted = redact_log_text(raw);
+        assert!(!redacted.contains("abc123"), "{redacted}");
+        assert!(!redacted.contains("xyz789"), "{redacted}");
     }
 
     #[test]

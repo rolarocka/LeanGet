@@ -1176,6 +1176,61 @@ objects anywhere, that is the expected first fix commit, not a surprise.
 - **PR/push CI:** only with your Actions-quota go (AR-029); until then the
   release workflow is the only CI, by documented decision.
 
+## 34. AIO review round 3 — fourth phone wave - 2026-12-11
+
+Fresh blind round on `df7b5d1` (1×P1-class crash was already fixed in
+section 32; this round: 0 new P0, severity recalibrated by the lead).
+Landed here, same compile caveat (PC gates §33 step 1 outstanding):
+
+- **Quit intake window:** `begin_shutdown` now runs before `pause_all`, so
+  no IPC dispatch can start work during the pause grace or after the final
+  flush snapshots (round 2's gate placement was after both).
+- **Persist jobs tracked:** off-runtime `spawn_blocking` persist jobs are
+  counted (`persist_jobs_in_flight`, drop-guard decrements) and quit waits
+  for them boundedly (`wait_for_persist_jobs`) before releasing the pipe —
+  previously only the debounced writer was joined.
+- **Settings restart quit:** the success path requests Quit through the
+  shared context directly, not only through the possibly-dropped view.
+- **Download claim:** the in-flight flag is a CAS claim; a second download
+  fails instead of overwriting the first one's flag and staged path.
+- **Exclusive-create writes:** atomic temp files and the finalize claim
+  marker use `create_new` (with sequence retry / unlink-recreate), and both
+  `.part` open sites refuse a symlinked part path instead of truncating
+  through it.
+- **ID saturation:** duplicate ids in a loaded state file keep only the
+  first row; `add_download` rejects once `u64::MAX` is actually taken
+  (`EngineError::IdSpaceExhausted`).
+- **Read caps before allocation:** pipe-discovery files (8 KiB budget via
+  4096-byte cap) and the staged-package record (64 KiB) are length-checked
+  from metadata before reading; the host's discovery loop included.
+- **Manifest:** `longPathAware` added (app-side opt-in; the machine-side
+  `LongPathsEnabled` registry value still applies).
+- **Redaction residuals:** `;` parameter separator, percent-encoded
+  parameter names decoded before matching, `Authorization:`/`Cookie:`
+  header literals masked (+ unit asserts).
+- **Tray stop recheck:** a 250 ms `WM_TIMER` on the tray thread rechecks
+  `stop_requested` inside the message loop, closing the race where the
+  timeout fired after the pre-loop check.
+- **Pipe-client SID:** `verify_pipe_client` also pins the client token SID
+  to the current user (symmetric with the server check).
+- **Taskbar HWND validity:** `set_state`/`set_value` gate on `IsWindow`.
+- **Tray monitor scans:** completion scan runs only on membership/completion
+  count change; `has_queued` comes from the snapshot instead of an O(n) rescan.
+- **README keyboard claim** now states plainly that context menus, the ZIP
+  picker and notification banners are mouse-driven for now.
+
+Still open (unchanged from §33): sandbox update E2E (AR-001), tick-clone and
+frame-cost measurements + caches (AR-038/004/005), keyboard surfaces and
+roving focus (AR-006/025/043/045), startup-resume deferral (AR-024), shell
+verbatim paths beyond the manifest flag (AR-018), strict Content-Range end
+(AR-012), archive-staging mid-swap TOCTOU (needs a Windows probe; std
+`remove_dir_all` semantics on links), finalize/cancel orphan races
+(AR-048/049, hypotheses), raw-HWND entry gates beyond the taskbar
+(AR-061), licence-notice CI freshness (AR-066, needs a tested CI step),
+row-cap decision (AR-039), tray/identity negative-test fixtures (AR-041/042),
+i18n/a11y (AR-026), PR CI quota decision (AR-029), Remote-ZIP buffered-entry
+reachability, apply-path staging TOCTOU inside Velopack (needs a seam).
+
 ## 32. AIO review round 2 — third phone wave - 2026-12-11
 
 A fresh blind AIO round (R0–R10) on `3fc23ac` found one P1 and several P2s,

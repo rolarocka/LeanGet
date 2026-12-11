@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 use std::ffi::OsString;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -144,20 +144,35 @@ where
         })?;
     }
 
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
     let file_name = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "file".to_string());
     sweep_stale_tmp_files(path, &file_name);
-    let tmp_path = path.with_file_name(format!("{file_name}.tmp.{pid}.{seq}"));
+    // Exclusive-create the temp file: the predictable <pid>.<seq> name must
+    // never truncate through a planted symlink. On a taken name, advance the
+    // sequence and retry instead of following the link.
+    let mut attempt = 0u32;
+    let (tmp_path, mut file) = loop {
+        let candidate = path.with_file_name(format!("{file_name}.tmp.{pid}.{seq}"));
+        match OpenOptions::new().write(true).create_new(true).open(&candidate) {
+            Ok(created) => break (candidate, created),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists && attempt < 64 => {
+                seq = seq.wrapping_add(1);
+                attempt += 1;
+            }
+            Err(source) => {
+                return Err(FsError::Io {
+                    path: candidate,
+                    source,
+                });
+            }
+        }
+    };
 
     let write_result = (|| -> Result<(), FsError> {
-        let mut file = File::create(&tmp_path).map_err(|source| FsError::Io {
-            path: tmp_path.clone(),
-            source,
-        })?;
         file.write_all(bytes).map_err(|source| FsError::Io {
             path: tmp_path.clone(),
             source,
