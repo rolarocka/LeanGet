@@ -1077,6 +1077,105 @@ AR-006 roving focus, AR-018 shell verbatim paths, AR-024 resume deferral,
 AR-025 ZIP-preview keyboard, AR-026 i18n/a11y, AR-027 timeout integration
 test, AR-029 PR CI (quota/owner), Remote-ZIP buffered-entry reachability.
 
+## 33. PC checklist — everything the phone pass could not do - 2026-12-11
+
+Written from the phone host after sections 29–32, for the owner working at
+the PC later. Repo HEAD at writing time: `1741394` on `main`
+(= `origin/main`). Work top to bottom; tick off only with observed evidence
+(WINDOWS-VERIFICATION header rule). Nothing here needs the phone again.
+
+### 1. Pull and compile-verify the phone waves (do this first)
+
+```powershell
+git pull --ff-only
+cargo clippy --all-targets -- -D warnings
+cargo test
+node extension\batch.test.js
+node extension\sender.test.js
+node extension\protocol.test.js
+node extension\eligibility.test.js
+node extension\timeout.test.js
+git grep -nI -E '[[:blank:]]+$'
+cargo build --release
+$smoke = "$env:TEMP\leanget-smoke"; New-Item -ItemType Directory -Force $smoke | Out-Null
+Copy-Item target\release\leanget.exe $smoke -Force; Set-Content "$smoke\portable.flag" 'portable=1'
+(Start-Process "$smoke\leanget.exe" -ArgumentList '--smoke-exit-ms','1200' -Wait -PassThru).ExitCode
+(Start-Process "$smoke\leanget.exe" -ArgumentList '--tray','--smoke-exit-ms','1200' -Wait -PassThru).ExitCode
+```
+
+All three smokes/gates must exit 0 (portable copy only — the `target\` exe
+would rewrite the real `%APPDATA%\LeanGet` profile; close a running tray
+instance before the release build or it fails with `os error 5`). The phone
+waves touched `http.rs`, `app_update.rs`, `ipc.rs`, `persist.rs`,
+`config.rs`, `log_redact.rs`, `task.rs`, `ranged.rs`, `remote_zip.rs`,
+`part_file.rs`, `archive.rs`, `dpapi.rs`, `win32_tray.rs`, `win32_window.rs`,
+`win32_shell.rs`, `main.rs`, `ui/mod.rs`, `leanget_host.rs` — if the compiler
+objects anywhere, that is the expected first fix commit, not a surprise.
+
+### 2. Windows-only verification walks
+
+- **Update E2E (AR-001, the P1):** run `docs/WINDOWS-VERIFICATION.md`
+  §§0–3 in a Sandbox/fresh VM (signed feed, installer, check → download →
+  restart-apply, apply-on-exit, tamper + missing-package cases) and the
+  3-version delta chain from section 24. Record evidence in §8 there.
+- **Tray/Mini visuals:** popup-menu click, Mini View from tray, balloon +
+  tooltip rendering, taskbar progress/flash — still UNVERIFIED (section 28
+  covered the synthetic lifecycle only).
+- **M2 Zero-VRAM number:** Task Manager → GPU memory (dedicated column):
+  window open vs ~5 s after close-to-tray, plus reopen latency. Until then
+  every public wording stays at "roughly zero" (section 31).
+- **DPI sanity:** PerMonitorV2 steps (100 %/150 %/200 %, mixed monitors,
+  maximize/restore around the tray transition).
+
+### 3. Negative probes and missing tests
+
+- **IPC identity negatives (AR-042):** connect a non-LeanGet process to the
+  pipe from `%LOCALAPPDATA%\LeanGet\ipc-pipe` and send a framed
+  `{"cmd":"ping","v":1}` — expect refusal + log line, no dispatch. Then a
+  renamed-exe client. Once fixtures exist, drop the `cfg(test)` basename
+  allowances in `ipc.rs`/`leanget_host.rs`.
+- **Tray events (AR-041):** scripted message-pump test — left-click restores
+  window, menu Quit exits 0, balloon queued while menu open drains after.
+- **DPAPI seal failure (AR-009 follow-up):** needs an injectable seal fn to
+  force failure in a unit test (proxy save must abort, referrer must drop).
+- **AR-012 fixtures before any strictness change:** local range servers
+  returning end > requested, malformed end, and `*` total; decide strict vs
+  slice-tolerant from those results only.
+- **AR-048/049/052 probes:** cancel-remove during finalize (orphan target?),
+  download added during power countdown, planted junction at the `.part`
+  name (writes must not follow the link).
+- **Remote-ZIP buffering:** find production callers of the buffered
+  decompress/fetch APIs (`remote_zip.rs:699ff`, `:860ff`); stream them or
+  delete the dead API.
+
+### 4. Code wave (compile-verify each step on the PC)
+
+- Measure first: engine tick deep-clone when a snapshot is retained
+  (AR-038), per-frame index rebuild + Mini clone list (AR-004/005) with
+  1k/5k seeded rows in a portable test profile. Then: progress side-table
+  or clone-avoidance, filtered-index cache keyed correctly (status changes
+  do not bump `ids_revision` — key must include them), Mini `uniform_list`.
+- Keyboard operation: context menu, ZIP preview, banners (AR-043/044/045)
+  via the existing `focus_button`; roving focus + scroll-into-view for
+  off-screen rows (AR-006; Settings already has a scroll-to-focused pattern).
+- Startup resume deferral after first paint (AR-024); shell verbatim (`\\?\`)
+  paths (AR-018 remainder); `IsWindow`/result checks in `win32_window`
+  (AR-061); `build.rs` expect only if read strictly (AR-062).
+- Row-list growth: decide cap vs archival for completed rows (AR-039).
+- i18n string table + accessibility semantics when GPUI supports them
+  (AR-026); licence-notice freshness check in CI (AR-066).
+
+### 5. Owner decisions (unchanged, listed here once)
+
+- **Public switch:** your explicit "public", then GO-LIVE Gate 1
+  (`gh repo edit rolarocka/LeanGet --visibility public` + anonymous 200s).
+- **Custody whereabouts:** manifest-key location and feed-signing-key
+  offline-backup location (names/places only, never key material).
+- **Stores:** Chrome account (one-time 5 USD) + Edge Partner Center, then
+  GO-LIVE Gate 3; SignPath application carries Gate 4 after public.
+- **PR/push CI:** only with your Actions-quota go (AR-029); until then the
+  release workflow is the only CI, by documented decision.
+
 ## 32. AIO review round 2 — third phone wave - 2026-12-11
 
 A fresh blind AIO round (R0–R10) on `3fc23ac` found one P1 and several P2s,
