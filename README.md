@@ -85,7 +85,7 @@ An always-on-top floating bar that snaps to screen edges, shrinks to a tiny pill
 - **Native touches**: taskbar progress and flash, a sleep inhibitor while downloading, Explorer reveal, and an automatic Do-Not-Disturb guard that stays quiet during fullscreen games and presentations.
 - **After-completion hooks**: open the folder, sleep, or shut down, with a 15 second cancelable countdown.
 - **Clipboard sniffer, duplicate guard, retry failed, re-auth for expired browser sessions**, and a right-click menu on every row.
-- **Keyboard first**: everything is reachable with `Tab`, `Enter` and `Space`, with visible focus rings. Icon-only buttons explain themselves in a tooltip.
+- **Keyboard first**: in-view controls are reachable with `Tab`, `Enter` and `Space`, with visible focus rings (scroll to bring more rows into view). Icon-only buttons explain themselves in a tooltip.
 
 ### Browser integration
 A small Manifest V3 extension for Chrome, Brave and Edge hands downloads to LeanGet through Native Messaging.
@@ -129,7 +129,7 @@ flowchart LR
     EXT["Chromium Extension (MV3)\nextension/"] -->|"Native Messaging\n(4-byte LE JSON)"| HOST["leanget-host.exe\nsrc/bin/leanget_host.rs"]
     HOST -->|"Named Pipe\nper-user, current-user DACL"| IPC["IpcServer\nsrc/io/ipc.rs"]
     IPC --> ENG["DownloadEngine (Tokio)\nsrc/core/engine.rs"]
-    ENG -->|"20 Hz watch::Receiver"| UI["GPUI Full / Mini / Tray (0 VRAM)\nsrc/ui/"]
+    ENG -->|"20 Hz watch::Receiver"| UI["GPUI Full / Mini / Tray (~0 VRAM)\nsrc/ui/"]
     ENG -->|"~1 Hz tooltip + SleepInhibitor"| TRAY["Win32 Tray Thread\nsrc/io/win32_tray.rs"]
 ```
 

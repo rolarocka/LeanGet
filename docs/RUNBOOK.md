@@ -1000,3 +1000,47 @@ pass touched no Rust or extension JS logic, only icons and docs.
   location is recorded in section 24; its offline-backup whereabouts are unrecorded.
 - **Node tests PASS:** all five `extension/*.test.js` suites exit 0, rerun after the
   icon-only extension change.
+
+## 30. AIO review phone wave - 2026-12-11
+
+Source: full AIO review (R0–R10) of `eebd8dc` from the phone host the same day
+(32 findings: 1×P1, 5×P2, 26×P3; verdict CONDITIONAL 68/100). This wave lands
+the fixes that are safe without a local Windows compile; everything else is
+listed after the table. **Compile/runtime status: UNVERIFIED on this host** —
+Rust edits were reviewed by eye against the surrounding code only (deps and
+clippy are unavailable here; downloads are out of bounds on the phone).
+PC gates before any release: `cargo clippy --all-targets -- -D warnings`,
+`cargo test`, the five node suites, whitespace scan, `cargo build --release`
+plus portable Full/Tray smokes (AGENTS §4), then the sandbox update walk.
+
+| Finding | Change |
+|---|---|
+| AR-002 HTTPS downgrade | Manual redirect follower rejects https→http hops (`src/core/http.rs`). |
+| AR-003 IPC teardown | `IpcServer::begin_shutdown` refuses new dispatches; quit sets it before dropping engine/runtime (pipe release order unchanged, LG-025). |
+| AR-006 Tab claim | README now says in-view controls are Tab-reachable. Roving focus for off-screen rows stays open (Wave 2). |
+| AR-007 staged digest | A failed digest-record write fails the download; `DOWNLOAD_IN_FLIGHT` gates restart-apply and apply-on-exit. Legacy digestless feeds unchanged (P3-10 decision). |
+| AR-008 log redaction | Sensitive-segment matching (`token|secret|session|auth|key|sig|passwd|credential|jwt`) plus unit test; `x=keepme`/`foo=bar` still pass through. |
+| AR-009 DPAPI seal failure | Credentialed proxy: save fails instead of writing plaintext. Referrers: dropped for that save instead of plaintext (row survives). |
+| AR-011 sanitize fallback | Unparseable URLs mask `user[:pass]@` authority before passthrough. |
+| AR-013 archive staging | A symlink/junction at the staging name is removed as a link, never through it. |
+| AR-014 config size cap | Files over 16 MiB count as corrupt (backup + defaults) instead of loading whole. |
+| AR-015 tray boundary | `GWLP_USERDATA` store verified by read-back (fail start + reclaim Arc), timer/balloon failures logged, `SAFETY:` comments completed. |
+| AR-016 last-error | `SetLastError(ERROR_SUCCESS)` before the `AdjustTokenPrivileges` check. |
+| AR-017 HRESULT mapping | Pipe I/O errors use `io::Error::other` instead of feeding an HRESULT to `from_raw_os_error`. |
+| AR-019 persist dirty | Failed writes stay dirty; shutdown/flush retries instead of losing the last save. |
+| AR-021 recycle blocking | Recycle-bin cleanup runs via `spawn_blocking` like hash/extract. |
+| AR-023 tray monitor clone | Reads `config_arc()` instead of cloning the full `Config` per iteration. |
+| AR-030 CI version gate | Tag must match Cargo **and** extension manifest **and** ISS versions; dispatch fallback tag derives from Cargo instead of stale `v0.1.0`. |
+| AR-031/032 doc claims | README diagram now says `~0 VRAM`; site hero carries the private-release note above the screenshot. |
+
+Still open after this wave (by design — needs PC compile/measurement, a
+Windows runtime, or an owner decision): AR-001 update-apply E2E (Sandbox,
+`WINDOWS-VERIFICATION.md` §§1–2), AR-004/005 render-path caching and Mini
+virtualization (measure on PC first), AR-006 roving keyboard focus, AR-010
+server-side pipe-client identity, AR-012 strict Content-Range end check,
+AR-018 long-path handling, AR-020 whole-row writeback merge, AR-022 tray
+timeout shutdown event, AR-024 startup-resume deferral, AR-025 ZIP-preview
+keyboard selection, AR-026 i18n/a11y semantics, AR-027 timeout integration
+test, AR-028 crash-resume timing, AR-029 push/PR CI once Actions quota is
+back (owner decision). Remote-ZIP buffered-entry reachability (review Open
+Question 1) also remains open.

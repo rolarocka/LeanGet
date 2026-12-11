@@ -125,6 +125,14 @@ pub(in crate::core) async fn send_with_origin_guarded_redirects(
                 next_url.scheme().to_string(),
             ));
         }
+        // Never let a hop downgrade HTTPS to plaintext HTTP: the signed query
+        // token would leak to the network and the response could be tampered
+        // with in transit (unless an expected SHA-256 guards integrity).
+        if url.scheme() == "https" && next_url.scheme() == "http" {
+            return Err(RedirectError::UnsupportedScheme(
+                "https->http downgrade".to_string(),
+            ));
+        }
         if hops >= MAX_REDIRECTS {
             return Err(RedirectError::TooManyRedirects(MAX_REDIRECTS));
         }
@@ -397,8 +405,27 @@ pub(crate) fn sanitize_stored_url(raw: &str) -> (String, Option<String>) {
             parsed.set_fragment(None);
             (parsed.to_string(), auth)
         }
-        Err(_) => (raw.to_string(), None),
+        Err(_) => (redact_url_userinfo_fallback(raw), None),
     }
+}
+
+/// Fallback for URLs the parser rejects: still mask any `user[:pass]@` authority
+/// so credentials cannot reach persisted state through the raw passthrough.
+fn redact_url_userinfo_fallback(raw: &str) -> String {
+    if let Some(scheme_end) = raw.find("://") {
+        let authority_start = scheme_end + 3;
+        if let Some(at_rel) = raw[authority_start..].find('@') {
+            let at = authority_start + at_rel;
+            if !raw[authority_start..at].contains('/') {
+                let mut out = String::with_capacity(raw.len());
+                out.push_str(&raw[..authority_start]);
+                out.push_str("***");
+                out.push_str(&raw[at..]);
+                return out;
+            }
+        }
+    }
+    raw.to_string()
 }
 
 /// Canonical comparable form of a download URL, or `None` when it does not parse. Shares the

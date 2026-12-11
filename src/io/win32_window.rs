@@ -1,8 +1,8 @@
 use std::mem::size_of;
 
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_NOT_ALL_ASSIGNED, GetLastError, HANDLE, HWND, LUID, POINT, RECT, S_FALSE,
-    S_OK,
+    CloseHandle, ERROR_NOT_ALL_ASSIGNED, ERROR_SUCCESS, GetLastError, HANDLE, HWND, LUID, POINT,
+    RECT, S_FALSE, S_OK, SetLastError,
 };
 use windows::Win32::Graphics::Dwm::{
     DWMSBT_MAINWINDOW, DWMSBT_NONE, DWMSBT_TRANSIENTWINDOW, DWMWA_SYSTEMBACKDROP_TYPE,
@@ -436,6 +436,9 @@ fn enable_shutdown_privilege() -> Result<(), Win32WindowError> {
                 Attributes: SE_PRIVILEGE_ENABLED,
             }],
         };
+        // Clear first: a stale ERROR_NOT_ALL_ASSIGNED from an earlier call on
+        // this thread must not decide the check below.
+        SetLastError(ERROR_SUCCESS);
         AdjustTokenPrivileges(token.0, false, Some(&tp), 0, None, None)?;
         // The call also succeeds when the token does not hold the privilege at all.
         if GetLastError() == ERROR_NOT_ALL_ASSIGNED {

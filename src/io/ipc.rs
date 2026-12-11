@@ -592,6 +592,13 @@ pub struct IpcServer {
 }
 
 impl IpcServer {
+    /// Refuses new commands from now on while the pipe stays bound: the quit path
+    /// sets this before dropping engine/runtime, so a late browser send cannot
+    /// dispatch into a dying process in the window before [`Drop`] runs.
+    pub fn begin_shutdown(&self) {
+        self.shutdown.store(true, Ordering::Release);
+    }
+
     /// Binds `pipe_name` as its first (and only allowed) server and serves `handler`.
     /// Fails with [`IpcError::AlreadyRunning`] when another process already owns the pipe.
     pub fn start<F>(pipe_name: impl Into<String>, handler: F) -> Result<Self, IpcError>
@@ -831,7 +838,13 @@ fn sanitize_remote_command(cmd: IpcCommand) -> IpcCommand {
 fn serve_connection(pipe: OwnedPipeHandle, dispatch: &IpcDispatch, shutdown: &AtomicBool) {
     let response = match read_pipe_line(&pipe, Instant::now() + REQUEST_READ_TIMEOUT, shutdown) {
         Ok(line) => match decode_request(&line) {
-            Ok(cmd) => dispatch(sanitize_remote_command(cmd)),
+            Ok(cmd) => {
+                if shutdown.load(Ordering::Acquire) {
+                    IpcResponse::err("LeanGet is shutting down")
+                } else {
+                    dispatch(sanitize_remote_command(cmd))
+                }
+            }
             Err(refused) => refused,
         },
         Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
@@ -928,7 +941,7 @@ fn peek_available(pipe: &OwnedPipeHandle) -> std::io::Result<u32> {
     // SAFETY: `pipe.0` is a connected pipe handle; only the `lptotalbytesavail` out-pointer
     // (a valid stack `u32`) is provided and no data buffer is requested.
     unsafe { PeekNamedPipe(pipe.0, None, 0, None, Some(&mut available), None) }
-        .map_err(|e| std::io::Error::from_raw_os_error(e.code().0))?;
+        .map_err(|e| std::io::Error::other(e))?;
     Ok(available)
 }
 
@@ -1012,7 +1025,7 @@ fn read_pipe_line(
         let res = unsafe { ReadFile(pipe.0, Some(&mut buf[..want]), Some(&mut bytes_read), None) };
         if let Err(err) = res {
             if acc.is_empty() {
-                return Err(std::io::Error::from_raw_os_error(err.code().0));
+                return Err(std::io::Error::other(err));
             }
             break;
         }
@@ -1043,7 +1056,7 @@ fn write_pipe_all(pipe: &OwnedPipeHandle, mut data: &[u8]) -> std::io::Result<()
         // SAFETY: `pipe.0` is connected and `data` is valid for `data.len()` bytes.
         unsafe {
             WriteFile(pipe.0, Some(data), Some(&mut written), None)
-                .map_err(|e| std::io::Error::from_raw_os_error(e.code().0))?;
+                .map_err(|e| std::io::Error::other(e))?;
         }
         if written == 0 {
             return Err(std::io::Error::new(

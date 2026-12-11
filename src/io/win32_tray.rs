@@ -277,7 +277,9 @@ fn flush_pending_balloons(hwnd: HWND, shared: &TrayShared) {
 fn schedule_icon_retry(hwnd: HWND) {
     // SAFETY: `hwnd` is the tray thread's own window; a null `TIMERPROC` posts `WM_TIMER` to it.
     unsafe {
-        let _ = SetTimer(Some(hwnd), TIMER_ICON_RETRY, ICON_RETRY_INTERVAL_MS, None);
+        if SetTimer(Some(hwnd), TIMER_ICON_RETRY, ICON_RETRY_INTERVAL_MS, None) == 0 {
+            crate::io::diag::note("tray icon retry timer could not be set; icon retry disabled");
+        }
     }
 }
 
@@ -304,6 +306,9 @@ fn update_needs_icon_retry(icon_visible: &AtomicBool, modify_ok: bool) -> bool {
 
 fn run_tray_loop(shared: Arc<TrayShared>, ready_tx: std::sync::mpsc::SyncSender<Result<isize, ()>>) {
     // SAFETY: Registers a hidden window class and runs a standard `GetMessageW` loop.
+    // The `Arc` cloned into `GWLP_USERDATA` via `Arc::into_raw` below is reclaimed
+    // exactly once with `Arc::from_raw` after the loop exits (the wndproc only ever
+    // borrows it), and storing it is verified by read-back before the loop starts.
     unsafe {
         let hmodule = GetModuleHandleW(None).unwrap_or_default();
         let class_name = w!("LeanGetTrayMessageWindow");
@@ -314,6 +319,8 @@ fn run_tray_loop(shared: Arc<TrayShared>, ready_tx: std::sync::mpsc::SyncSender<
             lpszClassName: class_name,
             ..Default::default()
         };
+        // Ignored on purpose: an already-registered class (thread restart within
+        // one process) is benign, and CreateWindowExW below is the real gate.
         let _ = RegisterClassW(&wc);
 
         // WHY: A hidden top-level tool window (not `HWND_MESSAGE`): message-only windows never
@@ -339,6 +346,14 @@ fn run_tray_loop(shared: Arc<TrayShared>, ready_tx: std::sync::mpsc::SyncSender<
 
         let shared_ptr = Arc::into_raw(Arc::clone(&shared));
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, shared_ptr as isize);
+        if GetWindowLongPtrW(hwnd, GWLP_USERDATA) != shared_ptr as isize {
+            // The wndproc would dereference a missing/garbage userdata pointer:
+            // fail the start instead of running a tray loop with a dead proc.
+            let _ = DestroyWindow(hwnd);
+            drop(Arc::from_raw(shared_ptr));
+            let _ = ready_tx.send(Err(()));
+            return;
+        }
 
         let icon = load_tray_icon(hmodule.into());
         shared.icon.store(icon.0 as isize, Ordering::Release);
@@ -468,7 +483,11 @@ unsafe extern "system" fn tray_wnd_proc(
                     copy_utf16_into(&body, &mut nid.szInfo);
                     // SAFETY: `nid` is initialized on the stack with `cbSize`.
                     unsafe {
-                        let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+                        if !Shell_NotifyIconW(NIM_MODIFY, &nid).as_bool() {
+                            crate::io::diag::note(
+                                "tray balloon notification was rejected by the shell",
+                            );
+                        }
                     }
                 }
             }
@@ -513,7 +532,11 @@ unsafe extern "system" fn tray_wnd_proc(
             }
             LRESULT(0)
         }
-        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+        _ => {
+            // SAFETY: DefWindowProcW provides the default handling for any
+            // message on a valid HWND; no ownership is transferred.
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
     }
 }
 

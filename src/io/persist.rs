@@ -203,13 +203,15 @@ pub(crate) fn run_debounced_worker_with(
                     // WHY: The debounce write is superseded by this immediate write; clearing
                     // `dirty` prevents the timer path from writing the same snapshot twice.
                     let result = persist();
-                    dirty = false;
+                    // A failed write (e.g. a transient AV lock) stays dirty so the
+                    // shutdown path retries instead of silently losing the last save.
+                    dirty = result.is_err();
                     let _ = ack.send(result);
                     continue;
                 }
                 if dirty {
                     let result = persist();
-                    dirty = false;
+                    dirty = result.is_err();
                     if let Some(ack) = shutdown {
                         let _ = ack.send(result);
                         return;
@@ -221,7 +223,7 @@ pub(crate) fn run_debounced_worker_with(
             }
             Ok(Command::Flush(ack)) => {
                 let result = persist();
-                dirty = false;
+                dirty = result.is_err();
                 let _ = ack.send(result);
             }
             Ok(Command::Shutdown(ack)) => {

@@ -480,9 +480,17 @@ impl Config {
         {
             match crate::io::dpapi::seal_for_storage(&proxy) {
                 Ok(sealed) => normalized.proxy_url = Some(sealed),
-                Err(_) => crate::io::diag::note(
-                    "DPAPI sealing failed for the proxy URL; stored unsealed this save",
-                ),
+                // A credentialed proxy URL must never be written in plaintext
+                // (PRIVACY.md promises sealed-at-rest): fail the save instead.
+                Err(_) => {
+                    return Err(ConfigError::Fs(FsError::Io {
+                        path: path.to_path_buf(),
+                        source: std::io::Error::other(
+                            "DPAPI sealing failed for the credentialed proxy URL; \
+                             refusing to store it unsealed",
+                        ),
+                    }));
+                }
             }
         }
         let encoded = toml::to_string_pretty(&normalized)?;
@@ -571,21 +579,24 @@ impl PersistedState {
 }
 
 /// Seals every non-empty referrer for storage (DPAPI, current user). A sealing failure
-/// leaves that referrer in plaintext for this save and is reported once — losing the
-/// download row over a sealing hiccup would be worse than a plaintext referrer.
+/// drops that referrer for this save (reported once) — the download row survives, but a
+/// token-bearing referrer is never persisted in plaintext (PRIVACY.md: sealed at rest).
 fn seal_referrers(items: &mut [DownloadItem]) {
     let mut failures = 0u32;
     for item in items {
         if let Some(referrer) = &item.referrer {
             match crate::io::dpapi::seal_for_storage(referrer) {
                 Ok(sealed) => item.referrer = Some(sealed),
-                Err(_) => failures += 1,
+                Err(_) => {
+                    item.referrer = None;
+                    failures += 1;
+                }
             }
         }
     }
     if failures > 0 {
         crate::io::diag::note(&format!(
-            "DPAPI sealing failed for {failures} referrer(s); stored unsealed this save"
+            "DPAPI sealing failed for {failures} referrer(s); dropped instead of stored unsealed"
         ));
     }
 }
@@ -593,6 +604,9 @@ fn seal_referrers(items: &mut [DownloadItem]) {
 /// One short retry covers the AV/indexer lock case; the former 10 x 500 ms could hold every
 /// start for five seconds (P3-9).
 const READ_ATTEMPTS: u32 = 2;
+/// A config/state file beyond this size is treated as corrupt instead of being
+/// loaded whole: real files are a few hundred KiB at most.
+const MAX_CONFIG_BYTES: usize = 16 * 1024 * 1024;
 const READ_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// Reads a config/state file as UTF-8 text. `None` means "use defaults": either the file does
@@ -608,6 +622,10 @@ fn read_text_or_preserve(path: &Path) -> Option<String> {
     }
     for attempt in 1..=READ_ATTEMPTS {
         match fs::read(path) {
+            Ok(bytes) if bytes.len() > MAX_CONFIG_BYTES => {
+                backup_corrupt_file(path);
+                return None;
+            }
             Ok(bytes) => match String::from_utf8(bytes) {
                 Ok(text) => return Some(text),
                 Err(_) => {

@@ -58,6 +58,26 @@ const MAX_PACKAGE_BYTES: u64 = 128 * 1024 * 1024;
 /// [`apply_pending_on_exit`] does not start a second one.
 static APPLY_SCHEDULED: AtomicBool = AtomicBool::new(false);
 
+/// Set while a package download runs on the detached update thread, so quit/apply
+/// paths never race a half-staged package (its digest record is written only on
+/// completion). The update UI thread is detached by design; this flag is the gate.
+static DOWNLOAD_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+
+struct DownloadInFlight;
+
+impl DownloadInFlight {
+    fn enter() -> Self {
+        DOWNLOAD_IN_FLIGHT.store(true, Ordering::SeqCst);
+        Self
+    }
+}
+
+impl Drop for DownloadInFlight {
+    fn drop(&mut self) {
+        DOWNLOAD_IN_FLIGHT.store(false, Ordering::SeqCst);
+    }
+}
+
 /// Release feed and package source backed by the engine's HTTP client.
 struct ReqwestSource {
     client: Client,
@@ -397,11 +417,11 @@ pub fn download(
     update: &PackageUpdate,
     progress: Sender<i16>,
 ) -> Result<(), String> {
+    let _in_flight = DownloadInFlight::enter();
     manager
         .download_updates(update, Some(progress))
         .map_err(|err| format!("Update download failed: {err}"))?;
-    record_staged_package(update);
-    Ok(())
+    record_staged_package(update)
 }
 
 /// How a downloaded package is handed to the Velopack updater.
@@ -468,30 +488,22 @@ fn staged_package_for(update: &PackageUpdate) -> Option<StagedPackage> {
     })
 }
 
-/// Persists the authenticated-feed digest after a successful download. A failed write is logged,
-/// not fatal: Velopack already verified the package against the same feed at download time, and
-/// the apply step falls back to that check instead of refusing a downloaded update.
-fn record_staged_package(update: &PackageUpdate) {
+/// Persists the authenticated-feed digest after a successful download. A failed
+/// write is fatal to the download: without the record the apply step would have
+/// to accept the staged package on Velopack's download-time check alone, and a
+/// package swapped in between would then go unverified. A feed that carries no
+/// digest at all stays the legacy digestless case (logged, accepted).
+fn record_staged_package(update: &PackageUpdate) -> Result<(), String> {
     let Some(staged) = staged_package_for(update) else {
         crate::io::diag::note(
             "velopack: update feed carries no SHA-256 for the package; the pre-apply re-check is skipped",
         );
-        return;
+        return Ok(());
     };
-    let bytes = match toml::to_string(&staged) {
-        Ok(bytes) => bytes,
-        Err(err) => {
-            crate::io::diag::note(&format!(
-                "velopack: could not serialise the staged-package digest: {err}"
-            ));
-            return;
-        }
-    };
-    if let Err(err) = crate::io::atomic_fs::write_atomic(&staged_package_path(), bytes.as_bytes()) {
-        crate::io::diag::note(&format!(
-            "velopack: could not persist the staged-package digest: {err}"
-        ));
-    }
+    let bytes = toml::to_string(&staged)
+        .map_err(|err| format!("could not serialise the staged-package digest: {err}"))?;
+    crate::io::atomic_fs::write_atomic(&staged_package_path(), bytes.as_bytes())
+        .map_err(|err| format!("could not persist the staged-package digest: {err}"))
 }
 
 fn read_staged_package() -> Option<StagedPackage> {
@@ -618,6 +630,9 @@ pub fn restart_to_apply(manager: &UpdateManager) -> Result<(), String> {
     let pending = manager
         .get_update_pending_restart()
         .ok_or_else(|| "No downloaded update was found.".to_string())?;
+    if DOWNLOAD_IN_FLIGHT.load(Ordering::SeqCst) {
+        return Err("An update package is still downloading; try again in a moment.".to_string());
+    }
     if APPLY_SCHEDULED.swap(true, Ordering::SeqCst) {
         return Ok(());
     }
@@ -631,6 +646,12 @@ pub fn restart_to_apply(manager: &UpdateManager) -> Result<(), String> {
 /// after the process ends, without restarting LeanGet. Offline and never fails the exit.
 pub fn apply_pending_on_exit() -> Option<String> {
     if APPLY_SCHEDULED.load(Ordering::SeqCst) {
+        return None;
+    }
+    if DOWNLOAD_IN_FLIGHT.load(Ordering::SeqCst) {
+        // Quitting detached the download thread mid-flight; its digest record is
+        // written only on completion. Leave the staged package for the next start
+        // instead of applying it unverified.
         return None;
     }
     let manager = UpdateManager::new(NoneSource {}, None, None).ok()?;

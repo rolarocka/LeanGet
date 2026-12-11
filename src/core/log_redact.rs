@@ -34,6 +34,18 @@ pub fn redact_log_text(input: &str) -> String {
         "sessionid",
         "jwt",
     ];
+    // Exact names miss common spellings (sessiontoken, csrftoken, secret,
+    // passwd, accesskey, …), so a normalized name that merely contains a
+    // sensitive segment is masked too. Over-redaction in logs is harmless.
+    let is_sensitive_param = |normalized: &str| {
+        SENSITIVE_PARAMS.contains(&normalized)
+            || [
+                "token", "secret", "session", "auth", "key", "sig", "passwd", "password",
+                "credential", "jwt",
+            ]
+            .iter()
+            .any(|marker| normalized.contains(marker))
+    };
 
     fn normalized_param_name(name: &str) -> String {
         name.chars()
@@ -60,7 +72,7 @@ pub fn redact_log_text(input: &str) -> String {
             if name_len > 0
                 && name_end < rest.len()
                 && bytes[name_end] == b'='
-                && SENSITIVE_PARAMS.contains(&normalized_param_name(&rest[1..name_end]).as_str())
+                && is_sensitive_param(&normalized_param_name(&rest[1..name_end]))
             {
                 out.push_str(&rest[..=name_end]);
                 out.push_str("***");
@@ -144,6 +156,16 @@ mod tests {
         assert!(redacted.contains("access-token=***"), "{redacted}");
         assert!(redacted.contains("ApiKey=***"), "{redacted}");
         assert!(redacted.contains("x=keepme"), "{redacted}");
+    }
+
+    #[test]
+    fn masks_sensitive_segment_names() {
+        let raw = "https://example.com/a.zip?session_token=stok&secret=shh&passwd=pw&ok=1";
+        let redacted = redact_log_text(raw);
+        assert!(redacted.contains("session_token=***"), "{redacted}");
+        assert!(redacted.contains("secret=***"), "{redacted}");
+        assert!(redacted.contains("passwd=***"), "{redacted}");
+        assert!(redacted.contains("&ok=1"), "{redacted}");
     }
 
     #[test]

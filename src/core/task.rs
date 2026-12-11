@@ -660,12 +660,29 @@ impl DownloadEngine {
             let was_cancelled = flag.load(Ordering::SeqCst);
             match outcome {
                 Ok(Ok(true)) if recycle_archive && !was_cancelled => {
-                    if let Err(err) = win32_shell::recycle_file(&archive_path) {
-                        crate::io::diag::note(&format!(
-                            "recycle after extract failed for {}: {}",
-                            archive_path.display(),
-                            redact_log_text(&err.to_string())
-                        ));
+                    // SHFileOperationW is synchronous shell work; keep it off the
+                    // 2-worker runtime like the hash/extract steps above.
+                    let recycle_path = archive_path.clone();
+                    match tokio::task::spawn_blocking(move || {
+                        win32_shell::recycle_file(&recycle_path)
+                    })
+                    .await
+                    {
+                        Ok(Ok(())) => {}
+                        Ok(Err(err)) => {
+                            crate::io::diag::note(&format!(
+                                "recycle after extract failed for {}: {}",
+                                archive_path.display(),
+                                redact_log_text(&err.to_string())
+                            ));
+                        }
+                        Err(err) => {
+                            crate::io::diag::note(&format!(
+                                "recycle task failed for {}: {}",
+                                archive_path.display(),
+                                redact_log_text(&err.to_string())
+                            ));
+                        }
                     }
                 }
                 Ok(Ok(_)) => {}

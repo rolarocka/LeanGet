@@ -604,7 +604,7 @@ fn main() -> ExitCode {
                     prev_focus = focus_mode;
                     last_tip_update = std::time::Instant::now();
                 }
-                let notify_enabled = shared_monitor.config_snapshot().notify_on_complete;
+                let notify_enabled = shared_monitor.config_arc().notify_on_complete;
                 let mut completed_now = 0usize;
                 for item in snap.items.iter() {
                     if matches!(item.status, DownloadStatus::Completed)
@@ -812,6 +812,12 @@ fn main() -> ExitCode {
     // started would silently resurrect stale queue state.
     if !engine.wait_for_state_writer(Duration::from_secs(30)) {
         diag::note("quit: state writer still running after the bounded wait; detaching it");
+    }
+
+    // Refuse new IPC commands first: detached connection workers must not dispatch
+    // into the engine/runtime while they are being dropped below.
+    if let Some(server) = &ipc_server {
+        server.begin_shutdown();
     }
 
     // Tear down tray, UI context, engine, and Tokio runtime BEFORE releasing the IPC pipe so a

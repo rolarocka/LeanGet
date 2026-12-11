@@ -338,8 +338,19 @@ fn extract_archive_with_limits_cancellable(
     // Only this function creates the staging name, so a leftover folder means an extraction was
     // cut short (quit, crash, power loss). The next attempt starts clean instead of mixing with
     // half-written files.
-    if staging.exists() {
-        fs::remove_dir_all(&staging).map_err(|e| e.to_string())?;
+    if staging.symlink_metadata().is_ok() {
+        // A pre-planted junction at the staging name must not redirect the
+        // delete (or the extraction writes below) through the link: remove
+        // the link itself, never through it.
+        let is_link = staging
+            .symlink_metadata()
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false);
+        if is_link {
+            fs::remove_file(&staging).map_err(|e| e.to_string())?;
+        } else {
+            fs::remove_dir_all(&staging).map_err(|e| e.to_string())?;
+        }
     }
     if let Err(err) = extract_into(archive_path, &staging, limits, zone, cancelled) {
         let _ = fs::remove_dir_all(&staging);
