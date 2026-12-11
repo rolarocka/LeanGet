@@ -103,7 +103,10 @@ impl PartMeta {
             if end < start || start != next_start {
                 return false;
             }
-            next_start = end.saturating_add(1);
+            let Some(next) = end.checked_add(1) else {
+                return false;
+            };
+            next_start = next;
         }
         next_start == total
             && self

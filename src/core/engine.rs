@@ -952,6 +952,14 @@ impl DownloadEngine {
         self: &Arc<Self>,
         req: AddDownloadRequest,
     ) -> Result<DownloadId, EngineError> {
+        self.add_download_inner(req, None)
+    }
+
+    fn add_download_inner(
+        self: &Arc<Self>,
+        req: AddDownloadRequest,
+        reserved_in: Option<&mut HashSet<String>>,
+    ) -> Result<DownloadId, EngineError> {
         if self.shutting_down.load(Ordering::SeqCst) {
             return Err(EngineError::ShuttingDown);
         }
@@ -979,18 +987,30 @@ impl DownloadEngine {
             || EngineError::Io(std::io::Error::other("engine state mutex poisoned"));
         // Name deduplication probes the disk, so it runs outside the state lock: snapshot the
         // reserved names, probe, then commit only if the name is still free.
+        // Batch callers pass their reserved set in (built once, maintained
+        // per successful insert below), so a 200-item batch does not rebuild
+        // it per item; the under-lock recheck against the real items stays
+        // authoritative either way.
+        let mut owned_reserved: HashSet<String> = HashSet::new();
+        let mut reserved: &mut HashSet<String> = match reserved_in {
+            Some(r) => r,
+            None => &mut owned_reserved,
+        };
+        let mut reserved_built = reserved_in.is_some();
         let (mut guard, target_path) = loop {
-            let (dir, reserved) = {
+            let dir = {
                 let guard = self.state.lock().map_err(|_| poisoned())?;
-                let reserved: HashSet<String> = guard
-                    .items
-                    .iter()
-                    .map(|i| i.target_path.to_string_lossy().to_lowercase())
-                    .collect();
-                let dir = new_download_dir(&guard, req.target_dir.as_deref(), &parsed, &initial_name);
-                (dir, reserved)
+                if !reserved_built {
+                    *reserved = guard
+                        .items
+                        .iter()
+                        .map(|i| i.target_path.to_string_lossy().to_lowercase())
+                        .collect();
+                    reserved_built = true;
+                }
+                new_download_dir(&guard, req.target_dir.as_deref(), &parsed, &initial_name)
             };
-            let candidate = deduplicate_path_avoiding(&dir, &initial_name, &reserved);
+            let candidate = deduplicate_path_avoiding(&dir, &initial_name, reserved);
             let key = candidate.to_string_lossy().to_lowercase();
             let guard = self.state.lock().map_err(|_| poisoned())?;
             if !guard
@@ -998,8 +1018,14 @@ impl DownloadEngine {
                 .iter()
                 .any(|i| i.target_path.to_string_lossy().to_lowercase() == key)
             {
+                reserved.insert(key);
                 break (guard, candidate);
             }
+            *reserved = guard
+                .items
+                .iter()
+                .map(|i| i.target_path.to_string_lossy().to_lowercase())
+                .collect();
         };
         if guard.next_id == u64::MAX
             && guard.items.iter().any(|i| i.id.0 == u64::MAX)
@@ -1832,12 +1858,20 @@ impl DownloadEngine {
         requests: Vec<AddDownloadRequest>,
     ) -> (usize, Option<String>, Option<String>) {
         self.publish_hold.fetch_add(1, Ordering::SeqCst);
+        let mut reserved: HashSet<String> = match self.state.lock() {
+            Ok(guard) => guard
+                .items
+                .iter()
+                .map(|i| i.target_path.to_string_lossy().to_lowercase())
+                .collect(),
+            Err(_) => HashSet::new(),
+        };
         let mut added = 0usize;
         let mut first_url = None;
         let mut first_err = None;
         for req in requests {
             let url = req.url.clone();
-            match self.add_download(req) {
+            match self.add_download_inner(req, Some(&mut reserved)) {
                 Ok(_) => {
                     if first_url.is_none() {
                         first_url = Some(url);

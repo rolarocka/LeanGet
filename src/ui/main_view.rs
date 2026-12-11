@@ -2006,6 +2006,7 @@ impl MainView {
                         theme.text_muted
                     })
                     .line_clamp(1).text_ellipsis()
+                    .tooltip(text_tooltip(theme, status_text.clone()))
                     .child(status_text),
             ))
     }

@@ -66,6 +66,10 @@ jobs:
           if (-not (Select-String -Path CHANGELOG.md -Pattern "\[${version}\]")) {
             throw "CHANGELOG.md has no [$version] section"
           }
+          $cargoPin = (Select-String -Path 'Cargo.toml' -Pattern 'velopack\s*=\s*"=([0-9.]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+          $ciPin = (Select-String -Path '.github\workflows\release.yml' -Pattern '--version\s+([0-9.]+)' | Select-Object -First 1).Matches[0].Groups[1].Value
+          $localPin = (Select-String -Path 'packaging\release-local.ps1' -Pattern '\$VpkVersion\s*=\s*''([0-9.]+)''' | Select-Object -First 1).Matches[0].Groups[1].Value
+          if ($cargoPin -ne $ciPin -or $cargoPin -ne $localPin) { throw "Velopack pin mismatch (Cargo.toml=$cargoPin, workflow=$ciPin, release-local=$localPin)" }
 
       # AIO P2-2: published release assets are immutable. A re-run/retag of an already published
       # version is refused here instead of silently replacing binaries that users and

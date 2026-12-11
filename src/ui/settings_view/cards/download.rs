@@ -24,6 +24,10 @@ impl SettingsView {
                             .text_size(px(13.0))
                             .text_color(theme.text_muted)
                             .line_clamp(1).text_ellipsis()
+                            .tooltip(text_tooltip(
+                                theme,
+                                cfg.download_dir.to_string_lossy().into_owned(),
+                            ))
                             .child(cfg.download_dir.to_string_lossy().into_owned()),
                     )
                     .child(self.focusable_chip(

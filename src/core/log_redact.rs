@@ -7,7 +7,7 @@ pub fn redact_log_text(input: &str) -> String {
     // Decode separators to a fixpoint (bounded): triple-encoded forms need
     // more than one round, and each round can expose a new parameter split.
     let mut decoded = once;
-    for _ in 0..3 {
+    for _ in 0..6 {
         let next = decoded
             .replace("%25", "%")
             .replace("%26", "&")
@@ -374,8 +374,35 @@ fn strip_control_chars(input: &str) -> String {
 fn redact_url_userinfo(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut rest = input;
-    while let Some(scheme) = rest.find("://") {
-        let after = scheme + 3;
+    loop {
+        // Candidate authority starts: scheme://, protocol-relative // at a
+        // boundary, or a bare user:pass@ segment at a word boundary.
+        let scheme_at = rest.find("://").map(|i| (i, i + 3));
+        let slashes_at = rest.find("//").and_then(|i| {
+            let boundary = i == 0
+                || matches!(
+                    rest.as_bytes()[i - 1],
+                    b' ' | b'\t' | b'"' | b'\'' | b'(' | b'='
+                );
+            boundary.then_some((i, i + 2))
+        });
+        let bare_at = rest.find('@').and_then(|at| {
+            let start = rest[..at]
+                .rfind(|c: char| {
+                    c.is_whitespace() || c == '"' || c == '\'' || c == '(' || c == '='
+                })
+                .map(|i| i + 1)
+                .unwrap_or(0);
+            let segment = &rest[start..at];
+            (!segment.contains('/') && segment.contains(':')).then_some((start, start))
+        });
+        let Some((at, after)) = [scheme_at, slashes_at, bare_at]
+            .into_iter()
+            .flatten()
+            .min_by_key(|(i, _)| *i)
+        else {
+            break;
+        };
         out.push_str(&rest[..after]);
         let remainder = &rest[after..];
         let authority_end = remainder
@@ -390,6 +417,9 @@ fn redact_url_userinfo(input: &str) -> String {
             None => out.push_str(authority),
         }
         rest = &remainder[authority_end..];
+        if rest.is_empty() {
+            break;
+        }
     }
     out.push_str(rest);
     out
