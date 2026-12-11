@@ -2508,6 +2508,71 @@ mod tests {
     use std::fs;
     use std::sync::atomic::AtomicUsize;
 
+    /// Measurement harness (AR-038): times `publish_snapshot` - the 20 Hz tick
+    /// path deep-clones every row into the snapshot when a snapshot is retained.
+    /// Run with: cargo test --release --lib measure_publish_snapshot_cost -- --ignored --nocapture
+    #[tokio::test]
+    #[ignore = "measurement harness; run with --ignored --nocapture"]
+    async fn measure_publish_snapshot_cost() {
+        let dir = fresh_dir("tick_measure");
+        for count in [100usize, 1_000, 5_000] {
+            let items: Vec<DownloadItem> = (0..count)
+                .map(|i| DownloadItem {
+                    id: DownloadId(i as u64 + 1),
+                    url: format!("https://example.com/files/item-{i}.bin?token=abc123"),
+                    filename: format!("item-{i}.bin"),
+                    target_path: dir.join(format!("item-{i}.bin")),
+                    part_path: dir.join(format!("item-{i}.bin.leanget.part")),
+                    meta_path: dir.join(format!("item-{i}.bin.leanget.meta")),
+                    status: DownloadStatus::Paused,
+                    total_bytes: Some(1_000_000),
+                    downloaded_bytes: i as u64 * 10,
+                    speed_bps: 0,
+                    eta_secs: None,
+                    supports_ranges: true,
+                    etag: Some(format!("\"etag-{i}\"")),
+                    last_modified: None,
+                    referrer: Some("https://example.com/page".into()),
+                    user_agent: None,
+                    cookies: None,
+                    had_cookies: false,
+                    url_auth_header: None,
+                    had_url_auth: false,
+                    post_phase: None,
+                    post_started_unix: None,
+                    created_at_unix: 1,
+                    segment_progress: Vec::new(),
+                    expected_sha256: None,
+                    sha256_verified: None,
+                    sha256_error: None,
+                })
+                .collect();
+            let persisted = PersistedState {
+                items,
+                ..Default::default()
+            };
+            let engine = DownloadEngine::new(
+                tokio::runtime::Handle::current(),
+                &test_config(&dir),
+                persisted,
+                dir.join("state.toml"),
+            )
+            .expect("engine");
+            engine.publish_snapshot();
+            let start = std::time::Instant::now();
+            for _ in 0..200 {
+                engine.publish_snapshot();
+            }
+            let elapsed = start.elapsed();
+            eprintln!(
+                "publish_snapshot rows={count} avg={:?} per publish (200 publishes in {:?})",
+                elapsed / 200,
+                elapsed
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[tokio::test]
     async fn invalid_proxy_keeps_the_app_reachable_but_blocks_downloads() {
         let dir = fresh_dir("proxy_invalid");

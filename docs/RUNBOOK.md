@@ -2747,3 +2747,32 @@ throwaway test-feed build - `FEED_BASE`/pinned key are hard constants and
 no override seam is shipped on purpose), tray/Mini visuals, M2 Zero-VRAM
 measurement, DPI walk, tick-clone/frame measurements, design-deferred
 code work, and the owner decisions in section 33 step 5.
+
+## 55. PC session slice 3 - M2 attempt and tick measurement - 2026-12-11
+
+- **M2 Zero-VRAM measurement (inconclusive, claim stays UNVERIFIED):** a
+  portable instance was measured with the PDH `GPU Process Memory`
+  counters (dedicated 18.61 MB, total committed 33.82 MB at window open).
+  After `WM_CLOSE` the log shows `gpui loop returned (full), mode=Tray`,
+  `MainWindowHandle` is 0 and the process stays alive - but the PDH
+  counters returned byte-identical values in every state (open, +1s/+3s/
+  +6s/+10s tray). The counter is frozen for this process, so it can
+  neither prove nor refute the "roughly zero VRAM" wording; that wording
+  stays until a source that updates live (Task Manager/ETW) measures it.
+- **Tick measurement (AR-038, engine side):** `publish_snapshot` does not
+  deep-clone rows - `build_snapshot` shares the items `Arc` and only
+  rescans the totals. Ignored harness `measure_publish_snapshot_cost`
+  in `engine.rs` (run: `cargo test --release --lib
+  measure_publish_snapshot_cost -- --ignored --nocapture`) measured on
+  this PC: 100 rows 218 ns, 1,000 rows 826 ns, 5,000 rows 3.566 us per
+  publish - at 20 Hz that is negligible (<0.01% of a frame). The
+  engine-side deep-clone concern does not reproduce on this path; the
+  UI frame-cost items (AR-004/AR-005: per-frame index rebuild, Mini clone
+  list) remain unmeasured and would need rendered-frame timing.
+
+Still open: Sandbox update E2E (AR-001, owner decision on a test-feed
+build), tray/Mini visuals and DPI walk, AR-012 range fixtures,
+AR-048/049/052 probes, context-menu keyboard operation and virtualized
+scroll-to-focused (GPUI design + compile), `.part` TOCTOU handle-verified
+open, total-path length caps, and the owner decisions (public switch,
+custody whereabouts, store accounts, SignPath, PR CI quota).
