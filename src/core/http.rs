@@ -1518,6 +1518,107 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    // AR-012 fixture: end beyond the requested segment end. The write path
+    // caps every flush at the segment end (flush_segment_buf), so the extra
+    // payload bytes are sliced off and the file stays byte-identical:
+    // slice-tolerant is kept (pinned here) rather than failing the download.
+    #[tokio::test]
+    async fn content_range_end_beyond_request_completes_sliced() {
+        let dir = fresh_dir("e9d_end_beyond");
+        let body = payload(100_000);
+        let expected_body = body.clone();
+        let handler: Handler = Arc::new(move |req: &ParsedReq| {
+            if req.method.eq_ignore_ascii_case("HEAD") {
+                return vec![Step::Write(head_ok(body.len(), "Accept-Ranges: bytes\r\n"))];
+            }
+            let (s, e) = req.range().unwrap_or((0, body.len() - 1));
+            let lie_end = (e + 50).min(body.len() - 1);
+            vec![
+                Step::Write(partial_head(s, lie_end, body.len(), "")),
+                Step::Write(body[s..=lie_end].to_vec()),
+            ]
+        });
+        let (url, _log, server) = spawn_script_server(handler).await;
+        let engine = engine_for(&dir, |_| {});
+        let mut rx = engine.subscribe();
+        let id = add_url(&engine, &url);
+        let done = wait_within(&mut rx, id, is_final, 10).await.expect("final");
+        assert!(!is_failed(&done.status), "{:?}", done.status);
+        assert_eq!(fs::read(&done.target_path).expect("target read"), expected_body);
+        server.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // AR-012 fixture: a non-numeric range end is malformed - the segment
+    // path requires the strict parse, so the download must fail.
+    #[tokio::test]
+    async fn malformed_content_range_end_fails() {
+        let dir = fresh_dir("e9e_bad_end");
+        let body = payload(100_000);
+        let handler: Handler = Arc::new(move |req: &ParsedReq| {
+            if req.method.eq_ignore_ascii_case("HEAD") {
+                return vec![Step::Write(head_ok(body.len(), "Accept-Ranges: bytes\r\n"))];
+            }
+            let (s, e) = req.range().unwrap_or((0, body.len() - 1));
+            let payload = body[s..=e].to_vec();
+            vec![
+                Step::Write(
+                    format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {s}-abc/{}\r\nConnection: close\r\n\r\n",
+                        payload.len(),
+                        body.len()
+                    )
+                    .into_bytes(),
+                ),
+                Step::Write(payload),
+            ]
+        });
+        let (url, _log, server) = spawn_script_server(handler).await;
+        let engine = engine_for(&dir, |_| {});
+        let mut rx = engine.subscribe();
+        let id = add_url(&engine, &url);
+        let done = wait_within(&mut rx, id, is_final, 10).await.expect("final");
+        assert!(is_failed(&done.status), "{:?}", done.status);
+        assert!(!done.target_path.exists());
+        server.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // AR-012 fixture: `*` total on a satisfied range is RFC-valid; the probe
+    // total still bounds the segments, so the download completes.
+    #[tokio::test]
+    async fn content_range_star_total_completes() {
+        let dir = fresh_dir("e9f_star_total");
+        let body = payload(100_000);
+        let expected_body = body.clone();
+        let handler: Handler = Arc::new(move |req: &ParsedReq| {
+            if req.method.eq_ignore_ascii_case("HEAD") {
+                return vec![Step::Write(head_ok(body.len(), "Accept-Ranges: bytes\r\n"))];
+            }
+            let (s, e) = req.range().unwrap_or((0, body.len() - 1));
+            let payload = body[s..=e].to_vec();
+            vec![
+                Step::Write(
+                    format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {s}-{e}/*\r\nConnection: close\r\n\r\n",
+                        payload.len()
+                    )
+                    .into_bytes(),
+                ),
+                Step::Write(payload),
+            ]
+        });
+        let (url, _log, server) = spawn_script_server(handler).await;
+        let engine = engine_for(&dir, |_| {});
+        let mut rx = engine.subscribe();
+        let id = add_url(&engine, &url);
+        let done = wait_within(&mut rx, id, is_final, 10).await.expect("final");
+        assert!(!is_failed(&done.status), "{:?}", done.status);
+        assert_eq!(fs::read(&done.target_path).expect("target read"), expected_body);
+        server.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn content_range_start_parses_standard_forms() {
         assert_eq!(parse_content_range_start("bytes 100-199/1000"), Some(100));

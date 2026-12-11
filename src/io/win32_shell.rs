@@ -89,7 +89,7 @@ pub fn reveal_in_explorer(target: &Path) -> Result<(), ShellError> {
         let dir_parse = desktop.ParseDisplayName(
             HWND::default(),
             None,
-            &HSTRING::from(dir.as_os_str()),
+            &HSTRING::from(shell_path(dir).as_os_str()),
             None,
             &mut dir_item,
             std::ptr::null_mut(),
@@ -107,7 +107,7 @@ pub fn reveal_in_explorer(target: &Path) -> Result<(), ShellError> {
         let file_parse = desktop.ParseDisplayName(
             HWND::default(),
             None,
-            &HSTRING::from(target.as_os_str()),
+            &HSTRING::from(shell_path(target).as_os_str()),
             None,
             &mut file_item,
             std::ptr::null_mut(),
@@ -238,7 +238,7 @@ pub fn recycle_file(target: &Path) -> Result<(), ShellError> {
         return Ok(());
     }
     let _com = ComStaGuard::init()?;
-    let wide = encode_double_nul_utf16(target);
+    let wide = encode_double_nul_utf16(&shell_path(target));
     let mut op = SHFILEOPSTRUCTW {
         wFunc: FO_DELETE,
         pFrom: PCWSTR(wide.as_ptr()),
@@ -256,11 +256,28 @@ pub fn recycle_file(target: &Path) -> Result<(), ShellError> {
     }
 }
 
+/// Strips the verbatim \\?\ prefix (mapping \\?\UNC\ back to \\) for shell
+/// verbs: ShellExecuteW, ParseDisplayName and SHFileOperationW reject
+/// verbatim paths even though the download engine accepts them (AR-018
+/// remainder). Long paths lose their prefix here and rely on the shell's
+/// own handling, which is the best the shell APIs can do.
+fn shell_path(path: &Path) -> PathBuf {
+    let text = path.to_string_lossy();
+    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{rest}"));
+    }
+    if let Some(rest) = text.strip_prefix(r"\\?\") {
+        return PathBuf::from(rest);
+    }
+    path.to_path_buf()
+}
+
 fn open_with_shell(path: &Path) -> Result<(), ShellError> {
     // WHY: `ShellExecuteW` requires COM to be initialized on the calling thread (MSDN); the guard
     // is a no-op refcount bump when the caller already initialized it.
     let _com = ComStaGuard::init()?;
-    let target = HSTRING::from(path.as_os_str());
+    let cleaned = shell_path(path);
+    let target = HSTRING::from(cleaned.as_os_str());
     // SAFETY: `ShellExecuteW` with `"open"` and null-terminated `HSTRING` path.
     let ret = unsafe { ShellExecuteW(None, w!("open"), &target, None, None, SW_SHOWDEFAULT) };
     let code = ret.0 as isize;
@@ -274,6 +291,22 @@ fn open_with_shell(path: &Path) -> Result<(), ShellError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shell_path_strips_verbatim_prefixes() {
+        assert_eq!(
+            shell_path(Path::new(r"\\?\C:\Downloads\file.zip")),
+            PathBuf::from(r"C:\Downloads\file.zip")
+        );
+        assert_eq!(
+            shell_path(Path::new(r"\\?\UNC\server\share\file.zip")),
+            PathBuf::from(r"\\server\share\file.zip")
+        );
+        assert_eq!(
+            shell_path(Path::new(r"C:\Downloads\file.zip")),
+            PathBuf::from(r"C:\Downloads\file.zip")
+        );
+    }
 
     #[test]
     fn shell_execute_failure_reports_the_return_code_not_last_error() {

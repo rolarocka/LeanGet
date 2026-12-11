@@ -1695,6 +1695,103 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+
+    // AR-052: a planted symlink at the predictable .part name must not
+    // redirect the ranged reserve/write into the victim file on resume.
+    // The victim is sized exactly like the download so the resume
+    // metadata check (part length == total, following the link) passes
+    // and the reserve guard is the thing that has to refuse.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn planted_symlink_at_part_path_is_refused_on_resume() {
+        let dir = fresh_dir("part_symlink_resume");
+        let body = payload(512 * 1024);
+        let (url, server) = spawn_mock_server(MockServerConfig {
+            body: Arc::new(Mutex::new(body.clone())),
+            etag: Arc::new(Mutex::new("\"v1\"".to_string())),
+            accept_ranges: true,
+            chunk_delay: Duration::from_millis(50),
+            range_requests: Arc::new(AtomicUsize::new(0)),
+        })
+        .await;
+        let engine = engine_for(&dir, |_| {});
+        let mut rx = engine.subscribe();
+        let id = add_url(&engine, &url);
+        let running = wait_for_status(&mut rx, id, |s| {
+            matches!(s, DownloadStatus::Downloading)
+        })
+        .await;
+        engine.pause_all();
+        {
+            let engine = Arc::clone(&engine);
+            tokio::task::spawn_blocking(move || {
+                engine.wait_for_active_tasks(Duration::from_secs(10))
+            })
+            .await
+            .expect("waiter");
+        }
+        let item = running;
+        assert!(
+            load_part_meta(&item.meta_path).is_some(),
+            "paused transfer must leave resume metadata"
+        );
+        let victim = dir.join("victim.bin");
+        let victim_bytes = vec![b'O'; body.len()];
+        fs::write(&victim, &victim_bytes).expect("victim");
+        fs::remove_file(&item.part_path).expect("remove real part");
+        std::os::windows::fs::symlink_file(&victim, &item.part_path).expect("plant symlink");
+
+        engine.resume_all();
+        let done = wait_within(&mut rx, id, is_final, 10).await.expect("final");
+        assert!(is_failed(&done.status), "{:?}", done.status);
+        assert_eq!(
+            fs::read(&victim).expect("victim read"),
+            victim_bytes,
+            "no reserved/written byte may land in the symlink target"
+        );
+        server.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // AR-052 fresh-download variant: a planted junction at the .part name
+    // is unlinked as a stale artifact (never followed), the download
+    // completes into a regular file, and the junction target stays empty.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn planted_junction_at_part_path_is_not_followed_fresh() {
+        let dir = fresh_dir("part_junction_single");
+        let victim_dir = dir.join("victim_dir");
+        fs::create_dir_all(&victim_dir).expect("mkdir");
+        let part = dir.join("victim.bin.leanget.part");
+        std::os::windows::fs::symlink_dir(&victim_dir, &part).expect("plant junction");
+        let body = payload(4096);
+        let (url, server) = spawn_mock_server(MockServerConfig {
+            body: Arc::new(Mutex::new(body.clone())),
+            etag: Arc::new(Mutex::new("\"v1\"".to_string())),
+            accept_ranges: false,
+            chunk_delay: Duration::from_millis(1),
+            range_requests: Arc::new(AtomicUsize::new(0)),
+        })
+        .await;
+        let engine = engine_for(&dir, |_| {});
+        let mut rx = engine.subscribe();
+        let id = engine
+            .add_download(AddDownloadRequest {
+                url,
+                filename: Some("victim.bin".to_string()),
+                ..Default::default()
+            })
+            .expect("add");
+        let done = wait_within(&mut rx, id, is_final, 10).await.expect("final");
+        assert!(!is_failed(&done.status), "{:?}", done.status);
+        assert_eq!(fs::read(&done.target_path).expect("target read"), body);
+        assert_eq!(
+            fs::read_dir(&victim_dir).expect("victim dir").count(),
+            0,
+            "nothing may be written through the junction"
+        );
+        server.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     // The last progress sample can predate the final bytes; the rows must not keep showing
     // half-filled segment bars (or a speed) for as long as hashing and extraction take.
     #[tokio::test]

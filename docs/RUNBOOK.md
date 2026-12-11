@@ -2776,3 +2776,44 @@ AR-048/049/052 probes, context-menu keyboard operation and virtualized
 scroll-to-focused (GPUI design + compile), `.part` TOCTOU handle-verified
 open, total-path length caps, and the owner decisions (public switch,
 custody whereabouts, store accounts, SignPath, PR CI quota).
+
+## 56. PC session slice 4 - AR-012 fixtures, AR-052 probes, shell verbatim paths - 2026-12-11
+
+- **AR-012 (range-response fixtures) decided slice-tolerant, pinned by
+  tests:** the ranged write path caps every flush at the segment end
+  (`flush_segment_buf`: `n = min(bytes.len(), avail)`), so a server
+  answering with an end beyond the requested segment end cannot overrun
+  into a neighbour - extra bytes are sliced off and the file completes
+  byte-identical (`content_range_end_beyond_request_completes_sliced`).
+  A malformed (non-numeric) end fails via the strict parse
+  (`malformed_content_range_end_fails`), and `*` total on a satisfied
+  range completes (`content_range_star_total_completes`). Strict
+  end>=total and start-mismatch rejection were already in place.
+- **AR-052 (planted link at the .part name), two probes:** fresh
+  downloads unlink the stale .part (the link itself, never its target)
+  and complete safely (`planted_junction_at_part_path_is_not_followed_fresh`: junction target stays empty, file byte-identical). On resume, where
+  the existing part file would be reused (reserve + `set_len`), a planted
+  symlink is refused by the existing guard before any byte lands in the
+  victim (`planted_symlink_at_part_path_is_refused_on_resume`; victim is
+  total-sized so the resume-metadata length check passes and the guard
+  is what refuses). Residual: the check-then-open TOCTOU race (section
+  52) still needs a handle-verified open; both creation sites already
+  carry the symlink_metadata guard.
+- **AR-018 remainder (shell verbatim paths):** `ShellExecuteW`,
+  `ParseDisplayName` (reveal) and `SHFileOperationW` (recycle) reject
+  `\\?\` verbatim prefixes. New `shell_path` in `win32_shell.rs` strips
+  the prefix (verbatim UNC maps back to `\\server\share`) for exactly
+  those three verbs; engine/plain file IO keeps verbatim paths untouched.
+- Tooling note: one test insertion into `http.rs` was corrupted by the
+  dual-overlay quirk (a literal `NaN` landed in the file, breaking the
+  `http::*` glob import in 48 places). Ground truth was `git diff`; the
+  file was repaired by line splice and re-verified before any test ran.
+
+Still open: Sandbox update E2E (AR-001, owner decision on a test-feed
+build), tray/Mini visuals and DPI walk, M2 VRAM (counter frozen, section
+55), AR-048 is covered by the existing post-processing removal test,
+AR-049 power-countdown probe, context-menu keyboard operation and
+scroll-to-focused (GPUI design), `.part` TOCTOU handle-verified open,
+total-path length caps, UI frame-cost measurements (AR-004/005), and the
+owner decisions (public switch, custody whereabouts, store accounts,
+SignPath, PR CI quota).
