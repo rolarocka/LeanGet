@@ -49,7 +49,8 @@ $versionOk = ($manifest.version -eq $cargoVersion) -and ($issVersion -eq $cargoV
 Check 'version consistency' $versionOk "cargo=$cargoVersion manifest=$($manifest.version) iss=$issVersion changelogSection=$($changelog -match [regex]::Escape("## [$cargoVersion]"))"
 
 # --- velopack pin consistency (Cargo.toml = CI tool version = release-local) ------------
-$cargoPin = (Select-String -Path 'Cargo.toml' -Pattern 'velopack\s*=\s*"=([0-9.]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+$cargoMatch = Select-String -Path 'Cargo.toml' -Pattern 'velopack[^\n]*?version\s*=\s*"=([0-9.]+)"' | Select-Object -First 1
+$cargoPin = if ($cargoMatch) { $cargoMatch.Matches[0].Groups[1].Value } else { '' }
 $ciPin = (Select-String -Path '.github\workflows\release.yml' -Pattern '--version\s+([0-9.]+)' | Select-Object -First 1).Matches[0].Groups[1].Value
 $localPin = (Select-String -Path 'packaging\release-local.ps1' -Pattern '\$VpkVersion\s*=\s*''([0-9.]+)''' | Select-Object -First 1).Matches[0].Groups[1].Value
 $pinOk = ($cargoPin -eq $ciPin) -and ($cargoPin -eq $localPin)

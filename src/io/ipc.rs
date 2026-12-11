@@ -154,8 +154,11 @@ pub fn decode_request(line: &str) -> Result<IpcCommand, IpcResponse> {
 }
 
 fn log_ipc(msg: &str) {
-    // Release builds have no console (`windows_subsystem = "windows"`); std ignores the missing handle.
+    // Release builds have no console (`windows_subsystem = "windows"`), so
+    // stderr alone would swallow security-relevant lines (client refusals):
+    // keep the debug console copy and write to the diag log as well.
     eprintln!("[leanget] ipc: {msg}");
+    crate::io::diag::note(&format!("ipc: {msg}"));
 }
 
 /// Generates a fresh per-user pipe name from an OS GUID. Unlike a fixed global name, another

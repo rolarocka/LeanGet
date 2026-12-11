@@ -246,15 +246,9 @@ pub(crate) fn checked_hwnd(hwnd_raw: isize) -> Option<HWND> {
 }
 
 pub fn configure_mini_window(hwnd_raw: isize) -> Result<(), Win32WindowError> {
-    if hwnd_raw == 0 {
+    let Some(hwnd) = checked_hwnd(hwnd_raw) else {
         return Err(Win32WindowError::InvalidHwnd);
-    }
-    let hwnd = HWND(hwnd_raw as *mut _);
-    // SAFETY: IsWindow only queries validity; a recycled handle value must
-    // not receive the style changes below.
-    if !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
-        return Err(Win32WindowError::InvalidHwnd);
-    }
+    };
 
     // SAFETY: `hwnd` is a valid window handle owned by this process.
     unsafe {
@@ -654,14 +648,9 @@ impl TaskbarProgress {
     }
 
     pub fn set_state(&self, hwnd_raw: isize, state: TaskbarProgressState) {
-        if hwnd_raw == 0 {
+        let Some(hwnd) = checked_hwnd(hwnd_raw) else {
             return;
-        }
-        let hwnd = HWND(hwnd_raw as *mut _);
-        // SAFETY: IsWindow only queries validity of the caller-supplied handle.
-        if !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
-            return;
-        }
+        };
         let flags = match state {
             TaskbarProgressState::NoProgress => TBPF_NOPROGRESS,
             TaskbarProgressState::Normal => TBPF_NORMAL,
@@ -675,14 +664,9 @@ impl TaskbarProgress {
     }
 
     pub fn set_value(&self, hwnd_raw: isize, completed: u64, total: u64) {
-        if hwnd_raw == 0 {
+        let Some(hwnd) = checked_hwnd(hwnd_raw) else {
             return;
-        }
-        let hwnd = HWND(hwnd_raw as *mut _);
-        // SAFETY: IsWindow only queries validity of the caller-supplied handle.
-        if !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
-            return;
-        }
+        };
         // SAFETY: `self.list` is an initialized `ITaskbarList3` on this thread.
         unsafe {
             let _ = self.list.SetProgressValue(hwnd, completed, total);

@@ -168,6 +168,16 @@ fn base64_decode(input: &str) -> Result<Vec<u8>, String> {
 /// Seals `plain` for storage. Empty text and already-sealed text pass through unchanged
 /// (idempotent, so re-saving a loaded state never double-seals).
 pub(crate) fn seal_for_storage(plain: &str) -> Result<String, String> {
+    seal_for_storage_with(plain, protect)
+}
+
+/// [`seal_for_storage`] with an injectable protector, so the failure handling
+/// at the call sites (abort the config save, drop the referrer) is testable
+/// without a failing DPAPI (AR-009).
+pub(crate) fn seal_for_storage_with<F>(plain: &str, protect: F) -> Result<String, String>
+where
+    F: FnOnce(&[u8]) -> Result<Vec<u8>, String>,
+{
     if plain.is_empty() {
         return Ok(plain.to_string());
     }
@@ -223,5 +233,21 @@ mod tests {
     fn corrupt_sealed_values_are_errors() {
         assert!(unseal_from_storage("dpapi1:!!!").is_err());
         assert!(unseal_from_storage("dpapi1:aGVsbG8=").is_err(), "valid base64, not DPAPI");
+    }
+
+    #[test]
+    fn seal_failure_propagates_from_injected_protector() {
+        // AR-009 seam: callers abort/drop on Err; prove the injected failure
+        // reaches them instead of producing a storable value.
+        let err = seal_for_storage_with("https://user:secret@proxy.example:8080", |_| {
+            Err("boom".to_string())
+        })
+        .expect_err("seal must fail");
+        assert!(err.contains("boom"), "{err}");
+        // The empty passthrough never reaches the protector.
+        assert_eq!(
+            seal_for_storage_with("", |_| Err("boom".to_string())).expect("empty"),
+            ""
+        );
     }
 }

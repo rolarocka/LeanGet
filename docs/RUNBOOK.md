@@ -2711,3 +2711,39 @@ blind phone waves, now fixed:
 Still open (section 33 steps 2-5): Sandbox update E2E (AR-001), tray/Mini
 visuals, M2 Zero-VRAM measurement, DPI walk, IPC identity negatives and
 the design-deferred code work.
+
+## 54. PC session slice 2 - go-live preflight, AR-009/042/061 - 2026-12-11
+
+- `packaging/go-live-check.ps1`: the velopack-pin regex did not match the
+  table-style `velopack = { version = "=1.2.161", ... }` line in
+  `Cargo.toml` (null-index crash + false FAIL). Pattern fixed with a null
+  guard; preflight now passes 0 FAIL (remaining WARNs are the expected
+  pre-Go owner items: store IDs, custody record, no Setup in Downloads).
+- AR-061: `configure_mini_window` and `TaskbarProgress::set_state/set_value`
+  hand-rolled the 0-check + `IsWindow` that `checked_hwnd` already does;
+  all three now go through `checked_hwnd` (behavior identical).
+- AR-009: DPAPI sealing is injectable for tests - `seal_for_storage_with`
+  in `dpapi.rs`, `seal_proxy_for_save`/`seal_referrers_with` in `config.rs`
+  (production passes the real seal fn). New tests prove the caller
+  contracts: a seal failure aborts the credentialed-proxy save and drops
+  the referrer (row survives, nothing stored in plaintext).
+- AR-042 live probe on this PC: a portable tray instance published its
+  pipe; a framed `{"cmd":"ping","v":1}` from a PowerShell process and
+  from a renamed copy (`leanget.exe` in a temp folder) both connected at
+  transport level and were then refused before any byte was read - no
+  dispatch, no response. The refusal itself was invisible in the shipped
+  build: `log_ipc` only wrote to stderr, which the windows-subsystem
+  release discards. `log_ipc` now also writes via `diag::note`; the repeat
+  probe shows `ipc: refusing pipe client that is not LeanGet or leanget-host`
+  in `leanget.log`. The `cfg(test)` basename allowances stay (cargo test
+  harness exe naming; production is exact-path only).
+- Verified already-done, no change needed: AR-024 (startup resume runs on
+  a side thread, joined bounded at quit), Remote-ZIP buffered helpers
+  (`decompress_entry`/`fetch_entry_compressed` are `#[cfg(test)]`,
+  production streams), AR-062 (`build.rs` exits 1 on embed failure).
+
+Still open: Sandbox update E2E (AR-001; needs an owner decision on a
+throwaway test-feed build - `FEED_BASE`/pinned key are hard constants and
+no override seam is shipped on purpose), tray/Mini visuals, M2 Zero-VRAM
+measurement, DPI walk, tick-clone/frame measurements, design-deferred
+code work, and the owner decisions in section 33 step 5.

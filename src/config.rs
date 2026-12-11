@@ -490,20 +490,11 @@ impl Config {
         if let Some(proxy) = normalized.proxy_url.clone()
             && (proxy_url_has_userinfo(&proxy) || proxy.contains('@'))
         {
-            match crate::io::dpapi::seal_for_storage(&proxy) {
-                Ok(sealed) => normalized.proxy_url = Some(sealed),
-                // A credentialed proxy URL must never be written in plaintext
-                // (PRIVACY.md promises sealed-at-rest): fail the save instead.
-                Err(_) => {
-                    return Err(ConfigError::Fs(FsError::Io {
-                        path: path.to_path_buf(),
-                        source: std::io::Error::other(
-                            "DPAPI sealing failed for the credentialed proxy URL; \
-                             refusing to store it unsealed",
-                        ),
-                    }));
-                }
-            }
+            normalized.proxy_url = Some(seal_proxy_for_save(
+                &proxy,
+                path,
+                crate::io::dpapi::seal_for_storage,
+            )?);
         }
         let encoded = toml::to_string_pretty(&normalized)?;
         atomic_fs::write_atomic(path, encoded.as_bytes())?;
@@ -601,14 +592,40 @@ impl PersistedState {
     }
 }
 
+/// Seals a credentialed proxy URL for storage. A sealing failure aborts
+/// the save: the credentialed value must never land in `config.toml` in
+/// plaintext (PRIVACY.md promises sealed-at-rest). The seal fn is a
+/// parameter so the abort path is unit-testable (AR-009).
+fn seal_proxy_for_save<F>(proxy: &str, path: &Path, seal: F) -> Result<String, ConfigError>
+where
+    F: FnOnce(&str) -> Result<String, String>,
+{
+    seal(proxy).map_err(|_| {
+        ConfigError::Fs(FsError::Io {
+            path: path.to_path_buf(),
+            source: std::io::Error::other(
+                "DPAPI sealing failed for the credentialed proxy URL; \
+                 refusing to store it unsealed",
+            ),
+        })
+    })
+}
+
 /// Seals every non-empty referrer for storage (DPAPI, current user). A sealing failure
-/// drops that referrer for this save (reported once) — the download row survives, but a
+/// drops that referrer for this save (reported once) - the download row survives, but a
 /// token-bearing referrer is never persisted in plaintext (PRIVACY.md: sealed at rest).
 fn seal_referrers(items: &mut [DownloadItem]) {
+    seal_referrers_with(items, crate::io::dpapi::seal_for_storage);
+}
+
+fn seal_referrers_with<F>(items: &mut [DownloadItem], seal: F)
+where
+    F: Fn(&str) -> Result<String, String>,
+{
     let mut failures = 0u32;
     for item in items {
         if let Some(referrer) = &item.referrer {
-            match crate::io::dpapi::seal_for_storage(referrer) {
+            match seal(referrer) {
                 Ok(sealed) => item.referrer = Some(sealed),
                 Err(_) => {
                     item.referrer = None;
@@ -1035,6 +1052,63 @@ mod tests {
         assert!(dir.join("config.toml.corrupt").exists());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn credentialed_proxy_seal_failure_aborts_the_save() {
+        // AR-009: a seal failure must abort the save, never store plaintext.
+        let err = seal_proxy_for_save(
+            "http://user:secret@proxy.example:8080",
+            Path::new("config.toml"),
+            |_| Err("boom".to_string()),
+        )
+        .expect_err("seal failure must abort");
+        assert!(matches!(err, ConfigError::Fs(_)), "{err:?}");
+        let sealed = seal_proxy_for_save(
+            "http://user:secret@proxy.example:8080",
+            Path::new("config.toml"),
+            |plain| Ok(format!("sealed:{plain}")),
+        )
+        .expect("seal ok");
+        assert_eq!(sealed, "sealed:http://user:secret@proxy.example:8080");
+    }
+
+    #[test]
+    fn referrer_seal_failure_drops_the_referrer() {
+        // AR-009: a seal failure drops the referrer for this save; the row and
+        // its other fields survive, and no plaintext token is persisted.
+        let mut items = vec![DownloadItem {
+            id: DownloadId(1),
+            url: "https://example.com/file.zip".into(),
+            filename: "file.zip".into(),
+            target_path: PathBuf::from("file.zip"),
+            part_path: PathBuf::from("file.zip.leanget.part"),
+            meta_path: PathBuf::from("file.zip.leanget.meta"),
+            status: DownloadStatus::Paused,
+            total_bytes: None,
+            downloaded_bytes: 0,
+            speed_bps: 0,
+            eta_secs: None,
+            supports_ranges: false,
+            etag: None,
+            last_modified: None,
+            referrer: Some("https://example.com/page?token=SECRET".into()),
+            user_agent: None,
+            cookies: None,
+            had_cookies: false,
+            url_auth_header: None,
+            had_url_auth: false,
+            post_phase: None,
+            post_started_unix: None,
+            created_at_unix: 1,
+            segment_progress: Vec::new(),
+            expected_sha256: None,
+            sha256_verified: None,
+            sha256_error: None,
+        }];
+        seal_referrers_with(&mut items, |_| Err("boom".to_string()));
+        assert_eq!(items[0].referrer, None);
+        assert_eq!(items[0].url, "https://example.com/file.zip");
     }
 
     #[test]
