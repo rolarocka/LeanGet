@@ -475,8 +475,11 @@ impl Config {
         // LG-009: seal a proxy URL that carries credentials (userinfo) so the password
         // never sits in plaintext in 'config.toml'. In memory the value stays plaintext;
         // only the stored clone is sealed (same pattern as referrers in 'state.toml').
+        // Also seal when the raw value merely contains '@': a credentialed but
+        // unparseable proxy is kept verbatim by normalize() and must not slip
+        // past sealing into plaintext storage.
         if let Some(proxy) = normalized.proxy_url.clone()
-            && proxy_url_has_userinfo(&proxy)
+            && (proxy_url_has_userinfo(&proxy) || proxy.contains('@'))
         {
             match crate::io::dpapi::seal_for_storage(&proxy) {
                 Ok(sealed) => normalized.proxy_url = Some(sealed),
@@ -532,6 +535,12 @@ impl PersistedState {
                             }
                         }
                     }
+                    // Stored part/meta paths are never trusted: both are always
+                    // derived from the target path at creation time, so re-derive
+                    // them instead of letting a tampered state file point resume
+                    // or removal at arbitrary files.
+                    item.part_path = crate::core::filename::part_path_for(&item.target_path);
+                    item.meta_path = crate::core::filename::meta_path_for(&item.target_path);
                     if matches!(
                         item.status,
                         DownloadStatus::Downloading | DownloadStatus::Probing | DownloadStatus::Queued
@@ -617,6 +626,12 @@ const READ_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(5
 fn read_text_or_preserve(path: &Path) -> Option<String> {
     // A directory can never be a config/state file; preserve it without retry storms.
     if path.is_dir() {
+        backup_corrupt_file(path);
+        return None;
+    }
+    // Length precheck before reading: fs::read would allocate the whole file
+    // even when it is far beyond the cap checked after the read.
+    if fs::metadata(path).map(|m| m.len()).unwrap_or(0) > MAX_CONFIG_BYTES as u64 {
         backup_corrupt_file(path);
         return None;
     }

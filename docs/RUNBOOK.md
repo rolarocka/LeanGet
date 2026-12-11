@@ -1076,3 +1076,57 @@ Still open: AR-001 (Sandbox E2E), AR-004/005 (measure, then cache/virtualize),
 AR-006 roving focus, AR-018 shell verbatim paths, AR-024 resume deferral,
 AR-025 ZIP-preview keyboard, AR-026 i18n/a11y, AR-027 timeout integration
 test, AR-029 PR CI (quota/owner), Remote-ZIP buffered-entry reachability.
+
+## 32. AIO review round 2 — third phone wave - 2026-12-11
+
+A fresh blind AIO round (R0–R10) on `3fc23ac` found one P1 and several P2s,
+including regressions/weaknesses in the phone-wave fixes themselves. Landed
+here (same compile caveat — PC gates outstanding):
+
+- **EOCD panic (P1):** `parse_central_dir_bounds` sliced `tail[pos..pos+4]`
+  for tails under 4 bytes; with `panic = "abort"` a tiny inspected file
+  killed the process. Tails < 22 bytes now return `EocdNotFound`.
+- **IPC gate TOCTOU:** check-then-dispatch was not atomic and quit set the
+  flag after the final flushes. Dispatch now holds a read gate across
+  check+dispatch; `begin_shutdown` sets the flag and waits out in-flight
+  dispatches under the write gate, and quit calls it before the flushes.
+- **Cancel watcher:** looped until an explicit cancel; a plain Pause no
+  longer ends the watch, so a later explicit post-processing cancel works.
+- **Concurrent update downloads:** `DownloadInFlight::enter` is now a CAS
+  claim; a second download fails instead of racing the staged path.
+- **Config writer bound:** `ConfigPersister::shutdown_bounded` +
+  `SharedAppContext::wait_for_config_writer`, called in quit while the IPC
+  pipe is still owned (mirrors the state writer, LG-025 pattern).
+- **Credentialed invalid proxy:** a raw proxy value containing `@` is sealed
+  (or the save fails) even when it does not parse.
+- **Read caps before allocation:** config/state metadata length precheck;
+  `.meta` loads capped at 16 MiB (the earlier in-read check alone still
+  allocated the whole file first).
+- **Persisted paths re-derived:** `part_path`/`meta_path` are recomputed from
+  `target_path` on load instead of trusting stored values.
+- **If-Range validity:** on-disk validators are gated by
+  `header_value_is_valid` in ranged and Remote-ZIP requests.
+- **Redaction residuals:** `bearer`/`sid` markers, valueless sensitive
+  parameters masked, `%26`/`%3D` decoded before masking (+ unit asserts).
+- **DPAPI:** a zero-length "success" for non-empty input is now an error.
+- **Shell parse leaks:** `CoTaskMemGuard` is installed before propagating
+  `ParseDisplayName` errors (out-param may hold a live allocation).
+- **Tray stale HWND:** cross-thread posts check `IsWindow` via `live_hwnd`
+  (Drop included), so a recycled HWND value never receives tray messages.
+- **COM guard thread affinity:** `ComStaGuard` is `!Send + !Sync` via a
+  `PhantomData<Rc<()>>` marker (and `TaskbarProgress` with it).
+- **SpeedDisplay prune gate:** membership prune runs only on `ids_revision`
+  change instead of rebuilding the live-id set on every 20 Hz ingest.
+
+Still open after round 2: AR-001 Sandbox E2E; AR-004 frame-index caching and
+AR-005 Mini virtualization (measure on PC first); the engine tick's
+`Arc::make_mut` deep clone when a snapshot is retained (needs a progress
+side-table design + measurement); unbounded row list growth (product call:
+cap vs archival); AR-006 roving focus + scroll-into-view; AR-012 strict
+Content-Range end (needs sloppy-server fixtures); keyboard operation of
+context menu / ZIP preview / banners (all mouse-only today); AR-018 shell
+verbatim paths; AR-024 startup-resume deferral; AR-026 i18n/a11y semantics;
+AR-027 timeout integration test; AR-029 PR CI (quota/owner); tray lifecycle
+and IPC identity rejection tests (Windows-only fixtures, incl. removing the
+`cfg(test)` basename allowances once positive fixtures exist); license-notice
+freshness CI check; Remote-ZIP buffered-entry reachability.

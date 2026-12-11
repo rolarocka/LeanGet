@@ -41,7 +41,7 @@ pub fn redact_log_text(input: &str) -> String {
         SENSITIVE_PARAMS.contains(&normalized)
             || [
                 "token", "secret", "session", "auth", "key", "sig", "passwd", "password",
-                "credential", "jwt",
+                "credential", "jwt", "bearer", "sid",
             ]
             .iter()
             .any(|marker| normalized.contains(marker))
@@ -58,6 +58,12 @@ pub fn redact_log_text(input: &str) -> String {
     // (`https://user:pass@host/`) is a credential leak, so clean both before token masking.
     let cleaned = strip_control_chars(input);
     let cleaned = redact_url_userinfo(&cleaned);
+    // Percent-encoded separators (%26/%3D) must not hide a parameter from the
+    // masking loop below; decoding them only affects this redacted copy.
+    let cleaned = cleaned
+        .replace("%26", "&")
+        .replace("%3D", "=")
+        .replace("%3d", "=");
 
     let mut out = String::with_capacity(cleaned.len());
     let mut rest = cleaned.as_str();
@@ -81,6 +87,15 @@ pub fn redact_log_text(input: &str) -> String {
                     .find(['&', '#', ' ', '\t', '\r', '\n', '"', '\'', ')'])
                     .unwrap_or(rest.len());
                 rest = &rest[end..];
+                continue;
+            }
+            if name_len > 0
+                && is_sensitive_param(&normalized_param_name(&rest[1..name_end]))
+            {
+                // Valueless sensitive parameter (?token&next=…): mask it too.
+                out.push_str(&rest[..name_end]);
+                out.push_str("=***");
+                rest = &rest[name_end..];
                 continue;
             }
         }
@@ -166,6 +181,12 @@ mod tests {
         assert!(redacted.contains("secret=***"), "{redacted}");
         assert!(redacted.contains("passwd=***"), "{redacted}");
         assert!(redacted.contains("&ok=1"), "{redacted}");
+        // Valueless names and percent-encoded separators must not slip through.
+        let raw = "https://example.com/a.zip?token&bearer=abc%26token%3Denc";
+        let redacted = redact_log_text(raw);
+        assert!(redacted.contains("token=***"), "{redacted}");
+        assert!(redacted.contains("bearer=***"), "{redacted}");
+        assert!(!redacted.contains("enc"), "{redacted}");
     }
 
     #[test]

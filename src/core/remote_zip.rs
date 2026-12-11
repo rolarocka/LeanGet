@@ -16,8 +16,8 @@ use crate::core::archive::safe_archive_target;
 pub use crate::core::archive::ZoneMark;
 use crate::core::filename::deduplicate_path;
 use crate::core::http::{
-    RedirectError, header_str, parse_content_range, send_with_origin_guarded_redirects,
-    strong_validator,
+    RedirectError, header_str, header_value_is_valid, parse_content_range,
+    send_with_origin_guarded_redirects, strong_validator,
 };
 use crate::io::atomic_fs::rename_with_retry;
 
@@ -172,6 +172,11 @@ pub fn parse_central_dir_bounds(
     // The real EOCD ends exactly at the end of the tail, comment included. A signature inside
     // the ZIP comment (or file data) does not satisfy that, so scan candidates from the end and
     // keep the first whose declared comment length lands exactly on the tail end.
+    // A tail shorter than one EOCD record (min. 22 bytes) or than a signature
+    // can never match; bail out instead of slicing past the end below.
+    if tail.len() < 22 {
+        return Err(RemoteZipError::EocdNotFound);
+    }
     let eocd_pos = (0..=tail.len().saturating_sub(22))
         .rev()
         .find(|&pos| {
@@ -396,7 +401,11 @@ async fn send_range_request(
         .headers(extra_headers.clone())
         .header(RANGE, range)
         .header(ACCEPT_ENCODING, "identity");
-    if let Some(validator) = validator {
+    // The validator can come from on-disk state; never forward header-invalid
+    // values (CR/LF would panic or error-loop the request build).
+    if let Some(validator) = validator
+        && header_value_is_valid(validator)
+    {
         req = req.header(IF_RANGE, validator);
     }
     with_cancel(cancel, async {

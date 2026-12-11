@@ -261,6 +261,12 @@ impl SharedAppContext {
         self.config_persister.flush()
     }
 
+    /// Bounded quit wait for the config writer (mirrors the engine's
+    /// state-writer wait), called while still owning the IPC pipe.
+    pub fn wait_for_config_writer(&self, timeout: Duration) -> bool {
+        self.config_persister.shutdown_bounded(timeout)
+    }
+
     /// Toggles Focus mode (limit = [`FOCUS_MODE_BPS`]) and returns the limit now in force. The
     /// previous limit is stored in the config so leaving Focus restores it (see [`toggle_focus`]).
     pub fn toggle_focus_mode(&self) -> u64 {
@@ -531,14 +537,20 @@ impl SpeedSmoother {
 pub struct SpeedDisplay {
     total: SpeedSmoother,
     rows: HashMap<DownloadId, SpeedSmoother>,
+    /// `ids_revision` of the last membership prune; progress-only snapshots
+    /// (the 20 Hz common case) skip rebuilding the live-id set entirely.
+    live_ids_revision: Option<u64>,
 }
 
 impl SpeedDisplay {
     /// Feeds an engine snapshot; returns `true` when the total's displayed value was refreshed.
     /// Smoothers of rows that no longer exist are dropped.
     pub fn ingest(&mut self, now: Instant, snap: &EngineSnapshot) -> bool {
-        let live: HashSet<DownloadId> = snap.items.iter().map(|item| item.id).collect();
-        self.rows.retain(|id, _| live.contains(id));
+        if self.live_ids_revision != Some(snap.ids_revision) {
+            let live: HashSet<DownloadId> = snap.items.iter().map(|item| item.id).collect();
+            self.rows.retain(|id, _| live.contains(id));
+            self.live_ids_revision = Some(snap.ids_revision);
+        }
         for item in snap.items.iter() {
             let raw = if item.status.is_active() { item.speed_bps } else { 0 };
             self.rows.entry(item.id).or_default().update(now, raw);

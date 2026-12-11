@@ -485,7 +485,11 @@ impl DownloadEngine {
                         req = req
                             .header(RANGE, format!("bytes={request_offset}-{end_offset}"))
                             .header(ACCEPT_ENCODING, "identity");
-                        if let Some(ref val) = validator {
+                        // Validator may come from on-disk meta: gate it like the
+                        // other headers instead of forwarding unchecked values.
+                        if let Some(ref val) = validator
+                            && header_value_is_valid(val)
+                        {
                             req = req.header(IF_RANGE, val);
                         }
 

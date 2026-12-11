@@ -66,9 +66,14 @@ static DOWNLOAD_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 struct DownloadInFlight;
 
 impl DownloadInFlight {
-    fn enter() -> Self {
-        DOWNLOAD_IN_FLIGHT.store(true, Ordering::SeqCst);
-        Self
+    fn enter() -> Result<Self, String> {
+        // Claim, don't blindly set: a second download (reopened update view
+        // while a detached first thread still runs) must fail instead of
+        // racing the same staged package path and clearing the flag under it.
+        DOWNLOAD_IN_FLIGHT
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .map(|_| Self)
+            .map_err(|_| "An update package is already downloading.".to_string())
     }
 }
 
@@ -417,7 +422,7 @@ pub fn download(
     update: &PackageUpdate,
     progress: Sender<i16>,
 ) -> Result<(), String> {
-    let _in_flight = DownloadInFlight::enter();
+    let _in_flight = DownloadInFlight::enter()?;
     manager
         .download_updates(update, Some(progress))
         .map_err(|err| format!("Update download failed: {err}"))?;

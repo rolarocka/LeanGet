@@ -79,31 +79,32 @@ pub fn reveal_in_explorer(target: &Path) -> Result<(), ShellError> {
         let desktop = SHGetDesktopFolder()?;
 
         let mut dir_item: *mut ITEMIDLIST = std::ptr::null_mut();
-        desktop.ParseDisplayName(
+        let dir_parse = desktop.ParseDisplayName(
             HWND::default(),
             None,
             &HSTRING::from(dir.as_os_str()),
             None,
             &mut dir_item,
             std::ptr::null_mut(),
-        )?;
+        );
+        // Guard first, then propagate: on failure the out-param is undefined
+        // and may hold a live allocation that must still be freed.
         let _dir_guard = CoTaskMemGuard(dir_item.cast());
+        dir_parse?;
 
         let mut file_item: *mut ITEMIDLIST = std::ptr::null_mut();
-        if desktop
-            .ParseDisplayName(
-                HWND::default(),
-                None,
-                &HSTRING::from(target.as_os_str()),
-                None,
-                &mut file_item,
-                std::ptr::null_mut(),
-            )
-            .is_err()
-        {
+        let file_parse = desktop.ParseDisplayName(
+            HWND::default(),
+            None,
+            &HSTRING::from(target.as_os_str()),
+            None,
+            &mut file_item,
+            std::ptr::null_mut(),
+        );
+        let _file_guard = CoTaskMemGuard(file_item.cast());
+        if file_parse.is_err() {
             return open_folder_in_explorer(dir);
         }
-        let _file_guard = CoTaskMemGuard(file_item.cast());
 
         let selection = [file_item.cast_const()];
         match SHOpenFolderAndSelectItems(dir_item.cast_const(), Some(&selection), 0) {

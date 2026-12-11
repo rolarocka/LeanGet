@@ -62,7 +62,10 @@ fn protect(data: &[u8]) -> Result<Vec<u8>, String> {
     // LG-012: a zero-length result may come back with a null data pointer;
     // 'from_raw_parts' would be undefined behaviour for that combination.
     if output.cbData == 0 || output.pbData.is_null() {
-        return Ok(Vec::new());
+        // Non-empty input was guarded above, so an empty success result is an
+        // anomaly: report failure instead of handing callers an empty "sealed"
+        // value they might store as if it were the secret.
+        return Err("CryptProtectData succeeded with an empty result".to_string());
     }
     // SAFETY: on success the output blob is a valid `cbData`-byte buffer owned by `guard`.
     let sealed = unsafe { std::slice::from_raw_parts(output.pbData, output.cbData as usize) }.to_vec();

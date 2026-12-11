@@ -90,6 +90,10 @@ pub(in crate::core) async fn sync_part_file(file: &Arc<File>) -> bool {
 }
 
 pub(in crate::core) fn load_part_meta(path: &Path) -> Option<PartMeta> {
+    // Resume metadata is a few KiB of JSON; never load a huge/corrupt file whole.
+    if fs::metadata(path).map(|m| m.len()).unwrap_or(0) > 16 * 1024 * 1024 {
+        return None;
+    }
     let raw = fs::read(path).ok()?;
     serde_json::from_slice(&raw).ok()
 }

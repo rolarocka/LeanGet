@@ -13,7 +13,7 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    DispatchMessageW, GetCursorPos, GetMessageW, GetWindowLongPtrW, GWLP_USERDATA, HICON,
+    DispatchMessageW, GetCursorPos, GetMessageW, GetWindowLongPtrW, GWLP_USERDATA, HICON, IsWindow,
     IDI_APPLICATION, KillTimer, LoadIconW, MF_SEPARATOR, MF_STRING, MSG, PostMessageW,
     PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, SetTimer,
     SetWindowLongPtrW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TrackPopupMenu,
@@ -145,6 +145,23 @@ impl TrayController {
         self.shared.icon_visible.load(Ordering::Acquire)
     }
 
+    /// The tray HWND if it still exists. Cross-thread posts go through here:
+    /// after the tray thread exits its HWND value can be recycled by another
+    /// window, and a stale post must not land in a stranger's queue.
+    fn live_hwnd(&self) -> Option<HWND> {
+        let raw = self.hwnd_raw.load(Ordering::Acquire);
+        if raw == 0 {
+            return None;
+        }
+        let hwnd = HWND(raw as *mut _);
+        // SAFETY: IsWindow only queries the handle; nothing is dereferenced.
+        if unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+            Some(hwnd)
+        } else {
+            None
+        }
+    }
+
     pub fn update_status(&self, tooltip: &str, all_paused: bool, inhibit_sleep: bool, focus_mode: bool) {
         self.shared.all_paused.store(all_paused, Ordering::Release);
         self.shared.focus_mode.store(focus_mode, Ordering::Release);
@@ -170,10 +187,8 @@ impl TrayController {
                 return;
             }
         }
-        let raw = self.hwnd_raw.load(Ordering::Acquire);
-        if raw != 0 {
-            let hwnd = HWND(raw as *mut _);
-            // SAFETY: `hwnd` is the tray thread's live hidden tray window.
+        if let Some(hwnd) = self.live_hwnd() {
+            // SAFETY: `hwnd` is the tray thread's live hidden tray window (just verified).
             unsafe {
                 let _ = PostMessageW(Some(hwnd), WM_TRAY_UPDATE, WPARAM(0), LPARAM(0));
             }
@@ -184,10 +199,8 @@ impl TrayController {
         if let Ok(mut guard) = self.shared.pending_balloons.lock() {
             enqueue_balloon(&mut guard, (title.to_string(), body.to_string()));
         }
-        let raw = self.hwnd_raw.load(Ordering::Acquire);
-        if raw != 0 {
-            let hwnd = HWND(raw as *mut _);
-            // SAFETY: `hwnd` is the tray thread's live hidden tray window.
+        if let Some(hwnd) = self.live_hwnd() {
+            // SAFETY: `hwnd` is the tray thread's live hidden tray window (just verified).
             unsafe {
                 let _ = PostMessageW(Some(hwnd), WM_TRAY_BALLOON, WPARAM(0), LPARAM(0));
             }
@@ -202,9 +215,12 @@ impl Drop for TrayController {
             let hwnd = HWND(raw as *mut _);
             // SAFETY: Posts `WM_CANCELMODE` first so a dropdown/tracking mode is cancelled, then
             // `WM_TRAY_SHUTDOWN` to tear down the tray window on its owning thread.
+            // IsWindow first so a recycled HWND value never receives the posts.
             unsafe {
-                let _ = PostMessageW(Some(hwnd), WM_CANCELMODE, WPARAM(0), LPARAM(0));
-                let _ = PostMessageW(Some(hwnd), WM_TRAY_SHUTDOWN, WPARAM(0), LPARAM(0));
+                if IsWindow(Some(hwnd)).as_bool() {
+                    let _ = PostMessageW(Some(hwnd), WM_CANCELMODE, WPARAM(0), LPARAM(0));
+                    let _ = PostMessageW(Some(hwnd), WM_TRAY_SHUTDOWN, WPARAM(0), LPARAM(0));
+                }
             }
         }
         if let Some(handle) = self.thread.take() {

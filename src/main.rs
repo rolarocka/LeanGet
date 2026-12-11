@@ -791,6 +791,12 @@ fn main() -> ExitCode {
     if engine.snapshot().running_tasks > 0 {
         diag::note("quit: work still running after the grace period; it resumes at the next start");
     }
+    // Refuse new IPC commands before the final flushes: begin_shutdown waits
+    // out any in-flight dispatch, so nothing can mutate state after the
+    // config/state snapshots below are taken.
+    if let Some(server) = &ipc_server {
+        server.begin_shutdown();
+    }
     if shared.config_snapshot().auto_clear_completed_on_exit {
         engine.clear_completed();
     }
@@ -800,6 +806,12 @@ fn main() -> ExitCode {
             "final config save failed: {}",
             redact_log_text(&err)
         ));
+    }
+    // Same bounded wait as the state writer below, while this process still
+    // owns the IPC pipe: a detached config writer must not rename a stale
+    // snapshot over a successor instance's newer config.toml.
+    if !shared.wait_for_config_writer(Duration::from_secs(30)) {
+        diag::note("quit: config writer still running after the bounded wait; detaching it");
     }
     if let Err(err) = engine.flush_state() {
         diag::note(&format!(
@@ -812,12 +824,6 @@ fn main() -> ExitCode {
     // started would silently resurrect stale queue state.
     if !engine.wait_for_state_writer(Duration::from_secs(30)) {
         diag::note("quit: state writer still running after the bounded wait; detaching it");
-    }
-
-    // Refuse new IPC commands first: detached connection workers must not dispatch
-    // into the engine/runtime while they are being dropped below.
-    if let Some(server) = &ipc_server {
-        server.begin_shutdown();
     }
 
     // Tear down tray, UI context, engine, and Tokio runtime BEFORE releasing the IPC pipe so a

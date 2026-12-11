@@ -162,6 +162,16 @@ impl ConfigPersister {
     pub fn flush(&self) -> Result<(), String> {
         self.writer.flush()
     }
+
+    /// Bounded quit wait (mirrors the state writer): call while this process
+    /// still owns the IPC pipe so a wedged config write cannot land after a
+    /// successor instance started and wrote a newer config.toml.
+    pub fn shutdown_bounded(&self, timeout: Duration) -> bool {
+        self.writer.shutdown_bounded(
+            timeout,
+            &format!("config writer did not stop within {timeout:?}; detaching its thread"),
+        )
+    }
 }
 
 pub(crate) fn run_debounced_worker_with(

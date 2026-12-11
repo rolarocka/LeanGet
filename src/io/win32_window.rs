@@ -581,6 +581,10 @@ pub fn set_window_position(hwnd_raw: isize, pos: PhysicalPoint) {
 /// RAII guard for apartment-threaded COM initialization (`CoInitializeEx` / `CoUninitialize`).
 pub struct ComStaGuard {
     should_uninit: bool,
+    // COINIT_APARTMENTTHREADED is per-thread: dropping on another thread would
+    // call CoUninitialize there. PhantomData over Rc makes the guard (and
+    // TaskbarProgress, which holds one) !Send + !Sync at compile time.
+    _not_send: std::marker::PhantomData<std::rc::Rc<()>>,
 }
 
 impl ComStaGuard {
@@ -593,6 +597,7 @@ impl ComStaGuard {
         hr.ok()?;
         Ok(Self {
             should_uninit: hr == S_OK || hr == S_FALSE,
+            _not_send: std::marker::PhantomData,
         })
     }
 }

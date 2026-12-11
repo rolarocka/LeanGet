@@ -13,7 +13,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -650,6 +650,7 @@ impl HandlerSlot {
 pub struct IpcServer {
     pipe_name: String,
     shutdown: Arc<AtomicBool>,
+    dispatch_gate: Arc<RwLock<()>>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -659,6 +660,13 @@ impl IpcServer {
     /// dispatch into a dying process in the window before [`Drop`] runs.
     pub fn begin_shutdown(&self) {
         self.shutdown.store(true, Ordering::Release);
+        // Wait out any dispatch already past the gate check: acquiring the
+        // write lock blocks until in-flight readers finish, and new readers
+        // queue behind it and re-check the flag before dispatching.
+        let _gate = self
+            .dispatch_gate
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
     }
 
     /// Binds `pipe_name` as its first (and only allowed) server and serves `handler`.
@@ -688,6 +696,7 @@ impl IpcServer {
 
     fn start_dispatch(pipe_name: String, dispatch: Arc<IpcDispatch>) -> Result<Self, IpcError> {
         let shutdown = Arc::new(AtomicBool::new(false));
+        let dispatch_gate = Arc::new(RwLock::new(()));
 
         // Create the first pipe instance synchronously (with FILE_FLAG_FIRST_PIPE_INSTANCE) so the
         // claim is atomic and callers can connect immediately. The explicit DACL is built once
@@ -698,6 +707,7 @@ impl IpcServer {
 
         let server_pipe_name = pipe_name.clone();
         let server_shutdown = Arc::clone(&shutdown);
+        let server_gate = Arc::clone(&dispatch_gate);
         let thread = thread::Builder::new()
             .name("leanget-ipc".to_string())
             .spawn(move || {
@@ -706,6 +716,7 @@ impl IpcServer {
                     first_pipe,
                     dispatch,
                     server_shutdown,
+                    server_gate,
                     security,
                 )
             })?;
@@ -713,6 +724,7 @@ impl IpcServer {
         Ok(Self {
             pipe_name,
             shutdown,
+            dispatch_gate,
             thread: Some(thread),
         })
     }
@@ -791,6 +803,7 @@ fn accept_loop(
     first_pipe: OwnedPipeHandle,
     dispatch: Arc<IpcDispatch>,
     shutdown: Arc<AtomicBool>,
+    dispatch_gate: Arc<RwLock<()>>,
     security: PipeSecurity,
 ) {
     let budget = WorkerBudget::new();
@@ -845,6 +858,7 @@ fn accept_loop(
 
         let worker_dispatch = Arc::clone(&dispatch);
         let worker_shutdown = Arc::clone(&shutdown);
+        let worker_gate = Arc::clone(&dispatch_gate);
         // Refuse the connection instead of spawning unbounded worker threads. The permit is moved
         // into the worker and released on drop, so a slot frees exactly when the thread exits.
         let Some(permit) = budget.try_acquire() else {
@@ -856,7 +870,7 @@ fn accept_loop(
             .name("leanget-ipc-conn".to_string())
             .spawn(move || {
                 let _permit = permit;
-                serve_connection(pipe, &*worker_dispatch, &worker_shutdown);
+                serve_connection(pipe, &*worker_dispatch, &worker_shutdown, &worker_gate);
             });
         if let Err(err) = spawned {
             // The closure (and with it the connected pipe handle) is dropped, closing the client.
@@ -897,7 +911,12 @@ fn sanitize_remote_command(cmd: IpcCommand) -> IpcCommand {
     }
 }
 
-fn serve_connection(pipe: OwnedPipeHandle, dispatch: &IpcDispatch, shutdown: &AtomicBool) {
+fn serve_connection(
+    pipe: OwnedPipeHandle,
+    dispatch: &IpcDispatch,
+    shutdown: &AtomicBool,
+    dispatch_gate: &RwLock<()>,
+) {
     // Authenticate the client before reading anything: only LeanGet itself or
     // its native host may queue downloads through this pipe.
     if verify_pipe_client(&pipe).is_err() {
@@ -908,6 +927,10 @@ fn serve_connection(pipe: OwnedPipeHandle, dispatch: &IpcDispatch, shutdown: &At
     let response = match read_pipe_line(&pipe, Instant::now() + REQUEST_READ_TIMEOUT, shutdown) {
         Ok(line) => match decode_request(&line) {
             Ok(cmd) => {
+                // Hold the read gate across the flag check AND the dispatch, so
+                // begin_shutdown's write lock cannot slip between them: either
+                // this dispatch is fully before shutdown, or it is refused.
+                let _gate = dispatch_gate.read().unwrap_or_else(|e| e.into_inner());
                 if shutdown.load(Ordering::Acquire) {
                     IpcResponse::err("LeanGet is shutting down")
                 } else {

@@ -108,12 +108,17 @@ fn spawn_cancel_watcher(
                 StopReason::CancelPostProcessing | StopReason::CancelRemove
             )
         };
-        if stopped(&rx) {
-            flag.store(true, Ordering::SeqCst);
-            return;
-        }
-        if rx.changed().await.is_ok() && stopped(&rx) {
-            flag.store(true, Ordering::SeqCst);
+        // Loop until an explicit cancel: a plain Pause (quit / pause-all) is
+        // seen first and must not end the watch, or a later explicit cancel of
+        // the still-running hash/extract would never set the flag.
+        loop {
+            if stopped(&rx) {
+                flag.store(true, Ordering::SeqCst);
+                return;
+            }
+            if rx.changed().await.is_err() {
+                return;
+            }
         }
     })
 }
