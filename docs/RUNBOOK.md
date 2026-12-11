@@ -958,3 +958,45 @@ tag, release or run against the owner's real `%APPDATA%\LeanGet` profile.
   the tray walk used the app's own Quit path. Nothing touched the installed copy or the real profile.
 
 Per-checkbox evidence: [WINDOWS-VERIFICATION.md](./WINDOWS-VERIFICATION.md).
+
+## 29. Go-live preparation pass - 2026-12-11 (phone host)
+
+Host: Linux (Android/proot), clone at `AndroidStudioProjects/LeanGet`, base `e6cebbf`,
+branch `main`. This pass ran only what the phone host can prove; no Windows build or run,
+no visibility change, no store submission, no purchase, no tag or release. Cargo gates
+were not rerun here — the Windows results in section 28 (commit `9f0549a`) stand; this
+pass touched no Rust or extension JS logic, only icons and docs.
+
+- **Gate 1 prep PASS (equivalents):** branch `main`; versions consistent at `0.1.7`
+  (Cargo, manifest, ISS, CHANGELOG section); no trailing whitespace in tracked files;
+  secret scan clean except the scan line itself; personal-data scan only the known
+  fixtures (`example.com` tests, synthetic `C:\Users\Test`); commit authors are the two
+  noreply identities only; the only deleted file in history is
+  `.github/workflows/pages.yml` (site moved to Cloudflare Pages). GitHub release
+  `v0.1.7` is published (non-draft, non-prerelease) with all assets including
+  `releases.win.json` and `.sig`, so the anonymous feed checks should pass as soon as
+  the repository is public. Expected WARNs remain: store IDs `None`, manifest-key
+  custody unrecorded; the `vpk` and Downloads-setup checks are Windows-only and were
+  not rerun. Visibility was **not** flipped: GO-LIVE requires the explicit owner Go
+  (estimate in section 24: ~1 week from 2026-12-06, i.e. around 2026-12-13).
+- **Gate 3 package check PASS:** store zip rebuilt equivalently to
+  `build-extension-store-package.ps1` (stage without `*.test.js`, manifest without
+  `key`, manifest at zip root; 12 entries, 15,808 bytes, SHA-256
+  `321ad5cef9b892998a77976deea84af06fa92d11f332957370988cbc90b414e0`). Artifact stayed
+  on the phone host in `/tmp`; rebuild on the PC before uploading (GO-LIVE Gate 3).
+- **Gate 4 decision:** SignPath (Open Source) is the primary Authenticode path once the
+  repository is public, Azure Trusted Signing the fallback, OV certificate deferred.
+  Nothing is wired until an account/certificate exists; the Ed25519 feed signature
+  remains the trust anchor meanwhile (GO-LIVE Gate 4).
+- **Gate 6 done:** app icon redrawn from a new hand-written master
+  (`resources/icons/app-icon.svg`); the extension PNGs and `leanget.ico` are generated
+  by `packaging/gen_app_icons.py` (stdlib only, supersampled SDF rasterizer) in the
+  same formats as before (ICO still one 32x32 PNG frame). Colors carried over from the
+  undocumented predecessors; provenance now documented in `THIRD_PARTY_NOTICES.md`.
+  Visually verified at 16/48/128 px on this host; the Windows build picks the ICO up
+  unchanged via `leanget.rc` at the next PC release run.
+- **Custody:** manifest-key location still unrecorded anywhere in tree or history
+  (owner action; only the whereabouts, never the key). The feed-signing key's primary
+  location is recorded in section 24; its offline-backup whereabouts are unrecorded.
+- **Node tests PASS:** all five `extension/*.test.js` suites exit 0, rerun after the
+  icon-only extension change.

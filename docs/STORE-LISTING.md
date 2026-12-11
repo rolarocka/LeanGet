@@ -1,7 +1,8 @@
 # Store listing: Chrome Web Store and Microsoft Edge Add-ons
 
-_Status 2026-12-01: prepared, not submitted. Needs the repository to be public first (the stores
-require a reachable privacy policy URL)._
+_Status 2026-12-11: prepared, not submitted. The store package was rebuilt and verified on
+2026-12-11 (see GO-LIVE Gate 3); manifest-key custody is still unrecorded (section 3 below).
+Needs the repository to be public first (the stores require a reachable privacy policy URL)._
 
 Why: the unpacked extension needs Developer mode, never updates itself and breaks when the folder it
 was loaded from is deleted (an uninstall does exactly that). A store listing removes all three, and
@@ -55,7 +56,7 @@ After both listings are live:
 
 The pinned ID stays allowed forever, so developers can keep loading `extension/` unpacked.
 
-**Manifest-key custody (LG-038):** the private key behind the `key` in `manifest.json` is a long-term credential. Losing it breaks the pinned ID (fallback: accept the store-assigned ID above); leaking it lets anyone ship extension updates under the trusted pinned ID, which `leanget-host.exe` will keep accepting. Record *where the key is kept* (for example the password-manager entry that holds it) in this section — never the key itself. Custody location: **not yet recorded (owner action)**; do not submit a store build that relies on the pinned ID until it is.
+**Manifest-key custody (LG-038):** the private key behind the `key` in `manifest.json` is a long-term credential. Losing it breaks the pinned ID (fallback: accept the store-assigned ID above); leaking it lets anyone ship extension updates under the trusted pinned ID, which `leanget-host.exe` will keep accepting. Record *where the key is kept* (for example the password-manager entry that holds it) in this section — never the key itself. Custody location: **not yet recorded (owner action)**; do not submit a store build that relies on the pinned ID until it is. Re-checked 2026-12-11 across the working tree and the full git history: no location is recorded anywhere — the owner only needs to supply the whereabouts (for example the password-manager entry name), never the key itself. For the Ed25519 feed-signing key the primary location is recorded (RUNBOOK section 24 trap: `%LOCALAPPDATA%\LeanGet\signing\releases-win-ed25519.pem`, CI secret `LEANGET_FEED_SIGNING_KEY`); only its offline-backup whereabouts are unrecorded and likewise an owner action.
 
 ## 4. Listing texts
 

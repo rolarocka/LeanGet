@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <!-- LeanGet app icon master (hand-written 2026-12-11, see THIRD_PARTY_NOTICES.md).
+       Regenerate the PNGs and the ICO with: python3 packaging/gen_app_icons.py -->
+  <rect width="128" height="128" fill="#0a0c10"/>
+  <path d="M64 26 V76" fill="none" stroke="#38bdf8" stroke-width="13" stroke-linecap="round"/>
+  <path d="M34 50 L64 86 M94 50 L64 86" fill="none" stroke="#38bdf8" stroke-width="12" stroke-linecap="round" stroke-linejoin="round"/>
+  <rect x="26" y="91" width="76" height="16" rx="8" fill="#38bdf8"/>
+</svg>

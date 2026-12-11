@@ -1,10 +1,15 @@
-# Go-Live Checkliste (Vorbereitung — nichts davon ist ausgeführt)
+# Go-Live Checkliste (Vorbereitung — öffentlicher Schalter und Einreichungen offen)
 
-Stand der Vorbereitung: 2026-12-06, Basis `3b63696` plus die unten gelisteten
-Prep-Dateien und die Fixes aus dem externen Review vom 2026-12-06 (LG-001 bis LG-015)
-im Arbeitsbaum. **Kein Schritt dieser Liste wurde ausgeführt**: Das Repo
-bleibt vorerst privat (Owner: ~1 Woche ab 2026-12-06 bis zur Public-Entscheidung),
-es gab keine Einreichung, keine Signierung, keinen Tag und kein Publish.
+Stand der Vorbereitung: 2026-12-11, Basis `e6cebbf` (2026-12-09). Die Prep-Dateien
+und die Fixes aus dem externen Review vom 2026-12-06 (LG-001 bis LG-015) sind
+inzwischen committet. Ein Handy-Pass am 2026-12-11 hat die von hier ausführbaren
+Punkte abgearbeitet: Gate 1 ist durch alle lokal prüfbaren Checks gelaufen (Stand
+unten), Gate 3 wurde als Paket gebaut und verifiziert, Gate 4 hat eine
+Signing-Weg-Entscheidung, und Gate 6 ist umgesetzt (Icons neu aus einem
+SVG-Master generiert). **Nicht ausgeführt**: Sichtbarkeitswechsel (braucht das
+ausdrückliche Owner-Go zum Public-Schalter; die Schätzung „~1 Woche ab
+2026-12-06" landet um den 2026-12-13), keine Einreichung, kein Zertifikatkauf,
+kein neuer Tag, kein Publish. Details: `HANDOFF-2026-12-11.md`, RUNBOOK §29.
 
 ## Bereits verifiziert (lokal, reproduzierbar)
 
@@ -31,6 +36,20 @@ es gab keine Einreichung, keine Signierung, keinen Tag und kein Publish.
   und blockiert seit dem Review-Fix `build-windows` (und damit das Tag-Publish).
 
 ## Gate 1 — Repository public (Owner-"Go" erforderlich)
+
+Stand 2026-12-11 (Handy-Host, Äquivalente zu `go-live-check.ps1` gelaufen):
+Branch `main`, Arbeitsbaum vor diesem Pass sauber, Versionen konsistent
+(`0.1.7` in Cargo/manifest/ISS/CHANGELOG), keine Trailing-Whitespace-Funde in
+getrackten Dateien, Secret-Scan ohne Treffer außer der Scan-Zeile selbst,
+Personal-Data-Scan nur die bekannten Fixtures (`example.com`, synthetisches
+`C:\Users\Test`), Autoren nur noreply-Adressen, einzige gelöschte Datei der
+Historie `.github/workflows/pages.yml` (Site läuft über Cloudflare Pages).
+Release `v0.1.7` ist publiziert (non-draft, non-prerelease) inkl.
+`releases.win.json` und `.sig` — der anonyme Feed-Check nach dem
+Sichtbarkeitswechsel sollte also ohne neues Release bestehen. Erwartete
+WARNs bleiben: Store-IDs `None`, Custody nicht eingetragen; `vpk`- und
+Downloads-Setup-Checks sind Windows-Checks und wurden hier nicht wiederholt.
+Der Schalter selbst wurde in diesem Pass **nicht** umgelegt.
 
 1. Parallel-Check vorher: `pwsh -File packaging\go-live-check.ps1` (0 FAIL) und
    `git status` sauber (Prep committet).
@@ -62,6 +81,15 @@ In Windows Sandbox oder frischer VM (nie auf dem Owner-System, RUNBOOK-Fallen 1/
 
 ## Gate 3 — Store-Listings (nach Gate 1)
 
+Stand 2026-12-11: Das Store-Paket wurde äquivalent zum PowerShell-Skript gebaut
+und verifiziert (Stage ohne `*.test.js`, Manifest ohne `key`, `manifest.json`
+an der Zip-Wurzel, 12 Einträge, 15.808 Bytes,
+SHA-256 `321ad5cef9b892998a77976deea84af06fa92d11f332957370988cbc90b414e0`).
+Das Artefakt lag nur auf dem Handy-Host (`/tmp/opencode/leanget-extension-store/`)
+und wird vor der Einreichung auf dem PC ohnehin neu gebaut (Schritt 3 unten).
+Offen bleiben die Owner-Schritte: Konten, Custody-Eintrag (Schritt 4),
+Einreichung beider Stores.
+
 1. Konten: Chrome Web Store (einmalig 5 USD), Edge Partner Center (kostenlos) —
    siehe `STORE-LISTING.md` §1.
 2. Privacy-URL = öffentliche `PRIVACY.md` im Repo (wird erst mit Gate 1 erreichbar).
@@ -85,6 +113,14 @@ Zwischenstand 2026-12-06: Die Ed25519-Feed-Signatur ist verdrahtet — `app_upda
 pinnt den öffentlichen Schlüssel, `releases.win.json` wird von `release-local.ps1`
 und CI (Secret `LEANGET_FEED_SIGNING_KEY`) signiert und ohne gültige Signatur vom
 Client verweigert. Authenticode für die Binaries selbst (SmartScreen) bleibt offen.
+
+Entscheidung 2026-12-11: Primärweg ist **SignPath (Open Source)** — kostenlos,
+CI-integrierbar, passt zu GPL/public-Repo; Bewerbung erst nach Gate 1 möglich.
+Fallback ist Azure Trusted Signing, falls SignPath-Ablehnung/Review scheitert.
+OV-Zertifikat (Kauf + Hardware-Token) ist zurückgestellt. Verdrahtet wird
+nichts, bevor ein Konto/Zertifikat existiert (siehe Text unter der Tabelle);
+Owner-Aktion: SignPath-Bewerbung nach dem Public-Gang.
+
 Optionen:
 
 | Weg | Aufwand | Bemerkung |
@@ -116,14 +152,19 @@ Advisories gegen den transitiv über das gepinnte Velopack 1.2.161 kommenden
 `zip 8.6.0` (entpackt ausschließlich hash-verifizierte nupkgs); sie fallen mit
 einem künftigen Velopack-Upgrade weg.
 
-## Gate 6 — Icon-Provenance (Entscheid)
+## Gate 6 — Icon-Provenance (entschieden und umgesetzt 2026-12-11)
 
-Ist-Zustand: `resources/icons/*.svg` sind handgeschriebene LeanGet-Pfade;
-`resources/leanget.ico` (505 Byte) und `extension/icons/icon-{16,48,128}.png`
-haben keine dokumentierte Herkunft (NOTICES §3, RUNBOOK §6). Optionen:
-(a) so belassen und als Projekt-Artwork akzeptieren, (b) aus vorhandenen SVGs
-neu generieren (PNGs + ICO aus einem SVG-Master). (b) ist ein eigener,
-reviewter Change inkl. NOTICES-Update — vor der Store-Einreichung entscheiden.
+Entscheidung: Variante (b), mit einem neuen App-Icon-SVG als Master
+(die vorhandenen `resources/icons/*.svg` sind UI-Linienicons, kein
+App-Icon-Master). Umgesetzt am 2026-12-11: `resources/icons/app-icon.svg`
+handgeschrieben, `extension/icons/icon-{16,48,128}.png` und
+`resources/leanget.ico` (weiter ein einzelnes 32×32-PNG-Frame) werden von
+`packaging/gen_app_icons.py` (nur Python-stdlib) daraus generiert; die zwei
+Farben des alten Icons (`#0a0c10`/`#38bdf8`) wurden übernommen, die Glyphe ist
+bewusst nahezu identisch. Die alten, undokumentierten Binärdateien sind
+ersetzt; Herkunft und Generator stehen in `THIRD_PARTY_NOTICES.md`. Visuell
+an 16/48/128 px geprüft; der Windows-Build übernimmt die ICO beim nächsten
+PC-Release-Lauf (Gate 7) unverändert über `leanget.rc`.
 
 ## Gate 7 — Normaler Release danach (RUNBOOK §4)
 
@@ -136,3 +177,7 @@ In-App-Update aus der vorherigen Setup-Version gegenprüfen (Gate 2).
 
 Keine Sichtbarkeitsänderung, keine Store-Einreichung, kein Zertifikatkauf,
 kein Tag, kein Publish, kein `workflow_dispatch` mit Release-Absicht.
+Der Handy-Pass am 2026-12-11 hat daran nichts geändert: Gate-1-Checks, das
+Store-Paket (Gate 3), die Signing-Entscheidung (Gate 4) und der Icon-Redraw
+(Gate 6) sind Vorbereitung innerhalb dieser Liste, keine der gestoppten
+Aktionen. Der Public-Schalter fällt erst mit dem ausdrücklichen Owner-Go.
