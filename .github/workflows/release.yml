@@ -46,22 +46,25 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Tag must match Cargo.toml version
-        if: startsWith(github.ref, 'refs/tags/v')
         shell: pwsh
         run: |
           $version = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' |
             Select-Object -First 1).Matches[0].Groups[1].Value
-          if ("v$version" -ne $env:GITHUB_REF_NAME) {
-            throw "Tag $env:GITHUB_REF_NAME does not match Cargo.toml version $version"
+          # Tag pushes compare against the real tag; manual dispatches
+          # derive the expected tag from Cargo.toml and still validate
+          # every other location against it.
+          $expectedTag = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME } else { "v$version" }
+          if ("v$version" -ne $expectedTag) {
+            throw "Tag $expectedTag does not match Cargo.toml version $version"
           }
           $manifestVersion = (Get-Content extension\manifest.json -Raw | ConvertFrom-Json).version
-          if ("v$manifestVersion" -ne $env:GITHUB_REF_NAME) {
-            throw "Tag $env:GITHUB_REF_NAME does not match extension/manifest.json version $manifestVersion"
+          if ("v$manifestVersion" -ne $expectedTag) {
+            throw "Tag $expectedTag does not match extension/manifest.json version $manifestVersion"
           }
           $issVersion = (Select-String -Path packaging\leanget.iss -Pattern '#define MyAppVersion "([^"]+)"' |
             Select-Object -First 1).Matches[0].Groups[1].Value
-          if ("v$issVersion" -ne $env:GITHUB_REF_NAME) {
-            throw "Tag $env:GITHUB_REF_NAME does not match packaging/leanget.iss version $issVersion"
+          if ("v$issVersion" -ne $expectedTag) {
+            throw "Tag $expectedTag does not match packaging/leanget.iss version $issVersion"
           }
           if (-not (Select-String -Path CHANGELOG.md -Pattern "\[${version}\]")) {
             throw "CHANGELOG.md has no [$version] section"

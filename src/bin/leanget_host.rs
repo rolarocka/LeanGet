@@ -242,9 +242,11 @@ fn verify_pipe_server(pipe: &std::fs::File) -> Result<(), String> {
     struct Owned(HANDLE);
     impl Drop for Owned {
         fn drop(&mut self) {
-            // SAFETY: the handle was opened by this function and is owned by the guard.
-            unsafe {
-                let _ = CloseHandle(self.0);
+            if !self.0.is_invalid() {
+                // SAFETY: the handle was opened by this function and is owned by the guard.
+                unsafe {
+                    let _ = CloseHandle(self.0);
+                }
             }
         }
     }

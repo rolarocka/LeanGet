@@ -1181,6 +1181,13 @@ fn read_pipe_line(
         if bytes_read == 0 {
             break;
         }
+        // Never trust the reported count beyond the requested window.
+        if bytes_read as usize > want {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "ReadFile reported more bytes than requested",
+            ));
+        }
         let slice = &buf[..bytes_read as usize];
         if append_request_chunk(&mut acc, slice)? {
             break;
@@ -1219,6 +1226,12 @@ fn write_pipe_all(pipe: &OwnedPipeHandle, mut data: &[u8]) -> std::io::Result<()
             return Err(std::io::Error::new(
                 std::io::ErrorKind::WriteZero,
                 "pipe WriteFile wrote 0 bytes",
+            ));
+        }
+        if written as usize > data.len() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "WriteFile reported more bytes than requested",
             ));
         }
         data = &data[written as usize..];

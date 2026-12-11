@@ -805,6 +805,12 @@ impl DownloadEngine {
             return;
         }
         if let Ok(mut guard) = self.state.lock() {
+            if self.shutting_down.load(Ordering::SeqCst)
+                || self.power_firing.load(Ordering::SeqCst)
+                || self.final_flush_done.load(Ordering::SeqCst)
+            {
+                return;
+            }
             guard.auto_extract_zip = enabled;
         }
     }
@@ -816,6 +822,12 @@ impl DownloadEngine {
             return;
         }
         if let Ok(mut guard) = self.state.lock() {
+            if self.shutting_down.load(Ordering::SeqCst)
+                || self.power_firing.load(Ordering::SeqCst)
+                || self.final_flush_done.load(Ordering::SeqCst)
+            {
+                return;
+            }
             guard.recycle_archive_after_extract = enabled;
         }
     }
@@ -827,6 +839,12 @@ impl DownloadEngine {
             return;
         }
         if let Ok(mut guard) = self.state.lock() {
+            if self.shutting_down.load(Ordering::SeqCst)
+                || self.power_firing.load(Ordering::SeqCst)
+                || self.final_flush_done.load(Ordering::SeqCst)
+            {
+                return;
+            }
             guard.write_zone_identifier = enabled;
         }
     }
@@ -838,6 +856,12 @@ impl DownloadEngine {
             return;
         }
         if let Ok(mut guard) = self.state.lock() {
+            if self.shutting_down.load(Ordering::SeqCst)
+                || self.power_firing.load(Ordering::SeqCst)
+                || self.final_flush_done.load(Ordering::SeqCst)
+            {
+                return;
+            }
             guard.site_rules = rules;
         }
     }
@@ -849,6 +873,12 @@ impl DownloadEngine {
             return;
         }
         if let Ok(mut guard) = self.state.lock() {
+            if self.shutting_down.load(Ordering::SeqCst)
+                || self.power_firing.load(Ordering::SeqCst)
+                || self.final_flush_done.load(Ordering::SeqCst)
+            {
+                return;
+            }
             guard.schedule = schedule;
         }
         self.schedule_queue();
@@ -1082,6 +1112,12 @@ impl DownloadEngine {
             return;
         }
         if let Ok(mut guard) = self.state.lock() {
+            if self.shutting_down.load(Ordering::SeqCst)
+                || self.power_firing.load(Ordering::SeqCst)
+                || self.final_flush_done.load(Ordering::SeqCst)
+            {
+                return;
+            }
             guard.organize_by_file_type = enabled;
         }
     }
@@ -1098,6 +1134,12 @@ impl DownloadEngine {
             return;
         }
         if let Ok(mut guard) = self.state.lock() {
+            if self.shutting_down.load(Ordering::SeqCst)
+                || self.power_firing.load(Ordering::SeqCst)
+                || self.final_flush_done.load(Ordering::SeqCst)
+            {
+                return;
+            }
             guard.max_concurrent = max_concurrent.clamp(1, 6);
             guard.segments_per_download = segments_per_download.clamp(1, 8);
             if !download_dir.as_os_str().is_empty() {
@@ -1571,12 +1613,15 @@ impl DownloadEngine {
         let mut orphaned_meta = false;
         let mut gate_err: Option<EngineError> = None;
         if let Ok(mut guard) = self.state.lock() {
-            guard.relinking.remove(&id);
             if self.shutting_down.load(Ordering::SeqCst) {
                 gate_err = Some(EngineError::ShuttingDown);
             } else if self.power_firing.load(Ordering::SeqCst) {
                 gate_err = Some(EngineError::PowerActionFiring);
             } else {
+                // Cleared only on the success path here; the gate-error
+                // rollback below clears it after restoring, so start_now
+                // cannot race the rollback with the new URL.
+                guard.relinking.remove(&id);
                 let found = Arc::make_mut(&mut guard.items)
                     .iter_mut()
                     .find(|i| i.id == id);
@@ -1592,24 +1637,32 @@ impl DownloadEngine {
         if let Some(err) = gate_err {
             // The meta already carries the new URL; an `Err` return must
             // mean "nothing changed", so write the previous URL back
-            // (outside the state lock, like the forward save above).
-            if let Some(mut meta) = load_part_meta(&meta_path) {
-                meta.url = previous_url.clone();
-                let _ = save_part_meta(&meta_path, &meta);
+            // (outside the state lock, like the forward save above) —
+            // UNLESS the final flush already persisted the new pair, in
+            // which case rolling the meta back alone would create the
+            // mismatch the next start discards the part for.
+            if !self.final_flush_done.load(Ordering::SeqCst) {
+                if let Some(mut meta) = load_part_meta(&meta_path) {
+                    meta.url = previous_url.clone();
+                    let _ = save_part_meta(&meta_path, &meta);
+                }
+                if let Ok(mut guard) = self.state.lock()
+                    && let Some(item) = Arc::make_mut(&mut guard.items)
+                        .iter_mut()
+                        .find(|i| i.id == id)
+                {
+                    item.url = previous_url;
+                    item.cookies = previous_cookies;
+                    item.had_cookies = previous_had_cookies;
+                    item.url_auth_header = previous_auth_header;
+                    item.had_url_auth = previous_had_url_auth;
+                    item.status = DownloadStatus::Paused;
+                    item.speed_bps = 0;
+                    item.eta_secs = None;
+                }
             }
-            if let Ok(mut guard) = self.state.lock()
-                && let Some(item) = Arc::make_mut(&mut guard.items)
-                    .iter_mut()
-                    .find(|i| i.id == id)
-            {
-                item.url = previous_url;
-                item.cookies = previous_cookies;
-                item.had_cookies = previous_had_cookies;
-                item.url_auth_header = previous_auth_header;
-                item.had_url_auth = previous_had_url_auth;
-                item.status = DownloadStatus::Paused;
-                item.speed_bps = 0;
-                item.eta_secs = None;
+            if let Ok(mut guard) = self.state.lock() {
+                guard.relinking.remove(&id);
             }
             self.request_persist_state();
             self.publish_snapshot();
@@ -2243,6 +2296,18 @@ impl DownloadEngine {
     }
 
     /// Bounded wait for tracked deletion jobs (quit path, before pipe release).
+    /// Bounded wait for in-flight Remote-ZIP inspect/extract jobs (quit path).
+    pub fn wait_for_zip_jobs(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        while self.zip_jobs_in_flight.load(Ordering::SeqCst) > 0 {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        true
+    }
+
     pub fn wait_for_deletion_jobs(&self, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
         while self.deletion_jobs_in_flight.load(Ordering::SeqCst) > 0 {

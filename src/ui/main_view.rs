@@ -2523,6 +2523,8 @@ impl Render for MainView {
                                                 row_button(theme, "dup-open", "Open existing")
                                                     .text_color(theme.accent_text)
                                                     .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.pending_focus_restore =
+                                                            Some(this.url_input.read(cx).focus_handle(cx));
                                                         shell::open_file(
                                                             open_existing.clone(),
                                                         );
@@ -2534,6 +2536,8 @@ impl Render for MainView {
                                                 theme,
                                                 cx,
                                                 move |this, cx| {
+                                                    this.pending_focus_restore =
+                                                        Some(this.url_input.read(cx).focus_handle(cx));
                                                     shell::open_file(open_existing_key.clone());
                                                     this.duplicate_prompt = None;
                                                     cx.notify();
@@ -2544,6 +2548,8 @@ impl Render for MainView {
                                             focus_button(
                                                 row_button(theme, "dup-again", "Download again").on_click(
                                                     cx.listener(move |this, _, _, cx| {
+                                                        this.pending_focus_restore =
+                                                            Some(this.url_input.read(cx).focus_handle(cx));
                                                         let _ = this.add_urls_from_text_inner(
                                                             &pending_url,
                                                             true,
@@ -2556,6 +2562,8 @@ impl Render for MainView {
                                                 theme,
                                                 cx,
                                                 move |this, cx| {
+                                                    this.pending_focus_restore =
+                                                        Some(this.url_input.read(cx).focus_handle(cx));
                                                     let _ = this.add_urls_from_text_inner(
                                                         &pending_url_key,
                                                         true,
@@ -2675,6 +2683,8 @@ impl Render for MainView {
                                         .text_color(theme.accent_text)
                                         .cursor_pointer()
                                         .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.pending_focus_restore =
+                                                Some(this.url_input.read(cx).focus_handle(cx));
                                             let _ = this.add_urls_from_text(&url_add, cx);
                                             this.dismiss_clipboard_url(url_add.clone(), cx);
                                         }))
@@ -3470,6 +3480,9 @@ impl Render for MainView {
                                                     } else {
                                                         theme.text_muted
                                                     })
+                                                    .line_clamp(1)
+                                                    .text_ellipsis()
+                                                    .tooltip(text_tooltip(theme, line.clone()))
                                                     .child(line),
                                             )
                                         })

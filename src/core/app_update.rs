@@ -523,16 +523,20 @@ pub fn download(
         Err(err) => {
             // Quarantine the staged package: leaving it in place would let the
             // next check short-circuit to Ready and apply it without the digest
-            // record this download failed to persist.
+            // record this download failed to persist. Removal is verified;
+            // if it fails, rename aside so the final path is never Ready.
             if let Ok(locator) = velopack::locator::auto_locate_app_manifest(
                 velopack::locator::LocationContext::FromCurrentExe,
             ) {
-                let _ = std::fs::remove_file(
-                    locator
-                        .get_packages_dir()
-                        .join(&update.TargetFullRelease.FileName),
-                );
+                let pkg = locator
+                    .get_packages_dir()
+                    .join(&update.TargetFullRelease.FileName);
+                if std::fs::remove_file(&pkg).is_err() {
+                    let aside = pkg.with_extension("nupkg.quarantined");
+                    let _ = std::fs::rename(&pkg, &aside);
+                }
             }
+            let _ = std::fs::remove_file(staged_package_path());
             Err(err)
         }
     }
@@ -751,6 +755,9 @@ fn verify_pending_package(pending: &VelopackAsset) -> Result<(), String> {
             || record.file_name != pending.FileName
             || record.sha256.trim().is_empty())
     {
+        // Package too: deleting only the record would let the next check
+        // short-circuit to Ready and apply it with no digest at all.
+        let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(staged_package_path());
         return Err(
             "staged-package digest record does not match the pending update; refusing to apply unverified"

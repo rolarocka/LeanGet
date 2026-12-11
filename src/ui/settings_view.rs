@@ -572,6 +572,18 @@ impl SettingsView {
         else {
             return;
         };
+        // A download from an earlier view instance may still be running
+        // (it outlives the view by design): show Downloading instead of
+        // spawning a second thread whose CAS claim fails misleadingly.
+        // Reopening Settings re-checks and lands on Ready when it lands.
+        if app_update::download_in_flight() {
+            self.update_ui = UpdateUi::Downloading {
+                version: version.clone(),
+                percent: 0,
+            };
+            cx.notify();
+            return;
+        }
         self.update_ui = UpdateUi::Downloading {
             version: version.clone(),
             percent: 0,

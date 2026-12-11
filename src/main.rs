@@ -915,6 +915,9 @@ fn main() -> ExitCode {
     if !engine.wait_for_deletion_jobs(Duration::from_secs(5)) {
         diag::note("quit: deletion jobs still running after the bounded wait; detaching them");
     }
+    if !engine.wait_for_zip_jobs(Duration::from_secs(5)) {
+        diag::note("quit: Remote-ZIP jobs still running after the bounded wait; detaching them");
+    }
 
     // Bounded wait for a detached update download BEFORE the runtime is shut
     // down: its block_on runs on this runtime, so waiting afterwards could

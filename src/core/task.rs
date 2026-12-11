@@ -760,6 +760,13 @@ impl DownloadEngine {
             .await;
             watcher.abort();
             let was_cancelled = flag.load(Ordering::SeqCst);
+            // Gate claimed during the long extract: report not-finished
+            // (like the hash path) so the row stays Finalizing instead of
+            // completing with a latch-blocked persist that redoes the
+            // extraction into a duplicate folder next start.
+            if gate_cancelled() {
+                return false;
+            }
             match outcome {
                 Ok(Ok(true)) if recycle_archive && !was_cancelled && !is_cancelled() => {
                     // SHFileOperationW is synchronous shell work; keep it off the
@@ -964,6 +971,7 @@ fn finalize_on_disk(
             )),
         );
     }
+    let pre_claim_item = item.clone();
     let item = match claim_final_target_on_disk(state, item.clone()) {
         Ok(claimed) => claimed,
         Err(abort) => return (item, Err(abort)),
@@ -989,7 +997,7 @@ fn finalize_on_disk(
                 let _ = fs::remove_file(&item.target_path);
                 let _ = fs::remove_file(&marker);
                 return (
-                    item,
+                    pre_claim_item,
                     Err(TaskAbort::Failed(format!(
                         "Mark-of-the-Web could not be applied: {err}"
                     ))),
@@ -1006,7 +1014,7 @@ fn finalize_on_disk(
         let _ = fs::remove_file(&item.target_path);
         let _ = fs::remove_file(&marker);
         return (
-            item,
+            pre_claim_item,
             Err(TaskAbort::Paused),
         );
     }
@@ -1017,7 +1025,7 @@ fn finalize_on_disk(
         let _ = fs::remove_file(&item.target_path);
         let _ = fs::remove_file(marker);
         let message = err.to_string();
-        return (item, Err(TaskAbort::Failed(message)));
+        return (pre_claim_item, Err(TaskAbort::Failed(message)));
     }
     let _ = fs::remove_file(&item.meta_path);
     let _ = fs::remove_file(marker);

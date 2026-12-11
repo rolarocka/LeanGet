@@ -2570,3 +2570,58 @@ TOCTOU (needs handle-verified open), archive mid-extraction swap (needs
 a Windows probe), total-path length caps, Velopack verify→apply seam,
 shell verbatim paths beyond the manifest flag, tray/identity
 negative-test fixtures, PR CI quota decision.
+
+## 51. AIO review round 19 — nineteenth phone wave - 2026-12-11
+
+Fresh blind round on `0ee8980`, then fixes (same compile caveat):
+
+- **Finalize claim-move orphan:** when finalization claimed a deduped
+  target name and then aborted/failed (gate, MOTW fail-closed, rename),
+  the *pre-claim* item is returned now — the row keeps the original
+  target path whose `.part`/`.meta` still exist, instead of deriving
+  new part/meta paths from the moved name and orphaning the partial.
+- **Relink rollback after flush:** the gate-error rollback is skipped
+  once the final flush has persisted the new row/meta pair (rolling
+  the meta back alone would create the mismatch). `relinking` is now
+  cleared only after the rollback completes (success path clears it
+  in its lock segment), so `start_now` cannot race the rollback.
+- **Update quarantine completeness:** a record-mismatch now deletes
+  the staged package too (not just the record — otherwise the next
+  check short-circuits to Ready and applies it unverified); the
+  download-failure quarantine verifies removal and renames aside on
+  failure, and also drops any partial record.
+- **Extract-end gate:** after the long extract await, a claimed gate
+  reports not-finished (row stays Finalizing) instead of falling
+  through to Completed with a latch-blocked persist.
+- **ZIP job wait:** quit boundedly waits (5 s) for in-flight Remote-ZIP
+  inspect/extract jobs before the runtime shutdown.
+- **Settings download claim:** a still-running download from an
+  earlier view instance shows `Downloading` instead of spawning a
+  second thread whose CAS claim fails with a misleading `Failed`.
+  (All credentialed sends were verified redirectless-manual; the
+  following client is only a builder factory + the credential-free
+  update check.)
+- **Setter under-lock rechecks:** all settings setters recheck
+  shutdown/power/final-flush under the state lock (entry-only checks
+  missed a claim landing while blocked on the lock).
+- **Pipe I/O bounds:** reported `ReadFile`/`WriteFile` byte counts are
+  bounds-checked against the requested window in both directions (the
+  host's handle guard gained the same `is_invalid` drop check as the
+  app's).
+- **Redaction:** `hmac` joins the sensitive markers (query + bare);
+  parameter-name decoding also handles JSON `\uXXXX` escapes.
+- **Release workflow:** the version-sync step now also runs on manual
+  dispatches (expected tag derived from Cargo.toml), validating
+  manifest/ISS/CHANGELOG/Velopack pins there too.
+- **Banner focus:** duplicate-banner Open-existing/Download-again and
+  the clipboard mouse-Add now restore focus like every other dismissal;
+  the ZIP status line truncates with a full-text tooltip.
+
+Still open: section 33 steps 2-5 (compile gate first), tick-clone/
+frame-cost designs (measure first), context-menu keyboard operation
+and virtualized-list scroll-to-focused (GPUI design + compile),
+`.part` check-then-open TOCTOU (needs handle-verified open), archive
+mid-extraction swap (needs a Windows probe), total-path length caps,
+Velopack verify→apply seam, NoIpc second-writer residual (atomic
+rename mitigates), shell verbatim paths beyond the manifest flag,
+tray/identity negative-test fixtures, PR CI quota decision.

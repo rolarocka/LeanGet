@@ -75,7 +75,7 @@ fn redact_pass(input: &str) -> String {
         SENSITIVE_PARAMS.contains(&normalized)
             || [
                 "token", "secret", "session", "auth", "key", "sig", "passwd", "password",
-                "credential", "jwt", "bearer", "sid",
+                "credential", "jwt", "bearer", "sid", "hmac",
             ]
             .iter()
             .any(|marker| normalized.contains(marker))
@@ -192,7 +192,22 @@ fn decode_percent_name(name: &str) -> String {
         let mut out = String::with_capacity(current.len());
         let mut i = 0;
         while i < bytes.len() {
-            if bytes[i] == b'%'
+            // JSON `\uXXXX` escapes in names (`tok\u0065n`): decode too.
+            if bytes[i] == b'\\'
+                && i + 5 < bytes.len()
+                && bytes[i + 1] == b'u'
+                && let (Some(a), Some(b), Some(c), Some(d)) = (
+                    hex_val(bytes[i + 2]),
+                    hex_val(bytes[i + 3]),
+                    hex_val(bytes[i + 4]),
+                    hex_val(bytes[i + 5]),
+                )
+                && let Some(ch) =
+                    char::from_u32(((a << 12) | (b << 8) | (c << 4) | d) as u32)
+            {
+                out.push(ch);
+                i += 6;
+            } else if bytes[i] == b'%'
                 && i + 2 < bytes.len()
                 && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
             {
@@ -218,7 +233,7 @@ fn mask_bare_assignments(text: &str) -> String {
     fn name_is_sensitive(normalized: &str) -> bool {
         [
             "token", "secret", "session", "auth", "key", "sig", "passwd", "password",
-            "credential", "jwt", "bearer", "sid", "apikey", "accesstoken", "cookie",
+            "credential", "jwt", "bearer", "sid", "apikey", "accesstoken", "cookie", "hmac",
         ]
         .iter()
         .any(|marker| normalized.contains(marker))
