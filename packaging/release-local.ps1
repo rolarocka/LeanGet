@@ -42,6 +42,9 @@ $changelogVersion = $Tag.TrimStart('v')
 if (-not (Select-String -Path 'CHANGELOG.md' -Pattern "\[${changelogVersion}\]")) { throw "CHANGELOG.md has no [$changelogVersion] section" }
 Write-Host "Release tag: $Tag"
 
+if ($SkipChecks) {
+    Write-Warning 'SkipChecks: clippy, tests, JS tests and license-freshness checks are SKIPPED — this build is unverified. Do not publish from it without running the gates separately.'
+}
 if (-not $SkipChecks) {
     cargo clippy --locked --all-targets -- -D warnings
     if ($LASTEXITCODE -ne 0) { throw 'clippy failed' }

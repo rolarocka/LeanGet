@@ -270,7 +270,15 @@ impl SharedAppContext {
         if self.engine.is_shutting_down() {
             return;
         }
-        apply_config_update(&self.config, f);
+        // Re-check inside the config lock: a teardown claimed between the
+        // entry check and the mutation must not leave an applied-but-
+        // never-dirtied change behind the final flush's ack.
+        let engine = Arc::clone(&self.engine);
+        apply_config_update(&self.config, |cfg| {
+            if !engine.is_shutting_down() {
+                f(cfg);
+            }
+        });
         *lock_recover(&self.config_cache) = None;
         // After quit began the writer is stopped/stopping: marking dirty
         // would vanish silently (or race the final flush snapshot).

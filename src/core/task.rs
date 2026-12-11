@@ -961,6 +961,12 @@ fn finalize_on_disk(
     if let Some(total) = item.total_bytes
         && std::fs::metadata(&item.part_path).map(|m| m.len()).unwrap_or(u64::MAX) != total
     {
+        // Re-check gates right before deleting: on a slow FS the metadata
+        // probe above can straddle a quit/power claim, and deleting the
+        // resumable part/meta is exactly what the abort path must avoid.
+        if aborted() {
+            return (item, Err(TaskAbort::Paused));
+        }
         let _ = fs::remove_file(&item.part_path);
         let _ = fs::remove_file(&item.meta_path);
         return (

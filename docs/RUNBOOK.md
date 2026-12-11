@@ -2625,3 +2625,60 @@ mid-extraction swap (needs a Windows probe), total-path length caps,
 Velopack verify→apply seam, NoIpc second-writer residual (atomic
 rename mitigates), shell verbatim paths beyond the manifest flag,
 tray/identity negative-test fixtures, PR CI quota decision.
+
+## 52. AIO review round 20 — twentieth phone wave - 2026-12-11
+
+Fresh blind round on `4cc5123`, then fixes (same compile caveat):
+
+- **IPC framing regression (wave 19, caught by R3):** the new
+  unterminated-line check tested `acc.contains('\n')`, but
+  `append_request_chunk` strips the framing newline — so *every*
+  well-formed request would have been rejected. Completeness now comes
+  from the `terminated` flag the chunk appender already returned.
+- **Finalize deletes:** the size-mismatch branch rechecks the abort
+  gates immediately before deleting `.part`/`.meta` (a slow-FS metadata
+  probe straddling a quit/power claim no longer discards resumable
+  data the abort path meant to keep).
+- **Restart intent pending:** `note_restart_intent` also raises the
+  running flag synchronously (previously only on thread entry), so
+  quit's bounded wait sees a just-spawned apply as pending instead of
+  exiting before the thread claims while the intent suppresses the
+  on-exit apply.
+- **update_config lock race:** the shutdown gate is re-checked inside
+  the config lock (via the applied closure) — a teardown claimed
+  between the entry check and the mutation no longer leaves an
+  applied-but-never-dirtied change behind the flush ack.
+- **ZIP job latch:** both Remote-ZIP entry points increment-first and
+  re-check shutdown/power/final-flush before proceeding (a job can no
+  longer increment after quit's zip wait returned).
+- **Pipe bounds:** `ReadFile` byte counts and `WriteFile` counts are
+  now bounds-checked against the requested window in both directions;
+  the native host's handle guard gained the `is_invalid` drop check.
+- **Redaction:** `hmac` joins the sensitive markers; parameter-name
+  decoding also handles JSON `\uXXXX` escapes; bare-assignment value
+  scans skip `\"` pairs instead of ending the mask early.
+- **Banner restore uniformity:** duplicate-banner Open-existing /
+  Download-again and the clipboard mouse-Add restore focus like every
+  other dismissal; the ZIP status line truncates with full-text
+  tooltip; the clipboard suggestion label carries the full URL as
+  tooltip.
+- **Release wiring:** version sync now runs on manual dispatches too
+  (expected tag derived from Cargo.toml); the CHANGELOG check anchors
+  on a `## [version]` heading; `release-local.ps1 -SkipChecks` warns
+  loudly that the build is unverified.
+
+Accepted by design this round: stop-only mutators (`pause`,
+`cancel_post_processing`, `pause_all`) stay ungated — their in-memory
+effects lost at teardown are exactly the resume-next-start semantics;
+the per-entry archive budget stays total-only (per-entry caps would
+break legitimate large-entry archives).
+
+Still open: section 33 steps 2-5 (compile gate first — now with a
+third reading-found break class to verify: the IPC framing), tick-clone/
+frame-cost designs (measure first), context-menu keyboard operation
+and virtualized-list scroll-to-focused (GPUI design + compile),
+`.part` check-then-open TOCTOU (needs handle-verified open), archive
+mid-extraction swap (needs a Windows probe), total-path length caps,
+Velopack verify→apply seam, NoIpc second-writer residual, shell
+verbatim paths beyond the manifest flag, tray/identity negative-test
+fixtures, PR CI quota decision.

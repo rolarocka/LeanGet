@@ -67,6 +67,11 @@ static RESTART_INTENT: AtomicBool = AtomicBool::new(false);
 /// Records that a restart-apply was requested (UI thread, before spawn).
 pub fn note_restart_intent() {
     RESTART_INTENT.store(true, Ordering::SeqCst);
+    // Also mark running synchronously: the apply thread sets it again on
+    // entry, but between spawn and entry quit's bounded wait must already
+    // see the intent as pending (otherwise exit can kill the thread
+    // pre-claim while the intent suppresses the on-exit apply).
+    RESTART_APPLY_RUNNING.store(true, Ordering::SeqCst);
 }
 
 /// Clears a recorded restart intent whose apply thread never ran (spawn

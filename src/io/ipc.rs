@@ -1139,6 +1139,7 @@ fn read_pipe_line(
     shutdown: &AtomicBool,
 ) -> std::io::Result<String> {
     let mut acc = Vec::with_capacity(512);
+    let mut terminated = false;
     let mut buf = [0u8; 4096];
 
     loop {
@@ -1190,13 +1191,16 @@ fn read_pipe_line(
         }
         let slice = &buf[..bytes_read as usize];
         if append_request_chunk(&mut acc, slice)? {
+            terminated = true;
             break;
         }
     }
 
-    // Framing: the host always newline-terminates its request. A partial
-    // line at hangup (crash mid-write) must not be dispatched as if complete.
-    if !acc.contains(&b'\n') {
+    // Framing: the host always newline-terminates its request, and
+    // append_request_chunk strips that newline — so completeness is the
+    // flag it returned, not a '\n' inside `acc` (there never is one). A
+    // partial line at hangup (crash mid-write) must not be dispatched.
+    if !terminated {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             "unterminated request line",

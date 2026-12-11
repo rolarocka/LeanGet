@@ -66,8 +66,8 @@ jobs:
           if ("v$issVersion" -ne $expectedTag) {
             throw "Tag $expectedTag does not match packaging/leanget.iss version $issVersion"
           }
-          if (-not (Select-String -Path CHANGELOG.md -Pattern "\[${version}\]")) {
-            throw "CHANGELOG.md has no [$version] section"
+          if (-not (Select-String -Path CHANGELOG.md -Pattern "^## \[${version}\]")) {
+            throw "CHANGELOG.md has no ## [$version] section"
           }
           $cargoPin = (Select-String -Path 'Cargo.toml' -Pattern 'velopack\s*=\s*"=([0-9.]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
           $ciPin = (Select-String -Path '.github\workflows\release.yml' -Pattern '--version\s+([0-9.]+)' | Select-Object -First 1).Matches[0].Groups[1].Value

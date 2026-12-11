@@ -2682,6 +2682,7 @@ impl Render for MainView {
                                         .line_clamp(1).text_ellipsis()
                                         .text_color(theme.accent_text)
                                         .cursor_pointer()
+                                        .tooltip(text_tooltip(theme, clip_url.clone()))
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.pending_focus_restore =
                                                 Some(this.url_input.read(cx).focus_handle(cx));

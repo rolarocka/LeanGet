@@ -933,6 +933,13 @@ impl DownloadEngine {
             ));
         }
         self.zip_jobs_in_flight.fetch_add(1, Ordering::SeqCst);
+        if self.shutting_down.load(Ordering::SeqCst)
+            || self.power_firing.load(Ordering::SeqCst)
+            || self.final_flush_done.load(Ordering::SeqCst)
+        {
+            self.zip_jobs_in_flight.fetch_sub(1, Ordering::SeqCst);
+            return Err("shutting down".to_string());
+        }
         struct ZipJobGuard(Arc<AtomicUsize>);
         impl Drop for ZipJobGuard {
             fn drop(&mut self) {
@@ -968,6 +975,13 @@ impl DownloadEngine {
             ));
         }
         self.zip_jobs_in_flight.fetch_add(1, Ordering::SeqCst);
+        if self.shutting_down.load(Ordering::SeqCst)
+            || self.power_firing.load(Ordering::SeqCst)
+            || self.final_flush_done.load(Ordering::SeqCst)
+        {
+            self.zip_jobs_in_flight.fetch_sub(1, Ordering::SeqCst);
+            return Err("shutting down".to_string());
+        }
         struct ZipJobGuard(Arc<AtomicUsize>);
         impl Drop for ZipJobGuard {
             fn drop(&mut self) {

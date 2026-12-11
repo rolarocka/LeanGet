@@ -288,12 +288,23 @@ fn mask_bare_assignments(text: &str) -> String {
                         k += 1;
                     }
                     let value_start = k;
-                    while k < bytes.len()
-                        && !matches!(
+                    while k < bytes.len() {
+                        // JSON-escaped quote inside the value (`"a\"b"`):
+                        // skip the pair instead of ending the mask early
+                        // and leaking the tail.
+                        if bytes[k] == b'\\'
+                            && k + 1 < bytes.len()
+                            && bytes[k + 1] == b'"'
+                        {
+                            k += 2;
+                            continue;
+                        }
+                        if matches!(
                             bytes[k],
                             b' ' | b'\t' | b'"' | b'\'' | b',' | b'}' | b'&' | b';' | b'<' | b')'
-                        )
-                    {
+                        ) {
+                            break;
+                        }
                         k += 1;
                     }
                     // `Authorization = Bearer SECRET`: a scheme word as the
