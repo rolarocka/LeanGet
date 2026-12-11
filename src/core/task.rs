@@ -470,12 +470,7 @@ impl DownloadEngine {
                         "part path is a symbolic link; refusing to follow it",
                     ));
                 }
-                let file = OpenOptions::new()
-                    .create(true)
-                    .read(true)
-                    .write(true)
-                    .truncate(false)
-                    .open(part_path)?;
+                let file = atomic_fs::open_no_reparse(&part_path, true, false)?;
                 file.set_len(total_bytes)?;
                 Ok::<_, std::io::Error>(file)
             })

@@ -2574,6 +2574,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn add_during_power_action_is_refused_without_a_row() {
+        // AR-049: while a power action is firing (countdown claimed), a new
+        // download is refused outright - no row, no started work. Once the
+        // countdown clears, the same add goes through.
+        let dir = fresh_dir("power_add_gate");
+        let engine = DownloadEngine::new(
+            tokio::runtime::Handle::current(),
+            &test_config(&dir),
+            PersistedState::default(),
+            dir.join("state.toml"),
+        )
+        .expect("engine");
+        engine.power_firing.store(true, Ordering::SeqCst);
+        let err = engine
+            .add_download(AddDownloadRequest {
+                url: "http://127.0.0.1:1/a.bin".to_string(),
+                ..Default::default()
+            })
+            .expect_err("add must be refused while power fires");
+        assert!(matches!(err, EngineError::PowerActionFiring), "{err:?}");
+        assert!(engine.snapshot().items.is_empty(), "no row may be created");
+        engine.power_firing.store(false, Ordering::SeqCst);
+        let id = engine
+            .add_download(AddDownloadRequest {
+                url: "http://127.0.0.1:1/a.bin".to_string(),
+                ..Default::default()
+            })
+            .expect("add after countdown cleared");
+        assert!(engine.snapshot().items.iter().any(|i| i.id == id));
+        let _ = fs::remove_dir_all(&dir);
+    }
+    #[tokio::test]
     async fn invalid_proxy_keeps_the_app_reachable_but_blocks_downloads() {
         let dir = fresh_dir("proxy_invalid");
         let mut cfg = test_config(&dir);

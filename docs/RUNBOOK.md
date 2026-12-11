@@ -2817,3 +2817,35 @@ scroll-to-focused (GPUI design), `.part` TOCTOU handle-verified open,
 total-path length caps, UI frame-cost measurements (AR-004/005), and the
 owner decisions (public switch, custody whereabouts, store accounts,
 SignPath, PR CI quota).
+
+## 57. PC session slice 5 - .part TOCTOU handle-verified open, AR-049 - 2026-12-11
+
+- **.part TOCTOU closed for both creation sites:** the ranged reserve
+  (`task.rs`) and the single-stream open (`ranged.rs`) now go through
+  `atomic_fs::open_no_reparse`, which opens with
+  `FILE_FLAG_OPEN_REPARSE_POINT` and checks the opened handle's
+  `dwFileAttributes` for the reparse bit via
+  `GetFileInformationByHandle` - the decision is made on the handle
+  itself, so a link swapped in between the cheap `symlink_metadata`
+  pre-check (kept as defense in depth) and the open cannot redirect
+  reserve/truncate/set_len or the stream writes. The unsafe call sits
+  in `src/io/` with its SAFETY comment per repo rules. Both AR-052
+  probes still pass against the new path.
+- **AR-049 pinned:** `add_download` while a power action is firing
+  returns `EngineError::PowerActionFiring` and creates no row
+  (`add_during_power_action_is_refused_without_a_row`); after the
+  countdown clears, the same add goes through.
+- **Scroll-to-focused (AR-006) assessed, not wired:** Tab/Shift-Tab in
+  the main window delegates to GPUI `window.focus_next()/focus_prev()`,
+  and GPUI 0.2.2 scrollable lists carry an internal
+  `scroll_to_active_item` path. Bolting a custom `scroll_to_item` on
+  blind would risk fighting the framework's tab order; whether the
+  built-in path reveals off-screen focused rows needs a rendered GUI
+  walk (still UNVERIFIED, alongside the tray/Mini/DPI visuals).
+
+Still open: Sandbox update E2E (AR-001, owner decision on a test-feed
+build), tray/Mini visuals and DPI walk, M2 VRAM (counter frozen, section
+55), context-menu keyboard operation (AR-043/044 GPUI design),
+scroll-to-focused runtime verification, total-path length caps, UI
+frame-cost measurements (AR-004/005), and the owner decisions (public
+switch, custody whereabouts, store accounts, SignPath, PR CI quota).

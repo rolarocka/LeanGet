@@ -168,6 +168,51 @@ pub fn read_capped(path: &Path, cap: usize) -> Option<Vec<u8>> {
     Some(buf)
 }
 
+/// Opens `path` for writing without ever following a reparse point
+/// (symlink/junction), and verifies the opened handle itself: the
+/// decision is made on the handle, not on a path check that a racing
+/// planter could swap between check and open (the `.part` TOCTOU).
+/// `FILE_FLAG_OPEN_REPARSE_POINT` makes the open bind the link itself;
+/// a reparse handle is then refused outright. Callers keep their cheap
+/// `symlink_metadata` pre-check as defense in depth.
+pub(crate) fn open_no_reparse(
+    path: &Path,
+    read: bool,
+    truncate: bool,
+) -> std::io::Result<File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Storage::FileSystem::BY_HANDLE_FILE_INFORMATION;
+
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+
+    let mut opts = OpenOptions::new();
+    opts.write(true).create(true).truncate(truncate);
+    if read {
+        opts.read(true);
+    }
+    opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    let file = opts.open(path)?;
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: `file` is a valid open handle owned by this scope for the
+    // call; `info` is a valid out-parameter.
+    unsafe {
+        windows::Win32::Storage::FileSystem::GetFileInformationByHandle(
+            windows::Win32::Foundation::HANDLE(file.as_raw_handle()),
+            &mut info,
+        )
+    }
+    .map_err(std::io::Error::from)?;
+    if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "part path is a symbolic link; refusing to follow it",
+        ));
+    }
+    Ok(file)
+}
+
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), FsError> {
     write_atomic_with(path, bytes, |_| Ok(()))
 }

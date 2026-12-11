@@ -1,6 +1,6 @@
 //! Multi-segment ranged transfers, single-stream fallback and segment work-stealing.
 
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -1073,11 +1073,7 @@ impl DownloadEngine {
                         "part path is a symbolic link; refusing to follow it",
                     ));
                 }
-                OpenOptions::new()
-                    .create(true)
-                    .write(true)
-                    .truncate(true)
-                    .open(part_path)
+                crate::io::atomic_fs::open_no_reparse(&part_path, false, true)
             })
             .await
             .map_err(|e| TaskAbort::Failed(e.to_string()))?
