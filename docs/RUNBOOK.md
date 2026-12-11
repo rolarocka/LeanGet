@@ -1350,3 +1350,60 @@ AR-027 timeout integration test; AR-029 PR CI (quota/owner); tray lifecycle
 and IPC identity rejection tests (Windows-only fixtures, incl. removing the
 `cfg(test)` basename allowances once positive fixtures exist); license-notice
 freshness CI check; Remote-ZIP buffered-entry reachability.
+
+## 36. AIO review round 4 — fifth phone wave - 2026-12-11
+
+Fresh blind round on `e00535f`, then fixes (same compile caveat):
+
+- **Engine shutdown gate:** `shutting_down` flag set at quit start; tray
+  callbacks, the resume thread and the schedule tick can no longer start
+  work after the final flushes (`schedule_queue`/`add_download` early-outs,
+  resume entry check). Quit sets it before `pause_all`.
+- **Bounded IPC gate wait:** `begin_shutdown` waits on the dispatch gate
+  with a 15 s deadline (`try_write` loop) instead of blocking quit forever
+  on a wedged AddBatch; the flag still refuses every new dispatch.
+- **Record-failure quarantine:** when the staged-digest record cannot be
+  written, the staged package file is deleted so the next check cannot
+  short-circuit to Ready and apply it digestless.
+- **Apply claims:** `restart_to_apply` claims APPLY first, then the CAS
+  download gate, holding it across verify+apply; `apply_pending_on_exit`
+  claims by swap at entry and restores on no-op paths — the two apply paths
+  can no longer double-schedule or race a fresh download.
+- **Exclusive-create writes (residual):** atomic temp files and the finalize
+  claim marker already used `create_new` (section 35); the update-package
+  download and diag-log append now unlink a planted symlink at their target
+  path before opening. The `.part` check-then-open TOCTOU remains (needs a
+  handle-verified open; PC wave).
+- **ID exhaustion:** duplicate ids in loaded state keep only the first row;
+  `add_download` rejects with `IdSpaceExhausted` instead of colliding on
+  `u64::MAX` forever.
+- **Read caps before allocation:** pipe-discovery helpers read through a
+  4096-byte capped helper; the staged record (64 KiB) and
+  `peek_extension_id` (64 KiB) are length-checked before reading.
+- **Redaction residuals:** valueless parameters mask the whole parameter
+  (no raw-name echo leaking encoded values), double-encoded separators
+  decoded (`%2526`/`%253D`, two passes with `%25` first), bare and
+  `"key":"value"` assignments masked at word boundaries,
+  `Proxy-Authorization:`/`Set-Cookie:` literals and bare `Bearer` tokens
+  masked (+ unit asserts).
+- **Archive staging:** failure cleanups go through `remove_staging_dir`
+  (link itself removed, never followed) and `extract_into` re-checks the
+  staging path is not a link at entry.
+- **Tray stop:** `DestroyWindow` on the stop path (not only thread-exit
+  cleanup) and the stop-check `SetTimer` result is logged like the icon timer.
+- **SleepInhibitor:** owner-thread tracking — a foreign-thread Drop no
+  longer clears the wrong thread's execution state.
+- **Image lookups:** growth retry only on `ERROR_INSUFFICIENT_BUFFER`;
+  token-user SID read validates the reported length before dereferencing.
+- **Pipe-client SID:** `verify_pipe_client` also pins the client token SID
+  to the current user.
+- **Taskbar validity:** `set_state`/`set_value` gate on `IsWindow`.
+- **Tray monitor:** completion scan only on membership/completion-count
+  change; `has_queued` from the snapshot.
+- **Site claim:** hero subtitle no longer promises "focus everywhere".
+
+Still open: section 33 steps 2-5, tick-clone/frame-cost designs (measure
+first), context-menu focus-on-open, `.part` check-then-open TOCTOU (needs
+handle-verified open), archive mid-extraction swap (needs a Windows probe),
+finalize/cancel orphan races (hypotheses), apply-path staging TOCTOU inside
+Velopack (needs a seam), shell verbatim paths beyond the manifest flag.

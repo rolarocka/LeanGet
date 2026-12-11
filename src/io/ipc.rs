@@ -224,6 +224,15 @@ where
     }
 }
 
+/// Length-capped discovery-file read: the file holds one short pipe name, so
+/// anything larger is tampered/corrupt and must not be loaded whole.
+fn read_discovery_capped(path: &Path) -> Option<String> {
+    if fs::metadata(path).map(|m| m.len()).unwrap_or(0) > 4096 {
+        return None;
+    }
+    fs::read_to_string(path).ok()
+}
+
 /// Reads and validates the published pipe name. `None` means missing, stale or tampered.
 pub fn published_pipe_name() -> Option<String> {
     let path = pipe_name_file();
@@ -287,7 +296,7 @@ pub fn unpublish_pipe_name(pipe_name: &str) {
 }
 
 fn unpublish_pipe_name_at(path: &Path, pipe_name: &str) {
-    if fs::read_to_string(path).is_ok_and(|raw| raw.trim() == pipe_name) {
+    if read_discovery_capped(path).is_some_and(|raw| raw.trim() == pipe_name) {
         let _ = fs::remove_file(path);
     }
 }
@@ -317,7 +326,7 @@ pub fn valid_claim_is_stale(pipe_name: &str) -> bool {
 }
 
 fn valid_claim_is_stale_at(path: &Path, pipe_name: &str, now: std::time::SystemTime) -> bool {
-    let Ok(first) = fs::read_to_string(path) else {
+    let Some(first) = read_discovery_capped(path) else {
         return false;
     };
     if first.trim() != pipe_name {
@@ -329,11 +338,11 @@ fn valid_claim_is_stale_at(path: &Path, pipe_name: &str, now: std::time::SystemT
         .and_then(|modified| now.duration_since(modified).ok())
         .is_some_and(|age| age >= STALE_DISCOVERY_AGE);
     old_enough
-        && fs::read_to_string(path).is_ok_and(|second| second.trim() == pipe_name && second == first)
+        && read_discovery_capped(path).is_some_and(|second| second.trim() == pipe_name && second == first)
 }
 
 fn discard_stale_discovery_file_at(path: &Path, min_age: Duration) -> bool {
-    let Ok(raw) = fs::read_to_string(path) else {
+    let Some(raw) = read_discovery_capped(path) else {
         return false;
     };
     if valid_pipe_name(raw.trim()) {
@@ -446,6 +455,9 @@ fn token_user_sid_string(token: HANDLE) -> Result<String, windows::core::Error> 
             needed,
             &mut needed,
         )?;
+        if (needed as usize) < std::mem::size_of::<TOKEN_USER>() {
+            return Err(windows::core::Error::from_win32());
+        }
 
         let user = buffer.as_ptr().cast::<TOKEN_USER>().read_unaligned();
         let mut sid_string = PWSTR::null();
@@ -567,7 +579,13 @@ fn process_image_path(process: HANDLE) -> Result<String, IpcError> {
             Err(err) => {
                 // Too-long image path: the API reports the required size in
                 // `len`; grow (bounded) and retry instead of failing identity.
-                if (len as usize) > buffer.len() && buffer.len() < 32768 {
+                // Only grow on the documented insufficient-buffer error, not on
+                // unrelated failures (dead process, access denied).
+                if (len as usize) > buffer.len()
+                    && err.code()
+                        == windows::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER.to_hresult()
+                    && buffer.len() < 32768
+                {
                     buffer.resize((len as usize).min(32768), 0);
                 } else {
                     return Err(err.into());
@@ -675,11 +693,29 @@ impl IpcServer {
         self.shutdown.store(true, Ordering::Release);
         // Wait out any dispatch already past the gate check: acquiring the
         // write lock blocks until in-flight readers finish, and new readers
-        // queue behind it and re-check the flag before dispatching.
-        let _gate = self
-            .dispatch_gate
-            .write()
-            .unwrap_or_else(|e| e.into_inner());
+        // queue behind it and re-check the flag before dispatching. Bounded:
+        // an in-flight AddBatch probing a wedged network folder must not hang
+        // quit forever — after the deadline we proceed and log (the flag
+        // still refuses every *new* dispatch).
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            match self.dispatch_gate.try_write() {
+                Ok(_gate) => break,
+                Err(std::sync::TryLockError::Poisoned(poisoned)) => {
+                    let _gate = poisoned.into_inner();
+                    break;
+                }
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    if Instant::now() >= deadline {
+                        log_ipc(
+                            "IPC shutdown gate timed out waiting for in-flight dispatch; proceeding",
+                        );
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+        }
     }
 
     /// Binds `pipe_name` as its first (and only allowed) server and serves `handler`.

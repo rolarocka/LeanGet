@@ -180,6 +180,13 @@ impl UpdateSource for ReqwestSource {
                 )));
             }
             let total = resp.content_length().filter(|&len| len > 0);
+            if local_file
+                .symlink_metadata()
+                .map(|m| m.file_type().is_symlink())
+                .unwrap_or(false)
+            {
+                let _ = std::fs::remove_file(local_file);
+            }
             let mut file = std::fs::File::create(local_file)?;
             let write_result: Result<(), velopack::Error> = async {
                 let mut done: u64 = 0;
@@ -426,7 +433,24 @@ pub fn download(
     manager
         .download_updates(update, Some(progress))
         .map_err(|err| format!("Update download failed: {err}"))?;
-    record_staged_package(update)
+    match record_staged_package(update) {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            // Quarantine the staged package: leaving it in place would let the
+            // next check short-circuit to Ready and apply it without the digest
+            // record this download failed to persist.
+            if let Ok(locator) = velopack::locator::auto_locate_app_manifest(
+                velopack::locator::LocationContext::FromCurrentExe,
+            ) {
+                let _ = std::fs::remove_file(
+                    locator
+                        .get_packages_dir()
+                        .join(&update.TargetFullRelease.FileName),
+                );
+            }
+            Err(err)
+        }
+    }
 }
 
 /// How a downloaded package is handed to the Velopack updater.
@@ -639,37 +663,53 @@ pub fn restart_to_apply(manager: &UpdateManager) -> Result<(), String> {
     let pending = manager
         .get_update_pending_restart()
         .ok_or_else(|| "No downloaded update was found.".to_string())?;
-    if DOWNLOAD_IN_FLIGHT.load(Ordering::SeqCst) {
-        return Err("An update package is still downloading; try again in a moment.".to_string());
-    }
+    // Claim apply first, then the download gate: no new download can rewrite
+    // the staged package between the in-flight check and the apply call.
     if APPLY_SCHEDULED.swap(true, Ordering::SeqCst) {
         return Ok(());
     }
-    apply_pending(manager, &pending, ApplyMode::RestartNow).map_err(|err| {
+    let in_flight = match DownloadInFlight::enter() {
+        Ok(guard) => guard,
+        Err(err) => {
+            APPLY_SCHEDULED.store(false, Ordering::SeqCst);
+            return Err(err);
+        }
+    };
+    let result = apply_pending(manager, &pending, ApplyMode::RestartNow)
+        .map_err(|err| format!("Could not start the updater: {err}"));
+    drop(in_flight);
+    if result.is_err() {
         APPLY_SCHEDULED.store(false, Ordering::SeqCst);
-        format!("Could not start the updater: {err}")
-    })
+    }
+    result
 }
 
 /// Called last when LeanGet exits: a downloaded but not yet applied package is installed silently
 /// after the process ends, without restarting LeanGet. Offline and never fails the exit.
 pub fn apply_pending_on_exit() -> Option<String> {
-    if APPLY_SCHEDULED.load(Ordering::SeqCst) {
+    // Single swap claim at entry (mirrors restart_to_apply): a detached
+    // restart task and this quit path can never both schedule an apply.
+    if APPLY_SCHEDULED.swap(true, Ordering::SeqCst) {
         return None;
     }
-    if DOWNLOAD_IN_FLIGHT.load(Ordering::SeqCst) {
-        // Quitting detached the download thread mid-flight; its digest record is
-        // written only on completion. Leave the staged package for the next start
-        // instead of applying it unverified.
-        return None;
+    let result = (|| {
+        if DOWNLOAD_IN_FLIGHT.load(Ordering::SeqCst) {
+            // Quitting detached the download thread mid-flight; its digest record is
+            // written only on completion. Leave the staged package for the next start
+            // instead of applying it unverified.
+            return None;
+        }
+        let manager = UpdateManager::new(NoneSource {}, None, None).ok()?;
+        let pending = manager.get_update_pending_restart()?;
+        match apply_pending(&manager, &pending, ApplyMode::OnExit) {
+            Ok(()) => Some(format!("update {} applies after exit", pending.Version)),
+            Err(err) => Some(format!("update {} could not be scheduled: {err}", pending.Version)),
+        }
+    })();
+    if result.is_none() {
+        APPLY_SCHEDULED.store(false, Ordering::SeqCst);
     }
-    let manager = UpdateManager::new(NoneSource {}, None, None).ok()?;
-    let pending = manager.get_update_pending_restart()?;
-    APPLY_SCHEDULED.store(true, Ordering::SeqCst);
-    match apply_pending(&manager, &pending, ApplyMode::OnExit) {
-        Ok(()) => Some(format!("update {} applies after exit", pending.Version)),
-        Err(err) => Some(format!("update {} could not be scheduled: {err}", pending.Version)),
-    }
+    result
 }
 
 #[cfg(test)]

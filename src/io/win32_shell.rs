@@ -228,6 +228,7 @@ pub fn recycle_file(target: &Path) -> Result<(), ShellError> {
     let _com = ComStaGuard::init()?;
     let wide = encode_double_nul_utf16(target);
     let mut op = SHFILEOPSTRUCTW {
+        cbSize: std::mem::size_of::<SHFILEOPSTRUCTW>() as u32,
         wFunc: FO_DELETE,
         pFrom: PCWSTR(wide.as_ptr()),
         fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT).0 as u16,

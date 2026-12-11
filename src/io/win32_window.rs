@@ -688,11 +688,18 @@ impl TaskbarProgress {
 #[derive(Default)]
 pub struct SleepInhibitor {
     active: bool,
+    /// Thread that activated the inhibition. SetThreadExecutionState is
+    /// per-thread: a foreign-thread Drop must not "clear" another thread's
+    /// flags (the OS clears them when the owner thread exits anyway).
+    owner: Option<std::thread::ThreadId>,
 }
 
 impl SleepInhibitor {
     pub fn new() -> Self {
-        Self { active: false }
+        Self {
+            active: false,
+            owner: None,
+        }
     }
 
     pub fn is_active(&self) -> bool {
@@ -714,12 +721,21 @@ impl SleepInhibitor {
         // truthful and the next `set_active` call retries instead of early-returning.
         if previous.0 != 0 {
             self.active = should_inhibit;
+            if should_inhibit && self.owner.is_none() {
+                self.owner = Some(std::thread::current().id());
+            }
         }
     }
 }
 
 impl Drop for SleepInhibitor {
     fn drop(&mut self) {
+        if self
+            .owner
+            .is_some_and(|owner| owner != std::thread::current().id())
+        {
+            return;
+        }
         self.set_active(false);
     }
 }

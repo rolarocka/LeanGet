@@ -823,7 +823,10 @@ fn main() -> ExitCode {
     // past the transfer stage is allowed to finish within the same deadline.
     // Refuse new IPC commands first: begin_shutdown waits out any in-flight
     // dispatch, so nothing can start new work during the pause grace below
-    // or mutate state after the final flushes.
+    // or mutate state after the final flushes. The engine gate goes with it:
+    // tray callbacks, the resume thread and the schedule tick check it in
+    // schedule_queue/add_download and stay inert from here on.
+    engine.begin_shutdown();
     if let Some(server) = &ipc_server {
         server.begin_shutdown();
     }

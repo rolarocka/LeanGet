@@ -53,6 +53,8 @@ pub enum EngineError {
     IdSpaceExhausted,
     #[error("a power action is firing; refusing new downloads")]
     PowerActionFiring,
+    #[error("LeanGet is shutting down")]
+    ShuttingDown,
     #[error("HTTP error: {0}")]
     Http(#[from] reqwest::Error),
     #[error("unexpected HTTP status {0}")]
@@ -235,6 +237,10 @@ pub struct DownloadEngine {
     /// Set while a sleep/shutdown power action fires: `add_download` refuses
     /// new work so intake cannot race the OS power call.
     pub(in crate::core) power_firing: AtomicBool,
+    /// Set at quit start: schedule/add/resume paths refuse new work so tray
+    /// callbacks, the resume thread and the schedule tick cannot mutate
+    /// state after the final flushes.
+    pub(in crate::core) shutting_down: AtomicBool,
     pub(in crate::core) snapshot_tx: watch::Sender<EngineSnapshot>,
     pub(in crate::core) ticker_running: AtomicBool,
     /// Lets a test hold a task between the final rename and its post-processing.
@@ -411,6 +417,7 @@ impl DownloadEngine {
             state_persister,
             persist_jobs_in_flight: Arc::new(AtomicUsize::new(0)),
             power_firing: AtomicBool::new(false),
+            shutting_down: AtomicBool::new(false),
             snapshot_tx,
             ticker_running: AtomicBool::new(false),
             #[cfg(test)]
@@ -427,6 +434,9 @@ impl DownloadEngine {
     /// instances without IPC share it. The attempt is saved before any work starts. Returns how
     /// many downloads were given up after [`MAX_POST_PROCESSING_RESUMES`] interrupted attempts.
     pub fn resume_interrupted_post_processing(self: &Arc<Self>) -> usize {
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return 0;
+        }
         // WHY: `is_file()` is disk I/O; collect the pending entries and their rows under the
         // lock, probe the filesystem only after the guard is dropped (see
         // `find_existing_completed`), then take the lock again for the state updates.
@@ -886,6 +896,9 @@ impl DownloadEngine {
         self: &Arc<Self>,
         req: AddDownloadRequest,
     ) -> Result<DownloadId, EngineError> {
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return Err(EngineError::ShuttingDown);
+        }
         if self.power_firing.load(Ordering::SeqCst) {
             return Err(EngineError::PowerActionFiring);
         }
@@ -1488,6 +1501,11 @@ impl DownloadEngine {
 
     /// Schedules queued downloads up to `max_concurrent` and ensures the 20 Hz snapshot ticker runs.
     pub(in crate::core) fn schedule_queue(self: &Arc<Self>) {
+        if self.shutting_down.load(Ordering::SeqCst)
+            || self.power_firing.load(Ordering::SeqCst)
+        {
+            return;
+        }
         if self.proxy_config_error().is_some() {
             return;
         }
@@ -1724,6 +1742,12 @@ impl DownloadEngine {
     /// process still owns the IPC pipe (same successor protection as
     /// `wait_for_state_writer`): a job still writing must not rename its
     /// snapshot over a successor instance's newer state file.
+    /// Marks quit intake closed (see `shutting_down`); called before the
+    /// pause/flush sequence so every activation path observes it.
+    pub fn begin_shutdown(&self) {
+        self.shutting_down.store(true, Ordering::SeqCst);
+    }
+
     /// Claim the power-action intake gate (see `power_firing`).
     pub fn try_begin_power_action(&self) -> bool {
         self.power_firing

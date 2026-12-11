@@ -400,14 +400,20 @@ fn run_tray_loop(shared: Arc<TrayShared>, ready_tx: std::sync::mpsc::SyncSender<
             crate::io::diag::note(
                 "tray start timed out earlier; exiting the detached tray loop",
             );
+            // Destroy explicitly instead of relying on thread-exit cleanup:
+            // the cleanup below (icon delete, Arc reclaim) expects the same
+            // end state as after a normal loop exit.
+            let _ = DestroyWindow(hwnd);
         } else {
             // Periodic stop recheck on this thread's own window: the ready
             // timeout can fire after the pre-loop check above (while the loop
             // is already blocked in GetMessageW), and the WM_TIMER arm in the
             // wndproc then posts the quit that ends the loop.
             // SAFETY: `hwnd` is this thread's live window; a null TIMERPROC posts WM_TIMER to it.
-            unsafe {
-                let _ = SetTimer(Some(hwnd), TIMER_STOP_CHECK, 250, None);
+            if SetTimer(Some(hwnd), TIMER_STOP_CHECK, 250, None) == 0 {
+                crate::io::diag::note(
+                    "tray stop-check timer could not be set; stop relies on the pre-loop check",
+                );
             }
             let mut msg = MSG::default();
             while GetMessageW(&mut msg, None, 0, 0).0 > 0 {

@@ -47,34 +47,6 @@ pub fn redact_log_text(input: &str) -> String {
             .any(|marker| normalized.contains(marker))
     };
 
-    fn decode_percent_name(name: &str) -> String {
-        fn hex_val(b: u8) -> Option<u32> {
-            match b {
-                b'0'..=b'9' => Some((b - b'0') as u32),
-                b'a'..=b'f' => Some((b - b'a' + 10) as u32),
-                b'A'..=b'F' => Some((b - b'A' + 10) as u32),
-                _ => None,
-            }
-        }
-        let bytes = name.as_bytes();
-        let mut out = String::with_capacity(name.len());
-        let mut i = 0;
-        while i < bytes.len() {
-            if bytes[i] == b'%'
-                && i + 2 < bytes.len()
-                && let (Some(hi), Some(lo)) =
-                    (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
-            {
-                out.push(((hi << 4) | lo) as u8 as char);
-                i += 3;
-            } else {
-                out.push(bytes[i] as char);
-                i += 1;
-            }
-        }
-        out
-    }
-
     fn normalized_param_name(name: &str) -> String {
         name.chars()
             .filter(|c| *c != '-' && *c != '_')
@@ -88,11 +60,20 @@ pub fn redact_log_text(input: &str) -> String {
     let cleaned = redact_url_userinfo(&cleaned);
     // Percent-encoded separators (%26/%3D) must not hide a parameter from the
     // masking loop below; decoding them only affects this redacted copy.
+    // Two passes: %2526/%253D (double-encoded separators) decode one level
+    // per pass (%25 is decoded first so the new %26/%3D is caught in-pass).
     let cleaned = cleaned
+        .replace("%25", "%")
+        .replace("%26", "&")
+        .replace("%3D", "=")
+        .replace("%3d", "=");
+    let cleaned = cleaned
+        .replace("%25", "%")
         .replace("%26", "&")
         .replace("%3D", "=")
         .replace("%3d", "=");
     let cleaned = mask_header_literals(&cleaned);
+    let cleaned = mask_bare_assignments(&cleaned);
 
     let mut out = String::with_capacity(cleaned.len());
     let mut rest = cleaned.as_str();
@@ -143,9 +124,11 @@ pub fn redact_log_text(input: &str) -> String {
                     &rest[1..name_end],
                 )))
             {
-                // Valueless sensitive parameter (?token&next=…): mask it too.
-                out.push_str(&rest[..name_end]);
-                out.push_str("=***");
+                // Valueless sensitive parameter (?token&next=…): mask the whole
+                // parameter — echoing the raw name would leak an encoded
+                // `%3Dvalue` tail as if it were part of the name.
+                out.push(bytes[0] as char);
+                out.push_str("***");
                 rest = &rest[name_end..];
                 continue;
             }
@@ -161,12 +144,137 @@ pub fn redact_log_text(input: &str) -> String {
     out
 }
 
+/// Percent-decodes a parameter name (`%74oken` → `token`) for the sensitive
+/// check; malformed escapes pass through unchanged.
+fn decode_percent_name(name: &str) -> String {
+    fn hex_val(b: u8) -> Option<u32> {
+        match b {
+            b'0'..=b'9' => Some((b - b'0') as u32),
+            b'a'..=b'f' => Some((b - b'a' + 10) as u32),
+            b'A'..=b'F' => Some((b - b'A' + 10) as u32),
+            _ => None,
+        }
+    }
+    let bytes = name.as_bytes();
+    let mut out = String::with_capacity(name.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            out.push(((hi << 4) | lo) as u8 as char);
+            i += 3;
+        } else {
+            out.push(bytes[i] as char);
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Masks sensitive `key=value` / `"key":"value"` assignments outside URL query
+/// strings (JSON error bodies, bare header text). Conservative: word-boundary
+/// starts only, known-sensitive decoded names only.
+fn mask_bare_assignments(text: &str) -> String {
+    fn name_is_sensitive(normalized: &str) -> bool {
+        [
+            "token", "secret", "session", "auth", "key", "sig", "passwd", "password",
+            "credential", "jwt", "bearer", "sid", "apikey", "accesstoken",
+        ]
+        .iter()
+        .any(|marker| normalized.contains(marker))
+    }
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut emit = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let boundary = i == 0
+            || matches!(
+                bytes[i - 1],
+                b' ' | b'\t' | b'"' | b'\'' | b'{' | b',' | b';' | b'('
+            );
+        if boundary {
+            let mut j = i;
+            if bytes[j] == b'"' {
+                j += 1;
+            }
+            let name_start = j;
+            while j < bytes.len() {
+                let b = bytes[j];
+                if b.is_ascii_alphanumeric() || b == b'-' || b == b'_' {
+                    j += 1;
+                } else if b == b'%'
+                    && j + 2 < bytes.len()
+                    && bytes[j + 1].is_ascii_hexdigit()
+                    && bytes[j + 2].is_ascii_hexdigit()
+                {
+                    j += 3;
+                } else {
+                    break;
+                }
+            }
+            if j > name_start {
+                let mut k = j;
+                while k < bytes.len() && (bytes[k] == b' ' || bytes[k] == b'\t') {
+                    k += 1;
+                }
+                if k < bytes.len() && bytes[k] == b'"' {
+                    k += 1;
+                }
+                while k < bytes.len() && (bytes[k] == b' ' || bytes[k] == b'\t') {
+                    k += 1;
+                }
+                if k < bytes.len() && (bytes[k] == b'=' || bytes[k] == b':') {
+                    k += 1;
+                    while k < bytes.len() && (bytes[k] == b' ' || bytes[k] == b'\t') {
+                        k += 1;
+                    }
+                    if k < bytes.len() && bytes[k] == b'"' {
+                        k += 1;
+                    }
+                    let value_start = k;
+                    while k < bytes.len()
+                        && !matches!(
+                            bytes[k],
+                            b' ' | b'\t' | b'"' | b'\'' | b',' | b'}' | b'&' | b';' | b'<' | b')'
+                        )
+                    {
+                        k += 1;
+                    }
+                    let normalized = decode_percent_name(&text[name_start..j])
+                        .chars()
+                        .filter(|c| *c != '-' && *c != '_')
+                        .map(|c| c.to_ascii_lowercase())
+                        .collect::<String>();
+                    if name_is_sensitive(&normalized) {
+                        out.push_str(&text[emit..value_start]);
+                        out.push_str("***");
+                        i = k;
+                        emit = k;
+                        continue;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    out.push_str(&text[emit..]);
+    out
+}
+
 /// Masks the values of `Authorization:` and `Cookie:` header literals that
 /// appear in dumped header/error text; the parameter masking in the main
 /// pass cannot see those shapes.
 fn mask_header_literals(text: &str) -> String {
     let mut out = text.to_string();
-    for header in ["authorization:", "cookie:"] {
+    for header in [
+        "authorization:",
+        "cookie:",
+        "proxy-authorization:",
+        "set-cookie:",
+    ] {
         let mut search_from = 0;
         loop {
             let lower = out.to_ascii_lowercase();
@@ -184,6 +292,21 @@ fn mask_header_literals(text: &str) -> String {
             out.replace_range(value_start..value_end, &masked);
             search_from = value_start + masked.len();
         }
+    }
+    // Bare Bearer credentials: mask the token after the scheme word.
+    let mut search_from = 0;
+    loop {
+        let lower = out.to_ascii_lowercase();
+        let Some(rel) = lower[search_from..].find("bearer ") else {
+            break;
+        };
+        let value_start = search_from + rel + "bearer ".len();
+        let value_end = out[value_start..]
+            .find(|c: char| c.is_whitespace() || c == '"' || c == '\'')
+            .map(|i| value_start + i)
+            .unwrap_or(out.len());
+        out.replace_range(value_start..value_end, "***");
+        search_from = value_start + 3;
     }
     out
 }
@@ -274,6 +397,15 @@ mod tests {
         let redacted = redact_log_text(raw);
         assert!(!redacted.contains("abc123"), "{redacted}");
         assert!(!redacted.contains("xyz789"), "{redacted}");
+        // Bare assignments, JSON shapes, and double-encoded separators.
+        let raw = "error token=abc123 and \"secret\":\"shh\" done";
+        let redacted = redact_log_text(raw);
+        assert!(!redacted.contains("abc123"), "{redacted}");
+        assert!(!redacted.contains("shh"), "{redacted}");
+        let raw = "https://example.com/a.zip?token%253Ddblsecret&ok=1";
+        let redacted = redact_log_text(raw);
+        assert!(!redacted.contains("dblsecret"), "{redacted}");
+        assert!(redacted.contains("&ok=1"), "{redacted}");
     }
 
     #[test]

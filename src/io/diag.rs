@@ -88,6 +88,13 @@ fn append_line(path: &Path, message: &str) -> std::io::Result<()> {
         fs::create_dir_all(parent)?;
     }
     rotate_if_needed(path)?;
+    if path
+        .symlink_metadata()
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        let _ = fs::remove_file(path);
+    }
     let mut file = OpenOptions::new().create(true).append(true).open(path)?;
     writeln!(file, "{} {}", timestamp(), redact_log_text(message))
 }

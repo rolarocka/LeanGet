@@ -320,7 +320,12 @@ fn verify_pipe_server(pipe: &std::fs::File) -> Result<(), String> {
                 Ok(()) => break String::from_utf16_lossy(&buffer[..len as usize]),
                 Err(e) => {
                     // Too-long image path: grow to the reported size (bounded) and retry.
-                    if (len as usize) > buffer.len() && buffer.len() < 32768 {
+                    // Only on the documented insufficient-buffer error.
+                    if (len as usize) > buffer.len()
+                        && e.code()
+                            == windows::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER.to_hresult()
+                        && buffer.len() < 32768
+                    {
                         buffer.resize((len as usize).min(32768), 0);
                     } else {
                         return Err(format!("cannot identify the pipe server image: {e}"));

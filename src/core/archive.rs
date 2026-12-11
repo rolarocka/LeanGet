@@ -323,6 +323,20 @@ pub(in crate::core) fn extract_archive_with_limits(
     extract_archive_with_limits_cancellable(archive_path, limits, zone, &AtomicBool::new(false))
 }
 
+/// Removes the extraction staging directory without ever following a
+/// swapped-in junction: a link at the staging name is unlinked itself.
+fn remove_staging_dir(staging: &Path) {
+    let is_link = staging
+        .symlink_metadata()
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false);
+    if is_link {
+        let _ = fs::remove_file(staging);
+    } else {
+        let _ = fs::remove_dir_all(staging);
+    }
+}
+
 fn extract_archive_with_limits_cancellable(
     archive_path: &Path,
     limits: ExtractLimits,
@@ -353,13 +367,13 @@ fn extract_archive_with_limits_cancellable(
         }
     }
     if let Err(err) = extract_into(archive_path, &staging, limits, zone, cancelled) {
-        let _ = fs::remove_dir_all(&staging);
+        remove_staging_dir(&staging);
         return Err(err);
     }
     // WHY: Defender or the indexer can briefly hold freshly extracted files, so publish with the
     // same transient-lock retry used for every other network-derived rename.
     if let Err(err) = crate::io::atomic_fs::rename_with_retry(&staging, &dest_root) {
-        let _ = fs::remove_dir_all(&staging);
+        remove_staging_dir(&staging);
         return Err(err.to_string());
     }
     Ok(true)
@@ -372,6 +386,18 @@ fn extract_into(
     zone: Option<&ZoneMark>,
     cancelled: &AtomicBool,
 ) -> Result<(), String> {
+    // Re-checked at entry (the caller checked before creating it): if the
+    // staging path was swapped for a junction since, refuse to write through it.
+    if dest_root
+        .symlink_metadata()
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        return Err(
+            "extraction staging path is a symbolic link; refusing to extract through it"
+                .to_string(),
+        );
+    }
     let lower = archive_path
         .file_name()
         .map(|s| s.to_string_lossy().to_ascii_lowercase())

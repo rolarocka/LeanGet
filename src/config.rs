@@ -777,6 +777,9 @@ pub fn peek_extension_id(path: &Path) -> Option<String> {
     struct ExtensionIdOnly {
         extension_id: Option<String>,
     }
+    if fs::metadata(path).map(|m| m.len()).unwrap_or(0) > 64 * 1024 {
+        return None;
+    }
     let raw = fs::read_to_string(path).ok()?;
     let id = toml::from_str::<ExtensionIdOnly>(&raw).ok()?.extension_id?;
     let id = id.trim();
