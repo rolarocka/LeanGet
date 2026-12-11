@@ -1761,3 +1761,112 @@ handle-verified open), archive mid-extraction swap (needs a Windows probe),
 finalize/cancel orphan races (hypotheses), apply-path staging TOCTOU inside
 Velopack (needs a seam), shell verbatim paths beyond the manifest flag,
 tray/identity negative-test fixtures, PR CI quota decision.
+
+## 42. AIO review round 10 — eleventh phone wave - 2026-12-11
+
+Fresh blind round on `c5019ad`, then fixes (same compile caveat):
+
+- **Compile fix:** settings restart-update cloned `this.shared` where no
+  `this` exists in that method (`&self.shared` now) — would have failed
+  the PC compile gate.
+- **Gate coverage:** `resume()` and `replace_url_and_cookies()` honor
+  `shutting_down` + `power_firing` like their siblings; `add_download`
+  re-checks both gates at the commit point (after the disk dedupe probe);
+  `start_now` re-checks under the state lock before activating;
+  `resume_all`/`retry_failed`/`download_next` likewise at entry.
+- **Resume thread:** quit commits to joining it boundedly (10 s) before
+  the final flushes, and resume re-checks the engaging flags after its
+  disk probes and again inside the lock before registering tasks —
+  unstarted deferred entries are handed back instead of lost or spawned
+  past the flush.
+- **Power claim:** `try_begin_power_action` refuses while
+  `shutting_down`, so a due countdown cannot fire into quit teardown.
+- **Apply claims:** `apply_pending_on_exit` claims the download gate
+  (CAS enter, held across verify) instead of only loading the flag;
+  `restart_to_apply` already claimed first (round 6) and fetches pending
+  only after both claims. A verify size mismatch now quarantines
+  package + record too (message-class widened).
+- **Final-flush latch:** `flush_state` marks the final flush; late
+  off-runtime persist jobs and dirty marks become no-ops after it, so a
+  wedged task finishing after the waits cannot rename a stale snapshot
+  over a successor's file.
+- **Exclusive-create writes:** atomic temps, the finalize claim marker,
+  update-package downloads and the diag log no longer follow planted
+  symlinks; update packages download to a `.nupkg.download` sibling and
+  rename into place on completion, so a quit-killed download leaves an
+  obvious orphan instead of a partial package at the final path. The
+  `.part` check-then-open TOCTOU remains open (needs a handle-verified
+  open; PC wave).
+- **Restart thread:** `restart_to_apply` runs on a plain thread (not the
+  GPUI executor, whose session can end when the window closes to tray);
+  the thread owns the Quit request, a poller only surfaces errors.
+- **IDs:** duplicate ids in loaded state keep only the first row;
+  `add_download` rejects with `IdSpaceExhausted` instead of colliding on
+  `u64::MAX` forever.
+- **Read caps before allocation:** discovery/record/config/meta reads go
+  through `atomic_fs::read_capped` (open + `take(cap+1)`) or an inline
+  bounded read; `peek_extension_id` capped at 64 KiB.
+- **Part-length integrity:** resume requires the `.part` file length to
+  match the meta total, and finalize refuses to publish a part whose
+  length differs from the expected total.
+- **Redaction residuals:** valueless parameters mask the whole parameter,
+  separators are decoded to a fixpoint (bounded 3 rounds) between two
+  mask passes, dotted parameter names recognized, bare/`"key":"value"`
+  assignments and `Proxy-Authorization:`/`Set-Cookie:`/`Bearer`/`Basic`/
+  JWT shapes masked (+ unit asserts).
+- **Archive staging:** failure cleanups use `remove_staging_dir` (link
+  itself removed, never followed), `extract_into` re-checks the staging
+  path at entry, and per-entry directory creation goes through
+  `create_dir_all_checked` (no-symlink-component below staging).
+- **Remote-ZIP symlinks:** external attributes parsed; symlink entries
+  are unselectable and refused at extraction. MOTW failures retry once
+  and fail closed for executable extensions (same list as archives).
+- **Stored filename/target:** re-sanitized and rebuilt on load.
+- **Tray stop:** `DestroyWindow` on the stop path and before the Arc
+  reclaim on every loop exit (userdata zeroed if the destroy fails);
+  stop-check timer result is logged; tray posts log failures.
+- **SleepInhibitor:** owner resets on successful deactivate and
+  foreign-thread `set_active` calls are ignored.
+- **Image lookups:** growth retry only on `ERROR_INSUFFICIENT_BUFFER`
+  (with the exact-capacity off-by-one fixed); token-user SID reads
+  validate the reported length before dereferencing (app and host).
+- **Pipe-client SID** (round 5) verified present; **taskbar `IsWindow`**
+  gates added at the remaining raw-HWND entry points via `checked_hwnd`.
+- **Keyboard:** ZIP picker restores invoker focus (row open/toggle
+  handle) on close and prunes its row handles; settings close restores
+  the settings-button focus; speed menu focuses its first pill on open
+  and restores the pill button on close/apply/Escape; Escape cancels
+  the power countdown and dismisses the clipboard chip; banner and ZIP
+  actions are keyboard-operable; ZIP entry names, mini bar titles and
+  the duplicate-banner filename carry full-text tooltips.
+  Context-menu focus-on-open and roving focus remain PC-wave design work.
+- **Batch intake:** publishes coalesced via `add_downloads_batch` (IPC);
+  visible rows borrow from the snapshot Arc instead of deep clones;
+  SpeedDisplay skips untracked inactive rows.
+- **Startup:** post-processing resume runs on a side thread and quit
+  joins it boundedly; claim attempts share one global 5 s deadline.
+- **Power gate:** intake gate claimed before firing; blocking job
+  re-checks liveness right before the OS call; activation paths honor
+  the gate.
+- **Mini-window style:** `IsWindow` gate plus last-error-checked
+  `Get/SetWindowLongW`.
+- **Build script:** resource-embed failure exits 1 with a message instead
+  of `expect`.
+- **Remote-ZIP buffered helpers:** `#[cfg(test)]`-only now (no production
+  callers; streaming path is the production route).
+- **License freshness:** `go-live-check.ps1` and `release-local.ps1` both
+  regenerate-and-compare (the duplicate version block in release-local
+  was removed); the release workflow has the same freshness step and a
+  CHANGELOG-section tag check; `go-live-check.ps1` cross-checks the
+  Velopack pin across Cargo.toml / release.yml / release-local.ps1.
+  `THIRD_PARTY_NOTICES.md` no longer states package counts that go stale.
+- **Site/README claims:** hero subtitle and keyboard bullet now match
+  the implemented keyboard surface; the snapshots claim no longer
+  promises zero row copies.
+
+Still open: section 33 steps 2-5, tick-clone/frame-cost designs (measure
+first), context-menu focus-on-open, `.part` check-then-open TOCTOU (needs
+handle-verified open), archive mid-extraction swap (needs a Windows probe),
+finalize/cancel orphan races (hypotheses), apply-path staging TOCTOU inside
+Velopack (needs a seam), shell verbatim paths beyond the manifest flag,
+tray/identity negative-test fixtures, PR CI quota decision.

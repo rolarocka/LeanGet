@@ -187,7 +187,19 @@ impl UpdateSource for ReqwestSource {
             {
                 let _ = std::fs::remove_file(local_file);
             }
-            let mut file = std::fs::File::create(local_file)?;
+            // Write to a sibling temp first and rename on completion: a
+            // process exit mid-download then leaves an obvious .download
+            // orphan instead of a partial package at the final path that
+            // the next start could mistake for a staged update.
+            let tmp_file = local_file.with_extension("nupkg.download");
+            if tmp_file
+                .symlink_metadata()
+                .map(|m| m.file_type().is_symlink())
+                .unwrap_or(false)
+            {
+                let _ = std::fs::remove_file(&tmp_file);
+            }
+            let mut file = std::fs::File::create(&tmp_file)?;
             let write_result: Result<(), velopack::Error> = async {
                 let mut done: u64 = 0;
                 let mut last_percent: i16 = -1;
@@ -217,7 +229,10 @@ impl UpdateSource for ReqwestSource {
             .await;
             if write_result.is_err() {
                 drop(file);
-                let _ = std::fs::remove_file(local_file);
+                let _ = std::fs::remove_file(&tmp_file);
+            } else {
+                drop(file);
+                std::fs::rename(&tmp_file, local_file)?;
             }
             write_result
         })

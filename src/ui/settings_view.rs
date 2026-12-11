@@ -646,23 +646,38 @@ impl SettingsView {
         self.update_ui = UpdateUi::Restarting;
         cx.notify();
         let shared = Arc::clone(&self.shared);
-        cx.spawn(async move |weak_self, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move { app_update::restart_to_apply(&manager) })
-                .await;
-            if result.is_ok() {
-                // Quit must not depend on this view still existing: closing to
-                // tray drops the entity, but the updater is already waiting
-                // for this process to exit and restart it.
-                shared.request_mode(AppMode::Quit);
-            }
-            let _ = weak_self.update(cx, |this, cx| {
-                if let Err(err) = result {
-                    this.update_ui = UpdateUi::Failed(err);
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
+        // Plain thread, not the GPUI executor: closing the window to tray
+        // ends the GPUI session and could drop the executor future before
+        // the apply is even registered with the updater. The thread owns
+        // the Quit request; the poller below only surfaces errors while
+        // this view is still alive.
+        let _ = std::thread::Builder::new()
+            .name("leanget-update-apply".to_string())
+            .spawn(move || match app_update::restart_to_apply(&manager) {
+                Ok(()) => shared.request_mode(AppMode::Quit),
+                Err(err) => {
+                    let _ = tx.send(err);
                 }
-                cx.notify();
             });
+        cx.spawn(async move |weak_self, cx| {
+            loop {
+                match rx.try_recv() {
+                    Ok(err) => {
+                        let _ = weak_self.update(cx, |this, cx| {
+                            this.update_ui = UpdateUi::Failed(err);
+                            cx.notify();
+                        });
+                        break;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(100))
+                            .await;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
+                }
+            }
         })
         .detach();
     }

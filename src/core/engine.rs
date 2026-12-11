@@ -526,7 +526,19 @@ impl DownloadEngine {
         if !ready.is_empty()
             && let Ok(mut guard) = self.state.lock()
         {
-            for (entry, probed_path) in ready {
+            let mut ready_iter = ready.into_iter();
+            while let Some((entry, probed_path)) = ready_iter.next() {
+                if self.shutting_down.load(Ordering::SeqCst)
+                    || self.power_firing.load(Ordering::SeqCst)
+                {
+                    // Gate claimed while waiting for the lock: hand this and
+                    // every remaining entry back instead of starting work.
+                    guard.deferred_post_processing.push(entry);
+                    guard
+                        .deferred_post_processing
+                        .extend(ready_iter.map(|(entry, _)| entry));
+                    break;
+                }
                 // The probe ran without the lock: a row may have been removed or re-targeted
                 // since. Never start work for a row that is no longer the probed one.
                 let Some(idx) = guard.items.iter().position(|item| {
@@ -1361,6 +1373,12 @@ impl DownloadEngine {
         let mut orphaned_meta = false;
         if let Ok(mut guard) = self.state.lock() {
             guard.relinking.remove(&id);
+            if self.shutting_down.load(Ordering::SeqCst) {
+                return Err(EngineError::ShuttingDown);
+            }
+            if self.power_firing.load(Ordering::SeqCst) {
+                return Err(EngineError::PowerActionFiring);
+            }
             let found = Arc::make_mut(&mut guard.items)
                 .iter_mut()
                 .find(|i| i.id == id);
@@ -1858,11 +1876,15 @@ impl DownloadEngine {
     /// Critical transitions (completion/finalization) still write immediately, on the blocking
     /// pool so the 2-worker network runtime keeps servicing other bodies.
     pub(in crate::core) async fn persist_state_off_runtime(&self) {
+        // Increment first, then re-check the latch: a job that increments
+        // before the latch check is either waited out by quit or skips
+        // spawning here — never spawned unseen after the flush.
+        self.persist_jobs_in_flight.fetch_add(1, Ordering::SeqCst);
         if self.final_flush_done.load(Ordering::SeqCst) {
+            self.persist_jobs_in_flight.fetch_sub(1, Ordering::SeqCst);
             return;
         }
         let job = self.state_persister.persist_job();
-        self.persist_jobs_in_flight.fetch_add(1, Ordering::SeqCst);
         let counter = Arc::clone(&self.persist_jobs_in_flight);
         let _ = tokio::task::spawn_blocking(move || {
             struct Decrement(Arc<AtomicUsize>);

@@ -69,7 +69,11 @@ pub fn note_panic(info: &PanicHookInfo<'_>) {
     note(&format!("panic [{name}] at {location}: {message}"));
 
     if !UI_READY.load(Ordering::Acquire) {
-        show_fatal(&format!("{message}\n\n{location}"));
+        // The modal dialog must not run on the panicking thread: a startup
+        // panic on the GPUI thread would re-enter via the modal pump. The
+        // log note above is already durable; the dialog is best-effort.
+        let text = format!("{message}\n\n{location}");
+        let _ = std::thread::spawn(move || show_fatal(&text));
     }
 }
 
@@ -128,7 +132,7 @@ fn timestamp() -> String {
 /// Must be called **outside** a GPUI callback: the modal message loop would re-enter GPUI and
 /// abort the process (see `AGENTS.md` section 5).
 pub fn show_fatal(detail: &str) {
-    let mut detail = detail.to_string();
+    let mut detail = redact_log_text(detail);
     if detail.chars().count() > MAX_DIALOG_CHARS {
         detail = detail.chars().take(MAX_DIALOG_CHARS).collect::<String>() + "…";
     }

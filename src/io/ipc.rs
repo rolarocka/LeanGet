@@ -575,12 +575,12 @@ fn process_image_path(process: HANDLE) -> Result<String, IpcError> {
                 // `len`; grow (bounded) and retry instead of failing identity.
                 // Only grow on the documented insufficient-buffer error, not on
                 // unrelated failures (dead process, access denied).
-                if (len as usize) > buffer.len()
+                if (len as usize) >= buffer.len()
                     && err.code()
                         == windows::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER.to_hresult()
                     && buffer.len() < 32768
                 {
-                    buffer.resize((len as usize).min(32768), 0);
+                    buffer.resize(((len as usize) + 1).min(32768), 0);
                 } else {
                     return Err(err.into());
                 }

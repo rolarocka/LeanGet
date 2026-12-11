@@ -717,6 +717,12 @@ impl SleepInhibitor {
         if self.active == should_inhibit {
             return;
         }
+        if self
+            .owner
+            .is_some_and(|owner| owner != std::thread::current().id())
+        {
+            return;
+        }
         let flags = if should_inhibit {
             ES_CONTINUOUS | ES_SYSTEM_REQUIRED
         } else {
