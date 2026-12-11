@@ -474,13 +474,15 @@ async fn read_response_body(
                 Err(_) => return Err(RemoteZipError::Timeout("HTTP response body")),
             };
             let Some(chunk) = chunk else { break };
-            body.extend_from_slice(&chunk);
-            if body.len() as u64 > expected_len {
+            // Reject before extending: the allocation never exceeds the
+            // expected length, not even by one transport chunk.
+            if body.len() as u64 + chunk.len() as u64 > expected_len {
                 return Err(RemoteZipError::BodyLengthMismatch {
                     expected: expected_len,
-                    actual: body.len() as u64,
+                    actual: body.len() as u64 + chunk.len() as u64,
                 });
             }
+            body.extend_from_slice(&chunk);
         }
         Ok::<Vec<u8>, RemoteZipError>(body)
     })
@@ -851,6 +853,9 @@ async fn open_entry_payload(
         .local_header_offset
         .checked_add(payload_offset)
         .ok_or_else(|| RemoteZipError::MalformedLocalHeader(entry.name.clone()))?;
+    if entry.compressed_size == 0 {
+        return Err(RemoteZipError::MalformedLocalHeader(entry.name.clone()));
+    }
     let end = start
         .checked_add(entry.compressed_size - 1)
         .ok_or_else(|| RemoteZipError::MalformedLocalHeader(entry.name.clone()))?;
@@ -1080,6 +1085,7 @@ fn claim_write_target(parent: &Path, target: &Path) -> Result<PathBuf, RemoteZip
 /// The blocking thread owns deduplication so the UI/runtime never touches the target filesystem.
 fn write_entry_from_stream(
     entry: &RemoteZipEntry,
+    dest_root: &Path,
     target: PathBuf,
     zone: Option<&ZoneMark>,
     rx: mpsc::Receiver<Result<Vec<u8>, RemoteZipError>>,
@@ -1087,7 +1093,10 @@ fn write_entry_from_stream(
     let parent = target
         .parent()
         .ok_or_else(|| RemoteZipError::Write(target.clone(), "missing parent".to_string()))?;
-    fs::create_dir_all(parent)?;
+    // Checked creation (same helper as local archives): a junction planted
+    // inside the destination must not redirect the writes outside the root.
+    crate::core::archive::create_dir_all_checked(dest_root, parent)
+        .map_err(|err| RemoteZipError::Write(target.clone(), err))?;
     // LG-008: deliberately no 'exists()' deduplication here — that check raced the
     // stream below and the final rename could overwrite a file created in the
     // meantime. The final name is claimed atomically at publish time instead.
@@ -1292,7 +1301,7 @@ pub async fn extract_entry(
     let owned_entry = entry.clone();
     let owned_zone = zone.cloned();
     let blocking = tokio::task::spawn_blocking(move || {
-        write_entry_from_stream(&owned_entry, target, owned_zone.as_ref(), rx)
+        write_entry_from_stream(&owned_entry, dest_root, target, owned_zone.as_ref(), rx)
     });
 
     if entry.compressed_size == 0 {
@@ -1960,7 +1969,7 @@ mod tests {
         tx.try_send(Ok(b"abcd".to_vec())).expect("send");
         drop(tx);
 
-        let result = write_entry_from_stream(&entry, dir.join("bad.txt"), None, rx);
+        let result = write_entry_from_stream(&entry, &dir, dir.join("bad.txt"), None, rx);
         assert!(matches!(result, Err(RemoteZipError::CrcMismatch { .. })));
         assert!(!dir.join("bad.txt").exists());
         let leftovers: Vec<_> = std::fs::read_dir(&dir)
@@ -1980,7 +1989,8 @@ mod tests {
         tx.try_send(Err(RemoteZipError::Cancelled)).expect("send");
         drop(tx);
 
-        let result = write_entry_from_stream(&entry, dir.join("cancelled.txt"), None, rx);
+        let result =
+            write_entry_from_stream(&entry, &dir, dir.join("cancelled.txt"), None, rx);
         assert!(matches!(result, Err(RemoteZipError::Cancelled)));
         assert!(!dir.join("cancelled.txt").exists());
         let leftovers: Vec<_> = std::fs::read_dir(&dir)
@@ -2008,8 +2018,9 @@ mod tests {
             tx.try_send(Ok(b"cd".to_vec())).expect("second chunk");
         });
         let target = dir.join("entry.txt");
+        let root = dir.clone();
         let consumer = std::thread::spawn(move || {
-            write_entry_from_stream(&entry, target, None, rx)
+            write_entry_from_stream(&entry, &root, target, None, rx)
         });
         started_rx.recv().expect("stream started");
         // The file appears at the originally requested target while the entry is

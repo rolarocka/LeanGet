@@ -239,11 +239,16 @@ pub struct EngineSnapshot {
 }
 
 /// A finished download whose post-processing had not ended when the state file was written.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingPostProcessing {
     pub id: DownloadId,
     /// How often a later start already tried to finish it.
     pub resumes: u8,
+    /// Target the entry was deferred for. Ids restart from `max+1` after a
+    /// reload, so a reused id must not inherit another file's deferred
+    /// post-processing; empty (legacy entries) matches by id only.
+    #[serde(default)]
+    pub target_path: PathBuf,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]

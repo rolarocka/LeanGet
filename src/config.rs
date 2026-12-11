@@ -559,6 +559,7 @@ impl PersistedState {
                             state.post_processing.push(PendingPostProcessing {
                                 id: item.id,
                                 resumes: 0,
+                                target_path: item.target_path.clone(),
                             });
                         }
                     }
@@ -721,8 +722,15 @@ fn backup_corrupt_file(path: &Path) {
             path.display(),
             candidate.display()
         );
-        // The original stays in place and the next save will replace it, so keep a copy.
-        if let Err(copy_err) = fs::copy(path, &candidate) {
+        // The original stays in place and the next save will replace it, so keep a copy —
+        // bounded like a read, so an oversized/planted file cannot fill the disk here.
+        let copy_result = fs::metadata(path).map(|m| m.len()).unwrap_or(0) > MAX_CONFIG_BYTES as u64;
+        let copy_result = if copy_result {
+            Err(std::io::Error::other("source exceeds the backup size cap"))
+        } else {
+            fs::copy(path, &candidate).map(|_| ())
+        };
+        if let Err(copy_err) = copy_result {
             eprintln!(
                 "[leanget] cannot back up {} to {}: {copy_err}",
                 path.display(),
@@ -1065,6 +1073,7 @@ mod tests {
         finalizing.post_processing = vec![PendingPostProcessing {
             id: DownloadId(1),
             resumes: 1,
+            target_path: finalizing.items[0].target_path.clone(),
         }];
         finalizing.save_to(&path).expect("save finalizing state");
         let saved = fs::read_to_string(&path).expect("saved text");

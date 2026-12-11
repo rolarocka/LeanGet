@@ -896,22 +896,18 @@ fn main() -> ExitCode {
     if !engine.wait_for_persist_jobs(Duration::from_secs(10)) {
         diag::note("quit: off-runtime persist jobs still running after the bounded wait; detaching them");
     }
+    // Tracked deletion jobs (cancel-remove cleanup, sweep) must not outlive
+    // the pipe release either: a late delete could hit a successor's file
+    // when the same target path is re-added there.
+    if !engine.wait_for_deletion_jobs(Duration::from_secs(5)) {
+        diag::note("quit: deletion jobs still running after the bounded wait; detaching them");
+    }
 
-    // Tear down tray, UI context, engine, and Tokio runtime BEFORE releasing the IPC pipe so a
-    // newly spawned instance cannot load state.toml while this process is still writing it.
-    drop(tray);
-    drop(tray_cell);
-    drop(shared);
-    drop(engine);
-    runtime.shutdown_timeout(QUIT_GRACE);
-    drop(ipc_server);
-
-    // A downloaded update that was not applied through "Restart to update" installs once this
-    // process has exited (installed copies only; offline, never blocks or fails the exit).
-    // Smoke runs must not touch the real install's pending update.
-    // Bounded wait for a detached update download: killing it mid-write
-    // would leave a partial staged package for the next start (the
-    // .download sibling temp makes that obvious, but finishing is cleaner).
+    // Bounded wait for a detached update download BEFORE the runtime is shut
+    // down: its block_on runs on this runtime, so waiting afterwards could
+    // never succeed and the apply claim would fail against a still-running
+    // download. Killing it mid-write would leave a partial staged package
+    // (the .download sibling temp makes that obvious, but finishing is cleaner).
     {
         let deadline = Instant::now() + Duration::from_secs(10);
         while leanget::core::app_update::download_in_flight()
@@ -925,6 +921,19 @@ fn main() -> ExitCode {
             );
         }
     }
+
+    // Tear down tray, UI context, engine, and Tokio runtime BEFORE releasing the IPC pipe so a
+    // newly spawned instance cannot load state.toml while this process is still writing it.
+    drop(tray);
+    drop(tray_cell);
+    drop(shared);
+    drop(engine);
+    runtime.shutdown_timeout(QUIT_GRACE);
+    drop(ipc_server);
+
+    // A downloaded update that was not applied through "Restart to update" installs once this
+    // process has exited (installed copies only; offline, never blocks or fails the exit).
+    // Smoke runs must not touch the real install's pending update.
     if cli.smoke_exit_ms.is_none()
         && let Some(note) = leanget::core::app_update::apply_pending_on_exit()
     {

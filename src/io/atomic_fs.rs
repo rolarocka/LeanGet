@@ -222,6 +222,21 @@ where
 /// Secret/signed query tokens in `host_url` and `referrer` are redacted before writing.
 /// Returns `Err` when the stream cannot be created or written (LG-022); callers decide
 /// whether that is fatal or a logged best-effort miss (non-NTFS targets cannot carry ADS).
+/// Whether `path` looks like an executable/script type for which a missing
+/// Mark-of-the-Web must fail closed (SmartScreen is the user's last line).
+pub fn is_executable_extension(path: &Path) -> bool {
+    path.extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+        .is_some_and(|e| {
+            matches!(
+                e.as_str(),
+                "exe" | "msi" | "msix" | "appx" | "jar" | "inf" | "cpl" | "msc" | "bat" | "cmd"
+                    | "ps1" | "scr" | "com" | "pif" | "reg" | "hta" | "js" | "vbs" | "jse" | "wsf"
+                    | "wsh" | "lnk"
+            )
+        })
+}
+
 pub fn write_zone_identifier(
     path: &Path,
     referrer: Option<&str>,

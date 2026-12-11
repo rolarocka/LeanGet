@@ -13,7 +13,7 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWDEFAULT;
 use windows::core::{HSTRING, PCWSTR, PWSTR, w};
 
-use crate::io::win32_window::ComStaGuard;
+use crate::io::win32_window::{ComStaGuard, checked_hwnd};
 
 #[derive(Debug, thiserror::Error)]
 pub enum ShellError {
@@ -46,7 +46,10 @@ pub fn pick_folder(owner_hwnd: Option<isize>) -> Result<Option<PathBuf>, ShellEr
         let opts = dialog.GetOptions()?;
         dialog.SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM)?;
 
-        let hwnd = owner_hwnd.map(|h| HWND(h as *mut _));
+        // Validate the captured owner (the settings window may be gone by
+        // the time the picker thread runs); a stale HWND just degrades to
+        // an ownerless dialog instead of failing the Show call.
+        let hwnd = owner_hwnd.and_then(checked_hwnd);
         match dialog.Show(hwnd) {
             Ok(()) => {}
             Err(err) if err.code() == ERROR_CANCELLED.to_hresult() => return Ok(None),

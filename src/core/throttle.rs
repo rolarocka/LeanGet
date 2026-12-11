@@ -77,9 +77,12 @@ impl GlobalThrottle {
             }
 
             let wait_duration = {
-                let Ok(mut state) = self.bucket.lock() else {
-                    return;
-                };
+                // Recover a poisoned guard instead of failing open (unlimited
+                // speed): the bucket state is plain numbers, safe to reuse.
+                let mut state = self
+                    .bucket
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 let now = Instant::now();
                 let elapsed = now.saturating_duration_since(state.last_refill).as_secs_f64();
                 state.last_refill = now;

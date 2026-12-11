@@ -1190,11 +1190,13 @@ impl MainView {
         let url = item.url.clone();
         let display_name = item.filename.clone();
         let headers = remote_zip_headers(&item, &url);
+        // Prune before open() replaces the preview (afterwards the old
+        // entry count is gone and the prune would remove nothing).
+        self.prune_zip_handles();
         let (request_id, cancel_rx) =
             self.zip_preview
                 .open(url.clone(), display_name, headers.clone());
         self.context_menu = None;
-        self.prune_zip_handles();
         self.zip_return_focus = self
             .focus_handles
             .get(&gpui::SharedString::from(format!("open-{}", item.id.0)))
@@ -1366,15 +1368,10 @@ impl MainView {
     }
 
     fn prune_zip_handles(&mut self) {
-        let count = self
-            .zip_preview
-            .current()
-            .map(|s| s.entries.len())
-            .unwrap_or(0);
-        for i in 0..count {
-            self.focus_handles
-                .remove(&gpui::SharedString::from(format!("zip-entry-{i}")));
-        }
+        // Prefix-based: handles beyond the current entry count (open-over-
+        // open) must go too, not just indices below the old count.
+        self.focus_handles
+            .retain(|key, _| !key.starts_with("zip-entry-"));
     }
 
     fn run_empty_action(&mut self, cx: &mut Context<Self>) {
@@ -2581,6 +2578,8 @@ impl Render for MainView {
                                                 theme,
                                                 cx,
                                                 |this, cx| {
+                                                    this.pending_focus_restore =
+                                                        Some(this.url_input.read(cx).focus_handle(cx));
                                                     this.duplicate_prompt = None;
                                                     cx.notify();
                                                 },
@@ -2629,6 +2628,8 @@ impl Render for MainView {
                                     theme,
                                     cx,
                                     |this, cx| {
+                                        this.pending_focus_restore =
+                                            Some(this.url_input.read(cx).focus_handle(cx));
                                         this.shared.cancel_power_countdown();
                                         this.shared.set_after_completion_action(
                                             AfterCompletionAction::None,
@@ -2675,6 +2676,8 @@ impl Render for MainView {
                                     theme,
                                     cx,
                                     move |this, cx| {
+                                        this.pending_focus_restore =
+                                            Some(this.url_input.read(cx).focus_handle(cx));
                                         let _ = this.add_urls_from_text(&url_add_key, cx);
                                         this.dismiss_clipboard_url(url_add_key.clone(), cx);
                                     },
@@ -2705,6 +2708,8 @@ impl Render for MainView {
                                     theme,
                                     cx,
                                     move |this, cx| {
+                                        this.pending_focus_restore =
+                                            Some(this.url_input.read(cx).focus_handle(cx));
                                         this.dismiss_clipboard_url(url_dismiss_key.clone(), cx);
                                     },
                                 )),

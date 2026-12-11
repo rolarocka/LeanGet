@@ -349,7 +349,7 @@ pub(in crate::core) fn extract_archive_with_limits(
 /// Creates `path` (at-or-below the staging `root`) only if no existing
 /// component between them is a symbolic link: a junction swapped in during
 /// extraction must not redirect the writes that follow.
-fn create_dir_all_checked(root: &Path, path: &Path) -> Result<(), String> {
+pub(crate) fn create_dir_all_checked(root: &Path, path: &Path) -> Result<(), String> {
     let mut current = path.to_path_buf();
     loop {
         if current == *root {

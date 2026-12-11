@@ -234,9 +234,13 @@ pub struct DownloadEngine {
     /// spawn_blocking persist jobs currently running (tracked so quit can wait
     /// them out before releasing the IPC pipe; see `wait_for_persist_jobs`).
     pub(in crate::core) persist_jobs_in_flight: Arc<AtomicUsize>,
+    /// Fire-and-forget file-deletion jobs (cancel-remove cleanup, relink
+    /// orphan meta, startup sweep); tracked so quit can wait boundedly —
+    /// a late delete must never land on a successor instance's files.
+    pub(in crate::core) deletion_jobs_in_flight: Arc<AtomicUsize>,
     /// Set while a sleep/shutdown power action fires: `add_download` refuses
     /// new work so intake cannot race the OS power call.
-    pub(in crate::core) power_firing: AtomicBool,
+    pub(in crate::core) power_firing: Arc<AtomicBool>,
     /// Set at quit start: schedule/add/resume paths refuse new work so tray
     /// callbacks, the resume thread and the schedule tick cannot mutate
     /// state after the final flushes.
@@ -244,7 +248,7 @@ pub struct DownloadEngine {
     /// Latched by the final quit flush: late persist jobs/dirty marks become
     /// no-ops so a wedged task finishing after the waits cannot rename a
     /// stale snapshot over a successor instance's file.
-    pub(in crate::core) final_flush_done: AtomicBool,
+    pub(in crate::core) final_flush_done: Arc<AtomicBool>,
     /// Depth counter suppressing snapshot publishes during batch intake:
     /// each publish is an O(n) snapshot build, so a 200-item batch would
     /// otherwise rebuild the whole list per item.
@@ -424,9 +428,10 @@ impl DownloadEngine {
             state,
             state_persister,
             persist_jobs_in_flight: Arc::new(AtomicUsize::new(0)),
-            power_firing: AtomicBool::new(false),
+            deletion_jobs_in_flight: Arc::new(AtomicUsize::new(0)),
+            power_firing: Arc::new(AtomicBool::new(false)),
             shutting_down: Arc::new(AtomicBool::new(false)),
-            final_flush_done: AtomicBool::new(false),
+            final_flush_done: Arc::new(AtomicBool::new(false)),
             publish_hold: AtomicUsize::new(0),
             snapshot_tx,
             ticker_running: AtomicBool::new(false),
@@ -462,9 +467,15 @@ impl DownloadEngine {
                         .items
                         .iter()
                         .find(|item| {
-                            item.id == entry.id && matches!(item.status, DownloadStatus::Completed)
+                            item.id == entry.id
+                                && matches!(item.status, DownloadStatus::Completed)
+                                // Ids are re-derived as max+1 on load: a reused
+                                // id must not inherit a deferred entry that was
+                                // recorded for a different target path.
+                                && (entry.target_path.as_os_str().is_empty()
+                                    || entry.target_path == item.target_path)
                         })
-                        .map(|item| (*entry, item.target_path.clone()))
+                        .map(|item| (entry.clone(), item.target_path.clone()))
                 })
                 .collect();
             (!pending.is_empty(), candidates)
@@ -648,6 +659,12 @@ impl DownloadEngine {
             for resumes in guard.post_resumes.values_mut() {
                 *resumes = 0;
             }
+            // Deferred (volume-not-mounted) entries carry their own resume
+            // counters and are persisted verbatim; zero those too or a
+            // quit-right-after-startup cycle burns the retry budget.
+            for entry in guard.deferred_post_processing.iter_mut() {
+                entry.resumes = 0;
+            }
         }
     }
 
@@ -714,6 +731,11 @@ impl DownloadEngine {
     /// A successful change also resumes scheduling: while the proxy was invalid every queued
     /// download was parked, so without this the queue would idle until the next 30 s tick.
     pub fn set_proxy(self: &Arc<Self>, proxy_url: Option<&str>) -> Result<(), EngineError> {
+        if self.shutting_down.load(Ordering::SeqCst)
+            || self.power_firing.load(Ordering::SeqCst)
+        {
+            return Err(EngineError::ShuttingDown);
+        }
         let next = build_http_client(proxy_url).inspect_err(|err| {
             self.set_proxy_error(Some(err.proxy_reason()));
         })?;
@@ -922,11 +944,19 @@ impl DownloadEngine {
     }
 
     pub fn set_speed_limit(&self, bytes_per_sec: u64) {
+        if self.shutting_down.load(Ordering::SeqCst)
+            || self.power_firing.load(Ordering::SeqCst)
+        {
+            return;
+        }
         self.throttle.set_limit_bps(bytes_per_sec);
         self.publish_snapshot();
     }
 
     pub fn set_organize_by_file_type(&self, enabled: bool) {
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return;
+        }
         if let Ok(mut guard) = self.state.lock() {
             guard.organize_by_file_type = enabled;
         }
@@ -938,6 +968,11 @@ impl DownloadEngine {
         segments_per_download: u8,
         download_dir: PathBuf,
     ) {
+        if self.shutting_down.load(Ordering::SeqCst)
+            || self.power_firing.load(Ordering::SeqCst)
+        {
+            return;
+        }
         if let Ok(mut guard) = self.state.lock() {
             guard.max_concurrent = max_concurrent.clamp(1, 6);
             guard.segments_per_download = segments_per_download.clamp(1, 8);
@@ -1155,6 +1190,11 @@ impl DownloadEngine {
         }
         let mut changed = false;
         if let Ok(mut guard) = self.state.lock() {
+            if self.shutting_down.load(Ordering::SeqCst)
+                || self.power_firing.load(Ordering::SeqCst)
+            {
+                return;
+            }
             if let Some(ctrl) = guard.active.get_mut(&id) {
                 if *ctrl.cancel_tx.borrow() == StopReason::Pause {
                     ctrl.resume_after_stop = true;
@@ -1239,21 +1279,29 @@ impl DownloadEngine {
             return false;
         }
         let mut changed = false;
-        if let Ok(mut guard) = self.state.lock()
-            && let Some(item) = Arc::make_mut(&mut guard.items)
+        if let Ok(mut guard) = self.state.lock() {
+            if self.shutting_down.load(Ordering::SeqCst)
+                || self.power_firing.load(Ordering::SeqCst)
+            {
+                return false;
+            }
+            if let Some(item) = Arc::make_mut(&mut guard.items)
                 .iter_mut()
                 .find(|i| i.id == id)
-            && matches!(
-                item.status,
-                DownloadStatus::Queued | DownloadStatus::Paused | DownloadStatus::Failed { .. }
-            )
-        {
-            item.status = DownloadStatus::Queued;
-            item.speed_bps = 0;
-            item.eta_secs = None;
-            guard.priority_ids.retain(|&p| p != id);
-            guard.priority_ids.insert(0, id);
-            changed = true;
+                && matches!(
+                    item.status,
+                    DownloadStatus::Queued
+                        | DownloadStatus::Paused
+                        | DownloadStatus::Failed { .. }
+                )
+            {
+                item.status = DownloadStatus::Queued;
+                item.speed_bps = 0;
+                item.eta_secs = None;
+                guard.priority_ids.retain(|&p| p != id);
+                guard.priority_ids.insert(0, id);
+                changed = true;
+            }
         }
         if changed {
             self.request_persist_state();
@@ -1397,33 +1445,58 @@ impl DownloadEngine {
         }
 
         let mut orphaned_meta = false;
+        let mut gate_err: Option<EngineError> = None;
         if let Ok(mut guard) = self.state.lock() {
             guard.relinking.remove(&id);
             if self.shutting_down.load(Ordering::SeqCst) {
-                return Err(EngineError::ShuttingDown);
-            }
-            if self.power_firing.load(Ordering::SeqCst) {
-                return Err(EngineError::PowerActionFiring);
-            }
-            let found = Arc::make_mut(&mut guard.items)
-                .iter_mut()
-                .find(|i| i.id == id);
-            if let Some(item) = found {
-                if matches!(item.status, DownloadStatus::Paused) {
-                    item.status = DownloadStatus::Queued;
-                }
+                gate_err = Some(EngineError::ShuttingDown);
+            } else if self.power_firing.load(Ordering::SeqCst) {
+                gate_err = Some(EngineError::PowerActionFiring);
             } else {
-                orphaned_meta = true;
+                let found = Arc::make_mut(&mut guard.items)
+                    .iter_mut()
+                    .find(|i| i.id == id);
+                if let Some(item) = found {
+                    if matches!(item.status, DownloadStatus::Paused) {
+                        item.status = DownloadStatus::Queued;
+                    }
+                } else {
+                    orphaned_meta = true;
+                }
             }
+        }
+        if let Some(err) = gate_err {
+            // The meta already carries the new URL; an `Err` return must
+            // mean "nothing changed", so write the previous URL back
+            // (outside the state lock, like the forward save above).
+            if let Some(mut meta) = load_part_meta(&meta_path) {
+                meta.url = previous_url.clone();
+                let _ = save_part_meta(&meta_path, &meta);
+            }
+            if let Ok(mut guard) = self.state.lock()
+                && let Some(item) = Arc::make_mut(&mut guard.items)
+                    .iter_mut()
+                    .find(|i| i.id == id)
+            {
+                item.url = previous_url;
+                item.cookies = previous_cookies;
+                item.had_cookies = previous_had_cookies;
+                item.url_auth_header = previous_auth_header;
+                item.had_url_auth = previous_had_url_auth;
+                item.status = DownloadStatus::Paused;
+                item.speed_bps = 0;
+                item.eta_secs = None;
+            }
+            self.request_persist_state();
+            self.publish_snapshot();
+            return Err(err);
         }
         if orphaned_meta {
             // A `cancel_remove` raced with the meta rewrite. Do not leave the freshly updated
             // `.leanget.meta` behind for a row that no longer exists. WHY: `remove_file` is disk
             // I/O; the callers are GPUI handlers, so run it on the blocking pool and never make
-            // them wait (fire-and-forget, same pattern as `cancel_remove`).
-            self.runtime.spawn_blocking(move || {
-                let _ = fs::remove_file(meta_path);
-            });
+            // them wait (tracked deletion job, same pattern as `cancel_remove`).
+            self.spawn_tracked_deletions(vec![meta_path]);
         }
 
         self.request_persist_state();
@@ -1579,13 +1652,10 @@ impl DownloadEngine {
                     stale.push(item.target_path.clone());
                 }
                 // WHY: the callers are GPUI handlers; `remove_file` on a slow or network volume
-                // must not freeze the UI thread. Best-effort and fire-and-forget, in the same
-                // order as the former synchronous cleanup (part, meta, target).
-                self.runtime.spawn_blocking(move || {
-                    for path in stale {
-                        let _ = fs::remove_file(path);
-                    }
-                });
+                // must not freeze the UI thread. Best-effort on the blocking pool, in the same
+                // order as the former synchronous cleanup (part, meta, target); tracked so
+                // quit waits boundedly instead of letting a late delete hit a successor's file.
+                self.spawn_tracked_deletions(stale);
             }
             self.request_persist_state();
             self.publish_snapshot();
@@ -1643,6 +1713,11 @@ impl DownloadEngine {
 
     /// Schedules queued downloads up to `max_concurrent` and ensures the 20 Hz snapshot ticker runs.
     pub(in crate::core) fn schedule_queue(self: &Arc<Self>) {
+        // During batch intake the caller schedules once after releasing the
+        // publish hold; re-scanning the whole queue per batch item is O(n²).
+        if self.publish_hold.load(Ordering::SeqCst) > 0 {
+            return;
+        }
         if self.shutting_down.load(Ordering::SeqCst)
             || self.power_firing.load(Ordering::SeqCst)
         {
@@ -1914,6 +1989,12 @@ impl DownloadEngine {
 
     /// Writes immediately on the calling thread (startup).
     pub(in crate::core) fn persist_state(&self) {
+        // The resume thread runs detached after its bounded quit-join; once
+        // the final flush latch is set it must not write a stale snapshot
+        // over a successor's file.
+        if self.final_flush_done.load(Ordering::SeqCst) {
+            return;
+        }
         let _ = self.state_persister.persist_now();
     }
 
@@ -1971,6 +2052,37 @@ impl DownloadEngine {
         self.power_firing.store(false, Ordering::SeqCst);
     }
 
+    /// Runs best-effort file deletions on the blocking pool, counted so the
+    /// quit path can wait boundedly for them (see `deletion_jobs_in_flight`).
+    fn spawn_tracked_deletions(&self, paths: Vec<std::path::PathBuf>) {
+        self.deletion_jobs_in_flight.fetch_add(1, Ordering::SeqCst);
+        let counter = Arc::clone(&self.deletion_jobs_in_flight);
+        let _ = self.runtime.spawn_blocking(move || {
+            struct Decrement(Arc<AtomicUsize>);
+            impl Drop for Decrement {
+                fn drop(&mut self) {
+                    self.0.fetch_sub(1, Ordering::SeqCst);
+                }
+            }
+            let _dec = Decrement(counter);
+            for path in paths {
+                let _ = fs::remove_file(path);
+            }
+        });
+    }
+
+    /// Bounded wait for tracked deletion jobs (quit path, before pipe release).
+    pub fn wait_for_deletion_jobs(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        while self.deletion_jobs_in_flight.load(Ordering::SeqCst) > 0 {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        true
+    }
+
     pub fn wait_for_persist_jobs(&self, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
         while self.persist_jobs_in_flight.load(Ordering::SeqCst) > 0 {
@@ -2012,10 +2124,18 @@ impl DownloadEngine {
             Ok(guard) => guard.download_dir.clone(),
             Err(_) => return,
         };
-        let handle = self.runtime.spawn_blocking(move || {
+        self.deletion_jobs_in_flight.fetch_add(1, Ordering::SeqCst);
+        let counter = Arc::clone(&self.deletion_jobs_in_flight);
+        let _ = self.runtime.spawn_blocking(move || {
+            struct Decrement(Arc<AtomicUsize>);
+            impl Drop for Decrement {
+                fn drop(&mut self) {
+                    self.0.fetch_sub(1, Ordering::SeqCst);
+                }
+            }
+            let _dec = Decrement(counter);
             crate::core::task::sweep_stale_download_artifacts(&dir);
         });
-        drop(handle);
     }
 }
 

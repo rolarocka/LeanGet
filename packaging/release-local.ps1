@@ -32,6 +32,8 @@ if (-not $Tag) {
     $version = (Select-String -Path 'Cargo.toml' -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
     $Tag = "v$version"
 }
+$cargoVersion = (Select-String -Path 'Cargo.toml' -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+if ("v$cargoVersion" -ne $Tag) { throw "Cargo.toml version $cargoVersion does not match tag $Tag" }
 $manifestVersion = (Get-Content 'extension\manifest.json' -Raw | ConvertFrom-Json).version
 if ("v$manifestVersion" -ne $Tag) { throw "extension/manifest.json version $manifestVersion does not match tag $Tag" }
 $issVersion = (Select-String -Path 'packaging\leanget.iss' -Pattern '#define MyAppVersion "([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
@@ -50,6 +52,7 @@ if (-not $SkipChecks) {
         if ($LASTEXITCODE -ne 0) { throw "$($jsTest.Name) failed" }
     }
     $freshLicenses = Join-Path $env:TEMP 'leanget-THIRD_PARTY_LICENSES.fresh.txt'
+    $env:LEANGET_LICENSES_STRICT = '1'
     cargo metadata --format-version 1 --locked --filter-platform x86_64-pc-windows-msvc | node packaging\gen-third-party-licenses.js $freshLicenses
     if ($LASTEXITCODE -ne 0) { throw 'license generator failed' }
     if ((Get-FileHash 'THIRD_PARTY_LICENSES.txt' -Algorithm SHA256).Hash -ne (Get-FileHash $freshLicenses -Algorithm SHA256).Hash) {

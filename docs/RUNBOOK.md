@@ -2213,3 +2213,96 @@ handle-verified open), archive mid-extraction swap (needs a Windows probe),
 finalize/cancel orphan races (hypotheses), apply-path staging TOCTOU inside
 Velopack (needs a seam), shell verbatim paths beyond the manifest flag,
 tray/identity negative-test fixtures, PR CI quota decision.
+
+## 46. AIO review round 14 — fourteenth phone wave - 2026-12-11
+
+Fresh blind round on `b929593`, then fixes (same compile caveat):
+
+- **Persist latch:** `persist_state()` (resume thread) now honors
+  `final_flush_done`, closing the last ungated writer after the final
+  flush.
+- **Resume/download_next:** under-lock gate rechecks added (siblings had
+  them; these two were entry-only).
+- **Finalize:** `finalize_on_disk` also takes `power_firing` and
+  `final_flush_done` (both fields are `Arc<AtomicBool>` now) and refuses
+  to claim/rename when any of shutdown/power/final-flush is active — the
+  `.part` + meta stay for the next start. Executable downloads whose
+  Mark-of-the-Web still fails after retry now fail closed (shared
+  `atomic_fs::is_executable_extension`, same list as archives) instead
+  of publishing unmarked; other files keep the logged best-effort path.
+- **Relink:** a gate failure after the meta rewrite now rolls the meta
+  URL and the row back to the previous URL (outside the state lock), so
+  an `Err` return truly means "nothing changed".
+- **Deletion tracking:** cancel-remove cleanups, the relink orphan-meta
+  delete and the startup sweep run as counted jobs
+  (`deletion_jobs_in_flight`); quit waits boundedly (5 s) before the
+  pipe release so a late delete cannot hit a successor's re-added file.
+- **Quit order:** the update-download wait moved before the runtime
+  shutdown (its `block_on` runs on that runtime; waiting afterwards
+  could never succeed), next to the deletion wait.
+- **Restart intent:** the Restart click records `RESTART_INTENT`
+  synchronously on the UI thread; `apply_pending_on_exit` yields to it
+  instead of claiming first and silently downgrading the restart to an
+  on-exit apply. `restart_to_apply` retries its claim boundedly (30 s)
+  and clears the intent on failure.
+- **Corrupt digest record:** an existing-but-unreadable/unparseable
+  `pending_update.toml` now quarantines package + record and refuses
+  the apply (strict read on the apply path); a genuinely absent record
+  keeps the documented legacy fallback.
+- **Deferred entries:** `PendingPostProcessing` gained
+  `target_path` (`#[serde(default)]`, legacy entries match by id only),
+  so an id reused after reload cannot inherit another file's deferred
+  hash/extract. `forgive_interrupted_post_processing` now also zeroes
+  deferred resume counters (they persist verbatim otherwise).
+- **Setter gates:** `set_proxy`/`set_speed_limit`/`update_settings`/
+  `set_organize_by_file_type` refuse while shutting down (proxy/speed/
+  settings also while a power action fires).
+- **Batch scheduling:** `schedule_queue` defers while `publish_hold > 0`
+  (the batch caller schedules once at the end) — removes the per-item
+  O(n) queue scan of a 200-item intake.
+- **Remote-ZIP parents:** entry parent directories are created through
+  the same checked helper as local archives ("no symlink component
+  below the destination root"); `write_entry_from_stream` takes the
+  root (tests updated).
+- **Range hardening:** zero-size payloads are rejected before the
+  `compressed_size - 1` computation; `read_response_body` rejects a
+  chunk that would exceed the expected length before extending the
+  buffer (allocation never exceeds the expectation).
+- **Content-Range end:** ranged segment responses validate the range
+  end (not before the start, inside the announced total); short reads
+  remain accepted.
+- **Redaction:** `%20`/`%09`/`%3B`/`%3F`/`%23` join the fixpoint decode;
+  bare `Bearer`/`Basic` masking accepts tab/underscore separators.
+- **Corrupt-backup copy:** bounded by the same 16 MiB cap as reads.
+- **Throttle:** a poisoned bucket lock is recovered (`into_inner`)
+  instead of failing open to unlimited speed.
+- **Tray loop:** the message loop waits with a 250 ms
+  `MsgWaitForMultipleObjectsEx` timeout and polls `stop_requested`, so a
+  detached loop (ready timeout + failed stop timer) can always exit
+  instead of leaving a ghost icon.
+- **Shell picker:** the captured owner HWND is validated with
+  `checked_hwnd` (now `pub(crate)`); a stale owner degrades to an
+  ownerless dialog.
+- **SleepInhibitor:** `SetThreadExecutionState` result disambiguated
+  with `SetLastError` (a first successful call legitimately returns
+  the previous state 0); duplicated owner checks removed.
+- **Keyboard:** banner keyboard activation (duplicate dismiss, power
+  cancel, clipboard add/dismiss via `focus_button`) now restores focus
+  like the mouse path; ZIP handle pruning is prefix-based and runs
+  before the new preview opens (previously a no-op after replacement).
+- **Release wiring:** `LEANGET_LICENSES_STRICT=1` is set in the release
+  workflow, `release-local.ps1` and `go-live-check.ps1`;
+  `go-live-check.ps1` treats an unverifiable license freshness check as
+  FAIL; `release-local.ps1` compares an explicit `-Tag` against the
+  Cargo version too; the site qualifies the keyboard claim (row
+  context menus remain mouse-driven) and notes the private-repo 404
+  window.
+
+Still open: section 33 steps 2-5, tick-clone/frame-cost designs (measure
+first), context-menu keyboard operation and virtualized-list
+scroll-to-focused (GPUI design + compile), `.part` check-then-open
+TOCTOU (needs handle-verified open), archive mid-extraction swap (needs
+a Windows probe), total-path length caps for deep archive nesting,
+apply-path staging TOCTOU inside Velopack (needs a seam), shell
+verbatim paths beyond the manifest flag, tray/identity negative-test
+fixtures, PR CI quota decision.

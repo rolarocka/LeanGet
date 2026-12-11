@@ -58,6 +58,17 @@ const MAX_PACKAGE_BYTES: u64 = 128 * 1024 * 1024;
 /// [`apply_pending_on_exit`] does not start a second one.
 static APPLY_SCHEDULED: AtomicBool = AtomicBool::new(false);
 
+/// Set synchronously on the UI thread when the user clicks "Restart to
+/// update", before the apply thread spawns. The quit path yields to a
+/// pending intent instead of silently downgrading the restart to an
+/// on-exit apply. Cleared when the restart apply itself fails.
+static RESTART_INTENT: AtomicBool = AtomicBool::new(false);
+
+/// Records that a restart-apply was requested (UI thread, before spawn).
+pub fn note_restart_intent() {
+    RESTART_INTENT.store(true, Ordering::SeqCst);
+}
+
 /// Set while a package download runs on the detached update thread, so quit/apply
 /// paths never race a half-staged package (its digest record is written only on
 /// completion). The update UI thread is detached by design; this flag is the gate.
@@ -562,6 +573,24 @@ fn read_staged_package() -> Option<StagedPackage> {
     toml::from_str(&raw).ok()
 }
 
+/// Strict variant for the apply path: a record file that exists but cannot
+/// be read or parsed is corruption, not the legacy no-record case. Treating
+/// it as "no digest" would silently downgrade the pre-apply hash check for
+/// a package somebody may have swapped after download.
+fn read_staged_package_strict() -> Result<Option<StagedPackage>, String> {
+    let path = staged_package_path();
+    if !path.exists() {
+        return Ok(None);
+    }
+    let raw = crate::io::atomic_fs::read_capped(&path, 64 * 1024)
+        .ok_or_else(|| "staged-package digest record could not be read".to_string())?;
+    let raw = String::from_utf8(raw)
+        .map_err(|_| "staged-package digest record is not valid UTF-8".to_string())?;
+    toml::from_str(&raw)
+        .map(Some)
+        .map_err(|err| format!("staged-package digest record is corrupt: {err}"))
+}
+
 /// Picks the digest the staged package must match: the signed-feed digest recorded at download
 /// time, or a non-empty digest on the pending asset (test/legacy seam). `None` means no
 /// authenticated digest is available and must not fail the apply on its own: a required digest
@@ -642,7 +671,16 @@ fn verify_pending_package(pending: &VelopackAsset) -> Result<(), String> {
     )
     .map_err(|err| format!("could not locate the Velopack install: {err}"))?;
     let path = locator.get_packages_dir().join(&pending.FileName);
-    let record = read_staged_package();
+    let record = match read_staged_package_strict() {
+        Ok(record) => record,
+        Err(err) => {
+            // Existing-but-corrupt record: quarantine package + record so
+            // the next start does not loop, and refuse this apply.
+            let _ = std::fs::remove_file(&path);
+            let _ = std::fs::remove_file(staged_package_path());
+            return Err(err);
+        }
+    };
     let result = verify_staged_package_with_record(pending, &path, record.as_ref());
     if let Err(err) = &result
         && (err.contains("failed its integrity check") || err.contains("signed feed announced"))
@@ -690,9 +728,19 @@ fn apply_pending(
 pub fn restart_to_apply(manager: &UpdateManager) -> Result<(), String> {
     // Claim apply first, then the download gate, and only then fetch the
     // pending asset: no new download can rewrite the staged package (or its
-    // digest record) in the window between claiming and applying.
-    if APPLY_SCHEDULED.swap(true, Ordering::SeqCst) {
-        return Ok(());
+    // digest record) in the window between claiming and applying. The claim
+    // is retried boundedly: the quit path may hold it briefly (verify), and
+    // this thread must not silently no-op into an on-exit apply when the
+    // user explicitly asked for a restart.
+    let claim_deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        if !APPLY_SCHEDULED.swap(true, Ordering::SeqCst) {
+            break;
+        }
+        if std::time::Instant::now() >= claim_deadline {
+            return Ok(());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
     }
     let in_flight = match DownloadInFlight::enter() {
         Ok(guard) => guard,
@@ -711,6 +759,7 @@ pub fn restart_to_apply(manager: &UpdateManager) -> Result<(), String> {
     drop(in_flight);
     if result.is_err() {
         APPLY_SCHEDULED.store(false, Ordering::SeqCst);
+        RESTART_INTENT.store(false, Ordering::SeqCst);
     }
     result
 }
@@ -718,6 +767,11 @@ pub fn restart_to_apply(manager: &UpdateManager) -> Result<(), String> {
 /// Called last when LeanGet exits: a downloaded but not yet applied package is installed silently
 /// after the process ends, without restarting LeanGet. Offline and never fails the exit.
 pub fn apply_pending_on_exit() -> Option<String> {
+    // A user-requested restart owns the apply; do not claim first and
+    // silently downgrade it to a silent on-exit install.
+    if RESTART_INTENT.load(Ordering::SeqCst) {
+        return Some("restart-to-update scheduled; on-exit apply skipped".to_string());
+    }
     // Single swap claim at entry (mirrors restart_to_apply): a detached
     // restart task and this quit path can never both schedule an apply.
     if APPLY_SCHEDULED.swap(true, Ordering::SeqCst) {

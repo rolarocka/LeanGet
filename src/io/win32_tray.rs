@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WAIT_FAILED, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Shell::{
     NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE, NIM_MODIFY,
@@ -13,12 +13,13 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    DispatchMessageW, GetCursorPos, GetMessageW, GetWindowLongPtrW, GWLP_USERDATA, HICON, IsWindow,
-    IDI_APPLICATION, KillTimer, LoadIconW, MF_SEPARATOR, MF_STRING, MSG, PostMessageW,
-    PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, SetTimer,
+    DispatchMessageW, GetCursorPos, GetWindowLongPtrW, GWLP_USERDATA, HICON, IsWindow,
+    IDI_APPLICATION, KillTimer, LoadIconW, MF_SEPARATOR, MF_STRING, MSG,
+    MsgWaitForMultipleObjectsEx, PM_REMOVE, PeekMessageW, PostMessageW, PostQuitMessage,
+    QS_ALLINPUT, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, SetTimer,
     SetWindowLongPtrW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TrackPopupMenu,
-    WINDOW_STYLE, WM_APP, WM_CANCELMODE, WM_CLOSE, WM_DESTROY, WM_ENDSESSION, WM_LBUTTONUP, WM_NULL,
-    WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_EX_TOOLWINDOW,
+    WINDOW_STYLE, WM_APP, WM_CANCELMODE, WM_CLOSE, WM_DESTROY, WM_ENDSESSION, WM_LBUTTONUP,
+    WM_NULL, WM_QUIT, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_EX_TOOLWINDOW,
 };
 use windows::core::{PCWSTR, w};
 
@@ -416,12 +417,34 @@ fn run_tray_loop(shared: Arc<TrayShared>, ready_tx: std::sync::mpsc::SyncSender<
             // SAFETY: `hwnd` is this thread's live window; a null TIMERPROC posts WM_TIMER to it.
             if SetTimer(Some(hwnd), TIMER_STOP_CHECK, 250, None) == 0 {
                 crate::io::diag::note(
-                    "tray stop-check timer could not be set; stop relies on the pre-loop check",
+                    "tray stop-check timer could not be set; stop relies on the timed wait below",
                 );
             }
+            // Wait with a 250 ms timeout instead of blocking in GetMessageW:
+            // the stop recheck must work even if the stop-check timer above
+            // could not be set (a detached loop after a ready timeout would
+            // otherwise run forever with a ghost icon).
             let mut msg = MSG::default();
-            while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
-                DispatchMessageW(&msg);
+            'msgloop: loop {
+                if shared.stop_requested.load(Ordering::Acquire) {
+                    break 'msgloop;
+                }
+                // SAFETY: no handles are waited on; `msg` outlives the calls below.
+                let wait = unsafe { MsgWaitForMultipleObjectsEx(None, 250, QS_ALLINPUT, 0) };
+                if wait.0 == WAIT_FAILED.0 {
+                    break 'msgloop;
+                }
+                loop {
+                    // SAFETY: `msg` is a valid out-parameter; PM_REMOVE dequeues.
+                    if !unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
+                        break;
+                    }
+                    if msg.message == WM_QUIT {
+                        break 'msgloop;
+                    }
+                    // SAFETY: `msg` was filled by PeekMessageW on this thread.
+                    unsafe { DispatchMessageW(&msg) };
+                }
             }
         }
 

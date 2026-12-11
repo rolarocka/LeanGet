@@ -105,12 +105,13 @@ fn pending_post_processing(state: &EngineState) -> Vec<PendingPostProcessing> {
         .map(|item| PendingPostProcessing {
             id: item.id,
             resumes: state.post_resumes.get(&item.id).copied().unwrap_or(0),
+            target_path: item.target_path.clone(),
         });
     let deferred = state
         .deferred_post_processing
         .iter()
         .filter(|entry| state.items.iter().any(|item| item.id == entry.id))
-        .copied();
+        .cloned();
     running.chain(deferred).collect()
 }
 

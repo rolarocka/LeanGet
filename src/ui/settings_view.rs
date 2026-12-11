@@ -643,6 +643,10 @@ impl SettingsView {
         };
         // WHY: `restart_to_apply` spawns/waits on the updater process and must never block the
         // GPUI UI thread.
+        // Record the user's restart intent synchronously, before spawning:
+        // the quit path must yield to it instead of claiming the apply and
+        // silently downgrading the restart to an on-exit install.
+        app_update::note_restart_intent();
         self.update_ui = UpdateUi::Restarting;
         cx.notify();
         let shared = Arc::clone(&self.shared);

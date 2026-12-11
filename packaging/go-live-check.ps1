@@ -139,6 +139,7 @@ $freshLicenses = Join-Path $env:TEMP 'leanget-THIRD_PARTY_LICENSES.fresh.txt'
 try {
     $meta = cargo metadata --format-version 1 --locked --filter-platform x86_64-pc-windows-msvc 2>$null
     if ($LASTEXITCODE -eq 0 -and $meta) {
+        $env:LEANGET_LICENSES_STRICT = '1'
         $meta | node packaging\gen-third-party-licenses.js $freshLicenses 2>$null
         if ($LASTEXITCODE -eq 0 -and (Test-Path $freshLicenses)) {
             $currentHash = (Get-FileHash 'THIRD_PARTY_LICENSES.txt' -Algorithm SHA256).Hash
@@ -149,13 +150,13 @@ try {
                 Add-Result 'FAIL' 'THIRD_PARTY_LICENSES.txt is stale — regenerate: cargo metadata --format-version 1 --locked --filter-platform x86_64-pc-windows-msvc | node packaging\gen-third-party-licenses.js THIRD_PARTY_LICENSES.txt'
             }
         } else {
-            Add-Result 'WARN' 'license generator could not run (node missing?) — freshness unverified'
+            Add-Result 'FAIL' 'license generator could not run (node missing?) — freshness unverified (a gate that cannot run does not pass)'
         }
     } else {
-        Add-Result 'WARN' 'cargo metadata failed — license freshness unverified'
+        Add-Result 'FAIL' 'cargo metadata failed — license freshness unverified (a gate that cannot run does not pass)'
     }
 } catch {
-    Add-Result 'WARN' "license freshness check could not run ($($_.Exception.Message))"
+    Add-Result 'FAIL' "license freshness check could not run ($($_.Exception.Message))"
 }
 Remove-Item $freshLicenses -ErrorAction SilentlyContinue
 

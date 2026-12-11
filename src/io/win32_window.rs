@@ -232,7 +232,7 @@ pub fn clamp_rect_to_monitor_at_point(rect: PhysicalRect, point: PhysicalPoint) 
 /// so it stays cleanly above other apps without cluttering Alt+Tab.
 /// Validates a caller-supplied raw HWND: nonzero and still a real window.
 /// A recycled handle value must never receive style/capture/flash calls.
-fn checked_hwnd(hwnd_raw: isize) -> Option<HWND> {
+pub(crate) fn checked_hwnd(hwnd_raw: isize) -> Option<HWND> {
     if hwnd_raw == 0 {
         return None;
     }
@@ -723,28 +723,25 @@ impl SleepInhibitor {
         {
             return;
         }
-        if self
-            .owner
-            .is_some_and(|owner| owner != std::thread::current().id())
-        {
-            return;
-        }
         let flags = if should_inhibit {
             ES_CONTINUOUS | ES_SYSTEM_REQUIRED
         } else {
             ES_CONTINUOUS
         };
         // SAFETY: `SetThreadExecutionState` updates only the calling thread's power-request flags.
+        // WHY: clear the last error first — the return value is the *previous*
+        // state, so a first-ever successful call legitimately returns 0;
+        // only `0` *with* a set last error is a failure.
+        unsafe { SetLastError(ERROR_SUCCESS) };
         let previous = unsafe { SetThreadExecutionState(flags) };
-        // WHY: A zero return means the call failed; keep `active` unchanged so `is_active` stays
-        // truthful and the next `set_active` call retries instead of early-returning.
-        if previous.0 != 0 {
+        let failed = previous.0 == 0 && unsafe { GetLastError() } != ERROR_SUCCESS;
+        // WHY: on failure keep `active` unchanged so `is_active` stays
+        // truthful and the next `set_active` call retries instead of
+        // early-returning.
+        if !failed {
             self.active = should_inhibit;
             if should_inhibit && self.owner.is_none() {
                 self.owner = Some(std::thread::current().id());
-            }
-            if !should_inhibit {
-                self.owner = None;
             }
             if !should_inhibit {
                 self.owner = None;

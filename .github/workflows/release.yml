@@ -123,6 +123,7 @@ jobs:
         shell: pwsh
         run: |
           $fresh = Join-Path $env:RUNNER_TEMP 'THIRD_PARTY_LICENSES.fresh.txt'
+          $env:LEANGET_LICENSES_STRICT = '1'
           cargo metadata --format-version 1 --locked --filter-platform x86_64-pc-windows-msvc | node packaging\gen-third-party-licenses.js $fresh
           if ($LASTEXITCODE -ne 0) { throw "license generator failed" }
           $current = (Get-FileHash 'THIRD_PARTY_LICENSES.txt' -Algorithm SHA256).Hash

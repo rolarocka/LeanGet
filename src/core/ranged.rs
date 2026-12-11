@@ -691,6 +691,26 @@ impl DownloadEngine {
                                     )));
                                 }
                             };
+                            // End sanity: must not precede the start, and must
+                            // stay inside the announced total. (An end short of
+                            // the requested segment end is a normal short read.)
+                            let range_end = content_range
+                                .split_once('/')
+                                .and_then(|(range, _)| range.rsplit_once('-'))
+                                .and_then(|(_, end)| end.trim().parse::<u64>().ok());
+                            match range_end {
+                                Some(end) if end < start => {
+                                    return Err(AttemptFailure::Fatal(SegmentErr::Failed(format!(
+                                        "server returned a Content-Range ending at {end} before its start {start}"
+                                    ))));
+                                }
+                                Some(end) if actual_total.is_some_and(|total| end >= total) => {
+                                    return Err(AttemptFailure::Fatal(SegmentErr::Failed(format!(
+                                        "server returned a Content-Range ending at {end} outside the total {actual_total:?}"
+                                    ))));
+                                }
+                                _ => {}
+                            }
                             if let (Some(expected), Some(actual)) = (expected_total, actual_total)
                                 && actual != expected
                             {

@@ -565,9 +565,18 @@ impl DownloadEngine {
         let state = Arc::clone(&self.state);
         let owned = item.clone();
         let shutdown_flag = Arc::clone(&self.shutting_down);
+        let power_flag = Arc::clone(&self.power_firing);
+        let flush_flag = Arc::clone(&self.final_flush_done);
         let (finalized, outcome) =
             tokio::task::spawn_blocking(move || {
-                finalize_on_disk(&state, owned, write_motw, &shutdown_flag)
+                finalize_on_disk(
+                    &state,
+                    owned,
+                    write_motw,
+                    &shutdown_flag,
+                    &power_flag,
+                    &flush_flag,
+                )
             })
                 .await
                 .map_err(|err| TaskAbort::Failed(err.to_string()))?;
@@ -864,8 +873,18 @@ fn finalize_on_disk(
     item: DownloadItem,
     write_motw: bool,
     shutting_down: &AtomicBool,
+    power_firing: &AtomicBool,
+    final_flush_done: &AtomicBool,
 ) -> (DownloadItem, Result<(), TaskAbort>) {
-    if shutting_down.load(Ordering::SeqCst) {
+    // Quit, a firing power action, or the completed final flush all mean
+    // "do not publish now": the .part + meta stay on disk and the next
+    // start re-finalizes from the persisted Finalizing state.
+    let aborted = || {
+        shutting_down.load(Ordering::SeqCst)
+            || power_firing.load(Ordering::SeqCst)
+            || final_flush_done.load(Ordering::SeqCst)
+    };
+    if aborted() {
         return (
             item,
             Err(TaskAbort::Failed("shutting down".to_string())),
@@ -903,6 +922,20 @@ fn finalize_on_disk(
             )
         };
         if let Err(err) = mark().or_else(|_| mark()) {
+            // Executables fail closed (same rule as archive extraction): an
+            // unmarked .exe must not reach the user's disk. The .part and
+            // its meta stay for a later retry; only the claim is released.
+            if atomic_fs::is_executable_extension(&item.target_path) {
+                let marker = DownloadEngine::claim_marker_for(&item.target_path);
+                let _ = fs::remove_file(&item.target_path);
+                let _ = fs::remove_file(&marker);
+                return (
+                    item,
+                    Err(TaskAbort::Failed(format!(
+                        "Mark-of-the-Web could not be applied: {err}"
+                    ))),
+                );
+            }
             crate::io::diag::note(&format!(
                 "Mark-of-the-Web failed for {} after retry: {err}",
                 item.filename
@@ -910,7 +943,7 @@ fn finalize_on_disk(
         }
     }
     let marker = DownloadEngine::claim_marker_for(&item.target_path);
-    if shutting_down.load(Ordering::SeqCst) {
+    if aborted() {
         let _ = fs::remove_file(&item.target_path);
         let _ = fs::remove_file(&marker);
         return (

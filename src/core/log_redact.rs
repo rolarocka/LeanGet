@@ -14,7 +14,14 @@ pub fn redact_log_text(input: &str) -> String {
             .replace("%3D", "=")
             .replace("%3d", "=")
             .replace("%2E", ".")
-            .replace("%2e", ".");
+            .replace("%2e", ".")
+            .replace("%20", " ")
+            .replace("%09", "\t")
+            .replace("%3B", ";")
+            .replace("%3b", ";")
+            .replace("%3F", "?")
+            .replace("%3f", "?")
+            .replace("%23", "#");
         if next == decoded {
             break;
         }
@@ -313,17 +320,26 @@ fn mask_header_literals(text: &str) -> String {
         }
     }
     // Bare Bearer/Basic credentials: mask the token after the scheme word
-    // (skipping any run of spaces between scheme and token).
-    for scheme in ["bearer ", "basic "] {
+    // (skipping any run of spaces/tabs between scheme and token). A tab —
+    // or an underscore a control-strip pass may have produced from one —
+    // counts as the separator.
+    for scheme in ["bearer", "basic"] {
         let mut search_from = 0;
         loop {
             let lower = out.to_ascii_lowercase();
             let Some(rel) = lower[search_from..].find(scheme) else {
                 break;
             };
-            let mut value_start = search_from + rel + scheme.len();
+            let after = search_from + rel + scheme.len();
+            if after >= out.len()
+                || !matches!(out.as_bytes()[after], b' ' | b'\t' | b'_')
+            {
+                search_from = after;
+                continue;
+            }
+            let mut value_start = after;
             while value_start < out.len()
-                && matches!(out.as_bytes()[value_start], b' ' | b'\t')
+                && matches!(out.as_bytes()[value_start], b' ' | b'\t' | b'_')
             {
                 value_start += 1;
             }
