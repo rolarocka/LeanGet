@@ -303,6 +303,8 @@ fn verify_pipe_server(pipe: &std::fs::File) -> Result<(), String> {
         };
         use windows::core::PWSTR;
         let mut buffer = vec![0u16; 1024];
+        // SAFETY: the buffer outlives the call; `len` is in/out (capacity in,
+        // written chars out) and is re-initialized on every retry iteration.
         let full = loop {
             let mut len = buffer.len() as u32;
             match QueryFullProcessImageNameW(

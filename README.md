@@ -37,7 +37,7 @@ The app and its browser bridge are written in **Rust** (2024 edition) on top of 
 - **Parallel segments with work-stealing.** A file is cut into 1 to 8 HTTP `Range` segments (4 by default). When a segment finishes early, its worker splits the largest remaining one and takes the back half, so all connections stay busy until the tail is too small to be worth splitting.
 - **Small, fixed engine.** The download engine runs on a dedicated two-thread Tokio runtime. Disk writes are buffered in 256 KiB chunks and run on Tokio's blocking pool, so a slow disk never stalls the network loop or the UI.
 - **No garbage collector, no web runtime.** Rust's ownership model means no GC pauses and no hidden runtime. The UI reads immutable engine snapshots 20 times per second; the download list is shared by reference (`Arc`), so a refresh copies no rows, and only the rows you can see are rendered.
-- **GPU-rendered, then gone.** The window is drawn by the GPU through DirectX. Close it to the tray and LeanGet destroys every window and its GPU device, so a running download costs roughly zero video memory.
+- **GPU-rendered, then gone.** The window is drawn by the GPU through DirectX. Close it to the tray and LeanGet destroys every window, so a running download keeps no window surfaces alive and costs roughly zero video memory.
 - **Global speed limiter.** A shared token bucket throttles all downloads together, live, without restarting a single transfer.
 - **Static build.** Both executables link the C runtime statically and load system DLLs from `System32` only: copy them anywhere and they start.
 
@@ -81,7 +81,7 @@ An always-on-top floating bar that snaps to screen edges, shrinks to a tiny pill
 - **Filename sanity**: RFC 5987 / `Content-Disposition` parsing, reserved-name and traversal protection, automatic de-duplication.
 
 ### Made for Windows 11
-- **Three window modes**: Full window, floating Mini View, and a tray mode that destroys its GPUI windows and DX device while the engine keeps running headless (no window or GPU surface retained).
+- **Three window modes**: Full window, floating Mini View, and a tray mode that destroys its GPUI windows while the engine keeps running headless (no window surface retained).
 - **Native touches**: taskbar progress and flash, a sleep inhibitor while downloading, Explorer reveal, and an automatic Do-Not-Disturb guard that stays quiet during fullscreen games and presentations.
 - **After-completion hooks**: open the folder, sleep, or shut down, with a 15 second cancelable countdown.
 - **Clipboard sniffer, duplicate guard, retry failed, re-auth for expired browser sessions**, and a right-click menu on every row.
