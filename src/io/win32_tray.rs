@@ -15,7 +15,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
     DispatchMessageW, GetCursorPos, GetWindowLongPtrW, GWLP_USERDATA, HICON, IsWindow,
     IDI_APPLICATION, KillTimer, LoadIconW, MF_SEPARATOR, MF_STRING, MSG,
-    MsgWaitForMultipleObjectsEx, PM_REMOVE, PeekMessageW, PostMessageW, PostQuitMessage,
+    MWMO_NONE, MsgWaitForMultipleObjectsEx, PM_REMOVE, PeekMessageW, PostMessageW,
+    PostQuitMessage,
     QS_ALLINPUT, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, SetTimer,
     SetWindowLongPtrW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TrackPopupMenu,
     WINDOW_STYLE, WM_APP, WM_CANCELMODE, WM_CLOSE, WM_DESTROY, WM_ENDSESSION, WM_LBUTTONUP,
@@ -198,7 +199,7 @@ impl TrayController {
         if let Some(hwnd) = self.live_hwnd() {
             // SAFETY: `hwnd` is the tray thread's live hidden tray window (just verified).
             unsafe {
-                if !PostMessageW(Some(hwnd), WM_TRAY_UPDATE, WPARAM(0), LPARAM(0)).as_bool() {
+                if PostMessageW(Some(hwnd), WM_TRAY_UPDATE, WPARAM(0), LPARAM(0)).is_err() {
                     crate::io::diag::note("tray update post failed; next tick retries");
                 }
             }
@@ -212,7 +213,7 @@ impl TrayController {
         if let Some(hwnd) = self.live_hwnd() {
             // SAFETY: `hwnd` is the tray thread's live hidden tray window (just verified).
             unsafe {
-                if !PostMessageW(Some(hwnd), WM_TRAY_BALLOON, WPARAM(0), LPARAM(0)).as_bool() {
+                if PostMessageW(Some(hwnd), WM_TRAY_BALLOON, WPARAM(0), LPARAM(0)).is_err() {
                     crate::io::diag::note("tray balloon post failed; notification dropped");
                 }
             }
@@ -438,21 +439,21 @@ fn run_tray_loop(shared: Arc<TrayShared>, ready_tx: std::sync::mpsc::SyncSender<
                 if shared.stop_requested.load(Ordering::Acquire) {
                     break 'msgloop;
                 }
-                // SAFETY: no handles are waited on; `msg` outlives the calls below.
-                let wait = unsafe { MsgWaitForMultipleObjectsEx(None, 250, QS_ALLINPUT, 0) };
+                // No handles are waited on; `msg` outlives the calls below.
+                let wait = MsgWaitForMultipleObjectsEx(None, 250, QS_ALLINPUT, MWMO_NONE);
                 if wait.0 == WAIT_FAILED.0 {
                     break 'msgloop;
                 }
                 loop {
-                    // SAFETY: `msg` is a valid out-parameter; PM_REMOVE dequeues.
-                    if !unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
+                    // `msg` is a valid out-parameter; PM_REMOVE dequeues.
+                    if !PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
                         break;
                     }
                     if msg.message == WM_QUIT {
                         break 'msgloop;
                     }
-                    // SAFETY: `msg` was filled by PeekMessageW on this thread.
-                    unsafe { DispatchMessageW(&msg) };
+                    // `msg` was filled by PeekMessageW on this thread.
+                    DispatchMessageW(&msg);
                 }
             }
         }
@@ -477,7 +478,7 @@ fn run_tray_loop(shared: Arc<TrayShared>, ready_tx: std::sync::mpsc::SyncSender<
         // WM_DESTROY already ran — a second DestroyWindow on a recycled HWND
         // value could hit a stranger's window.
         if !shared.destroyed.load(Ordering::Acquire)
-            && !DestroyWindow(hwnd).as_bool()
+            && DestroyWindow(hwnd).is_err()
         {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
         }

@@ -571,9 +571,7 @@ pub fn flash_taskbar_icon(hwnd_raw: isize) {
 }
 
 pub fn get_window_rect(hwnd_raw: isize) -> Option<PhysicalRect> {
-    let Some(hwnd) = checked_hwnd(hwnd_raw) else {
-        return None;
-    };
+    let hwnd = checked_hwnd(hwnd_raw)?;
     let mut rect = RECT::default();
     // SAFETY: `hwnd` is checked non-null and `rect` is a valid stack `RECT`.
     let ok = unsafe { GetWindowRect(hwnd, &mut rect).is_ok() };

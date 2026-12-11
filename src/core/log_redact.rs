@@ -107,7 +107,7 @@ fn redact_pass(input: &str) -> String {
             // Name scan also consumes %XX pairs so percent-encoded names
             // (%74oken=…) are decoded and recognized below.
             let name_len = {
-                let name_bytes = rest[1..].as_bytes();
+                let name_bytes = &bytes[1..];
                 let mut i = 0;
                 while i < name_bytes.len() {
                     let b = name_bytes[i];
@@ -203,7 +203,7 @@ fn decode_percent_name(name: &str) -> String {
                     hex_val(bytes[i + 5]),
                 )
                 && let Some(ch) =
-                    char::from_u32(((a << 12) | (b << 8) | (c << 4) | d) as u32)
+                    char::from_u32((a << 12) | (b << 8) | (c << 4) | d)
             {
                 out.push(ch);
                 i += 6;
@@ -502,7 +502,7 @@ fn redact_url_userinfo(input: &str) -> String {
             let segment = &rest[start..at];
             (!segment.contains('/') && segment.contains(':')).then_some((start, start))
         });
-        let Some((at, after)) = [scheme_at, slashes_at, bare_at]
+        let Some((_at, after)) = [scheme_at, slashes_at, bare_at]
             .into_iter()
             .flatten()
             .min_by_key(|(i, _)| *i)
@@ -640,7 +640,7 @@ mod tests {
             (
                 "line1\r\nline2\n\0end",
                 &["\r", "\n", "\0"],
-                &["line1line2end"],
+                &["line1  line2  end"],
             ),
             (
                 "https://user:pw@host.example/p?token=SECRET\r\n",

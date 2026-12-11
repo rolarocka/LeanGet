@@ -158,8 +158,8 @@ fn sweep_stale_tmp_files(path: &Path, file_name: &str) {
 pub fn read_capped(path: &Path, cap: usize) -> Option<Vec<u8>> {
     let mut file = File::open(path).ok()?;
     let mut buf = Vec::new();
-    file.by_ref()
-        .take(cap as u64).saturating_add(1))
+    (&mut file)
+        .take((cap as u64).saturating_add(1))
         .read_to_end(&mut buf)
         .ok()?;
     if buf.len() > cap {

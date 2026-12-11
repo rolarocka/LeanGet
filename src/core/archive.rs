@@ -47,7 +47,7 @@ fn create_extracted_file(path: &Path, zone: Option<&ZoneMark>) -> Result<File, S
             }
         })?;
     if let Some(zone) = zone
-        && let Err(err) = zone.apply(path)
+        && let Err(_err) = zone.apply(path)
     {
         // One retry: a transient AV/indexer lock on the fresh file is the
         // usual cause. Executable-looking entries fail closed instead of
@@ -841,7 +841,9 @@ mod tests {
         for rel in ["setup.exe", r"doc\readme.txt"] {
             let stream = zone_stream(&dir.join("tools").join(rel)).expect("zone stream written");
             assert!(stream.contains("ZoneId=3"), "{rel}: {stream}");
-            assert!(stream.contains("HostUrl=https://example.com/tools.zip"), "{rel}: {stream}");
+            // HostUrl is origin-only: URL paths can carry per-download tokens that
+            // must not be persisted into the Mark-of-the-Web stream.
+            assert!(stream.contains("HostUrl=https://example.com\r\n"), "{rel}: {stream}");
         }
 
         // Control: without a zone (MOTW disabled in settings) nothing is written.

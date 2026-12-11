@@ -1156,7 +1156,7 @@ fn write_entry_from_stream(
         // Mark before the rename, so a crash cannot publish an unmarked file. A failure is
         // logged (LG-022), not fatal: non-NTFS targets cannot carry ADS.
         if let Some(zone) = zone
-            && let Err(err) = zone.apply(&tmp)
+            && let Err(_err) = zone.apply(&tmp)
         {
             std::thread::sleep(std::time::Duration::from_millis(100));
             if let Err(err) = zone.apply(&tmp) {
@@ -1302,8 +1302,9 @@ pub async fn extract_entry(
     let (tx, rx) = mpsc::channel(4);
     let owned_entry = entry.clone();
     let owned_zone = zone.cloned();
+    let owned_dest_root = dest_root.to_path_buf();
     let blocking = tokio::task::spawn_blocking(move || {
-        write_entry_from_stream(&owned_entry, dest_root, target, owned_zone.as_ref(), rx)
+        write_entry_from_stream(&owned_entry, &owned_dest_root, target, owned_zone.as_ref(), rx)
     });
 
     if entry.compressed_size == 0 {

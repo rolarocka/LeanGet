@@ -738,7 +738,7 @@ fn backup_corrupt_file(path: &Path) {
             if fs::metadata(path).map(|m| m.len()).unwrap_or(0) > MAX_CONFIG_BYTES as u64 {
                 return Err(std::io::Error::other("source exceeds the backup size cap"));
             }
-            let mut src = fs::File::open(path)?;
+            let src = fs::File::open(path)?;
             let mut dst = fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)

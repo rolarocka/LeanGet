@@ -19,6 +19,8 @@ use crate::io::win32_window::{ComStaGuard, checked_hwnd};
 pub enum ShellError {
     #[error("Win32 shell error: {0}")]
     Win32(#[from] windows::core::Error),
+    #[error("folder picker returned an invalid UTF-16 path: {0}")]
+    InvalidUtf16(#[from] std::string::FromUtf16Error),
     #[error("failed to open target folder: {0}")]
     OpenFolder(String),
 }
@@ -238,7 +240,6 @@ pub fn recycle_file(target: &Path) -> Result<(), ShellError> {
     let _com = ComStaGuard::init()?;
     let wide = encode_double_nul_utf16(target);
     let mut op = SHFILEOPSTRUCTW {
-        cbSize: std::mem::size_of::<SHFILEOPSTRUCTW>() as u32,
         wFunc: FO_DELETE,
         pFrom: PCWSTR(wide.as_ptr()),
         fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT).0 as u16,

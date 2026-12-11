@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
@@ -1025,7 +1025,7 @@ fn finalize_on_disk(
         );
     }
     if let Err(err) =
-        atomic_fs::rename_with_retry_unless(&item.part_path, &item.target_path, &aborted)
+        atomic_fs::rename_with_retry_unless(&item.part_path, &item.target_path, aborted)
     {
         // The placeholder is the empty file claiming just created.
         let _ = fs::remove_file(&item.target_path);
@@ -2034,6 +2034,10 @@ mod tests {
             "{:?}",
             saved.items[0].status
         );
+
+        // Phase 1 flushed through the shutdown path, which latches
+        // `final_flush_done`; phase 2 reuses this engine, so unlatch it.
+        engine.final_flush_done.store(false, Ordering::SeqCst);
 
         // Phase 2: a finished file in post-processing must finish instead of being aborted.
         slow_server.abort();

@@ -127,12 +127,8 @@ fn published_pipe_name() -> Option<String> {
     let path = base.join("LeanGet").join("ipc-pipe");
     use std::io::Read as _;
     let mut buf = Vec::new();
-    std::fs::File::open(&path)
-        .ok()?
-        .by_ref()
-        .take(4097)
-        .read_to_end(&mut buf)
-        .ok()?;
+    let mut file = std::fs::File::open(&path).ok()?;
+    (&mut file).take(4097).read_to_end(&mut buf).ok()?;
     if buf.len() > 4096 {
         return None;
     }

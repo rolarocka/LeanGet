@@ -758,7 +758,7 @@ impl Render for MiniView {
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(theme.text_primary)
                                     .line_clamp(1).text_ellipsis()
-                                    .tooltip(text_tooltip(theme, title.clone()))
+                                    .id("mini-pill-title").tooltip(text_tooltip(theme, title.clone()))
                                     .child(title),
                             )
                             .child(
@@ -766,7 +766,7 @@ impl Render for MiniView {
                                     .text_size(px(13.0))
                                     .text_color(theme.text_muted)
                                     .line_clamp(1).text_ellipsis()
-                                    .tooltip(text_tooltip(theme, subtitle.clone()))
+                                    .id("mini-pill-subtitle").tooltip(text_tooltip(theme, subtitle.clone()))
                                     .child(subtitle)),
                             ),
                     )
@@ -1149,7 +1149,7 @@ fn render_mini_detail_row(
                         .text_size(px(13.0))
                         .text_color(theme.text_primary)
                         .line_clamp(1).text_ellipsis()
-                        .tooltip(text_tooltip(theme, item.filename.clone()))
+                        .id(SharedString::from(format!("mini-filename-{}", item.id.0))).tooltip(text_tooltip(theme, item.filename.clone()))
                         .child(item.filename.clone()),
                 )
                 .child(
@@ -1164,7 +1164,7 @@ fn render_mini_detail_row(
                 .text_size(px(13.0))
                 .text_color(theme.text_muted)
                 .line_clamp(1).text_ellipsis()
-                .tooltip(text_tooltip(theme, status_text.clone()))
+                .id(SharedString::from(format!("mini-status-{}", item.id.0))).tooltip(text_tooltip(theme, status_text.clone()))
                 .child(status_text)),
         )
         .child(bar)

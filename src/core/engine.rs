@@ -506,8 +506,7 @@ impl DownloadEngine {
         let mut given_up_entries: Vec<PendingPostProcessing> = Vec::new();
         let mut ready = Vec::with_capacity(candidates.len());
         let mut kept = Vec::new();
-        let mut candidates = candidates.into_iter();
-        while let Some((entry, target_path)) = candidates.next() {
+        for (entry, target_path) in candidates {
             // Per-entry stop: entries never left the state (see clone
             // above), so returning here leaves every unstarted entry
             // persisted for the next start — no hand-back needed.
@@ -542,8 +541,7 @@ impl DownloadEngine {
         if !ready.is_empty()
             && let Ok(mut guard) = self.state.lock()
         {
-            let mut ready_iter = ready.into_iter();
-            while let Some((entry, probed_path)) = ready_iter.next() {
+            for (entry, probed_path) in ready {
                 if self.shutting_down.load(Ordering::SeqCst)
                     || self.power_firing.load(Ordering::SeqCst)
                 {
@@ -584,13 +582,14 @@ impl DownloadEngine {
                 kept.iter().map(|e| e.id).collect();
             if let Ok(mut guard) = self.state.lock() {
                 let before = guard.deferred_post_processing.len();
+                let live_ids: std::collections::HashSet<DownloadId> =
+                    guard.items.iter().map(|item| item.id).collect();
                 guard.deferred_post_processing.retain(|entry| {
                     if started_ids.contains(&entry.id) || given_up_ids.contains(&entry.id) {
                         return false;
                     }
                     // Kept entry whose row was removed mid-probe: discard.
-                    if kept_ids.contains(&entry.id)
-                        && !guard.items.iter().any(|item| item.id == entry.id)
+                    if kept_ids.contains(&entry.id) && !live_ids.contains(&entry.id)
                     {
                         return false;
                     }
@@ -1207,11 +1206,11 @@ impl DownloadEngine {
         // it per item; the under-lock recheck against the real items stays
         // authoritative either way.
         let mut owned_reserved: HashSet<String> = HashSet::new();
-        let mut reserved: &mut HashSet<String> = match reserved_in {
+        let mut reserved_built = reserved_in.is_some();
+        let reserved: &mut HashSet<String> = match reserved_in {
             Some(r) => r,
             None => &mut owned_reserved,
         };
-        let mut reserved_built = reserved_in.is_some();
         let (mut guard, target_path) = loop {
             let dir = {
                 let guard = self.state.lock().map_err(|_| poisoned())?;
@@ -2295,7 +2294,7 @@ impl DownloadEngine {
             return;
         }
         let counter = Arc::clone(&self.deletion_jobs_in_flight);
-        let _ = self.runtime.spawn_blocking(move || {
+        self.runtime.spawn_blocking(move || {
             struct Decrement(Arc<AtomicUsize>);
             impl Drop for Decrement {
                 fn drop(&mut self) {
@@ -2382,7 +2381,7 @@ impl DownloadEngine {
             return;
         }
         let counter = Arc::clone(&self.deletion_jobs_in_flight);
-        let _ = self.runtime.spawn_blocking(move || {
+        self.runtime.spawn_blocking(move || {
             struct Decrement(Arc<AtomicUsize>);
             impl Drop for Decrement {
                 fn drop(&mut self) {

@@ -226,6 +226,7 @@ fn toggle_action(is_running: bool, is_queued: bool) -> ToggleAction {
 
 /// Adds every URL via `add`, returning the URLs that failed together with their error text so the
 /// caller can keep only those in the input box (resubmitting must not re-add the successes).
+#[cfg(test)]
 fn add_each(
     urls: Vec<String>,
     mut add: impl FnMut(&str) -> Result<(), String>,
@@ -1695,7 +1696,7 @@ impl MainView {
                             .font_weight(gpui::FontWeight::MEDIUM)
                             .text_color(theme.text_primary)
                             .line_clamp(1).text_ellipsis()
-                            .tooltip(text_tooltip(theme, item.filename.clone()))
+                            .id(SharedString::from(format!("row-filename-{}", id.0))).tooltip(text_tooltip(theme, item.filename.clone()))
                             .child(item.filename.clone()),
                     )
                     .child(
@@ -2013,7 +2014,7 @@ impl MainView {
                         theme.text_muted
                     })
                     .line_clamp(1).text_ellipsis()
-                    .tooltip(text_tooltip(theme, status_text.clone()))
+                    .id(SharedString::from(format!("row-status-{}", id.0))).tooltip(text_tooltip(theme, status_text.clone()))
                     .child(status_text),
             ))
     }
@@ -2116,10 +2117,11 @@ impl Render for MainView {
         } else {
             Vec::new()
         };
-        if self.show_speed_menu && !self.speed_menu_was_open {
-            if let Some(first) = pill_handles.first() {
-                window.focus(first);
-            }
+        if self.show_speed_menu
+            && !self.speed_menu_was_open
+            && let Some(first) = pill_handles.first()
+        {
+            window.focus(first);
         }
         self.speed_menu_was_open = self.show_speed_menu;
 
@@ -2510,7 +2512,7 @@ impl Render for MainView {
                                         .min_w_0()
                                         .line_clamp(1).text_ellipsis()
                                         .text_color(theme.warning)
-                                        .tooltip(text_tooltip(theme, existing.filename.clone()))
+                                        .id("dup-filename").tooltip(text_tooltip(theme, existing.filename.clone()))
                                         .child(format!("Already downloaded: {}", existing.filename)),
                                 )
                                 .child(
@@ -3267,17 +3269,27 @@ impl Render for MainView {
                         let Some(state) = this.zip_preview.current() else {
                             return Vec::new();
                         };
-                        range
+                        let mut zip_row_elements = Vec::new();
+                        // Clone the visible range up front: `state` borrows `this`,
+                        // and `control_handle` below needs `&mut this`.
+                        let range_entries: Vec<(
+                            usize,
+                            crate::core::remote_zip::RemoteZipEntry,
+                            bool,
+                        )> = range
                             .filter_map(|index| {
                                 let entry = state.entries.get(index)?;
-                                let checked = state.selected.contains(&index);
-                                let selectable = entry.is_selectable();
-                                let name = entry.name.clone();
-                                let size = format_bytes(entry.uncompressed_size);
+                                Some((index, entry.clone(), state.selected.contains(&index)))
+                            })
+                            .collect();
+                        for (index, entry, checked) in range_entries {
+                            let selectable = entry.is_selectable();
+                            let name = entry.name.clone();
+                            let size = format_bytes(entry.uncompressed_size);
                                 let handle = this.control_handle(format!("zip-entry-{index}"), cx);
                                 let focused = handle.is_focused(window);
-                                Some(
-                                    div()
+                            zip_row_elements.push(
+                                div()
                                         .id(("zip-row", index))
                                         .h(px(28.0))
                                         .flex()
@@ -3326,7 +3338,7 @@ impl Render for MainView {
                                                 .text_size(px(12.0))
                                                 .line_clamp(1)
                                                 .text_ellipsis()
-                                                .tooltip(text_tooltip(theme, name.clone()))
+                                                .id(("zip-entry-name", index)).tooltip(text_tooltip(theme, name.clone()))
                                                 .child(name),
                                         )
                                         .child(
@@ -3337,9 +3349,9 @@ impl Render for MainView {
                                                 .child(size),
                                         )
                                         .into_any_element(),
-                                )
-                            })
-                            .collect::<Vec<_>>()
+                            );
+                        }
+                        zip_row_elements
                     }),
                 )
                 .flex_1()
@@ -3392,7 +3404,7 @@ impl Render for MainView {
                                                         .text_size(px(14.0))
                                                         .line_clamp(1)
                                                         .text_ellipsis()
-                                                        .tooltip(text_tooltip(
+                                                        .id("zip-name").tooltip(text_tooltip(
                                                             theme,
                                                             display_name.clone(),
                                                         ))
@@ -3483,7 +3495,7 @@ impl Render for MainView {
                                                     })
                                                     .line_clamp(1)
                                                     .text_ellipsis()
-                                                    .tooltip(text_tooltip(theme, line.clone()))
+                                                    .id("zip-status-line").tooltip(text_tooltip(theme, line.clone()))
                                                     .child(line),
                                             )
                                         })

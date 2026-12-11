@@ -2682,3 +2682,32 @@ mid-extraction swap (needs a Windows probe), total-path length caps,
 Velopack verify→apply seam, NoIpc second-writer residual, shell
 verbatim paths beyond the manifest flag, tray/identity negative-test
 fixtures, PR CI quota decision.
+
+## 53. PC compile gate - 2026-12-11 (first PC session after the phone waves)
+
+`cargo clippy --locked --all-targets -- -D warnings`, `cargo test --locked`
+(424 passed), the 5 Node extension tests, the whitespace scan, the release
+build and both portable smokes (full window + tray lifecycle, exit 0 with
+`full view open` / `tray mode: waiting for a mode change` in the log) all
+pass on current `main` plus this gate's fixes. Break classes found in the
+blind phone waves, now fixed:
+
+- **Manifest (P0):** round 3 put `longPathAware` in the SMI/2005 namespace;
+  the loader rejects it ("not registered", SideBySide event, os error
+  14001) and no fresh exe starts. Correct schema is SMI/2016.
+- Compile fallout: `read_capped` paren (round 5), `by_ref` ambiguity in
+  `atomic_fs`/`leanget_host`, fluent `.tooltip()` on plain `Div` (GPUI
+  0.2.2 has it only on `Stateful`; the sites got `.id(...)` first), missing
+  `AtomicUsize`/`text_tooltip` imports, `Result::as_bool`, a `cbSize` field
+  that does not exist in windows 0.57, `MWMO_NONE`, Arc moves, borrow fixes
+  in `engine.rs`/`main_view.rs`, dead `read_staged_package`, plus the
+  clippy lint sweep.
+- Three tests updated to the waves' documented new contracts (assertions
+  kept, expectations moved): MOTW `HostUrl` is origin-only (round 18),
+  control chars become spaces not dropped (round 15), and the quit-flush
+  test now unlatches `final_flush_done` between its phases (round 9 latch;
+  `flush_state` is shutdown-only in production).
+
+Still open (section 33 steps 2-5): Sandbox update E2E (AR-001), tray/Mini
+visuals, M2 Zero-VRAM measurement, DPI walk, IPC identity negatives and
+the design-deferred code work.

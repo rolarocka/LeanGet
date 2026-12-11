@@ -579,7 +579,7 @@ fn process_image_path(process: HANDLE) -> Result<String, IpcError> {
             Ok(()) => {
                 return buffer
                     .get(..len as usize)
-                    .map(|slice| String::from_utf16_lossy(slice))
+                    .map(String::from_utf16_lossy)
                     .ok_or_else(|| {
                         windows::core::Error::from_win32().into()
                     });
@@ -1090,7 +1090,7 @@ fn peek_available(pipe: &OwnedPipeHandle) -> std::io::Result<u32> {
     // SAFETY: `pipe.0` is a connected pipe handle; only the `lptotalbytesavail` out-pointer
     // (a valid stack `u32`) is provided and no data buffer is requested.
     unsafe { PeekNamedPipe(pipe.0, None, 0, None, Some(&mut available), None) }
-        .map_err(|e| std::io::Error::other(e))?;
+        .map_err(std::io::Error::other)?;
     Ok(available)
 }
 
@@ -1224,7 +1224,7 @@ fn write_pipe_all(pipe: &OwnedPipeHandle, mut data: &[u8]) -> std::io::Result<()
         // SAFETY: `pipe.0` is connected and `data` is valid for `data.len()` bytes.
         unsafe {
             WriteFile(pipe.0, Some(data), Some(&mut written), None)
-                .map_err(|e| std::io::Error::other(e))?;
+                .map_err(std::io::Error::other)?;
         }
         if written == 0 {
             return Err(std::io::Error::new(

@@ -30,7 +30,9 @@ use crate::io::native_host_reg;
 use crate::ui::shell;
 use crate::ui::text_input::TextInput;
 use crate::ui::theme::ThemeTokens;
-use crate::ui::{AppMode, SharedAppContext, TtlCache, hwnd_from_window, is_activation_key};
+use crate::ui::{
+    AppMode, SharedAppContext, TtlCache, hwnd_from_window, is_activation_key, text_tooltip,
+};
 
 /// Registration status touches the registry and filesystem; refresh it at most this often.
 const REGISTRATION_STATUS_TTL: Duration = Duration::from_secs(2);
@@ -532,7 +534,7 @@ impl SettingsView {
                 show_mini: false,
             });
         });
-        let rules = self.shared.config_arc().site_rules;
+        let rules = self.shared.config_arc().site_rules.clone();
         self.shared.engine.set_site_rules(rules);
         self.rule_domain_input.update(cx, |i, cx| i.clear(cx));
         self.rule_subfolder_input.update(cx, |i, cx| i.clear(cx));
@@ -844,7 +846,7 @@ impl SettingsView {
                         this.shared.engine.update_settings(
                             cfg.max_concurrent_downloads,
                             cfg.segments_per_download,
-                            cfg.download_dir,
+                            cfg.download_dir.clone(),
                         );
                     }
                     Ok(None) => {}

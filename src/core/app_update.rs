@@ -629,12 +629,6 @@ fn record_staged_package(update: &PackageUpdate) -> Result<(), String> {
         .map_err(|err| format!("could not persist the staged-package digest: {err}"))
 }
 
-fn read_staged_package() -> Option<StagedPackage> {
-    let path = staged_package_path();
-    let raw = String::from_utf8(crate::io::atomic_fs::read_capped(&path, 64 * 1024)?).ok()?;
-    toml::from_str(&raw).ok()
-}
-
 /// Strict variant for the apply path: a record file that exists but cannot
 /// be read or parsed is corruption, not the legacy no-record case. Treating
 /// it as "no digest" would silently downgrade the pre-apply hash check for

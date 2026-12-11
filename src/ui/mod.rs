@@ -587,7 +587,9 @@ impl SpeedDisplay {
             // Untacked inactive rows stay untracked: creating a smoother for
             // every historical row per tick is O(n) map work at 20 Hz.
             match self.rows.get_mut(&item.id) {
-                Some(smoother) => smoother.update(now, raw),
+                Some(smoother) => {
+                    smoother.update(now, raw);
+                }
                 None if item.status.is_active() => {
                     self.rows.entry(item.id).or_default().update(now, raw);
                 }
