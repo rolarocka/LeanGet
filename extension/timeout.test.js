@@ -48,11 +48,21 @@ assert.ok(
   `NATIVE_TIMEOUT_MS (${nativeTimeoutMs}) must exceed the host worst case (${worstCaseMs})`
 );
 
-// A cold start only answers after the app's IPC handler is ready (10 s in src/io/ipc.rs);
-// a shorter exchange would fail every launch that is still starting.
+// A cold start only answers after the app's IPC handler is ready; a shorter
+// exchange would fail every launch that is still starting. Parsed from ipc.rs
+// so the two constants cannot drift apart silently.
+const ipcSource = fs.readFileSync(
+  path.join(__dirname, "..", "src", "io", "ipc.rs"),
+  "utf8"
+);
+const handlerReadySecs = constant(
+  ipcSource,
+  /HANDLER_READY_TIMEOUT: Duration = Duration::from_secs\((\d+)\)/,
+  "HANDLER_READY_TIMEOUT"
+);
 assert.ok(
-  exchangeSecs * 1000 > 10000,
-  `PIPE_EXCHANGE_TIMEOUT_SECS (${exchangeSecs}) must outlast the 10 s handler-ready hold`
+  exchangeSecs > handlerReadySecs,
+  `PIPE_EXCHANGE_TIMEOUT_SECS (${exchangeSecs}) must outlast HANDLER_READY_TIMEOUT (${handlerReadySecs} s)`
 );
 
 console.log("timeout.test.js: ok");

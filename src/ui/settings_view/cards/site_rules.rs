@@ -72,7 +72,7 @@ impl SettingsView {
                         .border_t_1()
                         .border_color(theme.border)
                         .text_size(px(13.0))
-                        .child(div().line_clamp(1).text_ellipsis().child(summary))
+                        .child(div().line_clamp(1).text_ellipsis().tooltip(text_tooltip(theme, summary.clone())).child(summary))
                         .child(
                             div()
                                 .flex()

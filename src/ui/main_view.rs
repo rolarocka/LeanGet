@@ -388,6 +388,8 @@ pub struct MainView {
     focus_handles: HashMap<SharedString, FocusHandle>,
     /// Invoker handle to refocus when the ZIP preview closes.
     zip_return_focus: Option<FocusHandle>,
+    /// Settings invoker handle to refocus when the panel closes.
+    settings_return_focus: Option<FocusHandle>,
     /// Handle to focus at the next render (consumed once).
     pending_focus_restore: Option<FocusHandle>,
     /// Anchored right-click context menu for a download row.
@@ -751,6 +753,7 @@ impl MainView {
             power_countdown: None,
             focus_handles: HashMap::new(),
         zip_return_focus: None,
+        settings_return_focus: None,
         pending_focus_restore: None,
             context_menu: None,
             zip_preview: ZipPreviewController::new(),
@@ -1097,6 +1100,8 @@ impl MainView {
         } else if self.show_speed_menu {
             self.show_speed_menu = false;
             self.speed_input_error = None;
+            let handle = self.control_handle("speed-pill", cx);
+            self.pending_focus_restore = Some(handle);
         } else if self.duplicate_prompt.is_some() {
             self.duplicate_prompt = None;
         } else if self.power_countdown.is_some() {
@@ -1144,10 +1149,18 @@ impl MainView {
     fn toggle_speed_menu(&mut self, cx: &mut Context<Self>) {
         self.show_speed_menu = !self.show_speed_menu;
         self.speed_input_error = None;
+        if !self.show_speed_menu {
+            let handle = self.control_handle("speed-pill", cx);
+            self.pending_focus_restore = Some(handle);
+        }
         cx.notify();
     }
 
     fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings_return_focus = self
+            .focus_handles
+            .get(&gpui::SharedString::from("settings-btn"))
+            .cloned();
         self.show_settings = true;
         let handle = self.settings_view.read(cx).panel_focus();
         window.focus(&handle);
@@ -1172,7 +1185,12 @@ impl MainView {
         self.zip_return_focus = self
             .focus_handles
             .get(&gpui::SharedString::from(format!("open-{}", item.id.0)))
-            .cloned();
+            .cloned()
+            .or_else(|| {
+                self.focus_handles
+                    .get(&gpui::SharedString::from(format!("tog-{}", item.id.0)))
+                    .cloned()
+            });
         // Land keyboard focus inside the picker so Tab reaches entries and
         // actions immediately instead of cycling the controls behind it.
         let close_handle = self.control_handle("zip-close-btn", cx);
@@ -1439,6 +1457,8 @@ impl MainView {
         self.shared.set_manual_speed_limit(bps);
         self.show_speed_menu = false;
         self.speed_input_error = None;
+        let handle = self.control_handle("speed-pill", cx);
+        self.pending_focus_restore = Some(handle);
         cx.notify();
     }
 
@@ -2036,7 +2056,12 @@ impl Render for MainView {
                         move |_, app| {
                             let _ = weak_main.update(app, |main, cx| {
                                 main.show_settings = false;
-                                let handle = main.url_input.read(cx).focus_handle(cx);
+                                let handle = main
+                                    .settings_return_focus
+                                    .take()
+                                    .unwrap_or_else(|| {
+                                        main.url_input.read(cx).focus_handle(cx)
+                                    });
                                 main.pending_focus_restore = Some(handle);
                                 cx.notify();
                             });
@@ -2466,6 +2491,7 @@ impl Render for MainView {
                                         .min_w_0()
                                         .line_clamp(1).text_ellipsis()
                                         .text_color(theme.warning)
+                                        .tooltip(text_tooltip(theme, existing.filename.clone()))
                                         .child(format!("Already downloaded: {}", existing.filename)),
                                 )
                                 .child(

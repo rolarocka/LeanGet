@@ -1042,6 +1042,14 @@ impl DownloadEngine {
             sha256_error: None,
         };
 
+        // Commit-point recheck: the entry check raced disk probes (and a
+        // possible 15 s IPC gate timeout at quit) before this lock.
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return Err(EngineError::ShuttingDown);
+        }
+        if self.power_firing.load(Ordering::SeqCst) {
+            return Err(EngineError::PowerActionFiring);
+        }
         Arc::make_mut(&mut guard.items).push_front(item);
         guard.ids_revision = guard.ids_revision.wrapping_add(1);
         drop(guard);
@@ -1097,6 +1105,11 @@ impl DownloadEngine {
     }
 
     pub fn resume(self: &Arc<Self>, id: DownloadId) {
+        if self.shutting_down.load(Ordering::SeqCst)
+            || self.power_firing.load(Ordering::SeqCst)
+        {
+            return;
+        }
         let mut changed = false;
         if let Ok(mut guard) = self.state.lock() {
             if let Some(ctrl) = guard.active.get_mut(&id) {
@@ -1136,6 +1149,11 @@ impl DownloadEngine {
         }
         let mut spawned = None;
         if let Ok(mut guard) = self.state.lock() {
+            if self.shutting_down.load(Ordering::SeqCst)
+                || self.power_firing.load(Ordering::SeqCst)
+            {
+                return;
+            }
             if let Some(ctrl) = guard.active.get_mut(&id) {
                 if *ctrl.cancel_tx.borrow() == StopReason::Pause {
                     ctrl.resume_after_stop = true;
@@ -1210,6 +1228,12 @@ impl DownloadEngine {
         new_url: String,
         new_cookies: Option<String>,
     ) -> Result<(), EngineError> {
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return Err(EngineError::ShuttingDown);
+        }
+        if self.power_firing.load(Ordering::SeqCst) {
+            return Err(EngineError::PowerActionFiring);
+        }
         let mut parsed =
             Url::parse(new_url.trim()).map_err(|e| EngineError::InvalidUrl(e.to_string()))?;
         if !matches!(parsed.scheme(), "http" | "https") {
@@ -1857,6 +1881,9 @@ impl DownloadEngine {
 
     /// Claim the power-action intake gate (see `power_firing`).
     pub fn try_begin_power_action(&self) -> bool {
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return false;
+        }
         self.power_firing
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
             .is_ok()

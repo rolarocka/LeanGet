@@ -363,6 +363,9 @@ impl DownloadEngine {
             Some(m)
                 if can_resume_meta(&m, &probe)
                     && m.segments_form_partition()
+                    && std::fs::metadata(&item.part_path)
+                        .map(|md| Some(md.len()) == m.total_bytes)
+                        .unwrap_or(false)
                     && Self::validate_relink_probe(&probe, m.total_bytes).is_ok() =>
             {
                 m
@@ -858,6 +861,21 @@ fn finalize_on_disk(
     item: DownloadItem,
     write_motw: bool,
 ) -> (DownloadItem, Result<(), TaskAbort>) {
+    // A truncated/forged .part whose meta claims full segments must not be
+    // published as complete (zero-filled gaps would pass silently).
+    if let Some(total) = item.total_bytes
+        && std::fs::metadata(&item.part_path).map(|m| m.len()).unwrap_or(u64::MAX) != total
+    {
+        let _ = fs::remove_file(&item.part_path);
+        let _ = fs::remove_file(&item.meta_path);
+        return (
+            item,
+            Err(TaskAbort::Failed(
+                "part file size does not match the download; discarding partial data"
+                    .to_string(),
+            )),
+        );
+    }
     let item = match claim_final_target_on_disk(state, item.clone()) {
         Ok(claimed) => claimed,
         Err(abort) => return (item, Err(abort)),

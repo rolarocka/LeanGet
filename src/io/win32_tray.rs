@@ -192,7 +192,9 @@ impl TrayController {
         if let Some(hwnd) = self.live_hwnd() {
             // SAFETY: `hwnd` is the tray thread's live hidden tray window (just verified).
             unsafe {
-                let _ = PostMessageW(Some(hwnd), WM_TRAY_UPDATE, WPARAM(0), LPARAM(0));
+                if !PostMessageW(Some(hwnd), WM_TRAY_UPDATE, WPARAM(0), LPARAM(0)).as_bool() {
+                    crate::io::diag::note("tray update post failed; next tick retries");
+                }
             }
         }
     }
@@ -204,7 +206,9 @@ impl TrayController {
         if let Some(hwnd) = self.live_hwnd() {
             // SAFETY: `hwnd` is the tray thread's live hidden tray window (just verified).
             unsafe {
-                let _ = PostMessageW(Some(hwnd), WM_TRAY_BALLOON, WPARAM(0), LPARAM(0));
+                if !PostMessageW(Some(hwnd), WM_TRAY_BALLOON, WPARAM(0), LPARAM(0)).as_bool() {
+                    crate::io::diag::note("tray balloon post failed; notification dropped");
+                }
             }
         }
     }
@@ -435,11 +439,12 @@ fn run_tray_loop(shared: Arc<TrayShared>, ready_tx: std::sync::mpsc::SyncSender<
         let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
 
         // Destroy while the userdata pointer is still valid: thread-exit
-        // teardown would otherwise dispatch WM_DESTROY after the reclaim.
-        let _ = DestroyWindow(hwnd);
-        // Destroy while the userdata pointer is still valid: thread-exit
-        // teardown would otherwise dispatch WM_DESTROY after the reclaim.
-        let _ = DestroyWindow(hwnd);
+        // teardown would otherwise dispatch WM_DESTROY after the reclaim. If
+        // the destroy itself fails, zero the userdata first so the wndproc's
+        // null check makes any late dispatch harmless.
+        if !DestroyWindow(hwnd).as_bool() {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+        }
         // Reclaim the `Arc` stored in `GWLP_USERDATA` directly (HWND may already be destroyed).
         drop(Arc::from_raw(shared_ptr));
     }
