@@ -5,9 +5,12 @@ fn main() {
         println!("cargo:rerun-if-changed=resources/leanget.manifest.xml");
         println!("cargo:rerun-if-changed=resources/leanget.ico");
 
-        embed_resource::compile("resources/leanget.rc", embed_resource::NONE)
+        if let Err(err) = embed_resource::compile("resources/leanget.rc", embed_resource::NONE)
             .manifest_required()
-            .expect("failed to embed Windows manifest and icon resources");
+        {
+            eprintln!("failed to embed Windows manifest and icon resources: {err}");
+            std::process::exit(1);
+        }
 
         // DLL planting guard: resolve the static imports (dwmapi, dxgi, d3d11, dcomp, ...) from
         // System32 only (LOAD_LIBRARY_SEARCH_SYSTEM32), never from the exe's own folder, which for

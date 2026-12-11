@@ -1231,6 +1231,72 @@ row-cap decision (AR-039), tray/identity negative-test fixtures (AR-041/042),
 i18n/a11y (AR-026), PR CI quota decision (AR-029), Remote-ZIP buffered-entry
 reachability, apply-path staging TOCTOU inside Velopack (needs a seam).
 
+## 35. AIO review round 3 — fourth phone wave and keyboard surfaces - 2026-12-11
+
+Fresh blind round on `df7b5d1`, then fixes (same compile caveat):
+
+- **Quit intake:** `begin_shutdown` runs before `pause_all`, so no new IPC
+  dispatch can start work during the pause grace or after the final flush
+  snapshots (round 2 wave 1 had placed it after both).
+- **Persist jobs tracked:** off-runtime `spawn_blocking` persist jobs are
+  counted and quit waits them out boundedly (`wait_for_persist_jobs`)
+  before releasing the pipe (round 2 joined only the debounced writer).
+- **Settings restart quit:** success path requests Quit through the shared
+  context even if the settings view was dropped (window closed to tray)
+  while the updater was being told to apply.
+- **Download claim:** `DownloadInFlight::enter` is a CAS claim; a second
+  download fails fast instead of racing the staged package path/flag.
+- **Exclusive-create writes:** atomic temp files and the finalize claim
+  marker use `create_new` (sequence retry / unlink-then-recreate), and both
+  `.part` open sites refuse a symlinked part path instead of truncating
+  through it.
+- **IDs:** duplicate ids in loaded state keep only the first row;
+  `add_download` rejects with `EngineError::IdSpaceExhausted` once
+  `u64::MAX` is actually taken instead of colliding forever.
+- **Read caps before allocation:** pipe-discovery files (4096 bytes) and the
+  staged-package record (64 KiB) are length-checked before reading.
+- **Manifest:** `longPathAware` added (app-side opt-in; the machine-side
+  `LongPathsEnabled` registry value still applies).
+- **Redaction residuals:** `;` parameter separator, percent-encoded
+  parameter names decoded before matching, `Authorization:`/`Cookie:`
+  header literals masked (+ unit asserts).
+- **Tray stop recheck:** a 250 ms `WM_TIMER` rechecks `stop_requested`
+  inside the message loop, closing the race where the ready timeout fired
+  after the pre-loop check (round 2 wave) but before the loop blocked.
+- **Pipe-client SID:** `verify_pipe_client` also pins the client token SID
+  to the current user (symmetric with the server check).
+- **Taskbar validity:** `set_state`/`set_value` gate on `IsWindow`.
+- **Tray monitor scans:** completion scan runs only on membership/completion
+  count change; `has_queued` comes from the snapshot.
+- **Keyboard surfaces:** banner actions (duplicate prompt incl. dismiss,
+  power-countdown Cancel, clipboard chip add/dismiss) and the whole ZIP
+  picker (entry rows toggle with Enter/Space, Close/Select all/None/Extract
+  are focusable buttons) now go through `focus_button`. The row context
+  menu still needs its focus-on-open design (deferred to the PC wave with
+  compile verification), as do roving focus/scroll-into-view for off-screen
+  rows (AR-006), a11y semantics (AR-026), and filename full-text tooltips.
+- **Startup:** post-processing resume runs on a side thread so filesystem
+  probes cannot delay the first window (the artifact sweep already used
+  the blocking pool).
+- **Power gate:** `try_begin_power_action` claims an intake gate before
+  sleep/shutdown fires; the blocking job re-checks liveness right before
+  the OS call and `add_download` refuses while the gate is held
+  (`EngineError::PowerActionFiring`).
+- **Mini-window style:** `IsWindow` gate plus last-error-checked
+  `Get/SetWindowLongW` (0-vs-error ambiguity resolved).
+- **Build script:** resource embed failure exits 1 with a message instead
+  of `expect` (strict AGENTS §6 reading).
+- **Remote-ZIP buffered helpers:** `decompress_entry` /
+  `fetch_entry_compressed` had no production callers (streaming path only);
+  both are now `#[cfg(test)]` unit-test helpers, shrinking the shipped API.
+- **License freshness:** `go-live-check.ps1` regenerates the license texts
+  to a temp file and FAILs when they differ from the committed copy
+  (manual gate in the documented pre-flight; no CI change).
+
+Still open: everything in section 33 steps 2–5, plus context-menu keyboard
+focus-on-open, tick-clone/frame-cost designs (measure first), and the
+apply-path staging TOCTOU inside Velopack (needs a seam).
+
 ## 32. AIO review round 2 — third phone wave - 2026-12-11
 
 A fresh blind AIO round (R0–R10) on `3fc23ac` found one P1 and several P2s,

@@ -51,6 +51,8 @@ pub enum EngineError {
     NotFound(DownloadId),
     #[error("download id space exhausted")]
     IdSpaceExhausted,
+    #[error("a power action is firing; refusing new downloads")]
+    PowerActionFiring,
     #[error("HTTP error: {0}")]
     Http(#[from] reqwest::Error),
     #[error("unexpected HTTP status {0}")]
@@ -230,6 +232,9 @@ pub struct DownloadEngine {
     /// spawn_blocking persist jobs currently running (tracked so quit can wait
     /// them out before releasing the IPC pipe; see `wait_for_persist_jobs`).
     pub(in crate::core) persist_jobs_in_flight: Arc<AtomicUsize>,
+    /// Set while a sleep/shutdown power action fires: `add_download` refuses
+    /// new work so intake cannot race the OS power call.
+    pub(in crate::core) power_firing: AtomicBool,
     pub(in crate::core) snapshot_tx: watch::Sender<EngineSnapshot>,
     pub(in crate::core) ticker_running: AtomicBool,
     /// Lets a test hold a task between the final rename and its post-processing.
@@ -405,6 +410,7 @@ impl DownloadEngine {
             state,
             state_persister,
             persist_jobs_in_flight: Arc::new(AtomicUsize::new(0)),
+            power_firing: AtomicBool::new(false),
             snapshot_tx,
             ticker_running: AtomicBool::new(false),
             #[cfg(test)]
@@ -880,6 +886,9 @@ impl DownloadEngine {
         self: &Arc<Self>,
         req: AddDownloadRequest,
     ) -> Result<DownloadId, EngineError> {
+        if self.power_firing.load(Ordering::SeqCst) {
+            return Err(EngineError::PowerActionFiring);
+        }
         if let Some(message) = self.proxy_config_error() {
             return Err(EngineError::ProxyInvalid(message));
         }
@@ -1715,6 +1724,17 @@ impl DownloadEngine {
     /// process still owns the IPC pipe (same successor protection as
     /// `wait_for_state_writer`): a job still writing must not rename its
     /// snapshot over a successor instance's newer state file.
+    /// Claim the power-action intake gate (see `power_firing`).
+    pub fn try_begin_power_action(&self) -> bool {
+        self.power_firing
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+    }
+
+    pub fn end_power_action(&self) {
+        self.power_firing.store(false, Ordering::SeqCst);
+    }
+
     pub fn wait_for_persist_jobs(&self, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
         while self.persist_jobs_in_flight.load(Ordering::SeqCst) > 0 {

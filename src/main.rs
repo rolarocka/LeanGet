@@ -375,12 +375,20 @@ fn main() -> ExitCode {
     // Only the single-instance owner picks up interrupted post-processing: smoke runs and
     // instances without IPC share the same state file.
     if ipc_server.is_some() {
-        let given_up = engine.resume_interrupted_post_processing();
-        if given_up > 0 {
-            diag::note(&format!(
-                "post-processing given up for {given_up} download(s) after repeated interruptions"
-            ));
-        }
+        // Resume probes the filesystem per pending entry: run it on a side
+        // thread so a slow/network download folder cannot delay the first
+        // window. The sweep below already runs on the blocking pool.
+        let resume_engine = Arc::clone(&engine);
+        let _ = std::thread::Builder::new()
+            .name("leanget-resume".to_string())
+            .spawn(move || {
+                let given_up = resume_engine.resume_interrupted_post_processing();
+                if given_up > 0 {
+                    diag::note(&format!(
+                        "post-processing given up for {given_up} download(s) after repeated interruptions"
+                    ));
+                }
+            });
         // Crashed finalization/Remote-ZIP leftovers look like malware droppings; sweep them
         // only from the owning instance (a smoke run must not touch the real folder).
         engine.sweep_stale_download_artifacts();
@@ -653,18 +661,39 @@ fn main() -> ExitCode {
                             .items
                             .iter()
                             .any(|i| matches!(i.status, DownloadStatus::Queued));
-                    if !busy {
+                    if !busy && shared_monitor.engine.try_begin_power_action() {
                         // Sleep/shutdown block while the OS handles the request: keep them off
-                        // the two-worker network runtime.
+                        // the two-worker network runtime. The intake gate claimed above
+                        // refuses new downloads from here on, and each blocking job
+                        // re-checks liveness right before the OS call.
                         let outcome = match action {
                             AfterCompletionAction::Sleep => {
-                                tokio::task::spawn_blocking(sleep_system).await
+                                let engine = Arc::clone(&shared_monitor.engine);
+                                tokio::task::spawn_blocking(move || {
+                                    let live = engine.snapshot();
+                                    if live.running_tasks > 0 || live.has_queued {
+                                        Ok(())
+                                    } else {
+                                        sleep_system()
+                                    }
+                                })
+                                .await
                             }
                             AfterCompletionAction::Shutdown => {
-                                tokio::task::spawn_blocking(shutdown_system).await
+                                let engine = Arc::clone(&shared_monitor.engine);
+                                tokio::task::spawn_blocking(move || {
+                                    let live = engine.snapshot();
+                                    if live.running_tasks > 0 || live.has_queued {
+                                        Ok(())
+                                    } else {
+                                        shutdown_system()
+                                    }
+                                })
+                                .await
                             }
                             _ => Ok(Ok(())),
                         };
+                        shared_monitor.engine.end_power_action();
                         match outcome {
                             Ok(Ok(())) => {}
                             Ok(Err(err)) => {

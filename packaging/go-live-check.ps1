@@ -127,6 +127,31 @@ if (Test-Path $setupPath) {
     Add-Result 'WARN' "no $setupName in Downloads yet — run packaging\release-local.ps1 before Go"
 }
 
+# --- third-party license texts freshness ---------------------------------------------
+$freshLicenses = Join-Path $env:TEMP 'leanget-THIRD_PARTY_LICENSES.fresh.txt'
+try {
+    $meta = cargo metadata --format-version 1 --locked --filter-platform x86_64-pc-windows-msvc 2>$null
+    if ($LASTEXITCODE -eq 0 -and $meta) {
+        $meta | node packaging\gen-third-party-licenses.js $freshLicenses 2>$null
+        if ($LASTEXITCODE -eq 0 -and (Test-Path $freshLicenses)) {
+            $currentHash = (Get-FileHash 'THIRD_PARTY_LICENSES.txt' -Algorithm SHA256).Hash
+            $freshHash = (Get-FileHash $freshLicenses -Algorithm SHA256).Hash
+            if ($currentHash -eq $freshHash) {
+                Add-Result 'PASS' 'THIRD_PARTY_LICENSES.txt matches Cargo.lock (generator check)'
+            } else {
+                Add-Result 'FAIL' 'THIRD_PARTY_LICENSES.txt is stale — regenerate: cargo metadata --format-version 1 --locked --filter-platform x86_64-pc-windows-msvc | node packaging\gen-third-party-licenses.js THIRD_PARTY_LICENSES.txt'
+            }
+        } else {
+            Add-Result 'WARN' 'license generator could not run (node missing?) — freshness unverified'
+        }
+    } else {
+        Add-Result 'WARN' 'cargo metadata failed — license freshness unverified'
+    }
+} catch {
+    Add-Result 'WARN' "license freshness check could not run ($($_.Exception.Message))"
+}
+Remove-Item $freshLicenses -ErrorAction SilentlyContinue
+
 Write-Host ''
 Write-Host "--- summary: $($results | Where-Object { $_ -like 'PASS*' } | Measure-Object | Select-Object -ExpandProperty Count) PASS, $($results | Where-Object { $_ -like 'WARN*' } | Measure-Object | Select-Object -ExpandProperty Count) WARN, $script:failures FAIL ---"
 if ($script:failures -gt 0) { exit 1 } else { exit 0 }

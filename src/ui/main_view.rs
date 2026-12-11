@@ -2088,6 +2088,18 @@ impl Render for MainView {
                     self.snapshot.items.iter().map(|item| item.url.as_str()),
                 )
         });
+        // Focus handles for the banner/ZIP actions below, created up front so
+        // the builder closures only borrow them.
+        let dup_open_handle = self.control_handle("dup-open-btn", cx);
+        let dup_again_handle = self.control_handle("dup-again-btn", cx);
+        let dup_dismiss_handle = self.control_handle("dup-dismiss-btn", cx);
+        let power_cancel_handle = self.control_handle("power-cancel-btn", cx);
+        let clip_add_handle = self.control_handle("clip-add-btn", cx);
+        let clip_dismiss_handle = self.control_handle("clip-dismiss-btn", cx);
+        let zip_close_handle = self.control_handle("zip-close-btn", cx);
+        let zip_all_handle = self.control_handle("zip-all-btn", cx);
+        let zip_none_handle = self.control_handle("zip-none-btn", cx);
+        let zip_extract_handle = self.control_handle("zip-extract-btn", cx);
 
         let max_speed = self
             .speed_history
@@ -2372,6 +2384,8 @@ impl Render for MainView {
                     })
                     .when_some(self.duplicate_prompt.clone(), |el, (existing, pending_url)| {
                         let open_existing = existing.target_path.clone();
+                        let open_existing_key = open_existing.clone();
+                        let pending_url_key = pending_url.clone();
                         el.child(
                             div()
                                 .flex()
@@ -2399,40 +2413,74 @@ impl Render for MainView {
                                         .items_center()
                                         .gap_1()
                                         .child(
-                                            row_button(theme, "dup-open", "Open existing")
-                                                .text_color(theme.accent_text)
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    shell::open_file(
-                                                        open_existing.clone(),
-                                                    );
+                                            focus_button(
+                                                row_button(theme, "dup-open", "Open existing")
+                                                    .text_color(theme.accent_text)
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        shell::open_file(
+                                                            open_existing.clone(),
+                                                        );
+                                                        this.duplicate_prompt = None;
+                                                        cx.notify();
+                                                    })),
+                                                &dup_open_handle,
+                                                dup_open_handle.is_focused(window),
+                                                theme,
+                                                cx,
+                                                move |this, cx| {
+                                                    shell::open_file(open_existing_key.clone());
                                                     this.duplicate_prompt = None;
                                                     cx.notify();
-                                                })),
-                                        )
-                                        .child(
-                                            row_button(theme, "dup-again", "Download again").on_click(
-                                                cx.listener(move |this, _, _, cx| {
-                                                    let _ = this.add_urls_from_text_inner(
-                                                        &pending_url,
-                                                        true,
-                                                        cx,
-                                                    );
-                                                }),
+                                                },
                                             ),
                                         )
                                         .child(
-                                            row_icon_button(
+                                            focus_button(
+                                                row_button(theme, "dup-again", "Download again").on_click(
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        let _ = this.add_urls_from_text_inner(
+                                                            &pending_url,
+                                                            true,
+                                                            cx,
+                                                        );
+                                                    }),
+                                                ),
+                                                &dup_again_handle,
+                                                dup_again_handle.is_focused(window),
                                                 theme,
-                                                "dup-dismiss",
-                                                "icons/close.svg",
-                                                theme.text_primary,
-                                            )
-                                            .tooltip(text_tooltip(theme, "Dismiss"))
-                                            .on_click(
-                                                cx.listener(|this, _, _, cx| {
+                                                cx,
+                                                move |this, cx| {
+                                                    let _ = this.add_urls_from_text_inner(
+                                                        &pending_url_key,
+                                                        true,
+                                                        cx,
+                                                    );
+                                                },
+                                            ),
+                                        )
+                                        .child(
+                                            focus_button(
+                                                row_icon_button(
+                                                    theme,
+                                                    "dup-dismiss",
+                                                    "icons/close.svg",
+                                                    theme.text_primary,
+                                                )
+                                                .tooltip(text_tooltip(theme, "Dismiss"))
+                                                .on_click(
+                                                    cx.listener(|this, _, _, cx| {
+                                                        this.duplicate_prompt = None;
+                                                        cx.notify();
+                                                    }),
+                                                ),
+                                                &dup_dismiss_handle,
+                                                dup_dismiss_handle.is_focused(window),
+                                                theme,
+                                                cx,
+                                                |this, cx| {
                                                     this.duplicate_prompt = None;
                                                     cx.notify();
-                                                }),
+                                                },
                                             ),
                                         ),
                                 ),
@@ -2460,7 +2508,7 @@ impl Render for MainView {
                                 .border_color(theme.danger)
                                 .text_size(px(13.0))
                                 .child(div().text_color(theme.danger).child(label))
-                                .child(
+                                .child(focus_button(
                                     row_button(theme, "cancel-power-countdown", "Cancel")
                                         .text_color(theme.danger)
                                         .on_click(cx.listener(|this, _, _, cx| {
@@ -2471,12 +2519,26 @@ impl Render for MainView {
                                             this.power_countdown = None;
                                             cx.notify();
                                         })),
-                                ),
+                                    &power_cancel_handle,
+                                    power_cancel_handle.is_focused(window),
+                                    theme,
+                                    cx,
+                                    |this, cx| {
+                                        this.shared.cancel_power_countdown();
+                                        this.shared.set_after_completion_action(
+                                            AfterCompletionAction::None,
+                                        );
+                                        this.power_countdown = None;
+                                        cx.notify();
+                                    },
+                                )),
                         )
                     })
                     .when_some(clipboard_suggestion, |el, (clip_url, clip_name)| {
                         let url_add = clip_url.clone();
-                        let url_dismiss = clip_url;
+                        let url_add_key = url_add.clone();
+                        let url_dismiss = clip_url.clone();
+                        let url_dismiss_key = url_dismiss.clone();
                         el.child(
                             div()
                                 .flex()
@@ -2490,7 +2552,7 @@ impl Render for MainView {
                                 .border_1()
                                 .border_color(theme.hairline)
                                 .text_size(px(13.0))
-                                .child(
+                                .child(focus_button(
                                     div()
                                         .id("clip-sniffer-add")
                                         .flex_1()
@@ -2503,8 +2565,16 @@ impl Render for MainView {
                                             this.dismiss_clipboard_url(url_add.clone(), cx);
                                         }))
                                         .child(format!("↓ Download {clip_name}")),
-                                )
-                                .child(
+                                    &clip_add_handle,
+                                    clip_add_handle.is_focused(window),
+                                    theme,
+                                    cx,
+                                    move |this, cx| {
+                                        let _ = this.add_urls_from_text(&url_add_key, cx);
+                                        this.dismiss_clipboard_url(url_add_key.clone(), cx);
+                                    },
+                                ))
+                                .child(focus_button(
                                     div()
                                         .id("clip-sniffer-dismiss")
                                         .w(px(24.0))
@@ -2513,6 +2583,8 @@ impl Render for MainView {
                                         .items_center()
                                         .justify_center()
                                         .rounded(metrics::RADIUS_MD)
+                                        .border_1()
+                                        .border_color(gpui::transparent_black())
                                         .text_color(theme.text_muted)
                                         .cursor_pointer()
                                         .hover(|s| s.bg(theme.surface_hover))
@@ -2521,7 +2593,14 @@ impl Render for MainView {
                                             this.dismiss_clipboard_url(url_dismiss.clone(), cx);
                                         }))
                                         .child("×"),
-                                ),
+                                    &clip_dismiss_handle,
+                                    clip_dismiss_handle.is_focused(window),
+                                    theme,
+                                    cx,
+                                    move |this, cx| {
+                                        this.dismiss_clipboard_url(url_dismiss_key.clone(), cx);
+                                    },
+                                )),
                         )
                     }),
             )
@@ -3053,7 +3132,7 @@ impl Render for MainView {
                 let zip_rows = uniform_list(
                     "zip-preview-rows",
                     entry_count,
-                    cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
+                    cx.processor(move |this, range: std::ops::Range<usize>, window, cx| {
                         let Some(state) = this.zip_preview.current() else {
                             return Vec::new();
                         };
@@ -3064,6 +3143,8 @@ impl Render for MainView {
                                 let selectable = entry.is_selectable();
                                 let name = entry.name.clone();
                                 let size = format_bytes(entry.uncompressed_size);
+                                let handle = this.control_handle(format!("zip-entry-{index}"), cx);
+                                let focused = handle.is_focused(window);
                                 Some(
                                     div()
                                         .id(("zip-row", index))
@@ -3081,6 +3162,21 @@ impl Render for MainView {
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.toggle_zip_entry(index, cx);
                                         }))
+                                        .when(selectable, |d| {
+                                            d.border_1()
+                                                .track_focus(&handle)
+                                                .tab_stop(true)
+                                                .when(focused, |d| {
+                                                    d.border_color(theme.text_primary)
+                                                })
+                                                .on_key_down(cx.listener(
+                                                    move |this, ev: &gpui::KeyDownEvent, _, cx| {
+                                                        if is_activation_key(ev) {
+                                                            this.toggle_zip_entry(index, cx);
+                                                        }
+                                                    },
+                                                ))
+                                        })
                                         .child(
                                             div()
                                                 .w(px(14.0))
@@ -3173,13 +3269,18 @@ impl Render for MainView {
                                                         )),
                                                 ),
                                         )
-                                        .child(
+                                        .child(focus_button(
                                             row_button(theme, "zip-close", "Close").on_click(
                                                 cx.listener(|this, _, _, cx| {
                                                     this.close_zip_preview(cx);
                                                 }),
                                             ),
-                                        ),
+                                            &zip_close_handle,
+                                            zip_close_handle.is_focused(window),
+                                            theme,
+                                            cx,
+                                            |this, cx| this.close_zip_preview(cx),
+                                        )),
                                 )
                                 .child(if entry_count == 0 {
                                     div()
@@ -3208,19 +3309,29 @@ impl Render for MainView {
                                         .py_2()
                                         .border_t_1()
                                         .border_color(theme.hairline)
-                                        .child(
+                                        .child(focus_button(
                                             row_button(theme, "zip-select-all", "Select all")
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     this.select_all_zip_entries(cx);
                                                 })),
-                                        )
-                                        .child(
+                                            &zip_all_handle,
+                                            zip_all_handle.is_focused(window),
+                                            theme,
+                                            cx,
+                                            |this, cx| this.select_all_zip_entries(cx),
+                                        ))
+                                        .child(focus_button(
                                             row_button(theme, "zip-select-none", "None").on_click(
                                                 cx.listener(|this, _, _, cx| {
                                                     this.select_no_zip_entries(cx);
                                                 }),
                                             ),
-                                        )
+                                            &zip_none_handle,
+                                            zip_none_handle.is_focused(window),
+                                            theme,
+                                            cx,
+                                            |this, cx| this.select_no_zip_entries(cx),
+                                        ))
                                         .child(div().flex_1())
                                         .when_some(status_line, |d, line| {
                                             d.child(
@@ -3235,7 +3346,7 @@ impl Render for MainView {
                                                     .child(line),
                                             )
                                         })
-                                        .child(
+                                        .child(focus_button(
                                             row_button(
                                                 theme,
                                                 "zip-extract",
@@ -3252,7 +3363,12 @@ impl Render for MainView {
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.extract_selected_zip_entries(cx);
                                             })),
-                                        ),
+                                            &zip_extract_handle,
+                                            zip_extract_handle.is_focused(window),
+                                            theme,
+                                            cx,
+                                            |this, cx| this.extract_selected_zip_entries(cx),
+                                        )),
                                 ),
                         ),
                 )

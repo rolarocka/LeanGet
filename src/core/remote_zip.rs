@@ -698,6 +698,9 @@ pub fn local_payload_offset(
 }
 
 /// Decompresses one entry's payload (`stored` or `deflate`) with the advertised size as the cap.
+/// Test-only: production extraction streams entries instead of buffering them
+/// whole; this buffered form exists for the unit tests below.
+#[cfg(test)]
 pub fn decompress_entry(
     entry: &RemoteZipEntry,
     compressed: &[u8],
@@ -858,6 +861,8 @@ async fn open_entry_payload(
 }
 
 /// Fetches only one entry's compressed payload via two small HTTP Range requests.
+/// Test-only: production extraction streams through its own ranged reader.
+#[cfg(test)]
 pub async fn fetch_entry_compressed(
     client: &reqwest::Client,
     url: &str,

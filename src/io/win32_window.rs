@@ -235,12 +235,28 @@ pub fn configure_mini_window(hwnd_raw: isize) -> Result<(), Win32WindowError> {
         return Err(Win32WindowError::InvalidHwnd);
     }
     let hwnd = HWND(hwnd_raw as *mut _);
+    // SAFETY: IsWindow only queries validity; a recycled handle value must
+    // not receive the style changes below.
+    if !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+        return Err(Win32WindowError::InvalidHwnd);
+    }
 
     // SAFETY: `hwnd` is a valid window handle owned by this process.
     unsafe {
+        // A 0 result is ambiguous (valid 0 value vs failure): clear last-error
+        // first and treat 0-with-error as the failure it is.
+        SetLastError(ERROR_SUCCESS);
         let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE);
+        if ex_style == 0 && GetLastError() != ERROR_SUCCESS {
+            return Err(Win32WindowError::Win32(windows::core::Error::from_win32()));
+        }
         let next_style = (ex_style | WS_EX_TOOLWINDOW.0 as i32) & !(WS_EX_APPWINDOW.0 as i32);
-        SetWindowLongW(hwnd, GWL_EXSTYLE, next_style);
+        SetLastError(ERROR_SUCCESS);
+        if SetWindowLongW(hwnd, GWL_EXSTYLE, next_style) == 0
+            && GetLastError() != ERROR_SUCCESS
+        {
+            return Err(Win32WindowError::Win32(windows::core::Error::from_win32()));
+        }
         // Match Windows 11 rounded corners (`DWMWCP_ROUND`) with MiniView's `.rounded(px(8.0))`.
         let corner_pref = DWMWCP_ROUND;
         let _ = DwmSetWindowAttribute(
