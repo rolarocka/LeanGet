@@ -534,6 +534,7 @@ impl Render for MiniView {
             "◐".to_string()
         };
 
+        let mut detail_overflow = 0usize;
         let detail_items: Vec<DownloadItem> = if detail_mode {
             let mut list: Vec<DownloadItem> = self
                 .snapshot
@@ -553,6 +554,10 @@ impl Render for MiniView {
                 .collect();
             if list.is_empty() {
                 list = self.snapshot.items.iter().take(5).cloned().collect();
+            }
+            detail_overflow = list.len().saturating_sub(64);
+            if detail_overflow > 0 {
+                list.truncate(64);
             }
             list
         } else {
@@ -928,7 +933,17 @@ impl Render for MiniView {
                                 shown_speed,
                                 cfg.show_segment_progress,
                             )
-                        })),
+                        }))
+                        .when(detail_overflow > 0, |d| {
+                            d.child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(theme.text_muted)
+                                    .child(format!(
+                                        "+{detail_overflow} more — open the full view"
+                                    )),
+                            )
+                        }),
                 )
             })
             .child(

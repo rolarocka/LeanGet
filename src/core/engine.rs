@@ -1491,6 +1491,11 @@ impl DownloadEngine {
         }
         let mut count = 0usize;
         if let Ok(mut guard) = self.state.lock() {
+            if self.shutting_down.load(Ordering::SeqCst)
+                || self.power_firing.load(Ordering::SeqCst)
+            {
+                return 0;
+            }
             for item in Arc::make_mut(&mut guard.items).iter_mut() {
                 if matches!(item.status, DownloadStatus::Failed { .. }) {
                     item.status = DownloadStatus::Queued;
@@ -1516,6 +1521,11 @@ impl DownloadEngine {
         }
         let mut changed = false;
         if let Ok(mut guard) = self.state.lock() {
+            if self.shutting_down.load(Ordering::SeqCst)
+                || self.power_firing.load(Ordering::SeqCst)
+            {
+                return;
+            }
             for ctrl in guard.active.values_mut() {
                 if *ctrl.cancel_tx.borrow() == StopReason::Pause {
                     ctrl.resume_after_stop = true;

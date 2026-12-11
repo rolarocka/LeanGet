@@ -63,6 +63,12 @@ static APPLY_SCHEDULED: AtomicBool = AtomicBool::new(false);
 /// completion). The update UI thread is detached by design; this flag is the gate.
 static DOWNLOAD_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 
+/// Whether a detached update download is currently running (quit path waits
+/// boundedly for it instead of killing the write mid-package).
+pub fn download_in_flight() -> bool {
+    DOWNLOAD_IN_FLIGHT.load(Ordering::SeqCst)
+}
+
 struct DownloadInFlight;
 
 impl DownloadInFlight {

@@ -455,6 +455,38 @@ fn extract_into(
 
     if lower.ends_with(".zip") {
         let file = File::open(archive_path).map_err(|e| e.to_string())?;
+        // Entry-count precheck from the EOCD record before the zip crate
+        // parses the whole central directory into memory: a crafted local
+        // zip with a huge CD is rejected by its declared count first.
+        {
+            use std::io::{Read, Seek, SeekFrom};
+            let mut tail_file = File::open(archive_path).map_err(|e| e.to_string())?;
+            let file_len = tail_file.metadata().map(|m| m.len()).unwrap_or(0);
+            let tail_len = file_len.min(65_557);
+            if tail_len >= 22 {
+                let _ = tail_file.seek(SeekFrom::End(-(tail_len as i64)));
+                let mut tail = vec![0u8; tail_len as usize];
+                if tail_file.read_exact(&mut tail).is_ok() {
+                    let mut pos = tail.len() - 22;
+                    loop {
+                        if tail[pos..pos + 4] == [0x50, 0x4B, 0x05, 0x06] {
+                            let count = u16::from_le_bytes([tail[pos + 10], tail[pos + 11]]);
+                            if count != 0xFFFF && usize::from(count) > limits.max_entries {
+                                return Err(format!(
+                                    "archive has {count} entries; limit is {}",
+                                    limits.max_entries
+                                ));
+                            }
+                            break;
+                        }
+                        if pos == 0 {
+                            break;
+                        }
+                        pos -= 1;
+                    }
+                }
+            }
+        }
         let mut archive = zip::ZipArchive::new(file).map_err(|e| e.to_string())?;
         if archive.len() > limits.max_entries {
             return Err(format!(

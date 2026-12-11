@@ -359,6 +359,16 @@ fn main() -> ExitCode {
         }
     }
 
+    // Re-verify the discovery claim still names us after binding: a rival
+    // start that declared our claim stale during a >2 s stall between
+    // claim and bind must not leave two primaries writing the same files.
+    if let Some(own_name) = OWNED_PIPE.get()
+        && published_pipe_name().as_deref() != Some(own_name.as_str())
+    {
+        diag::note("single-instance: discovery claim lost to a concurrent start; exiting");
+        return ExitCode::from(1);
+    }
+
     let cfg_path = config_path();
     let st_path = state_path();
     let config = Config::load_from(&cfg_path);
@@ -899,6 +909,22 @@ fn main() -> ExitCode {
     // A downloaded update that was not applied through "Restart to update" installs once this
     // process has exited (installed copies only; offline, never blocks or fails the exit).
     // Smoke runs must not touch the real install's pending update.
+    // Bounded wait for a detached update download: killing it mid-write
+    // would leave a partial staged package for the next start (the
+    // .download sibling temp makes that obvious, but finishing is cleaner).
+    {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while leanget::core::app_update::download_in_flight()
+            && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        if leanget::core::app_update::download_in_flight() {
+            diag::note(
+                "quit: update download still running after the bounded wait; detaching it",
+            );
+        }
+    }
     if cli.smoke_exit_ms.is_none()
         && let Some(note) = leanget::core::app_update::apply_pending_on_exit()
     {

@@ -623,6 +623,9 @@ async fn fetch_tail(
         };
 
     let expected = end.saturating_sub(offset).saturating_add(1);
+    if expected > TAIL_FETCH_BYTES {
+        return Err(RemoteZipError::InvalidContentRange);
+    }
     let bytes = read_response_body(response, expected, ZIP_BODY_TIMEOUT, cancel).await?;
     ensure_body_len(expected, bytes.len())?;
     Ok(ArchiveTail {
