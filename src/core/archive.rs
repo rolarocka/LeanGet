@@ -193,17 +193,36 @@ pub(in crate::core) fn safe_relative_archive_path(rel: &Path) -> Option<PathBuf>
 /// Windows. Traversal is already blocked, but entry names can still be device names (`CON`,
 /// `NUL`) or alternate-data-stream syntax (`name:stream`); passing those to `File::create`
 /// would open a device or an NTFS stream instead of a file below the destination.
+/// Caps for one extracted target path. Per-component names are already capped by
+/// `sanitize_windows_filename`, but an untrusted archive could still nest thousands of
+/// components into a tree that Explorer and other tools cannot manage or delete, even
+/// with `longPathAware`. The total is counted in UTF-16 code units (the NTFS/Win32 unit)
+/// over the full destination path, separators included.
+const MAX_ARCHIVE_TARGET_UNITS: usize = 1024;
+const MAX_ARCHIVE_TARGET_DEPTH: usize = 64;
+
 pub(in crate::core) fn safe_archive_target(dest_root: &Path, rel: &Path) -> Option<PathBuf> {
     let clean = safe_relative_archive_path(rel)?;
     let mut out = dest_root.to_path_buf();
-    let mut pushed = false;
+    let mut units = out.to_string_lossy().encode_utf16().count();
+    let mut depth = 0usize;
     for comp in clean.components() {
         if let Component::Normal(part) = comp {
-            out.push(sanitize_windows_filename(&part.to_string_lossy()));
-            pushed = true;
+            depth += 1;
+            if depth > MAX_ARCHIVE_TARGET_DEPTH {
+                return None;
+            }
+            let name = sanitize_windows_filename(&part.to_string_lossy());
+            units = units
+                .saturating_add(1)
+                .saturating_add(name.encode_utf16().count());
+            if units > MAX_ARCHIVE_TARGET_UNITS {
+                return None;
+            }
+            out.push(name);
         }
     }
-    pushed.then_some(out)
+    (depth > 0).then_some(out)
 }
 
 /// Copies one archive entry into `writer`, aborting once the remaining extraction budget is
@@ -627,6 +646,22 @@ mod tests {
         }
         assert!(safe_archive_target(dest, Path::new("../escape")).is_none());
         assert!(safe_archive_target(dest, Path::new(r"..\escape")).is_none());
+    }
+
+    #[test]
+    fn archive_target_total_path_and_depth_are_capped() {
+        let dest = Path::new(r"C:\downloads\bundle");
+        // Depth cap: 64 components pass, 65 are refused.
+        let at_depth = vec!["d"; MAX_ARCHIVE_TARGET_DEPTH].join("/");
+        assert!(safe_archive_target(dest, Path::new(&at_depth)).is_some());
+        let over_depth = vec!["d"; MAX_ARCHIVE_TARGET_DEPTH + 1].join("/");
+        assert!(safe_archive_target(dest, Path::new(&over_depth)).is_none());
+        // Total-length cap: individually legal components (each capped at 200
+        // UTF-16 units by the sanitizer) still cannot stack past the total.
+        let long = vec!["a".repeat(200); 6].join("/");
+        assert!(safe_archive_target(dest, Path::new(&long)).is_none());
+        let fits = vec!["a".repeat(200); 4].join("/");
+        assert!(safe_archive_target(dest, Path::new(&fits)).is_some());
     }
 
     #[test]

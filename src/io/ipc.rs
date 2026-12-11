@@ -269,7 +269,7 @@ fn pipe_image_matches_expected(image_path: &str, expected: &Path) -> bool {
 /// is the only way in; the `leanget-<hash>.exe` basename shape is the cargo test
 /// harness binary, whose name must pass under `cfg(test)` so IPC tests can
 /// exercise the real client/server pair.
-#[allow(unreachable_code)]
+#[allow(unreachable_code, clippy::needless_bool)] // cfg(test) block below changes the result; newer clippy misses it
 fn pipe_server_image_is_leanget(image_path: &str, expected: &Path) -> bool {
     if pipe_image_matches_expected(image_path, expected) {
         return true;

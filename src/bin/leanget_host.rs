@@ -163,7 +163,7 @@ fn pipe_image_matches_expected(image_path: &str, expected: &Path) -> bool {
 /// Full gate used by `verify_pipe_server` (LG-021/LG-010). Outside tests the
 /// exact-path check above is the only way in; the `leanget-<hash>.exe` basename
 /// shape is accepted only under `cfg(test)` (the cargo test harness binary).
-#[allow(unreachable_code)]
+#[allow(unreachable_code, clippy::needless_bool)] // cfg(test) block below changes the result; newer clippy misses it
 fn pipe_server_image_is_leanget(image_path: &str, expected: &Path) -> bool {
     if pipe_image_matches_expected(image_path, expected) {
         return true;
