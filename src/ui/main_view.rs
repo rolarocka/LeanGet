@@ -1114,6 +1114,8 @@ impl MainView {
             let handle = self.control_handle("speed-pill", cx);
             self.pending_focus_restore = Some(handle);
         } else if self.duplicate_prompt.is_some() {
+            let handle = self.url_input.read(cx).focus_handle(cx);
+            self.pending_focus_restore = Some(handle);
             self.duplicate_prompt = None;
         } else if self.power_countdown.is_some() {
             self.shared.cancel_power_countdown();
@@ -2568,6 +2570,8 @@ impl Render for MainView {
                                                 .tooltip(text_tooltip(theme, "Dismiss"))
                                                 .on_click(
                                                     cx.listener(|this, _, _, cx| {
+                                                        this.pending_focus_restore =
+                                                            Some(this.url_input.read(cx).focus_handle(cx));
                                                         this.duplicate_prompt = None;
                                                         cx.notify();
                                                     }),
@@ -2611,6 +2615,8 @@ impl Render for MainView {
                                     row_button(theme, "cancel-power-countdown", "Cancel")
                                         .text_color(theme.danger)
                                         .on_click(cx.listener(|this, _, _, cx| {
+                                            this.pending_focus_restore =
+                                                Some(this.url_input.read(cx).focus_handle(cx));
                                             this.shared.cancel_power_countdown();
                                             this.shared.set_after_completion_action(
                                                 AfterCompletionAction::None,
@@ -2689,6 +2695,8 @@ impl Render for MainView {
                                         .hover(|s| s.bg(theme.surface_hover))
                                         .tooltip(text_tooltip(theme, "Dismiss"))
                                         .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.pending_focus_restore =
+                                                Some(this.url_input.read(cx).focus_handle(cx));
                                             this.dismiss_clipboard_url(url_dismiss.clone(), cx);
                                         }))
                                         .child("×"),

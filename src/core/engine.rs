@@ -240,7 +240,7 @@ pub struct DownloadEngine {
     /// Set at quit start: schedule/add/resume paths refuse new work so tray
     /// callbacks, the resume thread and the schedule tick cannot mutate
     /// state after the final flushes.
-    pub(in crate::core) shutting_down: AtomicBool,
+    pub(in crate::core) shutting_down: Arc<AtomicBool>,
     /// Latched by the final quit flush: late persist jobs/dirty marks become
     /// no-ops so a wedged task finishing after the waits cannot rename a
     /// stale snapshot over a successor instance's file.
@@ -425,7 +425,7 @@ impl DownloadEngine {
             state_persister,
             persist_jobs_in_flight: Arc::new(AtomicUsize::new(0)),
             power_firing: AtomicBool::new(false),
-            shutting_down: AtomicBool::new(false),
+            shutting_down: Arc::new(AtomicBool::new(false)),
             final_flush_done: AtomicBool::new(false),
             publish_hold: AtomicUsize::new(0),
             snapshot_tx,

@@ -536,7 +536,7 @@ impl Render for MiniView {
 
         let mut detail_overflow = 0usize;
         let detail_items: Vec<DownloadItem> = if detail_mode {
-            let mut list: Vec<DownloadItem> = self
+            let refs: Vec<&DownloadItem> = self
                 .snapshot
                 .items
                 .iter()
@@ -550,14 +550,12 @@ impl Render for MiniView {
                             | DownloadStatus::Paused
                     )
                 })
-                .cloned()
                 .collect();
+            detail_overflow = refs.len().saturating_sub(64);
+            let mut list: Vec<DownloadItem> =
+                refs.into_iter().take(64).cloned().collect();
             if list.is_empty() {
                 list = self.snapshot.items.iter().take(5).cloned().collect();
-            }
-            detail_overflow = list.len().saturating_sub(64);
-            if detail_overflow > 0 {
-                list.truncate(64);
             }
             list
         } else {

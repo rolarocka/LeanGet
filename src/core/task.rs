@@ -564,8 +564,11 @@ impl DownloadEngine {
             .unwrap_or(true);
         let state = Arc::clone(&self.state);
         let owned = item.clone();
+        let shutdown_flag = Arc::clone(&self.shutting_down);
         let (finalized, outcome) =
-            tokio::task::spawn_blocking(move || finalize_on_disk(&state, owned, write_motw))
+            tokio::task::spawn_blocking(move || {
+                finalize_on_disk(&state, owned, write_motw, &shutdown_flag)
+            })
                 .await
                 .map_err(|err| TaskAbort::Failed(err.to_string()))?;
         *item = finalized;
@@ -860,7 +863,14 @@ fn finalize_on_disk(
     state: &Mutex<EngineState>,
     item: DownloadItem,
     write_motw: bool,
+    shutting_down: &AtomicBool,
 ) -> (DownloadItem, Result<(), TaskAbort>) {
+    if shutting_down.load(Ordering::SeqCst) {
+        return (
+            item,
+            Err(TaskAbort::Failed("shutting down".to_string())),
+        );
+    }
     // A truncated/forged .part whose meta claims full segments must not be
     // published as complete (zero-filled gaps would pass silently).
     if let Some(total) = item.total_bytes
@@ -900,6 +910,14 @@ fn finalize_on_disk(
         }
     }
     let marker = DownloadEngine::claim_marker_for(&item.target_path);
+    if shutting_down.load(Ordering::SeqCst) {
+        let _ = fs::remove_file(&item.target_path);
+        let _ = fs::remove_file(&marker);
+        return (
+            item,
+            Err(TaskAbort::Failed("shutting down".to_string())),
+        );
+    }
     if let Err(err) = atomic_fs::rename_with_retry(&item.part_path, &item.target_path) {
         // The placeholder is the empty file claiming just created.
         let _ = fs::remove_file(&item.target_path);

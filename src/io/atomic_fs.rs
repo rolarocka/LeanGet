@@ -234,10 +234,12 @@ pub fn write_zone_identifier(
     let mut content = String::from("[ZoneTransfer]\r\nZoneId=3\r\n");
     if let Some(ref_url) = referrer.map(str::trim).filter(|s| !s.is_empty()) {
         let safe_ref = strip_zone_control_chars(&crate::core::log_redact::redact_log_text(ref_url));
+        let safe_ref = safe_ref.split(['?', '#']).next().unwrap_or(&safe_ref);
         content.push_str(&format!("ReferrerUrl={safe_ref}\r\n"));
     }
     if let Some(host) = host_url.map(str::trim).filter(|s| !s.is_empty()) {
         let safe_host = strip_zone_control_chars(&crate::core::log_redact::redact_log_text(host));
+        let safe_host = safe_host.split(['?', '#']).next().unwrap_or(&safe_host);
         content.push_str(&format!("HostUrl={safe_host}\r\n"));
     }
 

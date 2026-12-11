@@ -12,7 +12,9 @@ pub fn redact_log_text(input: &str) -> String {
             .replace("%25", "%")
             .replace("%26", "&")
             .replace("%3D", "=")
-            .replace("%3d", "=");
+            .replace("%3d", "=")
+            .replace("%2E", ".")
+            .replace("%2e", ".");
         if next == decoded {
             break;
         }
@@ -72,7 +74,7 @@ fn redact_pass(input: &str) -> String {
 
     fn normalized_param_name(name: &str) -> String {
         name.chars()
-            .filter(|c| *c != '-' && *c != '_')
+            .filter(|c| *c != '-' && *c != '_' && *c != '+')
             .map(|c| c.to_ascii_lowercase())
             .collect()
     }
@@ -97,7 +99,7 @@ fn redact_pass(input: &str) -> String {
                 let mut i = 0;
                 while i < name_bytes.len() {
                     let b = name_bytes[i];
-                    if b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.' {
+                    if b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.' || b == b'+' {
                         i += 1;
                     } else if b == b'%'
                         && i + 2 < name_bytes.len()
@@ -212,7 +214,7 @@ fn mask_bare_assignments(text: &str) -> String {
             let name_start = j;
             while j < bytes.len() {
                 let b = bytes[j];
-                if b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.' {
+                if b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.' || b == b'+' {
                     j += 1;
                 } else if b == b'%'
                     && j + 2 < bytes.len()
@@ -254,7 +256,7 @@ fn mask_bare_assignments(text: &str) -> String {
                     }
                     let normalized = decode_percent_name(&text[name_start..j])
                         .chars()
-                        .filter(|c| *c != '-' && *c != '_')
+                        .filter(|c| *c != '-' && *c != '_' && *c != '+')
                         .map(|c| c.to_ascii_lowercase())
                         .collect::<String>();
                     if name_is_sensitive(&normalized) {
