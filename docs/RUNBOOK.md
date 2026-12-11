@@ -2886,3 +2886,45 @@ build), tray/Mini visuals and DPI walk, M2 VRAM (counter frozen, section
 total-path caps for download targets, UI frame-cost measurements
 (AR-004/005), and the owner decisions (public switch, custody
 whereabouts, store accounts, SignPath, PR CI quota).
+
+## 59. Window-recreation leak in GPUI 0.2.2 - measured 2026-12-11 (owner GUI walk)
+
+Owner observation during the GUI walk: RAM climbs steadily with every
+window open/minimize/Mini cycle. Measured on this PC (portable build,
+Private Bytes / handle / thread counts):
+
+- **Idle is flat:** 60 s with the full window open held 136.5 MB
+  private / 65.6 MB working set, no drift - there is no time-based leak
+  in the tick, diag log (rotates at 256 KB) or persister.
+- **Every tray<->window cycle leaks:** close to tray kept the grown
+  footprint; each reopen added ~32 MB private, +24 threads and +137
+  handles (136 MB/35 thr -> 167 MB/59 -> 200 MB/83 -> 232 MB/107 over
+  three cycles). Nothing is given back on close.
+- **Attribution: GPUI 0.2.2 itself.** A minimal repro (empty GPUI app
+  in a temp crate, five `Application::new().run()` cycles, zero
+  LeanGet code) shows the same growth per cycle (+~100 handles,
+  +14 threads, ~+57 MB in a debug build) and flatlines afterwards.
+  `Application` creation spawns platform state (threads/handles) that
+  process drop does not reclaim; our tray design creates a fresh
+  `Application` per window session (`run_full_window` /
+  `run_mini_window`), so it inherits the leak once per reopen.
+
+Options (owner decision, not taken autonomously):
+
+1. **Accept and document (current):** ~32 MB (release) per reopen;
+   a few cycles a day are negligible, pathological toggling is not.
+   The "~0 VRAM" wording stays accurate for the GPU side in the
+   moments after close; RAM growth is the cost.
+2. **Single long-lived `Application`** (restructure): one
+   `Application::new().run()` for the process lifetime, windows
+   opened/removed inside it, tray = zero windows. Kills the leak but
+   keeps the platform/DirectX devices resident in tray mode, giving
+   up the 0-VRAM tray property the loop-return design exists for.
+   Significant refactor of the `AppMode` loop + full GUI
+   re-verification.
+3. **Report upstream** (GPUI 0.2.2 Windows platform lifecycle) with
+   the minimal repro; revisit when GPUI fixes drop/reclaim.
+
+Continuation: this section is the decision record; pick 1/2/3 (or 1+3)
+and the restructure, if chosen, becomes its own scoped project with a
+fresh GUI walk.
