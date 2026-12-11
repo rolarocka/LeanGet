@@ -2849,3 +2849,40 @@ build), tray/Mini visuals and DPI walk, M2 VRAM (counter frozen, section
 scroll-to-focused runtime verification, total-path length caps, UI
 frame-cost measurements (AR-004/005), and the owner decisions (public
 switch, custody whereabouts, store accounts, SignPath, PR CI quota).
+
+## 58. PC session slice 6 - VM commit verified, context menu keyboard (AR-043) - 2026-12-11
+
+- **VM commit `fb52d09` verified on the PC** (archive total path/depth
+  caps in `safe_archive_target`: 64 components / 1,024 UTF-16 units;
+  `needless_bool` allows on the cfg(test) image gates): clippy
+  `-D warnings` clean on the PC toolchain (the allows are inert here),
+  full `cargo test` green including
+  `archive_target_total_path_and_depth_are_capped`, release build and
+  both portable smokes pass. The caps close the last §52 open item from
+  the extraction side; download target paths still rely on filename
+  sanitization plus the longPathAware manifest.
+- **AR-043 context-menu keyboard operation:** menu items are now real
+  focus stops. `context_menu_item` takes the item's focus handle
+  (built for all twelve items at open time and carried in
+  `RowContextMenu.handles`, since render only borrows the menu),
+  tracks focus with the usual ring, and activates on Enter/Space via
+  the same `focus_button` semantics as the row buttons - click and
+  keyboard share one `Rc` action closure. Opening the menu focuses
+  the first item (status-dependent: completed -> Open file,
+  finalizing -> Cancel post-processing, else Pause/Resume) via the
+  existing `pending_focus_restore` path; closing by activation
+  restores focus to the row toggle handle, mirroring the pre-existing
+  Escape path. Arrow-key navigation between items is still open (Tab /
+  Shift-Tab traverse the items through GPUI focus order).
+- Runtime note: the menu keyboard walk itself is compile- and
+  pattern-verified (same primitives as the speed menu and row buttons,
+  which are exercised by the live UI walks in section 28/25), but a
+  rendered right-click -> Tab -> Enter pass has not been driven on
+  glass yet; visuals (menu, Mini, DPI) remain the open GUI walk.
+
+Still open: Sandbox update E2E (AR-001, owner decision on a test-feed
+build), tray/Mini visuals and DPI walk, M2 VRAM (counter frozen, section
+55), context-menu arrow keys, scroll-to-focused runtime verification,
+total-path caps for download targets, UI frame-cost measurements
+(AR-004/005), and the owner decisions (public switch, custody
+whereabouts, store accounts, SignPath, PR CI quota).

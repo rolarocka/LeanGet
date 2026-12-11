@@ -395,6 +395,11 @@ pub struct MainView {
     pending_focus_restore: Option<FocusHandle>,
     /// Anchored right-click context menu for a download row.
     context_menu: Option<RowContextMenu>,
+    /// Whether the context menu was open last render (close transitions
+    /// restore focus to the row toggle, mirroring the Escape path).
+    context_menu_was_open: bool,
+    /// Row of the most recently opened context menu, for focus restore.
+    last_context_menu_id: Option<DownloadId>,
     /// Remote-ZIP picker overlay (inspect a `.zip` URL and extract selected entries).
     zip_preview: ZipPreviewController,
 }
@@ -490,6 +495,8 @@ fn row_controls(status: &DownloadStatus, had_cookies: bool, show_copy_hash: bool
 struct RowContextMenu {
     id: DownloadId,
     position: gpui::Point<gpui::Pixels>,
+    /// Per-item focus handles, built at open time (render only borrows the menu).
+    handles: HashMap<&'static str, FocusHandle>,
 }
 
 impl MainView {
@@ -757,6 +764,8 @@ impl MainView {
         settings_return_focus: None,
         pending_focus_restore: None,
             context_menu: None,
+        context_menu_was_open: false,
+        last_context_menu_id: None,
             zip_preview: ZipPreviewController::new(),
         };
         if this.shared.power_countdown().is_some() {
@@ -1674,9 +1683,50 @@ impl MainView {
             .on_mouse_down(
                 gpui::MouseButton::Right,
                 cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                    // Build every item's focus handle up front (render only
+                    // borrows the menu, so it cannot create them there) and
+                    // focus the first item: Tab/Enter then operate the menu
+                    // like the row buttons, Escape restores (AR-043).
+                    let mut handles: HashMap<&'static str, FocusHandle> = HashMap::new();
+                    for key in [
+                        "ctx-open",
+                        "ctx-reveal",
+                        "ctx-copy-hash",
+                        "ctx-sha",
+                        "ctx-toggle",
+                        "ctx-start-now",
+                        "ctx-update-url",
+                        "ctx-cancel-post",
+                        "ctx-reveal-part",
+                        "ctx-inspect-zip",
+                        "ctx-copy-url",
+                        "ctx-remove",
+                    ] {
+                        handles.insert(key, this.control_handle(key, cx));
+                    }
+                    let first = this
+                        .snapshot
+                        .items
+                        .iter()
+                        .find(|i| i.id == id)
+                        .map(|i| {
+                            if matches!(i.status, DownloadStatus::Completed) {
+                                "ctx-open"
+                            } else if matches!(i.status, DownloadStatus::Finalizing) {
+                                "ctx-cancel-post"
+                            } else {
+                                "ctx-toggle"
+                            }
+                        })
+                        .unwrap_or("ctx-toggle");
+                    if let Some(handle) = handles.get(first).cloned() {
+                        this.pending_focus_restore = Some(handle);
+                    }
+                    this.last_context_menu_id = Some(id);
                     this.context_menu = Some(RowContextMenu {
                         id,
                         position: ev.position,
+                        handles,
                     });
                     this.show_speed_menu = false;
                     cx.notify();
@@ -2028,6 +2078,22 @@ impl Focusable for MainView {
 
 impl Render for MainView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Context-menu close by activation (Escape sets its own restore):
+        // return focus to the row toggle, mirroring the Escape path.
+        if self.context_menu_was_open && self.context_menu.is_none() {
+            self.context_menu_was_open = false;
+            if self.pending_focus_restore.is_none()
+                && let Some(id) = self.last_context_menu_id
+                && let Some(handle) = self
+                    .focus_handles
+                    .get(&SharedString::from(format!("tog-{}", id.0)))
+                    .cloned()
+            {
+                self.pending_focus_restore = Some(handle);
+            }
+        } else if self.context_menu.is_some() {
+            self.context_menu_was_open = true;
+        }
         if let Some(handle) = self.pending_focus_restore.take() {
             window.focus(&handle);
         }
@@ -3069,24 +3135,30 @@ impl Render for MainView {
                                             "ctx-open",
                                             "Open file",
                                             theme.text_primary,
-                                            cx.listener(move |this, _, _, cx| {
+                                            ctx_handle(&menu, "ctx-open"),
+                                            ctx_focused(&menu, "ctx-open", window),
+                                            cx,
+                                            move |this, _, cx| {
                                                 shell::open_file(open_path.clone());
                                                 this.context_menu = None;
                                                 cx.notify();
-                                            }),
+                                            },
                                         ))
                                         .child(context_menu_item(
                                             theme,
                                             "ctx-reveal",
                                             "Reveal in Explorer",
                                             theme.text_primary,
-                                            cx.listener(move |this, _, _, cx| {
+                                            ctx_handle(&menu, "ctx-reveal"),
+                                            ctx_focused(&menu, "ctx-reveal", window),
+                                            cx,
+                                            move |this, _, cx| {
                                                 shell::reveal(
                                                     rev_path.clone(),
                                                 );
                                                 this.context_menu = None;
                                                 cx.notify();
-                                            }),
+                                            },
                                         ))
                                         .when(has_computed_hash, |m| {
                                             m.child(context_menu_item(
@@ -3094,11 +3166,14 @@ impl Render for MainView {
                                                 "ctx-copy-hash",
                                                 "Copy SHA-256",
                                                 theme.accent_text,
-                                                cx.listener(move |this, _, _, cx| {
+                                                ctx_handle(&menu, "ctx-copy-hash"),
+                                                ctx_focused(&menu, "ctx-copy-hash", window),
+                                                cx,
+                                                move |this, _, cx| {
                                                     this.copy_hash(id, cx);
                                                     this.context_menu = None;
                                                     cx.notify();
-                                                }),
+                                                },
                                             ))
                                         })
                                         .when(!has_computed_hash, |m| {
@@ -3107,11 +3182,14 @@ impl Render for MainView {
                                                 "ctx-sha",
                                                 "Verify SHA-256",
                                                 theme.text_primary,
-                                                cx.listener(move |this, _, _, cx| {
+                                                ctx_handle(&menu, "ctx-sha"),
+                                                ctx_focused(&menu, "ctx-sha", window),
+                                                cx,
+                                                move |this, _, cx| {
                                                     this.verify_sha256(id, sha_path.clone(), cx);
                                                     this.context_menu = None;
                                                     cx.notify();
-                                                }),
+                                                },
                                             ))
                                         })
                                     })
@@ -3125,7 +3203,10 @@ impl Render for MainView {
                                                 ToggleAction::Resume => "Resume",
                                             },
                                             theme.text_primary,
-                                            cx.listener(move |this, _, _, cx| {
+                                            ctx_handle(&menu, "ctx-toggle"),
+                                            ctx_focused(&menu, "ctx-toggle", window),
+                                            cx,
+                                            move |this, _, cx| {
                                                 match toggle {
                                                     ToggleAction::Pause => {
                                                         this.shared.engine.pause(id)
@@ -3136,7 +3217,7 @@ impl Render for MainView {
                                                 }
                                                 this.context_menu = None;
                                                 cx.notify();
-                                            }),
+                                            },
                                         ))
                                         .when(is_queued, |m| {
                                             m.child(context_menu_item(
@@ -3144,11 +3225,14 @@ impl Render for MainView {
                                                 "ctx-start-now",
                                                 "Start now",
                                                 theme.text_primary,
-                                                cx.listener(move |this, _, _, cx| {
+                                                ctx_handle(&menu, "ctx-start-now"),
+                                                ctx_focused(&menu, "ctx-start-now", window),
+                                                cx,
+                                                move |this, _, cx| {
                                                     this.shared.engine.start_now(id);
                                                     this.context_menu = None;
                                                     cx.notify();
-                                                }),
+                                                },
                                             ))
                                         })
                                         // Like the row buttons: only a stopped download can be relinked.
@@ -3158,11 +3242,14 @@ impl Render for MainView {
                                                 "ctx-update-url",
                                                 "Update URL",
                                                 theme.text_primary,
-                                                cx.listener(move |this, _, _, cx| {
+                                                ctx_handle(&menu, "ctx-update-url"),
+                                                ctx_focused(&menu, "ctx-update-url", window),
+                                                cx,
+                                                move |this, _, cx| {
                                                     this.update_row_url(id, cx);
                                                     this.context_menu = None;
                                                     cx.notify();
-                                                }),
+                                                },
                                             ))
                                         })
                                     })
@@ -3172,11 +3259,14 @@ impl Render for MainView {
                                             "ctx-cancel-post",
                                             "Cancel post-processing",
                                             theme.text_primary,
-                                            cx.listener(move |this, _, _, cx| {
+                                            ctx_handle(&menu, "ctx-cancel-post"),
+                                            ctx_focused(&menu, "ctx-cancel-post", window),
+                                            cx,
+                                            move |this, _, cx| {
                                                 this.shared.engine.cancel_post_processing(id);
                                                 this.context_menu = None;
                                                 cx.notify();
-                                            }),
+                                            },
                                         ))
                                     })
                                     .when(!is_completed, |m| {
@@ -3188,13 +3278,16 @@ impl Render for MainView {
                                             "ctx-reveal-part",
                                             "Reveal in Explorer",
                                             theme.text_primary,
-                                            cx.listener(move |this, _, _, cx| {
+                                            ctx_handle(&menu, "ctx-reveal-part"),
+                                            ctx_focused(&menu, "ctx-reveal-part", window),
+                                            cx,
+                                            move |this, _, cx| {
                                                 shell::reveal(
                                                     rev_path.clone(),
                                                 );
                                                 this.context_menu = None;
                                                 cx.notify();
-                                            }),
+                                            },
                                         ))
                                     })
                                     .when(looks_like_zip_url(&item_url), |m| {
@@ -3204,9 +3297,12 @@ impl Render for MainView {
                                             "ctx-inspect-zip",
                                             "Inspect ZIP…",
                                             theme.accent_text,
-                                            cx.listener(move |this, _, window, cx| {
+                                            ctx_handle(&menu, "ctx-inspect-zip"),
+                                            ctx_focused(&menu, "ctx-inspect-zip", window),
+                                            cx,
+                                            move |this, window, cx| {
                                                 this.open_zip_preview(zip_item.clone(), window, cx);
-                                            }),
+                                            },
                                         ))
                                     })
                                     .child(context_menu_item(
@@ -3214,13 +3310,16 @@ impl Render for MainView {
                                         "ctx-copy-url",
                                         "Copy URL",
                                         theme.text_primary,
-                                        cx.listener(move |this, _, _, cx| {
+                                        ctx_handle(&menu, "ctx-copy-url"),
+                                        ctx_focused(&menu, "ctx-copy-url", window),
+                                        cx,
+                                        move |this, _, cx| {
                                             cx.write_to_clipboard(ClipboardItem::new_string(
                                                 item_url.clone(),
                                             ));
                                             this.context_menu = None;
                                             cx.notify();
-                                        }),
+                                        },
                                     ))
                                     .when(!is_finalizing, |m| {
                                         m.child(div().h(px(1.0)).my_0p5().bg(theme.border))
@@ -3233,11 +3332,14 @@ impl Render for MainView {
                                                     "Cancel & delete partial"
                                                 },
                                                 theme.danger,
-                                                cx.listener(move |this, _, _, cx| {
+                                                ctx_handle(&menu, "ctx-remove"),
+                                                ctx_focused(&menu, "ctx-remove", window),
+                                                cx,
+                                                move |this, _, cx| {
                                                     this.shared.engine.cancel_remove(id, false);
                                                     this.context_menu = None;
                                                     cx.notify();
-                                                }),
+                                                },
                                             ))
                                     }),
                             ),
@@ -3530,24 +3632,57 @@ impl Render for MainView {
     }
 }
 
+/// Focus handle for a context-menu item, built when the menu opened.
+fn ctx_handle<'a>(menu: &'a RowContextMenu, id: &'static str) -> &'a FocusHandle {
+    menu.handles
+        .get(id)
+        .expect("all context menu item handles are built at open")
+}
+
+fn ctx_focused(menu: &RowContextMenu, id: &'static str, window: &Window) -> bool {
+    menu.handles.get(id).is_some_and(|h| h.is_focused(window))
+}
+
+/// One activation action shared by click and keyboard (Enter/Space).
+type ContextMenuActivate = dyn Fn(&mut MainView, &mut Window, &mut Context<MainView>);
+
+#[allow(clippy::too_many_arguments)] // theme+label+color+focus+action; 12 call sites share this shape
 fn context_menu_item(
     theme: ThemeTokens,
     id: impl Into<gpui::ElementId>,
     label: impl Into<SharedString>,
     text_color: gpui::Hsla,
-    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+    handle: &FocusHandle,
+    focused: bool,
+    cx: &Context<MainView>,
+    on_activate: impl Fn(&mut MainView, &mut Window, &mut Context<MainView>) + 'static,
 ) -> gpui::Stateful<gpui::Div> {
+    let activate: std::rc::Rc<ContextMenuActivate> =
+        std::rc::Rc::new(on_activate);
+    let click_activate = activate.clone();
     div()
         .id(id)
         .w_full()
         .px_2()
         .py_1p5()
         .rounded(metrics::RADIUS_MD)
+        .border_1()
+        .border_color(gpui::transparent_black())
         .text_xs()
         .text_color(text_color)
         .cursor_pointer()
+        .track_focus(handle)
+        .tab_stop(true)
+        .when(focused, |el| el.border_color(theme.text_primary))
         .hover(move |s| s.bg(theme.surface_hover))
-        .on_click(on_click)
+        .on_click(cx.listener(move |this, _, window, cx| {
+            click_activate(this, window, cx);
+        }))
+        .on_key_down(cx.listener(move |this, ev: &gpui::KeyDownEvent, window, cx| {
+            if is_activation_key(ev) {
+                activate(this, window, cx);
+            }
+        }))
         .child(label.into())
 }
 
