@@ -56,8 +56,15 @@ if (-not $SkipChecks) {
     }
     $freshLicenses = Join-Path $env:TEMP 'leanget-THIRD_PARTY_LICENSES.fresh.txt'
     $env:LEANGET_LICENSES_STRICT = '1'
-    cargo metadata --format-version 1 --locked --filter-platform x86_64-pc-windows-msvc | node packaging\gen-third-party-licenses.js $freshLicenses
+    # Feed via a temp file instead of a pwsh native pipeline: piping the
+    # multi-MB cargo metadata output through pwsh can break the pipe.
+    $metadataJson = Join-Path $env:TEMP 'leanget-cargo-metadata.json'
+    cargo metadata --format-version 1 --locked --filter-platform x86_64-pc-windows-msvc > $metadataJson
+    if ($LASTEXITCODE -ne 0) { throw 'cargo metadata failed' }
+    $genCmd = 'node packaging\gen-third-party-licenses.js "' + $freshLicenses + '" < "' + $metadataJson + '"'
+    & cmd.exe /c $genCmd
     if ($LASTEXITCODE -ne 0) { throw 'license generator failed' }
+    Remove-Item $metadataJson -ErrorAction SilentlyContinue
     if ((Get-FileHash 'THIRD_PARTY_LICENSES.txt' -Algorithm SHA256).Hash -ne (Get-FileHash $freshLicenses -Algorithm SHA256).Hash) {
         throw 'THIRD_PARTY_LICENSES.txt is stale; regenerate and commit'
     }
