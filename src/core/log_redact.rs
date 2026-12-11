@@ -21,7 +21,9 @@ pub fn redact_log_text(input: &str) -> String {
             .replace("%3b", ";")
             .replace("%3F", "?")
             .replace("%3f", "?")
-            .replace("%23", "#");
+            .replace("%23", "#")
+            .replace("%3A", ":")
+            .replace("%3a", ":");
         if next == decoded {
             break;
         }
@@ -80,7 +82,10 @@ fn redact_pass(input: &str) -> String {
     };
 
     fn normalized_param_name(name: &str) -> String {
-        name.chars()
+        // Cut at '=': an encoded separator inside the scanned name
+        // (`token%3d…`) decodes to one, and the part before it is the name.
+        name.split('=').next().unwrap_or(name)
+            .chars()
             .filter(|c| *c != '-' && *c != '_' && *c != '+' && *c != '[' && *c != ']')
             .map(|c| c.to_ascii_lowercase())
             .collect()
@@ -268,6 +273,27 @@ fn mask_bare_assignments(text: &str) -> String {
                     {
                         k += 1;
                     }
+                    // `Authorization = Bearer SECRET`: a scheme word as the
+                    // whole value means the real credential is the *next*
+                    // token — masking only the scheme would leak it.
+                    let first_token = &text[value_start..k];
+                    if first_token.eq_ignore_ascii_case("bearer")
+                        || first_token.eq_ignore_ascii_case("basic")
+                    {
+                        let mut m = k;
+                        while m < bytes.len() && (bytes[m] == b' ' || bytes[m] == b'\t') {
+                            m += 1;
+                        }
+                        while m < bytes.len()
+                            && !matches!(
+                                bytes[m],
+                                b' ' | b'\t' | b'"' | b'\'' | b',' | b'}' | b'&' | b';' | b'<' | b')'
+                            )
+                        {
+                            m += 1;
+                        }
+                        k = m;
+                    }
                     let normalized = decode_percent_name(&text[name_start..j])
                         .chars()
                         .filter(|c| *c != '-' && *c != '_' && *c != '+')
@@ -294,19 +320,34 @@ fn mask_bare_assignments(text: &str) -> String {
 /// pass cannot see those shapes.
 fn mask_header_literals(text: &str) -> String {
     let mut out = text.to_string();
-    for header in [
-        "authorization:",
-        "cookie:",
-        "proxy-authorization:",
-        "set-cookie:",
-    ] {
+    for header in ["authorization", "cookie", "proxy-authorization", "set-cookie"] {
         let mut search_from = 0;
         loop {
             let lower = out.to_ascii_lowercase();
             let Some(rel) = lower[search_from..].find(header) else {
                 break;
             };
-            let mut value_start = search_from + rel + header.len();
+            let name_start = search_from + rel;
+            // Word boundary before the name (avoid `xauthorization:`).
+            if name_start > 0
+                && (out.as_bytes()[name_start - 1].is_ascii_alphanumeric()
+                    || out.as_bytes()[name_start - 1] == b'-')
+            {
+                search_from = name_start + header.len();
+                continue;
+            }
+            // Spaces/tabs may surround the colon (`Authorization = Bearer …`).
+            let mut after_name = name_start + header.len();
+            while after_name < out.len()
+                && matches!(out.as_bytes()[after_name], b' ' | b'\t')
+            {
+                after_name += 1;
+            }
+            if after_name >= out.len() || out.as_bytes()[after_name] != b':' {
+                search_from = name_start + header.len();
+                continue;
+            }
+            let mut value_start = after_name + 1;
             while value_start < out.len()
                 && matches!(out.as_bytes()[value_start], b' ' | b'\t')
             {

@@ -3376,6 +3376,12 @@ impl Render for MainView {
                                                 .child(
                                                     div()
                                                         .text_size(px(14.0))
+                                                        .line_clamp(1)
+                                                        .text_ellipsis()
+                                                        .tooltip(text_tooltip(
+                                                            theme,
+                                                            display_name.clone(),
+                                                        ))
                                                         .child(display_name),
                                                 )
                                                 .child(

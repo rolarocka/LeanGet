@@ -731,13 +731,24 @@ fn backup_corrupt_file(path: &Path) {
             candidate.display()
         );
         // The original stays in place and the next save will replace it, so keep a copy —
-        // bounded like a read, so an oversized/planted file cannot fill the disk here.
-        let copy_result = fs::metadata(path).map(|m| m.len()).unwrap_or(0) > MAX_CONFIG_BYTES as u64;
-        let copy_result = if copy_result {
-            Err(std::io::Error::other("source exceeds the backup size cap"))
-        } else {
-            fs::copy(path, &candidate).map(|_| ())
-        };
+        // stream-bounded like a read (`take(cap+1)`), so a source that grows
+        // or is swapped after the metadata precheck cannot fill the disk.
+        let copy_result = (|| -> std::io::Result<()> {
+            use std::io::{Read, Write};
+            if fs::metadata(path).map(|m| m.len()).unwrap_or(0) > MAX_CONFIG_BYTES as u64 {
+                return Err(std::io::Error::other("source exceeds the backup size cap"));
+            }
+            let mut src = fs::File::open(path)?;
+            let mut dst = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&candidate)?;
+            let copied = std::io::copy(&mut src.take(MAX_CONFIG_BYTES as u64 + 1), &mut dst)?;
+            if copied > MAX_CONFIG_BYTES as u64 {
+                return Err(std::io::Error::other("source exceeds the backup size cap"));
+            }
+            dst.flush()
+        })();
         if let Err(copy_err) = copy_result {
             eprintln!(
                 "[leanget] cannot back up {} to {}: {copy_err}",

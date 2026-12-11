@@ -227,6 +227,10 @@ impl DownloadEngine {
         panic_guard.disarm();
 
         if is_removed {
+            // Counted like the engine's tracked deletions: during quit the
+            // bounded deletion wait must cover these too, or a late delete
+            // can land after the pipe release on a successor's re-added file.
+            self.deletion_jobs_in_flight.fetch_add(1, Ordering::SeqCst);
             remove_file_async(item.part_path.clone()).await;
             remove_file_async(item.meta_path.clone()).await;
             // The download finished in the instant before the removal was observed: honour the
@@ -234,6 +238,7 @@ impl DownloadEngine {
             if finished_ok && delete_target {
                 remove_file_async(item.target_path.clone()).await;
             }
+            self.deletion_jobs_in_flight.fetch_sub(1, Ordering::SeqCst);
         }
 
         if should_persist {
@@ -645,11 +650,16 @@ impl DownloadEngine {
             .unwrap_or((true, false, false));
 
         let is_cancelled = || {
-            // The final flush also stops remaining steps: quit is tearing
-            // down, and the persisted Finalizing state (re-synthesized on
-            // load if needed) resumes the work next start with the file
-            // still in place.
+            // The final flush (and, during quit teardown, the shutdown
+            // gate itself) stops remaining steps: quit is tearing down,
+            // and the persisted Finalizing state (re-synthesized on load
+            // if needed) resumes the work next start with the file still
+            // in place. A firing power action likewise must not let
+            // hash/extract/recycle keep writing files into the OS
+            // sleep/shutdown.
             self.final_flush_done.load(Ordering::SeqCst)
+                || self.shutting_down.load(Ordering::SeqCst)
+                || self.power_firing.load(Ordering::SeqCst)
                 || matches!(
                     *cancel_rx.borrow(),
                     StopReason::CancelPostProcessing | StopReason::CancelRemove
@@ -716,7 +726,7 @@ impl DownloadEngine {
             watcher.abort();
             let was_cancelled = flag.load(Ordering::SeqCst);
             match outcome {
-                Ok(Ok(true)) if recycle_archive && !was_cancelled => {
+                Ok(Ok(true)) if recycle_archive && !was_cancelled && !is_cancelled() => {
                     // SHFileOperationW is synchronous shell work; keep it off the
                     // 2-worker runtime like the hash/extract steps above.
                     let recycle_path = archive_path.clone();

@@ -69,6 +69,29 @@ pub fn note_restart_intent() {
     RESTART_INTENT.store(true, Ordering::SeqCst);
 }
 
+/// Set while the restart-apply thread runs (cleared by guard on every exit).
+static RESTART_APPLY_RUNNING: AtomicBool = AtomicBool::new(false);
+
+/// Whether a user-requested restart-apply thread is still running. The quit
+/// path waits boundedly for it so process exit does not kill it mid-verify
+/// while the intent silently suppresses the on-exit apply.
+pub fn restart_intent_pending() -> bool {
+    RESTART_INTENT.load(Ordering::SeqCst) && RESTART_APPLY_RUNNING.load(Ordering::SeqCst)
+}
+
+struct RestartApplyRunningGuard;
+impl RestartApplyRunningGuard {
+    fn enter() -> Self {
+        RESTART_APPLY_RUNNING.store(true, Ordering::SeqCst);
+        Self
+    }
+}
+impl Drop for RestartApplyRunningGuard {
+    fn drop(&mut self) {
+        RESTART_APPLY_RUNNING.store(false, Ordering::SeqCst);
+    }
+}
+
 /// Set while a package download runs on the detached update thread, so quit/apply
 /// paths never race a half-staged package (its digest record is written only on
 /// completion). The update UI thread is detached by design; this flag is the gate.
@@ -713,6 +736,21 @@ fn verify_pending_package(pending: &VelopackAsset) -> Result<(), String> {
             return Err(err);
         }
     };
+    // An existing record that does not describe this pending package (stale
+    // or displaced) must not silently downgrade the apply to the
+    // no-digest legacy path: fail, and drop only the record (the package
+    // itself is Velopack's pending file; a fresh check re-records it).
+    if let Some(record) = &record
+        && (record.version != pending.Version
+            || record.file_name != pending.FileName
+            || record.sha256.trim().is_empty())
+    {
+        let _ = std::fs::remove_file(staged_package_path());
+        return Err(
+            "staged-package digest record does not match the pending update; refusing to apply unverified"
+                .to_string(),
+        );
+    }
     let result = verify_staged_package_with_record(pending, &path, record.as_ref());
     if let Err(err) = &result
         && (err.contains("failed its integrity check") || err.contains("signed feed announced"))
@@ -758,6 +796,7 @@ fn apply_pending(
 /// Starts the Velopack updater, which waits for this process to exit, applies the downloaded
 /// package and starts LeanGet again. The caller must then quit LeanGet normally (state flush).
 pub fn restart_to_apply(manager: &UpdateManager) -> Result<(), String> {
+    let _running = RestartApplyRunningGuard::enter();
     // Claim apply first, then the download gate, and only then fetch the
     // pending asset: no new download can rewrite the staged package (or its
     // digest record) in the window between claiming and applying. The claim

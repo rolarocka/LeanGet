@@ -2387,3 +2387,66 @@ TOCTOU (needs handle-verified open), archive mid-extraction swap (needs
 a Windows probe), total-path length caps, Velopack verify→apply seam,
 shell verbatim paths beyond the manifest flag, tray/identity
 negative-test fixtures, PR CI quota decision.
+
+## 48. AIO review round 16 — sixteenth phone wave - 2026-12-11
+
+Fresh blind round on `281f495`, then fixes (same compile caveat):
+
+- **Post-processing gates:** the shutdown and power gates now count as a
+  cancel for unstarted post-processing steps (not just the final flush),
+  so hash/extract/recycle cannot keep writing files into a firing
+  power action or quit teardown; the recycle step additionally
+  rechecks before spawning.
+- **Quit absorbing:** `request_mode` refuses non-Quit sends once Quit
+  was requested or the engine is shutting down — a stale/concurrent
+  Full/Mini/Tray send can no longer overwrite Quit in the mode watch.
+- **Record mismatch:** an existing digest record that does not describe
+  the pending package (version/name/empty digest) now fails the apply
+  and deletes only the record, instead of silently downgrading to the
+  no-digest legacy accept.
+- **Remote-ZIP gates:** `inspect_remote_zip` and
+  `extract_remote_zip_entries` refuse while shutting down or while a
+  power action fires (they were counted by no quit wait).
+- **Tracked removals:** the task-completion removed-branch deletions
+  now increment `deletion_jobs_in_flight`, so quit's bounded deletion
+  wait covers them (no late delete onto a successor's file).
+- **Sweep latch:** the startup artifact sweep honors the final-flush
+  latch like the other tracked deletions.
+- **Restart-apply wait:** quit boundedly waits (10 s) for a running
+  restart-apply thread (`restart_intent_pending`, RAII-tracked) before
+  releasing the runtime — killing it mid-verify no longer silently
+  defers the update while the intent suppresses the on-exit apply.
+- **Redaction residuals:** parameter-name normalization cuts at `=` (an
+  encoded `%3d` inside a scanned name no longer hides sensitivity);
+  `%3A` joins the separator decode; `Authorization = Bearer SECRET`
+  shapes are masked (spaces around the colon in header literals, and a
+  bare assignment whose value is just the scheme word also masks the
+  following token).
+- **Range overflow:** the single-stream 206 validation uses
+  `checked_add(1)` — a hostile `Content-Range` end of `u64::MAX` can no
+  longer wrap the comparison.
+- **ZIP64 local precheck:** an EOCD count of `0xFFFF` (ZIP64 sentinel,
+  always above the 50k cap) is rejected at the precheck instead of
+  falling through to a full central-directory parse.
+- **Corrupt-backup copy:** streams with `take(cap+1)` into an
+  exclusive-created candidate (no unbounded copy of a growing/swapped
+  source).
+- **Token-reader error:** the too-small-SID path reports
+  `ERROR_INSUFFICIENT_BUFFER` explicitly instead of a possibly-stale
+  last-error.
+- **ZIP header:** the preview title truncates with ellipsis and carries
+  the full name as a tooltip.
+- **PRIVACY:** proxy-drop paragraph updated for the blocking sentinel,
+  date bumped to 2026-12-11.
+
+Verified already-correct (no change): loaded URL/userinfo scrub at
+engine startup (LG-019) and stored filename/target re-sanitization on
+load — candidates that only read the config loader.
+
+Still open: section 33 steps 2-5, tick-clone/frame-cost designs (measure
+first), context-menu keyboard operation and virtualized-list
+scroll-to-focused (GPUI design + compile), `.part` check-then-open
+TOCTOU (needs handle-verified open), archive mid-extraction swap (needs
+a Windows probe), total-path length caps, Velopack verify→apply seam,
+shell verbatim paths beyond the manifest flag, tray/identity
+negative-test fixtures, PR CI quota decision.

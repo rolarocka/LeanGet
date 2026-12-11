@@ -927,6 +927,22 @@ fn main() -> ExitCode {
             );
         }
     }
+    // Same for a user-requested restart-apply thread: while it runs, the
+    // intent suppresses the on-exit apply, so killing it mid-verify would
+    // silently defer the update to the next start.
+    {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while leanget::core::app_update::restart_intent_pending()
+            && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        if leanget::core::app_update::restart_intent_pending() {
+            diag::note(
+                "quit: restart-to-update still running after the bounded wait; detaching it",
+            );
+        }
+    }
 
     // Tear down tray, UI context, engine, and Tokio runtime BEFORE releasing the IPC pipe so a
     // newly spawned instance cannot load state.toml while this process is still writing it.

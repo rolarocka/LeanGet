@@ -214,6 +214,15 @@ impl SharedAppContext {
         }
     }
     pub fn request_mode(&self, mode: AppMode) {
+        // Quit is absorbing: once requested (or once the engine is tearing
+        // down), a stale/concurrent non-Quit send must not overwrite it —
+        // the mode loop's Tray wait would otherwise lose the quit.
+        if self.current_mode() == AppMode::Quit && mode != AppMode::Quit {
+            return;
+        }
+        if mode != AppMode::Quit && self.engine.is_shutting_down() {
+            return;
+        }
         if matches!(mode, AppMode::Full | AppMode::Mini) {
             let last = match mode {
                 AppMode::Mini => LastVisibleMode::Mini,

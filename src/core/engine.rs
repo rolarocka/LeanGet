@@ -641,6 +641,10 @@ impl DownloadEngine {
         self.publish_snapshot();
         self.ensure_ticker();
         for (item, cancel_rx, live_bytes) in started {
+            // No spawn-time gate check needed here: execute_download's
+            // Finalizing entry lands in post_process, whose cancel check
+            // includes shutdown/power/final-flush and returns at once
+            // (row stays Finalizing for the next start).
             let engine = Arc::clone(self);
             self.runtime.spawn(async move {
                 engine
@@ -883,6 +887,11 @@ impl DownloadEngine {
         headers: &HeaderMap,
         cancel: &tokio::sync::watch::Receiver<()>,
     ) -> Result<RemoteZipIndex, String> {
+        if self.shutting_down.load(Ordering::SeqCst)
+            || self.power_firing.load(Ordering::SeqCst)
+        {
+            return Err("shutting down".to_string());
+        }
         if let Some(message) = self.proxy_config_error() {
             return Err(format!(
                 "Remote-ZIP access is blocked until the proxy configuration is fixed: {message}"
@@ -905,6 +914,11 @@ impl DownloadEngine {
         validator: Option<&str>,
         dest_root: PathBuf,
     ) -> Result<Vec<PathBuf>, String> {
+        if self.shutting_down.load(Ordering::SeqCst)
+            || self.power_firing.load(Ordering::SeqCst)
+        {
+            return Err("shutting down".to_string());
+        }
         if let Some(message) = self.proxy_config_error() {
             return Err(format!(
                 "Remote-ZIP extraction is blocked until the proxy configuration is fixed: {message}"
@@ -2218,7 +2232,13 @@ impl DownloadEngine {
             Ok(guard) => guard.download_dir.clone(),
             Err(_) => return,
         };
+        // Same latch discipline as spawn_tracked_deletions: increment first,
+        // then skip the spawn once the final flush has happened.
         self.deletion_jobs_in_flight.fetch_add(1, Ordering::SeqCst);
+        if self.final_flush_done.load(Ordering::SeqCst) {
+            self.deletion_jobs_in_flight.fetch_sub(1, Ordering::SeqCst);
+            return;
+        }
         let counter = Arc::clone(&self.deletion_jobs_in_flight);
         let _ = self.runtime.spawn_blocking(move || {
             struct Decrement(Arc<AtomicUsize>);

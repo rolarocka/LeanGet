@@ -1030,9 +1030,12 @@ impl DownloadEngine {
                 .and_then(|v| v.to_str().ok())
                 .and_then(crate::core::http::parse_content_range)
                 .is_some_and(|(start, end, total)| {
+                    // checked: a hostile end=u64::MAX must not wrap to 0.
                     start == 0
-                        && declared.is_some_and(|len| end + 1 == len)
-                        && total.is_none_or(|t| end + 1 == t)
+                        && end.checked_add(1).is_some_and(|past_end| {
+                            declared.is_some_and(|len| past_end == len)
+                                && total.is_none_or(|t| past_end == t)
+                        })
                 });
             if !range_ok {
                 return Err(TaskAbort::Failed(

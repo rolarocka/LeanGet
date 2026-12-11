@@ -450,6 +450,11 @@ fn token_user_sid_string(token: HANDLE) -> Result<String, windows::core::Error> 
             &mut needed,
         )?;
         if (needed as usize) < std::mem::size_of::<TOKEN_USER>() {
+            // The call succeeded, so there is no fresh last-error to report;
+            // name the actual problem instead of a possibly-stale code.
+            windows::Win32::Foundation::SetLastError(
+                windows::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER,
+            );
             return Err(windows::core::Error::from_win32());
         }
 

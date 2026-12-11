@@ -471,7 +471,17 @@ fn extract_into(
                     loop {
                         if tail[pos..pos + 4] == [0x50, 0x4B, 0x05, 0x06] {
                             let count = u16::from_le_bytes([tail[pos + 10], tail[pos + 11]]);
-                            if count != 0xFFFF && usize::from(count) > limits.max_entries {
+                            // 0xFFFF is the ZIP64 sentinel: the real count is
+                            // ≥ 0xFFFF, above any in-limit archive (the cap is
+                            // 50k) — reject here instead of letting the zip
+                            // crate parse the whole crafted central directory.
+                            if count == 0xFFFF {
+                                return Err(format!(
+                                    "archive has ZIP64-scale entry count; limit is {}",
+                                    limits.max_entries
+                                ));
+                            }
+                            if usize::from(count) > limits.max_entries {
                                 return Err(format!(
                                     "archive has {count} entries; limit is {}",
                                     limits.max_entries
