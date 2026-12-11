@@ -1145,10 +1145,30 @@ fn write_entry_from_stream(
         if let Some(zone) = zone
             && let Err(err) = zone.apply(&tmp)
         {
-            crate::io::diag::note(&format!(
-                "Mark-of-the-Web skipped for {}: {err}",
-                tmp.display()
-            ));
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            if let Err(err) = zone.apply(&tmp) {
+                let executable = target
+                    .extension()
+                    .map(|e| e.to_string_lossy().to_ascii_lowercase())
+                    .is_some_and(|e| {
+                        matches!(
+                            e.as_str(),
+                            "exe" | "msi" | "msix" | "appx" | "bat" | "cmd" | "ps1" | "scr"
+                                | "com" | "pif" | "reg" | "hta" | "js" | "vbs" | "jse" | "wsf"
+                                | "wsh" | "lnk" | "jar" | "inf" | "cpl" | "msc"
+                        )
+                    });
+                if executable {
+                    return Err(RemoteZipError::Write(
+                        target.clone(),
+                        format!("Mark-of-the-Web could not be applied: {err}"),
+                    ));
+                }
+                crate::io::diag::note(&format!(
+                    "Mark-of-the-Web skipped for {}: {err}",
+                    tmp.display()
+                ));
+            }
         }
         // LG-008: claim the final name atomically ('create_new' placeholder) at publish
         // time. A file created at the target while streaming exists by now, so the

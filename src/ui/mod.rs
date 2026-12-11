@@ -253,7 +253,11 @@ impl SharedAppContext {
     pub fn update_config(&self, f: impl FnOnce(&mut Config)) {
         apply_config_update(&self.config, f);
         *lock_recover(&self.config_cache) = None;
-        self.config_persister.mark_dirty();
+        // After quit began the writer is stopped/stopping: marking dirty
+        // would vanish silently (or race the final flush snapshot).
+        if !self.engine.is_shutting_down() {
+            self.config_persister.mark_dirty();
+        }
     }
 
     /// Writes the latest config snapshot immediately. Call this before exiting.
@@ -1005,11 +1009,16 @@ mod tests {
         assert_eq!(finalizing_label(&item, 90), "Extracting…");
     }
 
-    fn snapshot_of(items: Vec<DownloadItem>) -> EngineSnapshot {
+    fn snapshot_of(items: Vec<DownloadItem>, ids_revision: u64) -> EngineSnapshot {
         let active = items.iter().filter(|i| i.status.is_active()).count();
         EngineSnapshot {
-            total_speed_bps: items.iter().map(|i| i.speed_bps).sum(),
+            total_speed_bps: items
+                .iter()
+                .filter(|i| i.status.is_active())
+                .map(|i| i.speed_bps)
+                .sum(),
             active_count: active,
+            ids_revision,
             items: Arc::new(items.into()),
             ..EngineSnapshot::default()
         }
@@ -1023,23 +1032,23 @@ mod tests {
             running_item(1, DownloadStatus::Downloading, 2 * MIB),
             running_item(2, DownloadStatus::Downloading, MIB),
             running_item(3, DownloadStatus::Paused, 999),
-        ]);
+        ], 1);
         display.ingest(t0, &snap);
-        assert_eq!(display.tracked_rows(), 3);
+        assert_eq!(display.tracked_rows(), 2);
         assert_eq!(display.row(DownloadId(1)), 2 * MIB);
         assert_eq!(display.row(DownloadId(2)), MIB);
         assert_eq!(display.row(DownloadId(3)), 0, "paused rows never show a speed");
-        assert_eq!(display.total(), 3 * MIB + 999);
+        assert_eq!(display.total(), 3 * MIB);
 
         // Item 2 disappears and item 1 finishes: its smoother is gone / shows 0 at once.
-        let later = snapshot_of(vec![running_item(1, DownloadStatus::Completed, 0)]);
+        let later = snapshot_of(vec![running_item(1, DownloadStatus::Completed, 0)], 2);
         display.ingest(t0 + Duration::from_millis(50), &later);
         assert_eq!(display.tracked_rows(), 1);
         assert_eq!(display.row(DownloadId(2)), 0);
         assert_eq!(display.row(DownloadId(1)), 0);
         assert_eq!(display.total(), 0);
 
-        display.ingest(t0 + Duration::from_millis(100), &snapshot_of(Vec::new()));
+        display.ingest(t0 + Duration::from_millis(100), &snapshot_of(Vec::new(), 3));
         assert_eq!(display.tracked_rows(), 0);
     }
 }

@@ -566,6 +566,7 @@ fn main() -> ExitCode {
         let shared_monitor = Arc::clone(&shared);
         runtime.spawn(async move {
             let mut last_tip_update = std::time::Instant::now() - Duration::from_secs(2);
+            let mut last_body = std::time::Instant::now() - Duration::from_secs(2);
             let mut last_schedule_tick = std::time::Instant::now();
             let mut prev_inhibit = false;
             let mut prev_focus = false;
@@ -581,6 +582,17 @@ fn main() -> ExitCode {
 
             loop {
                 let snap = rx.borrow().clone();
+                // Throttle the body while idle: snapshots publish at 20 Hz
+                // while active, but tooltip/balloon/power decisions only
+                // need ~1 Hz unless a power countdown is running.
+                if shared_monitor.power_countdown().is_none()
+                    && last_body.elapsed() < Duration::from_secs(1)
+                {
+                    let remaining = Duration::from_secs(1) - last_body.elapsed();
+                    let _ = tokio::time::timeout(remaining, rx.changed()).await;
+                    continue;
+                }
+                last_body = std::time::Instant::now();
                 // Downloads are never re-added under the same id, so forgetting ids that left
                 // the list keeps this set bounded across a long session. The id set only changes
                 // when rows are inserted or removed, not on the 20 Hz progress updates.

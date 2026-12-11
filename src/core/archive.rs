@@ -61,7 +61,7 @@ fn create_extracted_file(path: &Path, zone: Option<&ZoneMark>) -> Result<File, S
                 .is_some_and(|e| {
                     matches!(
                         e.as_str(),
-                        "exe" | "msi" | "bat" | "cmd" | "ps1" | "scr" | "com" | "pif" | "reg"
+                        "exe" | "msi" | "msix" | "appx" | "jar" | "inf" | "cpl" | "msc" | "bat" | "cmd" | "ps1" | "scr" | "com" | "pif" | "reg"
                             | "hta" | "js" | "vbs" | "jse" | "wsf" | "wsh" | "lnk"
                     )
                 });

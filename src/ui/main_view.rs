@@ -390,6 +390,8 @@ pub struct MainView {
     zip_return_focus: Option<FocusHandle>,
     /// Settings invoker handle to refocus when the panel closes.
     settings_return_focus: Option<FocusHandle>,
+    /// Settings invoker handle to refocus when the panel closes.
+    settings_return_focus: Option<FocusHandle>,
     /// Handle to focus at the next render (consumed once).
     pending_focus_restore: Option<FocusHandle>,
     /// Anchored right-click context menu for a download row.
@@ -754,6 +756,7 @@ impl MainView {
             focus_handles: HashMap::new(),
         zip_return_focus: None,
         settings_return_focus: None,
+        settings_return_focus: None,
         pending_focus_restore: None,
             context_menu: None,
             zip_preview: ZipPreviewController::new(),
@@ -1095,11 +1098,19 @@ impl MainView {
     fn on_close_overlay(&mut self, _: &CloseOverlay, _: &mut Window, cx: &mut Context<Self>) {
         if self.zip_preview.current().is_some() {
             self.close_zip_preview(cx);
-        } else if self.context_menu.is_some() {
-            self.context_menu = None;
+        } else if let Some(menu) = self.context_menu.take() {
+            if let Some(handle) = self
+                .focus_handles
+                .get(&gpui::SharedString::from(format!("tog-{}", menu.id.0)))
+                .cloned()
+            {
+                self.pending_focus_restore = Some(handle);
+            }
         } else if self.show_speed_menu {
             self.show_speed_menu = false;
             self.speed_input_error = None;
+            let handle = self.control_handle("speed-pill", cx);
+            self.pending_focus_restore = Some(handle);
             let handle = self.control_handle("speed-pill", cx);
             self.pending_focus_restore = Some(handle);
         } else if self.duplicate_prompt.is_some() {

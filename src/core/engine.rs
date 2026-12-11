@@ -241,6 +241,10 @@ pub struct DownloadEngine {
     /// callbacks, the resume thread and the schedule tick cannot mutate
     /// state after the final flushes.
     pub(in crate::core) shutting_down: AtomicBool,
+    /// Latched by the final quit flush: late persist jobs/dirty marks become
+    /// no-ops so a wedged task finishing after the waits cannot rename a
+    /// stale snapshot over a successor instance's file.
+    pub(in crate::core) final_flush_done: AtomicBool,
     /// Depth counter suppressing snapshot publishes during batch intake:
     /// each publish is an O(n) snapshot build, so a 200-item batch would
     /// otherwise rebuild the whole list per item.
@@ -422,6 +426,7 @@ impl DownloadEngine {
             persist_jobs_in_flight: Arc::new(AtomicUsize::new(0)),
             power_firing: AtomicBool::new(false),
             shutting_down: AtomicBool::new(false),
+            final_flush_done: AtomicBool::new(false),
             publish_hold: AtomicUsize::new(0),
             snapshot_tx,
             ticker_running: AtomicBool::new(false),
@@ -1853,6 +1858,9 @@ impl DownloadEngine {
     /// Critical transitions (completion/finalization) still write immediately, on the blocking
     /// pool so the 2-worker network runtime keeps servicing other bodies.
     pub(in crate::core) async fn persist_state_off_runtime(&self) {
+        if self.final_flush_done.load(Ordering::SeqCst) {
+            return;
+        }
         let job = self.state_persister.persist_job();
         self.persist_jobs_in_flight.fetch_add(1, Ordering::SeqCst);
         let counter = Arc::clone(&self.persist_jobs_in_flight);
@@ -1877,6 +1885,10 @@ impl DownloadEngine {
     /// pause/flush sequence so every activation path observes it.
     pub fn begin_shutdown(&self) {
         self.shutting_down.store(true, Ordering::SeqCst);
+    }
+
+    pub fn is_shutting_down(&self) -> bool {
+        self.shutting_down.load(Ordering::SeqCst)
     }
 
     /// Claim the power-action intake gate (see `power_firing`).
@@ -1906,11 +1918,17 @@ impl DownloadEngine {
 
     /// UI-triggered mutations mark the state dirty; the worker debounces and coalesces writes.
     pub(in crate::core) fn request_persist_state(&self) {
+        if self.final_flush_done.load(Ordering::SeqCst) {
+            return;
+        }
         self.state_persister.mark_dirty();
     }
 
     /// Writes the latest state immediately; used on shutdown.
     pub fn flush_state(&self) -> Result<(), String> {
+        // Latch first: jobs starting after this point no-op instead of
+        // renaming a stale snapshot over a successor instance's file.
+        self.final_flush_done.store(true, Ordering::SeqCst);
         self.state_persister.flush()
     }
 

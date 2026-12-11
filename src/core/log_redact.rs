@@ -4,11 +4,20 @@
 /// the second pass catches parameters hidden behind %26/%3D encodings.
 pub fn redact_log_text(input: &str) -> String {
     let once = redact_pass(input);
-    let decoded = once
-        .replace("%25", "%")
-        .replace("%26", "&")
-        .replace("%3D", "=")
-        .replace("%3d", "=");
+    // Decode separators to a fixpoint (bounded): triple-encoded forms need
+    // more than one round, and each round can expose a new parameter split.
+    let mut decoded = once;
+    for _ in 0..3 {
+        let next = decoded
+            .replace("%25", "%")
+            .replace("%26", "&")
+            .replace("%3D", "=")
+            .replace("%3d", "=");
+        if next == decoded {
+            break;
+        }
+        decoded = next;
+    }
     redact_pass(&decoded)
 }
 

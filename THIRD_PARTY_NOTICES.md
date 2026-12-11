@@ -2,9 +2,9 @@
 
 LeanGet (`leanget` and `leanget-host`) is licensed under the **GNU General Public License v3.0** (`GPL-3.0-only`). See [LICENSE](LICENSE) for the full license text.
 
-This document lists the third-party software components resolved in `Cargo.lock` (`cargo metadata --filter-platform x86_64-pc-windows-msvc`, 476 packages in that graph; **475 of them are compiled into the Windows binaries**) together with their declared SPDX license expressions and upstream repositories.
+This document lists the third-party software components resolved in `Cargo.lock` (`cargo metadata --filter-platform x86_64-pc-windows-msvc`) together with their declared SPDX license expressions and upstream repositories. Package counts are intentionally not stated here: they change with every lockfile update and previously went stale unnoticed.
 
-_Last verified: 2026-12-06 against `Cargo.lock` (after the `zip` 9.9.0 upgrade and adding `ring` as a direct dependency); `THIRD_PARTY_LICENSES.txt` matches a fresh strict-mode run of the generator (exit 0)._
+_`THIRD_PARTY_LICENSES.txt` is regenerated from `Cargo.lock` by `packaging/gen-third-party-licenses.js` and checked for freshness in CI and by `go-live-check.ps1`; this overview table is hand-maintained and may lag a lockfile change — the generated file is authoritative._
 
 **Full license and copyright texts** of every crate that is compiled into `leanget.exe` / `leanget-host.exe` are reproduced in [THIRD_PARTY_LICENSES.txt](THIRD_PARTY_LICENSES.txt). The same text is embedded in `leanget.exe` and can be opened from **Settings → About → Third-party licenses**, so a standalone executable always carries its notices. Regenerate it with [packaging/gen-third-party-licenses.js](packaging/gen-third-party-licenses.js) whenever `Cargo.lock` changes.
 
