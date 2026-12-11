@@ -166,7 +166,19 @@ impl DownloadEngine {
                 .iter_mut()
                 .find(|i| i.id == item.id)
             {
+                // The 20 Hz ticker owns the live counters on the shared row; the
+                // task's clone never sees those writes. Preserve them across the
+                // whole-row replace instead of regressing progress on pause/fail
+                // (the outcome match below still overrides status/speed/eta).
+                let live_downloaded = entry.downloaded_bytes;
+                let live_segments = entry.segment_progress.clone();
+                let live_speed = entry.speed_bps;
+                let live_eta = entry.eta_secs;
                 *entry = item.clone();
+                entry.downloaded_bytes = live_downloaded.max(item.downloaded_bytes);
+                entry.segment_progress = live_segments;
+                entry.speed_bps = live_speed;
+                entry.eta_secs = live_eta;
                 match outcome {
                     Ok(()) => {
                         entry.status = DownloadStatus::Completed;

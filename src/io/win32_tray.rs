@@ -77,6 +77,10 @@ struct TrayShared {
     taskbar_created_msg: AtomicU32,
     /// Whether the shell last accepted our notification icon.
     icon_visible: AtomicBool,
+    /// Set by `start` when the ready timeout fires: the detached loop checks
+    /// this before entering its message loop and exits instead of running a
+    /// tray nobody can stop.
+    stop_requested: AtomicBool,
     /// Owned by the tray thread: `SetThreadExecutionState` is per-thread, so it is only ever
     /// driven from `tray_wnd_proc` (also reached from `TrackPopupMenu`'s modal loop) and cleared
     /// on that thread before it exits.
@@ -104,6 +108,7 @@ impl TrayController {
             icon: AtomicIsize::new(0),
             taskbar_created_msg: AtomicU32::new(0),
             icon_visible: AtomicBool::new(false),
+            stop_requested: AtomicBool::new(false),
             inhibitor: Mutex::new(SleepInhibitor::new()),
             on_event: Box::new(on_event),
         });
@@ -115,12 +120,16 @@ impl TrayController {
             .name("leanget-tray".to_string())
             .spawn(move || run_tray_loop(thread_shared, ready_tx))?;
 
-        // Bounded wait (LG-026): on timeout the `thread` handle drops here and detaches; the
-        // tray loop is a daemon-style message loop that exits with the process.
-        let hwnd_raw = ready_rx
-            .recv_timeout(TRAY_READY_TIMEOUT)
-            .map_err(|_| TrayError::InitFailed)?
-            .map_err(|()| TrayError::InitFailed)?;
+        // Bounded wait (LG-026): on timeout the `thread` handle drops here and detaches.
+        // Flag the shared state first so the detached loop exits instead of
+        // running a tray nobody can stop (it checks before entering its loop).
+        let hwnd_raw = match ready_rx.recv_timeout(TRAY_READY_TIMEOUT) {
+            Ok(Ok(hwnd)) => hwnd,
+            _ => {
+                shared.stop_requested.store(true, Ordering::Release);
+                return Err(TrayError::InitFailed);
+            }
+        };
 
         Ok(Self {
             hwnd_raw: AtomicIsize::new(hwnd_raw),
@@ -369,9 +378,15 @@ fn run_tray_loop(shared: Arc<TrayShared>, ready_tx: std::sync::mpsc::SyncSender<
 
         let _ = ready_tx.send(Ok(hwnd.0 as isize));
 
-        let mut msg = MSG::default();
-        while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
-            DispatchMessageW(&msg);
+        if shared.stop_requested.load(Ordering::Acquire) {
+            crate::io::diag::note(
+                "tray start timed out earlier; exiting the detached tray loop",
+            );
+        } else {
+            let mut msg = MSG::default();
+            while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+                DispatchMessageW(&msg);
+            }
         }
 
         // WHY: `SetThreadExecutionState` is per-thread; clear it here on the tray thread rather

@@ -84,6 +84,8 @@ pub enum IpcError {
     ForeignServer,
     #[error("the IPC pipe is not served by LeanGet")]
     WrongServerImage,
+    #[error("the IPC pipe client is not LeanGet or its native host")]
+    WrongClientImage,
 }
 
 const MAX_BATCH_IPC_ITEMS: usize = 200;
@@ -488,18 +490,78 @@ fn verify_pipe_server(pipe: &std::fs::File) -> Result<(), IpcError> {
     }
 }
 
+/// Server side of LG-021: the connecting client must be LeanGet itself (the
+/// CLI forward path runs in this same exe) or the sibling native host — a
+/// same-user process that merely found the pipe name gets no dispatch.
+fn verify_pipe_client(pipe: &OwnedPipeHandle) -> Result<(), IpcError> {
+    use windows::Win32::System::Pipes::GetNamedPipeClientProcessId;
+    use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+
+    // SAFETY: `pipe` is a connected server pipe handle owned by this thread;
+    // every opened HANDLE is closed by a guard.
+    unsafe {
+        let mut client_pid = 0u32;
+        GetNamedPipeClientProcessId(pipe.0, &mut client_pid)?;
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, client_pid)?;
+        let process = OwnedProcessHandle(process);
+        let image = process_image_path(process.0)?;
+        let expected = std::env::current_exe().map_err(|_| IpcError::WrongClientImage)?;
+        if pipe_server_image_is_leanget(&image, &expected) {
+            return Ok(());
+        }
+        // The native host is a sibling binary beside this exe.
+        let image_path = Path::new(&image);
+        let sibling_host = image_path
+            .parent()
+            .is_some_and(|dir| Some(dir) == expected.parent())
+            && image_path
+                .file_name()
+                .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case("leanget-host.exe"));
+        #[cfg(test)]
+        let sibling_host = sibling_host
+            || image
+                .rsplit(['\\', '/'])
+                .next()
+                .unwrap_or(&image)
+                .to_ascii_lowercase()
+                .starts_with("leanget");
+        if sibling_host {
+            Ok(())
+        } else {
+            Err(IpcError::WrongClientImage)
+        }
+    }
+}
+
 /// The full executable image path of `process`, via
 /// `QueryFullProcessImageNameW` on a limited-information handle.
 fn process_image_path(process: HANDLE) -> Result<String, IpcError> {
     use windows::Win32::System::Threading::{PROCESS_NAME_FORMAT, QueryFullProcessImageNameW};
 
     let mut buffer = vec![0u16; 1024];
-    let mut len = buffer.len() as u32;
-    // SAFETY: the buffer outlives the call; `len` is in/out (capacity, then written length).
-    unsafe {
-        QueryFullProcessImageNameW(process, PROCESS_NAME_FORMAT(0), PWSTR(buffer.as_mut_ptr()), &mut len)?;
+    loop {
+        let mut len = buffer.len() as u32;
+        // SAFETY: the buffer outlives the call; `len` is in/out (capacity, then written length).
+        match unsafe {
+            QueryFullProcessImageNameW(
+                process,
+                PROCESS_NAME_FORMAT(0),
+                PWSTR(buffer.as_mut_ptr()),
+                &mut len,
+            )
+        } {
+            Ok(()) => return Ok(String::from_utf16_lossy(&buffer[..len as usize])),
+            Err(err) => {
+                // Too-long image path: the API reports the required size in
+                // `len`; grow (bounded) and retry instead of failing identity.
+                if (len as usize) > buffer.len() && buffer.len() < 32768 {
+                    buffer.resize((len as usize).min(32768), 0);
+                } else {
+                    return Err(err.into());
+                }
+            }
+        }
     }
-    Ok(String::from_utf16_lossy(&buffer[..len as usize]))
 }
 
 struct OwnedProcessHandle(HANDLE);
@@ -836,6 +898,13 @@ fn sanitize_remote_command(cmd: IpcCommand) -> IpcCommand {
 }
 
 fn serve_connection(pipe: OwnedPipeHandle, dispatch: &IpcDispatch, shutdown: &AtomicBool) {
+    // Authenticate the client before reading anything: only LeanGet itself or
+    // its native host may queue downloads through this pipe.
+    if verify_pipe_client(&pipe).is_err() {
+        log_ipc("refusing pipe client that is not LeanGet or leanget-host");
+        disconnect(&pipe);
+        return;
+    }
     let response = match read_pipe_line(&pipe, Instant::now() + REQUEST_READ_TIMEOUT, shutdown) {
         Ok(line) => match decode_request(&line) {
             Ok(cmd) => {

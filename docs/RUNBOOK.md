@@ -1044,3 +1044,35 @@ keyboard selection, AR-026 i18n/a11y semantics, AR-027 timeout integration
 test, AR-028 crash-resume timing, AR-029 push/PR CI once Actions quota is
 back (owner decision). Remote-ZIP buffered-entry reachability (review Open
 Question 1) also remains open.
+
+## 31. AIO review — second phone wave - 2026-12-11
+
+Follow-up fixes from the same review, landed the same day; same compile
+caveat as section 30 (PC gates outstanding):
+
+- **AR-010 pipe-client identity:** `serve_connection` now verifies the client
+  process image (LeanGet itself or the sibling `leanget-host.exe`, test
+  harness shapes allowed under `cfg(test)`) before reading anything;
+  new `IpcError::WrongClientImage`.
+- **AR-018 image-path buffers:** `process_image_path` (and the host's inline
+  copy) grows the buffer to the API-reported size, bounded at 32768 chars,
+  instead of failing identity checks on long paths. Shell verbatim (`\\?\`)
+  handling stays open.
+- **AR-020 stale writeback:** the task-end whole-row replace preserves the
+  ticker-owned live counters (`downloaded_bytes` takes the max, segment
+  progress/speed/eta keep the shared row's values; the outcome match still
+  overrides status/speed/eta).
+- **AR-022 tray timeout:** `TrayShared.stop_requested` makes a detached tray
+  loop exit (with the normal cleanup path) instead of running unstoppably.
+- **AR-028 reclassified:** on re-read, `tests/crash_resume.rs` already kills
+  deterministically — it waits for meta-recorded progress (≥512 KiB) via
+  `wait_until` and derives resume offsets from the meta file, so the drip
+  timing is not load-bearing. No change.
+- **AR-012 deferred deliberately:** strict Content-Range `end` equality would
+  break sloppy servers that return more than the requested range (today's
+  writer slices safely); needs PC-side server-fixture tests first.
+
+Still open: AR-001 (Sandbox E2E), AR-004/005 (measure, then cache/virtualize),
+AR-006 roving focus, AR-018 shell verbatim paths, AR-024 resume deferral,
+AR-025 ZIP-preview keyboard, AR-026 i18n/a11y, AR-027 timeout integration
+test, AR-029 PR CI (quota/owner), Remote-ZIP buffered-entry reachability.

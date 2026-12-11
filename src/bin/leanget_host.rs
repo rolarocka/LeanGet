@@ -303,15 +303,25 @@ fn verify_pipe_server(pipe: &std::fs::File) -> Result<(), String> {
         };
         use windows::core::PWSTR;
         let mut buffer = vec![0u16; 1024];
-        let mut len = buffer.len() as u32;
-        QueryFullProcessImageNameW(
-            process.0,
-            PROCESS_NAME_FORMAT(0),
-            PWSTR(buffer.as_mut_ptr()),
-            &mut len,
-        )
-        .map_err(|e| format!("cannot identify the pipe server image: {e}"))?;
-        let full = String::from_utf16_lossy(&buffer[..len as usize]);
+        let full = loop {
+            let mut len = buffer.len() as u32;
+            match QueryFullProcessImageNameW(
+                process.0,
+                PROCESS_NAME_FORMAT(0),
+                PWSTR(buffer.as_mut_ptr()),
+                &mut len,
+            ) {
+                Ok(()) => break String::from_utf16_lossy(&buffer[..len as usize]),
+                Err(e) => {
+                    // Too-long image path: grow to the reported size (bounded) and retry.
+                    if (len as usize) > buffer.len() && buffer.len() < 32768 {
+                        buffer.resize((len as usize).min(32768), 0);
+                    } else {
+                        return Err(format!("cannot identify the pipe server image: {e}"));
+                    }
+                }
+            }
+        };
         // LG-010: the serving image must be exactly the 'leanget.exe' beside this
         // native host — a same-user 'leanget-*.exe' lookalike receives nothing.
         let expected = sibling_leanget_exe()
