@@ -248,10 +248,10 @@ pub(in crate::core) fn extract_tar_reader<R: std::io::Read>(
             continue;
         };
         if etype.is_dir() {
-            fs::create_dir_all(&out_path).map_err(|e| e.to_string())?;
+            create_dir_all_checked(dest_root, &out_path)?;
         } else if etype.is_file() {
             if let Some(parent) = out_path.parent() {
-                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                create_dir_all_checked(dest_root, parent)?;
             }
             let target = unique_extracted_target(&out_path).ok_or_else(|| {
                 format!(
@@ -321,6 +321,33 @@ pub(in crate::core) fn extract_archive_with_limits(
     zone: Option<&ZoneMark>,
 ) -> Result<bool, String> {
     extract_archive_with_limits_cancellable(archive_path, limits, zone, &AtomicBool::new(false))
+}
+
+/// Creates `path` (at-or-below the staging `root`) only if no existing
+/// component between them is a symbolic link: a junction swapped in during
+/// extraction must not redirect the writes that follow.
+fn create_dir_all_checked(root: &Path, path: &Path) -> Result<(), String> {
+    let mut current = path.to_path_buf();
+    loop {
+        if current == *root {
+            break;
+        }
+        if current
+            .symlink_metadata()
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false)
+        {
+            return Err(
+                "extraction path contains a symbolic link; refusing to write through it"
+                    .to_string(),
+            );
+        }
+        match current.parent() {
+            Some(parent) if parent.starts_with(root) => current = parent.to_path_buf(),
+            _ => break,
+        }
+    }
+    fs::create_dir_all(path).map_err(|e| e.to_string())
 }
 
 /// Removes the extraction staging directory without ever following a
@@ -435,11 +462,11 @@ fn extract_into(
                 continue;
             };
             if entry.is_dir() {
-                fs::create_dir_all(&out_path).map_err(|e| e.to_string())?;
+                create_dir_all_checked(dest_root, &out_path)?;
                 continue;
             }
             if let Some(parent) = out_path.parent() {
-                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                create_dir_all_checked(dest_root, parent)?;
             }
             let target = unique_extracted_target(&out_path).ok_or_else(|| {
                 format!(

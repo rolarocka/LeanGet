@@ -1,5 +1,6 @@
 use std::ffi::OsStr;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -640,7 +641,16 @@ fn read_text_or_preserve(path: &Path) -> Option<String> {
         return None;
     }
     for attempt in 1..=READ_ATTEMPTS {
-        match fs::read(path) {
+        // Bounded read: at most cap+1 bytes are ever allocated, even if the
+        // file grows between the metadata precheck above and this read.
+        let read_result = fs::File::open(path).and_then(|mut f| {
+            let mut buf = Vec::new();
+            f.by_ref()
+                .take(MAX_CONFIG_BYTES as u64 + 1)
+                .read_to_end(&mut buf)?;
+            Ok(buf)
+        });
+        match read_result {
             Ok(bytes) if bytes.len() > MAX_CONFIG_BYTES => {
                 backup_corrupt_file(path);
                 return None;
@@ -777,10 +787,7 @@ pub fn peek_extension_id(path: &Path) -> Option<String> {
     struct ExtensionIdOnly {
         extension_id: Option<String>,
     }
-    if fs::metadata(path).map(|m| m.len()).unwrap_or(0) > 64 * 1024 {
-        return None;
-    }
-    let raw = fs::read_to_string(path).ok()?;
+    let raw = String::from_utf8(crate::io::atomic_fs::read_capped(path, 64 * 1024)?).ok()?;
     let id = toml::from_str::<ExtensionIdOnly>(&raw).ok()?.extension_id?;
     let id = id.trim();
     (!id.is_empty()).then(|| id.to_string())

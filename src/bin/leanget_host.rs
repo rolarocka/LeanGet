@@ -125,10 +125,18 @@ fn published_pipe_name() -> Option<String> {
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
     let path = base.join("LeanGet").join("ipc-pipe");
-    if std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0) > 4096 {
+    use std::io::Read as _;
+    let mut buf = Vec::new();
+    std::fs::File::open(&path)
+        .ok()?
+        .by_ref()
+        .take(4097)
+        .read_to_end(&mut buf)
+        .ok()?;
+    if buf.len() > 4096 {
         return None;
     }
-    let raw = std::fs::read_to_string(path).ok()?;
+    let raw = String::from_utf8(buf).ok()?;
     let name = raw.trim();
     valid_pipe_name(name).then(|| name.to_string())
 }

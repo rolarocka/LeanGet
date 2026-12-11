@@ -553,7 +553,15 @@ impl SpeedDisplay {
         }
         for item in snap.items.iter() {
             let raw = if item.status.is_active() { item.speed_bps } else { 0 };
-            self.rows.entry(item.id).or_default().update(now, raw);
+            // Untacked inactive rows stay untracked: creating a smoother for
+            // every historical row per tick is O(n) map work at 20 Hz.
+            match self.rows.get_mut(&item.id) {
+                Some(smoother) => smoother.update(now, raw),
+                None if item.status.is_active() => {
+                    self.rows.entry(item.id).or_default().update(now, raw);
+                }
+                None => {}
+            }
         }
         let total_raw = if snap.active_count == 0 { 0 } else { snap.total_speed_bps };
         self.total.update(now, total_raw)

@@ -63,6 +63,9 @@ jobs:
           if ("v$issVersion" -ne $env:GITHUB_REF_NAME) {
             throw "Tag $env:GITHUB_REF_NAME does not match packaging/leanget.iss version $issVersion"
           }
+          if (-not (Select-String -Path CHANGELOG.md -Pattern "\[${version}\]")) {
+            throw "CHANGELOG.md has no [$version] section"
+          }
 
       # AIO P2-2: published release assets are immutable. A re-run/retag of an already published
       # version is refused here instead of silently replacing binaries that users and
@@ -111,6 +114,16 @@ jobs:
             node $_.FullName
             if ($LASTEXITCODE) { throw "$($_.Name) failed" }
           }
+
+      - name: Third-party license texts are fresh
+        shell: pwsh
+        run: |
+          $fresh = Join-Path $env:RUNNER_TEMP 'THIRD_PARTY_LICENSES.fresh.txt'
+          cargo metadata --format-version 1 --locked --filter-platform x86_64-pc-windows-msvc | node packaging\gen-third-party-licenses.js $fresh
+          if ($LASTEXITCODE -ne 0) { throw "license generator failed" }
+          $current = (Get-FileHash 'THIRD_PARTY_LICENSES.txt' -Algorithm SHA256).Hash
+          $regen = (Get-FileHash $fresh -Algorithm SHA256).Hash
+          if ($current -ne $regen) { throw "THIRD_PARTY_LICENSES.txt is stale; regenerate and commit" }
 
       - name: Build release binaries
         shell: pwsh

@@ -52,6 +52,9 @@ pub struct RemoteZipEntry {
     pub compressed_size: u64,
     pub uncompressed_size: u64,
     pub is_dir: bool,
+    /// Unix symlink entry (creator OS 3 + S_IFLNK external attributes):
+    /// never selectable, never extracted as a file with link-target text.
+    pub is_symlink: bool,
     /// Central Directory compression method (`0` stored, `8` deflate).
     pub method: u16,
     /// Absolute offset of this entry's Local File Header.
@@ -75,6 +78,7 @@ impl RemoteZipEntry {
     /// True when LeanGet can decompress this entry inside the selective extractor.
     pub fn is_selectable(&self) -> bool {
         !self.is_dir
+            && !self.is_symlink
             && !self.name.is_empty()
             && self.flags & FLAG_ENCRYPTED == 0
             && matches!(self.method, METHOD_STORED | METHOD_DEFLATE)
@@ -124,6 +128,8 @@ pub enum RemoteZipError {
     ExtractionBudgetExceeded(u64),
     #[error("ZIP entry '{0}' has an unsafe target path")]
     UnsafeEntryPath(String),
+    #[error("ZIP entry '{0}' is a symbolic link")]
+    SymlinkEntry(String),
     #[error("ZIP entry '{0}' size mismatch (expected {1}, got {2})")]
     EntrySizeMismatch(String, u64, u64),
     #[error("ZIP entry '{name}' is corrupt (CRC-32 expected {expected:08x}, got {actual:08x})")]
@@ -282,12 +288,19 @@ fn parse_entries_from_central_dir_with_limit(
             &cd_bytes[extra_start..extra_start + extra_len],
         )?;
         let is_dir = name.ends_with('/');
+        let version_made_by = read_u16_le(cd_bytes, pos + 4)
+            .ok_or(RemoteZipError::MalformedCentralDirectory)?;
+        let external_attrs = read_u32_le(cd_bytes, pos + 38)
+            .ok_or(RemoteZipError::MalformedCentralDirectory)?;
+        let is_symlink =
+            (version_made_by >> 8) == 3 && (external_attrs >> 16) & 0o170000 == 0o120000;
 
         entries.push(RemoteZipEntry {
             name,
             compressed_size,
             uncompressed_size,
             is_dir,
+            is_symlink,
             method,
             local_header_offset,
             flags,
@@ -1234,6 +1247,9 @@ pub async fn extract_entry(
     cancel: &watch::Receiver<()>,
 ) -> Result<PathBuf, RemoteZipError> {
     let ExtractDestination { root: dest_root, zone } = destination;
+    if entry.is_symlink {
+        return Err(RemoteZipError::SymlinkEntry(entry.name.clone()));
+    }
     let target = safe_archive_target(dest_root, Path::new(&entry.name))
         .ok_or_else(|| RemoteZipError::UnsafeEntryPath(entry.name.clone()))?;
     if entry.flags & FLAG_ENCRYPTED != 0 {
@@ -1905,6 +1921,7 @@ mod tests {
             compressed_size: 4,
             uncompressed_size: 4,
             is_dir: false,
+            is_symlink: false,
             method: METHOD_STORED,
             local_header_offset: 0,
             flags: 0,

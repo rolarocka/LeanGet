@@ -1,6 +1,20 @@
+/// Two-pass redaction: the first pass masks everything recognizable in the
+/// raw text (percent-encoded names included, encoded separators inside
+/// values stay part of the masked value). Separators are then decoded and
+/// the second pass catches parameters hidden behind %26/%3D encodings.
+pub fn redact_log_text(input: &str) -> String {
+    let once = redact_pass(input);
+    let decoded = once
+        .replace("%25", "%")
+        .replace("%26", "&")
+        .replace("%3D", "=")
+        .replace("%3d", "=");
+    redact_pass(&decoded)
+}
+
 /// Masks sensitive query parameter values (signed URLs, SAS tokens, auth keys), URL userinfo, and
 /// control characters before text is written to stderr or logs.
-pub fn redact_log_text(input: &str) -> String {
+fn redact_pass(input: &str) -> String {
     // Normalized parameter names: lowercase, with '-' and '_' removed, so access_token,
     // access-token and AccessToken spellings all match one entry. The extra names beyond the
     // original list (authtoken, apikey, sessionid, jwt) cover common CDN signed-URL variants.
@@ -58,20 +72,6 @@ pub fn redact_log_text(input: &str) -> String {
     // (`https://user:pass@host/`) is a credential leak, so clean both before token masking.
     let cleaned = strip_control_chars(input);
     let cleaned = redact_url_userinfo(&cleaned);
-    // Percent-encoded separators (%26/%3D) must not hide a parameter from the
-    // masking loop below; decoding them only affects this redacted copy.
-    // Two passes: %2526/%253D (double-encoded separators) decode one level
-    // per pass (%25 is decoded first so the new %26/%3D is caught in-pass).
-    let cleaned = cleaned
-        .replace("%25", "%")
-        .replace("%26", "&")
-        .replace("%3D", "=")
-        .replace("%3d", "=");
-    let cleaned = cleaned
-        .replace("%25", "%")
-        .replace("%26", "&")
-        .replace("%3D", "=")
-        .replace("%3d", "=");
     let cleaned = mask_header_literals(&cleaned);
     let cleaned = mask_bare_assignments(&cleaned);
 
@@ -88,7 +88,7 @@ pub fn redact_log_text(input: &str) -> String {
                 let mut i = 0;
                 while i < name_bytes.len() {
                     let b = name_bytes[i];
-                    if b.is_ascii_alphanumeric() || b == b'-' || b == b'_' {
+                    if b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.' {
                         i += 1;
                     } else if b == b'%'
                         && i + 2 < name_bytes.len()
@@ -193,7 +193,7 @@ fn mask_bare_assignments(text: &str) -> String {
         let boundary = i == 0
             || matches!(
                 bytes[i - 1],
-                b' ' | b'\t' | b'"' | b'\'' | b'{' | b',' | b';' | b'('
+                b' ' | b'\t' | b'"' | b'\'' | b'{' | b',' | b'.' | b';' | b'('
             );
         if boundary {
             let mut j = i;
@@ -203,7 +203,7 @@ fn mask_bare_assignments(text: &str) -> String {
             let name_start = j;
             while j < bytes.len() {
                 let b = bytes[j];
-                if b.is_ascii_alphanumeric() || b == b'-' || b == b'_' {
+                if b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.' {
                     j += 1;
                 } else if b == b'%'
                     && j + 2 < bytes.len()
@@ -293,20 +293,56 @@ fn mask_header_literals(text: &str) -> String {
             search_from = value_start + masked.len();
         }
     }
-    // Bare Bearer credentials: mask the token after the scheme word.
+    // Bare Bearer/Basic credentials: mask the token after the scheme word
+    // (skipping any run of spaces between scheme and token).
+    for scheme in ["bearer ", "basic "] {
+        let mut search_from = 0;
+        loop {
+            let lower = out.to_ascii_lowercase();
+            let Some(rel) = lower[search_from..].find(scheme) else {
+                break;
+            };
+            let mut value_start = search_from + rel + scheme.len();
+            while value_start < out.len()
+                && matches!(out.as_bytes()[value_start], b' ' | b'\t')
+            {
+                value_start += 1;
+            }
+            let value_end = out[value_start..]
+                .find(|c: char| c.is_whitespace() || c == '"' || c == '\'')
+                .map(|i| value_start + i)
+                .unwrap_or(out.len());
+            out.replace_range(value_start..value_end, "***");
+            search_from = value_start + 3;
+        }
+    }
+    // Bare JWTs (three base64url segments): mask the whole token.
     let mut search_from = 0;
     loop {
         let lower = out.to_ascii_lowercase();
-        let Some(rel) = lower[search_from..].find("bearer ") else {
+        let Some(rel) = lower[search_from..].find("eyj") else {
             break;
         };
-        let value_start = search_from + rel + "bearer ".len();
-        let value_end = out[value_start..]
-            .find(|c: char| c.is_whitespace() || c == '"' || c == '\'')
-            .map(|i| value_start + i)
-            .unwrap_or(out.len());
-        out.replace_range(value_start..value_end, "***");
-        search_from = value_start + 3;
+        let start = search_from + rel;
+        let (end, dots) = {
+            let bytes = out.as_bytes();
+            let mut end = start;
+            let mut dots = 0u32;
+            while end < bytes.len()
+                && (bytes[end].is_ascii_alphanumeric()
+                    || matches!(bytes[end], b'-' | b'_' | b'.'))
+            {
+                if bytes[end] == b'.' {
+                    dots += 1;
+                }
+                end += 1;
+            }
+            (end, dots)
+        };
+        if dots >= 2 && end - start >= 20 {
+            out.replace_range(start..end, "***");
+        }
+        search_from = start + 3;
     }
     out
 }
@@ -385,7 +421,7 @@ mod tests {
         // Valueless names and percent-encoded separators must not slip through.
         let raw = "https://example.com/a.zip?token&bearer=abc%26token%3Denc";
         let redacted = redact_log_text(raw);
-        assert!(redacted.contains("token=***"), "{redacted}");
+        assert!(redacted.contains("?***"), "{redacted}");
         assert!(redacted.contains("bearer=***"), "{redacted}");
         assert!(!redacted.contains("enc"), "{redacted}");
         // Semicolon separators, percent-encoded names, and header literals.
@@ -397,6 +433,18 @@ mod tests {
         let redacted = redact_log_text(raw);
         assert!(!redacted.contains("abc123"), "{redacted}");
         assert!(!redacted.contains("xyz789"), "{redacted}");
+        // Dotted names, double-space Bearer, bare Basic, and raw JWTs.
+        let raw = "https://example.com/a.zip?access.token=abc123&ok=1";
+        let redacted = redact_log_text(raw);
+        assert!(!redacted.contains("abc123"), "{redacted}");
+        assert!(redacted.contains("&ok=1"), "{redacted}");
+        let raw = "Bearer  abc123token Basic dXNlcjpwYXNz";
+        let redacted = redact_log_text(raw);
+        assert!(!redacted.contains("abc123token"), "{redacted}");
+        assert!(!redacted.contains("dXNlcjpwYXNz"), "{redacted}");
+        let raw = "jwt eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3AAAA end";
+        let redacted = redact_log_text(raw);
+        assert!(!redacted.contains("eyJhbGci"), "{redacted}");
         // Bare assignments, JSON shapes, and double-encoded separators.
         let raw = "error token=abc123 and \"secret\":\"shh\" done";
         let redacted = redact_log_text(raw);

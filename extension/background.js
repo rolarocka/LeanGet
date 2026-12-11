@@ -247,7 +247,10 @@ chrome.downloads.onCreated.addListener(async (item) => {
       return;
     }
 
-    const cookies = await gatherCookies(targetUrl, { incognito: item.incognito });
+    const cookies = await gatherCookies(targetUrl, {
+      tabId: item.tabId,
+      incognito: item.incognito,
+    });
     const filename = item.filename
       ? item.filename.split(/[/\\]/).pop() || null
       : null;

@@ -159,6 +159,7 @@ mod tests {
             compressed_size: 1,
             uncompressed_size: 1,
             is_dir: false,
+            is_symlink: false,
             method: if selectable { 0 } else { 14 },
             local_header_offset: 0,
             flags: 0,

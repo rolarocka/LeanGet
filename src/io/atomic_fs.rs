@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -124,6 +124,23 @@ fn sweep_stale_tmp_files(path: &Path, file_name: &str) {
 }
 
 /// Atomically writes `bytes` to `path` by flushing a unique sibling `.tmp` file and renaming it.
+/// Reads at most `cap` bytes of `path` (one extra byte is read to detect
+/// overflow). `None` when the file is missing, unreadable, or larger than
+/// `cap` — callers treat that exactly like their existing missing/corrupt
+/// fallbacks, without ever allocating a whole oversized file first.
+pub fn read_capped(path: &Path, cap: usize) -> Option<Vec<u8>> {
+    let mut file = File::open(path).ok()?;
+    let mut buf = Vec::new();
+    file.by_ref()
+        .take(cap as u64).saturating_add(1))
+        .read_to_end(&mut buf)
+        .ok()?;
+    if buf.len() > cap {
+        return None;
+    }
+    Some(buf)
+}
+
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), FsError> {
     write_atomic_with(path, bytes, |_| Ok(()))
 }

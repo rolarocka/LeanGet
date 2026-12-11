@@ -537,10 +537,7 @@ fn record_staged_package(update: &PackageUpdate) -> Result<(), String> {
 
 fn read_staged_package() -> Option<StagedPackage> {
     let path = staged_package_path();
-    if std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0) > 64 * 1024 {
-        return None;
-    }
-    let raw = std::fs::read_to_string(path).ok()?;
+    let raw = String::from_utf8(crate::io::atomic_fs::read_capped(&path, 64 * 1024)?).ok()?;
     toml::from_str(&raw).ok()
 }
 
@@ -625,7 +622,17 @@ fn verify_pending_package(pending: &VelopackAsset) -> Result<(), String> {
     .map_err(|err| format!("could not locate the Velopack install: {err}"))?;
     let path = locator.get_packages_dir().join(&pending.FileName);
     let record = read_staged_package();
-    verify_staged_package_with_record(pending, &path, record.as_ref())
+    let result = verify_staged_package_with_record(pending, &path, record.as_ref());
+    if let Err(err) = &result
+        && err.contains("failed its integrity check")
+    {
+        // Digest mismatch: the staged bytes are not what the signed feed
+        // announced. Quarantine package + record so the next check does not
+        // loop Ready→fail on the same bad bytes.
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(staged_package_path());
+    }
+    result
 }
 
 /// The apply-path rule with the staged path and recorded digest injected, so the
@@ -660,11 +667,9 @@ fn apply_pending(
 /// Starts the Velopack updater, which waits for this process to exit, applies the downloaded
 /// package and starts LeanGet again. The caller must then quit LeanGet normally (state flush).
 pub fn restart_to_apply(manager: &UpdateManager) -> Result<(), String> {
-    let pending = manager
-        .get_update_pending_restart()
-        .ok_or_else(|| "No downloaded update was found.".to_string())?;
-    // Claim apply first, then the download gate: no new download can rewrite
-    // the staged package between the in-flight check and the apply call.
+    // Claim apply first, then the download gate, and only then fetch the
+    // pending asset: no new download can rewrite the staged package (or its
+    // digest record) in the window between claiming and applying.
     if APPLY_SCHEDULED.swap(true, Ordering::SeqCst) {
         return Ok(());
     }
@@ -675,8 +680,13 @@ pub fn restart_to_apply(manager: &UpdateManager) -> Result<(), String> {
             return Err(err);
         }
     };
-    let result = apply_pending(manager, &pending, ApplyMode::RestartNow)
-        .map_err(|err| format!("Could not start the updater: {err}"));
+    let result = (|| {
+        let pending = manager
+            .get_update_pending_restart()
+            .ok_or_else(|| "No downloaded update was found.".to_string())?;
+        apply_pending(manager, &pending, ApplyMode::RestartNow)
+            .map_err(|err| format!("Could not start the updater: {err}"))
+    })();
     drop(in_flight);
     if result.is_err() {
         APPLY_SCHEDULED.store(false, Ordering::SeqCst);

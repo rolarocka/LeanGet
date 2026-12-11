@@ -374,12 +374,14 @@ fn main() -> ExitCode {
 
     // Only the single-instance owner picks up interrupted post-processing: smoke runs and
     // instances without IPC share the same state file.
+    let mut resume_handle: Option<std::thread::JoinHandle<()>> = None;
     if ipc_server.is_some() {
         // Resume probes the filesystem per pending entry: run it on a side
         // thread so a slow/network download folder cannot delay the first
-        // window. The sweep below already runs on the blocking pool.
+        // window. The sweep below already runs on the blocking pool. The
+        // handle is kept so quit can wait (bounded) before the final flush.
         let resume_engine = Arc::clone(&engine);
-        let _ = std::thread::Builder::new()
+        resume_handle = std::thread::Builder::new()
             .name("leanget-resume".to_string())
             .spawn(move || {
                 let given_up = resume_engine.resume_interrupted_post_processing();
@@ -388,7 +390,8 @@ fn main() -> ExitCode {
                         "post-processing given up for {given_up} download(s) after repeated interruptions"
                     ));
                 }
-            });
+            })
+            .ok();
         // Crashed finalization/Remote-ZIP leftovers look like malware droppings; sweep them
         // only from the owning instance (a smoke run must not touch the real folder).
         engine.sweep_stale_download_artifacts();
@@ -490,21 +493,9 @@ fn main() -> ExitCode {
                 }
             }
             IpcCommand::AddBatch { items } => {
-                let mut added = 0usize;
-                let mut first_url = String::new();
-                let mut last_err = None;
-                for req in items {
-                    let url = req.url.clone();
-                    match shared_ipc.engine.add_download(req) {
-                        Ok(_) => {
-                            if first_url.is_empty() {
-                                first_url = url;
-                            }
-                            added += 1;
-                        }
-                        Err(err) => last_err = Some(err.to_string()),
-                    }
-                }
+                let (added, first_url, last_err) =
+                    shared_ipc.engine.add_downloads_batch(items);
+                let first_url = first_url.unwrap_or_default();
                 if added > 0 {
                     let label = format!("{added} downloads queued");
                     notify_intake_mode(&shared_ipc, &tray_ipc, &first_url, &label);
@@ -839,6 +830,17 @@ fn main() -> ExitCode {
         engine.clear_completed();
     }
     engine.forgive_interrupted_post_processing();
+    if let Some(handle) = &resume_handle {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !handle.is_finished() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        if !handle.is_finished() {
+            diag::note(
+                "quit: post-processing resume still running after the bounded wait; detaching it",
+            );
+        }
+    }
     if let Err(err) = shared.flush_config() {
         diag::note(&format!(
             "final config save failed: {}",

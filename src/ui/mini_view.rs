@@ -755,6 +755,7 @@ impl Render for MiniView {
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(theme.text_primary)
                                     .line_clamp(1).text_ellipsis()
+                                    .tooltip(text_tooltip(theme, title.clone()))
                                     .child(title),
                             )
                             .child(
@@ -762,6 +763,7 @@ impl Render for MiniView {
                                     .text_size(px(13.0))
                                     .text_color(theme.text_muted)
                                     .line_clamp(1).text_ellipsis()
+                                    .tooltip(text_tooltip(theme, subtitle.clone()))
                                     .child(subtitle)),
                             ),
                     )

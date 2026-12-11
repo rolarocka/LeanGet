@@ -1091,6 +1091,13 @@ impl MainView {
             self.speed_input_error = None;
         } else if self.duplicate_prompt.is_some() {
             self.duplicate_prompt = None;
+        } else if self.power_countdown.is_some() {
+            self.shared.cancel_power_countdown();
+            self.shared
+                .set_after_completion_action(AfterCompletionAction::None);
+            self.power_countdown = None;
+        } else if let Some((url, _)) = self.clipboard_candidate.clone() {
+            self.dismiss_clipboard_url(url, cx);
         } else {
             return;
         }
@@ -1140,7 +1147,12 @@ impl MainView {
     }
 
     /// Opens the Remote-ZIP picker and inspects `item` on the engine runtime.
-    fn open_zip_preview(&mut self, item: DownloadItem, cx: &mut Context<Self>) {
+    fn open_zip_preview(
+        &mut self,
+        item: DownloadItem,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let url = item.url.clone();
         let display_name = item.filename.clone();
         let headers = remote_zip_headers(&item, &url);
@@ -1148,6 +1160,10 @@ impl MainView {
             self.zip_preview
                 .open(url.clone(), display_name, headers.clone());
         self.context_menu = None;
+        // Land keyboard focus inside the picker so Tab reaches entries and
+        // actions immediately instead of cycling the controls behind it.
+        let close_handle = self.control_handle("zip-close-btn", cx);
+        window.focus(&close_handle);
         let engine = Arc::clone(&self.shared.engine);
         let rt = engine.runtime_handle();
         let task = cx.spawn(async move |weak, cx| {
@@ -1610,6 +1626,7 @@ impl MainView {
                             .font_weight(gpui::FontWeight::MEDIUM)
                             .text_color(theme.text_primary)
                             .line_clamp(1).text_ellipsis()
+                            .tooltip(text_tooltip(theme, item.filename.clone()))
                             .child(item.filename.clone()),
                     )
                     .child(
@@ -2049,20 +2066,22 @@ impl Render for MainView {
                     range
                         .filter_map(|ix| {
                             let row_ix = *list_indices.get(ix)?;
-                            // Only the visible rows are cloned (bounded by the viewport); the
-                            // full list stays shared behind the snapshot `Arc`.
-                            let item = this.snapshot.items.get(row_ix)?.clone();
-                            let hash_state = this.hash_states.get(&item.id).cloned();
+                            // Borrow rows from a locally-cloned snapshot Arc
+                            // instead of deep-cloning each visible row per frame.
+                            let items = Arc::clone(&this.snapshot.items);
+                            let item = items.get(row_ix)?;
+                            let id = item.id;
+                            let hash_state = this.hash_states.get(&id).cloned();
                             let delete_armed = this
                                 .armed_delete
-                                .is_some_and(|(armed_id, _)| armed_id == item.id);
+                                .is_some_and(|(armed_id, _)| armed_id == id);
                             Some(
                                 div()
                                     .w_full()
                                     .child(this.render_download_row(
-                                        &item,
+                                        item,
                                         RowView {
-                                            shown_speed_bps: this.speed_display.row(item.id),
+                                            shown_speed_bps: this.speed_display.row(id),
                                             show_segments: show_segment_progress,
                                             hash_state: hash_state.as_ref(),
                                             delete_armed,
@@ -3071,8 +3090,8 @@ impl Render for MainView {
                                             "ctx-inspect-zip",
                                             "Inspect ZIP…",
                                             theme.accent_text,
-                                            cx.listener(move |this, _, _, cx| {
-                                                this.open_zip_preview(zip_item.clone(), cx);
+                                            cx.listener(move |this, _, window, cx| {
+                                                this.open_zip_preview(zip_item.clone(), window, cx);
                                             }),
                                         ))
                                     })
@@ -3607,6 +3626,7 @@ mod tests {
             compressed_size: 10,
             uncompressed_size: 10,
             is_dir,
+            is_symlink: false,
             method,
             local_header_offset: 0,
             flags,

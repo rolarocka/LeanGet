@@ -166,7 +166,7 @@ impl SettingsView {
         theme: ThemeTokens,
         cx: &mut Context<Self>,
     ) -> Self {
-        let cfg = shared.config_snapshot();
+        let cfg = shared.config_arc();
         let startup_proxy_error = shared.engine.proxy_config_error();
         let initial_ext_id = cfg.extension_id.clone();
         let ext_id_input = cx.new(|cx| {
@@ -492,7 +492,7 @@ impl SettingsView {
             c.schedule.start_hour = start_h;
             c.schedule.end_hour = end_h;
         });
-        let sched = self.shared.config_snapshot().schedule;
+        let sched = self.shared.config_arc().schedule;
         self.shared.engine.set_schedule(sched);
         cx.notify();
     }
@@ -532,7 +532,7 @@ impl SettingsView {
                 show_mini: false,
             });
         });
-        let rules = self.shared.config_snapshot().site_rules;
+        let rules = self.shared.config_arc().site_rules;
         self.shared.engine.set_site_rules(rules);
         self.rule_domain_input.update(cx, |i, cx| i.clear(cx));
         self.rule_subfolder_input.update(cx, |i, cx| i.clear(cx));
@@ -685,7 +685,7 @@ impl SettingsView {
     /// Re-resolves the tokens from the saved config so the inputs follow an appearance change in
     /// the same frame; the main view re-renders through its observer.
     fn apply_appearance(&mut self, cx: &mut Context<Self>) {
-        let cfg = self.shared.config_snapshot();
+        let cfg = self.shared.config_arc();
         self.sync_theme(ThemeTokens::from_config(&cfg), cx);
         cx.notify();
     }
@@ -786,7 +786,7 @@ impl SettingsView {
                         this.shared.update_config(|cfg| {
                             cfg.download_dir = folder.clone();
                         });
-                        let cfg = this.shared.config_snapshot();
+                        let cfg = this.shared.config_arc();
                         this.shared.engine.update_settings(
                             cfg.max_concurrent_downloads,
                             cfg.segments_per_download,
@@ -911,7 +911,7 @@ impl SettingsView {
     }
 
     fn toggle_autostart(&mut self, cx: &mut Context<Self>) {
-        let cfg = self.shared.config_snapshot();
+        let cfg = self.shared.config_arc();
         let next = !cfg.start_with_windows;
         match try_set_autostart(
             std::env::current_exe(),
@@ -930,7 +930,7 @@ impl SettingsView {
     }
 
     fn toggle_start_minimized(&mut self, cx: &mut Context<Self>) {
-        let cfg = self.shared.config_snapshot();
+        let cfg = self.shared.config_arc();
         let next = !cfg.start_minimized_to_tray;
         let applied = if cfg.start_with_windows {
             try_set_autostart(
@@ -960,7 +960,7 @@ impl SettingsView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let cfg = self.shared.config_snapshot();
+        let cfg = self.shared.config_arc();
         // Keep the text inputs in step with the resolved theme (e.g. a System dark/light flip).
         self.sync_theme(theme, cx);
         self.track_input_cards(cx);

@@ -32,6 +32,12 @@ if (-not $Tag) {
     $version = (Select-String -Path 'Cargo.toml' -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
     $Tag = "v$version"
 }
+$manifestVersion = (Get-Content 'extension\manifest.json' -Raw | ConvertFrom-Json).version
+if ("v$manifestVersion" -ne $Tag) { throw "extension/manifest.json version $manifestVersion does not match tag $Tag" }
+$issVersion = (Select-String -Path 'packaging\leanget.iss' -Pattern '#define MyAppVersion "([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+if ("v$issVersion" -ne $Tag) { throw "packaging/leanget.iss version $issVersion does not match tag $Tag" }
+$changelogVersion = $Tag.TrimStart('v')
+if (-not (Select-String -Path 'CHANGELOG.md' -Pattern "\[${changelogVersion}\]")) { throw "CHANGELOG.md has no [$changelogVersion] section" }
 Write-Host "Release tag: $Tag"
 
 if (-not $SkipChecks) {

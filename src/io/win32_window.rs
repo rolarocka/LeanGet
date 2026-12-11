@@ -724,6 +724,9 @@ impl SleepInhibitor {
             if should_inhibit && self.owner.is_none() {
                 self.owner = Some(std::thread::current().id());
             }
+            if !should_inhibit {
+                self.owner = None;
+            }
         }
     }
 }

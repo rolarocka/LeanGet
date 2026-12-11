@@ -241,6 +241,10 @@ pub struct DownloadEngine {
     /// callbacks, the resume thread and the schedule tick cannot mutate
     /// state after the final flushes.
     pub(in crate::core) shutting_down: AtomicBool,
+    /// Depth counter suppressing snapshot publishes during batch intake:
+    /// each publish is an O(n) snapshot build, so a 200-item batch would
+    /// otherwise rebuild the whole list per item.
+    pub(in crate::core) publish_hold: AtomicUsize,
     pub(in crate::core) snapshot_tx: watch::Sender<EngineSnapshot>,
     pub(in crate::core) ticker_running: AtomicBool,
     /// Lets a test hold a task between the final rename and its post-processing.
@@ -418,6 +422,7 @@ impl DownloadEngine {
             persist_jobs_in_flight: Arc::new(AtomicUsize::new(0)),
             power_firing: AtomicBool::new(false),
             shutting_down: AtomicBool::new(false),
+            publish_hold: AtomicUsize::new(0),
             snapshot_tx,
             ticker_running: AtomicBool::new(false),
             #[cfg(test)]
@@ -478,6 +483,21 @@ impl DownloadEngine {
             ready.push((entry, target_path));
         }
 
+        if self.shutting_down.load(Ordering::SeqCst) {
+            // Quit began while probing: hand every unstarted entry back so the
+            // final flush persists it instead of losing the work.
+            if let Ok(mut guard) = self.state.lock() {
+                guard
+                    .deferred_post_processing
+                    .extend(ready.into_iter().map(|(entry, _)| entry));
+                guard
+                    .deferred_post_processing
+                    .extend(kept.into_iter().filter(|entry| {
+                        guard.items.iter().any(|item| item.id == entry.id)
+                    }));
+            }
+            return given_up;
+        }
         let mut started = Vec::new();
         if !ready.is_empty()
             && let Ok(mut guard) = self.state.lock()
@@ -1087,6 +1107,11 @@ impl DownloadEngine {
 
     /// Immediately starts a queued, paused, or failed download, bypassing `max_concurrent`.
     pub fn start_now(self: &Arc<Self>, id: DownloadId) {
+        if self.shutting_down.load(Ordering::SeqCst)
+            || self.power_firing.load(Ordering::SeqCst)
+        {
+            return;
+        }
         if self.proxy_config_error().is_some() {
             return;
         }
@@ -1128,6 +1153,11 @@ impl DownloadEngine {
     /// Moves a queued, paused, or failed download to the front of the queue without exceeding
     /// `max_concurrent`.
     pub fn download_next(self: &Arc<Self>, id: DownloadId) -> bool {
+        if self.shutting_down.load(Ordering::SeqCst)
+            || self.power_firing.load(Ordering::SeqCst)
+        {
+            return false;
+        }
         let mut changed = false;
         if let Ok(mut guard) = self.state.lock()
             && let Some(item) = Arc::make_mut(&mut guard.items)
@@ -1362,6 +1392,11 @@ impl DownloadEngine {
 
     /// Re-queues every failed download so the user can retry them in one click.
     pub fn retry_failed(self: &Arc<Self>) -> usize {
+        if self.shutting_down.load(Ordering::SeqCst)
+            || self.power_firing.load(Ordering::SeqCst)
+        {
+            return 0;
+        }
         let mut count = 0usize;
         if let Ok(mut guard) = self.state.lock() {
             for item in Arc::make_mut(&mut guard.items).iter_mut() {
@@ -1382,6 +1417,11 @@ impl DownloadEngine {
     }
 
     pub fn resume_all(self: &Arc<Self>) {
+        if self.shutting_down.load(Ordering::SeqCst)
+            || self.power_firing.load(Ordering::SeqCst)
+        {
+            return;
+        }
         let mut changed = false;
         if let Ok(mut guard) = self.state.lock() {
             for ctrl in guard.active.values_mut() {
@@ -1513,6 +1553,13 @@ impl DownloadEngine {
             let Ok(mut guard) = self.state.lock() else {
                 return;
             };
+            // Re-check under the lock: the entry check above races claims made
+            // while this thread waited for the lock (power gate / shutdown).
+            if self.shutting_down.load(Ordering::SeqCst)
+                || self.power_firing.load(Ordering::SeqCst)
+            {
+                return;
+            }
             if guard.schedule.enabled
                 && guard.schedule.queue_only_in_window
                 && !guard
@@ -1706,7 +1753,41 @@ impl DownloadEngine {
         true
     }
 
+    /// Batch intake with coalesced publishing (see `publish_hold`).
+    pub fn add_downloads_batch(
+        self: &Arc<Self>,
+        requests: Vec<AddDownloadRequest>,
+    ) -> (usize, Option<String>, Option<String>) {
+        self.publish_hold.fetch_add(1, Ordering::SeqCst);
+        let mut added = 0usize;
+        let mut first_url = None;
+        let mut first_err = None;
+        for req in requests {
+            let url = req.url.clone();
+            match self.add_download(req) {
+                Ok(_) => {
+                    if first_url.is_none() {
+                        first_url = Some(url);
+                    }
+                    added += 1;
+                }
+                Err(err) => {
+                    if first_err.is_none() {
+                        first_err = Some(err.to_string());
+                    }
+                }
+            }
+        }
+        self.publish_hold.fetch_sub(1, Ordering::SeqCst);
+        self.publish_snapshot();
+        self.schedule_queue();
+        (added, first_url, first_err)
+    }
+
     pub(in crate::core) fn publish_snapshot(&self) {
+        if self.publish_hold.load(Ordering::SeqCst) > 0 {
+            return;
+        }
         let Ok(guard) = self.state.lock() else {
             return;
         };

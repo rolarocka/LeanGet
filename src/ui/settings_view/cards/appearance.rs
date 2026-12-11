@@ -460,7 +460,7 @@ impl SettingsView {
                         cx,
                         |this, _, cx| {
                             let next =
-                                !this.shared.config_snapshot().mini_auto_collapse;
+                                !this.shared.config_arc().mini_auto_collapse;
                             this.shared
                                 .update_config(|c| c.mini_auto_collapse = next);
                             cx.notify();
@@ -484,7 +484,7 @@ impl SettingsView {
                         cx,
                         |this, _, cx| {
                             let next =
-                                !this.shared.config_snapshot().show_segment_progress;
+                                !this.shared.config_arc().show_segment_progress;
                             this.shared
                                 .update_config(|c| c.show_segment_progress = next);
                             cx.notify();

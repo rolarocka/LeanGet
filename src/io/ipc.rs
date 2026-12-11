@@ -227,10 +227,8 @@ where
 /// Length-capped discovery-file read: the file holds one short pipe name, so
 /// anything larger is tampered/corrupt and must not be loaded whole.
 fn read_discovery_capped(path: &Path) -> Option<String> {
-    if fs::metadata(path).map(|m| m.len()).unwrap_or(0) > 4096 {
-        return None;
-    }
-    fs::read_to_string(path).ok()
+    let bytes = crate::io::atomic_fs::read_capped(path, 4096)?;
+    String::from_utf8(bytes).ok()
 }
 
 /// Reads and validates the published pipe name. `None` means missing, stale or tampered.
