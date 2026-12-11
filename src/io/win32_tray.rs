@@ -84,6 +84,10 @@ struct TrayShared {
     /// this before entering its message loop and exits instead of running a
     /// tray nobody can stop.
     stop_requested: AtomicBool,
+    /// Set in `WM_DESTROY`: the loop-exit cleanup must not destroy the same
+    /// HWND value a second time — it may already be recycled by another
+    /// thread's window creation.
+    destroyed: AtomicBool,
     /// Owned by the tray thread: `SetThreadExecutionState` is per-thread, so it is only ever
     /// driven from `tray_wnd_proc` (also reached from `TrackPopupMenu`'s modal loop) and cleared
     /// on that thread before it exits.
@@ -112,6 +116,7 @@ impl TrayController {
             taskbar_created_msg: AtomicU32::new(0),
             icon_visible: AtomicBool::new(false),
             stop_requested: AtomicBool::new(false),
+            destroyed: AtomicBool::new(false),
             inhibitor: Mutex::new(SleepInhibitor::new()),
             on_event: Box::new(on_event),
         });
@@ -217,6 +222,10 @@ impl TrayController {
 
 impl Drop for TrayController {
     fn drop(&mut self) {
+        // FC2: ask the loop to stop via the shared flag first — it polls
+        // every 250 ms, so even a failed PostMessageW below cannot leave a
+        // ghost tray (with its sleep inhibitor) running until process exit.
+        self.shared.stop_requested.store(true, Ordering::Release);
         let raw = self.hwnd_raw.swap(0, Ordering::AcqRel);
         if raw != 0 {
             let hwnd = HWND(raw as *mut _);
@@ -464,8 +473,12 @@ fn run_tray_loop(shared: Arc<TrayShared>, ready_tx: std::sync::mpsc::SyncSender<
         // Destroy while the userdata pointer is still valid: thread-exit
         // teardown would otherwise dispatch WM_DESTROY after the reclaim. If
         // the destroy itself fails, zero the userdata first so the wndproc's
-        // null check makes any late dispatch harmless.
-        if !DestroyWindow(hwnd).as_bool() {
+        // null check makes any late dispatch harmless. Skipped entirely when
+        // WM_DESTROY already ran — a second DestroyWindow on a recycled HWND
+        // value could hit a stranger's window.
+        if !shared.destroyed.load(Ordering::Acquire)
+            && !DestroyWindow(hwnd).as_bool()
+        {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
         }
         // Reclaim the `Arc` stored in `GWLP_USERDATA` directly (HWND may already be destroyed).
@@ -607,6 +620,9 @@ unsafe extern "system" fn tray_wnd_proc(
             LRESULT(0)
         }
         WM_DESTROY => {
+            if let Some(shared) = shared_opt {
+                shared.destroyed.store(true, Ordering::Release);
+            }
             cancel_icon_retry(hwnd);
             // WHY: Delete the icon while `hwnd` is still valid so no ghost icon is left behind.
             let mut nid = build_notify_icon_data(hwnd, HICON::default(), "");

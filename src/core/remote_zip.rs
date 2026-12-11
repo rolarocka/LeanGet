@@ -202,7 +202,8 @@ pub fn parse_central_dir_bounds(
             .ok_or(RemoteZipError::MalformedCentralDirectory)?;
         if let Some(rel) = zip64_eocd_abs.checked_sub(tail_offset)
             && let Some(rel_usize) = usize::try_from(rel).ok()
-            && rel_usize + 56 <= tail.len()
+            && let Some(record_end) = rel_usize.checked_add(56)
+            && record_end <= tail.len()
             && &tail[rel_usize..rel_usize + 4] == b"PK\x06\x06"
         {
             let cd_size_64 = read_u64_le(tail, rel_usize + 40)

@@ -216,7 +216,27 @@ impl UpdateSource for ReqwestSource {
             {
                 let _ = std::fs::remove_file(&tmp_file);
             }
-            let mut file = std::fs::File::create(&tmp_file)?;
+            // Exclusive create where possible: a link planted after the
+            // check above fails closed instead of truncating its target.
+            let mut file = match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp_file)
+            {
+                Ok(file) => file,
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let _ = std::fs::remove_file(&tmp_file);
+                    std::fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(&tmp_file)?
+                }
+                Err(err) => {
+                    return Err(velopack::Error::Other(format!(
+                        "could not create update temp file: {err}"
+                    )))
+                }
+            };
             let write_result: Result<(), velopack::Error> = async {
                 let mut done: u64 = 0;
                 let mut last_percent: i16 = -1;
@@ -317,13 +337,17 @@ fn valid_release_version(version: &str) -> bool {
 /// strict semver triplet are accepted, so a feed can never point the request somewhere
 /// else. The URL is version-specific (LG-007): a multi-hop delta (e.g. 0.1.8 while the
 /// client updates to 0.1.9) lives in the older release, not under 'releases/latest/'.
-fn asset_url(asset: &VelopackAsset) -> Result<String, velopack::Error> {
-    let file_name = &asset.FileName;
-    let valid = !file_name.is_empty()
+fn is_plain_asset_name(file_name: &str) -> bool {
+    !file_name.is_empty()
         && !file_name.starts_with('.')
         && file_name
             .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'+'));
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'+'))
+}
+
+fn asset_url(asset: &VelopackAsset) -> Result<String, velopack::Error> {
+    let file_name = &asset.FileName;
+    let valid = is_plain_asset_name(file_name);
     if !valid {
         return Err(velopack::Error::Other(format!(
             "invalid package name {file_name:?} in the update feed"
@@ -665,6 +689,14 @@ fn verify_staged_package(
 /// that could only fail. The feed itself is authenticated by the pinned Ed25519 signature
 /// (LG-002, verified in 'get_release_feed').
 fn verify_pending_package(pending: &VelopackAsset) -> Result<(), String> {
+    // Re-validate before joining: a crafted staged manifest must never aim
+    // the hash read (or the quarantine deletes below) outside the packages dir.
+    if !is_plain_asset_name(&pending.FileName) {
+        return Err(format!(
+            "invalid package name {:?} in the staged update",
+            pending.FileName
+        ));
+    }
     // Same public locator Velopack's own manager builds from the current exe.
     let locator = velopack::locator::auto_locate_app_manifest(
         velopack::locator::LocationContext::FromCurrentExe,
@@ -738,7 +770,13 @@ pub fn restart_to_apply(manager: &UpdateManager) -> Result<(), String> {
             break;
         }
         if std::time::Instant::now() >= claim_deadline {
-            return Ok(());
+            // Surface the failure (and clear the intent) instead of a
+            // silent Ok(()) that strands RESTART_INTENT for the session.
+            RESTART_INTENT.store(false, Ordering::SeqCst);
+            return Err(
+                "another apply is already scheduled; restart-to-update did not run"
+                    .to_string(),
+            );
         }
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
@@ -746,6 +784,7 @@ pub fn restart_to_apply(manager: &UpdateManager) -> Result<(), String> {
         Ok(guard) => guard,
         Err(err) => {
             APPLY_SCHEDULED.store(false, Ordering::SeqCst);
+            RESTART_INTENT.store(false, Ordering::SeqCst);
             return Err(err);
         }
     };

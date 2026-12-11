@@ -251,6 +251,11 @@ impl SharedAppContext {
     /// Applies `f` to the shared config and marks it dirty. The background persister debounces
     /// and coalesces writes, so the UI thread never waits for an fsync/rename.
     pub fn update_config(&self, f: impl FnOnce(&mut Config)) {
+        // During quit teardown a mutation would be lost behind the final
+        // flush's back; refuse it outright like the engine setters.
+        if self.engine.is_shutting_down() {
+            return;
+        }
         apply_config_update(&self.config, f);
         *lock_recover(&self.config_cache) = None;
         // After quit began the writer is stopped/stopping: marking dirty

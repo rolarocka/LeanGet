@@ -256,6 +256,14 @@ impl DownloadEngine {
             self.post_process(item, cancel_rx).await;
             return Ok(());
         }
+        // Spawn-after-lock window: activation happened under the state lock
+        // but this task starts polling here — a shutdown/power gate claimed
+        // in between must stop the transfer before it begins.
+        if self.shutting_down.load(Ordering::SeqCst)
+            || self.power_firing.load(Ordering::SeqCst)
+        {
+            return Err(TaskAbort::Paused);
+        }
         match *cancel_rx.borrow() {
             StopReason::Pause => return Err(TaskAbort::Paused),
             StopReason::CancelRemove => return Err(TaskAbort::Removed),
@@ -637,10 +645,15 @@ impl DownloadEngine {
             .unwrap_or((true, false, false));
 
         let is_cancelled = || {
-            matches!(
-                *cancel_rx.borrow(),
-                StopReason::CancelPostProcessing | StopReason::CancelRemove
-            )
+            // The final flush also stops remaining steps: quit is tearing
+            // down, and the persisted Finalizing state (re-synthesized on
+            // load if needed) resumes the work next start with the file
+            // still in place.
+            self.final_flush_done.load(Ordering::SeqCst)
+                || matches!(
+                    *cancel_rx.borrow(),
+                    StopReason::CancelPostProcessing | StopReason::CancelRemove
+                )
         };
         if is_cancelled() {
             return;
@@ -951,7 +964,9 @@ fn finalize_on_disk(
             Err(TaskAbort::Failed("shutting down".to_string())),
         );
     }
-    if let Err(err) = atomic_fs::rename_with_retry(&item.part_path, &item.target_path) {
+    if let Err(err) =
+        atomic_fs::rename_with_retry_unless(&item.part_path, &item.target_path, &aborted)
+    {
         // The placeholder is the empty file claiming just created.
         let _ = fs::remove_file(&item.target_path);
         let _ = fs::remove_file(marker);

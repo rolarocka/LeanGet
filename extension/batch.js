@@ -10,10 +10,17 @@
 
   function splitBatchBySize(items, budgetBytes) {
     const batches = [];
+    const skippedUrls = [];
     let batch = [];
     let batchBytes = 0;
     for (const item of items) {
       const itemBytes = encoder.encode(JSON.stringify(item)).length + 1;
+      if (itemBytes > budgetBytes) {
+        // A single oversize item (e.g. huge cookie header) can never fit a
+        // native message; skip+report it instead of failing every retry.
+        skippedUrls.push(item.url);
+        continue;
+      }
       if (batch.length > 0 && batchBytes + itemBytes > budgetBytes) {
         batches.push(batch);
         batch = [];
@@ -23,6 +30,7 @@
       batchBytes += itemBytes;
     }
     if (batch.length > 0) batches.push(batch);
+    batches.skippedUrls = skippedUrls;
     return batches;
   }
 
@@ -38,6 +46,9 @@
       } else if (error === null) {
         error = (resp && resp.error) || "LeanGet rejected the batch";
       }
+    }
+    if (error === null && batches.skippedUrls && batches.skippedUrls.length > 0) {
+      error = `${batches.skippedUrls.length} item(s) exceed LeanGet's message size limit and were skipped`;
     }
     return { ok: error === null, error, accepted: queuedUrls.length, queuedUrls };
   }

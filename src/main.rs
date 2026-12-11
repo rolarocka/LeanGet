@@ -487,11 +487,17 @@ fn main() -> ExitCode {
         slot.install(move |cmd| match cmd {
             IpcCommand::Ping => IpcResponse::ok(),
             IpcCommand::ShowMain => {
-                shared_ipc.request_mode(AppMode::Full);
+                // A straggler past the IPC gate timeout must not flip the
+                // mode during quit teardown.
+                if !shared_ipc.engine.is_shutting_down() {
+                    shared_ipc.request_mode(AppMode::Full);
+                }
                 IpcResponse::ok()
             }
             IpcCommand::ShowMini => {
-                shared_ipc.request_mode(AppMode::Mini);
+                if !shared_ipc.engine.is_shutting_down() {
+                    shared_ipc.request_mode(AppMode::Mini);
+                }
                 IpcResponse::ok()
             }
             IpcCommand::AddDownload(req) => {

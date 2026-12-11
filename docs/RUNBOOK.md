@@ -2306,3 +2306,84 @@ a Windows probe), total-path length caps for deep archive nesting,
 apply-path staging TOCTOU inside Velopack (needs a seam), shell
 verbatim paths beyond the manifest flag, tray/identity negative-test
 fixtures, PR CI quota decision.
+
+## 47. AIO review round 15 — fifteenth phone wave - 2026-12-11
+
+Fresh blind round on `7f21b9a`, then fixes (same compile caveat):
+
+- **Deferred entries (P1 candidate):** the resume thread takes deferred
+  post-processing entries out of state, then probes; per-entry
+  shutdown/power checks now hand back *every* unstarted entry (current,
+  unprobed, already-kept and already-ready, row-existence filtered)
+  before quit's final flush can persist state without them.
+- **Spawn-after-lock window:** `execute_download` rechecks
+  shutdown/power at entry for the transfer path, so a gate claimed
+  between activation (under lock) and first poll stops the task before
+  any byte moves.
+- **Post-processing:** the final-flush latch now counts as a cancel for
+  not-yet-started steps (the persisted Finalizing state resumes them
+  next start, file still in place).
+- **Finalize rename:** `rename_with_retry_unless` stops retrying once
+  the abort predicate (shutdown/power/final-flush) holds during the
+  backoff sleeps.
+- **Restart intent:** cleared on the claim-timeout and download-gate
+  failure paths too, and the claim timeout now returns an error instead
+  of a silent `Ok(())` that stranded the intent for the whole session
+  (on-exit apply is no longer silently skipped afterwards).
+- **Deletion spawner:** `spawn_tracked_deletions` honors the final-flush
+  latch (increment-first, then check — mirror of the persist path).
+- **Ungated siblings:** `set_auto_extract_zip`, `set_recycle_*`,
+  `set_write_zone_identifier`, `set_site_rules`, `set_schedule`,
+  `cancel_remove` and `clear_completed` refuse while shutting down;
+  `update_config` refuses its mutation during teardown as well.
+- **IPC mode commands:** `ShowMain`/`ShowMini` check the engine shutdown
+  gate in the handler, so a straggler past the dispatch-gate timeout
+  cannot flip modes during quit.
+- **Batch intake (UI):** paste/submit now goes through
+  `add_downloads_batch_detailed` (one reserved-name set, one publish,
+  per-URL results preserved for the failed-URL retry semantics) instead
+  of a singular add per URL. The IPC summary wrapper is unchanged.
+- **ZIP64 locator overflow:** the locator offset window test uses
+  `checked_add` — a malicious tail can no longer panic the parse via
+  `rel_usize + 56` wrapping.
+- **Redaction:** control characters are replaced with a space instead
+  of dropped (so `Bearer<TAB>token` stays maskable word-wise), and
+  `[`/`]` join parameter-name scanning + normalization (`?token[]=v` is
+  now masked whole).
+- **Apply path traversal:** `verify_pending_package` re-validates the
+  staged file name as a plain asset name before joining it into the
+  packages dir (the quarantine deletes now can't be aimed outside).
+- **Extension batch:** a single item larger than the whole batch budget
+  is skipped and reported (`skippedUrls` + error text) instead of
+  forming an unsendable batch that fails every retry. Node tests cover
+  both halves.
+- **Proxy sentinel:** a proxy sealed for another user/machine is no
+  longer dropped into a silent direct connection — the engine installs
+  the same blocking proxy error as for an invalid proxy until the user
+  reconfigures (transient `Config.proxy_unseal_failed`, `#[serde(skip)]`).
+- **Single-stream 206:** a partial-content response to a rangeless
+  request is only trusted when its Content-Range starts at 0 and covers
+  exactly the announced total/length; otherwise the download fails
+  instead of publishing a truncated file as complete.
+- **Update temp:** exclusive-create (with one unlink-retry) for the
+  `.nupkg.download` sibling instead of check-then-truncate.
+- **Tray teardown:** `TrayController::drop` sets `stop_requested` before
+  posting (the loop polls it every 250 ms, so a failed post can't ghost
+  the tray + sleep inhibitor); `WM_DESTROY` records `destroyed` and the
+  loop-exit cleanup skips its second `DestroyWindow` (no destroying a
+  recycled HWND value).
+- **Release workflow:** manual-dispatch runs derive the asset tag from
+  the Cargo version (a branch name no longer leaks into filenames);
+  tag pushes keep the real tag.
+
+Verified already-correct this round (no change): loaded-URL userinfo
+scrub at engine startup (LG-019, `sanitize_stored_url` + referrer
+scrub) — the candidate was based on the config loader alone.
+
+Still open: section 33 steps 2-5, tick-clone/frame-cost designs (measure
+first), context-menu keyboard operation and virtualized-list
+scroll-to-focused (GPUI design + compile), `.part` check-then-open
+TOCTOU (needs handle-verified open), archive mid-extraction swap (needs
+a Windows probe), total-path length caps, Velopack verify→apply seam,
+shell verbatim paths beyond the manifest flag, tray/identity
+negative-test fixtures, PR CI quota decision.

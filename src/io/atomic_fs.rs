@@ -37,6 +37,17 @@ fn is_transient_windows_lock(err: &std::io::Error) -> bool {
 /// Renames `from` to `to` with a short exponential backoff for transient Windows Defender
 /// or file-watcher locks (`ERROR_ACCESS_DENIED` / `ERROR_SHARING_VIOLATION`).
 pub fn rename_with_retry(from: &Path, to: &Path) -> Result<(), FsError> {
+    rename_with_retry_unless(from, to, || false)
+}
+
+/// Like [`rename_with_retry`], but stops before a retry (and reports the
+/// last error) once `aborted` holds — finalization uses this so a gate
+/// claimed during the backoff sleeps still prevents publishing.
+pub fn rename_with_retry_unless<F: Fn() -> bool>(
+    from: &Path,
+    to: &Path,
+    aborted: F,
+) -> Result<(), FsError> {
     const BACKOFF_MS: [u64; 8] = [25, 50, 75, 100, 150, 200, 300, 400];
 
     if let Some(parent) = to.parent()
@@ -54,7 +65,13 @@ pub fn rename_with_retry(from: &Path, to: &Path) -> Result<(), FsError> {
             Ok(()) => return Ok(()),
             Err(err) if is_transient_windows_lock(&err) && attempt + 1 < BACKOFF_MS.len() => {
                 last_err = Some(err);
+                if aborted() {
+                    break;
+                }
                 std::thread::sleep(Duration::from_millis(*delay_ms));
+                if aborted() {
+                    break;
+                }
             }
             Err(err) => {
                 return Err(FsError::RenameFailed {

@@ -181,7 +181,9 @@ jobs:
         run: |
           $version = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' |
             Select-Object -First 1).Matches[0].Groups[1].Value
-          $tag = if ($env:GITHUB_REF_NAME) { $env:GITHUB_REF_NAME } else { "v$version" }
+          # Tag pushes name assets by the real tag; manual dispatches derive
+          # it from Cargo.toml so a branch name never leaks into filenames.
+          $tag = if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME) { $env:GITHUB_REF_NAME } else { "v$version" }
           New-Item -ItemType Directory -Force -Path "release-assets" | Out-Null
 
           # Portable ZIP (no standalone exe: it cannot set up the browser bridge).

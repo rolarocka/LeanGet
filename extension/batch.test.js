@@ -36,6 +36,17 @@ for (const batch of batches) {
 const small = splitBatchBySize(items.slice(0, 3), BATCH_BUDGET_BYTES);
 assert.strictEqual(small.length, 1, "small batches stay in one message");
 
+// A single item larger than the whole budget is skipped+reported, not sent
+// into a batch the native side must reject forever.
+const oversize = { url: "https://example.com/huge.bin", cookies: "s=" + "a".repeat(200 * 1024) };
+const withHuge = splitBatchBySize([items[0], oversize, items[1]], BATCH_BUDGET_BYTES);
+assert.strictEqual(
+  withHuge.reduce((count, batch) => count + batch.length, 0),
+  2,
+  "oversize item must be skipped, the rest kept"
+);
+assert.deepStrictEqual(withHuge.skippedUrls, ["https://example.com/huge.bin"]);
+
 // A failing middle batch: the others are still sent and exactly their URLs count as queued.
 (async () => {
   const parts = [[{ url: "https://a/1" }, { url: "https://a/2" }], [{ url: "https://a/3" }], [{ url: "https://a/4" }]];
@@ -54,6 +65,12 @@ assert.strictEqual(small.length, 1, "small batches stay in one message");
   assert.deepStrictEqual([all.ok, all.error, all.accepted], [true, null, 4]);
   const none = await sendBatches(parts, async () => undefined);
   assert.deepStrictEqual([none.ok, none.error, none.accepted], [false, "LeanGet rejected the batch", 0]);
+  const skippedParts = [[{ url: "https://a/1" }]];
+  skippedParts.skippedUrls = ["https://a/huge"];
+  const skippedResult = await sendBatches(skippedParts, async () => ({ ok: true }));
+  assert.strictEqual(skippedResult.ok, false);
+  assert.ok(skippedResult.error.includes("were skipped"), skippedResult.error);
+  assert.strictEqual(skippedResult.accepted, 1);
   console.log("batch send test PASS");
 })().catch((err) => {
   console.error(err);

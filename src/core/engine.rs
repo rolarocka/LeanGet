@@ -365,6 +365,18 @@ impl DownloadEngine {
             }
             Err(err) => return Err(err),
         };
+        // A proxy sealed for another user/machine was dropped at load: block
+        // downloads (like an invalid proxy) until the user reconfigures one,
+        // instead of silently connecting directly.
+        let proxy_error = if config.proxy_unseal_failed && proxy_error.is_none() {
+            Some(
+                "proxy could not be decrypted (sealed for a different Windows user or machine); \
+                 downloads are blocked until a proxy is reconfigured"
+                    .to_string(),
+            )
+        } else {
+            proxy_error
+        };
 
         let max_id = persisted.items.iter().map(|i| i.id.0).max().unwrap_or(0);
         let throttle = Arc::new(GlobalThrottle::new(config.global_speed_limit_bps));
@@ -484,7 +496,41 @@ impl DownloadEngine {
         let mut given_up = 0usize;
         let mut ready = Vec::with_capacity(candidates.len());
         let mut kept = Vec::new();
-        for (entry, target_path) in candidates {
+        let mut candidates = candidates.into_iter();
+        while let Some((entry, target_path)) = candidates.next() {
+            // Per-entry hand-back: the entries were taken out of the state
+            // above, so while this thread is detached by quit's bounded
+            // join they must be back in `deferred_post_processing` before
+            // the final flush — otherwise the flush persists state without
+            // them and the requested hash/extract is lost forever. A slow
+            // (unmounted) volume makes this window real.
+            if self.shutting_down.load(Ordering::SeqCst)
+                || self.power_firing.load(Ordering::SeqCst)
+            {
+                if let Ok(mut guard) = self.state.lock() {
+                    // Current + unprobed entries go back verbatim; already
+                    // classified kept entries keep their row-exists filter.
+                    let remaining: Vec<PendingPostProcessing> = std::iter::once(entry)
+                        .chain(candidates.map(|(entry, _)| entry))
+                        .collect();
+                    guard.deferred_post_processing.extend(
+                        remaining
+                            .into_iter()
+                            .filter(|entry| {
+                                guard.items.iter().any(|item| item.id == entry.id)
+                            }),
+                    );
+                    guard
+                        .deferred_post_processing
+                        .extend(kept.into_iter().filter(|entry| {
+                            guard.items.iter().any(|item| item.id == entry.id)
+                        }));
+                    guard
+                        .deferred_post_processing
+                        .extend(ready.into_iter().map(|(entry, _)| entry));
+                }
+                return given_up;
+            }
             if !target_path.is_file() {
                 // WHY: the download folder can be a network or removable volume that is not
                 // mounted yet. Dropping the entry here would lose the requested verification or
@@ -754,30 +800,45 @@ impl DownloadEngine {
     }
 
     pub fn set_auto_extract_zip(&self, enabled: bool) {
+        if self.is_shutting_down() {
+            return;
+        }
         if let Ok(mut guard) = self.state.lock() {
             guard.auto_extract_zip = enabled;
         }
     }
 
     pub fn set_recycle_archive_after_extract(&self, enabled: bool) {
+        if self.is_shutting_down() {
+            return;
+        }
         if let Ok(mut guard) = self.state.lock() {
             guard.recycle_archive_after_extract = enabled;
         }
     }
 
     pub fn set_write_zone_identifier(&self, enabled: bool) {
+        if self.is_shutting_down() {
+            return;
+        }
         if let Ok(mut guard) = self.state.lock() {
             guard.write_zone_identifier = enabled;
         }
     }
 
     pub fn set_site_rules(&self, rules: Vec<SiteRule>) {
+        if self.is_shutting_down() {
+            return;
+        }
         if let Ok(mut guard) = self.state.lock() {
             guard.site_rules = rules;
         }
     }
 
     pub fn set_schedule(self: &Arc<Self>, schedule: ScheduleConfig) {
+        if self.is_shutting_down() {
+            return;
+        }
         if let Ok(mut guard) = self.state.lock() {
             guard.schedule = schedule;
         }
@@ -1622,6 +1683,12 @@ impl DownloadEngine {
     }
 
     pub fn cancel_remove(self: &Arc<Self>, id: DownloadId, delete_completed_file: bool) {
+        // After the final flush a removal would be both unpersisted
+        // (the row resurrects next start) and file-deleting behind the
+        // successor's back — refuse during teardown.
+        if self.is_shutting_down() {
+            return;
+        }
         let (removed, was_active) = if let Ok(mut guard) = self.state.lock() {
             let was_active = if let Some(ctrl) = guard.active.get_mut(&id) {
                 ctrl.resume_after_stop = false;
@@ -1664,6 +1731,9 @@ impl DownloadEngine {
     }
 
     pub fn clear_completed(self: &Arc<Self>) {
+        if self.is_shutting_down() {
+            return;
+        }
         let mut changed = false;
         if let Ok(mut guard) = self.state.lock() {
             let state = &mut *guard;
@@ -1942,22 +2012,13 @@ impl DownloadEngine {
         self: &Arc<Self>,
         requests: Vec<AddDownloadRequest>,
     ) -> (usize, Option<String>, Option<String>) {
-        self.publish_hold.fetch_add(1, Ordering::SeqCst);
-        let mut reserved: HashSet<String> = match self.state.lock() {
-            Ok(guard) => guard
-                .items
-                .iter()
-                .map(|i| i.target_path.to_string_lossy().to_lowercase())
-                .collect(),
-            Err(_) => HashSet::new(),
-        };
+        let results = self.add_downloads_batch_detailed(requests);
         let mut added = 0usize;
         let mut first_url = None;
         let mut first_err = None;
-        for req in requests {
-            let url = req.url.clone();
-            match self.add_download_inner(req, Some(&mut reserved)) {
-                Ok(_) => {
+        for (url, result) in results {
+            match result {
+                Ok(()) => {
                     if first_url.is_none() {
                         first_url = Some(url);
                     }
@@ -1970,10 +2031,37 @@ impl DownloadEngine {
                 }
             }
         }
+        (added, first_url, first_err)
+    }
+
+    /// Batch intake with per-URL results (UI paste path): one reserved-name
+    /// set and one publish for the whole batch, but every URL keeps its own
+    /// outcome so failures can be shown/retried individually.
+    pub fn add_downloads_batch_detailed(
+        self: &Arc<Self>,
+        requests: Vec<AddDownloadRequest>,
+    ) -> Vec<(String, Result<(), EngineError>)> {
+        self.publish_hold.fetch_add(1, Ordering::SeqCst);
+        let mut reserved: HashSet<String> = match self.state.lock() {
+            Ok(guard) => guard
+                .items
+                .iter()
+                .map(|i| i.target_path.to_string_lossy().to_lowercase())
+                .collect(),
+            Err(_) => HashSet::new(),
+        };
+        let mut results = Vec::with_capacity(requests.len());
+        for req in requests {
+            let url = req.url.clone();
+            let result = self
+                .add_download_inner(req, Some(&mut reserved))
+                .map(|_| ());
+            results.push((url, result));
+        }
         self.publish_hold.fetch_sub(1, Ordering::SeqCst);
         self.publish_snapshot();
         self.schedule_queue();
-        (added, first_url, first_err)
+        results
     }
 
     pub(in crate::core) fn publish_snapshot(&self) {
@@ -2055,7 +2143,13 @@ impl DownloadEngine {
     /// Runs best-effort file deletions on the blocking pool, counted so the
     /// quit path can wait boundedly for them (see `deletion_jobs_in_flight`).
     fn spawn_tracked_deletions(&self, paths: Vec<std::path::PathBuf>) {
+        // Mirror the persist latch: after the final flush a deletion job
+        // must not spawn unseen past quit's bounded wait.
         self.deletion_jobs_in_flight.fetch_add(1, Ordering::SeqCst);
+        if self.final_flush_done.load(Ordering::SeqCst) {
+            self.deletion_jobs_in_flight.fetch_sub(1, Ordering::SeqCst);
+            return;
+        }
         let counter = Arc::clone(&self.deletion_jobs_in_flight);
         let _ = self.runtime.spawn_blocking(move || {
             struct Decrement(Arc<AtomicUsize>);

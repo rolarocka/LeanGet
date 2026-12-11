@@ -1017,6 +1017,30 @@ impl DownloadEngine {
                 "server sent Content-Encoding '{encoding}' for an identity request; refusing to save encoded bytes"
             )));
         }
+        // A 206 here means the server ignored our rangeless request and
+        // sent a partial body: the Content-Length is then the *partial*
+        // length, and trusting it as the total would publish a truncated
+        // file as complete. Only a well-formed range starting at 0 and
+        // covering the whole representation is acceptable.
+        if resp.status() == StatusCode::PARTIAL_CONTENT {
+            let declared = resp.content_length();
+            let range_ok = resp
+                .headers()
+                .get(CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok())
+                .and_then(crate::core::http::parse_content_range)
+                .is_some_and(|(start, end, total)| {
+                    start == 0
+                        && declared.is_some_and(|len| end + 1 == len)
+                        && total.is_none_or(|t| end + 1 == t)
+                });
+            if !range_ok {
+                return Err(TaskAbort::Failed(
+                    "server returned a partial response to a non-ranged request; refusing to trust its length"
+                        .to_string(),
+                ));
+            }
+        }
         if let Some(len) = resp.content_length() {
             item.total_bytes = Some(len);
             item.supports_ranges = false;

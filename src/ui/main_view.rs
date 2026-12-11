@@ -1037,17 +1037,22 @@ impl MainView {
             self.last_copied_hash.as_deref(),
         );
         let engine = Arc::clone(&self.shared.engine);
-        let failed = add_each(urls, |url| {
-            engine
-                .add_download(AddDownloadRequest {
-                    url: url.to_string(),
-                    expected_sha256: expected_sha.clone(),
-                    force_duplicate,
-                    ..Default::default()
-                })
-                .map(|_| ())
-                .map_err(|err| err.to_string())
-        });
+        // Batch intake (one reserved-name set, one publish) instead of a
+        // singular add per URL, which rebuilt the reserved set O(n) each.
+        let requests: Vec<AddDownloadRequest> = urls
+            .iter()
+            .map(|url| AddDownloadRequest {
+                url: url.to_string(),
+                expected_sha256: expected_sha.clone(),
+                force_duplicate,
+                ..Default::default()
+            })
+            .collect();
+        let failed: Vec<(String, String)> = engine
+            .add_downloads_batch_detailed(requests)
+            .into_iter()
+            .filter_map(|(url, result)| result.err().map(|err| (url, err.to_string())))
+            .collect();
         self.status_error = match failed.as_slice() {
             [] => None,
             [(_, err)] => Some(err.clone()),

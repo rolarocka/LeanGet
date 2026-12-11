@@ -283,6 +283,12 @@ pub struct Config {
     pub mini_opacity_enabled: bool,
     /// Optional HTTP/HTTPS proxy URL (`http://host:port`) for downloads.
     pub proxy_url: Option<String>,
+    /// Transient (never persisted): the stored proxy was sealed for another
+    /// Windows user/machine and had to be dropped at load. The engine turns
+    /// this into a blocking sentinel so downloads do not silently go direct
+    /// (bypassing an intended proxy = IP leak) until the user reconfigures.
+    #[serde(skip)]
+    pub proxy_unseal_failed: bool,
     /// Automatically extract supported archives (`.zip`, `.tar.gz`, `.tgz`, `.tar`) on completion.
     #[serde(alias = "auto_extract_archives")]
     pub auto_extract_zip: bool,
@@ -335,6 +341,7 @@ impl Default for Config {
             mini_opacity_pct: 75,
             mini_opacity_enabled: false,
             proxy_url: None,
+            proxy_unseal_failed: false,
             auto_extract_zip: false,
             recycle_archive_after_extract: false,
             write_zone_identifier: true,
@@ -454,6 +461,7 @@ impl Config {
                         Ok(value) => cfg.proxy_url = value,
                         Err(_) => {
                             cfg.proxy_url = None;
+                            cfg.proxy_unseal_failed = true;
                             crate::io::diag::note(
                                 "dropped the proxy URL sealed for a different Windows user or machine",
                             );

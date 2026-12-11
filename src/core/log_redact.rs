@@ -81,7 +81,7 @@ fn redact_pass(input: &str) -> String {
 
     fn normalized_param_name(name: &str) -> String {
         name.chars()
-            .filter(|c| *c != '-' && *c != '_' && *c != '+')
+            .filter(|c| *c != '-' && *c != '_' && *c != '+' && *c != '[' && *c != ']')
             .map(|c| c.to_ascii_lowercase())
             .collect()
     }
@@ -106,7 +106,14 @@ fn redact_pass(input: &str) -> String {
                 let mut i = 0;
                 while i < name_bytes.len() {
                     let b = name_bytes[i];
-                    if b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.' || b == b'+' {
+                    if b.is_ascii_alphanumeric()
+                        || b == b'-'
+                        || b == b'_'
+                        || b == b'.'
+                        || b == b'+'
+                        || b == b'['
+                        || b == b']'
+                    {
                         i += 1;
                     } else if b == b'%'
                         && i + 2 < name_bytes.len()
@@ -384,7 +391,13 @@ fn mask_header_literals(text: &str) -> String {
 
 /// Removes C0/C1 control characters (including CR, LF, tab, and NUL) from log text.
 fn strip_control_chars(input: &str) -> String {
-    input.chars().filter(|c| !c.is_control()).collect()
+    // Replace (don't drop) controls with a space: dropping merges words,
+    // which would hide `Bearer<TAB>token` from the masking below, while a
+    // space keeps both the one-line invariant and the word boundary.
+    input
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
 }
 
 /// Replaces the `user:pass@` userinfo of every `scheme://` URL with `***`, leaving the host, path,
