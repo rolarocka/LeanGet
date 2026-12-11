@@ -280,10 +280,12 @@ pub(in crate::core) fn strong_validator(
         return Some(etag.to_string());
     }
     let lm = last_modified?;
-    if let (Some(lm_ts), Some(date_ts)) = (
-        parse_imf_date_unix(lm),
-        response_date.and_then(parse_imf_date_unix),
-    ) && date_ts.saturating_sub(lm_ts) < 1
+    // Only an IMF-fixdate Last-Modified is a usable validator: an
+    // unparseable value would otherwise be sent as If-Range verbatim and
+    // could string-match a same-size replacement.
+    let lm_ts = parse_imf_date_unix(lm)?;
+    if let Some(date_ts) = response_date.and_then(parse_imf_date_unix)
+        && date_ts.saturating_sub(lm_ts) < 1
     {
         return None;
     }

@@ -62,7 +62,8 @@ fn create_extracted_file(path: &Path, zone: Option<&ZoneMark>) -> Result<File, S
                     matches!(
                         e.as_str(),
                         "exe" | "msi" | "msix" | "appx" | "jar" | "inf" | "cpl" | "msc" | "bat" | "cmd" | "ps1" | "scr" | "com" | "pif" | "reg"
-                            | "hta" | "js" | "vbs" | "jse" | "wsf" | "wsh" | "lnk"
+                            | "hta" | "js" | "vbs" | "jse" | "wsf" | "wsh" | "lnk" | "dll"
+                            | "sys" | "ocx" | "drv"
                     )
                 });
             if executable {
@@ -469,7 +470,16 @@ fn extract_into(
                 if tail_file.read_exact(&mut tail).is_ok() {
                     let mut pos = tail.len() - 22;
                     loop {
-                        if tail[pos..pos + 4] == [0x50, 0x4B, 0x05, 0x06] {
+                        // A real EOCD ends exactly at EOF (22 + comment
+                        // length); a signature planted mid-tail is not one.
+                        let eocd_here = tail[pos..pos + 4] == [0x50, 0x4B, 0x05, 0x06]
+                            && pos + 22
+                                + usize::from(u16::from_le_bytes([
+                                    tail[pos + 20],
+                                    tail[pos + 21],
+                                ]))
+                                == tail.len();
+                        if eocd_here {
                             let count = u16::from_le_bytes([tail[pos + 10], tail[pos + 11]]);
                             // 0xFFFF is the ZIP64 sentinel: the real count is
                             // ≥ 0xFFFF, above any in-limit archive (the cap is

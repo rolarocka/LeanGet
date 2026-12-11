@@ -886,6 +886,11 @@ fn main() -> ExitCode {
     if !shared.wait_for_config_writer(Duration::from_secs(30)) {
         diag::note("quit: config writer still running after the bounded wait; detaching it");
     }
+    // A relink caught mid-rewrite must finish before the final flush, or
+    // the snapshot could persist a row/meta URL mismatch.
+    if !engine.wait_for_relink_idle(Duration::from_secs(5)) {
+        diag::note("quit: relink still running after the bounded wait; flushing anyway");
+    }
     if let Err(err) = engine.flush_state() {
         diag::note(&format!(
             "final state save failed: {}",

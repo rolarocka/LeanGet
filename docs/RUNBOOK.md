@@ -2511,3 +2511,62 @@ TOCTOU (needs handle-verified open), archive mid-extraction swap (needs
 a Windows probe), total-path length caps, Velopack verify→apply seam,
 shell verbatim paths beyond the manifest flag, tray/identity
 negative-test fixtures, PR CI quota decision.
+
+## 50. AIO review round 18 — eighteenth phone wave - 2026-12-11
+
+Fresh blind round on `023cc78`, then fixes (same compile caveat):
+
+- **Resume hand-back overwrite + taken-window:** the deferred
+  post-processing resume no longer `mem::take`s entries out of state.
+  Entries are cloned for probing and removed from
+  `deferred_post_processing` only once classified (started / given-up /
+  row-gone), so (a) a quit detaching the thread mid-probe always
+  persists every unstarted entry, and (b) hand-backs can no longer be
+  wiped by the kept-block assignment. The two duplicated dead gate
+  blocks after the probe loop collapsed into one early return.
+- **Relink snapshot window:** quit now waits boundedly (5 s) for
+  in-flight relinks to drain (`wait_for_relink_idle`) before the final
+  flush, so a snapshot can no longer persist a row-URL/meta-URL
+  mismatch that would discard the `.part` at next start.
+- **Deletion counting race:** `run_download_task` increments
+  `deletion_jobs_in_flight` at task entry (RAII guard) instead of at
+  the removed-branch, covering resume-mismatch discards and
+  fresh-start replacements too; quit's wait can no longer observe zero
+  in the gap between execute returning and cleanup starting.
+- **Power busy check:** a poisoned state lock now fails safe toward
+  "busy" (power postponed) instead of "idle"; in-flight Remote-ZIP
+  inspect/extract operations are counted (`zip_jobs_in_flight`) and
+  included in `has_unfinished_work`.
+- **Setter power gates:** the remaining setters (auto-extract, recycle,
+  zone identifier, site rules, schedule, organize-by-type) also refuse
+  while a power action fires, like their siblings.
+- **Under-lock rechecks:** `cancel_remove` and `clear_completed`
+  recheck shutdown/power/final-flush under the state lock.
+- **Restart poller disconnect:** clears the intent *and* unsticks the
+  UI from `Restarting` to `Failed`.
+- **Segment Content-Range:** the ranged accept path now requires the
+  strict parse (a lax start with malformed end/total no longer passes).
+- **Last-Modified validator:** only IMF-fixdate-parseable values can be
+  sent as `If-Range` (an unparseable LM no longer string-matches a
+  resume).
+- **MOTW scheme-less:** origin cut also applies without a scheme (host
+  segment only).
+- **Executable MOTW list:** `dll`/`sys`/`ocx`/`drv` join the fail-closed
+  set in all three lists (downloads, archives, remote ZIP).
+- **EOCD precheck:** a candidate record must end exactly at EOF
+  (22 + comment length) before its entry count is trusted.
+- **Image-path slice:** API-reported lengths are bounds-checked with
+  `.get(..len)` in both pipe-image readers (no panic on a violating
+  length).
+- **Shell parse guards:** `ParseDisplayName` out-param guards are
+  nulled (not freed) on the error paths — a possible leaked allocation
+  beats an invalid free of an undefined out-param.
+
+Still open: section 33 steps 2-5 (compile gate first — two P0-class
+breaks found by reading so far), tick-clone/frame-cost designs (measure
+first), context-menu keyboard operation and virtualized-list
+scroll-to-focused (GPUI design + compile), `.part` check-then-open
+TOCTOU (needs handle-verified open), archive mid-extraction swap (needs
+a Windows probe), total-path length caps, Velopack verify→apply seam,
+shell verbatim paths beyond the manifest flag, tray/identity
+negative-test fixtures, PR CI quota decision.

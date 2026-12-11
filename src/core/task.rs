@@ -132,6 +132,20 @@ impl DownloadEngine {
         live_bytes: Arc<AtomicU64>,
     ) {
         let mut panic_guard = TaskPanicGuard::new(Arc::clone(&self), item.id);
+        // Counted from task entry (not from the removed-branch): every
+        // file deletion this task may perform — resume-mismatch discards,
+        // fresh-start replacements, the removed-branch cleanup — happens
+        // inside this window, so quit's bounded deletion wait can never
+        // observe zero between execute_download returning and the cleanup
+        // incrementing.
+        self.deletion_jobs_in_flight.fetch_add(1, Ordering::SeqCst);
+        struct TaskDeletionGuard(Arc<AtomicUsize>);
+        impl Drop for TaskDeletionGuard {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        let _deletion_guard = TaskDeletionGuard(Arc::clone(&self.deletion_jobs_in_flight));
         #[cfg(test)]
         if self.force_task_panic.swap(false, Ordering::SeqCst) {
             panic!("forced download-task panic (test hook)");
@@ -236,10 +250,7 @@ impl DownloadEngine {
         panic_guard.disarm();
 
         if is_removed {
-            // Counted like the engine's tracked deletions: during quit the
-            // bounded deletion wait must cover these too, or a late delete
-            // can land after the pipe release on a successor's re-added file.
-            self.deletion_jobs_in_flight.fetch_add(1, Ordering::SeqCst);
+            // Covered by the entry counter (see run_download_task start).
             remove_file_async(item.part_path.clone()).await;
             remove_file_async(item.meta_path.clone()).await;
             // The download finished in the instant before the removal was observed: honour the
@@ -247,7 +258,6 @@ impl DownloadEngine {
             if finished_ok && delete_target {
                 remove_file_async(item.target_path.clone()).await;
             }
-            self.deletion_jobs_in_flight.fetch_sub(1, Ordering::SeqCst);
         }
 
         if should_persist {

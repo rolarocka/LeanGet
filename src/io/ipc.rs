@@ -574,7 +574,16 @@ fn process_image_path(process: HANDLE) -> Result<String, IpcError> {
                 &mut len,
             )
         } {
-            Ok(()) => return Ok(String::from_utf16_lossy(&buffer[..len as usize])),
+            // `len` is API-reported; guard the slice so a contract-violating
+            // over-report errors instead of panicking.
+            Ok(()) => {
+                return buffer
+                    .get(..len as usize)
+                    .map(|slice| String::from_utf16_lossy(slice))
+                    .ok_or_else(|| {
+                        windows::core::Error::from_win32().into()
+                    });
+            }
             Err(err) => {
                 // Too-long image path: the API reports the required size in
                 // `len`; grow (bounded) and retry instead of failing identity.

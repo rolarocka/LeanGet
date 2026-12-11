@@ -690,8 +690,17 @@ impl SettingsView {
                     }
                     Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                         // Apply thread ended without reporting (should not
-                        // happen): unstick the intent so quit can apply.
+                        // happen): unstick intent + UI so quit can apply
+                        // on exit and the user is not stranded in Restarting.
                         app_update::clear_restart_intent();
+                        let _ = weak_self.update(cx, |this, cx| {
+                            if matches!(this.update_ui, UpdateUi::Restarting) {
+                                this.update_ui = UpdateUi::Failed(
+                                    "the updater thread ended unexpectedly".to_string(),
+                                );
+                                cx.notify();
+                            }
+                        });
                         break;
                     }
                 }

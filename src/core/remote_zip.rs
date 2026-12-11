@@ -1168,7 +1168,8 @@ fn write_entry_from_stream(
                             e.as_str(),
                             "exe" | "msi" | "msix" | "appx" | "bat" | "cmd" | "ps1" | "scr"
                                 | "com" | "pif" | "reg" | "hta" | "js" | "vbs" | "jse" | "wsf"
-                                | "wsh" | "lnk" | "jar" | "inf" | "cpl" | "msc"
+                                | "wsh" | "lnk" | "jar" | "inf" | "cpl" | "msc" | "dll" | "sys"
+                                | "ocx" | "drv"
                         )
                     });
                 if executable {

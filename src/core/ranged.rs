@@ -665,6 +665,14 @@ impl DownloadEngine {
                                         .to_string(),
                                 )));
                             };
+                            // The segment path requires the strict parse: a
+                            // lax start with a malformed end must not pass.
+                            if crate::core::http::parse_content_range(content_range).is_none() {
+                                return Err(AttemptFailure::Fatal(SegmentErr::Failed(
+                                    "server returned 206 with a malformed Content-Range end/total"
+                                        .to_string(),
+                                )));
+                            }
                             if start != request_offset {
                                 return Err(AttemptFailure::Fatal(SegmentErr::Failed(format!(
                                     "server returned bytes starting at {start}, expected {request_offset}"

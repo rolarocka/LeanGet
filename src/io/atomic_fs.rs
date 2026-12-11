@@ -259,7 +259,7 @@ pub fn is_executable_extension(path: &Path) -> bool {
                 e.as_str(),
                 "exe" | "msi" | "msix" | "appx" | "jar" | "inf" | "cpl" | "msc" | "bat" | "cmd"
                     | "ps1" | "scr" | "com" | "pif" | "reg" | "hta" | "js" | "vbs" | "jse" | "wsf"
-                    | "wsh" | "lnk"
+                    | "wsh" | "lnk" | "dll" | "sys" | "ocx" | "drv"
             )
         })
 }
@@ -311,7 +311,11 @@ fn origin_only(value: &str) -> &str {
             None => value,
         }
     } else {
-        value
+        // Scheme-less: keep only the authority segment before the first '/'.
+        match value.find('/') {
+            Some(i) => &value[..i],
+            None => value,
+        }
     }
 }
 

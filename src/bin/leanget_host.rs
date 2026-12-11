@@ -328,7 +328,16 @@ fn verify_pipe_server(pipe: &std::fs::File) -> Result<(), String> {
                 PWSTR(buffer.as_mut_ptr()),
                 &mut len,
             ) {
-                Ok(()) => break String::from_utf16_lossy(&buffer[..len as usize]),
+                Ok(()) => {
+                    break match buffer.get(..len as usize) {
+                        Some(slice) => String::from_utf16_lossy(slice),
+                        None => {
+                            return Err(
+                                "pipe server image path length out of bounds".to_string()
+                            )
+                        }
+                    }
+                }
                 Err(e) => {
                     // Too-long image path: grow to the reported size (bounded) and retry.
                     // Only on the documented insufficient-buffer error.

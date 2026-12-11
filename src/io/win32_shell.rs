@@ -92,10 +92,14 @@ pub fn reveal_in_explorer(target: &Path) -> Result<(), ShellError> {
             &mut dir_item,
             std::ptr::null_mut(),
         );
-        // Guard first, then propagate: on failure the out-param is undefined
-        // and may hold a live allocation that must still be freed.
-        let _dir_guard = CoTaskMemGuard(dir_item.cast());
-        dir_parse?;
+        // Guard installed before propagation. On failure the out-param is
+        // undefined (untouched, nulled, or garbage): never free it — a
+        // possible leaked allocation beats an invalid free.
+        let mut _dir_guard = CoTaskMemGuard(dir_item.cast());
+        if dir_parse.is_err() {
+            _dir_guard.0 = std::ptr::null_mut();
+            dir_parse?;
+        }
 
         let mut file_item: *mut ITEMIDLIST = std::ptr::null_mut();
         let file_parse = desktop.ParseDisplayName(
@@ -106,8 +110,9 @@ pub fn reveal_in_explorer(target: &Path) -> Result<(), ShellError> {
             &mut file_item,
             std::ptr::null_mut(),
         );
-        let _file_guard = CoTaskMemGuard(file_item.cast());
+        let mut _file_guard = CoTaskMemGuard(file_item.cast());
         if file_parse.is_err() {
+            _file_guard.0 = std::ptr::null_mut();
             return open_folder_in_explorer(dir);
         }
 

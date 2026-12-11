@@ -238,6 +238,9 @@ pub struct DownloadEngine {
     /// orphan meta, startup sweep); tracked so quit can wait boundedly —
     /// a late delete must never land on a successor instance's files.
     pub(in crate::core) deletion_jobs_in_flight: Arc<AtomicUsize>,
+    /// In-flight Remote-ZIP inspect/extract operations (counted so the
+    /// power-action busy check sees them; they register no download task).
+    pub(in crate::core) zip_jobs_in_flight: Arc<AtomicUsize>,
     /// Set while a sleep/shutdown power action fires: `add_download` refuses
     /// new work so intake cannot race the OS power call.
     pub(in crate::core) power_firing: Arc<AtomicBool>,
@@ -441,6 +444,7 @@ impl DownloadEngine {
             state_persister,
             persist_jobs_in_flight: Arc::new(AtomicUsize::new(0)),
             deletion_jobs_in_flight: Arc::new(AtomicUsize::new(0)),
+            zip_jobs_in_flight: Arc::new(AtomicUsize::new(0)),
             power_firing: Arc::new(AtomicBool::new(false)),
             shutting_down: Arc::new(AtomicBool::new(false)),
             final_flush_done: Arc::new(AtomicBool::new(false)),
@@ -468,10 +472,15 @@ impl DownloadEngine {
         // lock, probe the filesystem only after the guard is dropped (see
         // `find_existing_completed`), then take the lock again for the state updates.
         let (taken, candidates) = {
-            let Ok(mut guard) = self.state.lock() else {
+            let Ok(guard) = self.state.lock() else {
                 return 0;
             };
-            let pending = std::mem::take(&mut guard.deferred_post_processing);
+            // Clone, do NOT take: entries stay in `deferred_post_processing`
+            // (and thus in every persisted snapshot) while probing, so a
+            // quit that detaches this thread mid-probe cannot lose them.
+            // They are removed below only once classified (started /
+            // given-up / row-gone); unstarted ones simply remain.
+            let pending = guard.deferred_post_processing.clone();
             let candidates: Vec<(PendingPostProcessing, PathBuf)> = pending
                 .iter()
                 .filter_map(|entry| {
@@ -494,41 +503,17 @@ impl DownloadEngine {
         };
 
         let mut given_up = 0usize;
+        let mut given_up_entries: Vec<PendingPostProcessing> = Vec::new();
         let mut ready = Vec::with_capacity(candidates.len());
         let mut kept = Vec::new();
         let mut candidates = candidates.into_iter();
         while let Some((entry, target_path)) = candidates.next() {
-            // Per-entry hand-back: the entries were taken out of the state
-            // above, so while this thread is detached by quit's bounded
-            // join they must be back in `deferred_post_processing` before
-            // the final flush — otherwise the flush persists state without
-            // them and the requested hash/extract is lost forever. A slow
-            // (unmounted) volume makes this window real.
+            // Per-entry stop: entries never left the state (see clone
+            // above), so returning here leaves every unstarted entry
+            // persisted for the next start — no hand-back needed.
             if self.shutting_down.load(Ordering::SeqCst)
                 || self.power_firing.load(Ordering::SeqCst)
             {
-                if let Ok(mut guard) = self.state.lock() {
-                    // Current + unprobed entries go back verbatim; already
-                    // classified kept entries keep their row-exists filter.
-                    let remaining: Vec<PendingPostProcessing> = std::iter::once(entry)
-                        .chain(candidates.map(|(entry, _)| entry))
-                        .collect();
-                    guard.deferred_post_processing.extend(
-                        remaining
-                            .into_iter()
-                            .filter(|entry| {
-                                guard.items.iter().any(|item| item.id == entry.id)
-                            }),
-                    );
-                    guard
-                        .deferred_post_processing
-                        .extend(kept.into_iter().filter(|entry| {
-                            guard.items.iter().any(|item| item.id == entry.id)
-                        }));
-                    guard
-                        .deferred_post_processing
-                        .extend(ready.into_iter().map(|(entry, _)| entry));
-                }
                 return given_up;
             }
             if !target_path.is_file() {
@@ -540,6 +525,7 @@ impl DownloadEngine {
             }
             if entry.resumes >= MAX_POST_PROCESSING_RESUMES {
                 given_up += 1;
+                given_up_entries.push(entry);
                 continue;
             }
             ready.push((entry, target_path));
@@ -548,35 +534,8 @@ impl DownloadEngine {
         if self.shutting_down.load(Ordering::SeqCst)
             || self.power_firing.load(Ordering::SeqCst)
         {
-            // Quit/power began while probing: hand every unstarted entry back so the
-            // final flush persists it instead of losing the work.
-            if let Ok(mut guard) = self.state.lock() {
-                guard
-                    .deferred_post_processing
-                    .extend(ready.into_iter().map(|(entry, _)| entry));
-                guard
-                    .deferred_post_processing
-                    .extend(kept.into_iter().filter(|entry| {
-                        guard.items.iter().any(|item| item.id == entry.id)
-                    }));
-            }
-            return given_up;
-        }
-        if self.shutting_down.load(Ordering::SeqCst)
-            || self.power_firing.load(Ordering::SeqCst)
-        {
-            // Quit/power began while probing: hand every unstarted entry back
-            // so the final flush persists it instead of losing the work.
-            if let Ok(mut guard) = self.state.lock() {
-                guard
-                    .deferred_post_processing
-                    .extend(ready.into_iter().map(|(entry, _)| entry));
-                guard
-                    .deferred_post_processing
-                    .extend(kept.into_iter().filter(|entry| {
-                        guard.items.iter().any(|item| item.id == entry.id)
-                    }));
-            }
+            // Entries never left the state (clone above), so returning
+            // here persists every unstarted one for the next start.
             return given_up;
         }
         let mut started = Vec::new();
@@ -588,12 +547,9 @@ impl DownloadEngine {
                 if self.shutting_down.load(Ordering::SeqCst)
                     || self.power_firing.load(Ordering::SeqCst)
                 {
-                    // Gate claimed while waiting for the lock: hand this and
-                    // every remaining entry back instead of starting work.
-                    guard.deferred_post_processing.push(entry);
-                    guard
-                        .deferred_post_processing
-                        .extend(ready_iter.map(|(entry, _)| entry));
+                    // Gate claimed while waiting for the lock: stop starting
+                    // work. Unstarted entries remain in the state (clone
+                    // above) for the next start.
                     break;
                 }
                 // The probe ran without the lock: a row may have been removed or re-targeted
@@ -615,22 +571,40 @@ impl DownloadEngine {
                 started.push((item, cancel_rx, live_bytes));
             }
         }
-        if !kept.is_empty()
-            && let Ok(mut guard) = self.state.lock()
+        // Cleanup pass (entries were cloned, never taken — see above):
+        // remove only entries that were started, given up, or whose row
+        // vanished while probing (user cancelled). Everything else —
+        // kept-for-missing-file and unstarted — stays deferred.
         {
-            // A row removed while the file was probed must discard its entry (the user
-            // cancelled); a row that still exists keeps waiting for its file.
-            let kept: Vec<_> = kept
-                .into_iter()
-                .filter(|entry| guard.items.iter().any(|item| item.id == entry.id))
-                .collect();
-            if !kept.is_empty() {
-                crate::io::diag::note(&format!(
-                    "post-processing kept for {} download(s) whose file is not available yet",
-                    kept.len()
-                ));
+            let started_ids: std::collections::HashSet<DownloadId> =
+                started.iter().map(|item| item.0.id).collect();
+            let given_up_ids: std::collections::HashSet<DownloadId> =
+                given_up_entries.iter().map(|e| e.id).collect();
+            let kept_ids: std::collections::HashSet<DownloadId> =
+                kept.iter().map(|e| e.id).collect();
+            if let Ok(mut guard) = self.state.lock() {
+                let before = guard.deferred_post_processing.len();
+                guard.deferred_post_processing.retain(|entry| {
+                    if started_ids.contains(&entry.id) || given_up_ids.contains(&entry.id) {
+                        return false;
+                    }
+                    // Kept entry whose row was removed mid-probe: discard.
+                    if kept_ids.contains(&entry.id)
+                        && !guard.items.iter().any(|item| item.id == entry.id)
+                    {
+                        return false;
+                    }
+                    true
+                });
+                if guard.deferred_post_processing.len() != before {
+                    crate::io::diag::note(&format!(
+                        "post-processing kept for {} download(s) whose file is not available yet",
+                        kept.iter()
+                            .filter(|e| guard.items.iter().any(|i| i.id == e.id))
+                            .count()
+                    ));
+                }
             }
-            guard.deferred_post_processing = kept;
         }
         if taken {
             self.persist_state();
@@ -683,6 +657,27 @@ impl DownloadEngine {
     /// `limit`. Called on quit after `pause_all` while the runtime is still alive: a transfer that
     /// ends during the grace period flushes its resume metadata instead of being lost. Not for use
     /// on a runtime thread.
+    /// Bounded wait for in-flight relinks: a relink rewrites the row URL
+    /// and the `.meta` URL in two steps, and a state snapshot taken between
+    /// them would persist a mismatched pair (next start discards the part).
+    pub fn wait_for_relink_idle(&self, limit: Duration) -> bool {
+        let deadline = Instant::now() + limit;
+        loop {
+            let idle = self
+                .state
+                .lock()
+                .map(|guard| guard.relinking.is_empty())
+                .unwrap_or(true);
+            if idle {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     pub fn wait_for_active_tasks(&self, limit: Duration) {
         let deadline = Instant::now() + limit;
         while Instant::now() < deadline {
@@ -804,7 +799,9 @@ impl DownloadEngine {
     }
 
     pub fn set_auto_extract_zip(&self, enabled: bool) {
-        if self.is_shutting_down() {
+        if self.is_shutting_down()
+            || self.power_firing.load(Ordering::SeqCst)
+        {
             return;
         }
         if let Ok(mut guard) = self.state.lock() {
@@ -813,7 +810,9 @@ impl DownloadEngine {
     }
 
     pub fn set_recycle_archive_after_extract(&self, enabled: bool) {
-        if self.is_shutting_down() {
+        if self.is_shutting_down()
+            || self.power_firing.load(Ordering::SeqCst)
+        {
             return;
         }
         if let Ok(mut guard) = self.state.lock() {
@@ -822,7 +821,9 @@ impl DownloadEngine {
     }
 
     pub fn set_write_zone_identifier(&self, enabled: bool) {
-        if self.is_shutting_down() {
+        if self.is_shutting_down()
+            || self.power_firing.load(Ordering::SeqCst)
+        {
             return;
         }
         if let Ok(mut guard) = self.state.lock() {
@@ -831,7 +832,9 @@ impl DownloadEngine {
     }
 
     pub fn set_site_rules(&self, rules: Vec<SiteRule>) {
-        if self.is_shutting_down() {
+        if self.is_shutting_down()
+            || self.power_firing.load(Ordering::SeqCst)
+        {
             return;
         }
         if let Ok(mut guard) = self.state.lock() {
@@ -840,7 +843,9 @@ impl DownloadEngine {
     }
 
     pub fn set_schedule(self: &Arc<Self>, schedule: ScheduleConfig) {
-        if self.is_shutting_down() {
+        if self.is_shutting_down()
+            || self.power_firing.load(Ordering::SeqCst)
+        {
             return;
         }
         if let Ok(mut guard) = self.state.lock() {
@@ -897,6 +902,14 @@ impl DownloadEngine {
                 "Remote-ZIP access is blocked until the proxy configuration is fixed: {message}"
             ));
         }
+        self.zip_jobs_in_flight.fetch_add(1, Ordering::SeqCst);
+        struct ZipJobGuard(Arc<AtomicUsize>);
+        impl Drop for ZipJobGuard {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        let _zip_guard = ZipJobGuard(Arc::clone(&self.zip_jobs_in_flight));
         let client = self.transfer_http_client();
         remote_zip::inspect_remote_zip(&client, url, headers, cancel)
             .await
@@ -924,6 +937,14 @@ impl DownloadEngine {
                 "Remote-ZIP extraction is blocked until the proxy configuration is fixed: {message}"
             ));
         }
+        self.zip_jobs_in_flight.fetch_add(1, Ordering::SeqCst);
+        struct ZipJobGuard(Arc<AtomicUsize>);
+        impl Drop for ZipJobGuard {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        let _zip_guard = ZipJobGuard(Arc::clone(&self.zip_jobs_in_flight));
         let client = self.transfer_http_client();
         // Extracted entries carry Mark-of-the-Web like a regular download of the same URL.
         let write_motw = self
@@ -1022,6 +1043,9 @@ impl DownloadEngine {
     /// revalidation: the published snapshot can lag an activation that
     /// happened after the last publish.
     pub fn has_unfinished_work(&self) -> bool {
+        if self.zip_jobs_in_flight.load(Ordering::SeqCst) > 0 {
+            return true;
+        }
         match self.state.lock() {
             Ok(guard) => {
                 !guard.active.is_empty()
@@ -1035,7 +1059,9 @@ impl DownloadEngine {
                         )
                     })
             }
-            Err(_) => false,
+            // Poisoned lock: fail safe toward "busy" so a power action is
+            // postponed rather than firing into possibly-active work.
+            Err(_) => true,
         }
     }
 
@@ -1050,7 +1076,9 @@ impl DownloadEngine {
     }
 
     pub fn set_organize_by_file_type(&self, enabled: bool) {
-        if self.shutting_down.load(Ordering::SeqCst) {
+        if self.shutting_down.load(Ordering::SeqCst)
+            || self.power_firing.load(Ordering::SeqCst)
+        {
             return;
         }
         if let Ok(mut guard) = self.state.lock() {
@@ -1725,6 +1753,14 @@ impl DownloadEngine {
             return;
         }
         let (removed, was_active) = if let Ok(mut guard) = self.state.lock() {
+            // Under-lock recheck (blocked-on-lock across teardown): the
+            // entry gate alone misses a claim that landed while waiting.
+            if self.shutting_down.load(Ordering::SeqCst)
+                || self.power_firing.load(Ordering::SeqCst)
+                || self.final_flush_done.load(Ordering::SeqCst)
+            {
+                return;
+            }
             let was_active = if let Some(ctrl) = guard.active.get_mut(&id) {
                 ctrl.resume_after_stop = false;
                 ctrl.delete_target_on_remove = delete_completed_file;
@@ -1771,6 +1807,12 @@ impl DownloadEngine {
         }
         let mut changed = false;
         if let Ok(mut guard) = self.state.lock() {
+            if self.shutting_down.load(Ordering::SeqCst)
+                || self.power_firing.load(Ordering::SeqCst)
+                || self.final_flush_done.load(Ordering::SeqCst)
+            {
+                return;
+            }
             let state = &mut *guard;
             let before = state.items.len();
             let items = Arc::make_mut(&mut state.items);
