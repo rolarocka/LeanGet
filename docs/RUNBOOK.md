@@ -2933,3 +2933,26 @@ fresh GUI walk.
 Follow-up (2026-12-11): reported upstream as zed-industries/zed#68164 -
 https://github.com/zed-industries/zed/issues/68164 (GPUI 0.2.2 Windows
 platform lifecycle; minimal repro + per-cycle measurements in the issue).
+
+Resolution (2026-12-12): option 2 implemented. One long-lived GPUI
+`Application` per process (`run_app` in src/main.rs); Full/Mini windows open
+and close inside it via a watcher on the AppMode channel, and the watcher
+owns the visible handle, removing it itself before opening another (the
+per-view watchers remain as back-ups). A never-shown 1x1 PopUp sentinel
+(`show: false`) keeps GPUI alive in Tray mode, because GPUI 0.2.2 posts
+`WM_QUIT` when its last HWND disappears. Accepted cost: `WindowsPlatform`/
+`DirectXDevices` stay resident in Tray mode - the ~0 VRAM tray property is
+gone, and no tray wording claims a figure. The DirectComposition retry now
+keys on sentinel-open failure (GPUI creates the renderer/swap chain eagerly
+per window, so the Sandbox/RDP case still fails there first).
+
+Measured after the fix (portable build, owner GUI cycles, 2 Hz sampling):
+handles flat ~530 and threads flat 39-42 across ~13 tray/full/mini cycles
+(old: +137 handles / +24 threads per cycle); private bytes show no per-cycle
+step (warm-up ~98 MB, ~110-150 MB with windows open, back to ~104 MB) - a
+one-off ~10 MB over a walk, not per cycle. A fast close/reopen flap walk
+(10x) showed no duplicate or missing window and no anomaly reported.
+Still UNVERIFIED: hours-long running (any slow residual growth), the
+Sandbox composition retry on a virtual display, and sentinel visibility
+under every shell theme. Upstream zed#68164 stays on file; revisit if GPUI
+fixes platform drop.

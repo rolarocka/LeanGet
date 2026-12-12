@@ -50,7 +50,7 @@ LeanGet is a native Windows 11 HTTP/HTTPS download manager built with Rust, GPUI
 
 ## Key Entry Points & Relationships
 
-- [src/main.rs](src/main.rs) — Single-instance IPC check, 2-worker Tokio runtime (`DownloadEngine`), `IpcServer`, `TrayController`, and main-thread `AppMode` loop (`Full` / `Mini` / Zero-VRAM `Tray` / `Quit`).
+- [src/main.rs](src/main.rs) — Single-instance IPC check, 2-worker Tokio runtime (`DownloadEngine`), `IpcServer`, `TrayController`, and main-thread `AppMode` loop (`Full` / `Mini` / windowless `Tray` / `Quit` in one long-lived GPUI `Application`).
 - [src/bin/leanget_host.rs](src/bin/leanget_host.rs) — Invoked by Chromium browsers; forwards 4-byte LE framed JSON to the pipe published in `%LOCALAPPDATA%\LeanGet\ipc-pipe` and launches `leanget.exe` if needed.
 - [extension/background.js](extension/background.js) — Intercepts `chrome.downloads.onCreated` (pauses only when eligible, resumes on fallback; decision in [eligibility.js](extension/eligibility.js), `node extension/eligibility.test.js`) and context-menu clicks, forwarding URL, referrer, user-agent, and cookies to `dev.rolarocka.leanget`; splits and sends oversized Batch Grabber messages via [batch.js](extension/batch.js) (`node extension/batch.test.js`); accepts cookie/batch requests only from its own popup via [sender.js](extension/sender.js) (`node extension/sender.test.js`).
 - Dependency flow: `extension/` -> `leanget-host.exe` -> `io::ipc` -> `core::engine` -> `tokio::sync::watch` -> `ui/` & `io::win32_tray`.
