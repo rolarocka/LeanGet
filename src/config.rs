@@ -9,6 +9,13 @@ use url::Url;
 use crate::core::model::{DownloadItem, DownloadStatus, PendingPostProcessing, PersistedStats};
 use crate::io::atomic_fs::{self, FsError};
 
+/// Explicit entry caps: the 16 MiB file cap alone would allow tens of
+/// thousands of tiny rows/rules, making snapshot/persist/filter/duplicate
+/// work unbounded. Excess is dropped at load (and logged); the settings UI
+/// refuses new rules past the cap.
+pub const MAX_STATE_ITEMS: usize = 10_000;
+pub const MAX_SITE_RULES: usize = 256;
+
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
     #[error("filesystem error: {0}")]
@@ -441,6 +448,13 @@ impl Config {
                 Some(rule)
             })
             .collect();
+        if self.site_rules.len() > MAX_SITE_RULES {
+            let dropped = self.site_rules.len() - MAX_SITE_RULES;
+            self.site_rules.truncate(MAX_SITE_RULES);
+            crate::io::diag::note(&format!(
+                "dropped {dropped} site rule(s) past the {MAX_SITE_RULES}-rule cap"
+            ));
+        }
         if self.download_dir.as_os_str().is_empty() {
             self.download_dir = default_download_dir();
         }
@@ -581,6 +595,15 @@ impl PersistedState {
                         }
                     }
                     sanitize_loaded_item_paths(item);
+                    // Stored row error texts are display strings, not data:
+                    // cap them so a tampered state cannot bloat every row.
+                    for error in [&mut item.sha256_error, &mut item.extract_error] {
+                        if let Some(text) = error
+                            && text.chars().count() > 512
+                        {
+                            *text = text.chars().take(512).collect();
+                        }
+                    }
                     // Stored part/meta paths are never trusted: both are always
                     // derived from the target path at creation time, so re-derive
                     // them instead of letting a tampered state file point resume
@@ -628,6 +651,15 @@ impl PersistedState {
                         pending.target_path = sanitized;
                     }
                 }
+                if state.items.len() > MAX_STATE_ITEMS {
+                    let dropped = state.items.len() - MAX_STATE_ITEMS;
+                    // Rows are newest-first; the excess is the oldest tail.
+                    state.items.truncate(MAX_STATE_ITEMS);
+                    crate::io::diag::note(&format!(
+                        "dropped {dropped} oldest download row(s) past the {MAX_STATE_ITEMS}-row cap"
+                    ));
+                }
+                state.post_processing.truncate(MAX_STATE_ITEMS);
                 // Duplicate ids would make finish/cancel hit the wrong row;
                 // corrupt state keeps the first occurrence of each id.
                 let mut seen_ids = std::collections::HashSet::new();
@@ -1170,6 +1202,7 @@ mod tests {
             expected_sha256: None,
             sha256_verified: None,
             sha256_error: None,
+            extract_error: None,
         }];
         seal_referrers_with(&mut items, |_| Err("boom".to_string()));
         assert_eq!(items[0].referrer, None);
@@ -1211,6 +1244,7 @@ mod tests {
                 expected_sha256: None,
                 sha256_verified: None,
                 sha256_error: None,
+                extract_error: None,
             }],
             stats: PersistedStats::default(),
             ..Default::default()
@@ -1293,6 +1327,7 @@ mod tests {
             expected_sha256: None,
             sha256_verified: None,
             sha256_error: None,
+            extract_error: None,
         };
         let state = PersistedState {
             items: vec![
@@ -1430,6 +1465,7 @@ mod tests {
                 expected_sha256: None,
                 sha256_verified: None,
                 sha256_error: None,
+                extract_error: None,
             }],
             ..Default::default()
         };
@@ -1475,6 +1511,7 @@ mod tests {
                 expected_sha256: None,
                 sha256_verified: None,
                 sha256_error: None,
+                extract_error: None,
             }],
             stats: PersistedStats::default(),
             ..Default::default()

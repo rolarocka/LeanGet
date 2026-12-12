@@ -1320,6 +1320,7 @@ impl DownloadEngine {
             expected_sha256,
             sha256_verified: None,
             sha256_error: None,
+            extract_error: None,
         };
 
         // Commit-point recheck: the entry check raced disk probes (and a
@@ -2557,6 +2558,7 @@ mod tests {
                     expected_sha256: None,
                     sha256_verified: None,
                     sha256_error: None,
+                    extract_error: None,
                 })
                 .collect();
             let persisted = PersistedState {
@@ -3413,6 +3415,7 @@ mod tests {
             expected_sha256: None,
             sha256_verified: None,
             sha256_error: None,
+            extract_error: None,
         };
         let engine = DownloadEngine::new(
             tokio::runtime::Handle::current(),
@@ -3586,6 +3589,7 @@ mod tests {
                 expected_sha256: None,
                 sha256_verified: None,
                 sha256_error: None,
+                extract_error: None,
             });
         }
         PersistedState {
@@ -3947,6 +3951,7 @@ mod tests {
                     expected_sha256: None,
                     sha256_verified: None,
                     sha256_error: None,
+                    extract_error: None,
                 }],
                 ..Default::default()
             },

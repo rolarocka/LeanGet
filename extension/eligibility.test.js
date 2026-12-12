@@ -8,32 +8,61 @@ const settings = { enabled: true, minSizeMB: 1, disabledSites: [] };
 
 // Unknown settings (cold worker wake) are intercepted so the async settings load can decide.
 assert.strictEqual(
-  shouldIntercept({ settings: null, targetUrl: "https://example.com/a.zip", totalBytes: 1, now: 1, altBypassUntil: 0 }),
+  shouldIntercept({ settings: null, targetUrl: "https://example.com/a.zip", totalBytes: 1, now: 1, altBypass: null }),
   true
 );
 
-// Alt+Click bypass wins before any pause.
+// Alt+Click bypass wins before any pause, but only for the clicked tab+link.
+const bypass = { tabId: 7, url: "https://example.com/a.zip", until: 200 };
 assert.strictEqual(
-  shouldIntercept({ settings, targetUrl: "https://example.com/a.zip", totalBytes: 10, now: 100, altBypassUntil: 200 }),
+  shouldIntercept({ settings, targetUrl: "https://example.com/a.zip", tabId: 7, totalBytes: 2 * 1024 * 1024, now: 100, altBypass: bypass }),
   false
+);
+// Same window, other tab: still intercepted.
+assert.strictEqual(
+  shouldIntercept({ settings, targetUrl: "https://example.com/a.zip", tabId: 8, totalBytes: 2 * 1024 * 1024, now: 100, altBypass: bypass }),
+  true
+);
+// Same tab, different link: still intercepted.
+assert.strictEqual(
+  shouldIntercept({ settings, targetUrl: "https://example.com/b.zip", tabId: 7, totalBytes: 2 * 1024 * 1024, now: 100, altBypass: bypass }),
+  true
+);
+// Redirected final URL still matches via the original download URL.
+assert.strictEqual(
+  shouldIntercept({
+    settings,
+    targetUrl: "https://cdn.example.com/a.zip?sig=1",
+    downloadUrl: "https://example.com/a.zip",
+    tabId: 7,
+    totalBytes: 2 * 1024 * 1024,
+    now: 100,
+    altBypass: bypass,
+  }),
+  false
+);
+// Expired bypass does not apply.
+assert.strictEqual(
+  shouldIntercept({ settings, targetUrl: "https://example.com/a.zip", tabId: 7, totalBytes: 2 * 1024 * 1024, now: 200, altBypass: bypass }),
+  true
 );
 
 // Disabled interception and known-small downloads never pause Chrome.
 assert.strictEqual(
-  shouldIntercept({ settings: { ...settings, enabled: false }, targetUrl: "https://example.com/a.zip", totalBytes: 10, now: 1, altBypassUntil: 0 }),
+  shouldIntercept({ settings: { ...settings, enabled: false }, targetUrl: "https://example.com/a.zip", totalBytes: 10, now: 1, altBypass: null }),
   false
 );
 assert.strictEqual(
-  shouldIntercept({ settings, targetUrl: "https://example.com/a.bin", totalBytes: 1024 * 1024 - 1, now: 1, altBypassUntil: 0 }),
+  shouldIntercept({ settings, targetUrl: "https://example.com/a.bin", totalBytes: 1024 * 1024 - 1, now: 1, altBypass: null }),
   false
 );
 assert.strictEqual(
-  shouldIntercept({ settings, targetUrl: "https://example.com/a.bin", totalBytes: 1024 * 1024, now: 1, altBypassUntil: 0 }),
+  shouldIntercept({ settings, targetUrl: "https://example.com/a.bin", totalBytes: 1024 * 1024, now: 1, altBypass: null }),
   true
 );
 // Unknown size (chunked) stays eligible.
 assert.strictEqual(
-  shouldIntercept({ settings, targetUrl: "https://example.com/a.bin", totalBytes: 0, now: 1, altBypassUntil: 0 }),
+  shouldIntercept({ settings, targetUrl: "https://example.com/a.bin", totalBytes: 0, now: 1, altBypass: null }),
   true
 );
 
@@ -44,7 +73,7 @@ assert.strictEqual(
     targetUrl: "https://www.example.com/a.zip",
     totalBytes: 0,
     now: 1,
-    altBypassUntil: 0,
+    altBypass: null,
   }),
   false
 );
@@ -55,7 +84,7 @@ assert.strictEqual(
     referrer: "https://news.test/page",
     totalBytes: 0,
     now: 1,
-    altBypassUntil: 0,
+    altBypass: null,
   }),
   false
 );

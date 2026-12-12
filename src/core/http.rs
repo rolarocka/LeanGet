@@ -131,9 +131,13 @@ pub(in crate::core) async fn send_with_origin_guarded_redirects(
         else {
             return Ok(response);
         };
-        let Ok(next_url) = url.join(location) else {
+        let Ok(mut next_url) = url.join(location) else {
             return Ok(response);
         };
+        // Credentials in a Location header must neither reach the next
+        // request nor survive into `final_url`/state: strip them like at
+        // ingestion (the returned Authorization value is dropped).
+        let _ = strip_url_userinfo(&mut next_url);
         if let Some(rejected) = redirect_scheme_rejection(&url, &next_url) {
             return Err(RedirectError::UnsupportedScheme(rejected));
         }
@@ -2010,6 +2014,16 @@ mod tests {
         assert_eq!(redirect_scheme_rejection(&https, &file).as_deref(), Some("file"));
         assert_eq!(redirect_scheme_rejection(&https, &https_next), None);
         assert_eq!(redirect_scheme_rejection(&http, &https_next), None);
+    }
+
+    #[test]
+    fn redirect_userinfo_is_stripped() {
+        let mut url =
+            reqwest::Url::parse("https://user:secret@example.com/file.zip?x=1").expect("url");
+        let _ = strip_url_userinfo(&mut url);
+        assert_eq!(url.as_str(), "https://example.com/file.zip?x=1");
+        assert_eq!(url.username(), "");
+        assert_eq!(url.password(), None);
     }
 
     #[tokio::test]

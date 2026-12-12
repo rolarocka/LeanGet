@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
 use reqwest::header::{
-    ACCEPT_ENCODING, AUTHORIZATION, CONTENT_ENCODING, CONTENT_RANGE, COOKIE, IF_RANGE, RANGE,
-    REFERER, USER_AGENT,
+    ACCEPT_ENCODING, AUTHORIZATION, CONTENT_ENCODING, CONTENT_RANGE, COOKIE, ETAG, IF_RANGE,
+    LAST_MODIFIED, RANGE, REFERER, USER_AGENT,
 };
 use reqwest::{Response, StatusCode};
 use tokio::sync::watch;
@@ -21,6 +21,31 @@ use crate::core::model::{DownloadItem, PartMeta, SegmentState};
 use crate::core::part_file::*;
 
 pub(in crate::core) const WRITE_BUF_BYTES: usize = 256 * 1024; // 256 KiB write coalescing buffer
+
+/// True when a 206 response carries a validator of the same kind as the
+/// `If-Range` validator we sent, but with a different value: the file
+/// changed under us and splicing its bytes into the old `.part` would
+/// corrupt it. A missing response validator cannot be checked and passes
+/// (the probe/`If-Range` exchange already ran); an ETag validator is only
+/// compared against `ETag`, a date validator only against `Last-Modified`.
+fn response_validator_mismatch(
+    sent_validator: Option<&str>,
+    response_etag: Option<&str>,
+    response_last_modified: Option<&str>,
+) -> bool {
+    let Some(sent) = sent_validator.map(str::trim).filter(|v| !v.is_empty()) else {
+        return false;
+    };
+    let is_etag = sent.starts_with('"') || sent.starts_with("W/\"");
+    let response = if is_etag {
+        response_etag
+    } else {
+        response_last_modified
+    };
+    response
+        .map(str::trim)
+        .is_some_and(|value| !value.is_empty() && value != sent)
+}
 
 /// Minimum size of the stolen half when rebalancing an unfinished segment to an idle worker.
 pub(in crate::core) const MIN_SPLIT_HALF_BYTES: u64 = 512 * 1024;
@@ -719,6 +744,28 @@ impl DownloadEngine {
                                 }
                                 _ => {}
                             }
+                            if let Some(end) = range_end
+                                && end > end_offset
+                            {
+                                return Err(AttemptFailure::Fatal(SegmentErr::Failed(format!(
+                                    "server returned a Content-Range ending at {end}, past the requested end {end_offset}"
+                                ))));
+                            }
+                            // If-Range was sent, but a non-conforming server
+                            // can still answer 206 for a changed file of the
+                            // same size: compare its validator with ours.
+                            if response_validator_mismatch(
+                                validator.as_deref(),
+                                resp.headers().get(ETAG).and_then(|v| v.to_str().ok()),
+                                resp.headers()
+                                    .get(LAST_MODIFIED)
+                                    .and_then(|v| v.to_str().ok()),
+                            ) {
+                                return Err(AttemptFailure::Fatal(SegmentErr::Failed(
+                                    "server file changed during download (validator mismatch on a ranged response)"
+                                        .to_string(),
+                                )));
+                            }
                             if let (Some(expected), Some(actual)) = (expected_total, actual_total)
                                 && actual != expected
                             {
@@ -832,16 +879,41 @@ impl DownloadEngine {
                                             ));
                                         }
 
+                                        // Slice the transport chunk into the
+                                        // bounded write buffer: a huge chunk
+                                        // must not grow it past WRITE_BUF_BYTES
+                                        // (48 segment buffers share the budget).
                                         let remaining_in_seg =
                                             seg.remaining().saturating_sub(write_buf.len() as u64);
                                         let to_copy = chunk.len().min(remaining_in_seg as usize);
-                                        if to_copy > 0 {
-                                            write_buf.extend_from_slice(&chunk[..to_copy]);
+                                        let mut copied = 0usize;
+                                        while copied < to_copy {
+                                            let room = WRITE_BUF_BYTES
+                                                .saturating_sub(write_buf.len())
+                                                .max(1);
+                                            let take = room.min(to_copy - copied);
+                                            write_buf
+                                                .extend_from_slice(&chunk[copied..copied + take]);
+                                            copied += take;
                                             bytes_this_attempt =
-                                                bytes_this_attempt.saturating_add(to_copy as u64);
+                                                bytes_this_attempt.saturating_add(take as u64);
+                                            if write_buf.len() >= WRITE_BUF_BYTES {
+                                                seg_done = flush_segment_buf(
+                                                    &file,
+                                                    &seg,
+                                                    &mut write_buf,
+                                                    &total_live,
+                                                )
+                                                .await
+                                                .map_err(AttemptFailure::Fatal)?;
+                                                if seg_done {
+                                                    break;
+                                                }
+                                            }
                                         }
-                                        if write_buf.len() >= WRITE_BUF_BYTES
-                                            || (write_buf.len() as u64) >= seg.remaining()
+                                        if !seg_done
+                                            && (write_buf.len() as u64) >= seg.remaining()
+                                            && !write_buf.is_empty()
                                         {
                                             seg_done = flush_segment_buf(
                                                 &file,
@@ -1134,10 +1206,17 @@ impl DownloadEngine {
                         }
                         StopReason::Running | StopReason::CancelPostProcessing => {}
                     }
-                    write_buf.extend_from_slice(&chunk);
-                    if write_buf.len() >= WRITE_BUF_BYTES {
-                        flush_single_stream(&file, &mut write_buf, &mut offset, live_bytes)
-                            .await?;
+                    // Same bounded slicing as the ranged path.
+                    let mut copied = 0usize;
+                    while copied < chunk.len() {
+                        let room = WRITE_BUF_BYTES.saturating_sub(write_buf.len()).max(1);
+                        let take = room.min(chunk.len() - copied);
+                        write_buf.extend_from_slice(&chunk[copied..copied + take]);
+                        copied += take;
+                        if write_buf.len() >= WRITE_BUF_BYTES {
+                            flush_single_stream(&file, &mut write_buf, &mut offset, live_bytes)
+                                .await?;
+                        }
                     }
                 }
             }
@@ -1183,6 +1262,36 @@ mod tests {
     use crate::core::model::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+
+    #[test]
+    fn response_validator_mismatch_compares_the_same_kind() {
+        // ETag validator vs changed ETag: mismatch. Same value: ok.
+        assert!(response_validator_mismatch(
+            Some("\"abc\""),
+            Some("\"def\""),
+            None
+        ));
+        assert!(!response_validator_mismatch(
+            Some("\"abc\""),
+            Some("\"abc\""),
+            Some("Wed, 21 Oct 2015 07:28:00 GMT")
+        ));
+        // Date validator vs changed Last-Modified: mismatch; an ETag on the
+        // response alone cannot be compared against a date.
+        assert!(response_validator_mismatch(
+            Some("Wed, 21 Oct 2015 07:28:00 GMT"),
+            Some("\"abc\""),
+            Some("Thu, 22 Oct 2015 07:28:00 GMT")
+        ));
+        assert!(!response_validator_mismatch(
+            Some("Wed, 21 Oct 2015 07:28:00 GMT"),
+            Some("\"abc\""),
+            None
+        ));
+        // Nothing sent / nothing returned: no check possible.
+        assert!(!response_validator_mismatch(None, Some("\"abc\""), None));
+        assert!(!response_validator_mismatch(Some("\"abc\""), None, None));
+    }
 
     #[tokio::test]
     async fn multi_segment_download_completes_and_cleans_meta() {

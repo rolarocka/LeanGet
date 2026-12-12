@@ -19,7 +19,8 @@ use widgets::*;
 type BackHandler = std::rc::Rc<dyn Fn(&mut Window, &mut gpui::App)>;
 
 use crate::config::{
-    AccentColor, BrowserDownloadBehavior, CloseBehavior, ContrastMode, MiniBackdrop, SiteRule,
+    AccentColor, BrowserDownloadBehavior, CloseBehavior, ContrastMode, MAX_SITE_RULES,
+    MiniBackdrop, SiteRule,
     ThemeMode, format_hex_rgb, is_portable_mode, normalize_site_domain, parse_hex_rgb,
 };
 use crate::core::app_update::{self, InstalledCheck, PackageUpdate};
@@ -524,6 +525,18 @@ impl SettingsView {
             }
         };
 
+        // Replacing an existing domain is always allowed; a new rule past
+        // the cap is refused visibly instead of dropped at next load.
+        let existing = self.shared.config_arc().site_rules.clone();
+        if existing.len() >= MAX_SITE_RULES
+            && !existing
+                .iter()
+                .any(|r| r.domain.eq_ignore_ascii_case(&domain))
+        {
+            self.rule_error = Some(format!("At most {MAX_SITE_RULES} site rules"));
+            cx.notify();
+            return;
+        }
         self.rule_error = None;
         self.shared.update_config(|c| {
             c.site_rules.retain(|r| !r.domain.eq_ignore_ascii_case(&domain));

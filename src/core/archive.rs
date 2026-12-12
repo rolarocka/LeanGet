@@ -3,9 +3,9 @@
 use std::fs::{self, File};
 use std::path::{Component, Path, PathBuf};
 use std::io::Read;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use flate2::read::GzDecoder;
+use flate2::read::MultiGzDecoder;
 use tar::Archive;
 
 use crate::core::filename::sanitize_windows_filename;
@@ -24,6 +24,17 @@ impl ZoneMark {
     pub(in crate::core) fn apply(&self, path: &Path) -> Result<(), String> {
         write_zone_identifier(path, self.referrer.as_deref(), self.host_url.as_deref())
     }
+}
+
+/// Outcome of one auto-extraction. `skipped_entries` counts entries that were
+/// deliberately not written (links, unsafe/invalid names, non-file types):
+/// the extraction published a folder, but it is not a complete copy of the
+/// archive, so callers must surface the count and must not recycle the
+/// original archive as if everything had landed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(in crate::core) struct ExtractOutcome {
+    pub(in crate::core) extracted: bool,
+    pub(in crate::core) skipped_entries: usize,
 }
 
 /// Creates `path` for an extracted entry and marks it before any byte is written, so a file
@@ -260,8 +271,9 @@ pub(in crate::core) fn extract_tar_reader<R: std::io::Read>(
     limits: ExtractLimits,
     zone: Option<&ZoneMark>,
     cancelled: &AtomicBool,
-) -> Result<(), String> {
+) -> Result<usize, String> {
     let mut archive = Archive::new(reader);
+    let mut skipped_entries = 0usize;
     let entries = archive.entries().map_err(|e| e.to_string())?;
     let mut entry_count = 0usize;
     let mut remaining = limits.max_total_bytes;
@@ -276,13 +288,18 @@ pub(in crate::core) fn extract_tar_reader<R: std::io::Read>(
         }
         let etype = entry.header().entry_type();
         if etype.is_symlink() || etype.is_hard_link() {
+            skipped_entries = skipped_entries.saturating_add(1);
             continue;
         }
-        let rel = entry
-            .path()
-            .map_err(|e| e.to_string())?
-            .into_owned();
+        // An entry whose name is not valid UTF-8 / not a safe relative path
+        // is skipped, not fatal -- but it is counted, so the result is never
+        // reported (or recycled) as a complete extraction.
+        let Ok(rel) = entry.path().map(|p| p.into_owned()) else {
+            skipped_entries = skipped_entries.saturating_add(1);
+            continue;
+        };
         let Some(out_path) = safe_archive_target(dest_root, &rel) else {
+            skipped_entries = skipped_entries.saturating_add(1);
             continue;
         };
         if etype.is_dir() {
@@ -305,23 +322,49 @@ pub(in crate::core) fn extract_tar_reader<R: std::io::Read>(
                 &rel.to_string_lossy(),
                 cancelled,
             )?;
+        } else {
+            // Device/FIFO/other non-file types are never materialised.
+            skipped_entries = skipped_entries.saturating_add(1);
         }
     }
-    Ok(())
+    Ok(skipped_entries)
 }
 
 /// Suffix of the staging folder extraction writes into before it is renamed to the final
 /// destination.
 const EXTRACT_STAGING_SUFFIX: &str = ".leanget-extracting";
 
-/// The staging folder for `dest_root`. A quit or crash during extraction leaves only this folder,
-/// never a half-filled user-visible one.
-fn extract_staging_root(dest_root: &Path) -> PathBuf {
+static STAGING_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Creates a fresh staging folder for `dest_root` exclusively (`create_dir`,
+/// never `create_dir_all` on an existing path). The name carries pid, a
+/// process-local sequence and a nanosecond timestamp, and an already-existing
+/// candidate is retried under a new name instead of being reused or deleted:
+/// a user folder that happens to be called `<name>.leanget-extracting` (or a
+/// leftover from a crashed run) is therefore never recursively removed by a
+/// later extraction. Only the folder this call created is ever cleaned up.
+fn create_extract_staging_dir(dest_root: &Path) -> Result<PathBuf, String> {
     let name = dest_root
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "extracted".to_string());
-    dest_root.with_file_name(format!("{name}{EXTRACT_STAGING_SUFFIX}"))
+    for _ in 0..100 {
+        let seq = STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let candidate = dest_root.with_file_name(format!(
+            "{name}{EXTRACT_STAGING_SUFFIX}.{}.{seq}.{nanos}",
+            std::process::id()
+        ));
+        match fs::create_dir(&candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err.to_string()),
+        }
+    }
+    Err("could not create a unique extraction staging folder".to_string())
 }
 
 /// Extracts `.zip`, `.tar.gz`, `.tgz`, or `.tar` into `<stem>/`, rejecting traversal or link
@@ -331,7 +374,7 @@ fn extract_staging_root(dest_root: &Path) -> PathBuf {
 pub(in crate::core) fn extract_archive_safely(
     archive_path: &Path,
     zone: Option<&ZoneMark>,
-) -> Result<bool, String> {
+) -> Result<ExtractOutcome, String> {
     extract_archive_with_limits(archive_path, DEFAULT_EXTRACT_LIMITS, zone)
 }
 
@@ -343,7 +386,7 @@ pub(in crate::core) fn extract_archive_safely_cancellable(
     archive_path: &Path,
     zone: Option<&ZoneMark>,
     cancelled: &AtomicBool,
-) -> Result<bool, String> {
+) -> Result<ExtractOutcome, String> {
     extract_archive_with_limits_cancellable(
         archive_path,
         DEFAULT_EXTRACT_LIMITS,
@@ -357,7 +400,7 @@ pub(in crate::core) fn extract_archive_with_limits(
     archive_path: &Path,
     limits: ExtractLimits,
     zone: Option<&ZoneMark>,
-) -> Result<bool, String> {
+) -> Result<ExtractOutcome, String> {
     extract_archive_with_limits_cancellable(archive_path, limits, zone, &AtomicBool::new(false))
 }
 
@@ -407,41 +450,32 @@ fn extract_archive_with_limits_cancellable(
     limits: ExtractLimits,
     zone: Option<&ZoneMark>,
     cancelled: &AtomicBool,
-) -> Result<bool, String> {
+) -> Result<ExtractOutcome, String> {
     if !is_supported_archive(archive_path) {
-        return Ok(false);
+        return Ok(ExtractOutcome::default());
     }
 
     let dest_root = archive_dest_root(archive_path);
-    let staging = extract_staging_root(&dest_root);
-    // Only this function creates the staging name, so a leftover folder means an extraction was
-    // cut short (quit, crash, power loss). The next attempt starts clean instead of mixing with
-    // half-written files.
-    if staging.symlink_metadata().is_ok() {
-        // A pre-planted junction at the staging name must not redirect the
-        // delete (or the extraction writes below) through the link: remove
-        // the link itself, never through it.
-        let is_link = staging
-            .symlink_metadata()
-            .map(|m| m.file_type().is_symlink())
-            .unwrap_or(false);
-        if is_link {
-            fs::remove_file(&staging).map_err(|e| e.to_string())?;
-        } else {
-            fs::remove_dir_all(&staging).map_err(|e| e.to_string())?;
+    // Exclusive creation is the ownership proof: cleanup below only ever
+    // removes this freshly created folder, never a pre-existing one.
+    let staging = create_extract_staging_dir(&dest_root)?;
+    let skipped_entries = match extract_into(archive_path, &staging, limits, zone, cancelled) {
+        Ok(skipped) => skipped,
+        Err(err) => {
+            remove_staging_dir(&staging);
+            return Err(err);
         }
-    }
-    if let Err(err) = extract_into(archive_path, &staging, limits, zone, cancelled) {
-        remove_staging_dir(&staging);
-        return Err(err);
-    }
+    };
     // WHY: Defender or the indexer can briefly hold freshly extracted files, so publish with the
     // same transient-lock retry used for every other network-derived rename.
     if let Err(err) = crate::io::atomic_fs::rename_with_retry(&staging, &dest_root) {
         remove_staging_dir(&staging);
         return Err(err.to_string());
     }
-    Ok(true)
+    Ok(ExtractOutcome {
+        extracted: true,
+        skipped_entries,
+    })
 }
 
 /// Entry-count / central-directory-size precheck from the EOCD record before
@@ -602,7 +636,7 @@ fn extract_into(
     limits: ExtractLimits,
     zone: Option<&ZoneMark>,
     cancelled: &AtomicBool,
-) -> Result<(), String> {
+) -> Result<usize, String> {
     // Re-checked at entry (the caller checked before creating it): if the
     // staging path was swapped for a junction since, refuse to write through it.
     if dest_root
@@ -638,6 +672,7 @@ fn extract_into(
         }
         fs::create_dir_all(dest_root).map_err(|e| e.to_string())?;
         let mut remaining = limits.max_total_bytes;
+        let mut skipped_entries = 0usize;
 
         for idx in 0..archive.len() {
             if cancelled.load(Ordering::SeqCst) {
@@ -645,6 +680,7 @@ fn extract_into(
             }
             let mut entry = archive.by_index(idx).map_err(|e| e.to_string())?;
             if entry.is_symlink() {
+                skipped_entries = skipped_entries.saturating_add(1);
                 continue;
             }
             // zip 9's enclosed_name() rejects Windows-invalid components outright (device
@@ -652,9 +688,11 @@ fn extract_into(
             // dropping the entry, and rejects traversal/absolute paths itself — so feed it
             // the raw entry name and let our validation decide.
             let Ok(raw_name) = entry.name().map(|n| n.into_owned()) else {
+                skipped_entries = skipped_entries.saturating_add(1);
                 continue;
             };
             let Some(out_path) = safe_archive_target(dest_root, Path::new(&raw_name)) else {
+                skipped_entries = skipped_entries.saturating_add(1);
                 continue;
             };
             if entry.is_dir() {
@@ -679,24 +717,24 @@ fn extract_into(
                 cancelled,
             )?;
         }
-        return Ok(());
+        return Ok(skipped_entries);
     }
 
     if lower.ends_with(".tar.gz") || lower.ends_with(".tgz") {
         let file = File::open(archive_path).map_err(|e| e.to_string())?;
         fs::create_dir_all(dest_root).map_err(|e| e.to_string())?;
-        extract_tar_reader(GzDecoder::new(file), dest_root, limits, zone, cancelled)?;
-        return Ok(());
+        // Multi-member gzip is valid gzip: a plain GzDecoder would silently
+        // stop after the first member and drop later TAR entries.
+        return extract_tar_reader(MultiGzDecoder::new(file), dest_root, limits, zone, cancelled);
     }
 
     if lower.ends_with(".tar") {
         let file = File::open(archive_path).map_err(|e| e.to_string())?;
         fs::create_dir_all(dest_root).map_err(|e| e.to_string())?;
-        extract_tar_reader(file, dest_root, limits, zone, cancelled)?;
-        return Ok(());
+        return extract_tar_reader(file, dest_root, limits, zone, cancelled);
     }
 
-    Ok(())
+    Ok(0)
 }
 
 #[cfg(test)]
@@ -723,7 +761,7 @@ mod tests {
             builder.finish().expect("finish");
         }
 
-        assert!(extract_archive_safely(&archive_path, None).expect("extract"));
+        assert!(extract_archive_safely(&archive_path, None).expect("extract").extracted);
         assert_eq!(
             fs::read_to_string(dir.join("bundle").join("sub").join("hello.txt")).expect("read"),
             "hello tar"
@@ -784,7 +822,7 @@ mod tests {
             },
             None,
         )
-        .expect("control extraction"));
+        .expect("control extraction").extracted);
         let root = dir.join("bundle");
         assert_eq!(fs::read(root.join("a.txt")).expect("a.txt"), b"aaaa");
         assert_eq!(
@@ -891,7 +929,7 @@ mod tests {
             },
             None,
         )
-        .expect("extract patched zip64"));
+        .expect("extract patched zip64").extracted);
         let root = dir.join("bundle64");
         assert_eq!(fs::read(root.join("a.txt")).expect("a.txt"), b"aaaa");
         assert_eq!(fs::read(root.join("b.txt")).expect("b.txt"), b"bbbb");
@@ -954,23 +992,94 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    // A quit or crash in the middle of an extraction must not leave a half-filled folder next to
-    // the archive: the work happens in a staging folder that the next attempt discards.
+    // A folder that merely carries the staging suffix may be the user's own:
+    // extraction stages under a fresh exclusive name and must never
+    // recursively delete the pre-existing folder.
     #[test]
-    fn a_leftover_staging_folder_is_replaced_by_a_clean_extraction() {
+    fn a_preexisting_staging_named_folder_is_never_deleted() {
         let dir = fresh_dir("archive_staging");
         let zip_path = dir.join("bundle.zip");
         write_test_zip(&zip_path, &[("inner.txt", b"complete payload")], &[]);
-        let staging = dir.join("bundle.leanget-extracting");
-        fs::create_dir_all(&staging).expect("stale staging");
-        fs::write(staging.join("inner.txt"), b"half written").expect("stale file");
+        let user_folder = dir.join("bundle.leanget-extracting");
+        fs::create_dir_all(&user_folder).expect("user folder");
+        fs::write(user_folder.join("inner.txt"), b"user data").expect("user file");
 
-        assert!(extract_archive_safely(&zip_path, None).expect("extract"));
+        let outcome = extract_archive_safely(&zip_path, None).expect("extract");
+        assert!(outcome.extracted);
+        assert_eq!(outcome.skipped_entries, 0);
         assert_eq!(
             fs::read(dir.join("bundle").join("inner.txt")).expect("clean file"),
             b"complete payload"
         );
-        assert!(!staging.exists(), "the staging folder must not survive");
+        assert_eq!(
+            fs::read(user_folder.join("inner.txt")).expect("user file survives"),
+            b"user data",
+            "a pre-existing staging-named folder is not ours to delete"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn skipped_entries_are_counted_instead_of_reported_as_complete() {
+        let dir = fresh_dir("archive_skipped");
+        let zip_path = dir.join("bundle.zip");
+        write_test_zip(
+            &zip_path,
+            &[("a.txt", b"aaaa"), ("../escape.txt", b"nope")],
+            &[("link.txt", "a.txt")],
+        );
+        let outcome = extract_archive_safely(&zip_path, None).expect("extract");
+        assert!(outcome.extracted);
+        assert_eq!(
+            outcome.skipped_entries, 2,
+            "symlink + traversal entries must be counted as skipped"
+        );
+        assert!(dir.join("bundle").join("a.txt").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn multi_member_gzip_tar_extracts_every_member() {
+        // One TAR stream split across two gzip members: a plain GzDecoder
+        // stops after the first member and silently drops the rest.
+        let dir = fresh_dir("archive_multi_gz");
+        let archive_path = dir.join("bundle.tar.gz");
+        let mut tar_bytes = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut tar_bytes);
+            for (name, data) in [("first.txt", &b"one"[..]), ("second.txt", &b"two"[..])] {
+                let mut header = tar::Header::new_gnu();
+                header.set_size(data.len() as u64);
+                header.set_cksum();
+                builder.append_data(&mut header, name, data).expect("append");
+            }
+            builder.finish().expect("finish tar");
+        }
+        let gzip_member = |chunk: &[u8]| {
+            let mut gz = Vec::new();
+            let mut enc = flate2::write::GzEncoder::new(&mut gz, flate2::Compression::default());
+            use std::io::Write as _;
+            enc.write_all(chunk).expect("gzip write");
+            enc.finish().expect("gzip finish");
+            gz
+        };
+        let split = tar_bytes.len() / 2;
+        let mut bytes = gzip_member(&tar_bytes[..split]);
+        bytes.extend(gzip_member(&tar_bytes[split..]));
+        fs::write(&archive_path, bytes).expect("write archive");
+
+        let outcome = extract_archive_safely(&archive_path, None).expect("extract");
+        assert!(outcome.extracted);
+        assert_eq!(outcome.skipped_entries, 0);
+        assert_eq!(
+            fs::read(dir.join("bundle").join("first.txt")).expect("first"),
+            b"one"
+        );
+        assert_eq!(
+            fs::read(dir.join("bundle").join("second.txt")).expect("second"),
+            b"two",
+            "the second gzip member must not be silently dropped"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -994,6 +1103,12 @@ mod tests {
             !dir.join("bundle.leanget-extracting").exists(),
             "no staging folder"
         );
+        let leftovers: Vec<_> = fs::read_dir(&dir)
+            .expect("read dir")
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".leanget-extracting"))
+            .collect();
+        assert!(leftovers.is_empty(), "no staging leftovers: {leftovers:?}");
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1104,7 +1219,7 @@ mod tests {
             host_url: Some("https://example.com/tools.zip".to_string()),
         };
 
-        assert!(extract_archive_safely(&zip_path, Some(&zone)).expect("extract"));
+        assert!(extract_archive_safely(&zip_path, Some(&zone)).expect("extract").extracted);
         for rel in ["setup.exe", r"doc\readme.txt"] {
             let stream = zone_stream(&dir.join("tools").join(rel)).expect("zone stream written");
             assert!(stream.contains("ZoneId=3"), "{rel}: {stream}");
@@ -1116,7 +1231,7 @@ mod tests {
         // Control: without a zone (MOTW disabled in settings) nothing is written.
         let plain = dir.join("plain.zip");
         write_test_zip(&plain, &[("a.txt", b"a")], &[]);
-        assert!(extract_archive_safely(&plain, None).expect("extract plain"));
+        assert!(extract_archive_safely(&plain, None).expect("extract plain").extracted);
         assert_eq!(zone_stream(&dir.join("plain").join("a.txt")), None);
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1132,7 +1247,7 @@ mod tests {
         let zip_path = dir.join("photos.zip");
         write_test_zip(&zip_path, &[("a.txt", b"from archive")], &[]);
 
-        assert!(extract_archive_safely(&zip_path, None).expect("extract"));
+        assert!(extract_archive_safely(&zip_path, None).expect("extract").extracted);
         assert_eq!(fs::read(existing.join("a.txt")).expect("user file"), b"user data");
         assert_eq!(
             fs::read(dir.join("photos (1)").join("a.txt")).expect("extracted copy"),
@@ -1159,7 +1274,7 @@ mod tests {
             &[],
         );
 
-        assert!(extract_archive_safely(&zip_path, None).expect("extract"));
+        assert!(extract_archive_safely(&zip_path, None).expect("extract").extracted);
         let root = dir.join("collide");
         assert_eq!(
             fs::read(root.join("_CON")).expect("CON target"),

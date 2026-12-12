@@ -16,7 +16,10 @@
 param(
     [Parameter(Mandatory = $true)]
     [string]$AssetsDir,
-    [string]$FeedFile = 'releases.win.json'
+    [string]$FeedFile = 'releases.win.json',
+    # Manual-dispatch dry runs only: the signing secret is withheld there,
+    # so the signature check is skipped. Tag/publish runs must never pass it.
+    [switch]$AllowUnsignedFeed
 )
 
 $ErrorActionPreference = 'Stop'
@@ -79,7 +82,9 @@ if (-not $fullPresent) {
 # LG-002: the feed signature companion must exist and look like a 64-byte Ed25519 signature
 # in hex; installed clients refuse unsigned feeds, so an unsigned release fails here instead.
 $sigPath = "$feedPath.sig"
-if (-not (Test-Path $sigPath)) {
+if ($AllowUnsignedFeed) {
+    Write-Warning "verify-release-feed: signature check skipped (-AllowUnsignedFeed dry run)"
+} elseif (-not (Test-Path $sigPath)) {
     $problems.Add("update feed signature missing: $sigPath (sign it with packaging/sign-release-feed.js)")
 } elseif ((Get-Content $sigPath -Raw).Trim() -notmatch '^[0-9a-fA-F]{128}$') {
     $problems.Add("update feed signature is not 128 hex characters: $sigPath")

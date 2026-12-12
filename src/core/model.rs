@@ -174,6 +174,12 @@ pub struct DownloadItem {
     /// plain "SHA256" chip. Persisted with the row so it survives a restart.
     #[serde(default)]
     pub sha256_error: Option<String>,
+    /// Why auto-extraction did not produce a complete folder (failure or
+    /// skipped entries), redacted before storing. Persisted like
+    /// `sha256_error` so a `Completed` row never silently looks like a
+    /// complete extraction; `None` after a complete extraction.
+    #[serde(default)]
+    pub extract_error: Option<String>,
 }
 
 impl DownloadItem {
@@ -294,6 +300,7 @@ mod tests {
             expected_sha256: None,
             sha256_verified: None,
             sha256_error: None,
+            extract_error: None,
         }
     }
 

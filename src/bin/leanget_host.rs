@@ -122,9 +122,11 @@ fn write_native_message(payload: &[u8]) -> Result<(), String> {
 /// `%LOCALAPPDATA%`, which is ACL-protected per user, so another local user cannot point the
 /// host at their own pipe.
 fn published_pipe_name() -> Option<String> {
+    // Fail closed without LOCALAPPDATA (mirror of the app): never read a
+    // predictable discovery file from shared temp.
     let base = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
+        .filter(|p| !p.as_os_str().is_empty())?;
     let path = base.join("LeanGet").join("ipc-pipe");
     use std::io::Read as _;
     let mut buf = Vec::new();

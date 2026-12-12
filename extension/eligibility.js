@@ -14,8 +14,30 @@
 
   // `settings === null` means the worker has not loaded settings yet (cold start). In that case
   // the download is paused defensively and the caller re-checks after loading them.
-  function shouldIntercept({ settings, targetUrl, referrer, totalBytes, now, altBypassUntil }) {
-    if (typeof now === "number" && typeof altBypassUntil === "number" && now < altBypassUntil) {
+  function sameUrl(a, b) {
+    if (!a || !b) return false;
+    try {
+      const left = new URL(a);
+      const right = new URL(b);
+      left.hash = "";
+      right.hash = "";
+      return left.toString() === right.toString();
+    } catch {
+      return a === b;
+    }
+  }
+
+  // Alt+Click bypass is bound to the tab and the exact link that was
+  // clicked: a download in another tab, or a different URL in the same
+  // tab, inside the window is still intercepted.
+  function altBypassApplies({ altBypass, tabId, targetUrl, downloadUrl, now }) {
+    if (!altBypass || typeof now !== "number" || now >= altBypass.until) return false;
+    if (typeof tabId !== "number" || tabId < 0 || altBypass.tabId !== tabId) return false;
+    return sameUrl(altBypass.url, targetUrl) || sameUrl(altBypass.url, downloadUrl);
+  }
+
+  function shouldIntercept({ settings, targetUrl, downloadUrl, referrer, totalBytes, now, altBypass, tabId }) {
+    if (altBypassApplies({ altBypass, tabId, targetUrl, downloadUrl, now })) {
       return false;
     }
     if (settings === null || settings === undefined) {
@@ -41,7 +63,7 @@
     return true;
   }
 
-  const api = { normalizeHost, shouldIntercept };
+  const api = { normalizeHost, shouldIntercept, altBypassApplies };
   root.LeanGetEligibility = api;
   if (typeof module !== "undefined" && module.exports) {
     module.exports = api;

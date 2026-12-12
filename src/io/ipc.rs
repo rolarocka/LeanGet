@@ -164,7 +164,7 @@ fn log_ipc(msg: &str) {
 /// Generates a fresh per-user pipe name from an OS GUID. Unlike a fixed global name, another
 /// local user cannot pre-create (squat) it before LeanGet starts. Fails closed (`None`) when
 /// the OS cannot mint a GUID (LG-021): a clock/pid-derived name is predictable enough for a
-/// same-user process to squat, so callers run without IPC instead.
+/// same-user process to squat, so callers fail closed instead.
 pub fn generate_pipe_name() -> Option<String> {
     // SAFETY: `CoCreateGuid` takes no pointers and returns a fresh OS-generated GUID.
     match unsafe { CoCreateGuid() } {
@@ -184,17 +184,25 @@ fn pipe_name_file_at(base: &Path) -> PathBuf {
 
 /// Per-user discovery file for the active pipe name. `%LOCALAPPDATA%` is ACL-protected per user,
 /// so another local user cannot read the name (and the pipe DACL blocks connecting to it).
-pub fn pipe_name_file() -> PathBuf {
+pub fn pipe_name_file() -> Option<PathBuf> {
+    // Fail closed without LOCALAPPDATA: a predictable path in shared temp
+    // would let another local user squat/symlink the discovery file.
     let base = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
-    pipe_name_file_at(&base)
+        .filter(|p| !p.as_os_str().is_empty())?;
+    Some(pipe_name_file_at(&base))
 }
 
 /// Atomically claims the discovery file for `pipe_name`. Returns `true` only for the process
 /// that created it, which makes the single-instance gate race-free across simultaneous starts.
 pub fn try_claim_pipe_name(pipe_name: &str) -> std::io::Result<bool> {
-    claim_pipe_name_at(&pipe_name_file(), pipe_name)
+    let path = pipe_name_file().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "LOCALAPPDATA is not set; refusing a shared-temp IPC discovery file",
+        )
+    })?;
+    claim_pipe_name_at(&path, pipe_name)
 }
 
 fn claim_pipe_name_at(path: &Path, pipe_name: &str) -> std::io::Result<bool> {
@@ -236,7 +244,7 @@ fn read_discovery_capped(path: &Path) -> Option<String> {
 
 /// Reads and validates the published pipe name. `None` means missing, stale or tampered.
 pub fn published_pipe_name() -> Option<String> {
-    let raw = read_discovery_capped(&pipe_name_file())?;
+    let raw = read_discovery_capped(&pipe_name_file()?)?;
     let name = raw.trim();
     valid_pipe_name(name).then(|| name.to_string())
 }
@@ -310,7 +318,9 @@ fn pipe_server_image_is_leanget(image_path: &str, expected: &Path) -> bool {
 
 /// Removes the discovery file if it still points at `pipe_name` (best effort).
 pub fn unpublish_pipe_name(pipe_name: &str) {
-    unpublish_pipe_name_at(&pipe_name_file(), pipe_name);
+    if let Some(path) = pipe_name_file() {
+        unpublish_pipe_name_at(&path, pipe_name);
+    }
 }
 
 fn unpublish_pipe_name_at(path: &Path, pipe_name: &str) {
@@ -328,7 +338,10 @@ const STALE_DISCOVERY_AGE: Duration = Duration::from_secs(2);
 /// (see `STALE_DISCOVERY_AGE`). Without this, an empty file left by a hard kill between
 /// `create_new` and the first write would make every later start fail the single-instance gate.
 pub fn discard_stale_discovery_file() -> bool {
-    discard_stale_discovery_file_at(&pipe_name_file(), STALE_DISCOVERY_AGE)
+    match pipe_name_file() {
+        Some(path) => discard_stale_discovery_file_at(&path, STALE_DISCOVERY_AGE),
+        None => false,
+    }
 }
 
 /// True only when the discovery file still names `pipe_name`, that claim is at least
@@ -336,11 +349,12 @@ pub fn discard_stale_discovery_file() -> bool {
 /// its claim immediately before binding its pipe, so a young claim may simply be a primary
 /// that is still starting; unpublishing it would let a second primary in (LG-001).
 pub fn valid_claim_is_stale(pipe_name: &str) -> bool {
-    valid_claim_is_stale_at(
-        &pipe_name_file(),
-        pipe_name,
-        std::time::SystemTime::now(),
-    )
+    match pipe_name_file() {
+        Some(path) => {
+            valid_claim_is_stale_at(&path, pipe_name, std::time::SystemTime::now())
+        }
+        None => false,
+    }
 }
 
 fn valid_claim_is_stale_at(path: &Path, pipe_name: &str, now: std::time::SystemTime) -> bool {
@@ -963,7 +977,7 @@ fn sleep_unless_shutdown(total: Duration, shutdown: &AtomicBool) {
 
 /// Requests from the pipe are untrusted input: `target_dir` is an engine-internal field (the
 /// browser extension never sends it), so a pipe client cannot choose where files are written.
-fn sanitize_remote_command(cmd: IpcCommand) -> IpcCommand {
+fn sanitize_remote_command(cmd: IpcCommand) -> Result<IpcCommand, String> {
     // Pipe clients are untrusted input: engine-internal fields (target directory, expected hash)
     // and UI-only flags must not be settable from the pipe.
     let sanitize = |mut req: AddDownloadRequest| {
@@ -973,16 +987,20 @@ fn sanitize_remote_command(cmd: IpcCommand) -> IpcCommand {
         req
     };
     match cmd {
-        IpcCommand::AddDownload(req) => IpcCommand::AddDownload(sanitize(req)),
+        IpcCommand::AddDownload(req) => Ok(IpcCommand::AddDownload(sanitize(req))),
         IpcCommand::AddBatch { items } => {
-            let clean = items
-                .into_iter()
-                .take(MAX_BATCH_IPC_ITEMS)
-                .map(sanitize)
-                .collect();
-            IpcCommand::AddBatch { items: clean }
+            // Never silently truncate: the sender must learn that part of
+            // its batch was not queued (the extension splits below this cap).
+            if items.len() > MAX_BATCH_IPC_ITEMS {
+                return Err(format!(
+                    "batch has {} items; limit is {MAX_BATCH_IPC_ITEMS}",
+                    items.len()
+                ));
+            }
+            let clean = items.into_iter().map(sanitize).collect();
+            Ok(IpcCommand::AddBatch { items: clean })
         }
-        other => other,
+        other => Ok(other),
     }
 }
 
@@ -1009,7 +1027,10 @@ fn serve_connection(
                 if shutdown.load(Ordering::Acquire) {
                     IpcResponse::err("LeanGet is shutting down")
                 } else {
-                    dispatch(sanitize_remote_command(cmd))
+                    match sanitize_remote_command(cmd) {
+                        Ok(clean) => dispatch(clean),
+                        Err(reason) => IpcResponse::err(reason),
+                    }
                 }
             }
             Err(refused) => refused,
@@ -1347,6 +1368,26 @@ mod tests {
 
     fn ok_handler(_cmd: IpcCommand) -> IpcResponse {
         IpcResponse::ok()
+    }
+
+    #[test]
+    fn oversized_ipc_batch_is_rejected_not_truncated() {
+        let items: Vec<AddDownloadRequest> = (0..=MAX_BATCH_IPC_ITEMS)
+            .map(|i| AddDownloadRequest {
+                url: format!("https://example.com/{i}.zip"),
+                ..Default::default()
+            })
+            .collect();
+        let err = sanitize_remote_command(IpcCommand::AddBatch { items })
+            .expect_err("201 items must be refused whole, not cut to 200");
+        assert!(err.contains("limit is 200"), "{err}");
+        let at_cap: Vec<AddDownloadRequest> = (0..MAX_BATCH_IPC_ITEMS)
+            .map(|i| AddDownloadRequest {
+                url: format!("https://example.com/{i}.zip"),
+                ..Default::default()
+            })
+            .collect();
+        assert!(sanitize_remote_command(IpcCommand::AddBatch { items: at_cap }).is_ok());
     }
 
     #[test]

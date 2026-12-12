@@ -736,6 +736,7 @@ impl DownloadEngine {
             if is_cancelled() {
                 return !gate_cancelled();
             }
+            item.extract_error = None;
             item.post_phase = Some(PostPhase::Extracting);
             if item.post_started_unix.is_none() {
                 item.post_started_unix = Some(unix_now());
@@ -765,7 +766,15 @@ impl DownloadEngine {
                 return false;
             }
             match outcome {
-                Ok(Ok(true)) if recycle_archive && !was_cancelled && !is_cancelled() => {
+                // Recycle only a complete extraction: with skipped entries
+                // the archive is the only copy of the missing content.
+                Ok(Ok(outcome))
+                    if outcome.extracted
+                        && outcome.skipped_entries == 0
+                        && recycle_archive
+                        && !was_cancelled
+                        && !is_cancelled() =>
+                {
                     // SHFileOperationW is synchronous shell work; keep it off the
                     // 2-worker runtime like the hash/extract steps above.
                     let recycle_path = archive_path.clone();
@@ -791,6 +800,14 @@ impl DownloadEngine {
                         }
                     }
                 }
+                Ok(Ok(outcome)) if outcome.extracted && outcome.skipped_entries > 0 => {
+                    let message = skipped_entries_message(outcome.skipped_entries);
+                    item.extract_error = Some(message.clone());
+                    crate::io::diag::note(&format!(
+                        "auto-extract incomplete for {}: {message}",
+                        archive_path.display()
+                    ));
+                }
                 Ok(Ok(_)) => {}
                 Ok(Err(err)) => {
                     if was_cancelled {
@@ -799,18 +816,20 @@ impl DownloadEngine {
                             archive_path.display()
                         ));
                     } else {
+                        let message = redact_log_text(&err);
+                        item.extract_error = Some(message.clone());
                         crate::io::diag::note(&format!(
-                            "auto-extract skipped for {}: {}",
-                            archive_path.display(),
-                            redact_log_text(&err)
+                            "auto-extract failed for {}: {message}",
+                            archive_path.display()
                         ));
                     }
                 }
                 Err(err) => {
+                    let message = redact_log_text(&err.to_string());
+                    item.extract_error = Some(message.clone());
                     crate::io::diag::note(&format!(
-                        "auto-extract task failed for {}: {}",
-                        archive_path.display(),
-                        redact_log_text(&err.to_string())
+                        "auto-extract task failed for {}: {message}",
+                        archive_path.display()
                     ));
                 }
             }
@@ -826,6 +845,34 @@ impl DownloadEngine {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "download".to_string());
         target.with_file_name(format!("{name}.leanget.claim"))
+    }
+
+    /// Marker body binding the placeholder to one download row. An empty or
+    /// foreign `.leanget.claim` file proves nothing and is never trusted.
+    pub(in crate::core) fn claim_marker_body(item: &DownloadItem) -> String {
+        format!(
+            "{CLAIM_MARKER_MAGIC}\nid={}\nname={}\npid={}\n",
+            item.id.0,
+            item.filename,
+            std::process::id()
+        )
+    }
+
+    /// True when `marker` carries LeanGet's magic and names exactly this
+    /// row/target, so its 0-byte sibling is our crash placeholder.
+    pub(in crate::core) fn claim_marker_matches(marker: &Path, item: &DownloadItem) -> bool {
+        let Some(raw) = atomic_fs::read_capped(marker, 1024) else {
+            return false;
+        };
+        let Ok(text) = String::from_utf8(raw) else {
+            return false;
+        };
+        let mut lines = text.lines();
+        lines.next() == Some(CLAIM_MARKER_MAGIC)
+            && lines.any(|line| line == format!("id={}", item.id.0))
+            && text
+                .lines()
+                .any(|line| line == format!("name={}", item.filename))
     }
 
     pub(in crate::core) fn sync_item_metadata(&self, item: &DownloadItem) {
@@ -846,6 +893,7 @@ impl DownloadEngine {
             entry.post_started_unix = item.post_started_unix;
             entry.sha256_verified = item.sha256_verified;
             entry.sha256_error = item.sha256_error.clone();
+            entry.extract_error = item.extract_error.clone();
             if matches!(entry.status, DownloadStatus::Finalizing) {
                 entry.speed_bps = 0;
                 entry.eta_secs = Some(0);
@@ -857,13 +905,18 @@ impl DownloadEngine {
     }
 }
 
-/// Crashed finalization and Remote-ZIP writes are only leftovers once they are this old.
+const CLAIM_MARKER_MAGIC: &str = "leanget-claim-v1";
+
+/// Crashed finalization leftovers are only leftovers once they are this old.
 const STALE_DOWNLOAD_ARTIFACT_AGE: Duration = Duration::from_secs(60 * 60);
 const MAX_SWEEP_ENTRIES: usize = 4096;
 
-/// Best-effort startup sweep of crashed finalization and Remote-ZIP leftovers in `dir`:
-/// `*.leanget.claim` sidecars and `<name>.tmp.<pid>.<seq>` entry files older than an hour.
-/// Only the single-instance primary calls this; a live writer always writes a younger file.
+/// Best-effort startup sweep of crashed-finalization claim markers in
+/// `dir`, older than an hour. Only markers carrying LeanGet's magic body
+/// are removed: a user file that merely matches the name pattern is never
+/// deleted. Remote-ZIP `<name>.tmp.<pid>.<seq>` payloads carry no owner
+/// marker, so they are deliberately not swept by name pattern any more.
+/// Only the single-instance primary calls this.
 pub(in crate::core) fn sweep_stale_download_artifacts(dir: &Path) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
@@ -872,7 +925,7 @@ pub(in crate::core) fn sweep_stale_download_artifacts(dir: &Path) {
     for entry in entries.flatten().take(MAX_SWEEP_ENTRIES) {
         let file_name = entry.file_name();
         let file_name = file_name.to_string_lossy();
-        if !file_name.ends_with(".leanget.claim") && !is_remote_zip_temp_name(&file_name) {
+        if !file_name.ends_with(".leanget.claim") {
             continue;
         }
         let is_stale = entry
@@ -881,23 +934,25 @@ pub(in crate::core) fn sweep_stale_download_artifacts(dir: &Path) {
             .ok()
             .and_then(|modified| now.duration_since(modified).ok())
             .is_some_and(|age| age >= STALE_DOWNLOAD_ARTIFACT_AGE);
-        if is_stale {
+        if is_stale && claim_marker_has_magic(&entry.path()) {
             let _ = fs::remove_file(entry.path());
         }
     }
 }
 
-/// `<file>.tmp.<pid>.<seq>` with numeric pid and sequence: the shape
-/// `remote_zip::entry_temp_path` writes, never an ordinary user file.
-fn is_remote_zip_temp_name(name: &str) -> bool {
-    let mut parts = name.rsplit('.');
-    let (Some(seq), Some(pid), Some("tmp")) = (parts.next(), parts.next(), parts.next()) else {
-        return false;
-    };
-    !seq.is_empty()
-        && !pid.is_empty()
-        && seq.bytes().all(|b| b.is_ascii_digit())
-        && pid.bytes().all(|b| b.is_ascii_digit())
+fn claim_marker_has_magic(marker: &Path) -> bool {
+    atomic_fs::read_capped(marker, 1024)
+        .and_then(|raw| String::from_utf8(raw).ok())
+        .is_some_and(|text| text.lines().next() == Some(CLAIM_MARKER_MAGIC))
+}
+
+/// Row-visible note for a partial extraction (singular/plural pinned by test).
+fn skipped_entries_message(skipped: usize) -> String {
+    if skipped == 1 {
+        "1 archive entry skipped".to_string()
+    } else {
+        format!("{skipped} archive entries skipped")
+    }
 }
 
 /// Records the requested SHA-256 verdict, or a redacted failure reason when the check could not
@@ -1063,19 +1118,21 @@ fn claim_final_target_on_disk(
                 let marker = DownloadEngine::claim_marker_for(&item.target_path);
                 // Exclusive-create the marker: on a taken name (stale or planted
                 // symlink) unlink the name itself first, never write through it.
-                let marker_result = OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(&marker)
-                    .or_else(|err| {
-                        if err.kind() == std::io::ErrorKind::AlreadyExists {
-                            let _ = fs::remove_file(&marker);
-                            OpenOptions::new().write(true).create_new(true).open(&marker)
-                        } else {
-                            Err(err)
-                        }
-                    })
-                    .map(|_| ());
+                let body = DownloadEngine::claim_marker_body(&item);
+                let write_marker = |path: &Path| {
+                    use std::io::Write as _;
+                    let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
+                    file.write_all(body.as_bytes())?;
+                    file.sync_all()
+                };
+                let marker_result = write_marker(&marker).or_else(|err| {
+                    if err.kind() == std::io::ErrorKind::AlreadyExists {
+                        let _ = fs::remove_file(&marker);
+                        write_marker(&marker)
+                    } else {
+                        Err(err)
+                    }
+                });
                 if let Err(err) = marker_result {
                     let _ = fs::remove_file(&item.target_path);
                     return Err(TaskAbort::Failed(format!(
@@ -1088,7 +1145,10 @@ fn claim_final_target_on_disk(
                 // Only reuse a 0-byte target when our own marker proves it is a crash
                 // placeholder; a foreign empty file must be deduplicated instead.
                 if candidate == item.target_path
-                    && DownloadEngine::claim_marker_for(&candidate).is_file()
+                    && DownloadEngine::claim_marker_matches(
+                        &DownloadEngine::claim_marker_for(&candidate),
+                        &item,
+                    )
                     && fs::metadata(&candidate).is_ok_and(|m| m.is_file() && m.len() == 0)
                 {
                     return Ok(item);
@@ -1165,6 +1225,7 @@ mod tests {
             expected_sha256: Some("abcd".to_string()),
             sha256_verified: None,
             sha256_error: None,
+            extract_error: None,
         }
     }
 
@@ -1186,6 +1247,12 @@ mod tests {
         assert!(apply_expected_hash(&mut item, "ABCD", Ok("abcd".to_string())).is_none());
         assert_eq!(item.sha256_verified, Some(true));
         assert_eq!(item.sha256_error, None);
+    }
+
+    #[test]
+    fn skipped_entries_message_names_the_count() {
+        assert_eq!(skipped_entries_message(1), "1 archive entry skipped");
+        assert_eq!(skipped_entries_message(3), "3 archive entries skipped");
     }
 
     #[test]
@@ -1325,32 +1392,33 @@ mod tests {
         let old = STALE_DOWNLOAD_ARTIFACT_AGE + Duration::from_secs(60);
         let stale_claim = dir.join("a.bin.leanget.claim");
         let fresh_claim = dir.join("b.bin.leanget.claim");
+        let foreign_claim = dir.join("g.bin.leanget.claim");
         let stale_tmp = dir.join("c.bin.tmp.123.7");
-        let fresh_tmp = dir.join("d.bin.tmp.123.7");
-        let foreign_tmp = dir.join("e.bin.tmp.pid.7");
         let ordinary = dir.join("f.bin");
-        for path in [
-            &stale_claim,
-            &fresh_claim,
-            &stale_tmp,
-            &fresh_tmp,
-            &foreign_tmp,
-            &ordinary,
-        ] {
-            fs::write(path, b"").expect("seed");
+        fs::write(&stale_claim, format!("{CLAIM_MARKER_MAGIC}\nid=1\nname=a.bin\n"))
+            .expect("seed claim");
+        fs::write(&fresh_claim, format!("{CLAIM_MARKER_MAGIC}\nid=2\nname=b.bin\n"))
+            .expect("seed fresh claim");
+        for path in [&foreign_claim, &stale_tmp, &ordinary] {
+            fs::write(path, b"user data").expect("seed");
         }
         set_age(&stale_claim, old);
+        set_age(&foreign_claim, old);
         set_age(&stale_tmp, old);
-        set_age(&foreign_tmp, old);
         set_age(&ordinary, old);
 
         sweep_stale_download_artifacts(&dir);
 
-        assert!(!stale_claim.exists(), "stale claim marker must be swept");
-        assert!(!stale_tmp.exists(), "stale Remote-ZIP temp must be swept");
+        assert!(!stale_claim.exists(), "stale magic claim marker must be swept");
+        assert!(
+            foreign_claim.exists(),
+            "a claim-named user file without our magic is never swept"
+        );
+        assert!(
+            stale_tmp.exists(),
+            "tmp-pattern files carry no owner marker and are not swept by name"
+        );
         assert!(fresh_claim.exists(), "a recent claim marker may belong to a live finalize");
-        assert!(fresh_tmp.exists(), "a recent temp may belong to a live extraction");
-        assert!(foreign_tmp.exists(), "only <name>.tmp.<pid>.<seq> is ours");
         assert!(ordinary.exists(), "ordinary user files are never swept");
         let _ = fs::remove_dir_all(&dir);
     }

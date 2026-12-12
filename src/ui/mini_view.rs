@@ -1431,6 +1431,7 @@ mod tests {
             expected_sha256: None,
             sha256_verified: None,
             sha256_error: None,
+            extract_error: None,
         }
     }
 

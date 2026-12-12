@@ -134,6 +134,61 @@ impl Drop for DownloadInFlight {
     }
 }
 
+fn parse_version_tuple(raw: &str) -> Option<(u64, u64, u64)> {
+    let core = raw.trim().trim_start_matches('v').split(['-', '+']).next()?;
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next().unwrap_or("0").parse().ok()?;
+    let patch = parts.next().unwrap_or("0").parse().ok()?;
+    Some((major, minor, patch))
+}
+
+fn feed_highest_version(feed: &VelopackAssetFeed) -> Option<(u64, u64, u64)> {
+    feed.Assets
+        .iter()
+        .filter_map(|asset| parse_version_tuple(&asset.Version))
+        .max()
+}
+
+/// Pure replay rule: a feed whose newest asset is older than the newest
+/// feed version already seen is refused.
+fn check_feed_monotonic(
+    highest: Option<(u64, u64, u64)>,
+    stored: Option<(u64, u64, u64)>,
+) -> Result<(), String> {
+    if let (Some(highest), Some(stored)) = (highest, stored)
+        && highest < stored
+    {
+        return Err(format!(
+            "update feed replay refused: feed offers {}.{}.{} but {}.{}.{} was already seen",
+            highest.0, highest.1, highest.2, stored.0, stored.1, stored.2
+        ));
+    }
+    Ok(())
+}
+
+const FEED_HIGHEST_VERSION_FILE: &str = "feed_highest_version.txt";
+
+fn enforce_feed_monotonic(feed: &VelopackAssetFeed) -> Result<(), String> {
+    let highest = feed_highest_version(feed);
+    let path = crate::config::app_data_dir().join(FEED_HIGHEST_VERSION_FILE);
+    let stored = crate::io::atomic_fs::read_capped(&path, 128)
+        .and_then(|raw| String::from_utf8(raw).ok())
+        .and_then(|text| parse_version_tuple(text.trim()));
+    check_feed_monotonic(highest, stored)?;
+    if let Some(highest) = highest
+        && stored.is_none_or(|stored| highest > stored)
+    {
+        let text = format!("{}.{}.{}", highest.0, highest.1, highest.2);
+        if let Err(err) = crate::io::atomic_fs::write_atomic(&path, text.as_bytes()) {
+            crate::io::diag::note(&format!(
+                "could not persist highest update-feed version: {err}"
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Release feed and package source backed by the engine's HTTP client.
 struct ReqwestSource {
     client: Client,
@@ -224,7 +279,11 @@ impl UpdateSource for ReqwestSource {
             String::from_utf8(bytes)
                 .map_err(|err| velopack::Error::Other(format!("update feed is not UTF-8: {err}")))
         })?;
-        Ok(serde_json::from_str(&body)?)
+        let feed: VelopackAssetFeed = serde_json::from_str(&body)?;
+        // Replay guard: a validly signed but old feed must not offer an
+        // older vulnerable version once a newer feed was seen.
+        enforce_feed_monotonic(&feed).map_err(velopack::Error::Other)?;
+        Ok(feed)
     }
 
     fn download_release_entry(
@@ -548,14 +607,32 @@ pub enum InstalledCheck {
     Available { version: String, update: Box<PackageUpdate> },
 }
 
+/// True only when LeanGet's own digest record describes exactly this
+/// pending package. A missing/corrupt/mismatched record is not a match.
+fn pending_has_matching_record(pending: &VelopackAsset) -> bool {
+    matches!(
+        read_staged_package_strict(),
+        Ok(Some(record))
+            if record.version == pending.Version
+                && record.file_name == pending.FileName
+                && !record.sha256.trim().is_empty()
+    )
+}
+
 /// Checks the feed. A package that was downloaded earlier (and not applied yet) wins, so the user
 /// is not asked to download it again.
 pub fn check(manager: &UpdateManager) -> Result<InstalledCheck, String> {
-    if let Some(pending) = manager.get_update_pending_restart() {
+    if let Some(pending) = manager.get_update_pending_restart()
+        && pending_has_matching_record(&pending)
+    {
         return Ok(InstalledCheck::Ready {
             version: pending.Version,
         });
     }
+    // A pending package without a matching signed-feed digest record is
+    // never "Ready": it may be a legacy/planted .nupkg LeanGet never
+    // downloaded. Fall through to the signed feed so it is re-downloaded
+    // (and recorded) instead of applied unverified.
     let current = manager.get_current_version_as_string();
     match manager.check_for_updates() {
         Ok(UpdateCheck::UpdateAvailable(update)) => Ok(InstalledCheck::Available {
@@ -576,6 +653,12 @@ pub fn download(
     progress: Sender<i16>,
 ) -> Result<(), String> {
     let _in_flight = DownloadInFlight::enter()?;
+    if staged_package_for(update).is_none() {
+        return Err(
+            "Update feed carries no valid SHA-256 for the package; refusing to download an update that could not be verified before applying."
+                .to_string(),
+        );
+    }
     manager
         .download_updates(update, Some(progress))
         .map_err(|err| format!("Update download failed: {err}"))?;
@@ -656,7 +739,7 @@ fn staged_package_path() -> PathBuf {
 fn staged_package_for(update: &PackageUpdate) -> Option<StagedPackage> {
     let asset = &update.TargetFullRelease;
     let sha256 = asset.SHA256.trim();
-    if sha256.is_empty() {
+    if sha256.len() != 64 || !sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
     Some(StagedPackage {
@@ -671,13 +754,13 @@ fn staged_package_for(update: &PackageUpdate) -> Option<StagedPackage> {
 /// write is fatal to the download: without the record the apply step would have
 /// to accept the staged package on Velopack's download-time check alone, and a
 /// package swapped in between would then go unverified. A feed that carries no
-/// digest at all stays the legacy digestless case (logged, accepted).
+/// valid digest is refused the same way (the caller quarantines the package).
 fn record_staged_package(update: &PackageUpdate) -> Result<(), String> {
     let Some(staged) = staged_package_for(update) else {
-        crate::io::diag::note(
-            "velopack: update feed carries no SHA-256 for the package; the pre-apply re-check is skipped",
+        return Err(
+            "update feed carries no valid SHA-256 for the package; refusing to stage it"
+                .to_string(),
         );
-        return Ok(());
     };
     let bytes = toml::to_string(&staged)
         .map_err(|err| format!("could not serialise the staged-package digest: {err}"))?;
@@ -703,10 +786,11 @@ fn read_staged_package_strict() -> Result<Option<StagedPackage>, String> {
         .map_err(|err| format!("staged-package digest record is corrupt: {err}"))
 }
 
-/// Picks the digest the staged package must match: the signed-feed digest recorded at download
-/// time, or a non-empty digest on the pending asset (test/legacy seam). `None` means no
-/// authenticated digest is available and must not fail the apply on its own: a required digest
-/// made every installed update abort because the pending asset's `SHA256` is always empty (P1-1).
+/// Picks the digest the staged package must match: only the signed-feed
+/// digest LeanGet recorded at download time. A digest carried on the pending
+/// asset itself comes from the local package manifest, not the signed feed,
+/// so it is never an authenticated source. `None` means no authenticated
+/// digest is available and the apply must be refused.
 fn expected_staged_digest(
     pending: &VelopackAsset,
     record: Option<&StagedPackage>,
@@ -718,22 +802,12 @@ fn expected_staged_digest(
     {
         return Some(record.clone());
     }
-    let sha256 = pending.SHA256.trim();
-    if sha256.is_empty() {
-        return None;
-    }
-    Some(StagedPackage {
-        version: pending.Version.clone(),
-        file_name: pending.FileName.clone(),
-        sha256: sha256.to_ascii_lowercase(),
-        size: pending.Size,
-    })
+    None
 }
 
-/// Digest rule for the package that is about to be applied. An unreadable package is an error;
-/// with an authenticated digest, a size or SHA-256 mismatch is an error; without one the package
-/// is accepted and the trust decision stays with Velopack's download-time verification
-/// (`verify_package_checksum` in velopack 1.2.161).
+/// Digest rule for the package that is about to be applied. An unreadable
+/// package, a missing authenticated digest, and a size or SHA-256 mismatch
+/// are all errors: no record, no apply.
 fn verify_staged_package(
     path: &Path,
     file_name: &str,
@@ -745,7 +819,9 @@ fn verify_staged_package(
         )
     })?;
     let Some(expected) = expected else {
-        return Ok(());
+        return Err(format!(
+            "no signed-feed digest recorded for downloaded update package {file_name}; refusing to apply unverified"
+        ));
     };
     let size = std::fs::metadata(path).map(|meta| meta.len()).map_err(|err| {
         format!(
@@ -772,9 +848,10 @@ fn verify_staged_package(
 /// (`verify_package_checksum`), but `get_update_pending_restart` rebuilds the asset with an empty
 /// `SHA256`, so that value cannot be the pre-apply source (P1-1). This second check closes the
 /// window in which the staged package in `%LOCALAPPDATA%\LeanGet.App\packages\` could be swapped
-/// between download and restart/exit-apply. A package staged by an older LeanGet build has no
-/// `pending_update.toml`; it relies on Velopack's download-time verification instead of a guard
-/// that could only fail. The feed itself is authenticated by the pinned Ed25519 signature
+/// between download and restart/exit-apply. A package without a matching
+/// `pending_update.toml` (legacy or planted) is discarded and must be
+/// re-downloaded through the signed feed; it is never applied on readability
+/// alone. The feed itself is authenticated by the pinned Ed25519 signature
 /// (LG-002, verified in 'get_release_feed').
 fn verify_pending_package(pending: &VelopackAsset) -> Result<(), String> {
     // Re-validate before joining: a crafted staged manifest must never aim
@@ -819,6 +896,16 @@ fn verify_pending_package(pending: &VelopackAsset) -> Result<(), String> {
                 .to_string(),
         );
     }
+    if record.is_none() {
+        // No digest record at all: discard the unverifiable package so the
+        // next check re-downloads it through the signed feed instead of
+        // short-circuiting to Ready / auto-applying on quit.
+        let _ = std::fs::remove_file(&path);
+        return Err(
+            "no signed-feed digest recorded for the pending update; refusing to apply unverified"
+                .to_string(),
+        );
+    }
     let result = verify_staged_package_with_record(pending, &path, record.as_ref());
     if let Err(err) = &result
         && (err.contains("failed its integrity check") || err.contains("signed feed announced"))
@@ -842,12 +929,6 @@ fn verify_staged_package_with_record(
     record: Option<&StagedPackage>,
 ) -> Result<(), String> {
     let expected = expected_staged_digest(pending, record);
-    if expected.is_none() {
-        crate::io::diag::note(&format!(
-            "velopack: no signed-feed digest recorded for {}; relying on Velopack's download-time verification",
-            pending.FileName
-        ));
-    }
     verify_staged_package(path, &pending.FileName, expected.as_ref())
 }
 
@@ -1102,6 +1183,18 @@ mod tests {
     }
 
     #[test]
+    fn feed_replay_below_the_highest_seen_version_is_refused() {
+        assert_eq!(parse_version_tuple("v0.1.8"), Some((0, 1, 8)));
+        assert_eq!(parse_version_tuple("1.2"), Some((1, 2, 0)));
+        assert_eq!(parse_version_tuple("junk"), None);
+        assert!(check_feed_monotonic(Some((0, 1, 7)), Some((0, 1, 8))).is_err());
+        assert!(check_feed_monotonic(Some((0, 1, 8)), Some((0, 1, 8))).is_ok());
+        assert!(check_feed_monotonic(Some((0, 2, 0)), Some((0, 1, 8))).is_ok());
+        assert!(check_feed_monotonic(Some((0, 1, 7)), None).is_ok());
+        assert!(check_feed_monotonic(None, Some((0, 1, 8))).is_ok());
+    }
+
+    #[test]
     fn development_builds_are_not_installed() {
         // Test binaries never live in a Velopack install folder.
         assert!(UpdateManager::new(NoneSource {}, None, None).is_err());
@@ -1152,14 +1245,13 @@ mod tests {
     }
 
     #[test]
-    fn staged_digest_falls_back_to_a_non_empty_asset_digest() {
+    fn staged_digest_never_trusts_the_pending_assets_own_digest() {
+        // The pending asset is rebuilt from the local package; its SHA256
+        // field is not signed-feed data and must not authorise an apply.
         let mut pending = asset("0.1.8", "LeanGet.App-0.1.8-full.nupkg");
-        pending.SHA256 = "AABB".to_string();
+        pending.SHA256 = "a".repeat(64);
         pending.Size = 42;
-        assert_eq!(
-            expected_staged_digest(&pending, None),
-            Some(staged("0.1.8", "LeanGet.App-0.1.8-full.nupkg", "aabb", 42))
-        );
+        assert_eq!(expected_staged_digest(&pending, None), None);
     }
 
     #[test]
@@ -1181,11 +1273,13 @@ mod tests {
     }
 
     #[test]
-    fn package_without_a_recorded_digest_is_accepted() {
+    fn package_without_a_recorded_digest_is_refused() {
         let dir = temp_dir("no_digest");
         let path = dir.join("pkg.nupkg");
         std::fs::write(&path, b"package bytes").expect("write package");
-        assert!(verify_staged_package(&path, "pkg.nupkg", None).is_ok());
+        let err = verify_staged_package(&path, "pkg.nupkg", None)
+            .expect_err("no record, no apply");
+        assert!(err.contains("refusing to apply unverified"), "{err}");
     }
 
     #[test]
@@ -1226,20 +1320,19 @@ mod tests {
         );
     }
 
-    /// AIO P3-10: the apply-path harness around the exact rule production uses. A pending asset
-    /// rebuilt by Velopack carries an empty `SHA256`; with no LeanGet record the package is
-    /// accepted (Velopack verified it at download time), and only an unreadable package fails.
+    /// AIO P3-10: the apply-path harness around the exact rule production
+    /// uses. A pending asset rebuilt by Velopack carries an empty `SHA256`;
+    /// with no LeanGet record the package is refused, never auto-applied.
     #[test]
-    fn apply_path_accepts_a_digestless_pending_asset_without_a_record() {
+    fn apply_path_refuses_a_digestless_pending_asset_without_a_record() {
         let dir = temp_dir("harness_empty");
         let path = dir.join("LeanGet.App-0.1.8-full.nupkg");
         std::fs::write(&path, b"package bytes").expect("write package");
         let pending = asset("0.1.8", "LeanGet.App-0.1.8-full.nupkg");
 
-        assert_eq!(
-            verify_staged_package_with_record(&pending, &path, None),
-            Ok(())
-        );
+        let err = verify_staged_package_with_record(&pending, &path, None)
+            .expect_err("a planted/legacy package must not be applied");
+        assert!(err.contains("refusing to apply unverified"), "{err}");
     }
 
     #[test]
@@ -1285,24 +1378,18 @@ mod tests {
     }
 
     #[test]
-    fn apply_path_ignores_a_record_for_another_version_or_an_empty_digest() {
+    fn apply_path_refuses_a_record_for_another_version_or_an_empty_digest() {
         let dir = temp_dir("harness_stale_record");
         let path = dir.join("pkg.nupkg");
         std::fs::write(&path, b"package bytes").expect("write package");
         let size = std::fs::metadata(&path).expect("metadata").len();
         let pending = asset("0.1.8", "pkg.nupkg");
 
-        // A stale record (another version) and an empty digest both fall back to Velopack's
-        // authenticated download-time verification instead of failing every apply (P1-1).
+        // A stale record (another version) and an empty digest are both
+        // "no authenticated digest for this package": refuse the apply.
         let stale = staged("0.1.7", "pkg.nupkg", &"0".repeat(64), size);
-        assert_eq!(
-            verify_staged_package_with_record(&pending, &path, Some(&stale)),
-            Ok(())
-        );
+        assert!(verify_staged_package_with_record(&pending, &path, Some(&stale)).is_err());
         let empty = staged("0.1.8", "pkg.nupkg", "", size);
-        assert_eq!(
-            verify_staged_package_with_record(&pending, &path, Some(&empty)),
-            Ok(())
-        );
+        assert!(verify_staged_package_with_record(&pending, &path, Some(&empty)).is_err());
     }
 }

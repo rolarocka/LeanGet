@@ -240,7 +240,9 @@ fn normalize_host_path(path: &Path) -> String {
 /// True when the manifest exists and its `"path"` points at the executable this build expects.
 /// A manifest left over from a moved/old install must not count as registered.
 fn manifest_targets_host(manifest_path: &Path, host_exe_path: &Path) -> bool {
-    let Ok(bytes) = std::fs::read(manifest_path) else {
+    // Bounded read: the manifest is a few hundred bytes; a huge file at this
+    // path is tampered/corrupt and must not be loaded whole.
+    let Some(bytes) = crate::io::atomic_fs::read_capped(manifest_path, 64 * 1024) else {
         return false;
     };
     let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {

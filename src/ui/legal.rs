@@ -17,14 +17,35 @@ pub const LICENSE_TEXT: &str = include_str!("../../LICENSE");
 pub const THIRD_PARTY_TEXT: &str = include_str!("../../THIRD_PARTY_LICENSES.txt");
 pub const PRIVACY_TEXT: &str = include_str!("../../PRIVACY.md");
 
-/// Where embedded notices are unpacked before being opened in the default text viewer.
-fn notices_dir() -> PathBuf {
-    std::env::temp_dir().join("LeanGet-notices")
+static NOTICES_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Creates a fresh, exclusively-owned notices folder under temp. A fixed
+/// predictable folder could be pre-planted as a junction and redirect the
+/// write (and the subsequent shell open); an existing candidate is retried
+/// under a new name instead of being reused.
+fn create_notices_dir() -> Result<PathBuf, String> {
+    for _ in 0..100 {
+        let seq = NOTICES_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let candidate = std::env::temp_dir().join(format!(
+            "LeanGet-notices.{}.{seq}.{nanos}",
+            std::process::id()
+        ));
+        match std::fs::create_dir(&candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err.to_string()),
+        }
+    }
+    Err("could not create a unique notices folder".to_string())
 }
 
-/// Writes `text` to `<temp>\LeanGet-notices\<file_name>` and opens it with the shell.
+/// Writes `text` into a fresh temp notices folder and opens it with the shell.
 pub fn open_embedded_text(file_name: &str, text: &str) -> Result<(), String> {
-    let path = notices_dir().join(file_name);
+    let path = create_notices_dir()?.join(file_name);
     write_atomic(&path, text.as_bytes()).map_err(|err| format!("could not write {file_name}: {err}"))?;
     shell::open_file(path);
     Ok(())
@@ -36,7 +57,13 @@ pub fn open_embedded_text_async(file_name: &'static str, text: &'static str) {
     let _ = std::thread::Builder::new()
         .name("leanget-legal-open".to_string())
         .spawn(move || {
-            let path = notices_dir().join(file_name);
+            let path = match create_notices_dir() {
+                Ok(dir) => dir.join(file_name),
+                Err(err) => {
+                    report_legal_error(&format!("could not write {file_name}: {err}"));
+                    return;
+                }
+            };
             if let Err(err) = write_atomic(&path, text.as_bytes()) {
                 report_legal_error(&format!("could not write {file_name}: {err}"));
                 return;
@@ -57,6 +84,16 @@ fn report_legal_error(message: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn notices_dirs_are_fresh_and_exclusive() {
+        let first = create_notices_dir().expect("first dir");
+        let second = create_notices_dir().expect("second dir");
+        assert_ne!(first, second);
+        assert!(first.is_dir() && second.is_dir());
+        let _ = std::fs::remove_dir_all(&first);
+        let _ = std::fs::remove_dir_all(&second);
+    }
 
     #[test]
     fn embedded_texts_are_the_real_documents() {

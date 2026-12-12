@@ -45,6 +45,7 @@ const LOCAL_HEADER_LEN: usize = 30;
 const METHOD_STORED: u16 = 0;
 const METHOD_DEFLATE: u16 = 8;
 const FLAG_ENCRYPTED: u16 = 0x0001;
+const FLAG_UTF8_NAME: u16 = 0x0800;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RemoteZipEntry {
@@ -230,6 +231,43 @@ pub fn parse_central_dir_bounds(
     Ok((u64::from(cd_offset_32), cd_size))
 }
 
+/// CP437 high-half mapping (0x80..=0xFF), the ZIP legacy name encoding.
+const CP437_HIGH: [char; 128] = [
+    'Ç', 'ü', 'é', 'â', 'ä', 'à', 'å', 'ç', 'ê', 'ë', 'è', 'ï', 'î', 'ì', 'Ä', 'Å',
+    'É', 'æ', 'Æ', 'ô', 'ö', 'ò', 'û', 'ù', 'ÿ', 'Ö', 'Ü', '¢', '£', '¥', '₧', 'ƒ',
+    'á', 'í', 'ó', 'ú', 'ñ', 'Ñ', 'ª', 'º', '¿', '⌐', '¬', '½', '¼', '¡', '«', '»',
+    '░', '▒', '▓', '│', '┤', '╡', '╢', '╖', '╕', '╣', '║', '╗', '╝', '╜', '╛', '┐',
+    '└', '┴', '┬', '├', '─', '┼', '╞', '╟', '╚', '╔', '╩', '╦', '╠', '═', '╬', '╧',
+    '╨', '╤', '╥', '╙', '╘', '╒', '╓', '╫', '╪', '┘', '┌', '█', '▄', '▌', '▐', '▀',
+    'α', 'ß', 'Γ', 'π', 'Σ', 'σ', 'µ', 'τ', 'Φ', 'Θ', 'Ω', 'δ', '∞', 'φ', 'ε', '∩',
+    '≡', '±', '≥', '≤', '⌠', '⌡', '÷', '≈', '°', '∙', '·', '√', 'ⁿ', '²', '■', '\u{00a0}',
+];
+
+/// Decodes a ZIP entry name: UTF-8 when flag bit 11 says so. Without the
+/// flag the spec encoding is CP437; a name that is nevertheless valid
+/// non-ASCII UTF-8 (many writers omit the flag) is kept as UTF-8 instead of
+/// being mangled through CP437.
+fn decode_zip_name(bytes: &[u8], flags: u16) -> String {
+    if flags & FLAG_UTF8_NAME != 0 {
+        return String::from_utf8_lossy(bytes).into_owned();
+    }
+    if bytes.iter().any(|b| *b >= 0x80)
+        && let Ok(text) = std::str::from_utf8(bytes)
+    {
+        return text.to_string();
+    }
+    bytes
+        .iter()
+        .map(|b| {
+            if *b < 0x80 {
+                char::from(*b)
+            } else {
+                CP437_HIGH[usize::from(b - 0x80)]
+            }
+        })
+        .collect()
+}
+
 /// Parses ZIP entries directly from the Central Directory bytes without touching file payloads.
 pub fn parse_entries_from_central_dir(
     cd_bytes: &[u8],
@@ -281,7 +319,7 @@ fn parse_entries_from_central_dir_with_limit(
             return Err(RemoteZipError::MalformedCentralDirectory);
         }
 
-        let name = String::from_utf8_lossy(&cd_bytes[name_start..extra_start]).into_owned();
+        let name = decode_zip_name(&cd_bytes[name_start..extra_start], flags);
         let (uncompressed_size, compressed_size, local_header_offset) = resolve_zip64_fields(
             uncompressed_32,
             compressed_32,
@@ -716,6 +754,30 @@ pub fn local_payload_offset(
     Ok(LOCAL_HEADER_LEN as u64 + name_len + extra_len)
 }
 
+/// Cross-checks a Local File Header against its Central Directory entry:
+/// name, compression method and general-purpose flags must agree, or the
+/// archive is inconsistent and the payload must not be interpreted under
+/// the CD entry's identity (CRC alone does not bind the name/method).
+fn validate_local_header(
+    entry: &RemoteZipEntry,
+    local_header: &[u8],
+    local_name: &[u8],
+) -> Result<(), RemoteZipError> {
+    let malformed = || RemoteZipError::MalformedLocalHeader(entry.name.clone());
+    if local_header.len() < LOCAL_HEADER_LEN || &local_header[0..4] != LOCAL_HEADER_SIG {
+        return Err(malformed());
+    }
+    let local_flags = read_u16_le(local_header, 6).ok_or_else(malformed)?;
+    let local_method = read_u16_le(local_header, 8).ok_or_else(malformed)?;
+    if local_flags != entry.flags || local_method != entry.method {
+        return Err(malformed());
+    }
+    if decode_zip_name(local_name, local_flags) != entry.name {
+        return Err(malformed());
+    }
+    Ok(())
+}
+
 /// Decompresses one entry's payload (`stored` or `deflate`) with the advertised size as the cap.
 /// Test-only: production extraction streams entries instead of buffering them
 /// whole; this buffered form exists for the unit tests below.
@@ -850,6 +912,31 @@ async fn open_entry_payload(
         return Err(RemoteZipError::MalformedLocalHeader(entry.name.clone()));
     }
     let payload_offset = local_payload_offset(&header, &entry.name)?;
+    let local_name_len = u64::from(read_u16_le(&header, 26).ok_or_else(|| {
+        RemoteZipError::MalformedLocalHeader(entry.name.clone())
+    })?);
+    let local_name = if local_name_len == 0 {
+        Vec::new()
+    } else {
+        let name_start = entry
+            .local_header_offset
+            .checked_add(LOCAL_HEADER_LEN as u64)
+            .ok_or_else(|| RemoteZipError::MalformedLocalHeader(entry.name.clone()))?;
+        let name_end = name_start
+            .checked_add(local_name_len - 1)
+            .ok_or_else(|| RemoteZipError::MalformedLocalHeader(entry.name.clone()))?;
+        fetch_range(
+            client,
+            url,
+            extra_headers,
+            name_start,
+            name_end,
+            validator,
+            cancel,
+        )
+        .await?
+    };
+    validate_local_header(entry, &header, &local_name)?;
     let start = entry
         .local_header_offset
         .checked_add(payload_offset)
@@ -1425,6 +1512,47 @@ mod tests {
         assert_eq!(entries[2].uncompressed_size, 4096);
         assert_eq!(entries[2].method, 0);
         assert!(entries[2].is_selectable());
+    }
+
+    #[test]
+    fn legacy_names_decode_as_cp437_and_utf8_flag_wins() {
+        // 0x84 is 'ä' in CP437; without the UTF-8 flag the name is legacy.
+        assert_eq!(decode_zip_name(b"M\x84dchen.txt", 0), "Mädchen.txt");
+        assert_eq!(
+            decode_zip_name("Mädchen.txt".as_bytes(), FLAG_UTF8_NAME),
+            "Mädchen.txt"
+        );
+        // Valid UTF-8 without the flag (writers that omit it) stays UTF-8.
+        assert_eq!(decode_zip_name("Mädchen.txt".as_bytes(), 0), "Mädchen.txt");
+        assert_eq!(decode_zip_name(b"plain.txt", 0), "plain.txt");
+    }
+
+    #[test]
+    fn local_header_must_match_the_central_directory_entry() {
+        let archive = build_sample_zip();
+        let entries = sample_entries(&archive);
+        let entry = &entries[1];
+        let header = slice(
+            &archive,
+            entry.local_header_offset,
+            entry.local_header_offset + LOCAL_HEADER_LEN as u64 - 1,
+        );
+        let name_start = entry.local_header_offset + LOCAL_HEADER_LEN as u64;
+        let local_name = slice(
+            &archive,
+            name_start,
+            name_start + entry.name.len() as u64 - 1,
+        );
+        assert!(validate_local_header(entry, &header, &local_name).is_ok());
+
+        // Wrong name, wrong method and wrong flags are each refused.
+        assert!(validate_local_header(entry, &header, b"docs/other.txt").is_err());
+        let mut bad_method = header.clone();
+        bad_method[8] ^= 0xFF;
+        assert!(validate_local_header(entry, &bad_method, &local_name).is_err());
+        let mut bad_flags = header;
+        bad_flags[6] ^= 0x01;
+        assert!(validate_local_header(entry, &bad_flags, &local_name).is_err());
     }
 
     #[test]

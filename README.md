@@ -129,7 +129,7 @@ flowchart LR
     EXT["Chromium Extension (MV3)\nextension/"] -->|"Native Messaging\n(4-byte LE JSON)"| HOST["leanget-host.exe\nsrc/bin/leanget_host.rs"]
     HOST -->|"Named Pipe\nper-user, current-user DACL"| IPC["IpcServer\nsrc/io/ipc.rs"]
     IPC --> ENG["DownloadEngine (Tokio)\nsrc/core/engine.rs"]
-    ENG -->|"20 Hz watch::Receiver"| UI["GPUI Full / Mini / Tray (~0 VRAM)\nsrc/ui/"]
+    ENG -->|"20 Hz watch::Receiver"| UI["GPUI Full / Mini / Tray (no GPUI window/DX device retained)\nsrc/ui/"]
     ENG -->|"~1 Hz tooltip + SleepInhibitor"| TRAY["Win32 Tray Thread\nsrc/io/win32_tray.rs"]
 ```
 

@@ -109,6 +109,37 @@ fn expected_hash_for_urls(
     usable_clipboard_hash(clipboard_text, last_copied)
 }
 
+/// How much clipboard text the poller scans for a URL/digest. Anything
+/// larger is not a pasted download link; the rest is never retained.
+const CLIPBOARD_SCAN_CAP: usize = 64 * 1024;
+
+fn clipboard_scan_prefix(text: &str) -> &str {
+    if text.len() <= CLIPBOARD_SCAN_CAP {
+        return text;
+    }
+    let mut end = CLIPBOARD_SCAN_CAP;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+/// Change-detection fingerprint without retaining the text: total length
+/// plus a hash of the bounded head and tail.
+fn clipboard_fingerprint(text: &str) -> (usize, u64) {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    clipboard_scan_prefix(text).hash(&mut hasher);
+    if text.len() > CLIPBOARD_SCAN_CAP {
+        let mut start = text.len() - CLIPBOARD_SCAN_CAP;
+        while !text.is_char_boundary(start) {
+            start += 1;
+        }
+        text[start..].hash(&mut hasher);
+    }
+    (text.len(), hasher.finish())
+}
+
 /// Whether the clipboard chip's URL is already listed, compared on the shared canonical form so a
 /// fragment or default port does not make the same resource look new (AIO P3-7). The raw string
 /// comparison comes first: rows ingested after this change already store the canonical form, so
@@ -366,9 +397,12 @@ pub struct MainView {
     dismissed_clipboard: RecentSet,
     /// Whether this window is the active one; slows the clipboard poll while it is not.
     window_active: bool,
-    /// Last clipboard text seen by the poller; detection reruns only when it changes.
-    last_clipboard_text: Option<String>,
-    /// Direct-download URL (url, file name) detected in `last_clipboard_text`.
+    /// Fingerprint (length + head/tail hash) of the last clipboard text:
+    /// the full text -- possibly large or sensitive -- is never retained.
+    last_clipboard_fingerprint: Option<(usize, u64)>,
+    /// SHA-256 digest extracted from the last clipboard text, if any.
+    last_clipboard_hash: Option<String>,
+    /// Direct-download URL (url, file name) detected in the clipboard.
     clipboard_candidate: Option<(String, String)>,
     /// Digest LeanGet last put on the clipboard via the explicit Copy action.
     last_copied_hash: Option<String>,
@@ -747,7 +781,8 @@ impl MainView {
             speed_display,
             dismissed_clipboard: RecentSet::new(DISMISSED_CLIPBOARD_CAP),
             window_active: true,
-            last_clipboard_text: None,
+            last_clipboard_fingerprint: None,
+            last_clipboard_hash: None,
             clipboard_candidate: None,
             last_copied_hash: None,
             speed_input_error: None,
@@ -856,11 +891,16 @@ impl MainView {
 
     fn poll_clipboard(&mut self, cx: &mut Context<Self>) {
         let text = cx.read_from_clipboard().and_then(|item| item.text());
-        if text == self.last_clipboard_text {
+        let fingerprint = text.as_deref().map(clipboard_fingerprint);
+        if fingerprint == self.last_clipboard_fingerprint {
             return;
         }
-        self.clipboard_candidate = text.as_deref().and_then(detect_direct_download_url);
-        self.last_clipboard_text = text;
+        // Only a bounded head is scanned for a candidate URL / digest, and
+        // only those two results (plus the fingerprint) are retained.
+        let scan = text.as_deref().map(clipboard_scan_prefix);
+        self.clipboard_candidate = scan.and_then(detect_direct_download_url);
+        self.last_clipboard_hash = scan.and_then(extract_sha256_from_text);
+        self.last_clipboard_fingerprint = fingerprint;
         cx.notify();
     }
 
@@ -1040,7 +1080,7 @@ impl MainView {
         self.duplicate_prompt = None;
         let expected_sha = expected_hash_for_urls(
             urls.len(),
-            self.last_clipboard_text.as_deref(),
+            self.last_clipboard_hash.as_deref(),
             self.last_copied_hash.as_deref(),
         );
         let engine = Arc::clone(&self.shared.engine);
@@ -1590,13 +1630,24 @@ impl MainView {
                 theme.warning,
             ),
             DownloadStatus::Finalizing => (finalizing_label(item, unix_now_secs()), theme.accent),
-            DownloadStatus::Completed => (
-                format!(
-                    "Completed · {}",
-                    format_bytes(item.total_bytes.unwrap_or(item.downloaded_bytes))
+            DownloadStatus::Completed => match &item.extract_error {
+                // A partial/failed extraction must not read as plain success;
+                // the full reason is in the status tooltip.
+                Some(error) => (
+                    format!(
+                        "Completed · {} · Extract: {error}",
+                        format_bytes(item.total_bytes.unwrap_or(item.downloaded_bytes))
+                    ),
+                    theme.warning,
                 ),
-                theme.success,
-            ),
+                None => (
+                    format!(
+                        "Completed · {}",
+                        format_bytes(item.total_bytes.unwrap_or(item.downloaded_bytes))
+                    ),
+                    theme.success,
+                ),
+            },
             DownloadStatus::Failed { error } => (format!("Failed · {error}"), theme.danger),
         };
 

@@ -17,7 +17,7 @@ const DEFAULT_SETTINGS = {
   disabledSites: [],
 };
 
-let altBypassUntil = 0;
+let altBypass = null; // { tabId, url, until } from the Alt+Clicked link
 // Last loaded settings; `null` until the first async load completes (cold worker wake).
 let cachedSettings = null;
 
@@ -213,8 +213,10 @@ chrome.downloads.onCreated.addListener(async (item) => {
     targetUrl,
     referrer: item.referrer,
     totalBytes: item.totalBytes,
+    downloadUrl: item.url,
+    tabId: item.tabId,
     now: Date.now(),
-    altBypassUntil,
+    altBypass,
   });
   if (!eligibleBeforePause) {
     return;
@@ -240,8 +242,10 @@ chrome.downloads.onCreated.addListener(async (item) => {
       targetUrl,
       referrer: item.referrer,
       totalBytes: item.totalBytes,
+      downloadUrl: item.url,
+      tabId: item.tabId,
       now: Date.now(),
-      altBypassUntil,
+      altBypass,
     });
     if (!eligible) {
       return;
@@ -312,7 +316,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     if (!LeanGetSender.isOwnExtensionSender(sender, chrome.runtime.id)) {
       return false;
     }
-    altBypassUntil = Date.now() + 3000;
+    const tabId = sender && sender.tab && typeof sender.tab.id === "number" ? sender.tab.id : -1;
+    if (tabId >= 0 && isHttpUrl(message.url)) {
+      altBypass = { tabId, url: message.url, until: Date.now() + 3000 };
+    }
     return false;
   }
   if (!LeanGetSender.isExtensionPage(sender, chrome.runtime.id, chrome.runtime.getURL(""))) {

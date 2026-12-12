@@ -413,7 +413,9 @@ pub fn is_executable_extension(path: &Path) -> bool {
                     | "ps1" | "psm1" | "psd1" | "scr" | "com" | "pif" | "reg" | "hta" | "js" | "vbs"
                     | "vbe" | "jse" | "wsf" | "wsh" | "lnk" | "dll" | "sys" | "ocx" | "drv"
                     | "iso" | "img" | "vhd" | "vhdx" | "chm" | "url" | "docm" | "xlsm" | "pptm"
-                    | "appref-ms" | "diagcab"
+                    | "appref-ms" | "diagcab" | "msixbundle" | "appxbundle" | "application"
+                    | "xbap" | "gadget" | "scf" | "shb" | "sct" | "wsc" | "dotm" | "xltm"
+                    | "potm" | "mde" | "ade" | "xll"
             )
         })
 }
@@ -496,6 +498,10 @@ mod tests {
             // macro-enabled Office formats, extra script formats.
             "iso", "img", "vhd", "vhdx", "chm", "url", "docm", "xlsm", "pptm", "vbe", "psm1",
             "psd1", "appref-ms", "diagcab",
+            // AIO 2026-12-12: bundle/ClickOnce/gadget/scriptlet and macro
+            // template/add-in types that ShellExecute/SmartScreen treat as code.
+            "msixbundle", "appxbundle", "application", "xbap", "gadget", "scf", "shb",
+            "sct", "wsc", "dotm", "xltm", "potm", "mde", "ade", "xll",
         ] {
             assert!(
                 is_executable_extension(Path::new(&format!("file.{ext}"))),

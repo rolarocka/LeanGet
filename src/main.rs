@@ -99,7 +99,9 @@ enum InstanceRole {
     AlreadyRunning,
     /// Another instance owns the pipe, but forwarding failed or was rejected.
     ForwardFailed(String),
-    /// The pipe could not be bound for another reason: run without browser integration.
+    /// The pipe could not be claimed/bound. Fail closed: without the
+    /// single-instance claim this process cannot prove no other primary
+    /// owns the same state, so it must not run the engine/UI at all.
     NoIpc(String),
 }
 
@@ -205,8 +207,9 @@ fn claim_single_instance(cli: &CliArgs) -> InstanceRole {
         }
 
         let Some(pipe_name) = generate_pipe_name() else {
-            // LG-021: no predictable fallback name — run without IPC rather than risk a
-            // same-user squatter receiving forwarded commands.
+            // LG-021: no predictable fallback name — fail closed rather than
+            // risk a same-user squatter receiving forwarded commands or a
+            // second primary sharing the state file.
             return InstanceRole::NoIpc(
                 "could not generate a random IPC pipe name".to_string(),
             );
@@ -333,7 +336,6 @@ fn main() -> ExitCode {
     // Single-instance gate (skipped for smoke runs, which never touch the real pipe).
     let mut ipc_server = None;
     let mut ipc_slot = None;
-    let mut ipc_unavailable = None;
     // Set when no window could be created: the dialog is outside GPUI, and a smoke run must not
     // exit 0 over a missing window (release-local.ps1 and CI check the exit code).
     let mut window_failure = false;
@@ -354,8 +356,14 @@ fn main() -> ExitCode {
                 return ExitCode::from(1);
             }
             InstanceRole::NoIpc(reason) => {
-                diag::note(&format!("single-instance: running without IPC: {reason}"));
-                ipc_unavailable = Some(reason);
+                // Fail closed (smoke runs skip this gate entirely): a
+                // no-IPC instance cannot prove another primary is not
+                // already writing the same state.toml / target paths.
+                return startup_failed(
+                    "could not claim the single-instance IPC pipe; refusing to start a possible second instance",
+                    &reason,
+                    true,
+                );
             }
         }
     }
@@ -387,7 +395,7 @@ fn main() -> ExitCode {
     };
 
     // Only the single-instance owner picks up interrupted post-processing: smoke runs and
-    // instances without IPC share the same state file.
+    // smoke runs share the same state file.
     let mut resume_handle: Option<std::thread::JoinHandle<()>> = None;
     if ipc_server.is_some() {
         // Resume probes the filesystem per pending entry: run it on a side
@@ -569,13 +577,6 @@ fn main() -> ExitCode {
         shared.request_mode(AppMode::Full);
     }
 
-    if let (Some(t), Some(reason)) = (tray.as_ref(), ipc_unavailable.as_deref()) {
-        t.show_balloon(
-            "LeanGet · Browser integration unavailable",
-            &format!("Could not open the IPC pipe: {reason}"),
-        );
-    }
-
     // Background monitor for ~1 Hz tray tooltip updates, completion balloons, and pinned-thread SleepInhibitor.
     {
         let mut rx = engine.subscribe();
@@ -755,7 +756,7 @@ fn main() -> ExitCode {
         });
     }
 
-    // Main-thread UI mode loop: closing GPUI windows drops DirectXDevices -> 0 VRAM in Tray mode.
+    // Main-thread UI mode loop: closing GPUI windows drops DirectXDevices in Tray mode (GPU-memory figure unmeasured).
     loop {
         match shared.current_mode() {
             AppMode::Full => {

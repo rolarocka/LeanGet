@@ -7,7 +7,7 @@ document.addEventListener(
     const link = event.target && event.target.closest ? event.target.closest("a[href], area[href]") : null;
     if (!link) return;
     try {
-      chrome.runtime.sendMessage({ type: "alt_bypass" });
+      chrome.runtime.sendMessage({ type: "alt_bypass", url: link.href });
     } catch {
       // Extension context may be reloading.
     }
