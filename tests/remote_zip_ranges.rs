@@ -444,7 +444,7 @@ async fn unchanged_archive_extracts_with_its_validator_and_mark_of_the_web() {
 
 /// One deflate entry (`literal.bin`, 512 x `0xCD`) whose stream is a literal block, so a flipped
 /// payload byte still inflates and only the CRC can notice it. `zip` refuses to write level 0, so
-/// the stream is written as a stored entry and the Central Directory is relabelled.
+/// the stream is written as a stored entry and both headers are relabelled to deflate.
 fn build_literal_deflate_zip() -> Vec<u8> {
     let plain = [0xCDu8; 512];
     let mut encoder = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::none());
@@ -467,6 +467,9 @@ fn build_literal_deflate_zip() -> Vec<u8> {
         .windows(4)
         .position(|window| window == b"PK\x01\x02")
         .expect("central directory");
+    // Local header (offset 0) method field, then the CD method field: both must say deflate,
+    // or the local/CD cross-check rejects the entry before its payload is read.
+    zip[8..10].copy_from_slice(&8u16.to_le_bytes());
     zip[cd + 10..cd + 12].copy_from_slice(&8u16.to_le_bytes());
     zip[cd + 16..cd + 20].copy_from_slice(&crc.sum().to_le_bytes());
     zip[cd + 24..cd + 28].copy_from_slice(&(plain.len() as u32).to_le_bytes());

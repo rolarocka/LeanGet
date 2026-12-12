@@ -744,13 +744,10 @@ impl DownloadEngine {
                                 }
                                 _ => {}
                             }
-                            if let Some(end) = range_end
-                                && end > end_offset
-                            {
-                                return Err(AttemptFailure::Fatal(SegmentErr::Failed(format!(
-                                    "server returned a Content-Range ending at {end}, past the requested end {end_offset}"
-                                ))));
-                            }
+                            // An end past the requested segment end is tolerated (AR-012,
+                            // pinned by tests): the write loop caps every chunk at the
+                            // segment remaining, so surplus bytes are sliced off instead
+                            // of splicing into neighbouring segments.
                             // If-Range was sent, but a non-conforming server
                             // can still answer 206 for a changed file of the
                             // same size: compare its validator with ours.
