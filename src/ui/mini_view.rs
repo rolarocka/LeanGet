@@ -97,8 +97,8 @@ pub struct MiniView {
 }
 
 /// Tab / Shift+Tab bindings for the Mini-View's own key context (LG-006). The main
-/// window binds the same actions for 'LeanGetMain'; a Mini session is a separate
-/// 'Application', so it needs its own registration.
+/// window binds the same actions for 'LeanGetMain'; the Mini window shares the single
+/// long-lived Application but has its own key context, so it needs its own registration.
 pub fn bind_mini_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("tab", FocusNext, Some("LeanGetMini")),

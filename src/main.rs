@@ -7,8 +7,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use gpui::{
-    App, Application, Bounds, TitlebarOptions, WindowBackgroundAppearance, WindowBounds,
-    WindowKind, WindowOptions, prelude::*, px, size,
+    AnyWindowHandle, App, Application, AsyncApp, Bounds, Context, TitlebarOptions, Window,
+    WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions, div, prelude::*, px,
+    size,
 };
 use tokio::sync::watch;
 
@@ -756,89 +757,45 @@ fn main() -> ExitCode {
         });
     }
 
-    // Main-thread UI mode loop: closing GPUI windows drops DirectXDevices in Tray mode (GPU-memory figure unmeasured).
-    loop {
-        match shared.current_mode() {
-            AppMode::Full => {
-                let smoke_ms = cli.smoke_exit_ms;
-                let failure = open_window_with_fallback(
-                    || prepare_composition_retry(&shared, AppMode::Full),
-                    || run_full_window(&shared, smoke_ms),
-                );
-                if let Some(detail) = failure {
-                    window_failure = true;
-                    // A smoke run must fail without a modal box: nothing would click it.
-                    if smoke_ms.is_none() {
-                        // Deliberately outside the GPUI callback: a modal dialog inside it would
-                        // re-enter GPUI's message loop and abort the process.
-                        diag::show_fatal(&detail);
-                    }
-                    break;
-                }
-                if smoke_ms.is_some() {
-                    break;
-                }
-                // Fallback if GPUI exited without `on_window_should_close` changing mode.
-                if shared.current_mode() == AppMode::Full {
-                    shared.request_mode(AppMode::Tray);
-                }
+    // One long-lived GPUI Application for the whole process (RUNBOOK section 59):
+    // a fresh Application per window session leaked platform state on every
+    // tray<->window cycle (about 32 MB private bytes, 24 threads and 137 handles
+    // per reopen under GPUI 0.2.2, upstream zed#68164), because the platform/app
+    // pair is never dropped. Windows now open and close inside the single run;
+    // a never-shown sentinel popup keeps GPUI alive while no visible window is
+    // open (it posts WM_QUIT when the last HWND disappears), so Tray mode is a
+    // windowless app instead of a dropped one. Cost: the platform/DirectX
+    // devices stay resident in Tray mode (no zero-VRAM tray anymore).
+    let initial_mode = shared.current_mode();
+    let smoke_ms = cli.smoke_exit_ms;
+    let tray_present = tray.is_some();
+    let fatal_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let fatal_for_session = Arc::clone(&fatal_slot);
+    let failure = open_window_with_fallback(
+        || prepare_composition_retry(&shared, initial_mode),
+        || {
+            let outcome = run_app(&shared, smoke_ms, tray_present);
+            if let Some(detail) = outcome.fatal_error {
+                *fatal_for_session
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(detail);
             }
-            AppMode::Mini => {
-                let failure = open_window_with_fallback(
-                    || prepare_composition_retry(&shared, AppMode::Mini),
-                    || run_mini_window(&shared),
-                );
-                if let Some(detail) = failure {
-                    window_failure = true;
-                    // Deliberately outside the GPUI callback (see the Full branch).
-                    diag::show_fatal(&detail);
-                    break;
-                }
-                if shared.current_mode() == AppMode::Mini {
-                    shared.request_mode(AppMode::Tray);
-                }
-            }
-            AppMode::Tray => {
-                if tray.is_none() {
-                    // Closing to tray without a tray controller would leave a headless,
-                    // unquittable process; exit instead.
-                    diag::note("tray mode without a tray icon, exiting");
-                    break;
-                }
-                diag::note("tray mode: waiting for a mode change");
-                let mut mode_rx = shared.subscribe_mode();
-                let smoke_ms = cli.smoke_exit_ms;
-                let next = runtime.block_on(async move {
-                    if let Some(ms) = smoke_ms {
-                        // Smoke run: quit after the requested dwell instead of waiting
-                        // forever for a mode change nobody will send (LG-009).
-                        let deadline = tokio::time::sleep(Duration::from_millis(ms));
-                        tokio::pin!(deadline);
-                        loop {
-                            tokio::select! {
-                                biased;
-                                _ = &mut deadline => break AppMode::Quit,
-                                _ = mode_rx.changed() => {
-                                    if *mode_rx.borrow() != AppMode::Tray {
-                                        break *mode_rx.borrow();
-                                    }
-                                }
-                            }
-                        }
-                    } else {
-                        let _ = mode_rx.wait_for(|&m| m != AppMode::Tray).await;
-                        *mode_rx.borrow()
-                    }
-                });
-                if next == AppMode::Quit {
-                    diag::note("tray mode: quit requested");
-                    break;
-                }
-            }
-            AppMode::Quit => {
-                diag::note("quit requested");
-                break;
-            }
+            outcome.startup_error
+        },
+    );
+    let failure = failure.or_else(|| {
+        fatal_slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+    });
+    if let Some(detail) = failure {
+        window_failure = true;
+        // A smoke run must fail without a modal box: nothing would click it.
+        // Deliberately outside the GPUI run: a modal dialog inside it would
+        // re-enter GPUI's message loop and abort the process.
+        if smoke_ms.is_none() {
+            diag::show_fatal(&detail);
         }
     }
 
@@ -1017,16 +974,56 @@ fn open_window_with_fallback(
 fn prepare_composition_retry(shared: &SharedAppContext, mode: AppMode) {
     diag::note("window failed, retrying with DirectComposition disabled");
     disable_direct_composition();
-    // The failed attempt asked for Quit; the retry has to run the UI again.
-    shared.request_mode(mode);
+    // A failed session may have left Quit absorbing (legacy paths); undo only
+    // that, never a newer Tray/Mini request that arrived during the attempt.
+    if shared.current_mode() == AppMode::Quit {
+        shared.request_mode(mode);
+    }
 }
 
-/// One main-window GPUI session. `open_window` reports failures (DirectX, DirectComposition,
-/// swap chain) as a `Result`; handing the text back lets the caller tell the user after GPUI has
-/// unwound instead of vanishing silently inside the callback.
-fn run_full_window(shared: &Arc<SharedAppContext>, smoke_ms: Option<u64>) -> Option<String> {
-    let window_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
-    let window_error_slot = Arc::clone(&window_error);
+/// Outcome of the single GPUI run: a startup failure (the sentinel window could
+/// not be created, so the caller may retry the whole start without
+/// DirectComposition) versus a fatal failure after the app was up (reported
+/// after GPUI has unwound, with no second attempt).
+struct AppRunOutcome {
+    startup_error: Option<String>,
+    fatal_error: Option<String>,
+}
+
+/// Never-shown root view of the sentinel popup that keeps GPUI alive while no
+/// visible window is open (Tray mode).
+struct SentinelView;
+
+impl Render for SentinelView {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+    }
+}
+
+/// Whether the mode watcher must (re)open the visible window for `desired`: nothing
+/// is tracked yet, a different mode's window is tracked, or the tracked window
+/// is already gone (its own self-removal watcher beat a coalesced mode flap).
+/// A live tracked window for the same mode is kept as-is.
+fn needs_open(tracked: Option<AppMode>, desired: AppMode, tracked_alive: bool) -> bool {
+    tracked != Some(desired) || !tracked_alive
+}
+
+/// The one GPUI session for the whole process; see the call site for why it is
+/// not split per window anymore. Binds the keymaps once, opens the sentinel,
+/// then watches the AppMode channel: Full/Mini open the matching window, Tray
+/// opens nothing (visible windows remove themselves through their own
+/// watchers), Quit ends the run. Window creation goes through the async app
+/// handle, so no window-scoped context is needed here.
+fn run_app(
+    shared: &Arc<SharedAppContext>,
+    smoke_ms: Option<u64>,
+    tray_present: bool,
+) -> AppRunOutcome {
+    let outcome: Arc<Mutex<AppRunOutcome>> = Arc::new(Mutex::new(AppRunOutcome {
+        startup_error: None,
+        fatal_error: None,
+    }));
+    let outcome_run = Arc::clone(&outcome);
     let shared_ui = Arc::clone(shared);
 
     Application::new()
@@ -1034,17 +1031,160 @@ fn run_full_window(shared: &Arc<SharedAppContext>, smoke_ms: Option<u64>) -> Opt
         .run(move |cx: &mut App| {
             bind_text_input_keys(cx);
             bind_main_keys(cx);
+            bind_mini_keys(cx);
 
-            let saved = shared_ui.config_snapshot().main_window_size;
+            // Sentinel first: GPUI posts WM_QUIT when its last HWND disappears,
+            // so zero visible windows (Tray mode) would end the run. The popup
+            // is never shown; its renderer is also the early warning for the
+            // DirectComposition failures the caller retries without composition.
+            let sentinel_options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+                    None,
+                    size(px(1.0), px(1.0)),
+                    cx,
+                ))),
+                titlebar: None,
+                focus: false,
+                show: false,
+                kind: WindowKind::PopUp,
+                is_movable: false,
+                is_resizable: false,
+                is_minimizable: false,
+                ..Default::default()
+            };
+            if let Err(err) =
+                cx.open_window(sentinel_options, |_, cx| cx.new(|_| SentinelView))
+            {
+                diag::note(&format!("sentinel window failed: {err:#}"));
+                {
+                    let mut slot = outcome_run
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    slot.startup_error =
+                        Some(format!("The window could not be opened.\n\n{err:#}"));
+                }
+                cx.quit();
+                return;
+            }
+
+            let mut mode_rx = shared_ui.subscribe_mode();
+            let shared_watch = Arc::clone(&shared_ui);
+            let outcome_watch = Arc::clone(&outcome_run);
+            cx.spawn(async move |cx| {
+                // The watcher owns the visible window: it removes the tracked
+                // handle itself before opening another one, so a mode flap that
+                // the coalescing watch channel collapses (Full->Tray->Full
+                // between two polls) cannot strand a second window or none at
+                // all (the per-view watchers remain as back-up removers).
+                let mut tracked: Option<(AppMode, AnyWindowHandle)> = None;
+                loop {
+                    let mode = *mode_rx.borrow();
+                    match mode {
+                        AppMode::Quit => {
+                            let _ = cx.update(|app| app.quit());
+                            break;
+                        }
+                        AppMode::Tray => {
+                            if let Some((_, handle)) = tracked.take() {
+                                let _ = handle.update(cx, |_, window, _| {
+                                    window.remove_window()
+                                });
+                            }
+                            if !tray_present {
+                                // Closing to tray without a tray controller would leave a
+                                // headless sentinel-only process; exit instead.
+                                diag::note("tray mode without a tray icon, exiting");
+                                let _ = cx.update(|app| app.quit());
+                                break;
+                            }
+                        }
+                        AppMode::Full | AppMode::Mini => {
+                            let tracked_mode = tracked.map(|(m, _)| m);
+                            let tracked_alive = match tracked {
+                                Some((m, handle)) if m == mode => {
+                                    handle.update(cx, |_, _, _| ()).is_ok()
+                                }
+                                _ => false,
+                            };
+                            if needs_open(tracked_mode, mode, tracked_alive) {
+                                if let Some((_, handle)) = tracked.take() {
+                                    let _ = handle.update(cx, |_, window, _| {
+                                        window.remove_window()
+                                    });
+                                }
+                                match open_visible_window(cx, &shared_watch, mode) {
+                                    Ok(handle) => {
+                                        tracked = Some((mode, handle));
+                                        diag::mark_ui_ready();
+                                        let _ = cx.update(|app| app.activate(true));
+                                    }
+                                    Err(detail) => {
+                                        let mut slot = outcome_watch
+                                            .lock()
+                                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                        slot.fatal_error = Some(detail);
+                                        drop(slot);
+                                        shared_watch.request_mode(AppMode::Quit);
+                                        let _ = cx.update(|app| app.quit());
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if mode_rx.changed().await.is_err() {
+                        break;
+                    }
+                }
+            })
+            .detach();
+
+            if let Some(ms) = smoke_ms {
+                let shared_smoke = Arc::clone(&shared_ui);
+                cx.spawn(async move |cx| {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(ms))
+                        .await;
+                    shared_smoke.request_mode(AppMode::Quit);
+                    let _ = cx.update(|app| app.quit());
+                })
+                .detach();
+            }
+        });
+
+    diag::note(&format!(
+        "gpui loop returned, mode={:?}",
+        shared.current_mode()
+    ));
+    let mut slot = outcome
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    AppRunOutcome {
+        startup_error: slot.startup_error.take(),
+        fatal_error: slot.fatal_error.take(),
+    }
+}
+
+/// Opens the visible window for a mode (Full or Mini) on the running app.
+/// Tray/Quit never reach this helper. Failures come back as dialog text; the
+/// caller records them and quits, so the dialog runs after GPUI has unwound.
+fn open_visible_window(
+    cx: &AsyncApp,
+    shared: &Arc<SharedAppContext>,
+    mode: AppMode,
+) -> Result<AnyWindowHandle, String> {
+    match mode {
+        AppMode::Full => {
+            let saved = shared.config_snapshot().main_window_size;
             let (win_w, win_h) = saved.map_or(
                 (MainWindowSize::DEFAULT_WIDTH, MainWindowSize::DEFAULT_HEIGHT),
                 |s| (s.width, s.height),
             );
-            let bounds = Bounds::centered(
-                None,
-                size(px(win_w as f32), px(win_h as f32)),
-                cx,
-            );
+            let bounds = cx
+                .update(|app| {
+                    Bounds::centered(None, size(px(win_w as f32), px(win_h as f32)), app)
+                })
+                .map_err(|err| format!("window bounds: {err:#}"))?;
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 // Below this width the toolbar and status bar clip their controls.
@@ -1055,8 +1195,7 @@ fn run_full_window(shared: &Arc<SharedAppContext>, smoke_ms: Option<u64>) -> Opt
                 }),
                 ..Default::default()
             };
-
-            let shared_view = Arc::clone(&shared_ui);
+            let shared_view = Arc::clone(shared);
             let opened = cx.open_window(options, |window, cx| {
                 let view = cx.new(|cx| MainView::new(shared_view, window, cx));
                 // A 760x520 window at 200% DPI is taller than a 1080p work area;
@@ -1070,103 +1209,46 @@ fn run_full_window(shared: &Arc<SharedAppContext>, smoke_ms: Option<u64>) -> Opt
                     }
                 }
                 view
-            });
-            if let Err(err) = opened {
+            })
+            .map_err(|err| {
                 diag::note(&format!("open_window failed: {err:#}"));
-                *window_error_slot
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                    Some(format!("The main window could not be opened.\n\n{err:#}"));
-                shared_ui.request_mode(AppMode::Quit);
-                cx.quit();
-                return;
-            }
-            // The window is up: later panics are logged but no longer block the UI.
-            diag::mark_ui_ready();
+                format!("The main window could not be opened.\n\n{err:#}")
+            })?;
             diag::note("full view open");
-
-            cx.activate(true);
-
-            if let Some(ms) = smoke_ms {
-                let shared_smoke = Arc::clone(&shared_ui);
-                cx.spawn(async move |cx| {
-                    cx.background_executor()
-                        .timer(Duration::from_millis(ms))
-                        .await;
-                    shared_smoke.request_mode(AppMode::Quit);
-                    let _ = cx.update(|cx| cx.quit());
-                })
-                .detach();
-            }
-        });
-
-    diag::note(&format!(
-        "gpui loop returned (full), mode={:?}",
-        shared.current_mode()
-    ));
-    window_error
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .take()
-}
-
-/// One Mini-View GPUI session; reports a window failure like [`run_full_window`].
-fn run_mini_window(shared: &Arc<SharedAppContext>) -> Option<String> {
-    let window_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
-    let window_error_slot = Arc::clone(&window_error);
-    let shared_ui = Arc::clone(shared);
-
-    Application::new().with_assets(leanget::ui::assets::EmbeddedAssets).run(move |cx: &mut App| {
-        // Without Tab/Shift+Tab bindings the Mini-View's tab stops are unreachable by
-        // keyboard: GPUI does not move focus on Tab by itself (LG-006).
-        bind_mini_keys(cx);
-        let bounds = Bounds::centered(
-            None,
-            size(px(MINI_WIDTH_PX), px(MINI_HEIGHT_PX)),
-            cx,
-        );
-        let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(bounds)),
-            titlebar: None,
-            kind: WindowKind::PopUp,
-            window_background: WindowBackgroundAppearance::Transparent,
-            is_movable: true,
-            // The native thick frame resizes without the Mini-View's own clamps: a window
-            // frame drag could shrink the compact bar below 280x76 and clip the header.
-            // The in-app grip (and the Dynamic Pill's 168x34 resize) are programmatic, so
-            // they keep working without the native frame.
-            is_resizable: false,
-            ..Default::default()
-        };
-
-        let shared_view = Arc::clone(&shared_ui);
-        let opened = cx.open_window(options, |window, cx| {
-            cx.new(|cx| MiniView::new(shared_view, window, cx))
-        });
-        if let Err(err) = opened {
-            diag::note(&format!("open_window failed (mini): {err:#}"));
-            *window_error_slot
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                Some(format!("The mini window could not be opened.\n\n{err:#}"));
-            shared_ui.request_mode(AppMode::Quit);
-            cx.quit();
-            return;
+            Ok(*opened)
         }
-        diag::mark_ui_ready();
-        diag::note("mini view open");
-
-        cx.activate(true);
-    });
-
-    diag::note(&format!(
-        "gpui loop returned (mini), mode={:?}",
-        shared.current_mode()
-    ));
-    window_error
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .take()
+        AppMode::Mini => {
+            let bounds = cx
+                .update(|app| {
+                    Bounds::centered(None, size(px(MINI_WIDTH_PX), px(MINI_HEIGHT_PX)), app)
+                })
+                .map_err(|err| format!("window bounds: {err:#}"))?;
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                titlebar: None,
+                kind: WindowKind::PopUp,
+                window_background: WindowBackgroundAppearance::Transparent,
+                is_movable: true,
+                // The native thick frame resizes without the Mini-View's own clamps: a window
+                // frame drag could shrink the compact bar below 280x76 and clip the header.
+                // The in-app grip (and the Dynamic Pill's 168x34 resize) are programmatic, so
+                // they keep working without the native frame.
+                is_resizable: false,
+                ..Default::default()
+            };
+            let shared_view = Arc::clone(shared);
+            let opened = cx.open_window(options, |window, cx| {
+                cx.new(|cx| MiniView::new(shared_view, window, cx))
+            })
+            .map_err(|err| {
+                diag::note(&format!("open_window failed (mini): {err:#}"));
+                format!("The mini window could not be opened.\n\n{err:#}")
+            })?;
+            diag::note("mini view open");
+            Ok(*opened)
+        }
+        AppMode::Tray | AppMode::Quit => Err(format!("no visible window to open for mode {mode:?}")),
+    }
 }
 
 /// A windowless release build has no console: a failed start has to reach the log and the user.
@@ -1237,6 +1319,16 @@ mod tests {
         assert!(!parse(&[]).register_native_host);
         assert!(!parse(&["--tray"]).register_native_host);
         assert!(parse(&["--register-native-host"]).register_native_host);
+    }
+
+    // Watcher reopen decision (mode-flap race): a tracked window removed behind
+    // the watcher's back must be reopened even though the mode never changed.
+    #[test]
+    fn watcher_reopens_only_when_untracked_or_dead() {
+        assert!(needs_open(None, AppMode::Full, false));
+        assert!(needs_open(Some(AppMode::Mini), AppMode::Full, true));
+        assert!(!needs_open(Some(AppMode::Full), AppMode::Full, true));
+        assert!(needs_open(Some(AppMode::Full), AppMode::Full, false));
     }
 
     #[test]
