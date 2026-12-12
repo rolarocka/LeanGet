@@ -1097,6 +1097,7 @@ fn run_app(
                                 let _ = cx.update(|app| app.quit());
                                 break;
                             }
+                            diag::note("tray mode: waiting for a mode change");
                         }
                         AppMode::Full | AppMode::Mini => {
                             let tracked_mode = tracked.map(|(m, _)| m);
