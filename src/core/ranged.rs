@@ -222,12 +222,15 @@ pub(in crate::core) fn claim_or_steal_segment(
 ) -> Option<(Arc<ActiveSegment>, u64, u64)> {
     let mut wt = table.lock().ok()?;
     while wt.next_unclaimed < wt.segments.len() {
-        let seg = Arc::clone(&wt.segments[wt.next_unclaimed]);
+        let idx = wt.next_unclaimed;
         wt.next_unclaimed += 1;
+        // Borrow the table entry and clone only the Arc handed to the caller:
+        // one refcount bump per claim instead of a throwaway local clone.
+        let seg = &wt.segments[idx];
         if let Ok(b) = seg.bounds.lock()
             && b.pos <= b.end
         {
-            return Some((Arc::clone(&seg), b.pos, b.end));
+            return Some((Arc::clone(seg), b.pos, b.end));
         }
     }
 
@@ -1925,6 +1928,44 @@ mod tests {
 
         server.abort();
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn claim_or_steal_segment_claims_unclaimed_segments_in_order() {
+        let seg0 = Arc::new(ActiveSegment {
+            bounds: Mutex::new(SegmentBounds {
+                start: 0,
+                pos: 100,
+                end: 255,
+            }),
+            downloaded: Arc::new(AtomicU64::new(0)),
+            len: Arc::new(AtomicU64::new(256)),
+        });
+        let seg1 = Arc::new(ActiveSegment {
+            bounds: Mutex::new(SegmentBounds {
+                start: 256,
+                pos: 256,
+                end: 511,
+            }),
+            downloaded: Arc::new(AtomicU64::new(0)),
+            len: Arc::new(AtomicU64::new(256)),
+        });
+        let table = Mutex::new(WorkTable {
+            segments: vec![Arc::clone(&seg0), Arc::clone(&seg1)],
+            next_unclaimed: 0,
+        });
+
+        let first = claim_or_steal_segment(&table, None).expect("first claim");
+        assert!(Arc::ptr_eq(&first.0, &seg0));
+        assert_eq!((first.1, first.2), (100, 255));
+
+        let second = claim_or_steal_segment(&table, None).expect("second claim");
+        assert!(Arc::ptr_eq(&second.0, &seg1));
+        assert_eq!((second.1, second.2), (256, 511));
+
+        // Both remainders are below the split floor, so nothing is stolen.
+        assert!(claim_or_steal_segment(&table, None).is_none());
+        assert_eq!(table.lock().expect("table").next_unclaimed, 2);
     }
 
     #[test]
