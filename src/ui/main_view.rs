@@ -328,6 +328,61 @@ impl StatusFilter {
     }
 }
 
+/// Maps a visible list position to a snapshot row index. With no status
+/// filter and no search text the mapping is the identity, so the common
+/// case allocates no `Vec` and scans no rows per render; any filter or
+/// search keeps the exact filtered-index list the render used before.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RowIndexMap {
+    Identity(usize),
+    Filtered(Vec<usize>),
+}
+
+impl RowIndexMap {
+    fn build(
+        items: &VecDeque<Arc<DownloadItem>>,
+        filter: StatusFilter,
+        search_query: &str,
+    ) -> Self {
+        if filter == StatusFilter::All && search_query.is_empty() {
+            return Self::Identity(items.len());
+        }
+        Self::Filtered(
+            items
+                .iter()
+                .enumerate()
+                .filter(|(_, item)| {
+                    filter.matches(&item.status)
+                        && (search_query.is_empty()
+                            || crate::ui::contains_ascii_case_insensitive(
+                                &item.filename,
+                                search_query,
+                            ))
+                })
+                .map(|(ix, _)| ix)
+                .collect(),
+        )
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::Identity(len) => *len,
+            Self::Filtered(indices) => indices.len(),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    fn get(&self, ix: usize) -> Option<usize> {
+        match self {
+            Self::Identity(len) => (ix < *len).then_some(ix),
+            Self::Filtered(indices) => indices.get(ix).copied(),
+        }
+    }
+}
+
 /// Whether a fresh engine snapshot should repaint the full window (LG-008). Structural
 /// changes (membership, completions, the power countdown) always repaint; while the window
 /// is inactive they are the only repaint reason; while active, any visible summary or
@@ -2244,20 +2299,11 @@ impl Render for MainView {
 
         let search_query = self.search_input.read(cx).text().trim().to_ascii_lowercase();
         let has_failed = self.snapshot.has_error;
-        // Collect matching row indices instead of cloning every item: the row data stays behind
-        // the snapshot `Arc` and only the visible rows are cloned in the list processor below.
-        let list_indices: Vec<usize> = self
-            .snapshot
-            .items
-            .iter()
-            .enumerate()
-            .filter(|(_, item)| {
-                self.status_filter.matches(&item.status)
-                    && (search_query.is_empty()
-                        || crate::ui::contains_ascii_case_insensitive(&item.filename, &search_query))
-            })
-            .map(|(ix, _)| ix)
-            .collect();
+        // Map visible positions to row indices instead of cloning every item: the row data
+        // stays behind the snapshot `Arc` and only the visible rows are borrowed in the
+        // list processor below. The unfiltered case needs no Vec at all (see RowIndexMap).
+        let list_indices =
+            RowIndexMap::build(&self.snapshot.items, self.status_filter, &search_query);
         let has_rows = !list_indices.is_empty();
         // Reuse the theme and config already resolved for this frame instead of rebuilding them
         // inside the list processor on every paint.
@@ -2273,7 +2319,7 @@ impl Render for MainView {
                     let items = Arc::clone(&this.snapshot.items);
                     range
                         .filter_map(|ix| {
-                            let row_ix = *list_indices.get(ix)?;
+                            let row_ix = list_indices.get(ix)?;
                             let item = items.get(row_ix)?;
                             let id = item.id;
                             let hash_state = this.hash_states.get(&id).cloned();
@@ -3833,6 +3879,87 @@ mod tests {
 
     const HASH_A: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
     const HASH_B: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+
+    fn map_item(id: u64, status: DownloadStatus, filename: &str) -> Arc<DownloadItem> {
+        Arc::new(DownloadItem {
+            id: DownloadId(id),
+            url: "https://example.com/x".to_string(),
+            filename: filename.to_string(),
+            target_path: PathBuf::from("x"),
+            part_path: PathBuf::from("x.part"),
+            meta_path: PathBuf::from("x.meta"),
+            status,
+            total_bytes: None,
+            downloaded_bytes: 0,
+            speed_bps: 0,
+            eta_secs: None,
+            supports_ranges: false,
+            etag: None,
+            last_modified: None,
+            referrer: None,
+            user_agent: None,
+            cookies: None,
+            had_cookies: false,
+            url_auth_header: None,
+            had_url_auth: false,
+            post_phase: None,
+            post_started_unix: None,
+            created_at_unix: 0,
+            segment_progress: Vec::new(),
+            expected_sha256: None,
+            sha256_verified: None,
+            sha256_error: None,
+            extract_error: None,
+        })
+    }
+
+    fn map_items() -> VecDeque<Arc<DownloadItem>> {
+        VecDeque::from([
+            map_item(1, DownloadStatus::Paused, "a.mkv"),
+            map_item(2, DownloadStatus::Downloading, "b.zip"),
+            map_item(3, DownloadStatus::Completed, "c.mkv"),
+        ])
+    }
+
+    #[test]
+    fn row_index_map_identity_fast_path_needs_no_vec() {
+        let items = map_items();
+        let map = RowIndexMap::build(&items, StatusFilter::All, "");
+        assert_eq!(map, RowIndexMap::Identity(3));
+        assert_eq!(map.len(), 3);
+        assert!(!map.is_empty());
+        assert_eq!(map.get(0), Some(0));
+        assert_eq!(map.get(2), Some(2));
+        assert_eq!(map.get(3), None, "past-the-end positions stay unmapped");
+    }
+
+    #[test]
+    fn row_index_map_filtered_path_keeps_the_old_predicate() {
+        let items = map_items();
+        assert_eq!(
+            RowIndexMap::build(&items, StatusFilter::Completed, ""),
+            RowIndexMap::Filtered(vec![2])
+        );
+        assert_eq!(
+            RowIndexMap::build(&items, StatusFilter::All, "mkv"),
+            RowIndexMap::Filtered(vec![0, 2])
+        );
+        assert_eq!(
+            RowIndexMap::build(&items, StatusFilter::Active, ""),
+            RowIndexMap::Filtered(vec![1])
+        );
+        let none = RowIndexMap::build(&items, StatusFilter::Active, "mkv");
+        assert_eq!(none, RowIndexMap::Filtered(Vec::new()));
+        assert!(none.is_empty());
+        assert_eq!(none.get(0), None);
+        let filtered = RowIndexMap::build(&items, StatusFilter::All, "mkv");
+        assert_eq!(filtered.get(1), Some(2));
+        assert_eq!(filtered.get(2), None);
+        assert_eq!(
+            RowIndexMap::build(&VecDeque::new(), StatusFilter::All, ""),
+            RowIndexMap::Identity(0)
+        );
+    }
 
     #[test]
     fn row_control_keys_recover_only_row_download_ids() {
