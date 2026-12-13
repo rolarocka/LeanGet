@@ -1587,7 +1587,10 @@ impl MainView {
 
     fn render_download_row(
         &mut self,
-        item: &DownloadItem,
+        // Snapshot rows are already `Arc`-shared (LG-005), so the caller threads the
+        // row `Arc` in and the completed-row click closures below clone the `Arc`
+        // (refcount only) instead of cloning the target `PathBuf` per render.
+        item: &Arc<DownloadItem>,
         view: RowView<'_>,
         theme: ThemeTokens,
         window: &Window,
@@ -1705,8 +1708,6 @@ impl MainView {
             },
             DownloadStatus::Failed { error } => (format!("Failed · {error}"), theme.danger),
         };
-
-        let target_path = item.target_path.clone();
 
         let (sha_label, sha_color) = match hash_state {
             Some(HashVerifyState::Computing) => ("Hashing…".to_string(), theme.text_muted),
@@ -1868,12 +1869,12 @@ impl MainView {
                                 ) else {
                                     return el;
                                 };
-                                let open_path = target_path.clone();
-                                let open_path_key = target_path.clone();
-                                let reveal_path = target_path.clone();
-                                let reveal_path_key = target_path.clone();
-                                let hash_path = target_path.clone();
-                                let hash_path_key = target_path.clone();
+                                let open_row = Arc::clone(item);
+                                let open_row_key = Arc::clone(item);
+                                let reveal_row = Arc::clone(item);
+                                let reveal_row_key = Arc::clone(item);
+                                let hash_row = Arc::clone(item);
+                                let hash_row_key = Arc::clone(item);
                                 el.child(focus_button(
                                     row_button(
                                         theme,
@@ -1882,14 +1883,14 @@ impl MainView {
                                     )
                                     .text_color(theme.accent_text)
                                     .on_click(move |_, _, _| {
-                                        shell::open_file(open_path.clone());
+                                        shell::open_file(open_row.target_path.clone());
                                     }),
                                     open_handle,
                                     open_handle.is_focused(window),
                                     theme,
                                     cx,
                                     move |_, _| {
-                                        shell::open_file(open_path_key.clone());
+                                        shell::open_file(open_row_key.target_path.clone());
                                     },
                                 ))
                                 .child(focus_button(
@@ -1903,13 +1904,15 @@ impl MainView {
                                         el.tooltip(text_tooltip(theme, error))
                                     })
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.verify_sha256(id, hash_path.clone(), cx);
+                                        this.verify_sha256(id, hash_row.target_path.clone(), cx);
                                     })),
                                     sha_handle,
                                     sha_handle.is_focused(window),
                                     theme,
                                     cx,
-                                    move |this, cx| this.verify_sha256(id, hash_path_key.clone(), cx),
+                                    move |this, cx| {
+                                        this.verify_sha256(id, hash_row_key.target_path.clone(), cx)
+                                    },
                                 ))
                                 .when(show_copy_hash, |el| {
                                     let Some(copy_handle) = copy_handle.as_ref() else {
@@ -1938,16 +1941,14 @@ impl MainView {
                                         "Reveal",
                                     )
                                     .on_click(move |_, _, _| {
-                                        shell::reveal(reveal_path.clone());
+                                        shell::reveal(reveal_row.target_path.clone());
                                     }),
                                     reveal_handle,
                                     reveal_handle.is_focused(window),
                                     theme,
                                     cx,
                                     move |_, _| {
-                                        shell::reveal(
-                                            reveal_path_key.clone(),
-                                        );
+                                        shell::reveal(reveal_row_key.target_path.clone());
                                     },
                                 ))
                             })
