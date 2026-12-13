@@ -4154,3 +4154,25 @@ cargo test verify_feed_signature
 | `git diff --check` + trailing-whitespace grep on touched files | PASS (every round) |
 | Code fixes landed | none - no finding met the static-confirmed + host-provable bar (LG-SEC-01 is static-confirmed P3 but its fix needs Windows resume validation, so it ships as a documented fix sketch per the fix rule; no perf invariant was touched) |
 | `cargo *windows*` | NOT RETRIED (no MinGW) - UNVERIFIED, PC steps in 68.4 |
+
+### 68.7 Independent verifier amendments (2026-12-13, pre-merge)
+
+An independent verifier (not the audit finder) re-checked every cite and
+classification in sections 64-68 against the code and AGREED on all findings
+LG-SEC-01/02/04/05/06/07/08/09, on Table 1 (20 surfaces) and Table 2
+(10 components x 6 STRIDE letters, zero blank cells), and found no missed
+production surface (own greps for bind/PipeServer/LoadLibrary/eval/exec/
+shell; TcpListener is cfg(test)-gated at `src/core/mod.rs:9`). Two doc
+corrections, neither changing a verdict:
+
+- LG-SEC-03 does not exist: the numbering jumps LG-SEC-02 -> LG-SEC-04.
+  There was no third candidate; the gap is a numbering artifact of the S2
+  round (two candidates opened, one rejected outright at intake). Recorded
+  here so the sequence reads intentionally, not as a dropped finding.
+- LG-SEC-02's eprintln! inventory omitted `startup_failed`
+  (`src/main.rs:1256-1259`), which redacts via `redact_log_text` BEFORE its
+  eprintln! - this strengthens the rejection - and the test-only
+  eprintln! at `src/core/engine.rs:2627`. Both verified by the verifier.
+
+Verifier gates: node extension suites 5/5 PASS, git diff --check PASS,
+cargo/Windows honestly UNVERIFIED throughout. Recommendation: merge.
