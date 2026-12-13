@@ -4223,3 +4223,80 @@ stay plaintext; sealing happens only on the persisted clone (the
 | Redacted sites | `src/io/ipc.rs` `log_ipc` (redacts `msg` once for both sinks), `src/ui/legal.rs` `report_legal_error` (same), `src/config.rs` read-failure / corrupt-backup rename / backup-copy lines (error Display via `redact_log_text`), `src/main.rs` native-host register/unregister failures, single-instance forward failure (`reason`), tray-unavailable line. Reuses the existing `redact_log_text` tests in `src/core/log_redact.rs`; no new seam/plumbing added, so no new pin test |
 | Left unchanged (with reason) | Static-text sites format no error/externally-influenced string: `src/io/win32_tray.rs:408` (tray retry notice), `src/main.rs` "cannot locate executable folder", `src/config.rs` "too many backups" (path only). `src/main.rs` `startup_failed` already redacts before printing. `src/core/engine.rs` eprintln is test-only |
 | Verification | UNVERIFIED-compile (PC gate 69.1); node suites 5/5 PASS, diff-check PASS |
+### 69.0e F5 - LG-SEC-08 static tightening + migration-matrix sweep
+
+| Item | Detail |
+|---|---|
+| LG-SEC-08 static re-verification | `build.rs:18` still emits `cargo:rustc-link-arg-bins=/DEPENDENTLOADFLAG:0x800` (LOAD_LIBRARY_SEARCH_SYSTEM32 for all static imports); `build.rs:9` embeds the manifest via `manifest_required()` with inputs `resources/leanget.rc`, `leanget.manifest.xml`, `leanget.ico` all present; repo grep finds **no** `LoadLibrary`/`LoadLibraryEx`/`GetProcAddress`/`DELAYLOAD` anywhere in `src/`, `build.rs`, `Cargo.toml` or `.cargo/config.toml` - there is no dynamic-load path that could bypass the dependent-load flag. No gap found, no code change; the remaining step is the runtime dummy-DLL test (exact pwsh block in 69.1), unchanged from section 11/S6 and 68.4 #3 |
+| Migration matrix re-run (mental, against final code) | Meta: legacy plaintext -> loads, re-seals on next save (F1 test); sealed same-user -> round-trips plaintext in memory, gate `m.url == item.url` sees plaintext only (F1 roundtrip test, Windows DPAPI); sealed other-user/corrupt -> `load_part_meta` returns `None`, fresh start, ciphertext never reaches the gate (F1 test); seal failure at save -> save refused, no file written, snapshot retries next tick (F1 test). State rows: legacy plaintext URL -> loads/re-saves/loads identical (new F5 pin `row_url_stays_plaintext_and_roundtrips_unchanged`); referrer cells unchanged and already pinned (`referrer_is_dpapi_sealed_on_disk_and_roundtrips`, `plaintext_referrer_from_old_state_loads_and_resaves_sealed`, `corrupt_sealed_referrer_loads_as_none_without_losing_the_row`) |
+| Missing pin added | `row_url_stays_plaintext_and_roundtrips_unchanged` (`src/config.rs` tests) - the one matrix cell (F2 no-op behavior) that had no host-side pin |
+| CHANGELOG | `### Security` subsection added under `[Unreleased]` |
+
+### 69.0f Per-round table (F1-F5)
+
+| Round | Finding | Files | Outcome | Tests |
+|---|---|---|---|---|
+| F1 | LG-SEC-01a meta URL at rest | `src/core/part_file.rs`, `PRIVACY.md` | Sealed save (refuse-on-failure), unseal-or-`None` load | 3 new + roundtrip extended; UNVERIFIED-compile |
+| F2 | LG-SEC-01b state row URL | `docs/RUNBOOK.md` only | Documented no-op: portable cross-machine promise cannot survive DPAPI sealing; owner decision recorded with revisit trigger | none (docs); node 5/5 |
+| F3 | LG-SEC-09 vpk hash pinning | `.github/workflows/release.yml` | Pinned SHA-256 verified download, local-only install (`--source`) | hash evidence in 69.0c; YAML visually checked, dry-run = PC gate |
+| F4 | LG-SEC-02 eprintln hardening | `src/io/ipc.rs`, `src/ui/legal.rs`, `src/config.rs`, `src/main.rs` | Error-carrying console duplicates redacted; static sites unchanged | existing `log_redact` tests reused; UNVERIFIED-compile |
+| F5 | LG-SEC-08 + regression sweep | `src/config.rs` (test), `CHANGELOG.md`, `docs/RUNBOOK.md` | No static DLL-load gap (flag verified, zero dynamic loads); dummy-DLL runtime test specified in 69.1; row-URL pin added | 1 new pin test; UNVERIFIED-compile |
+
+### 69.1 Exact PC validation (pwsh, repo root, this branch)
+
+```powershell
+# 0. Full gate (compile proves F1/F4/F5 UNVERIFIED-compile changes):
+.\scripts\verify.ps1
+
+# 1. Migration matrix (F1/F2/F5 pins):
+cargo test part_meta            # roundtrip-sealed, legacy plaintext, other-user -> None, seal-failure refusal
+cargo test row_url_stays_plaintext_and_roundtrips_unchanged
+cargo test referrer_is_dpapi_sealed_on_disk_and_roundtrips
+cargo test plaintext_referrer_from_old_state_loads_and_resaves_sealed
+cargo test corrupt_sealed_referrer_loads_as_none_without_losing_the_row
+# Manual other-user cell: copy a portable pack (data\state.toml + a
+# .leanget.meta in the download folder) to a second Windows user/machine.
+# Expected: meta discarded (fresh start, diag line), queue rows load with
+# plaintext URLs, referrers sealed for the first user dropped with one line.
+
+# 2. Resume after kill (F1 end-to-end):
+#    start a ranged download, kill leanget.exe mid-transfer, relaunch,
+#    confirm the row resumes from the .part (meta was sealed on disk:
+#    check the .meta JSON shows dpapi1: and no plaintext URL), and that
+#    adding the same URL again hits the duplicate guard, not a (1) copy.
+
+# 3. F3 workflow dry-run: run a workflow_dispatch build; confirm the
+#    "Install pinned Velopack CLI" step logs no SHA-256 mismatch, the
+#    version-sync check still passes, and no release is published
+#    (manual dispatch stays a dry run). Confirm a wrong pin fails closed
+#    by temporarily corrupting one hex digit of $vpkSha256 on a throwaway
+#    branch - never on this branch.
+
+# 4. LG-SEC-08 dummy-DLL test (portable copy ONLY, never the real profile):
+$smoke = "$env:TEMP\leanget-dlltest"; New-Item -ItemType Directory -Force $smoke | Out-Null
+Copy-Item target\release\leanget.exe $smoke -Force
+Set-Content "$smoke\portable.flag" 'portable=1' -NoNewline
+Set-Content "$smoke\dwmapi.dll" 'not a PE image' -NoNewline
+Set-Content "$smoke\dxgi.dll" 'not a PE image' -NoNewline
+(Start-Process "$smoke\leanget.exe" -ArgumentList '--smoke-exit-ms','1200' -Wait -PassThru).ExitCode
+# Expected: 0 (System32 copies win under /DEPENDENTLOADFLAG:0x800) and
+# data\leanget.log shows a normal start. Exit != 0 = LG-SEC-08 confirmed.
+# Spot-check imports: dumpbin /dependents $smoke\leanget.exe
+```
+
+### 69.2 Gates and residual risk
+
+| Gate | Result |
+|---|---|
+| Node extension suites (batch, sender, protocol, eligibility, timeout) | PASS 5/5 every round F1-F5 |
+| `git diff --check` | PASS every round |
+| Rust compile/clippy/test, portable smoke | **UNVERIFIED** on this host (no MinGW, not retried) - PC gate 69.1 step 0 is load-bearing for F1/F4/F5 |
+| F3 YAML parse + workflow runtime | UNVERIFIED here (no YAML parser, no Actions) - PC gate 69.1 step 3 |
+| LG-SEC-08 runtime load order | UNVERIFIED here (needs Windows) - PC gate 69.1 step 4 |
+
+Highest residual risk: the `state.toml` row URLs remain plaintext signed
+URLs (LG-SEC-01b accepted risk, owner decision pending in 69.0b) - the
+meta copy that leaves the profile is sealed, but anyone who can read the
+queue file in `%APPDATA%\LeanGet\` (or a portable `data\`) still gets the
+signed URLs. Next step: independent verifier review, then merge; PC steps
+in 69.1 before tagging a release from this branch.

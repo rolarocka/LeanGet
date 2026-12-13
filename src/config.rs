@@ -1588,6 +1588,40 @@ mod tests {
     }
 
     #[test]
+    fn row_url_stays_plaintext_and_roundtrips_unchanged() {
+        // LG-SEC-01b decision (RUNBOOK section 69.0b): row URLs are NOT
+        // DPAPI-sealed - the documented portable data directory must travel
+        // across machines/users, which user/machine-bound seals would break
+        // (rows would be dropped at load elsewhere). Pin the current
+        // behavior so sealing the row URL later is a deliberate change:
+        // a legacy plaintext state loads, re-saves plaintext, and loads
+        // again with the identical URL (never a `dpapi1:` value).
+        let dir = std::env::temp_dir().join(format!("leanget_row_url_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        let path = dir.join("state.toml");
+        let legacy = toml::to_string_pretty(&state_with_referrer(&dir, None))
+            .expect("serialize legacy");
+        fs::write(&path, legacy).expect("write legacy");
+
+        let loaded = PersistedState::load_from(&path);
+        assert_eq!(loaded.items[0].url, "https://example.com/file.zip");
+
+        loaded.save_to(&path).expect("save state");
+        let saved = fs::read_to_string(&path).expect("saved text");
+        assert!(
+            saved.contains("https://example.com/file.zip"),
+            "row URL must stay plaintext (69.0b decision): {saved}"
+        );
+        assert!(!saved.contains("dpapi1:"), "row URL must not be sealed: {saved}");
+
+        let reloaded = PersistedState::load_from(&path);
+        assert_eq!(reloaded.items[0].url, "https://example.com/file.zip");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn window_style_fields_round_trip_and_default_when_missing() {
         let dir = fresh_dir("cfg_window_style_rt");
         let path = dir.join("config.toml");
