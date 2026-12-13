@@ -35,19 +35,25 @@ pub(in crate::core) fn sync_meta_from_work(table: &Mutex<WorkTable>, meta: &mut 
         };
         wt.segments.clone()
     };
-    let mut segments = Vec::with_capacity(work_segments.len());
+    // Reuse `meta.segments`' buffer instead of building a fresh Vec per sync
+    // and assigning it (which dropped the old buffer): clear lazily on the
+    // first successfully locked segment, so the zero-success case keeps the
+    // previous counters exactly as the old empty-segments guard did. All
+    // fields of a segment still come from one bounds-lock hold.
+    let mut cleared = false;
     for (idx, seg) in work_segments.iter().enumerate() {
         if let Ok(b) = seg.bounds.lock() {
-            segments.push(SegmentState {
+            if !cleared {
+                meta.segments.clear();
+                cleared = true;
+            }
+            meta.segments.push(SegmentState {
                 index: idx as u8,
                 start: b.start,
                 end: b.end,
                 downloaded: b.pos.saturating_sub(b.start),
             });
         }
-    }
-    if !segments.is_empty() {
-        meta.segments = segments;
     }
 }
 
@@ -303,6 +309,32 @@ mod tests {
                     downloaded: 44,
                 },
             ]
+        );
+
+        // A second sync rewrites the same segments buffer in place (clear +
+        // push within capacity) instead of allocating a fresh Vec.
+        let segments_ptr = updated.segments.as_ptr();
+        let updated = sync_meta_from_work_async(Arc::clone(&table), updated).await;
+        assert_eq!(updated.segments.as_ptr(), segments_ptr);
+        assert_eq!(updated.segments.len(), 2);
+        assert_eq!(updated.segments[1].downloaded, 44);
+    }
+
+    #[tokio::test]
+    async fn meta_snapshot_keeps_previous_segments_when_no_segment_locks() {
+        let empty = Arc::new(Mutex::new(WorkTable {
+            segments: vec![],
+            next_unclaimed: 0,
+        }));
+        let updated = sync_meta_from_work_async(empty, sample_meta()).await;
+        assert_eq!(
+            updated.segments,
+            vec![SegmentState {
+                index: 0,
+                start: 0,
+                end: 511,
+                downloaded: 128,
+            }]
         );
     }
 

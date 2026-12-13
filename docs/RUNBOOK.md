@@ -3222,3 +3222,110 @@ the steal-path segment `Arc` clone count (61.1 (c)). Both need the
 PC tick harness before/after; nothing else on the audited hot paths
 (`main_view` render/list, engine tick/snapshot, ranged/part_file
 segment IO, throttle) showed a measurable remaining alloc/clone.
+
+## 62. Performance rounds 6-10 - 2026-12-13 (Linux aarch64 PRoot host)
+
+Scope: five sequential host-provable optimization rounds on branch
+`rolarocka/leanget-perf-runden-6-10`, starting at
+`bf9793dbcc5f29738e16ebc801da819b1f25bfea` (main incl. sections 60/61).
+Host and evidence rule as in section 61: a change stays only with a
+host-side proof by construction (fewer allocs/clones on the named path),
+pinned by tests where a seam exists; otherwise the round is a documented
+no-op. No hard-rejected lever was used (no `content_revision` or
+Arc-pointer memoization, no new dependency, no release-profile change;
+If-Range/SHA-256/IPC-DACL/log-redaction seams untouched — the R8 audit
+stopped exactly at the SHA seam, see below). The Windows target check
+was not retried (rounds 1-5 verified: cc-rs cannot find
+`x86_64-w64-mingw32-gcc` on this host; this section records that once).
+
+### 62.1 Per-round table
+
+| Round | Lever (file:line after change) | Evidence before -> after | Kept | Commit |
+|---|---|---|---|---|
+| R6 | Reuse `item.segment_progress` buffer in the apply pass (`src/core/engine.rs:2153`, field `:220`) | Per active row per 20 Hz tick: 1 fresh `Vec<f32>` collect alloc (+ assignment drops the row's old buffer) -> 0 new allocs: fractions are `clear()`+extended into the row's own buffer after the Finalizing gate. (The row `Arc::make_mut` deep-copy when shared is unchanged.) | yes | `6de615d` |
+| R7 | Move the stolen segment into the table, clone once for the caller (`src/core/ranged.rs:274`) | Per steal: 2 segment-`Arc` clones (push + return) -> 1 clone (the return value, read back from the table's last entry); counters entry clones the same two atomic `Arc`s, `next_unclaimed`/bounds order unchanged | yes | `5aa440b` |
+| R8 | Render-processor `hash_states` borrow — NO-OP (`src/ui/main_view.rs:2327`) | The `.cloned()` looks wasteful (only `.as_ref()` is consumed) but is borrow-load-bearing: `render_download_row` takes `&mut self` (`src/ui/main_view.rs:1589`) while `RowView.hash_state` would borrow `self.hash_states`. `HashVerifyState` is not `Copy` (`Computed(String)`), so no copy semantics apply; switching the payload to `Arc<str>` would touch `decide_hash_state`/the clipboard-copy site/hash display tests for at most one 64-byte alloc per frame on explicitly hash-checked visible rows. Processor audit otherwise finds no per-row alloc besides the GPUI-required output `Vec` and the row renderer's `'static` click-closure `PathBuf` clones | no-op (empty commit) | `7e206ac` |
+| R9 | Snapshot publish path — NO-OP audit (`src/core/engine.rs:2458`) | `build_snapshot` performs exactly one `Arc::clone` of the items list and copies the `Copy` `PersistedStats` (24 bytes) — no `Vec`/`String`/deep clone exists to remove. `publish_snapshot` moves the snapshot into `watch::send_replace`; `snapshot()` clones are `Arc`+`Copy` only. The remaining O(N) aggregate scan is CPU under the state lock; incremental counters would have to audit every `item_mut`/status mutation site for zero alloc gain | no-op (empty commit) | `dcdaa89` |
+| R10 | Reuse `meta.segments` buffer in `sync_meta_from_work` (`src/core/part_file.rs:43`) | Per 5 s meta sync: 1 fresh `Vec<SegmentState>` alloc (+ assignment drops the old buffer) -> 0 new allocs when capacity suffices: lazy `clear()` on the first locked segment, then push in place. Load-bearing remainders, unchanged: the `work_segments` Arc-vec clone (table lock released before waiting on bounds locks) and the caller's `meta.clone()`/async fallback clone (panic path) | yes | this commit (docs ride along) |
+
+R6 semantics note (verified by reading before editing): the old code
+computed `seg_fracs` for every active control before the apply loop, but
+the `Finalizing` `continue` sits *before* `Arc::make_mut(row)` — a
+Finalizing row never had its `downloaded_bytes`/`speed_bps`/
+`segment_progress` mutated and never added to `total_sample_speed`. The
+new code keeps that exact gate position and only moves the fraction
+computation behind it (fractions are read from live atomics at apply
+time within the same locked tick; a poisoned/missing counter list clears
+the buffer, matching the old empty-vec assignment).
+
+New/strengthened tests (PC must run them, see 62.3 — none could run
+here): `sample_active_progress_updates_every_active_row_in_one_pass`
+(`src/core/engine.rs:3899`) now seeds segment counters and asserts the
+fraction values (`[0.5, 1.0]` incl. the zero-length case, `[0.25]`), a
+Finalizing sentinel row (`downloaded 555`, `speed 12345`,
+`segment_progress [0.123]` vs its counters' `0.99`) staying untouched
+and out of `stats.peak_speed_bps`, plus second-tick buffer-rewrite
+(not append) assertions; `claim_or_steal_segment_splits_tail_without_overlap`
+(`src/core/ranged.rs:1978`) now asserts the returned `Arc::ptr_eq` the
+stored table segment and the counters entry shares the stored segment's
+atomic `Arc`s; second-sync buffer-pointer reuse in
+`meta_snapshot_copies_the_live_segment_counters` (`src/core/part_file.rs:289`)
+and new `meta_snapshot_keeps_previous_segments_when_no_segment_locks`
+(`src/core/part_file.rs:324`) pinning the lazy-clear preserve path.
+No existing assertion was weakened, skipped, or deleted.
+
+### 62.2 Gates on this host (per round, after the final edit of that round)
+
+| Gate | Result |
+|---|---|
+| `node extension/{batch,sender,protocol,eligibility,timeout}.test.js` | PASS 5/5 at start and in every round (R6-R10) |
+| `git diff --check` | PASS (clean every round) |
+| `git grep -nE '[[:blank:]]+$'` on touched files | PASS (no matches) |
+| `rustfmt --edition 2024 --emit stdout <touched files>` | Parse OK every round (exit 0; `--check` exit 1 is the repo-wide pre-existing fmt debt, advisory only) |
+| `cargo check --target x86_64-pc-windows-gnu --all-targets` | NOT RETRIED (rounds 1-5: cc-rs `failed to find tool "x86_64-w64-mingw32-gcc"`; no MinGW on host) |
+| `cargo clippy/test/build --target x86_64-pc-windows-gnu`, portable smoke, binary sizes | UNVERIFIED (missing MinGW; Windows-only run) |
+| Runtime A/B (tick cost, frame, meta-sync) | UNVERIFIED here — PC matrix in 62.3; tick harness reference numbers stay section 60.3 |
+
+### 62.3 Exact PC steps (pwsh, repo root; reuse section 60.4 verbatim, plus)
+
+```pwsh
+# 0. Baseline + full gate (section 60.4 step 0), on this branch:
+git status --short; git log --oneline -6   # bf9793d + R6..R10 perf commits
+.\scripts\verify.ps1
+
+# 1. New/pinned tests from rounds 6-10 (must all stay green, nothing weakened):
+cargo test sample_active_progress_updates_every_active_row_in_one_pass
+cargo test claim_or_steal_segment
+cargo test meta_snapshot
+
+# 2. Tick-cost A/B vs section 60.3 reference (R6 target):
+cargo test --release --lib measure_publish_snapshot_cost -- --ignored --nocapture
+
+# 3. Everything else: section 61.3 step 3 unchanged (If-Range pinned
+#    tests, tray-reopen x20 sampling, segment/throttle matrix on a
+#    Range-capable local server, kill-mid-transfer resume + ETag flip).
+#    R10 additionally: run a ranged download past one 5 s meta tick,
+#    kill mid-transfer, resume - the .meta must still validate.
+# Smoke only on the portable copy (AGENTS.md section 4).
+```
+
+Keep/revert rule for the PC pass, unchanged from section 61: a round
+whose tick/frame A/B shows no gain (or any regression) is reverted
+individually — the rounds are separate commits for exactly that reason.
+Binary-size budgets (~10 MB / ~370 KB) re-check via `verify.ps1`.
+
+### 62.4 Next lever
+
+Nothing on the audited 20 Hz paths (`main_view` render/list, engine
+tick/snapshot, ranged claim/steal, part_file meta sync) showed a
+remaining alloc/clone by construction after R6/R7/R10. Remaining
+candidates, all needing a Windows measurement before they are worth
+touching: (a) the row renderer's per-row `PathBuf` clones for `'static`
+click closures (`src/ui/main_view.rs:1709`, six clones on completed
+rows) — would need `Arc<Path>`-style sharing in the row model; (b) the
+`meta.clone()` per 5 s tick at the ranged call sites plus the async
+fallback clone in `sync_meta_from_work_async` (both load-bearing for
+the panic path today); (c) the O(N) aggregate scan in `build_snapshot`
+(CPU, ~3.5 us at 5,000 rows per section 60.3 — incremental counters are
+a mutation-site audit, not an alloc fix). Extension JS stays out, as in
+section 61.1 (b).
