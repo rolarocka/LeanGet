@@ -214,6 +214,10 @@ pub(in crate::core) struct EngineState {
     pub(in crate::core) deferred_post_processing: Vec<PendingPostProcessing>,
     /// Rows whose resume metadata is being rewritten for a new URL; they must not start.
     pub(in crate::core) relinking: HashSet<DownloadId>,
+    /// Scratch map for `sample_active_progress`: taken out at the start of a
+    /// tick and stored back cleared at the end, so the 20 Hz sampler reuses
+    /// its allocation instead of allocating a fresh map every tick.
+    pub(in crate::core) sample_updates: HashMap<DownloadId, (u64, u64, u64, Vec<f32>)>,
 }
 
 impl EngineState {
@@ -438,6 +442,7 @@ impl DownloadEngine {
             post_resumes: HashMap::new(),
             deferred_post_processing: persisted.post_processing,
             relinking: HashSet::new(),
+            sample_updates: HashMap::new(),
         };
 
         let initial_snapshot = build_snapshot(&initial_state, throttle.limit_bps());
@@ -2084,8 +2089,10 @@ impl DownloadEngine {
         }
         let now = Instant::now();
         // Index the active updates once, then apply them in a single pass over the rows instead
-        // of an O(active × items) `find` per active download every 50 ms.
-        let mut updates: HashMap<DownloadId, (u64, u64, u64, Vec<f32>)> = HashMap::new();
+        // of an O(active × items) `find` per active download every 50 ms. The scratch map is
+        // taken out of the state (the state lock above already excludes other samplers) and
+        // stored back cleared below, so its allocation survives across ticks.
+        let mut updates = std::mem::take(&mut guard.sample_updates);
         for (id, ctrl) in &mut guard.active {
             let current = ctrl.live_bytes.load(Ordering::Relaxed);
             let elapsed = now
@@ -2158,6 +2165,10 @@ impl DownloadEngine {
             };
         }
         state.stats.peak_speed_bps = state.stats.peak_speed_bps.max(total_sample_speed);
+        // Entries for active ids without a row were never removed above; clear
+        // (keeping the capacity) so no stale update can land on a later tick.
+        updates.clear();
+        state.sample_updates = updates;
         true
     }
 
@@ -3908,6 +3919,35 @@ mod tests {
         assert_eq!(
             idle_row.downloaded_bytes, 0,
             "a row without an active control must stay untouched"
+        );
+        drop(guard);
+
+        // Second tick through the reused scratch map: `first` advances again,
+        // while the retired `second` (sentinel value set by hand) is not touched.
+        {
+            let mut guard = engine.state.lock().expect("state lock");
+            guard.active.remove(&second);
+            guard
+                .item_mut(second)
+                .expect("retired row")
+                .downloaded_bytes = 777;
+            let ctrl = guard.active.get_mut(&first).expect("first control");
+            ctrl.live_bytes.store(8_192, Ordering::Relaxed);
+            ctrl.last_sample_bytes = 0;
+            ctrl.last_sample_at = Instant::now() - Duration::from_secs(1);
+        }
+        assert!(engine.sample_active_progress());
+        let guard = engine.state.lock().expect("state lock");
+        let first_row = guard.items.iter().find(|i| i.id == first).expect("first row");
+        assert_eq!(first_row.downloaded_bytes, 8_192);
+        let second_row = guard
+            .items
+            .iter()
+            .find(|i| i.id == second)
+            .expect("retired row");
+        assert_eq!(
+            second_row.downloaded_bytes, 777,
+            "a retired row must not receive a stale scratch update"
         );
     }
 
