@@ -3329,3 +3329,93 @@ the panic path today); (c) the O(N) aggregate scan in `build_snapshot`
 (CPU, ~3.5 us at 5,000 rows per section 60.3 — incremental counters are
 a mutation-site audit, not an alloc fix). Extension JS stays out, as in
 section 61.1 (b).
+
+## 63. Performance rounds 11-15 - 2026-12-13 (Linux aarch64 PRoot host)
+
+Scope: five sequential host-provable optimization rounds on branch
+`rolarocka/leanget-perf-runden-11-15`, starting at
+`01514c627604a707b78a7571549a349d3394a32e` (main incl. sections 60-62).
+Host and evidence rule as in sections 61/62: a change stays only with a
+host-side proof by construction (fewer allocs/clones on the named path),
+pinned by tests where a seam exists; otherwise the round is a documented
+no-op. No hard-rejected lever was used (no `content_revision` or
+Arc-pointer memoization, no new dependency, no release-profile change;
+the SHA display seam was not touched — R11/R14 changed only the
+clone source of the path value passed to the unchanged
+`verify_sha256`/open/reveal calls). The Windows target check was not
+retried (cc-rs mingw failure documented in sections 61/62).
+
+### 63.1 Per-round table
+
+| Round | Lever (file:line after change) | Evidence before -> after | Kept | Commit |
+|---|---|---|---|---|
+| R11 | Thread snapshot row `Arc` into `render_download_row` (`src/ui/main_view.rs:1588`, closures `:1886`) | Snapshot rows are already `Arc<DownloadItem>` (LG-005), so no row-model/serde/persistence change was needed: per completed row 7 render-time `PathBuf` heap clones (1 unconditional at old `:1709` + 6 for the `'static` click closures) -> 0 (`Arc` refcount clones; `target_path` cloned only at click time, same value to `open_file`/`reveal`/`verify_sha256`). Non-completed rows 1 -> 0 | yes | `f74f344` |
+| R12 | Borrow `&PartMeta` in `sync_meta_from_work_async` (`src/core/part_file.rs:68`, callers `src/core/ranged.rs:1023`,`:1062`) | Per 5 s tick: call-site `meta.clone()` + upfront internal fallback clone (dropped on success) = 2 deep `PartMeta` clones -> 1 working clone into the blocking task; on `JoinError` the still-live, untouched borrow yields the same returned meta and diag note from the `Err` branch only (panic path total unchanged at 2, rare). Detached-task/cancel discard semantics identical. The separate `save_part_meta_async` clones were audited and left (that fn must own its data on the blocking pool; its clone is its only one) | yes | `24706c9` |
+| R13 | `build_snapshot` aggregate scan — NO-OP (`src/core/engine.rs:2458`) | Mutation-site audit counted 28 `Arc::make_mut` row writes + 13 `item_mut` calls (`engine.rs`+`task.rs`, accessor `engine.rs:227`), 23 `.status =` assignments, 17 speed/downloaded/total writers (incl. the per-tick sampler), wholesale row construction at load (`engine.rs:408`) and ~6 insert/remove sites. That list is not provably complete (one missed write silently desyncs the 20 Hz aggregates/`all_paused`/`has_*`), `saturating_add` + per-row `min(total)` contributions cannot be maintained by naive subtraction, and the gain is ~3.5 us per snapshot at 5,000 rows (section 60.3). Correctness of the snapshot outranks it; revisit only behind a single row-write helper seam with mixed-status equivalence tests | no-op (empty commit) | `ff77273` |
+| R14 | Row context-menu render clones (`src/ui/main_view.rs:3183` region after R11) | HTTP `attach_headers` (`src/core/http.rs:812`) was audited against this site and left unchanged: it already borrows the item fields per segment request (reqwest clones into `HeaderValue` internally; 1-8 requests per download, not per frame). The context menu instead cloned `target_path`+`part_path`+`url` unconditionally every frame while open (20 Hz), plus 3+1 more in status blocks — two upfront clones entirely unused depending on status. After: `item` is already an owned row `Arc` there; block closures `Arc::clone` it and clone fields only at click; `looks_like_zip_url` borrows `&item.url`; copy-url moves the row `Arc` (last use) and clones at click. Render-time heap allocs per menu frame: completed 6 -> 0, other statuses 4 -> 0 | yes | `52cb2cd` |
+| R15 | Throttle wait path / `publish_snapshot` callers / extension JS — NO-OP audit | `publish_snapshot` has 20 non-test call sites: exactly 1 per 50 ms ticker tick (`engine.rs:2052`, `MissedTickBehavior::Delay` — no catch-up storm), one per state-changing API, batch intake already coalesced by `publish_hold` (`engine.rs:2221`/`2238`/`2239`) — no duplicate publish per tick exists. `throttle.rs` (full read) holds zero heap allocs by construction (bucket `Mutex` f64 refill + stack `select!` over sleep/notify; `Vec`/`String`/`Box` grep = 0), called per chunk from `ranged.rs:859`/`:1201`; the `notify_waiters` herd is bounded by the 8-segment cap and permit-semantics changes need Windows timing evidence (the live-unthrottle test pins wake latency). Extension JS: `popup.js:107` lowercases per keystroke over human-scale lists and `batch.js:17` byte accounting is load-bearing for the 256 KiB native cap (section 61.1 (b)); a miscount would break IPC framing, so it stays out | no-op (empty commit) | this commit (docs ride along) |
+
+New/strengthened tests (PC must run them, see 63.3 — none could run
+here): `meta_sync_reuses_the_segments_buffer_across_syncs`
+(`src/core/part_file.rs`) pins R10's segments-buffer pointer reuse at
+`sync_meta_from_work`, the seam that guarantees it (the async wrapper
+now clones once into the task, so buffer identity across async calls
+is no longer the invariant); the async meta tests keep every contents
+assertion and add a borrowed-input-unchanged pin (the blocking task
+mutates only its own copy, which is exactly what makes the Err-branch
+fallback identical). R11/R14 are GPUI render paths with no unit-test
+seam; their proof is by construction (clone counts above). No
+existing assertion was weakened, skipped, or deleted.
+
+### 63.2 Gates on this host (per round, after the final edit of that round)
+
+| Gate | Result |
+|---|---|
+| `node extension/{batch,sender,protocol,eligibility,timeout}.test.js` | PASS 5/5 at start and in every round (R11-R15) |
+| `git diff --check` | PASS (clean every round) |
+| `git grep -nE '[[:blank:]]+$'` on touched files | PASS (no matches) |
+| `rustfmt --edition 2024 --emit stdout <touched files>` | Parse OK every round (exit 0; repo-wide `--check` fmt debt stays advisory, not a gate) |
+| `cargo check --target x86_64-pc-windows-gnu --all-targets` | NOT RETRIED (sections 61/62: cc-rs `failed to find tool "x86_64-w64-mingw32-gcc"`; no MinGW on host) |
+| `cargo clippy/test/build --target x86_64-pc-windows-gnu`, portable smoke, binary sizes | UNVERIFIED (missing MinGW; Windows-only run) |
+| Runtime A/B (frame cost with completed rows/menu open, meta-sync tick) | UNVERIFIED here — PC matrix in 63.3 |
+
+### 63.3 Exact PC steps (pwsh, repo root; reuse section 60.4 verbatim, plus)
+
+```pwsh
+# 0. Baseline + full gate (section 60.4 step 0), on this branch:
+git status --short; git log --oneline -6   # 01514c6 + R11..R15 perf commits
+.\scripts\verify.ps1
+
+# 1. New/pinned tests from rounds 11-15 (must all stay green, nothing weakened):
+cargo test meta_snapshot
+cargo test meta_sync
+
+# 2. Everything else: section 62.3 steps 2-3 unchanged (tick-cost A/B,
+#    If-Range pinned tests, tray-reopen x20, segment/throttle matrix).
+#    R11/R14 additionally: open the full window with completed rows and
+#    the row context menu on completed + running rows - Open/Reveal/
+#    Verify SHA-256/Copy URL must act on the same files as before.
+#    R12 additionally: ranged download past one 5 s meta tick, kill
+#    mid-transfer, resume - the .meta must still validate.
+# Smoke only on the portable copy (AGENTS.md section 4).
+```
+
+Keep/revert rule for the PC pass, unchanged from section 62: a round
+whose frame/tick A/B shows no gain (or any regression) is reverted
+individually — the rounds are separate commits for exactly that
+reason. Binary-size budgets (~10 MB / ~370 KB) re-check via
+`verify.ps1`.
+
+### 63.4 Next lever
+
+The audited hot paths are now clone-free by construction at render
+time (rows, context menu) and single-clone on the success path (meta
+sync). Remaining candidates all need either a Windows measurement or
+a seam refactor first: (a) incremental `build_snapshot` counters
+behind a single row-write helper with mixed-status equivalence tests
+(the R13 audit list shows why a direct counters change is unsafe);
+(b) the per-tick active-row delta work inside
+`sample_active_progress` if a PC profile shows the sampler — not the
+snapshot scan — dominating; (c) `save_part_meta_async` call-site
+clones (`ranged.rs:1025` region, `task.rs`) if the meta payload ever
+grows beyond a few KiB. Extension JS stays out, as in section 61.1 (b).
