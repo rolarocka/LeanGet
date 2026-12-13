@@ -153,6 +153,11 @@ if (missing.length) {
     }
   }
 }
+// Normalize line endings before writing: CRLF from a Windows checkout
+// (core.autocrlf) of this script — e.g. inside the MIT_TEXT template literal —
+// must not leak into the output and break the hash comparison against the
+// committed LF THIRD_PARTY_LICENSES.txt.
+out = out.replace(/\r\n/g, '\n');
 fs.writeFileSync(process.argv[2], out);
 console.log(`${pkgs.length} crates, ${groups.size} distinct texts, ${missing.length} without file, ${(out.length / 1024).toFixed(0)} KiB`);
 if (missing.length) console.log(missing.join('\n'));

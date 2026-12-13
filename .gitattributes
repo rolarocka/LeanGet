@@ -1,0 +1,14 @@
+# Pin LF for all text files so a Windows checkout with core.autocrlf=true
+# cannot materialize CRLF. CRLF in THIRD_PARTY_LICENSES.txt or in
+# packaging/gen-third-party-licenses.js (its MIT_TEXT template literal)
+# breaks the license-freshness hash comparison in CI.
+# Verified: every tracked text file is already LF; only binary files
+# (png/ico, listed below) contain CR bytes.
+* text=auto eol=lf
+*.png binary
+*.ico binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.pdf binary
+*.zip binary
