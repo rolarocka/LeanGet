@@ -4300,3 +4300,83 @@ meta copy that leaves the profile is sealed, but anyone who can read the
 queue file in `%APPDATA%\LeanGet\` (or a portable `data\`) still gets the
 signed URLs. Next step: independent verifier review, then merge; PC steps
 in 69.1 before tagging a release from this branch.
+
+## 70. Performance rounds 16-20 + secfix R17 - 2026-12-13 (Linux host, static)
+
+Base commit `18d3dee` (perf rounds 1-15, security audit 64-68, secfixes
+F1-F5 in section 69 all merged). One commit per round, message
+`perf(round N): ...` (R17 `secfix(round 17): ...`), each individually
+revertible and tagged UNVERIFIED-compile: no Rust compile/run was possible
+on this host (no MinGW, installs not retried), so **every Rust change in
+R16-R20 needs the PC gate in section 70.1**. Node extension suites,
+`git diff --check`, trailing-whitespace grep on touched files, and a
+rustfmt parse of every touched Rust file are run every round on this host.
+Perf invariants (rounds 1-15) and security invariants (F1 DPAPI
+seal/refuse-on-failure, sections 64-68 controls) were re-checked per round;
+no round needed to regress either. GPUI 0.2.2 clone costs cited below were
+verified against the vendored crate sources on this host
+(`shared_string.rs`: `SharedString` clone is an `ArcCow` clone - an `Arc`
+refcount when owned; `From<String>` copies the bytes into a fresh
+`Arc<str>`).
+
+### 70.0 Per-round table (R16-R20)
+
+| Round | Lever | Files (lines post-change) | Before -> after (by construction) | Kept/no-op | Commit |
+|---|---|---|---|---|---|
+| R16 | Zip-preview Arc: context-menu ZIP block deep-cloned the whole `DownloadItem` per render, and again per click | `src/ui/main_view.rs:1297` (`open_zip_preview` signature), `:3390` (capture) | `(*item).clone()` deep clone (all `String`/`Vec` fields) on every render while the menu is open on a zip-like URL, plus `zip_item.clone()` per click -> `Arc::clone(item)` capture per render (one refcount) and one `Arc` clone at click; the body only reads `url`/`filename`/`id` and borrows the item for `remote_zip_headers(&item, ..)` (`engine.rs:300`), both unchanged via auto-deref. Zero deep clones per render; extraction still receives the same values because the preview state stores `url`/`display_name`/`headers` extracted at open time, exactly as before | kept | `a35883e` |
+| R17 | Seal-failure diag throttle (verifier P3 from F1): `save_part_meta_with` noted one diag line per refused save - with persistent DPAPI failure, one line per 5 s tick forever | `src/core/part_file.rs:202-259` (throttle + `note_seal_failure`), `:279` (owned seal seam), error branch calls the throttle | 1 diag line / 5 s tick / failing path forever -> first failure per meta path notes, then at most once per hour (`SEAL_FAILURE_NOTE_INTERVAL`, process-lifetime `Mutex<HashMap<PathBuf, Instant>>` with poison recovery mirroring `diag::append_line`). `diag.rs` has no rate-limit helper to reuse (verified), so the throttle lives at the seal seam - the smallest correct mechanism. Behavior otherwise identical: save still refused, still no plaintext fallback (F1) | kept; pure-decision test `seal_failure_notes_are_first_per_path_then_hourly` pins first-per-path / silent-within-hour / again-after-interval / other-path | `ebe6783` |
+| R18 | Zip-preview render clones: header block cloned `selected` plus two `String`s per frame while the picker is open | `src/ui/main_view.rs:3446-3463` | `state.selected.clone()` (whole `HashSet<usize>`) per render -> borrows: only `selected.len()` was read in this block (the row processor already re-borrows via `zip_preview.current()` and needs `&mut this` for handles - see the existing clone-up-front comment in the processor, untouched), so the clone was not borrow-load-bearing. `status_line`: `error.clone()`/`result.clone()` + `SharedString::from(String)` = 2 byte copies -> one `SharedString::new(&str)` copy (error still wins over result); `display_name`: `String` clone + tooltip clone + child conversion -> one `SharedString` copy, tooltip/child clones are now refcounts/move. Per render while open: 1 `HashSet` clone + ~2 string copies -> ~2 single copies, 0 container clones | kept | `eaba31d` |
+| R19 | Meta clones at save sites, end-to-end count after F1+R12 | `src/core/part_file.rs:159` (`save_part_meta_async`), `:213` (`save_part_meta_owned`), `:279` (`save_part_meta_with` owned); callers `src/core/ranged.rs:1027`, `src/core/task.rs:478`, `:537` | Counted trace per 5 s tick before: sync working clone 1 (R12) + caller clone into `save_part_meta_async` 1 + F1 seal clone in `save_part_meta_with` 1 = **3 deep `PartMeta` clones** (F1 added the seal clone after the R12 audit had left the save phase at its then-only caller clone). After: sync 1 + async-internal clone 1 = **2**; the async wrapper clones once synchronously at the same await point the call sites cloned at (R12 pattern) and `save_part_meta_with` seals that owned copy in place - callers borrow. Sync `save_part_meta` unchanged at exactly 1 clone (now in the wrapper instead of inside `_with`). Task-start/abort saves drop 2 -> 1 likewise. Panic/ownership semantics identical: snapshot instant, ordering behind `sync_part_file`, `JoinError -> false`, and refusal-without-write on seal failure are all unchanged; no plaintext meta path added (seal stays in `_with`) | kept (not a no-op: the count was 2 in the save phase, not 1) | `20014c2` |
+| R20 | Free audit round - About-card update block per-render clones | `src/ui/settings_view/cards/updates.rs:25` (clone removed), `:54` (version), `:170`/`:178`/`:182` (direct borrows), `:198` (`update_action_chip` signature) | `self.update_ui.clone()` per About-card render (whole enum: version/`UpdateInfo` strings, manager, `Arc<PackageUpdate>`) -> 0 enum clones: the chip now reads `&self.update_ui` into owned `(label, primary, action)` in a scope that ends before `focusable_chip` takes `&mut self`; `update_hint`/`update_status` borrow directly (their borrows are temporaries inside the sequential builder chain). `format!("v{}", env!(..))` alloc per render -> `concat!` `&'static str` child, identical text. Other candidates audited and counted, no lever: legal (`open_embedded_text_async` takes `&'static str`, 0 clones in the file), `text_input` prepaint (`content`/`placeholder` are already `SharedString` - clones are refcounts), tray (event-driven, exactly 1 `.clone()` in `win32_tray.rs`), theme (`ThemeTokens` is `Copy`, no resolution clone) | kept | this commit |
+
+### 70.1 Exact PC validation (pwsh, repo root, this branch)
+
+```powershell
+# 0. Full gate (compile proves R16-R20 UNVERIFIED-compile changes):
+.\scripts\verify.ps1
+
+# 1. R17 throttle + F1 refuse-on-failure spot-check (section 69.1 matrix):
+cargo test part_meta
+cargo test seal_failure_notes_are_first_per_path_then_hourly
+#    Expected: seal-failure test still refuses and writes nothing; journey:
+#    legacy plaintext loads, sealed round-trips, other-user -> None.
+#    Manual: with a meta path whose seal keeps failing (e.g. DPAPI broken
+#    profile), leanget.log shows ONE "refusing to save resume metadata"
+#    line per meta path, not one per 5 s tick; no .meta file is written.
+
+# 2. R19 meta path end-to-end:
+#    start a ranged download, kill leanget.exe mid-transfer, relaunch,
+#    confirm resume from the .part (meta sealed on disk: dpapi1:, no
+#    plaintext URL) - same expectation as 69.1 step 2.
+
+# 3. R16/R18 zip preview manual check:
+#    right-click a .zip URL row -> "Inspect ZIP..." still opens the picker
+#    (remote headers/cookies same-origin behaviour unchanged), entries
+#    render, selection toggles, "Extract N" count matches the selection,
+#    extraction completes; an inspection error still shows the status
+#    line in red; the picker title shows the filename with tooltip.
+
+# 4. R20 About card:
+#    Settings -> About: version line, update hint/status text and the
+#    action chip render identically in Idle/Checking/Available/Ready/
+#    Failed states; "Check for updates" still runs the check.
+```
+
+### 70.2 Gates and residual risk
+
+| Gate | Result |
+|---|---|
+| Node extension suites (batch, sender, protocol, eligibility, timeout) | PASS 5/5 every round R16-R20 |
+| `git diff --check`, whitespace grep on touched files | PASS every round |
+| rustfmt parse of touched Rust files (advisory format check unchanged) | PASS every round |
+| Rust compile/clippy/test, portable smoke | **UNVERIFIED** on this host (no MinGW, not retried) - PC gate 70.1 step 0 is load-bearing for R16-R20 |
+
+Deliberately left (next levers, counted in R20): the settings nav item
+formats `nav-{card}` twice per item per render (`control_handle` +
+`SharedString::from(format!(..))` in `settings_view.rs` render) - one
+format shared by both is the smallest remaining by-construction item; the
+encode/write-failure diag sites in `save_part_meta_with` still note per
+tick like the seal site did (R17 scope was the seal seam only - same
+throttle helper can cover them if wanted); extension JS untouched (§61(b)
+stands). Next step: independent verifier review, then merge; PC steps in
+70.1 before tagging a release from this branch.

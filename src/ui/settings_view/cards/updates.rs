@@ -22,7 +22,6 @@ impl SettingsView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         self.current_card = "card-updates";
-        let update_ui = self.update_ui.clone();
         let active_downloads = self.shared.engine.snapshot().active_count;
         section_card(theme, "About LeanGet", "card-updates")
             .anchor_scroll(Some(self.card_anchor("card-updates")))
@@ -52,7 +51,7 @@ impl SettingsView {
                                         div()
                                             .text_size(px(13.0))
                                             .text_color(theme.text_muted)
-                                            .child(format!("v{}", env!("CARGO_PKG_VERSION"))),
+                                            .child(concat!("v", env!("CARGO_PKG_VERSION"))),
                                     ),
                             )
                             .child(
@@ -168,7 +167,7 @@ impl SettingsView {
                                 div()
                                     .text_size(px(13.0))
                                     .text_color(theme.text_muted)
-                                    .child(update_hint(&update_ui, active_downloads)),
+                                    .child(update_hint(&self.update_ui, active_downloads)),
                             )
                             .child(
                                 div()
@@ -176,10 +175,10 @@ impl SettingsView {
                                     .items_center()
                                     .flex_wrap()
                                     .gap_2()
-                                    .when_some(update_status(&update_ui, theme), |el, (text, color)| {
+                                    .when_some(update_status(&self.update_ui, theme), |el, (text, color)| {
                                         el.child(div().text_size(px(13.0)).text_color(color).child(text))
                                     })
-                                    .child(self.update_action_chip(&update_ui, theme, window, cx)),
+                                    .child(self.update_action_chip(theme, window, cx)),
                             ),
                     ),
             )
@@ -198,12 +197,15 @@ enum UpdateAction {
 impl SettingsView {
     fn update_action_chip(
         &mut self,
-        state: &UpdateUi,
         theme: ThemeTokens,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
-        let (label, primary, action) = match state {
+        // Read the state into the owned label/action first (the borrow ends
+        // with this match), then take `&mut self` for the chip below - same
+        // values without the per-render `UpdateUi` clone the old separate
+        // `state` parameter forced on the caller (R20).
+        let (label, primary, action) = match &self.update_ui {
             UpdateUi::Checking => ("Checking…".to_string(), false, UpdateAction::Check),
             UpdateUi::Available { version, .. } => {
                 (format!("Download {version}"), true, UpdateAction::Download)
