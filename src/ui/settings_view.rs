@@ -1191,7 +1191,10 @@ impl SettingsView {
             .gap_0p5()
             .children(NAV_SECTIONS.iter().map(|&(label, card)| {
                 let active = self.nav_selected == card;
-                let handle = self.control_handle(format!("nav-{card}"), cx);
+                // Format the nav id once and share it: the focus handle key
+                // and the element id are the same `nav-{card}` string.
+                let nav_id = SharedString::from(format!("nav-{card}"));
+                let handle = self.control_handle(nav_id.clone(), cx);
                 let focused = handle.is_focused(window);
                 let go = move |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
                     this.nav_selected = card;
@@ -1200,7 +1203,7 @@ impl SettingsView {
                     cx.notify();
                 };
                 div()
-                    .id(SharedString::from(format!("nav-{card}")))
+                    .id(nav_id)
                     .flex()
                     .items_center()
                     .gap_2()
