@@ -4198,3 +4198,12 @@ stay plaintext; sealing happens only on the persisted clone (the
 | Migration | Legacy plaintext `.meta` loads unchanged and is re-sealed on next save; sealed-for-another-user `.meta` loads as `None` (fresh start) so ciphertext never reaches the gate |
 | Tests added | `meta_seal_failure_refuses_the_save_and_writes_no_plaintext`, `legacy_plaintext_meta_loads_unchanged`, `meta_sealed_for_another_user_loads_as_none`; `part_meta_roundtrips_through_the_blocking_helpers` extended (raw bytes carry `dpapi1:`, no plaintext URL) |
 | Verification | UNVERIFIED-compile (PC gate 69.1); node suites + diff-check per round |
+### 69.0b F2 - LG-SEC-01b: `state.toml` row URL - documented NO-OP (decision)
+
+| Item | Detail |
+|---|---|
+| Question | Seal `DownloadItem.url` in `PersistedState::save_to` (`src/config.rs:681`, beside `seal_referrers`) and unseal at load, failure = drop the row with one diag line? |
+| Verdict | **Not implemented.** The cross-machine portable promise cannot be preserved by construction: README:111 / PRIVACY section 5 document Portable Mode as "`portable.flag` next to `leanget.exe`, everything lives in `<exe_dir>\data\`" and the portable ZIP as "unpack anywhere" - i.e. the data directory (including `state.toml`) is meant to travel between machines/users. DPAPI-sealed row URLs unseal only for the sealing user/machine; under the mandated failure policy (drop the row, never hand `dpapi1:` to the engine, `engine.rs:1060` duplicate/canonical comparisons run post-unseal) a portable queue copied to another machine would silently lose every in-flight row. Same-user resume and legacy-plaintext migration would work, but "portable queue survives a machine move" would not - that is a product decision for the owner, not a silent break |
+| Accepted risk (unchanged) | Signed row URLs rest in plaintext in `state.toml` only (PRIVACY sections 4-5 already say so, and say to treat the file as private). The copy that leaves the profile - `.leanget.meta` in the download folder - is now sealed by F1. Row URLs carry no userinfo (stripped at ingestion/load, `engine.rs:405`) and no cookies (memory-only) |
+| Code change | none (docs only; PRIVACY wording for rows intentionally unchanged) |
+| Revisit trigger | Owner accepts "portable data directory is single-machine per user" (then seal rows exactly like referrers: clone-seal in `save_to`, unseal-or-drop-row with diag at load, PC migration matrix 69.1), or a machine-independent at-rest scheme is adopted |
