@@ -3443,18 +3443,24 @@ impl Render for MainView {
                 },
             )
             .when_some(self.zip_preview.current(), |el, state| {
-                let selected = state.selected.clone();
                 let entry_count = state.entries.len();
                 let loading = state.loading;
                 let extracting = state.extracting;
                 let is_error = state.error.is_some();
+                // One owned copy each, borrowed from the preview state: the
+                // old String clones added a second copy when converting to
+                // SharedString, and the tooltip clones below are refcounts.
+                // Error still wins over result, with identical content.
                 let status_line = state
                     .error
-                    .clone()
-                    .or_else(|| state.result.clone())
-                    .map(SharedString::from);
-                let display_name = state.display_name.clone();
-                let selected_count = selected.len();
+                    .as_deref()
+                    .or(state.result.as_deref())
+                    .map(|line| SharedString::new(line));
+                let display_name = SharedString::new(state.display_name.as_str());
+                // Only the count is read here; the row processor below
+                // re-borrows `selected` via `current()`, so no clone is
+                // borrow-load-bearing (R18).
+                let selected_count = state.selected.len();
                 let viewport = window.viewport_size();
                 let card_w = px(660.0).min((viewport.width - px(48.0)).max(px(320.0)));
                 let card_h = px(520.0).min((viewport.height - px(48.0)).max(px(240.0)));
