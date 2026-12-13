@@ -217,7 +217,7 @@ pub(in crate::core) struct EngineState {
     /// Scratch map for `sample_active_progress`: taken out at the start of a
     /// tick and stored back cleared at the end, so the 20 Hz sampler reuses
     /// its allocation instead of allocating a fresh map every tick.
-    pub(in crate::core) sample_updates: HashMap<DownloadId, (u64, u64, u64, Vec<f32>)>,
+    pub(in crate::core) sample_updates: HashMap<DownloadId, (u64, u64, u64)>,
 }
 
 impl EngineState {
@@ -2111,42 +2111,36 @@ impl DownloadEngine {
                 ctrl.last_sample_bytes = current;
                 ctrl.last_sample_at = now;
             }
-            let seg_fracs = ctrl
-                .segment_counters
-                .lock()
-                .map(|segs| {
-                    segs.iter()
-                        .map(|(c, len)| {
-                            let total = len.load(Ordering::Relaxed);
-                            if total == 0 {
-                                1.0
-                            } else {
-                                (c.load(Ordering::Relaxed) as f64 / total as f64).clamp(0.0, 1.0)
-                                    as f32
-                            }
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
             updates.insert(
                 *id,
                 (
                     current,
                     ctrl.smoothed_speed.max(0.0) as u64,
                     ctrl.eta_speed.max(0.0) as u64,
-                    seg_fracs,
                 ),
             );
         }
 
         let state = &mut *guard;
+        // Destructure so the active controls can be consulted while a row is
+        // mutably borrowed: items/active/stats/scratch are disjoint fields.
+        let EngineState {
+            items: items_arc,
+            active,
+            stats,
+            sample_updates: scratch,
+            ..
+        } = state;
         let mut total_sample_speed = 0u64;
-        let items = Arc::make_mut(&mut state.items);
+        let items = Arc::make_mut(items_arc);
         for row in items.iter_mut() {
-            let Some((downloaded, speed_bps, eta_bps, seg_fracs)) = updates.remove(&row.id) else {
+            let Some((downloaded, speed_bps, eta_bps)) = updates.remove(&row.id) else {
                 continue;
             };
             // Nothing is transferred any more; a decaying speed average must not show up.
+            // This gate stays before `Arc::make_mut(row)`, exactly as before: a
+            // Finalizing row keeps its downloaded/speed/segment_progress untouched
+            // and adds nothing to `total_sample_speed`.
             if matches!(row.status, DownloadStatus::Finalizing) {
                 continue;
             }
@@ -2156,19 +2150,37 @@ impl DownloadEngine {
             total_sample_speed = total_sample_speed.saturating_add(speed_bps);
             item.downloaded_bytes = downloaded;
             item.speed_bps = speed_bps;
-            item.segment_progress = seg_fracs;
-            item.eta_secs = match (item.total_bytes, state.active.get_mut(&item.id)) {
+            // Reuse the row's own segment_progress buffer (clear+extend) instead
+            // of collecting a fresh Vec<f32> per active row per tick: the old
+            // collect allocated once per active row per tick and the assignment
+            // dropped the row's previous buffer. Same fraction values (zero
+            // length counts as complete; a poisoned/missing counter list now
+            // clears, matching the previous empty-vec assignment).
+            item.segment_progress.clear();
+            if let Some(ctrl) = active.get(&item.id)
+                && let Ok(segs) = ctrl.segment_counters.lock()
+            {
+                item.segment_progress.extend(segs.iter().map(|(c, len)| {
+                    let total = len.load(Ordering::Relaxed);
+                    if total == 0 {
+                        1.0
+                    } else {
+                        (c.load(Ordering::Relaxed) as f64 / total as f64).clamp(0.0, 1.0) as f32
+                    }
+                }));
+            }
+            item.eta_secs = match (item.total_bytes, active.get_mut(&item.id)) {
                 (Some(total), Some(ctrl)) => {
                     stable_eta_secs(ctrl, total, downloaded, eta_bps, now)
                 }
                 _ => None,
             };
         }
-        state.stats.peak_speed_bps = state.stats.peak_speed_bps.max(total_sample_speed);
+        stats.peak_speed_bps = stats.peak_speed_bps.max(total_sample_speed);
         // Entries for active ids without a row were never removed above; clear
         // (keeping the capacity) so no stale update can land on a later tick.
         updates.clear();
-        state.sample_updates = updates;
+        *scratch = updates;
         true
     }
 
@@ -3892,6 +3904,7 @@ mod tests {
         let first = add_url(&engine, "https://example.com/first.bin");
         let second = add_url(&engine, "https://example.com/second.bin");
         let idle = add_url(&engine, "https://example.com/idle.bin");
+        let finalizing = add_url(&engine, "https://example.com/finalizing.bin");
 
         {
             let mut guard = engine.state.lock().expect("state lock");
@@ -3900,8 +3913,37 @@ mod tests {
                 ctrl.live_bytes = Arc::new(AtomicU64::new(4_096));
                 ctrl.last_sample_bytes = 0;
                 ctrl.last_sample_at = Instant::now() - Duration::from_secs(1);
+                // Segment fractions are computed into the row buffer in the
+                // apply pass: first -> 0.5 and (zero length) 1.0, second -> 0.25.
+                ctrl.segment_counters = Arc::new(Mutex::new(if id == first {
+                    vec![
+                        (Arc::new(AtomicU64::new(50)), Arc::new(AtomicU64::new(100))),
+                        (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0))),
+                    ]
+                } else {
+                    vec![(Arc::new(AtomicU64::new(25)), Arc::new(AtomicU64::new(100)))]
+                }));
                 guard.active.insert(id, ctrl);
             }
+            // An active Finalizing row with sentinel values: the sample must
+            // leave downloaded/speed/segment_progress untouched (0.123 differs
+            // from the 0.99 its counters would produce) and out of the total.
+            let mut fin_ctrl = test_control();
+            fin_ctrl.live_bytes = Arc::new(AtomicU64::new(4_096));
+            fin_ctrl.last_sample_bytes = 0;
+            fin_ctrl.last_sample_at = Instant::now() - Duration::from_secs(1);
+            fin_ctrl.segment_counters = Arc::new(Mutex::new(vec![(
+                Arc::new(AtomicU64::new(99)),
+                Arc::new(AtomicU64::new(100)),
+            )]));
+            guard.active.insert(finalizing, fin_ctrl);
+            let fin_row = guard
+                .item_mut(finalizing)
+                .expect("finalizing row must exist");
+            fin_row.status = DownloadStatus::Finalizing;
+            fin_row.downloaded_bytes = 555;
+            fin_row.speed_bps = 12_345;
+            fin_row.segment_progress = vec![0.123];
         }
 
         assert!(engine.sample_active_progress());
@@ -3920,6 +3962,32 @@ mod tests {
             idle_row.downloaded_bytes, 0,
             "a row without an active control must stay untouched"
         );
+        // Segment fractions landed in the rows' own buffers with the old values.
+        let first_row = guard.items.iter().find(|i| i.id == first).expect("active row");
+        assert_eq!(first_row.segment_progress, vec![0.5, 1.0]);
+        let second_row = guard
+            .items
+            .iter()
+            .find(|i| i.id == second)
+            .expect("active row");
+        assert_eq!(second_row.segment_progress, vec![0.25]);
+        // The Finalizing row kept every sentinel value...
+        let fin_row = guard
+            .items
+            .iter()
+            .find(|i| i.id == finalizing)
+            .expect("finalizing row");
+        assert_eq!(fin_row.downloaded_bytes, 555);
+        assert_eq!(fin_row.speed_bps, 12_345);
+        assert_eq!(fin_row.segment_progress, vec![0.123]);
+        // ...and its would-be speed is not in the tick total (peak was 0 before).
+        let applied_speed: u64 = guard
+            .items
+            .iter()
+            .filter(|i| i.id == first || i.id == second)
+            .map(|i| i.speed_bps)
+            .sum();
+        assert_eq!(guard.stats.peak_speed_bps, applied_speed);
         drop(guard);
 
         // Second tick through the reused scratch map: `first` advances again,
@@ -3940,6 +4008,8 @@ mod tests {
         let guard = engine.state.lock().expect("state lock");
         let first_row = guard.items.iter().find(|i| i.id == first).expect("first row");
         assert_eq!(first_row.downloaded_bytes, 8_192);
+        // The reused buffer is rewritten (clear+extend), not appended to.
+        assert_eq!(first_row.segment_progress, vec![0.5, 1.0]);
         let second_row = guard
             .items
             .iter()
