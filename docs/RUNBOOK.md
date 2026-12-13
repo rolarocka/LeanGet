@@ -4380,3 +4380,18 @@ tick like the seal site did (R17 scope was the seal seam only - same
 throttle helper can cover them if wanted); extension JS untouched (§61(b)
 stands). Next step: independent verifier review, then merge; PC steps in
 70.1 before tagging a release from this branch.
+
+**Verifier amendment (independent review, NO-GO as-is):** the independent
+verifier agreed with all five rounds' substance but caught three mechanical
+compile/clippy defects the host-side gates could not see (see
+`/tmp/opencode/leanget-r16-r20-verifier-report.md` at review time): R16
+`Arc::clone(item)` was E0308 at `main_view.rs:3390` (`item` there is the
+owned `Arc` from the `when_some` `FnOnce(T)` closure, unlike the R11 site
+where `item: &Arc`) - now `Arc::clone(&item)`; R17's
+`Mutex::new(HashMap::new())` static was E0015 at `part_file.rs:223`
+(`HashMap::new` is not const) - now a `std::sync::LazyLock`, `.lock()` call
+sites and poison recovery unchanged; R18's `.map(|line| SharedString::new(line))`
+tripped clippy `redundant_closure` under `verify.ps1` (`-D warnings`) at
+`main_view.rs:3458` - now `.map(SharedString::new)`. Fixed in the followup
+commit; everything else in this section stands, the changes remain
+UNVERIFIED-compile here, and the PC gate in 70.1 is unchanged.

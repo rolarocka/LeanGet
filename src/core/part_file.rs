@@ -220,8 +220,9 @@ fn save_part_meta_owned(path: &Path, stored: PartMeta) -> bool {
 const SEAL_FAILURE_NOTE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60 * 60);
 
 /// Last seal-failure note per meta path (process-lifetime).
-static SEAL_FAILURE_LAST_NOTED: Mutex<std::collections::HashMap<PathBuf, Instant>> =
-    Mutex::new(std::collections::HashMap::new());
+static SEAL_FAILURE_LAST_NOTED: std::sync::LazyLock<
+    Mutex<std::collections::HashMap<PathBuf, Instant>>,
+> = std::sync::LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
 
 /// Pure throttle decision: note the first failure per path, then again only
 /// once [`SEAL_FAILURE_NOTE_INTERVAL`] has elapsed.

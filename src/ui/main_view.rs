@@ -3387,7 +3387,7 @@ impl Render for MainView {
                                         ))
                                     })
                                     .when(looks_like_zip_url(&item.url), |m| {
-                                        let zip_item = Arc::clone(item);
+                                        let zip_item = Arc::clone(&item);
                                         m.child(context_menu_item(
                                             theme,
                                             "ctx-inspect-zip",
@@ -3455,7 +3455,7 @@ impl Render for MainView {
                     .error
                     .as_deref()
                     .or(state.result.as_deref())
-                    .map(|line| SharedString::new(line));
+                    .map(SharedString::new);
                 let display_name = SharedString::new(state.display_name.as_str());
                 // Only the count is read here; the row processor below
                 // re-borrows `selected` via `current()`, so no clone is
