@@ -4176,3 +4176,25 @@ corrections, neither changing a verdict:
 
 Verifier gates: node extension suites 5/5 PASS, git diff --check PASS,
 cargo/Windows honestly UNVERIFIED throughout. Recommendation: merge.
+
+## 69. Security fix rounds F1-F5 (LG-SEC-01/02/08/09) - 2026-12-13 (Linux host, static)
+
+Base commit `376723b` (audit sections 64-68 merged). One commit per round,
+message `secfix(round F<n>): ...`, each individually revertible. No Rust
+compile/run was possible on this host (no MinGW, installs not retried):
+**every Rust change in F1-F5 is UNVERIFIED-compile** and needs the PC gate
+in section 69.1. Node extension suites and `git diff --check` are run every
+round on this host. In-memory `DownloadItem.url` / `PartMeta.url` always
+stay plaintext; sealing happens only on the persisted clone (the
+`seal_referrers`/`save_to` pattern).
+
+### 69.0 F1 - LG-SEC-01a: seal `PartMeta.url` at rest
+
+| Item | Detail |
+|---|---|
+| Finding | LG-SEC-01 (P3): signed download URLs rest in plaintext in the `.leanget.meta` file inside the (possibly synced/shared) download folder |
+| Files | `src/core/part_file.rs` (`load_part_meta` unseals a `dpapi1:` URL, unseal failure -> `None` + diag note; `save_part_meta` -> `save_part_meta_with` seals a clone via `seal_for_storage`), `PRIVACY.md` sections 4-5 |
+| Choice | Seal failure REFUSES the save (`false`, one diag line): a meta whose URL cannot round-trip can never pass the `task.rs` `m.url == item.url` resume gate, so writing it (plaintext or dropped URL) would only fake resumability; the next 5 s tick retries. Never a plaintext fallback |
+| Migration | Legacy plaintext `.meta` loads unchanged and is re-sealed on next save; sealed-for-another-user `.meta` loads as `None` (fresh start) so ciphertext never reaches the gate |
+| Tests added | `meta_seal_failure_refuses_the_save_and_writes_no_plaintext`, `legacy_plaintext_meta_loads_unchanged`, `meta_sealed_for_another_user_loads_as_none`; `part_meta_roundtrips_through_the_blocking_helpers` extended (raw bytes carry `dpapi1:`, no plaintext URL) |
+| Verification | UNVERIFIED-compile (PC gate 69.1); node suites + diff-check per round |

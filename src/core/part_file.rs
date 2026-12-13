@@ -106,7 +106,7 @@ pub(in crate::core) fn load_part_meta(path: &Path) -> Option<PartMeta> {
     // a huge/corrupt file whole, and reject absurd segment counts before
     // any downstream sort/partition work runs on them.
     let raw = crate::io::atomic_fs::read_capped(path, 256 * 1024)?;
-    let meta: PartMeta = serde_json::from_slice(&raw).ok()?;
+    let mut meta: PartMeta = serde_json::from_slice(&raw).ok()?;
     if meta.segments.len() > 64 {
         return None;
     }
@@ -117,6 +117,24 @@ pub(in crate::core) fn load_part_meta(path: &Path) -> Option<PartMeta> {
                 .is_none_or(|len| seg.downloaded > len)
     }) {
         return None;
+    }
+    // LG-SEC-01a: the stored URL is DPAPI-sealed (see `save_part_meta`).
+    // Unseal here so callers (the resume gate in `task.rs`: `m.url == item.url`)
+    // only ever compare plaintext. A value sealed for another user/machine
+    // fails to unseal -> no meta (fresh start), never a ciphertext reaching
+    // the gate. Plaintext URLs (meta files written before sealing) pass
+    // through unchanged (migration); they are re-sealed on the next save.
+    if meta.url.starts_with(crate::io::dpapi::SEALED_PREFIX) {
+        match crate::io::dpapi::unseal_from_storage(&meta.url) {
+            Ok(Some(plain)) => meta.url = plain,
+            _ => {
+                crate::io::diag::note(
+                    "discarding resume metadata whose sealed URL could not be unsealed \
+                     (different Windows user or machine?); starting fresh",
+                );
+                return None;
+            }
+        }
     }
     Some(meta)
 }
@@ -178,7 +196,39 @@ pub(in crate::core) async fn write_buf_at_async(
 
 /// Persists resume metadata. Failures are logged and reported to the caller via `false`.
 pub(in crate::core) fn save_part_meta(path: &Path, meta: &PartMeta) -> bool {
-    let bytes = match serde_json::to_vec(meta) {
+    save_part_meta_with(path, meta, crate::io::dpapi::seal_for_storage)
+}
+
+/// [`save_part_meta`] with an injectable sealer (mirrors `seal_referrers_with`
+/// in `src/config.rs`), so the seal-failure policy is testable without a
+/// failing DPAPI.
+///
+/// LG-SEC-01a: the URL - which may carry signed query tokens and which is the
+/// one persisted copy that leaves the user profile (it sits in the download
+/// folder, often synced/shared) - is DPAPI-sealed on a clone; the in-memory
+/// `meta`/`DownloadItem.url` always stay plaintext. Seal-failure policy:
+/// REFUSE the save (`false`, one diag line) instead of writing plaintext or
+/// writing a meta with a dropped/empty URL. A meta whose URL cannot
+/// round-trip can never pass the `m.url == item.url` resume gate anyway, so
+/// writing one would only leave a file that looks resumable but always
+/// fresh-starts; refusing loses only this tick's resume snapshot (the next
+/// 5 s tick retries the seal) and never weakens confidentiality.
+fn save_part_meta_with<F>(path: &Path, meta: &PartMeta, seal: F) -> bool
+where
+    F: FnOnce(&str) -> Result<String, String>,
+{
+    let mut stored = meta.clone();
+    stored.url = match seal(&meta.url) {
+        Ok(sealed) => sealed,
+        Err(err) => {
+            crate::io::diag::note(&format!(
+                "refusing to save resume metadata with an unsealed URL for {}: {err}",
+                path.display()
+            ));
+            return false;
+        }
+    };
+    let bytes = match serde_json::to_vec(&stored) {
         Ok(bytes) => bytes,
         Err(err) => {
             crate::io::diag::note(&format!("failed to encode resume metadata: {err}"));
@@ -240,10 +290,68 @@ mod tests {
         let meta = sample_meta();
 
         assert!(save_part_meta_async(path.clone(), meta.clone()).await);
+        // LG-SEC-01a: on disk the URL is DPAPI-sealed, never plaintext.
+        let raw = fs::read_to_string(&path).expect("read meta");
+        assert!(
+            !raw.contains("example.com/file.bin"),
+            "meta URL must not rest in plaintext: {raw}"
+        );
+        assert!(raw.contains("dpapi1:"), "meta URL must be sealed: {raw}");
         assert_eq!(load_part_meta_async(path.clone()).await, Some(meta));
 
         remove_file_async(path.clone()).await;
         assert!(!path.exists(), "remove_file_async must delete the file");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn meta_seal_failure_refuses_the_save_and_writes_no_plaintext() {
+        // LG-SEC-01a: a sealing failure must neither fall back to plaintext
+        // nor write a meta whose URL cannot round-trip through the resume
+        // gate. The injectable sealer stands in for a failing DPAPI.
+        let dir = temp_dir("sealfail");
+        fs::create_dir_all(&dir).expect("mkdir");
+        let path = dir.join("download.leanget.meta");
+        let meta = sample_meta();
+
+        assert!(
+            !save_part_meta_with(&path, &meta, |_| Err("boom".to_string())),
+            "seal failure must refuse the save"
+        );
+        assert!(!path.exists(), "no meta file may be written on seal failure");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_plaintext_meta_loads_unchanged() {
+        // Migration: meta files written before sealing carry a plaintext URL
+        // and must still load (they are re-sealed on the next save).
+        let dir = temp_dir("legacy");
+        fs::create_dir_all(&dir).expect("mkdir");
+        let path = dir.join("download.leanget.meta");
+        let meta = sample_meta();
+        fs::write(&path, serde_json::to_vec(&meta).expect("encode")).expect("write meta");
+
+        assert_eq!(load_part_meta(&path), Some(meta));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn meta_sealed_for_another_user_loads_as_none() {
+        // `dpapi1:aGVsbG8=` is valid base64 ("hello") but not a DPAPI blob for
+        // this user: the load must yield no meta (fresh start) so the
+        // `m.url == item.url` resume gate never sees ciphertext.
+        let dir = temp_dir("otheruser");
+        fs::create_dir_all(&dir).expect("mkdir");
+        let path = dir.join("download.leanget.meta");
+        let mut meta = sample_meta();
+        meta.url = "dpapi1:aGVsbG8=".to_string();
+        fs::write(&path, serde_json::to_vec(&meta).expect("encode")).expect("write meta");
+
+        assert_eq!(load_part_meta(&path), None);
 
         let _ = fs::remove_dir_all(&dir);
     }
