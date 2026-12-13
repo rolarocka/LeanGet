@@ -3875,3 +3875,282 @@ is refused as a web page instead of being saved as a file
 | `node extension/{batch,sender,protocol,eligibility,timeout}.test.js` | PASS 5/5 |
 | `git diff --check` + trailing-whitespace grep on touched files | PASS |
 | Rust redirect/range pins cited above | UNVERIFIED here (no MinGW) - PC steps in 68.4 |
+
+## 68. Security audit round S5 - filesystem, archive, supply chain + final tables - 2026-12-13 (static)
+
+Scope: server-derived filename sanitization, target/part/meta path
+construction and TOCTOU handling, symlink/reparse behaviour on write paths,
+archive extraction bounds (zip-slip, decompression), `portable.flag` trust,
+DLL search order, update-feed verification chain, release-workflow
+permissions/pinning, Cargo dependency pinning, `build.rs` inputs.
+
+### 68.0 S5 evidence
+
+**Filename sanitization (covered).** Every server/brower-derived name passes
+`sanitize_windows_filename` (`src/core/filename.rs:270`): leaf-only (both
+separators split, so `..`, absolute and drive inputs collapse to a leaf),
+`<>:"/\|?*` + controls + bidi controls (U+061C/U+200E/U+200F/U+202A-202E/
+U+2066-2069, the extension-spoofing set) replaced, trailing dots/spaces and
+Unicode whitespace trimmed, 200 UTF-16-unit cap preserving the extension,
+and `_` prefix for DOS device stems incl. `CONIN$`/`CONOUT$` and superscript
+ports (`COM\u{b9}` etc., `filename.rs:10`). ADS `name:stream` is neutralized
+both by the `:` replacement and by leaf-extraction from the raw string at
+state load (`src/config.rs:545`). Unicode confusables beyond bidi (fullwidth
+look-alikes) render as themselves in Explorer and still land behind a Mark
+of the Web - accepted residual, no code path executes by name.
+
+**Path construction / TOCTOU (covered statically; handle behaviour is
+PC-verified territory).** Dedup checks disk *and* in-memory reservations
+(`deduplicate_path_avoiding`); finalization claims the target with
+`create_new` placeholder + exclusive claim marker, and only reuses a 0-byte
+placeholder its own marker proves (`src/core/task.rs:1105` region). The
+`.part` reserve refuses a pre-planted symlink by name, then opens through
+`open_no_reparse` (`FILE_FLAG_OPEN_REPARSE_POINT` handle bind,
+`src/io/atomic_fs.rs:234`) before `set_len` - the checked path and the used
+handle are the same object, closing the symlink-swap window between check
+and use. Atomic writes use exclusive-create `<name>.tmp.<pid>.<seq>` temps
+with retry-on-collision instead of following a planted link
+(`atomic_fs.rs:342`). State loads re-derive part/meta paths from the
+sanitized target and drop `..` components (`sanitize_loaded_item_paths`,
+`src/config.rs:536`) - a tampered `state.toml` cannot point resume/removal
+at arbitrary files beyond an absolute *parent* it legitimately names
+(see LG-SEC-06 for why that remaining surface is not a finding).
+
+**Symlink/reparse on write paths (covered).** Extraction creates files with
+`create_new` (planted file or symlink fails closed, `archive.rs:45`),
+directories only via `create_dir_all_checked` which re-checks every
+component for symlinks below the root (`archive.rs:410`), the diag log
+removes a symlinked log file before appending (`src/io/diag.rs:97` region),
+and the update-package writer unlinks a symlinked target/temp before use
+(`src/core/app_update.rs:330` region). Residual: the component re-check in
+`create_dir_all_checked` has an inherent check-then-create race against a
+local attacker who can write *inside the freshly created extraction root*
+during extraction - the exclusive-create file open still fails closed, so
+the race can at worst fail the extraction, not redirect a write.
+
+**Archive bounds (covered).** Pre-parse EOCD/ZIP64 precheck caps entry count
+and central-directory size before `ZipArchive::new` allocates
+(`archive.rs:115`, 32 MiB CD cap); hard limits are 50 000 entries and 16 GiB
+total written bytes per archive (`DEFAULT_EXTRACT_LIMITS`,
+`archive.rs:126`), enforced by bytes-actually-written accounting
+(`copy_entry_bounded`, `archive.rs:236`) so a lying header cannot bypass
+them. Zip-slip: raw entry names go through `safe_archive_target`
+(`archive.rs:210`) which rejects traversal/absolute components, sanitizes
+each component, and caps total path (1024 UTF-16 units) and depth (64);
+symlink entries are skipped in zip and tar, hardlinks refused in tar, and
+the destination is a fresh unique folder. Remote ZIP mirrors this:
+central-directory byte/entry caps (`remote_zip.rs:27`), per-entry and total
+selective-extraction budgets (`remote_zip.rs:37`), CRC-32 verification,
+`If-Range` on ranged fetches. Mark of the Web is applied before first byte
+for extracted files, fail-closed for executable extensions
+(`archive.rs:45` region).
+
+**Update chain (covered).** Velopack feed bytes are trusted only after
+Ed25519 verification against the pinned public key (`verify_feed_signature`,
+`src/core/app_update.rs:524`, wrong-length/garbage rejected); a monotonic
+replay guard refuses an older signed feed once a newer one was seen
+(`enforce_feed_monotonic`, persisted highest-version file); asset URLs are
+rebuilt from a fixed base + strictly validated plain file name and
+`MAJOR.MINOR.PATCH` version (`asset_url`, `app_update.rs:497`) - a forged
+feed cannot steer the download host or path; packages are size-capped,
+written to a `.download` temp, and checksum-verified (feed record required
+for pending-restart applies). The manual GitHub check only *displays* a
+release URL pinned to `github.com/rolarocka/LeanGet/releases/...`
+(`src/core/update.rs:16`). All update fetches use the guarded redirect
+loop (S4).
+
+**DLL search order / static CRT (covered statically, LG-SEC-08).**
+`build.rs:18` sets `/DEPENDENTLOADFLAG:0x800` (System32-only resolution for
+static imports, nothing loaded from the exe folder), `embed-resource`
+compiles only the three repo-local inputs declared via
+`cargo:rerun-if-changed`, and `.cargo/config.toml` pins
+`target-feature=+crt-static` (with the release-local script re-adding it
+when `RUSTFLAGS` replaces the config). No explicit `LoadLibrary` exists in
+`src/` (grep-verified); the remaining implicit-load surface (gpui/windows
+crate imports) is exactly what the planted-dummy-DLL check in section 11
+exercises on PC.
+
+**Workflow / dependencies (mostly covered, LG-SEC-09).** Top-level
+`permissions: contents: read`; only the build job escalates to
+`contents: write`, and the publish step is tag-gated (`v*` refs) so manual
+dispatches publish nothing. Every third-party action is pinned to a full
+commit SHA with the source tag in a comment (`release.yml:19/24/37/40/45/52/356`),
+the RustSec audit job gates the build (`needs: audit-dependencies`), and CI
+builds/tests with `--locked` against the committed `Cargo.lock`
+(640 packages, lockfile v4). `Cargo.toml` uses version ranges for most deps
+(two deliberate pins: `velopack = "=1.2.161"`, gpui `0.2.2` with the
+documented feature set) - resolution is frozen by the lockfile in CI.
+
+#### LG-SEC-05 - arbitrary-URL downloads reach LAN/private addresses
+
+Classification: **rejected as a finding / accepted-risk by product design**
+(section 67.4). Reachability: only via an explicit user-queued URL.
+
+#### LG-SEC-06 - `portable.flag` flips the data directory to `<exe>\data`
+
+Classification: **rejected** as an exploitable finding. Evidence:
+`is_portable_mode` (`src/config.rs:877`) is a mere existence check beside
+the exe. Exploit-path attempt: an attacker ships exe + flag + crafted
+`data/state.toml`; the victim runs the exe and `sanitize_loaded_item_paths`
+keeps an absolute target parent. But the victim has already executed the
+attacker's `leanget.exe` built to their specification - the flag grants no
+capability the binary itself does not already have, so there is no privilege
+gain to fix. The legitimate portable mode is a documented distribution
+form (RUNBOOK section 4); users must treat a portable pack like any other
+downloaded executable. No change.
+
+#### LG-SEC-07 - clipboard "Copy URL" could expose userinfo
+
+Classification: **rejected**. `item.url` is stripped at ingestion and
+legacy rows are migrated at load (section 65.1); the copied string never
+carries userinfo in any traced state.
+
+#### LG-SEC-08 - DLL planting from the exe folder
+
+Classification: **needs_validation** (static part covered, runtime part
+unresolved here). Unresolved fact: whether every implicitly loaded DLL
+(gpui/DirectX stack) resolves System32-only in the shipped binaries on a
+clean Windows - a Linux host cannot exercise Win32 loading. PC step:
+section 11's dummy-DLL test (plant a `dwmapi.dll`/`dxgi.dll` beside a
+portable copy in Downloads, launch, confirm System32 wins / process starts
+clean) plus `dumpbin /dependents` spot-check. No severity until validated.
+
+#### LG-SEC-09 - `dotnet tool install vpk` fetched by version, not hash
+
+Classification: **needs_validation**. Evidence: `release.yml:196` installs
+`vpk` 1.2.161 from NuGet inside the `contents: write` job; the version is
+pinned and matches the `velopack = "=1.2.161"` crate pin, and publication
+is tag-gated, but the tool payload itself carries no checksum/signature
+verification in-workflow. Unresolved fact: whether a compromised/mitm'd
+NuGet fetch could substitute the packer - needs a workflow hardening
+decision (tool manifest + hash, or vendor the tool). PC/owner step: pin
+via `.config/dotnet-tools.json` with the NuGet hash or verify the computed
+tool hash in CI. No severity assigned (not static-confirmed exploitable).
+
+### 68.1 Table 1 - Surface x Boundary x Control (complete)
+
+| # | Entry point | Trust boundary crossed | Control in place | Verdict |
+|---|---|---|---|---|
+| 1 | Native messaging stdin framing (E1) | Extension -> host process | 256 KiB cap both directions, CR/LF rejection, u32 length check (`leanget_host.rs:89`, `:377`) | covered |
+| 2 | Named pipe requests (E2) | Host/sibling exe -> app | Current-user DACL (`ipc.rs:794`), sibling-image client gate (`ipc.rs:549`), 256 KiB line cap, 200-batch cap, command sanitization (`ipc.rs:980`) | covered statically; live DACL readback blocked -> PC (68.4) |
+| 3 | Pipe discovery file (E3) | User profile -> host | 32-hex name shape, 4096-byte read cap, fail-closed, exclusive claim | covered |
+| 4 | Extension popup messages (E4) | Popup/content/page -> worker | `isExtensionPage` id+no-tab+own-URL gate (`sender.js:8`), node-pinned | covered |
+| 5 | Alt+Click bypass (E4) | Content script -> worker | Own-id gate + (tab,url,3s) binding (`sender.js:21`, `eligibility.js`) | covered |
+| 6 | Browser download items (E5) | Browser -> native host | http(s) gate, eligibility before pause, Secure-cookie filter for http (`background.js:119`) | covered |
+| 7 | CLI args incl. URL forward (E6) | Local launch -> app | Fixed flag set, http(s)-only URL capture (`main.rs:59`), single-instance forward over gated pipe | covered; smoke profile-sharing accepted-risk (documented) |
+| 8 | Clipboard chip / hash match (E7) | Any app's clipboard -> intake | User-confirmed add only; hash binds to exactly one URL | accepted-risk (own clipboard) |
+| 9 | Drag-drop `.url`/paths (E8) | Dropped Shell items -> intake | Same engine intake validation as manual add | covered |
+| 10 | HTTP probe + transfers (E10) | Remote server -> engine | Guarded redirects (strip Cookie/Auth/Referer cross-origin, downgrade reject), no cookie store, restricted headers (`http.rs:102`) | covered (LG-SEC-04 rejected) |
+| 11 | Range bodies / resume (E10/E14) | Remote server + `.meta` -> `.part` | Strong-validator gate (`http.rs:280/322`), Content-Range bound checks, partition validation (`model.rs:82`) | covered |
+| 12 | Remote ZIP listing/extraction (E11) | Remote server -> extractor | CD byte/entry caps, per-entry+total budgets, CRC-32, MOTW (`remote_zip.rs:27`) | covered |
+| 13 | Local archive extraction (E12) | Downloaded bytes -> filesystem | Entry/CD precheck, 50k/16GiB written-byte budgets, zip-slip + symlink rejection, `create_new` writes (`archive.rs:115`) | covered |
+| 14 | `state.toml`/`config.toml` (E13) | On-disk profile -> engine | 16 MiB capped reads, path re-derivation, DPAPI-sealed referrer/proxy, `.corrupt` rotation | covered; signed URLs plaintext = LG-SEC-01 P3 accepted-risk |
+| 15 | Update feed + packages (E15) | Network/GitHub -> installer | Ed25519-pinned feed, replay guard, strict asset URL rebuild, checksum verify (`app_update.rs:497/524`) | covered |
+| 16 | Manual release check (E15) | GitHub API -> UI link | Fixed API URL, body cap, release-URL host pin (`update.rs:16`) | covered |
+| 17 | Shell open/reveal/recycle (E16) | Row/file -> Windows shell | http(s)-only URL gate (`win32_shell.rs:209`), user click, background-thread COM | covered |
+| 18 | Native-host auto-launch (E18) | Browser msg -> process | Exact sibling path, no shell/args (`leanget_host.rs:475`) | covered |
+| 19 | Portable-mode flag (S5) | Exe folder -> data dir | Existence check only (`config.rs:877`) | LG-SEC-06 rejected (binary trust dominates) |
+| 20 | Build/release supply chain | Internet -> shipped binaries | SHA-pinned actions, `--locked`, audit gate, `/DEPENDENTLOADFLAG:0x800`, crt-static | covered statically; LG-SEC-08 dummy-DLL + LG-SEC-09 vpk hash = needs_validation (PC) |
+
+### 68.2 Table 2 - STRIDE per component (no blank cells)
+
+| Component | S (Spoofing) | T (Tampering) | R (Repudiation) | I (Info disclosure) | D (Denial of service) | E (Elevation of privilege) |
+|---|---|---|---|---|---|---|
+| Native host (E1/E3/E18) | Exact pipe-server image gate; 32-hex pipe name (`leanget_host.rs:176`) | CR/LF framing rejection; length-prefixed parse | n/a - stateless forwarder, errors returned to extension | Response cap prevents oversized echo; errors carry no payload data | 256 KiB inbound cap; bounded probe/discovery/exchange budgets | Spawns only sibling exe by absolute path, no args |
+| Named pipe (E2) | Current-user DACL + sibling-image client gate (`ipc.rs:549`) | Line cap, batch cap, command sanitization strips target_dir/hash (`ipc.rs:980`) | Refusals logged via redacted diag log (`ipc.rs:1016`) | Discovery-file ACL + DACL; other users cannot connect (live check PC) | 16 instances / 8 workers, read+drain timeouts | Pipe client cannot set write dir or expected hash |
+| Extension worker (E4/E5) | Sender matrix: popup-only cookies/batch (`sender.js:8`) | Page labels via textContent only; http(s)-only flows | n/a - badge/status reflects host replies only | Cookies only for user-initiated downloads; Secure filtered on http | Oversize batch items skipped+reported; native timeout race | Content script can at most trigger Alt bypass for its own tab's exact URL |
+| Engine intake (E6-E9) | n/a - local user input is the principal | CRLF/header validation, userinfo strip at ingestion (`http.rs:389`) | Row history in state.toml (removable by user) | Cookies/userinfo memory-only; referrer+proxy DPAPI-sealed | State caps (rows, rules) at load truncate with log line | Pipe sanitization blocks remote target-dir control (see pipe row) |
+| HTTP probe/transfer (E10) | TLS via rustls webpki defaults; no insecure opt-out exists | Redirect origin-guard + downgrade reject (`http.rs:92/102`) | n/a - transport only | Cross-origin strip of Cookie/Auth/Referer; no cookie store | Header/read-idle timeouts; 10-hop redirect cap; host 429/503 backoff | n/a - runs with user token, no listener, no ambient authority |
+| Remote ZIP (E11) | n/a - server is data, never authority | CRC-32 per entry; If-Range on fetches | n/a - user-initiated inspect/extract | Same-origin-only credential attachment (`engine.rs:298` region) | CD 8 MiB / 10k entries; 512 MiB entry / 16 GiB total budgets | Extraction via create_new + checked dirs (archive row) |
+| Archive extractor (E12) | n/a - archive bytes are untrusted input | Zip-slip rejection, symlink/hardlink refusal, bounded written-byte copy (`archive.rs:236`) | Skipped-entry count surfaced on the row (`extract_error`, redacted) | MOTW redacted; no path leakage beyond user's own folder | 50k entries / 16 GiB; EOCD precheck before parse allocations | create_new writes; planted symlink fails closed (`archive.rs:45`) |
+| Persisted state (E13/E14) | n/a - profile is the user's own trust domain | 16 MiB read cap, `.corrupt` rotation, path re-derivation at load (`config.rs:536`) | n/a - local file, no multi-party audit need | LG-SEC-01 P3: signed URLs plaintext (documented accepted-risk) | Row/rule truncation caps; meta segment partition validation | No HKLM writes anywhere; config/state only in user profile or portable data |
+| Update path (E15) | Ed25519 pinned-key feed signature (`app_update.rs:524`) | Replay guard; asset URL rebuilt from validated parts; package checksum | Highest-seen version persisted locally (`app_update.rs:172`) | Feed fetch sends only `User-Agent: LeanGet/<v>` | Body caps (1 MiB feed / 4 KiB sig / package cap); shared timeouts | Install only on explicit user restart click; manual check only displays a pinned URL |
+| Shell/tray/hooks (E16/E17) | n/a - OS shell verbs on user click | http(s)-only URL open gate (`win32_shell.rs:209`) | n/a - shell actions are user-initiated | external_error text redacted before diag/UI | Shell actions on background threads with spawn-failure notes | No elevation paths; HKCU-only registration (`native_host_reg.rs`) |
+
+### 68.3 Severity-ranked summary
+
+- **Solid:** the browser bridge (dual-direction caps, image gates both ways,
+  sender matrix), redirect credential hygiene (origin-guarded manual hops,
+  downgrade rejection, no cookie store), resume integrity (strong-validator
+  gate, bounded range responses), archive extraction (pre-parse caps,
+  written-byte budgets, create_new writes, MOTW fail-closed for executables),
+  update verification (Ed25519 + replay guard + rebuilt asset URLs), and
+  at-rest secret handling (cookies/userinfo memory-only, referrer/proxy
+  DPAPI-sealed, central redaction of every durable log line).
+- **Dangerous:** nothing P1/P2 was confirmed. The single static-confirmed
+  item is **LG-SEC-01 (P3, conditional reachability)**: signed download URLs
+  rest in plaintext in `state.toml` and, during a download, in the `.meta`
+  file inside the (possibly synced/shared) download folder. It is documented
+  accepted risk in PRIVACY.md sections 4-5, and the fix (DPAPI-sealing the
+  stored URL) needs a Windows resume/canonicalization validation pass.
+- **Highest-priority fix:** seal the `.leanget.meta` URL with the existing
+  DPAPI helper (smallest blast radius of LG-SEC-01: the meta file is the
+  copy that leaves the profile directory), then decide on the state-row URL
+  with the same validation matrix. Everything else is either rejected with
+  evidence (LG-SEC-02/04/05/06/07) or needs a Windows runtime check
+  (LG-SEC-08/09, live pipe DACL).
+
+### 68.4 Exact PC validation steps (pwsh, repo root, branch `rolarocka/leanget-sec-audit-1-5`)
+
+```pwsh
+# 0. Baseline + full gate on this branch (docs-only rounds: expect green,
+#    nothing weakened):
+git log --oneline -6
+.\scripts\verify.ps1
+
+# 1. Rust pins cited in sections 65-68 (must all stay green):
+cargo test cookies_are_not_serialized
+cargo test url_userinfo_credentials_are_memory_only
+cargo test cross_origin_redirect_does_not_forward_cookies_or_full_referrer
+cargo test redirect_scheme_rejection
+cargo test content_range
+cargo test archive_target_total_path_and_depth_are_capped
+cargo test verify_feed_signature
+
+# 2. Live pipe DACL + discovery ACL (S3 blocked item): start LeanGet, then
+#    confirm the pipe DACL lists only the current user (plus SYSTEM/Admins)
+#    and ipc-pipe is user-readable only; from a second local user (or a
+#    low-integrity token) a pipe connect must be denied.
+#    (Reusable probe shapes already exist as unit tests in ipc.rs:1459+;
+#    this step is the live-readback those tests cannot do from Linux.)
+
+# 3. LG-SEC-08 dummy-DLL test (RUNBOOK section 11): portable copy in
+#    Downloads + planted dummy dwmapi.dll/dxgi.dll beside the exe, launch,
+#    confirm the System32 copies win. Smoke only on the portable copy.
+
+# 4. LG-SEC-01 fix validation (only if the owner adopts the fix sketch):
+#    seal PartMeta.url via DPAPI, then download -> kill mid-transfer ->
+#    restart -> resume, and confirm duplicate-URL matching still works;
+#    legacy plaintext .meta must still load (migration) exactly once.
+
+# 5. LG-SEC-09: decide vpk hash pinning (.config/dotnet-tools.json) and
+#    re-run a workflow_dispatch build to confirm the publish step stays
+#    tag-gated and the audit job still gates the build job.
+```
+
+### 68.5 Residual gaps / out of scope
+
+- All cargo-claimed behaviour (clippy/test/build, portable smoke) is
+  UNVERIFIED on this host (no MinGW); the pc steps above are the exact
+  remedy and were not retried per the audit charter.
+- Live Windows readbacks not done here: pipe DACL/discovery ACL, dummy-DLL
+  load order, DPAPI seal/unseal round-trip under a second user, Velopack
+  apply/restart on a real install.
+- Not audited: GPUI framework internals, Chromium extension-platform
+  guarantees (sender objects, cookie-store isolation), the Inno Setup
+  script beyond its input list, `packaging/release-local.ps1` execution,
+  third-party crate code beyond version/lockfile posture, and any
+  production endpoint (no live traffic was generated - synthetic fixtures
+  and static traces only).
+- Finder != validator: the dispatched independent verifier re-checks every
+  file:line cite and classification above before merge; disagreements
+  should be recorded as amendments to sections 64-68, not silent edits.
+
+### 68.6 Gates (S5 + final)
+
+| Gate | Result |
+|---|---|
+| `node extension/{batch,sender,protocol,eligibility,timeout}.test.js` | PASS 5/5 (every round S1-S5) |
+| `git diff --check` + trailing-whitespace grep on touched files | PASS (every round) |
+| Code fixes landed | none - no finding met the static-confirmed + host-provable bar (LG-SEC-01 is static-confirmed P3 but its fix needs Windows resume validation, so it ships as a documented fix sketch per the fix rule; no perf invariant was touched) |
+| `cargo *windows*` | NOT RETRIED (no MinGW) - UNVERIFIED, PC steps in 68.4 |
