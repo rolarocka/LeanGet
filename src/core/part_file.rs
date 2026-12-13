@@ -67,12 +67,18 @@ pub(in crate::core) fn sync_meta_from_work(table: &Mutex<WorkTable>, meta: &mut 
 /// the snapshot task cannot run; a later tick retries.
 pub(in crate::core) async fn sync_meta_from_work_async(
     table: Arc<Mutex<WorkTable>>,
-    mut meta: PartMeta,
+    meta: &PartMeta,
 ) -> PartMeta {
-    let fallback = meta.clone();
+    // Borrow the caller's meta instead of moving a clone in: the one working copy below is
+    // the only clone on the success path (previously the call-site clone plus an upfront
+    // fallback clone that the success path dropped). On task failure the borrow is still
+    // live and untouched - the blocking task only ever mutates its own copy - so the
+    // fallback is cloned from it in the `Err` branch only, with the same returned value
+    // (and the same diag note) as the old upfront fallback.
+    let mut working = meta.clone();
     match tokio::task::spawn_blocking(move || {
-        sync_meta_from_work(&table, &mut meta);
-        meta
+        sync_meta_from_work(&table, &mut working);
+        working
     })
     .await
     {
@@ -81,7 +87,7 @@ pub(in crate::core) async fn sync_meta_from_work_async(
             crate::io::diag::note(&format!(
                 "resume-metadata snapshot task failed; keeping the previous counters: {err}"
             ));
-            fallback
+            meta.clone()
         }
     }
 }
@@ -292,7 +298,8 @@ mod tests {
             next_unclaimed: 0,
         }));
 
-        let updated = sync_meta_from_work_async(table, sample_meta()).await;
+        let input = sample_meta();
+        let updated = sync_meta_from_work_async(table.clone(), &input).await;
         assert_eq!(
             updated.segments,
             vec![
@@ -310,14 +317,41 @@ mod tests {
                 },
             ]
         );
+        // The borrowed input is never mutated by the snapshot: the blocking
+        // task works on its own copy, so the caller's meta (and the Err-branch
+        // fallback cloned from it) still holds the previous counters.
+        assert_eq!(
+            input.segments,
+            vec![SegmentState {
+                index: 0,
+                start: 0,
+                end: 511,
+                downloaded: 128,
+            }]
+        );
 
-        // A second sync rewrites the same segments buffer in place (clear +
-        // push within capacity) instead of allocating a fresh Vec.
-        let segments_ptr = updated.segments.as_ptr();
-        let updated = sync_meta_from_work_async(Arc::clone(&table), updated).await;
-        assert_eq!(updated.segments.as_ptr(), segments_ptr);
+        // A second sync of the returned meta yields the same counters.
+        let updated = sync_meta_from_work_async(Arc::clone(&table), &updated).await;
         assert_eq!(updated.segments.len(), 2);
         assert_eq!(updated.segments[1].downloaded, 44);
+    }
+
+    // R10 pin, relocated to the seam that guarantees it: `sync_meta_from_work`
+    // itself rewrites the caller's segments buffer in place (clear + push
+    // within capacity) instead of allocating a fresh Vec per sync.
+    #[test]
+    fn meta_sync_reuses_the_segments_buffer_across_syncs() {
+        let table = Mutex::new(WorkTable {
+            segments: vec![active_segment(0, 128, 255), active_segment(256, 300, 511)],
+            next_unclaimed: 0,
+        });
+        let mut meta = sample_meta();
+        sync_meta_from_work(&table, &mut meta);
+        let segments_ptr = meta.segments.as_ptr();
+        sync_meta_from_work(&table, &mut meta);
+        assert_eq!(meta.segments.as_ptr(), segments_ptr);
+        assert_eq!(meta.segments.len(), 2);
+        assert_eq!(meta.segments[1].downloaded, 44);
     }
 
     #[tokio::test]
@@ -326,7 +360,8 @@ mod tests {
             segments: vec![],
             next_unclaimed: 0,
         }));
-        let updated = sync_meta_from_work_async(empty, sample_meta()).await;
+        let input = sample_meta();
+        let updated = sync_meta_from_work_async(empty, &input).await;
         assert_eq!(
             updated.segments,
             vec![SegmentState {
@@ -388,10 +423,12 @@ mod tests {
                 probe_flag.store(true, Ordering::SeqCst);
             });
 
+            let input_a = sample_meta();
+            let input_b = sample_meta();
             let snapshots = async {
                 tokio::join!(
-                    sync_meta_from_work_async(Arc::clone(&table_a), sample_meta()),
-                    sync_meta_from_work_async(Arc::clone(&table_b), sample_meta())
+                    sync_meta_from_work_async(Arc::clone(&table_a), &input_a),
+                    sync_meta_from_work_async(Arc::clone(&table_b), &input_b)
                 )
             };
             tokio::pin!(snapshots);
