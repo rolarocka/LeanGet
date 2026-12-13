@@ -3764,3 +3764,114 @@ attempt - is environment-blocked here and itemized in 68.4, explicitly
 | `node extension/{batch,sender,protocol,eligibility,timeout}.test.js` | PASS 5/5 (unchanged; no JS fix was needed) |
 | `git diff --check` + trailing-whitespace grep on touched files | PASS |
 | Live DACL / cross-user pipe connect | UNVERIFIED (Windows-only) - PC steps in 68.4 |
+
+## 67. Security audit round S4 - network trust - 2026-12-13 (static)
+
+Scope: reqwest client configuration, redirect policy, credential forwarding
+on cross-origin redirects, scheme downgrade, `If-Range` strong-validator
+gate, range-response bounds, DNS/private-IP boundary.
+
+### 67.1 Client configuration - covered
+
+`build_http_client_with_redirects` (`src/core/http.rs:34`) is the single
+factory: 15 s connect timeout, tcp-nodelay, bounded connection pool
+(16 idle/host, 60 s), `.no_gzip()` (identity bytes only - a decompressed
+body would shift every range offset), `.referer(false)` (reqwest never
+auto-sends the previous hop as Referer, which would leak signed URLs).
+TLS verification is reqwest/rustls defaults (webpki roots, no
+`danger_accept_invalid_certs` anywhere - grep-verified). **Cookie store is
+off**: the builder never calls `cookie_store(true)`/`cookie_provider`, and
+the reqwest 0.12 default is `cookie_store: None` (verified against the
+vendored reqwest source: `config.cookie_store` defaults to `None`, and the
+`CookieService` is a pass-through without one) - so Set-Cookie from a server
+is never stored or replayed; the only Cookie header ever sent is the
+per-download browser value, attached explicitly.
+
+Two clients exist per proxy config: `client` (reqwest `Policy::limited(10)`)
+and `transfer_client` (redirectless). Every production send path was traced:
+probe (`http.rs:671/717`), single-stream (`task.rs:552`), ranged (via
+`transfer_http_client()` re-read per attempt, LG-015), Remote ZIP
+(`remote_zip.rs:466`), manual update check (`update.rs`, caller passes the
+transfer client, `engine.rs:920` region) and the Velopack source (caller
+passes `transfer_http_client()`, `engine.rs:931` region) all execute through
+`send_with_origin_guarded_redirects` with the **redirectless** client -
+`send_with_cancel_redirectless` re-selects `transfer_http_client()`
+internally (`http.rs:630`), so a `RequestBuilder` created from the follow
+client cannot smuggle reqwest's auto-redirect in (the builder does not bake
+its client; `execute` is called on the transfer client).
+
+### 67.2 Redirect handling - covered
+
+`send_with_origin_guarded_redirects` (`http.rs:102`): follows only
+301/302/303/307/308 (a 304 with a `Location` is a normal response, pinned by
+test), max 10 hops, userinfo in `Location` stripped before the next hop
+(returned Authorization dropped), HEAD never rewritten to GET, and on an
+origin change `Referer`, `Cookie` and `Authorization` are removed before the
+next request is built. Scheme gate (`http.rs:92`): non-http(s) targets and
+https->http downgrades are rejected (`LG-008`), pinned by
+`redirect_scheme_rejection_covers_https_downgrade_and_foreign_schemes` and
+the `file://` end-to-end test. Requests that *may* still be redirected
+additionally never carry the full referrer (origin-only,
+`attach_headers(full_referrer=false)`), so even a same-host redirector
+cannot harvest the page URL.
+
+#### LG-SEC-04 - follow-client exists beside the guarded transfer client
+
+- Classification: **rejected** (hypothesis disproved by caller trace in
+  67.1 - no send path uses the follow client with credentials attached).
+  Defense-in-depth note: the seam is safe today only because
+  `send_with_cancel_redirectless` and every other caller re-select the
+  transfer client explicitly; a future caller that does
+  `self.http_client().get(url).send()` would silently regain auto-redirect
+  (incl. https->http downgrade following) with headers attached.
+  Optional hardening (PC-verifiable): rename the follow client or make
+  `http_client()` test-only. Not coded here (no reachable sink).
+
+### 67.3 Resume integrity (`If-Range`) - covered
+
+- `strong_validator` (`http.rs:280`) accepts only a strong ETag, or an
+  IMF-fixdate Last-Modified that is at least 1 s older than the response
+  `Date` (same-second validators are unusable and rejected).
+- `can_resume_meta` (`http.rs:322`) requires a validator match **and** a
+  sendable `If-Range`; a Last-Modified-only match without a usable
+  validator never resumes (no same-size splice path). Weak ETags never
+  authorize a resume (`validators_match`, `http.rs:300` region).
+- Ranged workers re-validate per attempt: a 206 must carry a parseable
+  `Content-Range` whose start, end and total match the request and probe
+  (`ranged.rs:686` region); an overlong 206 body is capped to the segment
+  (`ranged.rs:1905` test), gzip-encoded 206 is rejected (`http.rs:1704`
+  test). A validator/total mismatch restarts instead of mixing parts
+  (segment restart path in `ranged.rs`), and encoded bodies are refused
+  because bytes would shift offsets.
+
+### 67.4 DNS / private-IP boundary - accepted risk, by product definition
+
+- Classification: **rejected as a finding / accepted-risk** (source: task
+  instruction + product definition - the user explicitly downloads
+  arbitrary URLs; blocking RFC1918/loopback targets would break legitimate
+  intranet downloads the product exists for).
+- Boundary statement: LeanGet holds no ambient authority beyond the user's
+  own token and network position (no privileged fetches, no listener to
+  bounce through); a URL only ever reaches the network because the user (or
+  their explicit browser action) queued it, and the engine only ever speaks
+  HTTP/HTTPS to it. The two non-user-driven fetchers are pinned: the manual
+  release check (fixed `api.github.com` URL, S5) and the Velopack feed
+  (fixed base + Ed25519 signature, S5). No SSRF blocker is proposed -
+  inventing one would be a product break, per the audit charter.
+
+### 67.5 Filename trust from headers - covered
+
+`Content-Disposition` (incl. RFC 5987 `filename*`, windows-1252/latin1
+charsets) and the URL path and the browser hint all funnel through
+`resolve_filename` -> `sanitize_windows_filename` on every path
+(`src/core/filename.rs:270`); an HTML interstitial without `attachment`
+is refused as a web page instead of being saved as a file
+(`is_html_interstitial`). Full sanitizer evidence is in S5 (section 68).
+
+### 67.6 Gates (S4)
+
+| Gate | Result |
+|---|---|
+| `node extension/{batch,sender,protocol,eligibility,timeout}.test.js` | PASS 5/5 |
+| `git diff --check` + trailing-whitespace grep on touched files | PASS |
+| Rust redirect/range pins cited above | UNVERIFIED here (no MinGW) - PC steps in 68.4 |
