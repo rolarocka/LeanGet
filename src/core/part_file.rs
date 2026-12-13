@@ -214,12 +214,13 @@ fn save_part_meta_owned(path: &Path, stored: PartMeta) -> bool {
     save_part_meta_with(path, stored, crate::io::dpapi::seal_for_storage)
 }
 
-/// Minimum spacing between seal-failure diag lines for one meta path: the
-/// first failure notes immediately, repeats note at most once per hour. A
-/// persistent DPAPI failure otherwise adds one log line per 5 s tick forever.
+/// Minimum spacing between meta-save failure diag lines for one meta path
+/// (seal, encode, and write failures share it): the first failure notes
+/// immediately, repeats note at most once per hour. A persistent failure
+/// otherwise adds one log line per 5 s tick forever.
 const SEAL_FAILURE_NOTE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60 * 60);
 
-/// Last seal-failure note per meta path (process-lifetime).
+/// Last meta-save failure note per meta path (process-lifetime).
 static SEAL_FAILURE_LAST_NOTED: std::sync::LazyLock<
     Mutex<std::collections::HashMap<PathBuf, Instant>>,
 > = std::sync::LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
@@ -239,9 +240,14 @@ fn seal_failure_note_due(
     }
 }
 
-/// Notes a seal failure through the throttle above; the save is refused
-/// either way, throttling only quiets the log.
-fn note_seal_failure(path: &Path, err: &str) {
+/// Notes a meta-save failure through the per-path hourly throttle: the
+/// 5 s snapshot tick would otherwise repeat the same line forever for a
+/// persistent failure. The outcome (the save is refused/skipped) is the
+/// same either way; throttling only quiets the log. All three failure
+/// kinds (seal, encode, write) share this map and interval, so a path
+/// notes at most once per hour in total, with the message of the kind
+/// that actually failed.
+fn note_throttled_save_failure(path: &Path, message: String) {
     let now = Instant::now();
     {
         // Poison recovery mirrors `diag::append_line`: a panic while holding
@@ -255,10 +261,19 @@ fn note_seal_failure(path: &Path, err: &str) {
         }
         guard.insert(path.to_path_buf(), now);
     }
-    crate::io::diag::note(&format!(
-        "refusing to save resume metadata with an unsealed URL for {}: {err}",
-        path.display()
-    ));
+    crate::io::diag::note(&message);
+}
+
+/// Notes a seal failure through the throttle above; the save is refused
+/// either way.
+fn note_seal_failure(path: &Path, err: &str) {
+    note_throttled_save_failure(
+        path,
+        format!(
+            "refusing to save resume metadata with an unsealed URL for {}: {err}",
+            path.display()
+        ),
+    );
 }
 
 /// [`save_part_meta`] with an injectable sealer (mirrors `seal_referrers_with`
@@ -291,17 +306,23 @@ where
     let bytes = match serde_json::to_vec(&stored) {
         Ok(bytes) => bytes,
         Err(err) => {
-            crate::io::diag::note(&format!("failed to encode resume metadata: {err}"));
+            note_throttled_save_failure(
+                path,
+                format!("failed to encode resume metadata: {err}"),
+            );
             return false;
         }
     };
     match atomic_fs::write_atomic(path, &bytes) {
         Ok(()) => true,
         Err(err) => {
-            crate::io::diag::note(&format!(
-                "failed to save resume metadata for {}: {err}",
-                path.display()
-            ));
+            note_throttled_save_failure(
+                path,
+                format!(
+                    "failed to save resume metadata for {}: {err}",
+                    path.display()
+                ),
+            );
             false
         }
     }
