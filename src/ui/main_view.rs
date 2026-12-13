@@ -3180,9 +3180,9 @@ impl Render for MainView {
                     let is_running = item.status.is_active();
                     let is_queued = matches!(item.status, DownloadStatus::Queued);
                     let is_finalizing = matches!(item.status, DownloadStatus::Finalizing);
-                    let target_path = item.target_path.clone();
-                    let part_path = item.part_path.clone();
-                    let item_url = item.url.clone();
+                    // No upfront path/url clones: the menu re-renders every frame while
+                    // open, and the click closures below capture `Arc` clones of the
+                    // already-shared row (`item`) and clone the field only at click time.
                     let has_computed_hash = matches!(
                         self.hash_states.get(&id),
                         Some(HashVerifyState::Computed(_))
@@ -3227,9 +3227,9 @@ impl Render for MainView {
                                         |_, _, cx| cx.stop_propagation(),
                                     )
                                     .when(is_completed, |m| {
-                                        let open_path = target_path.clone();
-                                        let rev_path = target_path.clone();
-                                        let sha_path = target_path.clone();
+                                        let open_row = Arc::clone(&item);
+                                        let rev_row = Arc::clone(&item);
+                                        let sha_row = Arc::clone(&item);
                                         m.child(context_menu_item(
                                             theme,
                                             "ctx-open",
@@ -3239,7 +3239,7 @@ impl Render for MainView {
                                             ctx_focused(&menu, "ctx-open", window),
                                             cx,
                                             move |this, _, cx| {
-                                                shell::open_file(open_path.clone());
+                                                shell::open_file(open_row.target_path.clone());
                                                 this.context_menu = None;
                                                 cx.notify();
                                             },
@@ -3253,9 +3253,7 @@ impl Render for MainView {
                                             ctx_focused(&menu, "ctx-reveal", window),
                                             cx,
                                             move |this, _, cx| {
-                                                shell::reveal(
-                                                    rev_path.clone(),
-                                                );
+                                                shell::reveal(rev_row.target_path.clone());
                                                 this.context_menu = None;
                                                 cx.notify();
                                             },
@@ -3286,7 +3284,7 @@ impl Render for MainView {
                                                 ctx_focused(&menu, "ctx-sha", window),
                                                 cx,
                                                 move |this, _, cx| {
-                                                    this.verify_sha256(id, sha_path.clone(), cx);
+                                                    this.verify_sha256(id, sha_row.target_path.clone(), cx);
                                                     this.context_menu = None;
                                                     cx.notify();
                                                 },
@@ -3372,7 +3370,7 @@ impl Render for MainView {
                                     .when(!is_completed, |m| {
                                         // The partial file exists while the download runs; if it
                                         // does not, the async reveal falls back to the parent folder.
-                                        let rev_path = part_path.clone();
+                                        let rev_row = Arc::clone(&item);
                                         m.child(context_menu_item(
                                             theme,
                                             "ctx-reveal-part",
@@ -3382,15 +3380,13 @@ impl Render for MainView {
                                             ctx_focused(&menu, "ctx-reveal-part", window),
                                             cx,
                                             move |this, _, cx| {
-                                                shell::reveal(
-                                                    rev_path.clone(),
-                                                );
+                                                shell::reveal(rev_row.part_path.clone());
                                                 this.context_menu = None;
                                                 cx.notify();
                                             },
                                         ))
                                     })
-                                    .when(looks_like_zip_url(&item_url), |m| {
+                                    .when(looks_like_zip_url(&item.url), |m| {
                                         let zip_item = (*item).clone();
                                         m.child(context_menu_item(
                                             theme,
@@ -3415,7 +3411,7 @@ impl Render for MainView {
                                         cx,
                                         move |this, _, cx| {
                                             cx.write_to_clipboard(ClipboardItem::new_string(
-                                                item_url.clone(),
+                                                item.url.clone(),
                                             ));
                                             this.context_menu = None;
                                             cx.notify();
