@@ -193,7 +193,24 @@ jobs:
 
       - name: Install pinned Velopack CLI
         shell: pwsh
-        run: dotnet tool install --global vpk --version 1.2.161
+        # LG-SEC-09: download the exact nupkg, verify its pinned SHA-256
+        # (fail closed on mismatch), then install from the verified local
+        # package only. '--source' replaces all NuGet configuration, so the
+        # install cannot silently fall back to a different NuGet.org copy.
+        # The hash was computed from the published vpk.1.2.161.nupkg
+        # (146,897,348 bytes; its SHA-512 base64 also matches the blob's
+        # x-ms-meta-sha512 header). Recompute it before any version bump.
+        run: |
+          $vpkVersion = '1.2.161'
+          $vpkSha256 = 'ac9be73846d9a7a76483f8684abd1503cd50703b992727429dcdc045589c5e08'
+          $vpkFeed = Join-Path $env:RUNNER_TEMP 'vpk-feed'
+          New-Item -ItemType Directory -Force -Path $vpkFeed | Out-Null
+          $nupkg = Join-Path $vpkFeed "vpk.$vpkVersion.nupkg"
+          Invoke-WebRequest -Uri "https://api.nuget.org/v3-flatcontainer/vpk/$vpkVersion/vpk.$vpkVersion.nupkg" -OutFile $nupkg
+          $actual = (Get-FileHash -Algorithm SHA256 -Path $nupkg).Hash.ToLowerInvariant()
+          if ($actual -ne $vpkSha256) { throw "vpk nupkg SHA-256 mismatch (expected $vpkSha256, got $actual); refusing to install" }
+          dotnet tool install --global vpk --version 1.2.161 --source $vpkFeed
+          if ($LASTEXITCODE) { throw "dotnet tool install vpk failed with exit code $LASTEXITCODE" }
 
       - name: Package portable ZIP, Velopack installer and SHA-256 checksums
         shell: pwsh
