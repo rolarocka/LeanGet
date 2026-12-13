@@ -699,7 +699,7 @@ pub(crate) fn contains_ascii_case_insensitive(haystack: &str, needle: &str) -> b
         window
             .iter()
             .zip(needle)
-            .all(|(h, n)| h.to_ascii_lowercase() == n.to_ascii_lowercase())
+            .all(|(h, n)| h.eq_ignore_ascii_case(n))
     })
 }
 
