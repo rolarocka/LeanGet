@@ -4,6 +4,8 @@ All notable changes to **LeanGet** are documented in this file.
 
 ## [Unreleased]
 
+## [0.1.8] - 2026-12-13
+
 ### Security
 - **Resume-metadata URLs DPAPI-sealed at rest (LG-SEC-01a, RUNBOOK §69):** the URL in `<target>.leanget.meta` is now sealed with Windows DPAPI (`dpapi1:` ciphertext) on save and unsealed at load; legacy plaintext meta files load and re-seal on the next save, a meta sealed for another user/machine is discarded (fresh start) instead of resuming, and a sealing failure skips that tick's snapshot rather than ever writing plaintext. The `state.toml` row URL stays plaintext by documented decision (§69.0b: the portable data directory must travel across machines, which DPAPI seals cannot). **Release workflow (LG-SEC-09):** the Velopack CLI `vpk` is now fetched as the exact pinned nupkg, verified against a pinned SHA-256 before installation, and installed from the verified local package only. **Diagnostics (LG-SEC-02 hardening):** console duplicates of error-bearing log lines (IPC, legal notices, config backup, native-host/tray failures) now run through the same redaction as the durable log. Windows compile/runtime validation is a PC gate (§69.1).
 
