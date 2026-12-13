@@ -2956,3 +2956,168 @@ Still UNVERIFIED: hours-long running (any slow residual growth), the
 Sandbox composition retry on a virtual display, and sentinel visibility
 under every shell theme. Upstream zed#68164 stays on file; revisit if GPUI
 fixes platform drop.
+
+## 60. Performance baseline audit P-01..P-06 - 2026-12-13 (Linux host, static)
+
+Scope: verify, do not rebuild. Starting commit
+`8b435b0046b11954a94d25a975db1cb0110b080e` (branch
+`rolarocka/leanget-perf-audit`, = `main@8b435b0`). Environment: Linux
+aarch64 PRoot host (kernel 6.17, 4 cores, ~10 GB RAM), rustc/cargo
+1.100.1 (2026-11-25) with only the `aarch64-unknown-linux-gnu` target
+installed, node present, **no pwsh, no MinGW, no
+`x86_64-pc-windows-gnu` target**. All live Windows numbers below are
+therefore UNVERIFIED on this host; owner for every Windows-only cell is
+the PC. No code change was kept: the change rule (>=10% core-metric gain
+on a repeatable A/B) cannot be measured for the GPUI/tray surface here,
+so nothing was implemented and nothing had to be reverted.
+
+### 60.1 P-01..P-06 verified in code (file:line)
+
+Section 16 labels only P-02/P-03/P-04/P-06 in-row; the two unlabeled rows
+map to P-01 (snapshot rows) and P-05 (snapshot revision) by elimination.
+The evidence below is independent of that mapping.
+
+| Lever | State | Evidence |
+|---|---|---|
+| P-01 snapshot rows (Arc-shared, COW) | DONE | `src/core/model.rs:223` `EngineSnapshot.items: Arc<VecDeque<Arc<DownloadItem>>>` (row-level `Arc`, stronger than section 16's shorthand); `src/core/engine.rs:193` state field, `:190-191` COW comment, `:224/:227` `Arc::make_mut` per deque/row, `:1334` `push_front`, `:2435/:2480` `build_snapshot` shares one `Arc` clone (O(1)) |
+| P-05 snapshot revision (`ids_revision`) | DONE | `src/core/model.rs:245` field; bumped only at insert `src/core/engine.rs:1335`, remove `:1853` (`cancel_remove`), clear-completed `:1903` (only when `changed`), task-side remove `src/core/task.rs:181`; published `:2492`. Gated consumers: `src/ui/main_view.rs:621/:669`, `src/ui/mod.rs:580`, `src/main.rs:624`. Progress/status writes do not bump it (pinned by tests `engine.rs:3770/:3780/:3815/:3865`) |
+| P-02 blocking fs off the net loop | DONE | `src/core/part_file.rs:67/:87/:115/:123/:130/:135/:152` `spawn_blocking` helpers (positional write, sync, meta load/save, remove, mkdir, reserve); `src/core/ranged.rs:23` `WRITE_BUF_BYTES = 256 * 1024`, `:286/:296` async `flush_segment_buf` takes the bounds lock inside the blocking closure; state persister and finalization jobs also run on the runtime blocking pool (`src/core/engine.rs:2256/:2308/:2395`) |
+| P-03 visible-row rendering | DONE (1 residual alloc, see 60.3) | `src/ui/main_view.rs:2250-2262` collects filtered **indices** only; `:2266` `uniform_list` processor clones only visible rows (`:2276` borrows `items.get(row_ix)` behind a cloned snapshot `Arc`). Search: `src/ui/mod.rs:692` `contains_ascii_case_insensitive`, used at `main_view.rs:2257` - no per-row lowercase `String` |
+| P-04 progress sampling (single pass) | DONE | `src/core/engine.rs:2078` `sample_active_progress`: builds one `HashMap<DownloadId, …>` (`:2088`) and applies it in one pass over rows (`:2138`); called from the 20 Hz ticker `:2049`. Test: `engine.rs:3876` `sample_active_progress_updates_every_active_row_in_one_pass` |
+| P-06 theme/cfg once per render | DONE | `src/ui/main_view.rs:2153-2154` resolves `config_arc` + `ThemeTokens::from_config` once per render; `:2264-2265` passes `row_theme`/`show_segment_progress` captures into the `uniform_list` processor instead of re-resolving per paint |
+
+Architecture invariants re-confirmed statically: 2-worker runtime
+`src/core/engine.rs:84-86` (`worker_threads(2)`, thread name
+`leanget-net`); segments clamp 1-8 `src/config.rs:408` /
+`engine.rs:427`, default 4 `src/config.rs:330`; work-stealing splits the
+largest remainder `src/core/ranged.rs:219` `claim_or_steal_segment`
+(victim = max remaining `:242`, split in half `:253`, floor
+`MIN_SPLIT_HALF_BYTES = 512 KiB` `:51`, cap `MAX_DYNAMIC_SEGMENTS = 64`
+`:53` - there is no literal "5% tail" constant; the tail floor is the
+512 KiB split minimum, so a <1 MiB remainder is never split and cannot
+crawl via stealing); 20 Hz ticker `engine.rs:37`
+(`SNAPSHOT_INTERVAL_MS = 50`), `:2042-:2050` with `MissedTickBehavior::Delay`;
+global token bucket `src/core/throttle.rs:16`, live `set_limit_bps`
+`:39` wakes waiters in place (no transfer restart), partial-token
+accounting `:93-102`; tray = one long-lived `Application`
+`src/main.rs:1017` `run_app`, `:1029` `Application::new()`, never-shown
+1x1 PopUp sentinel `:1040-1056` (`show: false`); GPUI pinned
+`gpui 0.2.2` `Cargo.toml:25`, release profile `:16-21`
+(`lto=thin, codegen-units=1, opt-level=3, strip, panic=abort`) - all
+unchanged. `If-Range` integrity seam untouched: strong-validator gate
+`src/core/http.rs:304-323`, mismatch handling `src/core/ranged.rs:31`
+`response_validator_mismatch`, `:599/:751-754` restart-cleanly-from-0.
+
+### 60.2 Gates run on this host (2026-12-13)
+
+| Gate | Result |
+|---|---|
+| `node extension/{batch,sender,protocol,eligibility,timeout}.test.js` | PASS (5/5, exit 0 each) |
+| `git grep -nI -E '[[:blank:]]+$'` | PASS (exit 1, no matches) |
+| `git diff --check` | PASS |
+| `cargo check --target x86_64-pc-windows-gnu` | FAIL (environment): `error[E0463]: can't find crate for core - the x86_64-pc-windows-gnu target may not be installed` (only `aarch64-unknown-linux-gnu` installed; also no MinGW/pwsh on host). Compile-verification therefore UNVERIFIED, not a code failure |
+| `cargo clippy/test --target x86_64-pc-windows-gnu`, `cargo build --release`, portable smoke | UNVERIFIED (same missing target; Windows-only run) |
+| Binary sizes (`leanget.exe` ~10 MB / `leanget-host.exe` ~370 KB budgets) | UNVERIFIED (nothing built here) |
+
+### 60.3 Workload matrix: static evidence per cell, runtime owner = PC
+
+Every cell is UNVERIFIED at runtime on this host. "Static" below names
+the code path a PC run must exercise; it is not a measurement.
+
+- **1/4/8 segments:** clamp+default above; stealing `ranged.rs:219`.
+  PC: same file (Range-capable local server), settings segments
+  1/4/8, record wall time + CPU per MB, median/p90 of >=5 runs.
+- **Many small files:** single-stream fallback
+  `ranged.rs:1077` `run_single_stream_from_response` (_ranges
+  unsupported test `:1439`); queue/ticker overhead per file in
+  `engine.rs` `schedule_queue`. PC: >=200 small files, count
+  snapshots/s and private bytes delta.
+- **Throttle on/off:** bucket `throttle.rs:67` `acquire`, live update
+  `:38`. PC: toggle limit mid-transfer, confirm no restart (byte
+  offset monotonic in UI) and rate converges.
+- **Kill mid-transfer resume:** `.leanget.part`/`.leanget.meta`
+  crash-safe persistence `part_file.rs:1`, meta flush cadence in
+  `http.rs`/`part_file.rs`; resume reloads meta (above). PC:
+  `Stop-Process -Force` mid-transfer on the portable copy, relaunch,
+  confirm resume offset >0 and final SHA-256 matches.
+- **If-Range mismatch must discard, never mix:** validator gate
+  `http.rs:319-323`, mismatch restart `ranged.rs:599/:751`. PC: run
+  the pinned unit tests (below) plus a local-server ETag-flip run;
+  final hash must equal the *new* body.
+- **Tray-reopen x20 (handles/threads/private bytes non-monotonic):**
+  single-`Application` + sentinel `main.rs:1017/:1040` (section 59 fix,
+  PC-measured flat there). PC: repeat the section-59 sampling 20x -
+  handles/threads must stay flat, private bytes must return to the
+  tray baseline each cycle (no per-cycle step).
+- **CPU/MB, private bytes, allocs per snapshot tick:** tick cost
+  harness `engine.rs:2529` `measure_publish_snapshot_cost`
+  (`#[ignore]`, PC numbers in section 55: 100 rows 218 ns / 1,000 rows
+  826 ns / 5,000 rows 3.566 us per publish). PC: re-run the harness
+  and re-measure after any tick-path change; allocs/tick by counting
+  allocations in the harness run (no counter lane exists in-tree).
+- **Time-to-usable-window:** smoke path `main.rs:67`
+  `--smoke-exit-ms` (portable copy only, AGENTS.md section 4). PC:
+  `Measure-Command` around the portable smoke run, median of >=5.
+
+Residual allocation candidates for the next PC A/B (NOT implemented
+here - no >=10% measurement possible on this host): (a) `main_view.rs`
+per-render `list_indices: Vec<usize>` grows with filtered rows, not
+visible rows - an index-mapping-free processor or a no-filter fast path
+is the lever, but mapping filtered->visible without the Vec is the
+design problem; (b) the processor clones the snapshot `Arc`
+(`main_view.rs:2276`) once per visible row - hoisting it out of the
+closure removes per-row atomic refcount churn. Both need rendered-frame
+timing on the PC before any change is kept. Rejected levers stay
+rejected: `content_revision`-memoized `uniform_list` and any
+Arc-pointer filter memoization (ABA/staleness, section 16).
+
+### 60.4 Exact PC steps (pwsh, repo root, portable copy for smoke)
+
+```pwsh
+# 0. Known-good baseline: this section was audited at 8b435b0. Start clean:
+git status --short; git log --oneline -1
+.\scripts\verify.ps1   # clippy -D warnings, cargo test, 5 node suites,
+                       # whitespace, release build, portable smoke
+
+# 1. Tick-cost harness (allocs/timing baseline for the 20 Hz path):
+cargo test --release --lib measure_publish_snapshot_cost -- --ignored --nocapture
+
+# 2. If-Range / resume pinned tests (must stay green, nothing weakened):
+cargo test if_range
+cargo test weak_etag_is_not_used_as_if_range strong_etag_is_still_used_as_if_range
+cargo test claim_or_steal_segment_splits_tail_without_overlap
+cargo test sample_active_progress_updates_every_active_row_in_one_pass
+
+# 3. Tray-reopen x20 sampling (section 59 protocol, 2 Hz):
+$smoke = "$env:TEMP\leanget-smoke"; New-Item -ItemType Directory -Force $smoke | Out-Null
+Copy-Item target\release\leanget.exe $smoke -Force; Set-Content "$smoke\portable.flag" 'portable=1'
+$p = Start-Process "$smoke\leanget.exe" -ArgumentList '--tray' -PassThru
+1..20 | ForEach-Object {
+  $p.Refresh()
+  "{0} handles={1} threads={2} privateMB={3:N1}" -f $_, $p.HandleCount, $p.Threads.Count, ($p.PrivateMemorySize64/1MB)
+  # toggle tray<->full window via the tray icon here, then:
+  Start-Sleep -Seconds 2; $p.Refresh()
+}
+Stop-Process -Id $p.Id -Force
+
+# 4. Segment/throttle matrix: serve a Range-capable file locally
+#    (e.g. python -m http.server does NOT send Range - use a Range-capable
+#    local server), then for segments in 1,4,8 (Settings) x limit off/on:
+Measure-Command { <# start the download in the portable copy,
+                     wait for Completed + SHA-256 verified in UI #> }
+# record per cell: wall time, CPU (Get-Process .CPU delta), private bytes
+
+# 5. Kill-9-equivalent resume + If-Range flip:
+#    start a large download on the portable copy, mid-transfer:
+Stop-Process -Name leanget -Force   # .part/.meta must survive
+#    relaunch portable copy -> resume offset > 0, completes, hash matches.
+#    Repeat with the server ETag flipped mid-transfer -> restarted from 0,
+#    final file hash equals the NEW body only.
+```
+
+Still UNVERIFIED after this section: every runtime cell in 60.3, binary
+sizes, `cargo clippy/test` on current `main`, and the two 60.3 residual
+allocation candidates. Next lever (PC only): measure (a)/(b) with a
+rendered-frame A/B; keep a change only at >=10% core-metric gain with
+the full `verify.ps1` green. No dependency, profile, IPC DACL,
+If-Range, or SHA-256 change is proposed by this section.
