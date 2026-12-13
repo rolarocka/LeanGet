@@ -4395,3 +4395,104 @@ tripped clippy `redundant_closure` under `verify.ps1` (`-D warnings`) at
 `main_view.rs:3458` - now `.map(SharedString::new)`. Fixed in the followup
 commit; everything else in this section stands, the changes remain
 UNVERIFIED-compile here, and the PC gate in 70.1 is unchanged.
+
+## 71. Closing compile-risk sweep + round-21 micro-levers - 2026-12-13 (Linux host, static)
+
+Base `c456cb6`. Scope: every Rust hunk merged unverified since `8b435b0`
+(perf rounds 1-20, `6272a99..63617fe`; secfixes F1-F5, `728284f..18d3dee`;
+R17 `ebe6783`; followup `c456cb6` re-verified, not trusted). Method: the
+full `src/` diff was enumerated commit range by commit range; every
+suspicious construct class below was checked site by site against the
+current tree, and each distinct shape was mirrored in a minimal
+host-rustc stub (rustc 1.100.1, `--edition 2024`, std-only mirrors at
+`/tmp/opencode/sweep-stubs/` on this host; the `SharedString` mirror
+follows the vendored GPUI 0.2.2 `shared_string.rs` signatures). Clippy
+shapes were additionally run through `clippy-driver -D warnings`.
+Stubs prove the mirrored shape compiles/clippy-passes in isolation -
+they do not prove the Windows/GPUI build; everything stays
+**UNVERIFIED-compile** until the PC gate in 71.1 step 0.
+
+### 71.0 Sweep pattern table
+
+| Pattern | Sites checked | Stub / evidence | Verdict |
+|---|---|---|---|
+| Static non-const init (E0015 class): new `static`/`const` in added code | 2 (`part_file.rs` `SEAL_FAILURE_NOTE_INTERVAL` const Duration + `SEAL_FAILURE_LAST_NOTED` LazyLock, the `c456cb6` form); all other statics in touched files are pre-existing const forms | `s1_lazy_lock.rs`: LazyLock<Mutex<HashMap>> + poison-recovery lock + pure due-decision compiles and runs | PASS (clean); the pre-fix `Mutex::new(HashMap::new())` shape is the known E0015 the verifier already proved |
+| `Arc::clone` provenance (E0308 class): owned `Arc` needs `&x`, `&Arc` takes `x` | 16 production added sites (render row 6x `Arc::clone(item)` on the `&Arc` parameter; context menu 4x `Arc::clone(&item)` + zip 1x on the owned `when_some` value; processor snapshot 1x `Arc::clone(&this.snapshot.items)`; ranged claim/steal 4x on `&Arc` from index/`last()`) + 5 test sites | `s2_arc_provenance.rs` mirrors all three provenances (owned FnOnce value, `&Arc` parameter, `&Arc` from `last()`), the `zip_item.clone()` move-closure, and the copy-URL move capture after `Arc::clone(&item)` borrows: compiles+runs. `s2b_arc_owned_negative.rs`: `Arc::clone(owned)` fails E0308 exactly as the verifier saw - current tree has no such site | PASS (clean) |
+| `redundant_closure` clippy: `.map(\|x\| f(x))` passthrough closures in new code | 6 added map/filter sites (R18 SharedString, RowIndexMap filter+map, segment-fraction extend, 2 test closures) | `s3_shared_string.rs` fn-pointer form passes `clippy-driver -D warnings`; `s3b_bad_closure.rs` (the old closure form) is flagged `redundant_closure` - confirms the `c456cb6` fix is required and sufficient. The other added closures destructure or have block bodies / field access, never a bare passthrough call | PASS (clean) |
+| `manual_ignore_case_cmp` clippy: manual ASCII fold comparison | 1 (`src/ui/mod.rs` `contains_ascii_case_insensitive`, perf R5) | `s8_contains_exact.rs` (exact mirror): **FAIL** under `-D warnings`. Fixed (see 71.0 fixes); `s8_contains_fixed.rs` with `eq_ignore_ascii_case` passes clippy and matches the lowercase-contains reference on ASCII, non-ASCII, empty, and longer-needle cases | **FAIL -> FIXED `9d5ae4e`** |
+| Changed signatures: every caller updated (incl. `cfg(test)`) | 8 (`save_part_meta_async` -> `&PartMeta`: 3 prod + 1 test caller; `sync_meta_from_work_async` -> `&PartMeta`: 2 prod + 4 test; `open_zip_preview` -> `Arc<DownloadItem>`: 1; `render_download_row` -> `&Arc<DownloadItem>`: 1; `update_action_chip` param dropped: 1; `contains_ascii_case_insensitive` needle semantics: 1 prod + tests; `save_part_meta_with`/`_owned` new: wrapper + 1 test; `claim_or_steal_segment` signature unchanged: 4 callers) | `git grep` over HEAD for each name: no stale callers; `s6_spawn_borrow.rs` mirrors the two async borrow signatures end-to-end | PASS (clean) |
+| `EngineState` destructure with `..` on `&mut` + disjoint-field borrows + `get_mut(active)` while a row is `&mut` | 1 (`engine.rs` sampler) | `s4_destructure.rs` (incl. the `active.get_mut(&item.id)` extension while the row borrow is live): compiles+runs | PASS (clean) |
+| Let-chains / `if let ... && let ...` | 2 added sites (`engine.rs` segment lock, `ranged.rs` steal triple chain); edition 2024 with the same shapes pre-existing across the tree | `s4_destructure.rs` (double) and `s5_let_chains.rs` (triple, incl. `Arc::clone(seg)` while the bounds guard lives): compile+run; clippy clean | PASS (clean) |
+| Move closures capturing &mut / borrowed-across-await (`spawn_blocking` shapes) | 4 (`sync_meta_from_work_async` mut working copy + `meta.clone()` fallback from the live borrow; `save_part_meta_async` clone-then-move; row/context click closures capturing owned row Arcs; zip `zip_item.clone()`) | `s6_spawn_borrow.rs` (`thread::spawn` as the `'static`-closure analogue of `spawn_blocking`): borrowed input untouched after join, second sync from the returned meta, `*meta = synced` pattern all compile+run | PASS (clean) |
+| Scoped borrow then `&mut self` (R20 `update_action_chip`) | 1 | `s7_misc.rs` chip mirror (owned tuple out of `match &self.ui`, then `&mut self` call): compiles+run | PASS (clean) |
+| F1 generic sealer `FnOnce(&str) -> Result<String,String>` (fn item + closure) | 2 call shapes (`seal_for_storage` fn item, test closure) | `s6_spawn_borrow.rs` `save_with` mirror: both shapes compile+run; signatures verified against `src/io/dpapi.rs:170,199` | PASS (clean) |
+| Deref coercion `remote_zip_headers(&item, ..)` with `item: Arc<DownloadItem>` | 1 | `s2_arc_provenance.rs` `headers(&item, &item.url)`: compiles (`&Arc<T>` -> `&T`) | PASS (clean) |
+| Struct literals in new/test code (E0063 class) | `DownloadItem` `map_item` literal 27/27 fields counted against `model.rs`; single `EngineState` literal gained `sample_updates`; `WorkTable`/`ActiveSegment`/`SegmentBounds`/`PartMeta`/`SegmentState` literals counted field-by-field | Field-count check (no stub needed; literals are exhaustive or the build fails loudly at step 0) | PASS (clean by count) |
+| F4 `redact_log_text` call sites (temporary `&err.to_string()`, `&str -> String` shadowing) | 9 added sites (config 3, ipc 1, legal 1, main 4) | `s7_misc.rs` redact shapes: compile+run (temporaries live to end of the `eprintln!` statement) | PASS (clean) |
+
+Fixes landed by this sweep, in order:
+
+| Commit | Fix |
+|---|---|
+| `9d5ae4e` | `secfix(sweep)`: `h.to_ascii_lowercase() == n.to_ascii_lowercase()` -> `h.eq_ignore_ascii_case(n)` in `contains_ascii_case_insensitive` (`src/ui/mod.rs:702`) - stub-proven `manual_ignore_case_cmp` failure under the `verify.ps1` clippy `-D warnings` gate; identical ASCII folding |
+
+The two §70 leftover micro-levers, each its own commit:
+
+| Commit | Lever |
+|---|---|
+| `6476639` | `perf(round 21)`: settings nav formats `nav-{card}` once into a `SharedString`, clones it into `control_handle`, and moves it into the element id (`settings_view.rs` `render_nav`) - the handle key and element id are provably the same string (`s9_nav_id.rs` stub asserts equality for every nav card) |
+| `e930a3d` | `secfix(round 21)`: `note_seal_failure` generalized to `note_throttled_save_failure` over the same LazyLock map + hourly interval + pure `seal_failure_note_due` decision (existing test unchanged); the encode-failure and write-failure sites in `save_part_meta_with` now route through it with their exact previous messages; refusal/`false` returns unchanged (`s10_throttled_save.rs` stub: shared-slot suppression across kinds) |
+
+### 71.1 READY-FOR-PC: exact gate order (pwsh, repo root, this branch)
+
+**READY-FOR-PC declaration:** this branch is ready for the Windows PC
+gate and nothing further on the Linux host. **Step 0 is load-bearing**
+- it is the first compile/clippy of 25+ merged-but-unverified rounds;
+if it fails, fix forward on this branch (the sweep table above predicts
+the failure classes to look for first: E0308/E0015 shapes, clippy
+closure/fold lints, stale callers) and re-run step 0 before continuing.
+
+```powershell
+# 0. Full gate FIRST (compile+clippy proves perf 1-20, F1-F5, R17,
+#    c456cb6, this sweep, and round 21):
+.\scripts\verify.ps1
+
+# 1. F1 migration matrix (RUNBOOK 69.1): legacy plaintext meta loads,
+#    sealed round-trips, other-user meta -> None, resume-after-kill
+#    from a sealed .meta; round-21 throttle spot-check: a persistently
+#    failing meta save shows at most one diag line per path per hour
+#    for seal, encode, and write failures alike.
+cargo test part_meta
+cargo test seal_failure_notes_are_first_per_path_then_hourly
+
+# 2. F3 dry-run (RUNBOOK 69.1): release workflow_dispatch dry run -
+#    pinned vpk nupkg SHA-256 must verify and install from the local
+#    feed only; a wrong hash must fail closed.
+
+# 3. Dummy-DLL check (RUNBOOK 69.1 / section 11): copy-paste pwsh block
+#    with a dummy DLL next to leanget.exe; the app must not load it
+#    (/DEPENDENTLOADFLAG:0x800 from build.rs).
+
+# 4. Manual spot-checks carried over from 70.1: ZIP preview picker,
+#    About/updates card states, settings nav focus+scroll per card.
+```
+
+### 71.2 Gates on this host and residual risk
+
+| Gate | Result |
+|---|---|
+| Node extension suites (batch, sender, protocol, eligibility, timeout) | PASS 5/5 |
+| `git diff --check`, trailing-whitespace grep on touched files | PASS |
+| rustfmt parse of every touched Rust file (`--emit stdout`) | PASS (format check stays advisory per section 4) |
+| Host stubs s1-s10 (rustc/clippy-driver, edition 2024) | PASS except the two intentional negative controls (s2b E0308, s3b redundant_closure, s8 pre-fix manual_ignore_case_cmp - all as expected) |
+| Rust compile/clippy/test, portable smoke on Windows | **UNVERIFIED** - PC gate 71.1 step 0 |
+
+Residual risk, honestly: every Rust change from perf rounds 1-20,
+secfixes F1-F5, R17, the verifier followup, this sweep, and round 21
+has only ever been type-checked as std-only host mirrors, never as the
+real GPUI 0.2.2 / Win32 / DPAPI build, so a shape the mirrors cannot
+see (a GPUI builder-chain borrow, a Windows-only cfg path, a clippy
+lint with no stub analogue) can still surface at 71.1 step 0 - the
+sweep narrows that risk to the first `verify.ps1` run, it does not
+retire it. Next step: bot merges this branch after checking the sweep
+evidence, owner runs 71.1 on the PC, then tags a release decision.
