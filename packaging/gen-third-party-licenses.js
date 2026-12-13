@@ -9,6 +9,9 @@
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+// Code-point comparator: localeCompare is ICU/locale-dependent across Node builds, so it
+// can order the same names differently on Linux vs the Windows CI runner.
+const cpCompare = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
 const MIT_TEXT = `MIT License
 
 Copyright (c) the authors listed for the crate above
@@ -45,9 +48,9 @@ while (stack.length) {
   }
 }
 const ws = new Set(m.workspace_members);
-const pkgs = [...seen].filter((id) => !ws.has(id)).map((id) => byId[id]).sort((a, b) => a.name.localeCompare(b.name) || a.version.localeCompare(b.version));
+const pkgs = [...seen].filter((id) => !ws.has(id)).map((id) => byId[id]).sort((a, b) => cpCompare(a.name, b.name) || cpCompare(a.version, b.version));
 const re = /^(licen[sc]e|copying|notice|unlicense|copyright)([-_.].*)?$/i;
-const groups = new Map(); // hash -> {text, pkgs[]}
+const groups = new Map(); // hash -> {text, pkgs[], h} (h = sha256 hex, unique per group)
 const missing = [];
 const missingMit = [];
 const missingOther = [];
@@ -55,7 +58,8 @@ const missingOtherLicenses = []; // parallel to missingOther: declared SPDX per 
 for (const p of pkgs) {
   const dir = path.dirname(p.manifest_path);
   let found = 0;
-  for (const f of fs.readdirSync(dir)) {
+  // Sort entries: readdirSync order is filesystem-dependent (NTFS vs ext4).
+  for (const f of fs.readdirSync(dir).sort(cpCompare)) {
     const full = path.join(dir, f);
     if (!re.test(f) || !fs.statSync(full).isFile()) continue;
     const text = fs
@@ -68,7 +72,7 @@ for (const p of pkgs) {
     if (!text) continue;
     found++;
     const h = crypto.createHash('sha256').update(text).digest('hex');
-    if (!groups.has(h)) groups.set(h, { text, pkgs: [] });
+    if (!groups.has(h)) groups.set(h, { text, pkgs: [], h });
     groups.get(h).pkgs.push(`${p.name} ${p.version}`);
   }
   if (!found) {
@@ -93,7 +97,17 @@ out += `This file reproduces the license and notice texts shipped by the ${pkgs.
 out += 'that are compiled into leanget.exe / leanget-host.exe (Windows target, normal and build dependencies).\n';
 out += 'LeanGet itself is licensed under GPL-3.0-only (see LICENSE).\n\n';
 out += 'Crates without a separate license file in their package are listed at the end with their declared SPDX license.\n\n';
-const sorted = [...groups.values()].sort((a, b) => a.pkgs[0].localeCompare(b.pkgs[0]));
+// Total order: pkgs element-wise by code point, then shorter pkgs array first, then the
+// group's sha256 hex `h` (unique per group, so ties never fall back to insertion order).
+const sorted = [...groups.values()].sort((a, b) => {
+  const n = Math.min(a.pkgs.length, b.pkgs.length);
+  for (let i = 0; i < n; i++) {
+    const c = cpCompare(a.pkgs[i], b.pkgs[i]);
+    if (c) return c;
+  }
+  if (a.pkgs.length !== b.pkgs.length) return a.pkgs.length - b.pkgs.length;
+  return cpCompare(a.h, b.h);
+});
 for (const g of sorted) {
   out += '-'.repeat(78) + '\n';
   out += g.pkgs.join(', ') + '\n';
