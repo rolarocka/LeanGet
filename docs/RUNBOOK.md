@@ -3521,3 +3521,131 @@ entry point above already routes into a capped, validated seam.
 | `node extension/{batch,sender,protocol,eligibility,timeout}.test.js` | PASS 5/5 |
 | `git diff --check` + trailing-whitespace grep on touched files | PASS |
 | `cargo *windows*` | NOT RETRIED (no MinGW on host; sections 61-63) - UNVERIFIED, PC steps in 68.4 |
+
+## 65. Security audit round S2 - credentials & secret leakage - 2026-12-13 (static)
+
+Scope: URL userinfo handling, cookies/`had_cookies` persistence, referrer and
+user-agent handling, every log/diag/error sink, clipboard copy-URL, extension
+payload contents, credential-shaped test fixtures. Redirect-time credential
+forwarding was traced here and is decided in S4 (section 67, LG-SEC-04).
+
+### 65.1 Controls verified (all with existing regression tests)
+
+- **URL userinfo -> memory-only Authorization.** At ingestion,
+  `strip_url_userinfo` (`src/core/http.rs:389`) percent-decodes the userinfo,
+  builds `Authorization: Basic ...` and clears username/password from the
+  stored URL; the header lives in `url_auth_header` with
+  `#[serde(default, skip_serializing)]` (`src/core/model.rs:152`). Legacy
+  state files that still carry userinfo are migrated on engine load
+  (`src/core/engine.rs:405`). Pinned by `url_userinfo_credentials_are_memory_only`.
+- **Cookies memory-only.** `cookies` is `skip_serializing` (`model.rs:141`);
+  only the boolean `had_cookies` persists, so a post-restart resume fails
+  cleanly instead of probing unauthenticated. Pinned by
+  `cookies_are_not_serialized` and the legacy-key loading test.
+- **Invalid cookie headers dropped at intake** (`header_value_is_valid`,
+  CRLF/control rejection) - an injected `sid=1\r\nInjected: yes` never reaches
+  reqwest (`engine.rs:2884` test region).
+- **Referrer DPAPI-sealed at rest** (`src/config.rs:714`): `state.toml`
+  carries `dpapi1:` ciphertext; sealing failure on save drops the referrer
+  for that save instead of writing plaintext; a value sealed for another
+  user/machine is dropped on load with one log line. Plaintext referrers
+  from older files pass through on load (migration) and are sealed on the
+  next save.
+- **Proxy credentials DPAPI-sealed at rest** (`src/config.rs:470` region):
+  a proxy URL carrying userinfo is sealed; sealing *failure aborts the save*
+  (fail-closed, unlike referrers where dropping is safe); an unseal failure
+  blocks downloads with a visible error instead of connecting directly.
+- **Central redaction sink.** `diag::note` -> `append_line`
+  (`src/io/diag.rs:82`) runs every line through `redact_log_text`
+  (signed-query masking incl. percent-encoded separators to a bounded
+  fixpoint, userinfo masking, header-literal masking, C0/C1 stripping) and
+  rotates at 256 KiB; the log lives in the user-private profile, never
+  uploaded. Failure strings persisted on rows (`sha256_error`,
+  `extract_error`) are redacted before storing and length-capped (512 chars)
+  again at load (`src/config.rs:596` region).
+- **Mark of the Web** redacts both Referer and HostUrl through the same
+  redactor (`src/io/atomic_fs.rs:434`).
+- **Extension payload**: cookies are gathered per URL, `Secure` cookies are
+  dropped for plain-http URLs (`extension/background.js:119`), incognito
+  downloads never fall back to the regular-profile cookie store; the payload
+  carries url/filename/referrer/user-agent/cookies only. The popup renders
+  page-derived text exclusively via `textContent`/`createElement` (no
+  `innerHTML` anywhere in `extension/*.js`, verified by grep) - a hostile
+  page label cannot become extension-origin markup.
+- **Clipboard copy-URL** copies `item.url` (`src/ui/main_view.rs:3411`
+  region), which is the already-stripped stored URL; the clipboard chip
+  shows only the user's own clipboard content. No `{:?}` formatting of
+  `DownloadItem` exists in production code (only `Option<String>` asserts in
+  tests), and the tray tooltip/balloons carry counts, filenames and status
+  text, never URLs or headers (`src/ui/mod.rs:630`).
+- **Test fixtures** contain only synthetic credential-shaped strings
+  (`user:pass@127.0.0.1:1`, `sid=...` sentinels asserted absent after
+  redaction); no real secret material was found by pattern search. Values
+  are intentionally not reproduced here.
+
+### 65.2 Findings
+
+#### LG-SEC-01 - signed download URLs persisted in plaintext (state.toml + .leanget.meta)
+
+- Classification: **static-confirmed**. Severity: **P3**. Confidence: high.
+  Deployment reachability: **conditional** (someone must read the user's
+  profile directory while the row exists, or obtain the `.meta` file from a
+  shared/synced download folder).
+- Evidence (complete trace): user adds `https://host/f?sig=...` ->
+  `item.url` keeps the signed query (userinfo is stripped, query is not) ->
+  `PersistedState::save_to` writes it verbatim to `state.toml`
+  (`src/config.rs:685` region) -> `save_part_meta` writes `PartMeta.url`
+  verbatim into `<target>.leanget.meta` in the download folder
+  (`src/core/part_file.rs:180`, `src/core/model.rs:70`). The `.meta` file is
+  deleted at finalization; the `state.toml` row persists until removed.
+- Exploit path: a signed URL (bearer capability, often time-limited) is
+  recoverable by any reader of the profile or of a synced/shared download
+  folder during the download window (`.meta`) or indefinitely (row).
+- Context: this is **documented accepted risk**, not a hidden leak -
+  `PRIVACY.md` sections 4-5 state plainly that download URLs incl. signed
+  query parameters remain plaintext and the queue file must be treated as
+  private (cookies, userinfo and referrers are the sealed/memory-only parts).
+- Fix sketch (deferred to PC, not coded here): seal `PartMeta.url` (and
+  optionally the state row URL) with the same DPAPI helper used for
+  referrers, with plaintext fallback on load for migration; validate resume
+  + canonical-URL duplicate matching against sealed values on Windows.
+  Unresolved fact: whether DPAPI-sealing the row URL breaks the
+  canonical-URL comparisons that run on loaded rows - needs a Windows run.
+
+#### LG-SEC-02 - `eprintln!` duplicates bypass `redact_log_text`
+
+- Classification: **rejected** as an exploitable finding (defense-in-depth
+  note only). No severity.
+- Evidence: `diag::note` redacts centrally, but parallel `eprintln!` copies
+  exist at `src/io/ipc.rs:160` (all `log_ipc` callers verified: OS error
+  strings, HRESULT codes, static refusal text - no URL/header content),
+  `src/config.rs:800/842/867` (own profile paths + io errors),
+  `src/main.rs:274/301` (registry errors), `:356` (forward-failure reason:
+  pipe/OS errors only), `:567` (tray Win32 error), `src/ui/legal.rs:81`
+  (static file-name messages), `src/ui/win32_tray.rs:408` (static text).
+  Exploit path attempt: an attacker-controlled URL or credential would have
+  to reach one of these format strings - none of the traced callers passes
+  request data. Release builds run as a GUI subsystem (`windows_subsystem`),
+  so stderr is discarded unless a console is attached by the user.
+- Residual hardening (optional, PC-verifiable): route the `eprintln!`
+  duplicates through `redact_log_text` for uniformity. Not coded here
+  because the trace shows no reachable sink and the change is cosmetic
+  under the fix rule.
+
+### 65.3 Cross-checks that came back clean
+
+- `user_agent` is persisted (documented in PRIVACY.md section 5) - it is a
+  fingerprinting surface, not a credential; no action.
+- Error strings reaching the UI are redacted at the same seams that feed
+  the diag log (engine/task/update paths) - spot-checked `engine.rs:981`,
+  `task.rs:791`, `update.rs:67`.
+- The extension never sends cookies for a URL the user did not initiate a
+  download for, and sender gating (S3) prevents pages from asking.
+
+### 65.4 Gates (S2)
+
+| Gate | Result |
+|---|---|
+| `node extension/{batch,sender,protocol,eligibility,timeout}.test.js` | PASS 5/5 |
+| `git diff --check` + trailing-whitespace grep on touched files | PASS |
+| Rust tests for the redaction/skip-serializing pins cited above | UNVERIFIED here (no MinGW) - PC steps in 68.4 |
