@@ -3649,3 +3649,118 @@ forwarding was traced here and is decided in S4 (section 67, LG-SEC-04).
 | `node extension/{batch,sender,protocol,eligibility,timeout}.test.js` | PASS 5/5 |
 | `git diff --check` + trailing-whitespace grep on touched files | PASS |
 | Rust tests for the redaction/skip-serializing pins cited above | UNVERIFIED here (no MinGW) - PC steps in 68.4 |
+
+## 66. Security audit round S3 - browser-bridge IPC & local surface - 2026-12-13 (static)
+
+Scope: native-host framing + caps in both directions, malformed input
+handling, `allowed_origins`/manifest pinning, extension sender checks,
+named-pipe DACL construction, localhost-server absence.
+
+### 66.1 Native host framing (E1) - covered
+
+- Inbound: 4-byte LE length, `len == 0 || len > 256 KiB` rejected before
+  allocation-driven work (`src/bin/leanget_host.rs:89`); payload with any
+  raw CR/LF rejected (framing-attack guard against the newline-delimited
+  pipe, `run()`); partial reads fail via `read_exact` error -> JSON error
+  reply + exit 1. Oversize-length behaviour is pinned by a unit test with a
+  synthetic `MAX+1` prefix (`leanget_host.rs:610` region).
+- Outbound: the pipe response is read capped at `MAX_RESPONSE_BYTES + 1`
+  and an over-cap payload (or missing newline at exactly the cap) is an
+  error, never a truncated forward (`leanget_host.rs:377` region); the
+  native reply length is `u32`-checked before writing.
+- Pipe-name discovery: reads at most 4096 bytes from the per-user
+  `%LOCALAPPDATA%\LeanGet\ipc-pipe`, requires the exact
+  `\\.\pipe\LeanGet.IPC.<32 hex>` shape (`valid_pipe_name`), fails closed
+  (no `LOCALAPPDATA` -> no forward, no shared-temp fallback).
+- Server authentication: `GetNamedPipeServerProcessId` + exact expected
+  image path (the `leanget.exe` beside the host, `\\?\`-normalized);
+  lookalike basenames in other directories are rejected
+  (`pipe_server_image_is_leanget`, `leanget_host.rs:176`).
+- Auto-launch: spawns only the sibling `leanget.exe` by absolute path -
+  no shell, no arguments, stdio nulled (`launch_leanget_if_needed`,
+  `leanget_host.rs:475`). Bounded budgets (3 s probe + 8 s discovery +
+  15 s exchange) are pinned against the extension timeout by
+  `extension/timeout.test.js`, which parses the constants out of both files.
+
+### 66.2 Named pipe server (E2/E3) - covered statically, live DACL is PC-blocked
+
+- Explicit current-user-only DACL built once per server start
+  (`PipeSecurity::current_user_only()`, `src/io/ipc.rs:794`): grants
+  GENERIC_ALL to the current user, SYSTEM and Administrators only, instead
+  of inheriting the process-default DACL; failure to build it aborts the
+  server start (fail-closed, `ipc.rs:791` region). Unit tests enumerate the
+  constructed DACL SIDs (`ipc.rs:1459` region) - but the *live* pipe DACL
+  and the discovery-file ACL can only be read on Windows: **blocked here,
+  exact PC steps in 68.4** (this is a verification gap, not a pass claim).
+- Client authentication before any read: `verify_pipe_client`
+  (`ipc.rs:549`) requires the connecting process image to be exactly the
+  sibling `leanget.exe` or `leanget-host.exe`; anything else is disconnected
+  unread. Combined with the DACL, another local user cannot connect at
+  all, and a random same-user process cannot queue downloads.
+- Framing/caps: request line capped at 256 KiB payload (`ipc.rs:48`, `:1137`
+  region - over-cap is an error, never a silent truncation), batch cap
+  200 items with an explicit error instead of truncation (`ipc.rs:91`,
+  `:994`), at most 16 pipe instances / 8 active workers, bounded read and
+  response-drain timeouts, disconnect discards unread data safely.
+- Protocol versioning: requests carry `v`, replies carry `protocol` +
+  `app_version` (`IPC_PROTOCOL_VERSION = 1`, `ipc.rs:97`); a newer protocol
+  is refused with an update message (`decode_request`, `ipc.rs:142`); a
+  missing `v` is accepted for pre-0.1.5 compatibility (legacy downgrade is
+  bounded by the sibling-image gate above, so no new actor is admitted).
+- Command sanitization: pipe-supplied `target_dir`, `expected_sha256` and
+  `force_duplicate` are stripped (`sanitize_remote_command`, `ipc.rs:980`)
+  - a pipe client cannot choose write locations or pre-seed a hash verdict.
+- Discovery claim: `create_new`-style exclusive claim of the pipe name
+  (no squatting by a crashed owner's stale file; exact-name match required
+  to unpublish), so a pre-planted name cannot redirect the host.
+
+### 66.3 Extension sender checks (E4) - covered, node-tested
+
+- Cookie/batch classes (`ping`, `add_batch`) require
+  `isExtensionPage`: `sender.id === runtime.id`, `!sender.tab`, and
+  `sender.url` starts with our own `chrome-extension://<id>/` base
+  (`extension/sender.js:8`) - content scripts and other extensions are
+  refused. The trailing-slash base plus the id equality close prefix tricks.
+- `alt_bypass` requires only `isOwnExtensionSender` (id equality,
+  `sender.js:21`) because content scripts legitimately carry a tab; the
+  bypass is then bound to (tabId, exact URL, 3 s window) in
+  `extension/eligibility.js` (`altBypassApplies`) - a different URL or tab
+  inside the window is still intercepted.
+- `collect_links` (page harvest) requires own-extension sender in the
+  content script (`extension/content.js:40`); harvesting happens only on
+  the popup's explicit user click, capped at 2000 scanned / 200 returned
+  elements, hash stripped.
+- `isHttpUrl` gates every download/context/batch path to http(s) prefixes;
+  the engine re-validates with a real URL parser downstream, so a
+  prefix-only check here cannot smuggle a scheme.
+- Batch splitting keeps each `add_batch` under a 160 KiB budget (well below
+  the 256 KiB native cap incl. wrapper overhead) and *skips + reports*
+  single oversize items instead of failing the batch (`extension/batch.js`).
+- Manifest pinning: `allowed_origins` = pinned default ID + store IDs (both
+  `None` until the listings go live, `src/io/native_host_reg.rs:19`) + a
+  user-configured ID that is validated (invalid strings ignored, pinned by
+  tests at `native_host_reg.rs:910` region). Registration is HKCU-only
+  (never HKLM) and uninstall removes exactly that key + manifest file.
+
+### 66.4 Localhost HTTP surface - none
+
+Search-verified: no production listener binds any TCP/UDP port (S1, E-list).
+There is therefore no Host-header/origin/CSRF surface to audit; the test-only
+loopback listeners never ship (release profile is a GUI binary pair).
+
+### 66.5 Findings
+
+None opened in S3. The bridge is the most heavily pinned surface in the
+codebase (both-direction caps, image-path gates in both directions,
+sender matrix unit-tested in node). The one residual verification gap -
+live pipe DACL + discovery-file ACL readback and a foreign-user connect
+attempt - is environment-blocked here and itemized in 68.4, explicitly
+**not** claimed as covered-runtime.
+
+### 66.6 Gates (S3)
+
+| Gate | Result |
+|---|---|
+| `node extension/{batch,sender,protocol,eligibility,timeout}.test.js` | PASS 5/5 (unchanged; no JS fix was needed) |
+| `git diff --check` + trailing-whitespace grep on touched files | PASS |
+| Live DACL / cross-user pipe connect | UNVERIFIED (Windows-only) - PC steps in 68.4 |
