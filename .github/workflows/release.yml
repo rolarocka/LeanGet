@@ -22,6 +22,8 @@ jobs:
       # dependencies; the advisory DB is fetched by the action.
       - name: Audit Cargo.lock dependencies
         uses: rustsec/audit-check@69366f33c96575abad1ee0dba8212993eecbe998 # v2.0.0
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
 
   build-windows:
     # LG-004: a red dependency audit must block the build (and thus the tag publish inside it).
