@@ -2297,13 +2297,15 @@ impl Render for MainView {
         }
         self.speed_menu_was_open = self.show_speed_menu;
 
-        let search_query = self.search_input.read(cx).text().trim().to_ascii_lowercase();
+        // Borrow the trimmed query instead of allocating a lowercase copy per render;
+        // the case-insensitive matcher folds both sides itself.
+        let search_query = self.search_input.read(cx).text().trim();
         let has_failed = self.snapshot.has_error;
         // Map visible positions to row indices instead of cloning every item: the row data
         // stays behind the snapshot `Arc` and only the visible rows are borrowed in the
         // list processor below. The unfiltered case needs no Vec at all (see RowIndexMap).
         let list_indices =
-            RowIndexMap::build(&self.snapshot.items, self.status_filter, &search_query);
+            RowIndexMap::build(&self.snapshot.items, self.status_filter, search_query);
         let has_rows = !list_indices.is_empty();
         // Reuse the theme and config already resolved for this frame instead of rebuilding them
         // inside the list processor on every paint.
@@ -3943,6 +3945,11 @@ mod tests {
         assert_eq!(
             RowIndexMap::build(&items, StatusFilter::All, "mkv"),
             RowIndexMap::Filtered(vec![0, 2])
+        );
+        assert_eq!(
+            RowIndexMap::build(&items, StatusFilter::All, "MkV"),
+            RowIndexMap::Filtered(vec![0, 2]),
+            "the search query is borrowed raw, not pre-lowercased"
         );
         assert_eq!(
             RowIndexMap::build(&items, StatusFilter::Active, ""),

@@ -686,18 +686,21 @@ pub fn detect_direct_download_url(text: &str) -> Option<(String, String)> {
     }
 }
 
-/// Case-insensitive substring match that avoids allocating a lowercase copy of `haystack`.
-/// `needle_lower` must already be ASCII-lowercased; non-ASCII bytes match exactly, so this is
-/// equivalent to the old `haystack.to_ascii_lowercase().contains(needle_lower)`.
-pub(crate) fn contains_ascii_case_insensitive(haystack: &str, needle_lower: &str) -> bool {
-    if needle_lower.is_empty() {
+/// Case-insensitive substring match that avoids allocating a lowercase copy of either side.
+/// ASCII letters fold on both sides, so `needle` need not be pre-lowercased (callers save
+/// one lowercase `String` per call); non-ASCII bytes match exactly, so this is equivalent
+/// to the old `haystack.to_ascii_lowercase().contains(&needle.to_ascii_lowercase())`.
+pub(crate) fn contains_ascii_case_insensitive(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
         return true;
     }
-    let needle = needle_lower.as_bytes();
-    haystack
-        .as_bytes()
-        .windows(needle.len())
-        .any(|window| window.iter().zip(needle).all(|(h, n)| h.to_ascii_lowercase() == *n))
+    let needle = needle.as_bytes();
+    haystack.as_bytes().windows(needle.len()).any(|window| {
+        window
+            .iter()
+            .zip(needle)
+            .all(|(h, n)| h.to_ascii_lowercase() == n.to_ascii_lowercase())
+    })
 }
 
 #[cfg(test)]
@@ -724,6 +727,11 @@ mod tests {
                 contains_ascii_case_insensitive(haystack, &needle_lower),
                 expected,
                 "mismatch for {haystack:?} / {needle:?}"
+            );
+            assert_eq!(
+                contains_ascii_case_insensitive(haystack, needle),
+                expected,
+                "raw-needle mismatch for {haystack:?} / {needle:?}"
             );
         }
         assert!(contains_ascii_case_insensitive("anything", ""));

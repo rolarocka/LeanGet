@@ -3121,3 +3121,104 @@ allocation candidates. Next lever (PC only): measure (a)/(b) with a
 rendered-frame A/B; keep a change only at >=10% core-metric gain with
 the full `verify.ps1` green. No dependency, profile, IPC DACL,
 If-Range, or SHA-256 change is proposed by this section.
+
+## 61. Performance rounds 1-5 - 2026-12-13 (Linux aarch64 PRoot host)
+
+Scope: five sequential host-provable optimization rounds on branch
+`rolarocka/leanget-perf-runden-1-5`, starting at
+`170add3b752cde2dd35583ee6b8b1d7066784dad` (main incl. section 60).
+Host: Linux aarch64, rustc/cargo 1.100.1, node present, no pwsh/MinGW
+linker. Evidence rule (task): a change stays only with a host-side
+proof (fewer allocs/clones on the named path by construction, pinned
+by tests where a seam exists); anything else is reverted or no-op.
+No round needed a revert; no hard-rejected lever was used (no
+`content_revision` memoization, no Arc-pointer filter memoization,
+no new dependency, no release-profile, If-Range/SHA-256/IPC-DACL/
+log-redaction seams untouched).
+
+### 61.1 Per-round table
+
+| Round | Lever (file:line after change) | Evidence before -> after | Kept | Commit |
+|---|---|---|---|---|
+| R1 | Hoist snapshot `Arc` clone out of the `uniform_list` processor (`src/ui/main_view.rs:2321`) | Per processor invocation: snapshot-`Arc` clones = visible rows V (one inc/dec pair per row) -> 1 clone, rows borrowed from it | yes | `6272a99` |
+| R2 | `RowIndexMap` identity fast path (`src/ui/main_view.rs:336`, used paint-time `:2308`) | Unfiltered render: `Vec<usize>` alloc (N*8 bytes, e.g. 40 KiB at 5,000 rows) + O(N) filter scan per render -> `Identity(len)` only, O(1). Filtered/search path keeps the exact old predicate and order | yes | `6151254` |
+| R3 | Reuse `sample_active_progress` HashMap via `EngineState.sample_updates` scratch (`src/core/engine.rs:220`, take `:2095`, store-back `:2171`) | 20 Hz tick: 1 new `HashMap` alloc (+ growth) per tick -> taken/cleared/stored back, 0 map alloc after warm-up; `clear()` before store-back drops stale entries for active ids without a row | yes | `c27cb10` |
+| R4 | Drop throwaway `Arc` clone in `claim_or_steal_segment` unclaimed path (`src/core/ranged.rs:219`, borrow `:229`) | Per unclaimed claim: 2 segment-`Arc` clones (local + return) -> 1 clone (the return value); steal path unchanged | yes | `6681904` |
+| R5 | Borrow the search query instead of allocating a lowercase copy per render (`src/ui/main_view.rs:2302`; matcher folds both sides, `src/ui/mod.rs:693`) | Non-empty search: 1 lowercase `String` alloc per render -> 0; ASCII fold equivalence pinned by the existing `contains_ascii_case_insensitive` cases plus raw-needle asserts | yes | this commit (docs ride along) |
+
+New/strengthened tests (PC must run them, see 61.3 — none could run
+here): `row_index_map_identity_fast_path_needs_no_vec` and
+`row_index_map_filtered_path_keeps_the_old_predicate`
+(`src/ui/main_view.rs` tests); second-tick assertions appended to
+`sample_active_progress_updates_every_active_row_in_one_pass`
+(`src/core/engine.rs:3887`, retired row must not receive a stale
+scratch update); `claim_or_steal_segment_claims_unclaimed_segments_in_order`
+(`src/core/ranged.rs:1934`, order, `Arc::ptr_eq`, no-steal below the
+512 KiB floor) alongside the existing steal test;
+raw-needle cases in `case_insensitive_search_matches_the_old_lowercase_contains`
+(`src/ui/mod.rs` tests). No existing assertion was weakened, skipped,
+or deleted.
+
+Rejected by construction, not implemented: (a) reusing the per-tick
+`seg_fracs: Vec<f32>` collect in `sample_active_progress` — moving
+that computation into the apply loop (reusing
+`item.segment_progress` capacity) is real but touches the η/status
+ordering in the same pass; listed as next lever, not squeezed into
+R3. (b) The extension popup filter lowercases label+URL per keystroke
+(`extension/popup.js:109`) — list sizes are human-scale; no measurable
+host-visible waste found in `background.js`/`batch.js` (the per-item
+`JSON.stringify` size accounting is load-bearing). (c) The stolen
+segment path clones the new segment `Arc` twice (table push + return);
+reordering to one clone needs borrow gymnastics around the counters
+push and is rare-path only.
+
+### 61.2 Gates on this host (per round, after the final edit of that round)
+
+| Gate | Result |
+|---|---|
+| `node extension/{batch,sender,protocol,eligibility,timeout}.test.js` | PASS 5/5 in every round (R1-R5) and at start |
+| `git diff --check` | PASS (clean every round) |
+| `git grep -nI -E '[[:blank:]]+$'` on touched files | PASS (no matches) |
+| `rustfmt --edition 2024 --check <touched files>` | Parse OK every round (exit 1 only from the repo-wide pre-existing fmt debt; `cargo fmt --check` stays advisory, not a gate) |
+| `rustup target add x86_64-pc-windows-gnu` (once, timeboxed, at start) | PASS (target installed) |
+| `cargo check --target x86_64-pc-windows-gnu --all-targets` (once) | FAIL (environment): cc-rs `failed to find tool "x86_64-w64-mingw32-gcc": No such file or directory (os error 2)` — no MinGW linker on host; not retried per task rule |
+| `cargo clippy/test/build --target x86_64-pc-windows-gnu`, portable smoke, binary sizes | UNVERIFIED (missing MinGW; Windows-only run) |
+| Runtime A/B (rendered frame, tick cost, tray-reopen) | UNVERIFIED here — PC matrix in 61.3; tick harness reference numbers stay section 60.3 (100 rows 218 ns / 1,000 rows 826 ns / 5,000 rows 3.566 us) |
+
+### 61.3 Exact PC steps (pwsh, repo root; reuse section 60.4 verbatim, plus)
+
+```pwsh
+# 0. Baseline + full gate (section 60.4 step 0), on this branch:
+git status --short; git log --oneline -6   # 170add3 + R1..R5 perf commits
+.\scripts\verify.ps1
+
+# 1. New/pinned tests from rounds 1-5 (must all stay green, nothing weakened):
+cargo test row_index_map
+cargo test case_insensitive_search_matches_the_old_lowercase_contains
+cargo test sample_active_progress_updates_every_active_row_in_one_pass
+cargo test claim_or_steal_segment
+
+# 2. Tick-cost A/B vs section 60.3 reference (R3 target):
+cargo test --release --lib measure_publish_snapshot_cost -- --ignored --nocapture
+
+# 3. Everything else: section 60.4 steps 2-5 unchanged (If-Range pinned
+#    tests, tray-reopen x20 sampling, segment/throttle matrix on a
+#    Range-capable local server, kill-mid-transfer resume + ETag flip).
+# Smoke only on the portable copy (AGENTS.md section 4).
+```
+
+Keep/revert rule for the PC pass, unchanged from section 60: a round
+whose rendered-frame/tick A/B shows no gain (or any regression) is
+reverted individually — the rounds are separate commits for exactly
+that reason. Binary-size budgets (~10 MB / ~370 KB) re-check via
+`verify.ps1` release build.
+
+### 61.4 Next lever
+
+Reusing the tick's `segment_progress` Vec capacity (see 61.1 (a)) is
+the largest remaining by-construction alloc on the 20 Hz path
+(one `Vec<f32>` collect per active download per tick). After that:
+the steal-path segment `Arc` clone count (61.1 (c)). Both need the
+PC tick harness before/after; nothing else on the audited hot paths
+(`main_view` render/list, engine tick/snapshot, ranged/part_file
+segment IO, throttle) showed a measurable remaining alloc/clone.
