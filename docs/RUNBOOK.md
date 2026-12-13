@@ -4519,5 +4519,7 @@ is no delta, but a dry run publishes nothing, so none is needed, and the equal-
 version refusal no longer reddens every dispatch after a release. Tag runs keep
 the delta base and the collision protection unchanged. YAML parse and pwsh parse
 of the modified step are clean locally; the runtime proof is the workflow_dispatch
-re-run on this commit (result recorded in the follow-up handoff/docs commit).
+re-run on the fix commit `b8c5fe4`: run `49155414061` concluded **success** (all
+three jobs; the Package step incl. `vpk pack` and the Setup.exe check green;
+Publish correctly skipped as a dry run).
 Do not tag a release until that re-run is green and the step-4 spot-checks are done.
