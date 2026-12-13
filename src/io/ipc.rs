@@ -40,6 +40,7 @@ use windows::Win32::System::Pipes::{
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows::core::{HSTRING, PWSTR};
 
+use crate::core::log_redact::redact_log_text;
 use crate::core::model::AddDownloadRequest;
 
 /// Prefix for this user's IPC pipe. The random suffix prevents another local user from
@@ -157,6 +158,10 @@ fn log_ipc(msg: &str) {
     // Release builds have no console (`windows_subsystem = "windows"`), so
     // stderr alone would swallow security-relevant lines (client refusals):
     // keep the debug console copy and write to the diag log as well.
+    // LG-SEC-02 hardening: `msg` is built from error Display values by the
+    // callers, so the console copy goes through the same redaction as the
+    // durable log (diag::note redacts centrally too).
+    let msg = redact_log_text(msg);
     eprintln!("[leanget] ipc: {msg}");
     crate::io::diag::note(&format!("ipc: {msg}"));
 }

@@ -4,6 +4,7 @@
 
 use std::path::PathBuf;
 
+use crate::core::log_redact::redact_log_text;
 use crate::io::atomic_fs::write_atomic;
 use crate::ui::shell;
 
@@ -77,7 +78,10 @@ pub fn open_embedded_text_async(file_name: &'static str, text: &'static str) {
 /// Legal-file errors are best-effort (the app must not fail because a viewer is missing), but they
 /// should be visible in the log next to the other diagnostics.
 fn report_legal_error(message: &str) {
-    crate::io::diag::note(message);
+    // LG-SEC-02 hardening: callers format error Display values into
+    // `message`; redact before either sink (diag::note also redacts).
+    let message = redact_log_text(message);
+    crate::io::diag::note(&message);
     eprintln!("[leanget] {message}");
 }
 

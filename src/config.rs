@@ -6,6 +6,7 @@ use std::path::{Component, Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use url::Url;
 
+use crate::core::log_redact::redact_log_text;
 use crate::core::model::{DownloadItem, DownloadStatus, PendingPostProcessing, PersistedStats};
 use crate::io::atomic_fs::{self, FsError};
 
@@ -797,7 +798,11 @@ fn read_text_or_preserve(path: &Path) -> Option<String> {
                     std::thread::sleep(READ_RETRY_DELAY);
                     continue;
                 }
-                eprintln!("[leanget] cannot read {}: {err}; preserving it", path.display());
+                eprintln!(
+                    "[leanget] cannot read {}: {}; preserving it",
+                    path.display(),
+                    redact_log_text(&err.to_string())
+                );
                 backup_corrupt_file(path);
                 return None;
             }
@@ -840,9 +845,10 @@ fn backup_corrupt_file(path: &Path) {
     }
     if let Err(err) = fs::rename(path, &candidate) {
         eprintln!(
-            "[leanget] cannot move {} to {}: {err}; trying to copy it instead",
+            "[leanget] cannot move {} to {}: {}; trying to copy it instead",
             path.display(),
-            candidate.display()
+            candidate.display(),
+            redact_log_text(&err.to_string())
         );
         // The original stays in place and the next save will replace it, so keep a copy —
         // stream-bounded like a read (`take(cap+1)`), so a source that grows
@@ -865,9 +871,10 @@ fn backup_corrupt_file(path: &Path) {
         })();
         if let Err(copy_err) = copy_result {
             eprintln!(
-                "[leanget] cannot back up {} to {}: {copy_err}",
+                "[leanget] cannot back up {} to {}: {}",
                 path.display(),
-                candidate.display()
+                candidate.display(),
+                redact_log_text(&copy_err.to_string())
             );
         }
     }

@@ -271,7 +271,10 @@ fn unregister_native_host_and_exit() -> ExitCode {
             ExitCode::SUCCESS
         }
         Err(err) => {
-            eprintln!("[leanget] native host unregistration failed: {err}");
+            eprintln!(
+                "[leanget] native host unregistration failed: {}",
+                redact_log_text(&err.to_string())
+            );
             ExitCode::from(1)
         }
     }
@@ -298,7 +301,10 @@ fn register_native_host_and_exit() -> ExitCode {
             ExitCode::SUCCESS
         }
         Err(err) => {
-            eprintln!("[leanget] native host registration failed: {err}");
+            eprintln!(
+                "[leanget] native host registration failed: {}",
+                redact_log_text(&err.to_string())
+            );
             ExitCode::from(1)
         }
     }
@@ -353,7 +359,10 @@ fn main() -> ExitCode {
             }
             InstanceRole::ForwardFailed(reason) => {
                 diag::note(&format!("single-instance: forwarding failed: {reason}"));
-                eprintln!("[leanget] failed to forward command to running instance: {reason}");
+                eprintln!(
+                    "[leanget] failed to forward command to running instance: {}",
+                    redact_log_text(&reason)
+                );
                 return ExitCode::from(1);
             }
             InstanceRole::NoIpc(reason) => {
@@ -564,7 +573,10 @@ fn main() -> ExitCode {
         Ok(tray) => Some(Arc::new(tray)),
         Err(err) => {
             diag::note(&format!("tray unavailable: {err}"));
-            eprintln!("[leanget] tray unavailable: {err}");
+            eprintln!(
+                "[leanget] tray unavailable: {}",
+                redact_log_text(&err.to_string())
+            );
             None
         }
     };
