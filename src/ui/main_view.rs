@@ -2268,12 +2268,12 @@ impl Render for MainView {
             list_indices.len(),
             cx.processor(
                 move |this, range: std::ops::Range<usize>, window, cx| {
+                    // Clone the snapshot Arc once per processor invocation and borrow
+                    // rows from it, instead of one Arc clone per visible row per frame.
+                    let items = Arc::clone(&this.snapshot.items);
                     range
                         .filter_map(|ix| {
                             let row_ix = *list_indices.get(ix)?;
-                            // Borrow rows from a locally-cloned snapshot Arc
-                            // instead of deep-cloning each visible row per frame.
-                            let items = Arc::clone(&this.snapshot.items);
                             let item = items.get(row_ix)?;
                             let id = item.id;
                             let hash_state = this.hash_states.get(&id).cloned();
