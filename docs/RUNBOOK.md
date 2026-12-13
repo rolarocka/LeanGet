@@ -3419,3 +3419,105 @@ behind a single row-write helper with mixed-status equivalence tests
 snapshot scan — dominating; (c) `save_part_meta_async` call-site
 clones (`ranged.rs:1025` region, `task.rs`) if the meta payload ever
 grows beyond a few KiB. Extension JS stays out, as in section 61.1 (b).
+
+## 64. Security audit round S1 - surface inventory + threat model - 2026-12-13 (static, Linux host)
+
+Method (security-review skill): STRIDE first, then per-area rounds S2-S5.
+Every finding carries an ID (`LG-SEC-NN`), a classification (`hypothesis` /
+`static-confirmed` / `needs_validation` / `rejected`), severity (P1/P2/P3,
+only for static-confirmed with a complete entry-to-sink trace), confidence
+and deployment reachability stated separately. Setup/tool failures are
+`not-testable`, never "safe". No secret values are printed anywhere in
+sections 64-68 (locations only). Baseline verified before the round:
+`main@c6b436c`, node extension suites 5/5 PASS. Cargo/Windows checks stay
+UNVERIFIED on this host (no MinGW, sections 61-63); exact PC steps are
+collected in section 68.4. Finder != validator: a dispatched independent
+verifier re-checks every line below before merge.
+
+### 64.1 Complete entry-point inventory (production code only)
+
+| # | Entry point | Location | Trust boundary crossed |
+|---|---|---|---|
+| E1 | Chromium Native Messaging stdin/stdout framing (4-byte LE length + JSON) | `src/bin/leanget_host.rs:89` (`read_native_message`) | Browser extension -> native host process |
+| E2 | Per-user named pipe `\\.\pipe\LeanGet.IPC.<32hex>` (line-delimited JSON, one request per connection) | `src/io/ipc.rs:48` cap, `:142` `decode_request`, `:549` `verify_pipe_client` | Native host / sibling `leanget.exe` -> app; same-user local processes are the untrusted side |
+| E3 | Pipe discovery file `%LOCALAPPDATA%\LeanGet\ipc-pipe` | `src/io/ipc.rs:182`, `src/bin/leanget_host.rs:130` | Local user profile -> host process (name must pass `valid_pipe_name`) |
+| E4 | Extension messages (`chrome.runtime.onMessage`): popup `ping`/`add_batch`, content-script `alt_bypass`, popup->tab `collect_links` | `extension/background.js:312`, `extension/content.js:34` | Web page / content script -> extension worker (sender checks, section 66) |
+| E5 | Browser download interception (`downloads.onCreated`, context menu) | `extension/background.js:225`, `:286` | Browser download item (URL, referrer, filename, cookies) -> native messaging |
+| E6 | CLI arguments: positional http(s) URL, `--tray`, `--smoke-exit-ms`, `--register-native-host`, `--unregister-native-host` | `src/main.rs:59` (`parse_cli_args_from`) | Local process launch -> single-instance IPC forward or engine intake |
+| E7 | Clipboard monitor (full window): URL chip + SHA-256 hash binding | `src/ui/main_view.rs:956`, `src/ui/mod.rs:845` | Clipboard text (any app can write it) -> download intake (user confirms) |
+| E8 | Drag-and-drop of `.url` shortcuts / URL text / files (Mini + Full) | `src/ui/mini_view.rs:221`, `src/ui/main_view.rs:1573` | Dropped Shell paths -> intake (`.url` contents parsed as URLs) |
+| E9 | Manual URL/filename fields, folder picker (`IFileOpenDialog`), settings (proxy, site rules, schedule) | `src/ui/settings_view.rs`, `src/io/win32_shell.rs:41` | User input -> engine/config (all sanitized downstream) |
+| E10 | HTTP/HTTPS responses: probe headers, `Content-Disposition`, `Content-Type`, redirects, range bodies | `src/core/http.rs:102`, `src/core/ranged.rs:606` | Remote server (fully untrusted) -> engine, filename resolution, `.part` writer |
+| E11 | Remote ZIP over HTTP Range (listing + selective extraction) | `src/core/remote_zip.rs:27` caps | Remote server -> central-directory parser + extractor |
+| E12 | Local archives `.zip`/`.tar.gz`/`.tar` (auto-extract + preview) | `src/core/archive.rs:115` caps | Downloaded file (untrusted bytes) -> extractor |
+| E13 | `state.toml` / `config.toml` deserialization (TOML, size-capped reads, `.corrupt` rotation) | `src/config.rs:746` (16 MiB cap), `:536` path sanitization | On-disk profile (user-writable) -> engine state |
+| E14 | `.leanget.meta` JSON resume metadata (256 KiB capped read, segment sanity) | `src/core/part_file.rs:104` | Download folder -> resume logic (partition validation `model.rs:82`) |
+| E15 | Update feeds: GitHub Releases API (manual check) and Velopack feed + `.sig` + packages | `src/core/update.rs:16` URL pin, `src/core/app_update.rs:524` Ed25519 verify | Network -> update decision / package install |
+| E16 | Shell verbs: open file/folder/URL, Explorer reveal, Recycle Bin (`ShellExecuteW`, `SHFileOperationW`) | `src/io/win32_shell.rs:209` scheme gate | Downloaded file / row URL -> Windows shell (user click required) |
+| E17 | Tray icon/menu + balloons, sleep inhibitor, Velopack lifecycle hooks (`--veloapp-*`) | `src/io/win32_tray.rs`, `src/io/velopack_hooks.rs` | OS/Velopack -> app (version strings only into the redacted diag log) |
+| E18 | Native-host auto-launch: host spawns sibling `leanget.exe` when the pipe is absent | `src/bin/leanget_host.rs:475` | Browser message -> process creation (exact sibling path, no shell, no args) |
+
+Explicit non-surfaces (verified by search, production code): **no TCP/UDP
+listener and no localhost HTTP server exist** - every `TcpListener::bind`
+is under `#[cfg(test)]` on `127.0.0.1:0` (`src/core/test_support.rs:30`,
+`remote_zip.rs`/`ranged.rs` tests). No `LoadLibrary` call exists in `src/`
+(section 68, S5). No shell command execution on downloaded content;
+`Command::new` appears only for the sibling exe (E18) and the fixed
+browser `--new-window` launch (`src/io/native_host_reg.rs:93`).
+
+### 64.2 Trust boundaries and actors
+
+- **Remote server** (any host the user downloads from): fully untrusted;
+  controls status lines, headers, redirects, bodies, archive bytes.
+- **Web page** in the browser: controls link URLs/labels and download
+  items; cannot forge `sender.id`, cannot dispatch trusted clicks.
+- **Local same-user process**: already holds the user's full token; the
+  pipe DACL + sibling-image check (E2) are defense in depth so that a
+  *less-trusted* same-user component (e.g. a sandboxed helper) cannot
+  queue downloads or read cookies through LeanGet.
+- **Other local users / low-integrity processes**: blocked by the pipe
+  DACL and the discovery-file ACL (per-user profile directory).
+- **Download folder contents** (`.part`/`.meta`, planted symlinks):
+  treated as hostile at every open (exclusive create / no-reparse opens).
+- **Update infrastructure** (GitHub release assets): partially trusted -
+  the Velopack feed is trusted only under the pinned Ed25519 key (S5);
+  the manual release check only *displays* a pinned release URL.
+- **The user**: explicitly supplies URLs, folders, proxy and settings;
+  self-inflicted configurations are documented accepted risk, not findings.
+
+### 64.3 Coverage ledger v1 (entry point x attack class)
+
+Status per cell area: `covered` = read + control identified, `candidate` =
+raw finding opened (sections 65-67), `blocked` = needs Windows runtime,
+`deferred` = named follow-up. Detail lands per round; the completed
+ledger is Table 1 in section 68.1.
+
+| Area | Entry points | Spoofing | Tampering | Info disclosure | DoS | Elevation | Status |
+|---|---|---|---|---|---|---|---|
+| S2 credentials/secrets | E2,E5,E10,E13,E14,E16 | covered | covered | candidate (LG-SEC-01/02) | covered | rejected (LG-SEC-07) | section 65 |
+| S3 browser bridge / local IPC | E1-E5,E18 | covered | covered | covered | covered | covered (live DACL blocked) | section 66 |
+| S4 network trust | E10,E15 | covered | covered | candidate (LG-SEC-04, rejected) | covered | accepted-risk (LG-SEC-05) | section 67 |
+| S5 filesystem/archive/supply chain | E10-E14,E16 | rejected (LG-SEC-06) | covered | covered | covered | needs_validation (LG-SEC-08/09) | section 68 |
+
+### 64.4 STRIDE draft (final Table 2 in section 68.2)
+
+Components: native host (E1/E3/E18), named pipe (E2), extension worker
+(E4/E5), download engine intake (E6-E9), HTTP probe/transfer (E10),
+remote ZIP (E11), archive extractor (E12), persisted state (E13/E14),
+update path (E15), shell/tray (E16/E17). One row per component with no
+blank cells is emitted in section 68.2 after S2-S5 evidence is in.
+
+### 64.5 S1 findings
+
+None opened in S1 (inventory round). First candidates are registered in
+S2 as LG-SEC-01 (signed URLs at rest) and LG-SEC-02 (unredacted `eprintln!`
+duplicates). No glaring unguarded sink was found during inventory: every
+entry point above already routes into a capped, validated seam.
+
+### 64.6 Gates (S1)
+
+| Gate | Result |
+|---|---|
+| `node extension/{batch,sender,protocol,eligibility,timeout}.test.js` | PASS 5/5 |
+| `git diff --check` + trailing-whitespace grep on touched files | PASS |
+| `cargo *windows*` | NOT RETRIED (no MinGW on host; sections 61-63) - UNVERIFIED, PC steps in 68.4 |
