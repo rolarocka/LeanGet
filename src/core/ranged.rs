@@ -1024,7 +1024,7 @@ impl DownloadEngine {
                         sync_meta_from_work_async(Arc::clone(&work_table), meta).await;
                     *meta = synced_meta;
                     if sync_part_file(&shared_file).await {
-                        let _ = save_part_meta_async(item.meta_path.clone(), meta.clone()).await;
+                        let _ = save_part_meta_async(item.meta_path.clone(), meta).await;
                     }
                 }
                 _ = restart_rx.changed() => {}

@@ -149,8 +149,16 @@ pub(in crate::core) async fn load_part_meta_async(path: PathBuf) -> Option<PartM
 
 /// Persists resume metadata via [`write_atomic`](crate::io::atomic_fs::write_atomic) on the
 /// blocking pool. The caller awaits it, so meta writes stay ordered behind the data sync.
-pub(in crate::core) async fn save_part_meta_async(path: PathBuf, meta: PartMeta) -> bool {
-    tokio::task::spawn_blocking(move || save_part_meta(&path, &meta))
+///
+/// Borrow-based (R12 pattern, R19): the single deep clone happens here,
+/// synchronously before `spawn_blocking` - the same await point the call
+/// sites cloned at - instead of at every call site; the task then seals that
+/// owned copy in place, so a save costs exactly one deep `PartMeta` clone
+/// end-to-end (previously the call-site clone plus the seal clone cost two).
+/// Snapshot instant, ordering, and the `JoinError -> false` path are unchanged.
+pub(in crate::core) async fn save_part_meta_async(path: PathBuf, meta: &PartMeta) -> bool {
+    let meta = meta.clone();
+    tokio::task::spawn_blocking(move || save_part_meta_owned(&path, meta))
         .await
         .unwrap_or(false)
 }
@@ -196,7 +204,14 @@ pub(in crate::core) async fn write_buf_at_async(
 
 /// Persists resume metadata. Failures are logged and reported to the caller via `false`.
 pub(in crate::core) fn save_part_meta(path: &Path, meta: &PartMeta) -> bool {
-    save_part_meta_with(path, meta, crate::io::dpapi::seal_for_storage)
+    save_part_meta_owned(path, meta.clone())
+}
+
+/// Seals and writes an owned meta copy (exactly one deep clone per save,
+/// R19): the caller hands over a clone so the seal can replace the URL
+/// in place while the caller's in-memory meta stays plaintext.
+fn save_part_meta_owned(path: &Path, stored: PartMeta) -> bool {
+    save_part_meta_with(path, stored, crate::io::dpapi::seal_for_storage)
 }
 
 /// Minimum spacing between seal-failure diag lines for one meta path: the
@@ -251,8 +266,9 @@ fn note_seal_failure(path: &Path, err: &str) {
 ///
 /// LG-SEC-01a: the URL - which may carry signed query tokens and which is the
 /// one persisted copy that leaves the user profile (it sits in the download
-/// folder, often synced/shared) - is DPAPI-sealed on a clone; the in-memory
-/// `meta`/`DownloadItem.url` always stay plaintext. Seal-failure policy:
+/// folder, often synced/shared) - is DPAPI-sealed on the owned copy handed
+/// over by the caller (exactly one clone per save, R19); the caller's
+/// in-memory `meta`/`DownloadItem.url` always stay plaintext. Seal-failure policy:
 /// REFUSE the save (`false`, diag line throttled per path - first failure,
 /// then at most hourly, see [`note_seal_failure`]) instead of writing plaintext or
 /// writing a meta with a dropped/empty URL. A meta whose URL cannot
@@ -260,12 +276,11 @@ fn note_seal_failure(path: &Path, err: &str) {
 /// writing one would only leave a file that looks resumable but always
 /// fresh-starts; refusing loses only this tick's resume snapshot (the next
 /// 5 s tick retries the seal) and never weakens confidentiality.
-fn save_part_meta_with<F>(path: &Path, meta: &PartMeta, seal: F) -> bool
+fn save_part_meta_with<F>(path: &Path, mut stored: PartMeta, seal: F) -> bool
 where
     F: FnOnce(&str) -> Result<String, String>,
 {
-    let mut stored = meta.clone();
-    stored.url = match seal(&meta.url) {
+    stored.url = match seal(&stored.url) {
         Ok(sealed) => sealed,
         Err(err) => {
             note_seal_failure(path, &err);
@@ -333,7 +348,7 @@ mod tests {
         let path = dir.join("download.leanget.meta");
         let meta = sample_meta();
 
-        assert!(save_part_meta_async(path.clone(), meta.clone()).await);
+        assert!(save_part_meta_async(path.clone(), &meta).await);
         // LG-SEC-01a: on disk the URL is DPAPI-sealed, never plaintext.
         let raw = fs::read_to_string(&path).expect("read meta");
         assert!(
@@ -360,7 +375,7 @@ mod tests {
         let meta = sample_meta();
 
         assert!(
-            !save_part_meta_with(&path, &meta, |_| Err("boom".to_string())),
+            !save_part_meta_with(&path, meta, |_| Err("boom".to_string())),
             "seal failure must refuse the save"
         );
         assert!(!path.exists(), "no meta file may be written on seal failure");

@@ -475,7 +475,7 @@ impl DownloadEngine {
             .map_err(|e| TaskAbort::Failed(e.to_string()))?;
             let shared_file = Arc::new(file);
 
-            if !save_part_meta_async(item.meta_path.clone(), meta.clone()).await {
+            if !save_part_meta_async(item.meta_path.clone(), &meta).await {
                 return Err(TaskAbort::Failed(
                     "failed to write resume metadata (.leanget.meta)".to_string(),
                 ));
@@ -534,7 +534,7 @@ impl DownloadEngine {
                 }
                 Err(RangedOutcome::Abort { abort, part_synced }) => {
                     if part_synced {
-                        let _ = save_part_meta_async(item.meta_path.clone(), meta.clone()).await;
+                        let _ = save_part_meta_async(item.meta_path.clone(), &meta).await;
                         item.downloaded_bytes = meta.segments.iter().map(|s| s.downloaded).sum();
                     }
                     return Err(abort);
