@@ -4496,3 +4496,28 @@ lint with no stub analogue) can still surface at 71.1 step 0 - the
 sweep narrows that risk to the first `verify.ps1` run, it does not
 retire it. Next step: bot merges this branch after checking the sweep
 evidence, owner runs 71.1 on the PC, then tags a release decision.
+
+## 72. PC gate executed on Windows (2026-12-13) - verify green, F3 dry-run pack fix
+
+Base `1ac79f8` (after the license-freshness fixes `d17a65f`/`1ac79f8`).
+Gate order per 71.1, run on the Windows PC:
+
+| Step | Result |
+|---|---|
+| 0. `scripts/verify.ps1` | **PASS** 10/10 gates in 285.9 s (clippy `-D warnings`, cargo test incl. `crash_resume`, 5 node suites, whitespace, release build, portable smoke). Retires the UNVERIFIED-compile status of perf rounds 1-20, F1-F5, R17, the sweep and round 21 for the Rust code at `1ac79f8`. |
+| 1. F1 migration matrix | **PASS** (automated): `legacy_plaintext_meta_loads_unchanged`, `meta_sealed_for_another_user_loads_as_none`, `meta_seal_failure_refuses_the_save_and_writes_no_plaintext`, `part_meta_roundtrips_through_the_blocking_helpers`, `seal_unseal_roundtrip_and_plaintext_passthrough`, `corrupt_sealed_values_are_errors`, the config referrer/row-URL pins and `seal_failure_notes_are_first_per_path_then_hourly` each 1 passed. Note: the bare filter `cargo test part_meta` from 71.1 matches only 2 tests; the matrix names above plus the full suite in step 0 are the evidence. The manual other-user cell (second Windows user/machine) remains **UNVERIFIED**. |
+| 2. F3 dry-run | Hash pin **PASS** local and in Actions: downloaded `vpk.1.2.161.nupkg` is 146,897,348 bytes with SHA-256 `ac9be738...c5e08` = the pinned value; a pin corrupted by one hex digit is refused before install. Actions run `49136636835` at HEAD: `Install pinned Velopack CLI` = success, as are license-freshness, lint/test, release build, static-CRT and smoke steps. The run still ends **FAIL** in `vpk pack`: the downloaded previous feed contains the equal version (0.1.7 is already published), and Velopack refuses to pack it again. |
+| 3. Dummy-DLL check (69.1) | **PASS**: portable copy with bogus `dwmapi.dll`/`dxgi.dll` beside the exe starts normally, exit 0, normal log. |
+| 4. Manual spot-checks | **UNVERIFIED**: ZIP preview picker, About/updates card, settings nav focus+scroll, tray reopen cycle still need owner eyes on the GUI. |
+
+Fix applied with this section (option b; a version bump only to make the dry run
+green was rejected as a disguised release decision): in `release.yml` the
+previous-release feed download now runs only on tag runs
+(`$env:GITHUB_REF_TYPE -eq 'tag'`, the same predicate the signing branch below
+already uses). Non-tag dispatches pack into an empty Releases directory - there
+is no delta, but a dry run publishes nothing, so none is needed, and the equal-
+version refusal no longer reddens every dispatch after a release. Tag runs keep
+the delta base and the collision protection unchanged. YAML parse and pwsh parse
+of the modified step are clean locally; the runtime proof is the workflow_dispatch
+re-run on this commit (result recorded in the follow-up handoff/docs commit).
+Do not tag a release until that re-run is green and the step-4 spot-checks are done.

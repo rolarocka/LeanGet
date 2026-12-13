@@ -256,9 +256,17 @@ jobs:
 
           $vpk = Join-Path $env:USERPROFILE ".dotnet\tools\vpk.exe"
           # Previous release's package + feed enable a delta; the first Velopack release has none.
+          # Dry runs (non-tag dispatches) skip the download: nothing is published, so no delta
+          # is needed, and fetching the already-published release would make `vpk pack` refuse
+          # the equal version on every dispatch after a release. Tag runs keep the delta base
+          # and the version-collision protection.
           New-Item -ItemType Directory -Force -Path "dist\Releases" | Out-Null
-          & $vpk download github --repoUrl "https://github.com/$env:GITHUB_REPOSITORY" --token $env:GITHUB_TOKEN -o "dist\Releases"
-          if ($LASTEXITCODE) { Write-Warning "No previous Velopack release; no delta package." }
+          if ($env:GITHUB_REF_TYPE -eq 'tag') {
+            & $vpk download github --repoUrl "https://github.com/$env:GITHUB_REPOSITORY" --token $env:GITHUB_TOKEN -o "dist\Releases"
+            if ($LASTEXITCODE) { Write-Warning "No previous Velopack release; no delta package." }
+          } else {
+            Write-Warning "Dry run: skipping previous-release feed download (no delta package; nothing is published)."
+          }
           $previousFiles = @(Get-ChildItem "dist\Releases" -File | Select-Object -ExpandProperty Name)
           & $vpk pack -u $packId -v $version -p $packDir -e leanget.exe `
             --packTitle LeanGet --packAuthors rolarocka --icon resources\leanget.ico `
