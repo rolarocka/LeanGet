@@ -227,6 +227,21 @@ name). New since the last audit: the Ko-fi handle in `KOFI_URL` (`src/ui/setting
 `CHANGELOG.md`, `docs/archive/2026-12/HANDOFF-2026-12-01.md` and one commit message. It is public by nature once the
 link is enabled, but it is a second handle next to `rolarocka`; the owner decides whether it stays.
 
+Re-run on 2026-12-13 (233 commits, base `630f254`): working tree is clean of personal data -
+the `Admin` word grep has no hits, no real e-mail addresses (only `example.com` fixtures,
+synthetic `C:\Users\Test` unit-test paths, and the noreply trailer documented above), and no
+tokens/keys (the only hit is this audit's own pattern line). All commits still use noreply
+addresses only (GitHub noreply + Claude noreply). Exactly one file was ever deleted
+(`.github/workflows/pages.yml`, dropped intentionally for Cloudflare Pages in `2b6c4c5`).
+No tokens or private keys occur in any revision (checked across all revs); the largest blob
+in history is `THIRD_PARTY_LICENSES.txt` (~772 KB), no large binaries. History-only residue is
+unchanged and by owner decision: the generic `Admin` user name inside absolute profile paths in
+old revisions (139 hit lines across all revs in `AGENTS.md`, the archive handoffs and old
+RUNBOOK lines; distinct user names in history are only `Admin` and the synthetic `Test`),
+`DESKTOP-` occurring only in this audit's own command line (0 real hostnames), commit timestamps,
+`Co-Authored-By` trailers, the `rolarocka` handle, and the Ko-fi handle (`ko-fi.com/rraivibe`,
+still present; owner decision from the 2026-12-01 audit still open). History was again not rewritten.
+
 ## 6. Legal documents
 
 - `LICENSE`: GPL-3.0-only. `THIRD_PARTY_NOTICES.md`: overview. `THIRD_PARTY_LICENSES.txt`: full
@@ -4523,3 +4538,16 @@ re-run on the fix commit `b8c5fe4`: run `49155414061` concluded **success** (all
 three jobs; the Package step incl. `vpk pack` and the Setup.exe check green;
 Publish correctly skipped as a dry run).
 Do not tag a release until that re-run is green and the step-4 spot-checks are done.
+
+## 73. Post-gate backlog on the PC (2026-12-13) - pipe ACL, personal-data audit
+
+Autonomous backlog work after the §72 gate, in priority order. Stop line unchanged:
+no release tag without an explicit owner decision.
+
+| Item | Result |
+|---|---|
+| P1: live pipe + discovery-file DACL (§68.4 step 2) | **PASS** (2026-12-13, portable fixture): the live named-pipe DACL (SDDL) grants FullControl only to the current user, SYSTEM and the administrators group - no Everyone/Users ACE. The `ipc-pipe` discovery file likewise allows only SYSTEM, administrators and the current user (FullControl). The same probe's raw connect was refused by the server handshake gate (log: `ipc: refusing pipe client that is not LeanGet or leanget-host`), confirming the process-image check live. |
+| §5 personal-data audit | **PASS with the known accepted residuals** recorded in §5 (re-run 2026-12-13, 233 commits): working tree free of real paths/names/e-mails/tokens; history residues unchanged by owner decision (generic `Admin` in old revisions, `rolarocka` + Ko-fi handles, noreply-only authors, one intentional deletion). |
+| §69.1 step 2 resume-after-kill GUI cell | pending below |
+| Tray-icon left-click itself | **UNVERIFIED** (see §72 step 4; notification-area interaction is not reliably automatable - a bounded attempt follows below) |
+| Manual other-user DPAPI cell (§69.1) | **UNVERIFIED** (no second interactive user usable on this PC; the automated equivalent `meta_sealed_for_another_user_loads_as_none` is green in §72 step 1) |
