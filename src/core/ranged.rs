@@ -271,15 +271,21 @@ pub(in crate::core) fn claim_or_steal_segment(
         })
     };
 
-    wt.segments.push(Arc::clone(&stolen));
+    // Move (not clone) the new segment into the table and clone once for the
+    // caller via the table's last entry: one segment-Arc clone per steal
+    // instead of two (push clone + return clone). The counters entry still
+    // clones only the two atomic Arcs, read back from the table entry.
+    wt.segments.push(stolen);
     wt.next_unclaimed = wt.segments.len();
     if let Some(seg_list_arc) = counters
         && let Ok(mut seg_list) = seg_list_arc.lock()
+        && let Some(seg) = wt.segments.last()
     {
-        seg_list.push((Arc::clone(&stolen.downloaded), Arc::clone(&stolen.len)));
+        seg_list.push((Arc::clone(&seg.downloaded), Arc::clone(&seg.len)));
     }
-    let b = stolen.bounds.lock().ok()?;
-    Some((Arc::clone(&stolen), b.pos, b.end))
+    let seg = wt.segments.last()?;
+    let b = seg.bounds.lock().ok()?;
+    Some((Arc::clone(seg), b.pos, b.end))
 }
 
 /// Flushes one segment's coalescing buffer through the blocking pool. The segment bounds lock is
@@ -1993,5 +1999,16 @@ mod tests {
         assert_eq!(b0.end + 1, stolen.1, "disjoint boundary");
         assert_eq!(stolen.2, (4 * 1024 * 1024) - 1);
         assert_eq!(counters.lock().expect("counters").len(), 2);
+        // The returned Arc is the very segment stored in the table (moved in,
+        // cloned once for the caller) and the counters entry points at the
+        // same downloaded/len atomics as that stored segment.
+        {
+            let table_guard = table.lock().expect("table");
+            let stored = table_guard.segments.last().expect("stolen segment stored");
+            assert!(Arc::ptr_eq(&stolen.0, stored));
+            let counters_guard = counters.lock().expect("counters");
+            assert!(Arc::ptr_eq(&counters_guard[1].0, &stored.downloaded));
+            assert!(Arc::ptr_eq(&counters_guard[1].1, &stored.len));
+        }
     }
 }
