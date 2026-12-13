@@ -49,6 +49,8 @@ LeanGet is a minimalist, native Windows 11 HTTP/HTTPS download manager built wit
 
 ## 4. Build & Verification Commands (`pwsh`)
 Run all checks from the repository root:
+
+**Verify entry point:** `.\scripts\verify.ps1` runs the full list below as quiet-on-pass gates (clippy `--all-targets` `-D warnings`, `cargo test`, the five node extension suites, trailing-whitespace grep, release build, portable smoke). `cargo fmt --check` remains advisory and is not a verify gate.
 ```pwsh
 cargo clippy --all-targets -- -D warnings
 cargo test
