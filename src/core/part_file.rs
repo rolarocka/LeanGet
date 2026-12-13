@@ -4,7 +4,7 @@ use std::fs::{self, File};
 use std::os::windows::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use crate::core::model::{PartMeta, SegmentState};
 use crate::io::atomic_fs;
@@ -199,6 +199,52 @@ pub(in crate::core) fn save_part_meta(path: &Path, meta: &PartMeta) -> bool {
     save_part_meta_with(path, meta, crate::io::dpapi::seal_for_storage)
 }
 
+/// Minimum spacing between seal-failure diag lines for one meta path: the
+/// first failure notes immediately, repeats note at most once per hour. A
+/// persistent DPAPI failure otherwise adds one log line per 5 s tick forever.
+const SEAL_FAILURE_NOTE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+
+/// Last seal-failure note per meta path (process-lifetime).
+static SEAL_FAILURE_LAST_NOTED: Mutex<std::collections::HashMap<PathBuf, Instant>> =
+    Mutex::new(std::collections::HashMap::new());
+
+/// Pure throttle decision: note the first failure per path, then again only
+/// once [`SEAL_FAILURE_NOTE_INTERVAL`] has elapsed.
+fn seal_failure_note_due(
+    last_notified: &std::collections::HashMap<PathBuf, Instant>,
+    path: &Path,
+    now: Instant,
+) -> bool {
+    match last_notified.get(path) {
+        None => true,
+        Some(last) => now
+            .checked_duration_since(*last)
+            .is_some_and(|elapsed| elapsed >= SEAL_FAILURE_NOTE_INTERVAL),
+    }
+}
+
+/// Notes a seal failure through the throttle above; the save is refused
+/// either way, throttling only quiets the log.
+fn note_seal_failure(path: &Path, err: &str) {
+    let now = Instant::now();
+    {
+        // Poison recovery mirrors `diag::append_line`: a panic while holding
+        // the lock must not disable diagnostics for the rest of the process.
+        let mut guard = match SEAL_FAILURE_LAST_NOTED.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if !seal_failure_note_due(&guard, path, now) {
+            return;
+        }
+        guard.insert(path.to_path_buf(), now);
+    }
+    crate::io::diag::note(&format!(
+        "refusing to save resume metadata with an unsealed URL for {}: {err}",
+        path.display()
+    ));
+}
+
 /// [`save_part_meta`] with an injectable sealer (mirrors `seal_referrers_with`
 /// in `src/config.rs`), so the seal-failure policy is testable without a
 /// failing DPAPI.
@@ -207,7 +253,8 @@ pub(in crate::core) fn save_part_meta(path: &Path, meta: &PartMeta) -> bool {
 /// one persisted copy that leaves the user profile (it sits in the download
 /// folder, often synced/shared) - is DPAPI-sealed on a clone; the in-memory
 /// `meta`/`DownloadItem.url` always stay plaintext. Seal-failure policy:
-/// REFUSE the save (`false`, one diag line) instead of writing plaintext or
+/// REFUSE the save (`false`, diag line throttled per path - first failure,
+/// then at most hourly, see [`note_seal_failure`]) instead of writing plaintext or
 /// writing a meta with a dropped/empty URL. A meta whose URL cannot
 /// round-trip can never pass the `m.url == item.url` resume gate anyway, so
 /// writing one would only leave a file that looks resumable but always
@@ -221,10 +268,7 @@ where
     stored.url = match seal(&meta.url) {
         Ok(sealed) => sealed,
         Err(err) => {
-            crate::io::diag::note(&format!(
-                "refusing to save resume metadata with an unsealed URL for {}: {err}",
-                path.display()
-            ));
+            note_seal_failure(path, &err);
             return false;
         }
     };
@@ -322,6 +366,44 @@ mod tests {
         assert!(!path.exists(), "no meta file may be written on seal failure");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn seal_failure_notes_are_first_per_path_then_hourly() {
+        // The 5 s snapshot tick retries a persistently failing seal forever;
+        // the diag line must appear on the first failure per path and then
+        // at most once per hour (R17), while the refusal itself is unchanged.
+        let mut last_notified: std::collections::HashMap<PathBuf, Instant> =
+            std::collections::HashMap::new();
+        let now = Instant::now();
+        let path_a = Path::new("a.leanget.meta");
+        let path_b = Path::new("b.leanget.meta");
+
+        assert!(
+            seal_failure_note_due(&last_notified, path_a, now),
+            "first failure per path must note"
+        );
+        last_notified.insert(path_a.to_path_buf(), now);
+        assert!(
+            !seal_failure_note_due(
+                &last_notified,
+                path_a,
+                now + std::time::Duration::from_secs(59 * 60)
+            ),
+            "a repeat within the hour must stay silent"
+        );
+        assert!(
+            seal_failure_note_due(
+                &last_notified,
+                path_a,
+                now + SEAL_FAILURE_NOTE_INTERVAL
+            ),
+            "a repeat once the interval elapsed must note again"
+        );
+        assert!(
+            seal_failure_note_due(&last_notified, path_b, now),
+            "a different meta path must note on its first failure"
+        );
     }
 
     #[test]
