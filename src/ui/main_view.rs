@@ -1296,7 +1296,7 @@ impl MainView {
     /// Opens the Remote-ZIP picker and inspects `item` on the engine runtime.
     fn open_zip_preview(
         &mut self,
-        item: DownloadItem,
+        item: Arc<DownloadItem>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -3387,7 +3387,7 @@ impl Render for MainView {
                                         ))
                                     })
                                     .when(looks_like_zip_url(&item.url), |m| {
-                                        let zip_item = (*item).clone();
+                                        let zip_item = Arc::clone(item);
                                         m.child(context_menu_item(
                                             theme,
                                             "ctx-inspect-zip",
