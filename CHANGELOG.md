@@ -4,6 +4,9 @@ All notable changes to **LeanGet** are documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+- **AIO review 2026-12-14 fixes (LG-001..LG-004, on `fix/p3-wave5`):** the 10,000-row state cap is now enforced at intake (single and batch), not only on load (`src/core/engine.rs`, `src/config.rs`): oldest `Completed`/`Failed` rows without a registered task are pruned to make room, a cap full of live rows returns `EngineError::QueueFull`, and a save-side truncation guard keeps `state.toml` within the row/pending caps. New tests exercise pruning, refusal without mutation, per-URL batch failures and the cap helper with a lowered cap. Download intake (batch collision probing in `MainView` URL paste, multi-URL, clipboard, drop, duplicate "Download again", and `MiniView` `.url` drop) now runs on the background executor with failures returned to the existing UI status/log paths instead of blocking the GPUI thread (`src/ui/main_view.rs`, `src/ui/mini_view.rs`). The release workflow is split so `build-windows` is read-only (`contents: read`), checkout does not persist credentials, `GITHUB_TOKEN` is scoped only to the tag-only `vpk download` step, and a separate write-scoped `publish-windows` job with pinned upload/download-artifact actions publishes the verified artifact without running Cargo/package scripts (`.github/workflows/release.yml`). Docs corrected: README tray mode no longer claims every GPU surface is released or that no surface/GPU platform remains resident, PRIVACY update-integrity wording matches the refuse-and-delete path for packages without a signed-feed digest record, and AGENTS/PRIVACY suite counts plus `packaging/release-local.ps1` now cover all seven Node suites (`router` and feed-signing included). Local evidence: Node suites 7/7 PASS, rustfmt parse, whitespace clean; Rust compile/tests and Windows runtime remain a PC gate.
+
 ## [0.1.8] - 2026-12-13
 
 ### Security

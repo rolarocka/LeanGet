@@ -50,7 +50,7 @@ if (-not $SkipChecks) {
     if ($LASTEXITCODE -ne 0) { throw 'clippy failed' }
     cargo test --locked
     if ($LASTEXITCODE -ne 0) { throw 'tests failed' }
-    foreach ($jsTest in Get-ChildItem 'extension\*.test.js') {
+    foreach ($jsTest in @(Get-ChildItem 'extension\*.test.js') + @(Get-ChildItem 'packaging\sign-release-feed.test.js')) {
         node $jsTest.FullName
         if ($LASTEXITCODE -ne 0) { throw "$($jsTest.Name) failed" }
     }

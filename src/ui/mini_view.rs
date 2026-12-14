@@ -232,18 +232,36 @@ impl MiniView {
         if paths.is_empty() {
             return;
         }
-        // RB-26: parse dropped `.url` files off the UI thread (each file is read up to 64 KiB).
+        let engine = Arc::clone(&self.shared.engine);
+        // RB-26 + LG-002: parse dropped `.url` files (each up to 64 KiB) and run
+        // batch intake (filesystem collision probes) off the UI thread. Per-URL
+        // failures are returned to the UI thread and logged instead of vanishing
+        // in a detached task.
         cx.spawn(async move |weak, cx| {
-            let urls = cx
+            let errors = cx
                 .background_executor()
-                .spawn(async move { extract_urls_from_external_paths(&paths) })
+                .spawn(async move {
+                    let urls = extract_urls_from_external_paths(&paths);
+                    let requests: Vec<AddDownloadRequest> = urls
+                        .into_iter()
+                        .map(|url| AddDownloadRequest {
+                            url,
+                            ..Default::default()
+                        })
+                        .collect();
+                    engine
+                        .add_downloads_batch_detailed(requests)
+                        .into_iter()
+                        .filter_map(|(url, result)| result.err().map(|err| format!("{url}: {err}")))
+                        .collect::<Vec<_>>()
+                })
                 .await;
             let _ = weak.update(cx, |this, cx| {
-                for url in urls {
-                    let _ = this.shared.engine.add_download(AddDownloadRequest {
-                        url,
-                        ..Default::default()
-                    });
+                if !errors.is_empty() {
+                    crate::io::diag::note(&format!(
+                        "dropped .url intake failed: {}",
+                        crate::core::log_redact::redact_log_text(&errors.join("; "))
+                    ));
                 }
                 this.last_active_at = Instant::now();
                 cx.notify();

@@ -4744,3 +4744,22 @@ phone: rustfmt parses every touched Rust file, `git diff --check` and whitespace
 suites 7/7. **UNVERIFIED:** full cargo gate after waves 5-6 (Windows target). PC step remains one
 `pwsh -NoProfile -File scripts/verify.ps1` on `fix/p3-wave5`; remaining P3 after this wave: 12 of 36
 (RB-04, RB-06, RB-08, RB-11, RB-13, RB-15, RB-25, RB-28, RB-29, RB-32, RB-35, RB-38).
+
+## 82. AIO review fixes LG-001..LG-004 - 2026-12-14 (branch `fix/p3-wave5`, PC gate pending)
+
+Stacked on P3 waves 5+6 (same branch, one PC gate covers all). Findings from the blind AIO
+review board report at `dbaa259` (all four P2):
+
+| Finding | Change | Test |
+|---|---|---|
+| LG-001 | intake enforces `MAX_STATE_ITEMS` (10,000): oldest `Completed`/`Failed` rows without a registered task are pruned to make room; all-live full queue returns `EngineError::QueueFull`; save-side truncation guard; `EngineState::item_cap` is the testable seam (`src/core/engine.rs`, `src/config.rs`) | new `intake_prunes_oldest_terminal_rows_at_the_state_cap` (incl. save/load round-trip without `.corrupt`), `intake_refuses_when_the_cap_is_full_of_live_rows`, `batch_intake_reports_queue_full_per_url_at_the_cap`, `state_item_cap_truncation_keeps_newest_rows_and_caps_pending_entries` (PC gate) |
+| LG-002 | `MainView` batch intake (multi-URL, single-URL after duplicate probe, paste, drop, clipboard, duplicate "Download again") and `MiniView` `.url` drop now run `add_downloads_batch_detailed` on `background_executor`; failures return to `status_error`/submit outcome or the diagnostic log; under-lock dedup recheck unchanged (`src/ui/main_view.rs`, `src/ui/mini_view.rs`) | existing `parallel_adds_of_one_name_get_distinct_targets` + Windows UI responsiveness check with an offline/slow download folder (PC only) |
+| LG-003 | `build-windows` is `contents: read` with `persist-credentials: false`; `GITHUB_TOKEN` scoped to the tag-only `vpk download` step; packaging step has no token env; write-scoped `publish-windows` job only downloads the artifact and runs the pinned `action-gh-release` (upload/download-artifact pinned by SHA) (`.github/workflows/release.yml`) | workflow review + `workflow_dispatch` dry run on the PC/branch (no publish); check `git config --local --get-regexp 'http.*extraheader'` empty in build job |
+| LG-004 | README tray wording matches one long-lived GPUI/DirectX platform (no zero-VRAM/no-surface-retained claim); PRIVACY staged-update paragraph says packages without a matching signed-feed record are refused/deleted and re-downloaded; AGENTS/PRIVACY suite counts updated; AGENTS commands include `router` + feed test; `release-local.ps1` runs the feed-signing test too | doc diff + Node suites 7/7 |
+
+Local evidence on the Linux host: `rustfmt --edition 2024 --emit stdout` parses every touched
+Rust file, `git diff --check` clean, whitespace scan clean, Node suites 7/7 PASS
+(`extension/*.test.js` 6 + `packaging/sign-release-feed.test.js`). **UNVERIFIED:** `cargo clippy`
+/ `cargo test` / release build / smoke and the new Rust tests (Windows target), Windows UI
+responsiveness check, and live workflow run. PC step remains one
+`pwsh -NoProfile -File scripts/verify.ps1` on `fix/p3-wave5` (expected 12 gates).

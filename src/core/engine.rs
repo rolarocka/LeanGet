@@ -10,7 +10,7 @@ use reqwest::{Client, StatusCode};
 use tokio::sync::watch;
 use url::Url;
 
-use crate::config::{Config, PersistedState, ScheduleConfig, SiteRule};
+use crate::config::{Config, MAX_STATE_ITEMS, PersistedState, ScheduleConfig, SiteRule};
 use crate::core::filename::{
     category_subfolder_for, deduplicate_path_avoiding, meta_path_for, part_path_for,
     resolve_filename, sanitize_windows_filename,
@@ -51,6 +51,8 @@ pub enum EngineError {
     NotFound(DownloadId),
     #[error("download id space exhausted")]
     IdSpaceExhausted,
+    #[error("download queue is full ({0}-row limit); remove some rows before adding more")]
+    QueueFull(usize),
     #[error("a power action is firing; refusing new downloads")]
     PowerActionFiring,
     #[error("LeanGet is shutting down")]
@@ -194,6 +196,9 @@ pub(in crate::core) struct EngineState {
     /// Bumped only when rows are inserted or removed (not on progress updates).
     pub(in crate::core) ids_revision: u64,
     pub(in crate::core) next_id: u64,
+    /// Maximum live rows kept in memory and persisted (LG-001 intake cap). Set once
+    /// from `MAX_STATE_ITEMS`; tests lower it to exercise the boundary cheaply.
+    pub(in crate::core) item_cap: usize,
     pub(in crate::core) max_concurrent: usize,
     pub(in crate::core) segments_per_download: u8,
     pub(in crate::core) download_dir: PathBuf,
@@ -221,6 +226,43 @@ pub(in crate::core) struct EngineState {
 }
 
 impl EngineState {
+    /// Makes room for one incoming row without exceeding `item_cap` (LG-001):
+    /// the oldest `Completed`/`Failed` rows without a registered task are pruned
+    /// (oldest = tail, since rows are newest-first). If every row is still live,
+    /// intake is refused with `QueueFull` instead of growing past the persisted
+    /// cap. Nothing is mutated unless enough victims exist.
+    fn prune_oldest_terminal_for_capacity(&mut self, cap: usize) -> Result<usize, EngineError> {
+        if self.items.len() < cap {
+            return Ok(0);
+        }
+        let need = self.items.len() - cap + 1;
+        let mut victims = Vec::with_capacity(need);
+        for item in self.items.iter().rev() {
+            if victims.len() == need {
+                break;
+            }
+            let terminal = matches!(
+                item.status,
+                DownloadStatus::Completed | DownloadStatus::Failed { .. }
+            );
+            if terminal && !self.active.contains_key(&item.id) {
+                victims.push(item.id);
+            }
+        }
+        if victims.len() < need {
+            return Err(EngineError::QueueFull(cap));
+        }
+        let victims: HashSet<DownloadId> = victims.into_iter().collect();
+        let items = Arc::make_mut(&mut self.items);
+        items.retain(|item| !victims.contains(&item.id));
+        self.priority_ids.retain(|id| !victims.contains(id));
+        self.deferred_post_processing
+            .retain(|entry| !victims.contains(&entry.id));
+        self.post_resumes.retain(|id, _| !victims.contains(id));
+        self.ids_revision = self.ids_revision.wrapping_add(1);
+        Ok(victims.len())
+    }
+
     /// Mutable access to one shared row: the deque spine is cloned only
     /// when a published snapshot still holds it, and the row itself only
     /// when it is still shared (LG-005).
@@ -427,6 +469,7 @@ impl DownloadEngine {
             ),
             ids_revision: 0,
             next_id: max_id.saturating_add(1),
+            item_cap: MAX_STATE_ITEMS,
             max_concurrent: config.max_concurrent_downloads.clamp(1, 6),
             segments_per_download: config.segments_per_download.clamp(1, 8),
             download_dir: config.download_dir.clone(),
@@ -1371,6 +1414,8 @@ impl DownloadEngine {
         if self.power_firing.load(Ordering::SeqCst) {
             return Err(EngineError::PowerActionFiring);
         }
+        let item_cap = guard.item_cap;
+        guard.prune_oldest_terminal_for_capacity(item_cap)?;
         Arc::make_mut(&mut guard.items).push_front(Arc::new(item));
         guard.ids_revision = guard.ids_revision.wrapping_add(1);
         drop(guard);
@@ -4158,6 +4203,155 @@ mod tests {
             target.exists(),
             "delete_completed_file=false must keep the target"
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn capped_row(dir: &Path, id: u64, status: DownloadStatus) -> DownloadItem {
+        DownloadItem {
+            id: DownloadId(id),
+            url: format!("https://example.com/capped-{id}.bin"),
+            filename: format!("capped-{id}.bin"),
+            target_path: dir.join(format!("capped-{id}.bin")),
+            part_path: dir.join(format!("capped-{id}.bin.leanget.part")),
+            meta_path: dir.join(format!("capped-{id}.bin.leanget.meta")),
+            status,
+            total_bytes: Some(1),
+            downloaded_bytes: 0,
+            speed_bps: 0,
+            eta_secs: None,
+            supports_ranges: false,
+            etag: None,
+            last_modified: None,
+            referrer: None,
+            user_agent: None,
+            cookies: None,
+            had_cookies: false,
+            url_auth_header: None,
+            had_url_auth: false,
+            post_phase: None,
+            post_started_unix: None,
+            created_at_unix: 1,
+            segment_progress: Vec::new(),
+            expected_sha256: None,
+            sha256_verified: None,
+            sha256_error: None,
+            extract_error: None,
+        }
+    }
+
+    // LG-001: intake must enforce the state-row cap, not only the loader. Oldest
+    // terminal rows are pruned to make room and the capped queue round-trips.
+    #[tokio::test]
+    async fn intake_prunes_oldest_terminal_rows_at_the_state_cap() {
+        let dir = fresh_dir("intake_cap_prune");
+        let persisted = PersistedState {
+            items: vec![
+                capped_row(&dir, 1, DownloadStatus::Completed),
+                capped_row(&dir, 2, DownloadStatus::Completed),
+            ],
+            ..Default::default()
+        };
+        let engine = DownloadEngine::new(
+            tokio::runtime::Handle::current(),
+            &test_config(&dir),
+            persisted,
+            dir.join("state.toml"),
+        )
+        .expect("engine");
+        engine.state.lock().expect("state lock").item_cap = 2;
+
+        let id = engine
+            .add_download(AddDownloadRequest {
+                url: "http://127.0.0.1:1/new.bin".to_string(),
+                ..Default::default()
+            })
+            .expect("add at cap prunes an oldest terminal row");
+        let snap = engine.snapshot();
+        assert_eq!(snap.items.len(), 2, "cap must hold: {:?}", snap.items.len());
+        assert_eq!(snap.items[0].id, id);
+        assert!(snap.items.iter().any(|i| i.id == DownloadId(1)));
+        assert!(
+            !snap.items.iter().any(|i| i.id == DownloadId(2)),
+            "the oldest terminal row must be the one pruned"
+        );
+
+        engine.flush_state().expect("flush capped state");
+        let loaded = PersistedState::load_from(&dir.join("state.toml"));
+        assert_eq!(loaded.items.len(), 2);
+        assert!(!dir.join("state.toml.corrupt").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn intake_refuses_when_the_cap_is_full_of_live_rows() {
+        let dir = fresh_dir("intake_cap_live");
+        let persisted = PersistedState {
+            items: vec![
+                capped_row(&dir, 1, DownloadStatus::Paused),
+                capped_row(&dir, 2, DownloadStatus::Paused),
+            ],
+            ..Default::default()
+        };
+        let engine = DownloadEngine::new(
+            tokio::runtime::Handle::current(),
+            &test_config(&dir),
+            persisted,
+            dir.join("state.toml"),
+        )
+        .expect("engine");
+        engine.state.lock().expect("state lock").item_cap = 2;
+
+        let err = engine
+            .add_download(AddDownloadRequest {
+                url: "http://127.0.0.1:1/new.bin".to_string(),
+                ..Default::default()
+            })
+            .expect_err("cap full of live rows must refuse intake");
+        assert!(matches!(err, EngineError::QueueFull(2)), "{err:?}");
+        let ids: Vec<u64> = engine.snapshot().items.iter().map(|i| i.id.0).collect();
+        assert_eq!(ids, vec![1, 2], "a refused add must not mutate the queue");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn batch_intake_reports_queue_full_per_url_at_the_cap() {
+        let dir = fresh_dir("intake_cap_batch");
+        let persisted = PersistedState {
+            items: vec![
+                capped_row(&dir, 1, DownloadStatus::Completed),
+                capped_row(&dir, 2, DownloadStatus::Completed),
+            ],
+            ..Default::default()
+        };
+        let engine = DownloadEngine::new(
+            tokio::runtime::Handle::current(),
+            &test_config(&dir),
+            persisted,
+            dir.join("state.toml"),
+        )
+        .expect("engine");
+        engine.state.lock().expect("state lock").item_cap = 2;
+
+        let requests = (0..3)
+            .map(|i| AddDownloadRequest {
+                url: format!("http://127.0.0.1:1/batch-{i}.bin"),
+                filename: Some(format!("batch-{i}.bin")),
+                ..Default::default()
+            })
+            .collect();
+        let results = engine.add_downloads_batch_detailed(requests);
+        assert_eq!(results.len(), 3);
+        assert!(results[0].1.is_ok(), "{:?}", results[0].1);
+        assert!(results[1].1.is_ok(), "{:?}", results[1].1);
+        assert!(
+            matches!(&results[2].1, Err(EngineError::QueueFull(2))),
+            "third URL must report the full queue: {:?}",
+            results[2].1
+        );
+        let snap = engine.snapshot();
+        assert_eq!(snap.items.len(), 2);
+        let names: Vec<&str> = snap.items.iter().map(|i| i.filename.as_str()).collect();
+        assert_eq!(names, vec!["batch-1.bin", "batch-0.bin"]);
         let _ = fs::remove_dir_all(&dir);
     }
 }

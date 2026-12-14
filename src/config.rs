@@ -517,6 +517,15 @@ impl Config {
     }
 }
 
+/// Enforces the persisted row/post-processing caps (LG-001): rows are newest-first,
+/// so truncation drops the oldest tail. Returns the number of dropped rows.
+fn apply_state_item_cap(state: &mut PersistedState, cap: usize) -> usize {
+    let dropped = state.items.len().saturating_sub(cap);
+    state.items.truncate(cap);
+    state.post_processing.truncate(cap);
+    dropped
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PersistedState {
@@ -665,15 +674,12 @@ impl PersistedState {
                         pending.target_path = sanitized;
                     }
                 }
-                if state.items.len() > MAX_STATE_ITEMS {
-                    let dropped = state.items.len() - MAX_STATE_ITEMS;
-                    // Rows are newest-first; the excess is the oldest tail.
-                    state.items.truncate(MAX_STATE_ITEMS);
+                let dropped = apply_state_item_cap(&mut state, MAX_STATE_ITEMS);
+                if dropped > 0 {
                     crate::io::diag::note(&format!(
                         "dropped {dropped} oldest download row(s) past the {MAX_STATE_ITEMS}-row cap"
                     ));
                 }
-                state.post_processing.truncate(MAX_STATE_ITEMS);
                 // Duplicate ids would make finish/cancel hit the wrong row;
                 // corrupt state keeps the first occurrence of each id.
                 let mut seen_ids = std::collections::HashSet::new();
@@ -696,6 +702,9 @@ impl PersistedState {
         // DPAPI-seal referrers on a clone so the in-memory state (and the caller's copy)
         // always carries plaintext; only the bytes on disk are sealed.
         let mut sealed = self.clone();
+        // Save-side defense in depth for the LG-001 intake cap: a state file can
+        // never exceed the row/pending caps on disk even if a caller bypassed intake.
+        apply_state_item_cap(&mut sealed, MAX_STATE_ITEMS);
         seal_referrers(&mut sealed.items);
         let encoded = toml::to_string_pretty(&sealed)?;
         atomic_fs::write_atomic(path, encoded.as_bytes())?;
@@ -1995,5 +2004,59 @@ mod tests {
         assert!(!dir.join("config.toml.corrupt").exists());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn state_item_cap_truncation_keeps_newest_rows_and_caps_pending_entries() {
+        let row = |id: u64| DownloadItem {
+            id: DownloadId(id),
+            url: format!("https://example.com/file-{id}.zip"),
+            filename: format!("file-{id}.zip"),
+            target_path: PathBuf::from(format!("C:/Downloads/file-{id}.zip")),
+            part_path: PathBuf::from("stored.part"),
+            meta_path: PathBuf::from("stored.meta"),
+            status: DownloadStatus::Paused,
+            total_bytes: None,
+            downloaded_bytes: 0,
+            speed_bps: 0,
+            eta_secs: None,
+            supports_ranges: false,
+            etag: None,
+            last_modified: None,
+            referrer: None,
+            user_agent: None,
+            cookies: None,
+            had_cookies: false,
+            url_auth_header: None,
+            had_url_auth: false,
+            post_phase: None,
+            post_started_unix: None,
+            created_at_unix: 1,
+            segment_progress: Vec::new(),
+            expected_sha256: None,
+            sha256_verified: None,
+            sha256_error: None,
+            extract_error: None,
+        };
+        let mut state = PersistedState {
+            items: (1..=4).map(row).collect(),
+            post_processing: (1..=4)
+                .map(|id| PendingPostProcessing {
+                    id: DownloadId(id),
+                    resumes: 0,
+                    target_path: PathBuf::from(format!("C:/Downloads/file-{id}.zip")),
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let dropped = apply_state_item_cap(&mut state, 2);
+        assert_eq!(dropped, 2);
+        assert_eq!(
+            state.items.iter().map(|i| i.id.0).collect::<Vec<_>>(),
+            vec![1, 2],
+            "rows are newest-first, so the oldest tail is dropped"
+        );
+        assert_eq!(state.post_processing.len(), 2);
+        assert_eq!(state.post_processing[0].id, DownloadId(1));
     }
 }

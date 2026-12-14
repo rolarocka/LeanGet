@@ -271,13 +271,6 @@ fn add_each(
     failed
 }
 
-enum AddOutcome {
-    /// Blank text or no http(s) URL found (an error is shown for non-blank text).
-    NothingToAdd,
-    /// URLs that could not be queued; empty when everything was added.
-    Done { failed: Vec<String> },
-}
-
 pub fn bind_main_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("ctrl-v", MainPaste, Some("LeanGetMain")),
@@ -1108,10 +1101,12 @@ impl MainView {
         }
     }
 
-    /// Adds URLs from user input. The single-URL duplicate probe (`find_existing_completed`
-    /// runs `is_file()` disk I/O) is offloaded to the background executor (UI-A4); multi-URL
-    /// and forced adds have no probe and stay synchronous. `update_input` is true only for the
-    /// URL bar submit, which also applies the returned outcome to the input field.
+    /// Adds URLs from user input. Both the single-URL duplicate probe
+    /// (`find_existing_completed` runs `is_file()` disk I/O) and the batch intake
+    /// itself (filename-collision probes in `add_downloads_batch_detailed`) run on
+    /// the background executor (UI-A4 + LG-002); failures come back to the UI thread
+    /// through the existing `status_error` / submit-outcome path. `update_input` is
+    /// true only for the URL bar submit, which also applies the outcome to the field.
     fn add_urls_from_text_async(
         &mut self,
         text: &str,
@@ -1132,10 +1127,7 @@ impl MainView {
             return;
         }
         if urls.len() != 1 {
-            let outcome = self.add_urls_from_text_inner(&text, false, cx);
-            if update_input && self.url_submit_epoch == epoch {
-                self.apply_submit_outcome(&text, outcome, cx);
-            }
+            self.spawn_add_urls_from_text(text, false, update_input, epoch, cx);
             return;
         }
         let url = urls[0].clone();
@@ -1159,59 +1151,37 @@ impl MainView {
                     cx.notify();
                     return;
                 }
-                let outcome = this.add_urls_from_text_inner(&text, false, cx);
-                if update_input {
-                    this.apply_submit_outcome(&text, outcome, cx);
-                }
-                cx.notify();
+                this.spawn_add_urls_from_text(text, false, update_input, epoch, cx);
             });
         })
         .detach();
     }
 
-    fn clear_submitted_url_if_unchanged(&mut self, submitted: &str, cx: &mut Context<Self>) {
-        if self.url_input.read(cx).text().trim() == submitted.trim() {
-            self.url_input.update(cx, |input, cx| input.clear(cx));
-        }
+    /// Forced add from the duplicate prompt's "Download again" action: skips the
+    /// duplicate lookup by design, but still runs filename-collision probes and
+    /// intake off the UI thread like every other add path (LG-002).
+    fn add_urls_forced_async(&mut self, text: &str, cx: &mut Context<Self>) {
+        let epoch = self.url_submit_epoch;
+        self.spawn_add_urls_from_text(text.to_string(), true, false, epoch, cx);
     }
 
-    fn apply_submit_outcome(
+    /// Spawns the batch intake (one reserved-name set, one publish) on the
+    /// background executor and applies the per-URL failures on the UI thread.
+    fn spawn_add_urls_from_text(
         &mut self,
-        submitted: &str,
-        outcome: AddOutcome,
+        text: String,
+        force_duplicate: bool,
+        update_input: bool,
+        epoch: u64,
         cx: &mut Context<Self>,
     ) {
-        // Keep whatever the user typed while the duplicate probe ran.
-        if self.url_input.read(cx).text().trim() != submitted.trim() {
-            return;
-        }
-        match outcome {
-            AddOutcome::NothingToAdd => {}
-            AddOutcome::Done { failed } if failed.is_empty() => {
-                self.url_input.update(cx, |input, cx| input.clear(cx));
-            }
-            AddOutcome::Done { failed } => {
-                // Keep only the URLs that were not queued so a resubmit cannot re-add the others.
-                let remaining = failed.join(" ");
-                self.url_input
-                    .update(cx, |input, cx| input.set_text(remaining, cx));
-            }
-        }
-    }
-
-    fn add_urls_from_text_inner(
-        &mut self,
-        text: &str,
-        force_duplicate: bool,
-        cx: &mut Context<Self>,
-    ) -> AddOutcome {
-        let urls = extract_http_urls(text);
+        let urls = extract_http_urls(&text);
         if urls.is_empty() {
             if !text.trim().is_empty() {
                 self.status_error = Some("Enter a valid http:// or https:// URL.".to_string());
                 cx.notify();
             }
-            return AddOutcome::NothingToAdd;
+            return;
         }
         self.duplicate_prompt = None;
         let expected_sha = expected_hash_for_urls(
@@ -1231,19 +1201,59 @@ impl MainView {
                 ..Default::default()
             })
             .collect();
-        let failed: Vec<(String, String)> = engine
-            .add_downloads_batch_detailed(requests)
-            .into_iter()
-            .filter_map(|(url, result)| result.err().map(|err| (url, err.to_string())))
-            .collect();
-        self.status_error = match failed.as_slice() {
-            [] => None,
-            [(_, err)] => Some(err.clone()),
-            [(_, err), rest @ ..] => Some(format!("{err} (+{} more failed)", rest.len())),
-        };
-        cx.notify();
-        AddOutcome::Done {
-            failed: failed.into_iter().map(|(url, _)| url).collect(),
+        let submitted = update_input.then_some(text);
+        cx.spawn(async move |weak, cx| {
+            let results = cx
+                .background_executor()
+                .spawn(async move { engine.add_downloads_batch_detailed(requests) })
+                .await;
+            let failed: Vec<(String, String)> = results
+                .into_iter()
+                .filter_map(|(url, result)| result.err().map(|err| (url, err.to_string())))
+                .collect();
+            let _ = weak.update(cx, |this, cx| {
+                if update_input && this.url_submit_epoch != epoch {
+                    return;
+                }
+                this.status_error = match failed.as_slice() {
+                    [] => None,
+                    [(_, err)] => Some(err.clone()),
+                    [(_, err), rest @ ..] => Some(format!("{err} (+{} more failed)", rest.len())),
+                };
+                if let Some(submitted) = submitted.as_deref() {
+                    let failed_urls = failed.iter().map(|(url, _)| url.clone()).collect();
+                    this.apply_submit_outcome(submitted, failed_urls, cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn clear_submitted_url_if_unchanged(&mut self, submitted: &str, cx: &mut Context<Self>) {
+        if self.url_input.read(cx).text().trim() == submitted.trim() {
+            self.url_input.update(cx, |input, cx| input.clear(cx));
+        }
+    }
+
+    /// Applies the per-URL batch outcome to the URL bar: clear it when every URL
+    /// was queued, or keep only the failed URLs so a resubmit cannot re-add the rest.
+    fn apply_submit_outcome(
+        &mut self,
+        submitted: &str,
+        failed: Vec<String>,
+        cx: &mut Context<Self>,
+    ) {
+        // Keep whatever the user typed while the duplicate probe/add ran.
+        if self.url_input.read(cx).text().trim() != submitted.trim() {
+            return;
+        }
+        if failed.is_empty() {
+            self.url_input.update(cx, |input, cx| input.clear(cx));
+        } else {
+            let remaining = failed.join(" ");
+            self.url_input
+                .update(cx, |input, cx| input.set_text(remaining, cx));
         }
     }
 
@@ -2803,9 +2813,8 @@ impl Render for MainView {
                                                     cx.listener(move |this, _, _, cx| {
                                                         this.pending_focus_restore =
                                                             Some(this.url_input.read(cx).focus_handle(cx));
-                                                        let _ = this.add_urls_from_text_inner(
+                                                        this.add_urls_forced_async(
                                                             &pending_url,
-                                                            true,
                                                             cx,
                                                         );
                                                     }),
@@ -2817,9 +2826,8 @@ impl Render for MainView {
                                                 move |this, cx| {
                                                     this.pending_focus_restore =
                                                         Some(this.url_input.read(cx).focus_handle(cx));
-                                                    let _ = this.add_urls_from_text_inner(
+                                                    this.add_urls_forced_async(
                                                         &pending_url_key,
-                                                        true,
                                                         cx,
                                                     );
                                                 },
