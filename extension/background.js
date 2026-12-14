@@ -1,4 +1,4 @@
-importScripts("batch.js", "sender.js", "protocol.js", "eligibility.js");
+importScripts("batch.js", "sender.js", "protocol.js", "eligibility.js", "router.js");
 
 const NATIVE_HOST_NAME = "dev.rolarocka.leanget";
 const CONTEXT_MENU_ID = "leanget-download-link";
@@ -309,65 +309,20 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
   }
 });
 
-chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
-  if (message && message.type === "alt_bypass") {
-    // Only our own content script may open the bypass window; a page-dispatched synthetic
-    // click or another extension must not skip the interception pipeline.
-    if (!LeanGetSender.isOwnExtensionSender(sender, chrome.runtime.id)) {
-      return false;
-    }
-    const tabId = sender && sender.tab && typeof sender.tab.id === "number" ? sender.tab.id : -1;
-    if (tabId >= 0 && isHttpUrl(message.url)) {
-      altBypass = { tabId, url: message.url, until: Date.now() + 3000 };
-    }
-    return false;
-  }
-  if (!LeanGetSender.isExtensionPage(sender, chrome.runtime.id, chrome.runtime.getURL(""))) {
-    return false;
-  }
-  if (message && message.type === "ping") {
-    (async () => {
-      const resp = await sendNative({ cmd: "ping" }, PING_TIMEOUT_MS);
-      sendResponse(resp);
-    })();
-    return true;
-  }
-  if (message && message.type === "add_batch") {
-    (async () => {
-      const rawItems = Array.isArray(message.items)
-        ? message.items.slice(0, LeanGetBatch.MAX_BATCH_ITEMS)
-        : [];
-      const payloadItems = [];
-      for (const entry of rawItems) {
-        if (!entry || !isHttpUrl(entry.url)) continue;
-        const cookies = await gatherCookies(entry.url, {
-          tabId: message.tabId,
-          incognito: message.incognito,
-        });
-        payloadItems.push({
-          url: entry.url,
-          filename: entry.filename || null,
-          referrer: message.referrer || null,
-          user_agent: navigator.userAgent || null,
-          cookies,
-        });
-      }
-      if (payloadItems.length === 0) {
-        sendResponse({ ok: false, error: "No valid HTTP/HTTPS URLs selected" });
-        return;
-      }
-      const result = await LeanGetBatch.sendBatches(
-        LeanGetBatch.splitBatchBySize(payloadItems, LeanGetBatch.BATCH_BUDGET_BYTES),
-        (items) => sendNative({ cmd: "add_batch", items })
-      );
-      if (result.ok) {
-        await flashBadge("↓", "#0284c7");
-      } else {
-        await flashBadge("ERR", "#dc2626");
-      }
-      sendResponse({ ...result, count: payloadItems.length });
-    })();
-    return true;
-  }
-  return false;
+const messageRouter = LeanGetRouter.createRouter({
+  runtimeId: chrome.runtime.id,
+  extensionBaseUrl: chrome.runtime.getURL(""),
+  isHttpUrl,
+  senderApi: LeanGetSender,
+  gatherCookies,
+  sendNative,
+  flashBadge,
+  setAltBypass: (value) => {
+    altBypass = value;
+  },
+  pingTimeoutMs: PING_TIMEOUT_MS,
+  userAgent: navigator.userAgent || null,
+  now: () => Date.now(),
+  batchApi: LeanGetBatch,
 });
+chrome.runtime.onMessage.addListener(messageRouter);

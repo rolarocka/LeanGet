@@ -4680,3 +4680,11 @@ Local evidence: rustfmt parse of the touched files, `git diff --check`, whitespa
 here. The branch contains wave 2; one PC gate on `fix/p3-wave3` covers both, then fast-forward
 merge to `main`. Still open from the review: RB-20 (lying HEAD total with Accept-Ranges), RB-16
 (silent post-processing give-up), and the rest of `docs/REVIEW-P3-BACKLOG.md`.
+
+## 78. P3 wave 4 - 2026-12-14 (branch `fix/p3-wave4`, stacked on `fix/p3-wave3`)
+
+| Finding | Change | Test |
+|---|---|---|
+| RB-33 | the service-worker `onMessage` handler is extracted to `extension/router.js` with injected dependencies; `background.js` builds the router with the Chrome APIs and registers it | new `extension/router.test.js`: popup-only ping/add_batch, foreign sender refused, content-script batch refused, own-id alt_bypass bound to tab/http(s), 200-item cap, cookie store context, batch payload fields; `scripts/verify.ps1` gate `node-router` |
+
+Local evidence: `node extension/*.test.js` **6/6** (plus `packaging/sign-release-feed.test.js`), `node --check` on the three JS files, `git diff --check`, whitespace. The branch contains waves 2-4; one PC gate on `fix/p3-wave4` covers them, then fast-forward merge.

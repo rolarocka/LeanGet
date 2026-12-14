@@ -1,0 +1,192 @@
+"use strict";
+
+// Node tests for the MV3 service-worker message gate (RB-33): only the popup
+// (an extension page without a tab) may ping or queue batches; the content
+// script may only send alt_bypass for its own tab and http(s) URLs.
+const assert = require("node:assert");
+
+const { createRouter } = require("./router.js");
+const LeanGetSender = require("./sender.js");
+const batchApi = require("./batch.js");
+
+const ID = "abcdefghijklmnopabcdefghijklmnop";
+const BASE = `chrome-extension://${ID}/`;
+const isHttpUrl = (u) => typeof u === "string" && (u.startsWith("http://") || u.startsWith("https://"));
+
+function buildRouter(overrides = {}) {
+  const calls = { gather: [], native: [], badges: [], alt: [] };
+  const router = createRouter({
+    runtimeId: ID,
+    extensionBaseUrl: BASE,
+    isHttpUrl,
+    senderApi: LeanGetSender,
+    gatherCookies: async (url, ctx) => {
+      calls.gather.push({ url, ctx });
+      return `c=${url}`;
+    },
+    sendNative: async (payload, timeout) => {
+      calls.native.push({ payload, timeout });
+      return { ok: true, protocol: 1 };
+    },
+    flashBadge: async (text, color) => {
+      calls.badges.push({ text, color });
+    },
+    setAltBypass: (value) => {
+      calls.alt.push(value);
+    },
+    pingTimeoutMs: 1234,
+    userAgent: "UA/1",
+    now: () => 1000,
+    batchApi,
+    ...overrides,
+  });
+  return { router, calls };
+}
+
+function invoke(router, message, sender) {
+  let called = false;
+  let response = null;
+  const returned = router(message, sender, (value) => {
+    called = true;
+    response = value;
+  });
+  return {
+    returned,
+    get called() {
+      return called;
+    },
+    get response() {
+      return response;
+    },
+  };
+}
+
+async function waitFor(predicate) {
+  for (let i = 0; i < 200; i += 1) {
+    if (predicate()) return;
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  }
+  throw new Error("timed out waiting for the async response");
+}
+
+const popup = { id: ID, url: `${BASE}popup.html` };
+const contentScript = { id: ID, url: "https://page.test/", tab: { id: 7 } };
+const foreign = { id: "other-extension-id", url: "https://page.test/", tab: { id: 7 } };
+
+async function main() {
+  // --- alt_bypass ---
+  {
+    const { router, calls } = buildRouter();
+    const r = invoke(router, { type: "alt_bypass", url: "https://example.com/f.zip" }, contentScript);
+    assert.strictEqual(r.returned, false);
+    assert.deepStrictEqual(calls.alt, [
+      { tabId: 7, url: "https://example.com/f.zip", until: 4000 },
+    ]);
+  }
+  {
+    const { router, calls } = buildRouter();
+    invoke(router, { type: "alt_bypass", url: "https://example.com/f.zip" }, foreign);
+    assert.strictEqual(calls.alt.length, 0, "a foreign extension must not set alt_bypass");
+  }
+  {
+    const { router, calls } = buildRouter();
+    invoke(router, { type: "alt_bypass", url: "ftp://example.com/f.zip" }, contentScript);
+    assert.strictEqual(calls.alt.length, 0, "non-http(s) bypass targets must be ignored");
+  }
+
+  // --- ping ---
+  {
+    const { router, calls } = buildRouter();
+    const r = invoke(router, { type: "ping" }, popup);
+    assert.strictEqual(r.returned, true);
+    await waitFor(() => r.called);
+    assert.deepStrictEqual(calls.native, [{ payload: { cmd: "ping" }, timeout: 1234 }]);
+    assert.deepStrictEqual(r.response, { ok: true, protocol: 1 });
+  }
+  {
+    const { router, calls } = buildRouter();
+    const r = invoke(router, { type: "ping" }, contentScript);
+    assert.strictEqual(r.returned, false, "a content script must not ping the native host");
+    assert.strictEqual(calls.native.length, 0);
+  }
+  {
+    const { router, calls } = buildRouter();
+    const r = invoke(router, { type: "ping" }, { id: "other-extension-id", url: `${BASE}popup.html` });
+    assert.strictEqual(r.returned, false, "a foreign extension must not ping");
+    assert.strictEqual(calls.native.length, 0);
+  }
+
+  // --- add_batch ---
+  {
+    const { router, calls } = buildRouter();
+    const items = [
+      { url: "https://a.test/1.zip", filename: "1.zip" },
+      { url: "ftp://bad/2.zip" },
+      { url: "https://b.test/3.zip", filename: "3.zip" },
+    ];
+    const r = invoke(
+      router,
+      { type: "add_batch", items, tabId: 9, incognito: true, referrer: "https://ref.test/" },
+      popup
+    );
+    assert.strictEqual(r.returned, true);
+    await waitFor(() => r.called);
+    assert.deepStrictEqual(calls.gather, [
+      { url: "https://a.test/1.zip", ctx: { tabId: 9, incognito: true } },
+      { url: "https://b.test/3.zip", ctx: { tabId: 9, incognito: true } },
+    ]);
+    const add = calls.native.find((entry) => entry.payload.cmd === "add_batch");
+    assert.ok(add, "the batch must be sent to the native host");
+    assert.strictEqual(add.payload.items.length, 2);
+    assert.deepStrictEqual(add.payload.items[0], {
+      url: "https://a.test/1.zip",
+      filename: "1.zip",
+      referrer: "https://ref.test/",
+      user_agent: "UA/1",
+      cookies: "c=https://a.test/1.zip",
+    });
+    assert.strictEqual(r.response.ok, true);
+    assert.strictEqual(r.response.count, 2);
+    assert.deepStrictEqual(calls.badges, [{ text: "↓", color: "#0284c7" }]);
+  }
+  {
+    const { router, calls } = buildRouter();
+    const r = invoke(router, { type: "add_batch", items: [{ url: "ftp://bad/x" }] }, popup);
+    assert.strictEqual(r.returned, true);
+    await waitFor(() => r.called);
+    assert.deepStrictEqual(r.response, { ok: false, error: "No valid HTTP/HTTPS URLs selected" });
+    assert.strictEqual(calls.gather.length, 0);
+    assert.strictEqual(calls.native.length, 0);
+  }
+  {
+    const { router, calls } = buildRouter();
+    const r = invoke(
+      router,
+      { type: "add_batch", items: [{ url: "https://a.test/1.zip" }] },
+      contentScript
+    );
+    assert.strictEqual(r.returned, false, "a content script must not queue batches");
+    assert.strictEqual(calls.gather.length, 0);
+    assert.strictEqual(calls.native.length, 0);
+  }
+  {
+    const { router, calls } = buildRouter();
+    const items = Array.from({ length: 250 }, (_, i) => ({ url: `https://example.test/${i}.bin` }));
+    const r = invoke(router, { type: "add_batch", items }, popup);
+    assert.strictEqual(r.returned, true);
+    await waitFor(() => r.called);
+    assert.strictEqual(calls.gather.length, batchApi.MAX_BATCH_ITEMS);
+    const sent = calls.native
+      .filter((entry) => entry.payload.cmd === "add_batch")
+      .reduce((sum, entry) => sum + entry.payload.items.length, 0);
+    assert.strictEqual(sent, batchApi.MAX_BATCH_ITEMS);
+    assert.strictEqual(r.response.count, batchApi.MAX_BATCH_ITEMS);
+  }
+
+  console.log("router.test.js: ok");
+}
+
+main().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
