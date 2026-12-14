@@ -4599,3 +4599,31 @@ passes `-AllowUnsignedFeed` and skips the signature check). The first tag run or
 `scripts/verify.ps1` on the PC exercises it; the Node CLI it calls is covered by
 `sign-release-feed.test.js`.
 
+
+## 75. P3 wave 1 - 2026-12-14 (branch `fix/p3-wave1`, UNVERIFIED-compile)
+
+Branch `fix/p3-wave1` @ `bb6eca1`, based on `2ce7e2f` (main after the P2 merge), **not merged**.
+Nine P3 findings from the review board (item 81) are implemented:
+
+| Finding | Change | Test |
+|---|---|---|
+| RB-14 | stop reason is read under the state lock, so `cancel_remove` and the task cannot both skip cleanup | race path, no dedicated test |
+| RB-17 | sweep the 0-byte claim placeholder together with its magic marker | extended `startup_sweep_removes_only_stale_claim_and_remote_zip_temp_files` |
+| RB-18 | partition comment narrowed to what the check proves | - |
+| RB-21 | retry budget resets after at least `MIN_EOF_RETRY_BYTES` of progress | - |
+| RB-23 | `Content-Disposition` matches the type token, not a filename substring | new `attachment_disposition_matches_the_type_token_not_a_filename` |
+| RB-39 | nested site-rule subfolders are kept as components (`Work/Invoices`) | new `site_rule_subfolder_keeps_components_and_rejects_escapes` |
+| RB-07 | tmp sweep only removes our `<name>.tmp.<pid>.<seq>` shape | extended `write_atomic_removes_stale_tmp_files_but_keeps_fresh_and_unrelated_ones` |
+| RB-31 | PRIVACY notices path matches the per-open temp folder | - |
+| RB-34 | `serde_json` in the notices table matches the lock (1.0.157) | - |
+
+Local evidence: rustfmt parses every touched Rust file, `git diff --check` and the tracked
+whitespace scan are clean, the five extension Node suites pass (plus the RB-02 signature test).
+
+**Not run: `cargo clippy` / `cargo test`.** GitHub Actions is billing-blocked:
+runs `49297984023` and `49298096665` failed with *"The job was not started because recent
+account payments have failed or your spending limit needs to be increased"* (no runner was
+assigned). Do **not** merge this branch until a gate runs on the PC
+(`pwsh -NoProfile -File scripts/verify.ps1`) or CI billing is restored.
+
+Remaining P3: 27 of 36 (item 83). Next waves in the board report, section 6.
