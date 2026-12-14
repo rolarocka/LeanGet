@@ -4947,3 +4947,18 @@ PC gate on `fix/perf-s4`:
   §88), single-stream double buffering (out of P-01 scope), live manual smoke checks (clipboard
   polling, tray idle CPU, LAN interception unchanged) and the previously blocked
   `workflow_dispatch` dry-run.
+
+## 91. Local build 0.1.9 - 2026-12-14 (not published, untagged)
+
+Built from `main` @ `3bb853c` with `pwsh -NoProfile -File packaging\release-local.ps1`
+(full checks: clippy, tests, Node suites, license freshness, whitespace; clean release build with
+profile path remapped to `C:\build`, binary personal-data scan and static-CRT scan clean; feed
+signed with the local key and digest-verified; full + tray smoke passed). `vpk download github`
+returned 404 while the repository is private, so this build ships without a delta package.
+
+Installer in Downloads: `LeanGet.App-0.1.9-win-Setup.exe` (15,560,811 bytes, SHA-256
+`34710e0e11693c942f862ba1920bb82bdef6b12a0e920c1eba937e72e3211dfa`). Assets in
+`%TEMP%\leanget-release-assets\assets\`: Setup, `LeanGet.App-0.1.9-full.nupkg` (8,046,187 B),
+`LeanGet-v0.1.9-win64-portable.zip` (5,825,009 B), `releases.win.json` + `.sig`,
+`assets.win.json`, `RELEASES`, `SHA256SUMS.txt`. The earlier `LeanGet.App-0.1.8-win-Setup.exe`
+in Downloads was left in place. Nothing was tagged or published.
