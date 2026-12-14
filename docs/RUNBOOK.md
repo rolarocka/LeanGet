@@ -4708,7 +4708,7 @@ Base: `main` @ `53aab88`. One PC gate on `fix/p3-wave5` covers the whole wave.
 | Finding | Change | Test |
 |---|---|---|
 | RB-16 | `resume_interrupted_post_processing` records the abandoned SHA-256/extraction work on the row (`sha256_error` / `extract_error`, persisted, snapshot published) instead of silently dropping the entry and logging | new `core::task::tests::post_processing_give_up_marks_the_abandoned_steps_on_the_row` (PC gate) |
-| RB-20 | `probe_url` is back to the committed logic (no extra Range probe on every HEAD). A fresh-start 206 total that disagrees with the HEAD probe (or a 416 from segments built past the real body) stops the segment workers and retries once as a rangeless GET; any partial segment layout is discarded. With saved progress > 0 a mismatch still fails and keeps `.part`/`.meta`, as pinned by the review acceptance criteria | `core::ranged::tests::head_total_conflict_uses_the_get_range_total` (new, PC gate) and `core::task::tests::total_conflict_with_resume_progress_still_fails` (new, PC gate); existing `core::http::tests::changed_content_range_total_fails` still expects a failing 206 mismatch |
+| RB-20 | `probe_url` is back to the committed logic (no extra Range probe on every HEAD). A fresh-start 206 total that disagrees with the HEAD probe (or a 416 from segments built past the real body) stops the segment workers and retries once as a rangeless GET via `RangedOutcome::RestartSingleStream`; any partial segment layout is discarded. With saved progress > 0 a mismatch still fails and keeps `.part`/`.meta`, as pinned by the review acceptance criteria | `core::ranged::tests::head_total_conflict_uses_the_get_range_total` (new, PC gate) and `core::task::tests::total_conflict_with_resume_progress_still_fails` (new, PC gate); existing `core::http::tests::changed_content_range_total_fails` still expects a failing 206 mismatch |
 | UI-A4 | `src/io/win32_window.rs` starts two `RegNotifyChangeKeyValue` watcher threads and exposes monotonic revisions; `src/ui/theme.rs` refreshes its caches on revision change (30 s fallback TTL) instead of calling `RegGetValueW` during render frames; `SettingsView` builds proxy clients on the background executor under `proxy_busy`; `MainView` runs the single-URL `find_existing_completed` probe on the background executor (`add_urls_from_text_async`, submit epoch), while multi-URL/forced adds stay synchronous | `ui::theme::tests::registry_cache_refreshes_when_the_watcher_revision_changes` + PC runtime |
 
 History: the earlier WIP commit `f5cf911` used a Range probe on every multi-segment HEAD; that
@@ -4724,3 +4724,23 @@ whitespace scan are clean, extension Node suites unchanged. **`cargo check` / `c
 compile/clippy clean). PC step: `git switch fix/p3-wave5 && pwsh -NoProfile -File scripts/verify.ps1`;
 fast-forward merge to `main` on green, then delete `fix/p3-wave5`. Remaining P3: 19 of 36
 (see `docs/REVIEW-P3-BACKLOG.md`).
+
+## 81. P3 wave 6 - 2026-12-14 (branch `fix/p3-wave5`, stacked on wave 5, PC gate pending)
+
+Same branch and one PC gate as wave 5. Seven further P3 findings:
+
+| Finding | Change | Test |
+|---|---|---|
+| RB-05 | `read_capped` opens through a read-only reparse-free helper (`FILE_FLAG_OPEN_REPARSE_POINT`; symlink/junction/unsupported reparse refused, cloud placeholders only after handle identity check), matching the write-side rule for state, config, manifest, discovery and claim reads | new `read_capped_reads_a_regular_file_and_enforces_the_cap`; planted-junction walk on PC |
+| RB-09 | new DPAPI seals use static app entropy plus a payload marker; `unprotect` tries the entropy path and falls back to the legacy no-entropy blob, so old `dpapi1:` values stay readable; stored prefix unchanged (`dpapi1:`) | new `legacy_no_entropy_blob_still_unseals` + existing seal/unseal/idempotency/corrupt-blob tests |
+| RB-10 | `installed_exe` trusts HKLM, and HKCU only when the target resolves (canonicalized) inside `%ProgramFiles%` / `%ProgramFiles(x86)%` | new `hkcu_browser_path_must_stay_inside_its_program_files_root` |
+| RB-24 | a resumed or retried ranged request with bytes already on disk requires the 206 to repeat the same-kind validator sent in `If-Range`; missing validator triggers the single-stream restart instead of completing; fresh first requests unchanged | new `response_validator_missing_requires_the_same_kind_we_sent`; existing resume/If-Range tests (PC gate) |
+| RB-30 | removed the retired `packaging/velopack-spike/` crate (exactly one `Cargo.lock` remains under the root) | `find . -name Cargo.lock` -> `./Cargo.lock`; docs/INSTALLER-PLAN notes the retirement |
+| RB-36 | persisted-state target paths accept only a drive-letter absolute parent (`C:\...`); UNC/verbatim/device parents reset to the default download directory like other hostile targets | new `persisted_state_discards_unc_and_device_target_parents` |
+| RB-37 | Mini-View uses the real per-monitor scale factor (no `.max(1.0)` clamp) and re-clamps whenever the scale factor changes, scaling/clamping the saved logical size against the new work area | Windows DPI/monitor walk 100/125/150/200 % + monitor switch (PC only) |
+
+`PRIVACY.md` section 4 notes the DPAPI app entropy and the legacy fallback. Local evidence on the
+phone: rustfmt parses every touched Rust file, `git diff --check` and whitespace are clean, Node
+suites 7/7. **UNVERIFIED:** full cargo gate after waves 5-6 (Windows target). PC step remains one
+`pwsh -NoProfile -File scripts/verify.ps1` on `fix/p3-wave5`; remaining P3 after this wave: 12 of 36
+(RB-04, RB-06, RB-08, RB-11, RB-13, RB-15, RB-25, RB-28, RB-29, RB-32, RB-35, RB-38).

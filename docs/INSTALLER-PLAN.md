@@ -73,7 +73,8 @@ Releases ship the Setup and the portable ZIP; the standalone exe was dropped on 
 
 ### Spike prepared (2026-11-29)
 
-`packaging/velopack-spike/`: own crate `velospike` (own workspace, never shipped; clippy clean) that
+`packaging/velopack-spike/` (retired and removed from the tree in RB-30, history in git): own crate
+`velospike` (own workspace, never shipped; clippy clean) that
 registers the native host in the install/update hooks, removes it before uninstall, and updates from
 a local feed. `spike.ps1` builds releases 0.0.1 and 0.0.2 with pack id `LeanGet.Spike` and writes a
 network-less `out\spike.wsb`; `CHECKLIST.md` holds the seven pass/kill checks.
