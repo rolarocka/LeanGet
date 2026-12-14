@@ -8,10 +8,23 @@ impl SettingsView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         self.current_card = "card-extension";
-        let host_exe = Self::host_exe_path();
-        let reg_status = self
-            .registration_cache
-            .get_or_refresh(Instant::now(), || native_host_reg::registration_status(&host_exe));
+        self.refresh_registration_status_if_stale(cx);
+        let (status_color, status_text) = match self.registration_probe.cached() {
+            Some(reg_status) => (
+                if reg_status.any_registered() {
+                    theme.success
+                } else {
+                    theme.text_muted
+                },
+                format!(
+                    "Native Host: Chrome {} · Edge {} · Brave {}",
+                    if reg_status.chrome_registered { "✓" } else { "–" },
+                    if reg_status.edge_registered { "✓" } else { "–" },
+                    if reg_status.brave_registered { "✓" } else { "–" },
+                ),
+            ),
+            None => (theme.text_muted, "Native Host: Checking…".to_string()),
+        };
         section_card(
             theme,
             "Chrome / Brave / Edge Extension Bridge",
@@ -26,17 +39,8 @@ impl SettingsView {
                 .child(
                     div()
                         .text_size(px(13.0))
-                        .text_color(if reg_status.any_registered() {
-                            theme.success
-                        } else {
-                            theme.text_muted
-                        })
-                        .child(format!(
-                            "Native Host: Chrome {} · Edge {} · Brave {}",
-                            if reg_status.chrome_registered { "✓" } else { "–" },
-                            if reg_status.edge_registered { "✓" } else { "–" },
-                            if reg_status.brave_registered { "✓" } else { "–" },
-                        )),
+                        .text_color(status_color)
+                        .child(status_text),
                 )
                 .child(
                     div()

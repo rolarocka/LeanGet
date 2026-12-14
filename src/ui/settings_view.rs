@@ -32,7 +32,7 @@ use crate::ui::shell;
 use crate::ui::text_input::TextInput;
 use crate::ui::theme::ThemeTokens;
 use crate::ui::{
-    AppMode, SharedAppContext, TtlCache, hwnd_from_window, is_activation_key, text_tooltip,
+    AppMode, SharedAppContext, hwnd_from_window, is_activation_key, text_tooltip,
 };
 
 /// Registration status touches the registry and filesystem; refresh it at most this often.
@@ -76,7 +76,9 @@ pub struct SettingsView {
     /// True while a native-host registration or browser-setup task is running off the UI thread.
     bridge_busy: bool,
     update_ui: UpdateUi,
-    registration_cache: TtlCache<RegistrationStatus>,
+    registration_probe: RegistrationProbeState,
+    /// True while a login-autostart registry write is running off the UI thread.
+    autostart_busy: bool,
     autostart_error: Option<String>,
     /// True while the folder picker dialog is open (it runs on its own thread).
     picking_folder: bool,
@@ -163,6 +165,65 @@ fn try_set_autostart<E: Display>(
     let exe = exe.map_err(|e| format!("Cannot locate the LeanGet executable: {e}"))?;
     set(enabled, &exe, start_minimized)
         .map_err(|e| format!("Could not update the Windows startup entry: {e}"))
+}
+
+/// Tracks the browser-bridge registration status without running registry/filesystem probes on
+/// the GPUI render thread. A monotonic generation guards against an older background probe
+/// overwriting a fresher post-write result.
+struct RegistrationProbeState {
+    ttl: Duration,
+    status: Option<RegistrationStatus>,
+    refreshed_at: Option<Instant>,
+    in_flight_gen: Option<u64>,
+    generation: u64,
+}
+
+impl RegistrationProbeState {
+    const fn new(ttl: Duration) -> Self {
+        Self {
+            ttl,
+            status: None,
+            refreshed_at: None,
+            in_flight_gen: None,
+            generation: 0,
+        }
+    }
+
+    fn cached(&self) -> Option<&RegistrationStatus> {
+        self.status.as_ref()
+    }
+
+    fn begin_refresh_if_stale(&mut self, now: Instant) -> Option<u64> {
+        if self.in_flight_gen.is_some() {
+            return None;
+        }
+        if let Some(at) = self.refreshed_at
+            && now.saturating_duration_since(at) < self.ttl
+        {
+            return None;
+        }
+        self.generation = self.generation.wrapping_add(1);
+        self.in_flight_gen = Some(self.generation);
+        Some(self.generation)
+    }
+
+    fn finish_refresh(&mut self, generation: u64, status: RegistrationStatus, now: Instant) -> bool {
+        if self.in_flight_gen != Some(generation) {
+            return false;
+        }
+        self.in_flight_gen = None;
+        self.refreshed_at = Some(now);
+        let changed = self.status.as_ref() != Some(&status);
+        self.status = Some(status);
+        changed
+    }
+
+    fn record_fresh(&mut self, status: RegistrationStatus, now: Instant) {
+        self.generation = self.generation.wrapping_add(1);
+        self.in_flight_gen = None;
+        self.refreshed_at = Some(now);
+        self.status = Some(status);
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -281,7 +342,7 @@ impl SettingsView {
             input
         });
 
-        Self {
+        let mut view = Self {
             shared,
             input_theme: theme,
             focus_handle: cx.focus_handle(),
@@ -310,11 +371,14 @@ impl SettingsView {
             bridge_feedback: None,
             bridge_busy: false,
             update_ui: UpdateUi::Idle,
-            registration_cache: TtlCache::new(REGISTRATION_STATUS_TTL),
+            registration_probe: RegistrationProbeState::new(REGISTRATION_STATUS_TTL),
+            autostart_busy: false,
             autostart_error: None,
             picking_folder: false,
             folder_error: None,
-        }
+        };
+        view.refresh_registration_status_if_stale(cx);
+        view
     }
 
     /// Focus target for the panel root, used to open Settings from the main view.
@@ -908,6 +972,35 @@ impl SettingsView {
         .detach();
     }
 
+    pub(crate) fn refresh_registration_status_if_stale(&mut self, cx: &mut Context<Self>) {
+        let Some(generation) = self
+            .registration_probe
+            .begin_refresh_if_stale(Instant::now())
+        else {
+            return;
+        };
+        // WHY: `registration_status` reads the manifest JSON from disk and queries three HKCU
+        // registry keys; keep it off the GPUI render thread.
+        cx.spawn(async move |weak, cx| {
+            let status = cx
+                .background_executor()
+                .spawn(async move {
+                    let host_exe = Self::host_exe_path();
+                    native_host_reg::registration_status(&host_exe)
+                })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                if this
+                    .registration_probe
+                    .finish_refresh(generation, status, Instant::now())
+                {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     fn register_bridge(&mut self, cx: &mut Context<Self>) {
         if self.bridge_busy {
             return;
@@ -922,14 +1015,15 @@ impl SettingsView {
         // WHY: `register_native_host` reads/writes the manifest and HKCU registry keys
         // (including rollback I/O on failure); keep blocking OS calls off the GPUI UI thread.
         cx.spawn(async move |weak, cx| {
-            let result = cx
+            let (result, status) = cx
                 .background_executor()
                 .spawn(async move {
                     let registered = native_host_reg::register_native_host(&ext_id, &host_exe);
                     if registered.is_ok() {
                         shared.update_config(|cfg| cfg.extension_id = ext_id);
                     }
-                    registered
+                    let status = native_host_reg::registration_status(&host_exe);
+                    (registered, status)
                 })
                 .await;
             let _ = weak.update(cx, |this, cx| {
@@ -944,8 +1038,9 @@ impl SettingsView {
                     ),
                     Err(err) => (false, err.to_string()),
                 });
-                // The registry/manifest just changed: show the new status immediately.
-                this.registration_cache.invalidate();
+                // The registry/manifest just changed: apply the fresh status immediately without
+                // letting an older background probe overwrite it.
+                this.registration_probe.record_fresh(status, Instant::now());
                 cx.notify();
             });
         })
@@ -971,10 +1066,10 @@ impl SettingsView {
         // WHY: registration, store-offer registry writes and extension-folder probing are blocking
         // OS calls; serialize them under `bridge_busy` and run them off the GPUI UI thread.
         cx.spawn(async move |weak, cx| {
-            let outcome = cx
+            let (outcome, status) = cx
                 .background_executor()
                 .spawn(async move {
-                    run_browser_setup(
+                    let outcome = run_browser_setup(
                         || {
                             native_host_reg::register_native_host(&ext_id, &host_exe)
                                 .map_err(|err| err.to_string())?;
@@ -986,7 +1081,9 @@ impl SettingsView {
                                 .map_err(|err| err.to_string())
                         },
                         Self::extension_folder_path,
-                    )
+                    );
+                    let status = native_host_reg::registration_status(&host_exe);
+                    (outcome, status)
                 })
                 .await;
 
@@ -994,7 +1091,7 @@ impl SettingsView {
                 BrowserSetupOutcome::Sideload(dir) => {
                     let url = browser.extensions_url();
                     let alive = weak.update(cx, |this, cx| {
-                        this.registration_cache.invalidate();
+                        this.registration_probe.record_fresh(status, Instant::now());
                         cx.write_to_clipboard(gpui::ClipboardItem::new_string(url.to_string()));
                         cx.notify();
                     });
@@ -1054,7 +1151,7 @@ impl SettingsView {
 
             let _ = weak.update(cx, |this, cx| {
                 this.bridge_busy = false;
-                this.registration_cache.invalidate();
+                this.registration_probe.record_fresh(status, Instant::now());
                 this.bridge_feedback = Some(feedback);
                 cx.notify();
             });
@@ -1063,46 +1160,79 @@ impl SettingsView {
     }
 
     fn toggle_autostart(&mut self, cx: &mut Context<Self>) {
+        if self.autostart_busy {
+            return;
+        }
         let cfg = self.shared.config_arc();
         let next = !cfg.start_with_windows;
-        match try_set_autostart(
-            std::env::current_exe(),
+        let start_minimized = cfg.start_minimized_to_tray;
+        self.apply_autostart_async(
             next,
-            cfg.start_minimized_to_tray,
-            native_host_reg::set_autostart,
-        ) {
-            Ok(()) => {
-                self.autostart_error = None;
-                self.shared.update_config(|c| c.start_with_windows = next);
-            }
-            // Registry write failed: leave the config untouched so the toggle keeps showing the truth.
-            Err(err) => self.autostart_error = Some(err),
-        }
-        cx.notify();
+            start_minimized,
+            move |c| c.start_with_windows = next,
+            cx,
+        );
     }
 
     fn toggle_start_minimized(&mut self, cx: &mut Context<Self>) {
+        if self.autostart_busy {
+            return;
+        }
         let cfg = self.shared.config_arc();
         let next = !cfg.start_minimized_to_tray;
-        let applied = if cfg.start_with_windows {
-            try_set_autostart(
-                std::env::current_exe(),
-                true,
-                next,
-                native_host_reg::set_autostart,
-            )
-        } else {
-            Ok(())
-        };
-        match applied {
-            Ok(()) => {
-                self.autostart_error = None;
-                self.shared
-                    .update_config(|c| c.start_minimized_to_tray = next);
-            }
-            Err(err) => self.autostart_error = Some(err),
+        if !cfg.start_with_windows {
+            self.autostart_error = None;
+            self.shared
+                .update_config(|c| c.start_minimized_to_tray = next);
+            cx.notify();
+            return;
         }
-        cx.notify();
+        self.apply_autostart_async(
+            true,
+            next,
+            move |c| c.start_minimized_to_tray = next,
+            cx,
+        );
+    }
+
+    fn apply_autostart_async(
+        &mut self,
+        enabled: bool,
+        start_minimized: bool,
+        commit_config: impl FnOnce(&mut crate::config::Config) + Send + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        self.autostart_busy = true;
+        let shared = Arc::clone(&self.shared);
+        // WHY: writing or deleting `HKCU\...\Run` can stall under AV/EDR hooks; keep it off the
+        // GPUI UI thread and serialize both startup toggles under `autostart_busy`.
+        cx.spawn(async move |weak, cx| {
+            let applied = cx
+                .background_executor()
+                .spawn(async move {
+                    let result = try_set_autostart(
+                        std::env::current_exe(),
+                        enabled,
+                        start_minimized,
+                        native_host_reg::set_autostart,
+                    );
+                    if result.is_ok() {
+                        shared.update_config(commit_config);
+                    }
+                    result
+                })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                this.autostart_busy = false;
+                match applied {
+                    Ok(()) => this.autostart_error = None,
+                    // Registry write failed: leave the config untouched so the toggle keeps showing the truth.
+                    Err(err) => this.autostart_error = Some(err),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub fn render_panel(
@@ -1474,5 +1604,62 @@ mod tests {
 
         let missing = run_browser_setup(|| Ok(()), || Ok(false), || None);
         assert_eq!(missing, BrowserSetupOutcome::ExtensionFolderMissing);
+    }
+
+    fn sample_reg_status(chrome: bool) -> RegistrationStatus {
+        RegistrationStatus {
+            manifest_path: PathBuf::from(r"C:\app\leanget-host.json"),
+            manifest_exists: chrome,
+            host_exe_exists: true,
+            chrome_registered: chrome,
+            brave_registered: false,
+            edge_registered: false,
+        }
+    }
+
+    #[test]
+    fn registration_probe_dedupes_in_flight_and_respects_ttl() {
+        let mut probe = RegistrationProbeState::new(Duration::from_secs(2));
+        let t0 = Instant::now();
+
+        let gen1 = probe
+            .begin_refresh_if_stale(t0)
+            .expect("initial probe must start");
+        assert_eq!(probe.begin_refresh_if_stale(t0), None);
+        assert!(probe.finish_refresh(gen1, sample_reg_status(false), t0));
+        assert_eq!(probe.cached(), Some(&sample_reg_status(false)));
+
+        // Within the TTL no new probe should start.
+        assert_eq!(
+            probe.begin_refresh_if_stale(t0 + Duration::from_millis(1999)),
+            None
+        );
+
+        // At TTL expiry a refresh starts; an unchanged result needs no repaint.
+        let t1 = t0 + Duration::from_secs(2);
+        let gen2 = probe
+            .begin_refresh_if_stale(t1)
+            .expect("stale probe must start");
+        assert!(!probe.finish_refresh(gen2, sample_reg_status(false), t1));
+    }
+
+    #[test]
+    fn registration_probe_record_fresh_drops_stale_in_flight_result() {
+        let mut probe = RegistrationProbeState::new(Duration::from_secs(2));
+        let t0 = Instant::now();
+
+        let stale_gen = probe
+            .begin_refresh_if_stale(t0)
+            .expect("background probe starts");
+        let fresh = sample_reg_status(true);
+        probe.record_fresh(fresh.clone(), t0 + Duration::from_millis(50));
+
+        // The older probe finishing afterwards must neither overwrite `fresh` nor trigger repaint.
+        assert!(!probe.finish_refresh(
+            stale_gen,
+            sample_reg_status(false),
+            t0 + Duration::from_millis(100),
+        ));
+        assert_eq!(probe.cached(), Some(&fresh));
     }
 }
