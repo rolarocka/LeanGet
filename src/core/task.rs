@@ -1915,7 +1915,10 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn total_conflict_with_resume_progress_still_fails() {
         let dir = fresh_dir("rb20_resume_conflict");
-        let body = payload(2 * 1024 * 1024);
+        // 3 MiB across 4 segments (768 KiB each): the first 512 KiB hand-off commits while the
+        // remaining 256 KiB per segment is still streaming, so progress is visible before the
+        // pause even with the 512 KiB double-buffered write buffers (P-01).
+        let body = payload(3 * 1024 * 1024);
         let conflict = Arc::new(AtomicBool::new(false));
         let handler_body = body.clone();
         let flag = Arc::clone(&conflict);

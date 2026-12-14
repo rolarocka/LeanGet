@@ -20,7 +20,7 @@ use crate::core::http::*;
 use crate::core::model::{DownloadItem, PartMeta, SegmentState};
 use crate::core::part_file::*;
 
-pub(in crate::core) const WRITE_BUF_BYTES: usize = 256 * 1024; // 256 KiB write coalescing buffer
+pub(in crate::core) const WRITE_BUF_BYTES: usize = 512 * 1024; // 512 KiB write coalescing buffer
 
 /// True when a 206 response carries a validator of the same kind as the
 /// `If-Range` validator we sent, but with a different value: the file
@@ -316,21 +316,29 @@ pub(in crate::core) fn claim_or_steal_segment(
     Some((Arc::clone(seg), b.pos, b.end))
 }
 
-/// Flushes one segment's coalescing buffer through the blocking pool. The segment bounds lock is
+/// A segment write running on the blocking pool (P-01). Its bytes were taken out of the
+/// front buffer; the blocking closure returns the cleared allocation so the worker reuses it.
+struct PendingSegmentWrite {
+    handle: tokio::task::JoinHandle<(Result<bool, SegmentErr>, Vec<u8>)>,
+    /// Bytes handed to the blocking write. They still count against the segment's
+    /// `remaining()` until the write commits by advancing `pos`.
+    bytes: usize,
+}
+
+/// Starts one segment flush on the blocking pool without awaiting it. The segment bounds lock is
 /// taken *inside* the blocking closure, so work-stealing keeps the exact same ordering guarantee
-/// as the old synchronous write while the async worker is free to drive other bodies. Each worker
-/// awaits its own flush, so per-segment writes stay strictly ordered.
-pub(in crate::core) async fn flush_segment_buf(
+/// as the old synchronous write while the async worker keeps reading the socket (P-01).
+fn spawn_flush_segment_buf(
     file: &Arc<File>,
     seg: &Arc<ActiveSegment>,
     buf: &mut Vec<u8>,
     total_live: &Arc<AtomicU64>,
-) -> Result<bool, SegmentErr> {
+) -> tokio::task::JoinHandle<(Result<bool, SegmentErr>, Vec<u8>)> {
     let file = Arc::clone(file);
     let seg = Arc::clone(seg);
     let total_live = Arc::clone(total_live);
     let bytes = std::mem::take(buf);
-    let res = tokio::task::spawn_blocking(move || {
+    tokio::task::spawn_blocking(move || {
         let mut b = match seg.bounds.lock() {
             Ok(b) => b,
             Err(_) => {
@@ -355,8 +363,40 @@ pub(in crate::core) async fn flush_segment_buf(
         }
         (Ok(b.pos > b.end), bytes)
     })
-    .await;
-    match res {
+}
+
+/// Awaits an in-flight segment write (P-01) and parks its cleared allocation in `spare_buf` for
+/// the next hand-off. Returns whether the write completed the segment.
+async fn drain_pending_write(
+    pending: &mut Option<PendingSegmentWrite>,
+    spare_buf: &mut Vec<u8>,
+) -> Result<bool, SegmentErr> {
+    let Some(pending) = pending.take() else {
+        return Ok(false);
+    };
+    match pending.handle.await {
+        Ok((result, mut returned)) => {
+            returned.clear();
+            if returned.capacity() >= spare_buf.capacity() {
+                *spare_buf = returned;
+            }
+            result
+        }
+        Err(join_err) => Err(SegmentErr::Failed(join_err.to_string())),
+    }
+}
+
+/// Flushes one segment's coalescing buffer through the blocking pool and waits for it. Used for
+/// partial/final flushes on pause, timeout and attempt end; the hot path uses
+/// [`spawn_flush_segment_buf`] directly for double-buffering (P-01).
+pub(in crate::core) async fn flush_segment_buf(
+    file: &Arc<File>,
+    seg: &Arc<ActiveSegment>,
+    buf: &mut Vec<u8>,
+    total_live: &Arc<AtomicU64>,
+) -> Result<bool, SegmentErr> {
+    let handle = spawn_flush_segment_buf(file, seg, buf, total_live);
+    match handle.await {
         Ok((result, mut returned)) => {
             returned.clear();
             *buf = returned;
@@ -491,6 +531,10 @@ impl DownloadEngine {
 
             join_set.spawn(async move {
                 let mut use_original_url = false;
+                // P-01: the worker keeps both write buffers for its whole lifetime; they are
+                // reused across flushes and retry attempts instead of one allocation per attempt.
+                let mut write_buf = Vec::with_capacity(WRITE_BUF_BYTES);
+                let mut spare_buf = Vec::with_capacity(WRITE_BUF_BYTES);
                 loop {
                     let Some((seg, _, _)) = claim_or_steal_segment(&table, counters.as_ref())
                     else {
@@ -861,10 +905,12 @@ impl DownloadEngine {
                             }
 
                             let mut stream = resp.bytes_stream();
-                            let mut write_buf = Vec::with_capacity(WRITE_BUF_BYTES);
+                            write_buf.clear();
+                            spare_buf.clear();
                             let mut seg_done = false;
                             let mut bytes_this_attempt = 0u64;
                             let mut healthy_guard: Option<HealthyGuard> = None;
+                            let mut pending: Option<PendingSegmentWrite> = None;
 
                             loop {
                                 tokio::select! {
@@ -873,12 +919,22 @@ impl DownloadEngine {
                                         let stop_reason = *seg_cancel.borrow();
                                         match stop_reason {
                                             StopReason::Pause => {
+                                                // P-01: drain the in-flight write first so the
+                                                // remaining bytes land strictly after it.
+                                                drain_pending_write(&mut pending, &mut spare_buf)
+                                                    .await
+                                                    .map_err(AttemptFailure::Fatal)?;
                                                 flush_segment_buf(&file, &seg, &mut write_buf, &total_live)
                                                     .await
                                                     .map_err(AttemptFailure::Fatal)?;
                                                 return Err(AttemptFailure::Fatal(SegmentErr::Paused));
                                             }
                                             StopReason::CancelRemove => {
+                                                // Await the in-flight write before exiting so no
+                                                // write outlives the worker or races .part removal.
+                                                drain_pending_write(&mut pending, &mut spare_buf)
+                                                    .await
+                                                    .map_err(AttemptFailure::Fatal)?;
                                                 return Err(AttemptFailure::Fatal(SegmentErr::Removed));
                                             }
                                             StopReason::Running | StopReason::CancelPostProcessing => {}
@@ -886,6 +942,9 @@ impl DownloadEngine {
                                     }
                                     _ = seg_restart.changed() => {
                                         if *seg_restart.borrow() {
+                                            drain_pending_write(&mut pending, &mut spare_buf)
+                                                .await
+                                                .map_err(AttemptFailure::Fatal)?;
                                             return Err(AttemptFailure::Fatal(
                                                 SegmentErr::SiblingRestarted,
                                             ));
@@ -898,6 +957,9 @@ impl DownloadEngine {
                                                 // Commit the bytes received so far before retrying;
                                                 // otherwise a trickling server makes no progress and
                                                 // the same bytes are downloaded forever.
+                                                drain_pending_write(&mut pending, &mut spare_buf)
+                                                    .await
+                                                    .map_err(AttemptFailure::Fatal)?;
                                                 flush_segment_buf(&file, &seg, &mut write_buf, &total_live)
                                                     .await
                                                     .map_err(AttemptFailure::Fatal)?;
@@ -913,6 +975,9 @@ impl DownloadEngine {
                                         let chunk = match chunk_res {
                                             Ok(c) => c,
                                             Err(e) => {
+                                                drain_pending_write(&mut pending, &mut spare_buf)
+                                                    .await
+                                                    .map_err(AttemptFailure::Fatal)?;
                                                 flush_segment_buf(&file, &seg, &mut write_buf, &total_live)
                                                     .await
                                                     .map_err(AttemptFailure::Fatal)?;
@@ -949,28 +1014,42 @@ impl DownloadEngine {
                                         let stop_reason = *seg_cancel.borrow();
                                         match stop_reason {
                                             StopReason::Pause => {
+                                                drain_pending_write(&mut pending, &mut spare_buf)
+                                                    .await
+                                                    .map_err(AttemptFailure::Fatal)?;
                                                 flush_segment_buf(&file, &seg, &mut write_buf, &total_live)
                                                     .await
                                                     .map_err(AttemptFailure::Fatal)?;
                                                 return Err(AttemptFailure::Fatal(SegmentErr::Paused));
                                             }
                                             StopReason::CancelRemove => {
+                                                drain_pending_write(&mut pending, &mut spare_buf)
+                                                    .await
+                                                    .map_err(AttemptFailure::Fatal)?;
                                                 return Err(AttemptFailure::Fatal(SegmentErr::Removed));
                                             }
                                             StopReason::Running | StopReason::CancelPostProcessing => {}
                                         }
                                         if *seg_restart.borrow() {
+                                            drain_pending_write(&mut pending, &mut spare_buf)
+                                                .await
+                                                .map_err(AttemptFailure::Fatal)?;
                                             return Err(AttemptFailure::Fatal(
                                                 SegmentErr::SiblingRestarted,
                                             ));
                                         }
 
-                                        // Slice the transport chunk into the
-                                        // bounded write buffer: a huge chunk
-                                        // must not grow it past WRITE_BUF_BYTES
-                                        // (48 segment buffers share the budget).
-                                        let remaining_in_seg =
-                                            seg.remaining().saturating_sub(write_buf.len() as u64);
+                                        // Slice the transport chunk into the bounded write
+                                        // buffer: a huge chunk must not grow it past
+                                        // WRITE_BUF_BYTES. Bytes handed to an in-flight write
+                                        // still count against the segment's remaining range
+                                        // until that write commits (P-01).
+                                        let pending_bytes =
+                                            pending.as_ref().map_or(0u64, |p| p.bytes as u64);
+                                        let remaining_in_seg = seg
+                                            .remaining()
+                                            .saturating_sub(write_buf.len() as u64)
+                                            .saturating_sub(pending_bytes);
                                         let to_copy = chunk.len().min(remaining_in_seg as usize);
                                         let mut copied = 0usize;
                                         while copied < to_copy {
@@ -984,17 +1063,34 @@ impl DownloadEngine {
                                             bytes_this_attempt =
                                                 bytes_this_attempt.saturating_add(take as u64);
                                             if write_buf.len() >= WRITE_BUF_BYTES {
-                                                seg_done = flush_segment_buf(
+                                                // Hand the full front buffer to the blocking
+                                                // pool, then swap to the spare buffer so the
+                                                // next socket read overlaps the disk write. The
+                                                // previous in-flight write is drained first to
+                                                // keep per-segment writes strictly ordered.
+                                                let prev_done =
+                                                    drain_pending_write(&mut pending, &mut spare_buf)
+                                                        .await
+                                                        .map_err(AttemptFailure::Fatal)?;
+                                                if prev_done {
+                                                    // The previous write reached the segment
+                                                    // end; the bytes buffered now lie beyond it.
+                                                    write_buf.clear();
+                                                    seg_done = true;
+                                                    break;
+                                                }
+                                                let bytes = write_buf.len();
+                                                let handle = spawn_flush_segment_buf(
                                                     &file,
                                                     &seg,
                                                     &mut write_buf,
                                                     &total_live,
-                                                )
-                                                .await
-                                                .map_err(AttemptFailure::Fatal)?;
-                                                if seg_done {
-                                                    break;
-                                                }
+                                                );
+                                                pending = Some(PendingSegmentWrite {
+                                                    handle,
+                                                    bytes,
+                                                });
+                                                std::mem::swap(&mut write_buf, &mut spare_buf);
                                             }
                                         }
                                         if !seg_done
@@ -1017,6 +1113,16 @@ impl DownloadEngine {
                                 }
                             }
 
+                            // P-01: drain the in-flight write first, then flush the
+                            // remaining front buffer so per-segment writes stay ordered and
+                            // every byte received before EOF/error lands.
+                            let prev_done = drain_pending_write(&mut pending, &mut spare_buf)
+                                .await
+                                .map_err(AttemptFailure::Fatal)?;
+                            if prev_done {
+                                seg_done = true;
+                                write_buf.clear();
+                            }
                             if !seg_done {
                                 seg_done =
                                     flush_segment_buf(&file, &seg, &mut write_buf, &total_live)
@@ -1465,6 +1571,155 @@ mod tests {
         assert!(!done.part_path.exists());
         assert!(!done.meta_path.exists());
         assert!(range_requests.load(Ordering::Relaxed) >= 4);
+
+        server.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // P-01: double-buffered segment workers hand off full 512 KiB buffers to the blocking
+    // pool while reading the next bytes. A payload larger than one buffer per segment must
+    // come out byte-identical across all segments.
+    #[tokio::test]
+    async fn double_buffered_multi_segment_download_is_byte_identical() {
+        let dir = std::env::temp_dir().join(format!("leanget_eng_dblbuf_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+
+        // 4 segments, > 512 KiB each: every worker hands off at least one full buffer and
+        // flushes the remainder at EOF.
+        let total = 3 * 1024 * 1024 + 7_777;
+        let payload: Vec<u8> = (0..total).map(|i| ((i * 17 + 3) % 251) as u8).collect();
+        let (url, server) = spawn_mock_server(MockServerConfig {
+            body: Arc::new(Mutex::new(payload.clone())),
+            etag: Arc::new(Mutex::new("\"dbl1\"".to_string())),
+            accept_ranges: true,
+            chunk_delay: Duration::from_millis(1),
+            range_requests: Arc::new(AtomicUsize::new(0)),
+        })
+        .await;
+
+        let cfg = test_config(&dir);
+        let engine = DownloadEngine::new(
+            tokio::runtime::Handle::current(),
+            &cfg,
+            PersistedState::default(),
+            dir.join("state.toml"),
+        )
+        .expect("engine");
+        let mut rx = engine.subscribe();
+        let id = engine
+            .add_download(AddDownloadRequest {
+                url,
+                ..Default::default()
+            })
+            .expect("add");
+
+        let done = wait_for_status(&mut rx, id, |s| matches!(s, DownloadStatus::Completed)).await;
+        assert_eq!(fs::read(&done.target_path).expect("read target"), payload);
+        assert!(!done.part_path.exists());
+        assert!(!done.meta_path.exists());
+
+        server.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // P-01: pausing mid-transfer with double-buffered writes keeps every committed byte and a
+    // resumed download finishes byte-identical; cancel_remove mid-transfer leaves no .part/.meta
+    // behind and no blocking write outlives its worker to race the removal.
+    #[tokio::test]
+    async fn double_buffered_download_pause_resume_and_cancel_leave_clean_state() {
+        let dir = std::env::temp_dir().join(format!(
+            "leanget_eng_dblbuf_pr_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+
+        let total = 4 * 1024 * 1024 + 12_345;
+        let payload: Vec<u8> = (0..total).map(|i| ((i * 31 + 7) % 251) as u8).collect();
+        let (url, server) = spawn_mock_server(MockServerConfig {
+            body: Arc::new(Mutex::new(payload.clone())),
+            etag: Arc::new(Mutex::new("\"dbl2\"".to_string())),
+            accept_ranges: true,
+            // 8 KiB per 4 ms per segment (~2 MB/s per segment, 4 segments): long enough to
+            // pause after the first hand-offs while the rest is still streaming.
+            chunk_delay: Duration::from_millis(4),
+            range_requests: Arc::new(AtomicUsize::new(0)),
+        })
+        .await;
+
+        let cfg = test_config(&dir);
+        let engine = DownloadEngine::new(
+            tokio::runtime::Handle::current(),
+            &cfg,
+            PersistedState::default(),
+            dir.join("state.toml"),
+        )
+        .expect("engine");
+        let mut rx = engine.subscribe();
+        let id = engine
+            .add_download(AddDownloadRequest {
+                url: url.clone(),
+                ..Default::default()
+            })
+            .expect("add");
+        wait_for_status(&mut rx, id, |s| matches!(s, DownloadStatus::Downloading)).await;
+        // Wait until at least one 512 KiB hand-off committed, then pause while the remaining
+        // chunks are still arriving.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let downloaded = rx
+                .borrow()
+                .items
+                .iter()
+                .find(|i| i.id == id)
+                .map_or(0, |i| i.downloaded_bytes);
+            if downloaded >= 1024 * 1024 || Instant::now() >= deadline {
+                break;
+            }
+            let _ = tokio::time::timeout(Duration::from_millis(50), rx.changed()).await;
+        }
+        engine.pause(id);
+        let paused = wait_for_status(&mut rx, id, |s| matches!(s, DownloadStatus::Paused)).await;
+        assert!(paused.part_path.exists(), "paused partial must stay on disk");
+        assert!(paused.meta_path.exists(), "paused meta must stay on disk");
+
+        engine.resume(id);
+        let done = wait_for_status(&mut rx, id, |s| matches!(s, DownloadStatus::Completed)).await;
+        assert_eq!(fs::read(&done.target_path).expect("read target"), payload);
+
+        // A second download cancelled mid-transfer must leave no .part or .meta behind, and no
+        // blocking write may recreate the .part after removal.
+        let id2 = engine
+            .add_download(AddDownloadRequest {
+                url,
+                ..Default::default()
+            })
+            .expect("add second");
+        wait_for_status(&mut rx, id2, |s| matches!(s, DownloadStatus::Downloading)).await;
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let paths2 = {
+            let snap = engine.snapshot();
+            snap.items
+                .iter()
+                .find(|i| i.id == id2)
+                .map(|i| (i.part_path.clone(), i.meta_path.clone()))
+        };
+        let Some((part_path2, meta_path2)) = paths2 else {
+            panic!("second row vanished before cancel");
+        };
+        engine.cancel_remove(id2, false);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while engine.snapshot().items.iter().any(|i| i.id == id2) {
+            assert!(Instant::now() < deadline, "cancelled row was not removed");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            !part_path2.exists(),
+            "no .part may remain after cancel_remove (no orphaned write)"
+        );
+        assert!(!meta_path2.exists(), "no .meta may remain after cancel_remove");
 
         server.abort();
         let _ = fs::remove_dir_all(&dir);

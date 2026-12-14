@@ -4843,3 +4843,28 @@ for 100 / 1000 / 5000 rows; `leanget.exe` 12,593,152 B; `leanget-host.exe` 372,2
 PC gate on `fix/perf-s1a` (after the crash_resume fixture timing change):
 
 > `[PASS] verify (12 gates, 215.2s): clippy, test, node-batch, node-sender, node-protocol, node-eligibility, node-timeout, node-router, node-sign-release-feed, whitespace, release, smoke`
+
+## 86. Performance pass - wave S1b (P-01 double-buffered segment writes), 2026-12-14
+
+Branch `fix/perf-s1b` off `main` @ `7edf330`. `WRITE_BUF_BYTES` is 512 KiB and each
+ranged worker owns two reusable buffers for its lifetime (no per-attempt allocation). A full
+front buffer is handed to the blocking pool via `spawn_flush_segment_buf` without awaiting; the
+worker swaps to the spare buffer and keeps reading TCP. At most one write per segment is in
+flight: before starting the next hand-off the previous write is drained (`drain_pending_write`),
+so per-segment writes stay strictly ordered and the returned allocation is recycled. Every exit
+path drains the in-flight write first: pause/timeout/stream error drain then flush the remaining
+front buffer; `CancelRemove` and `SiblingRestarted` await the in-flight write before the worker
+returns, so no blocking write can outlive its worker and race the `.part` removal. The
+`remaining` slice cap subtracts both the front buffer and the in-flight bytes.
+
+| Finding | Change | Test |
+|---|---|---|
+| P-01 | double-buffered per-worker 512 KiB writes; hoisted/reused buffers; drain-before-swap and drain-on-every-exit | new `core::ranged::tests::double_buffered_multi_segment_download_is_byte_identical` (3 MiB + 7,777 B across 4 segments, > 512 KiB each) and `core::ranged::tests::double_buffered_download_pause_resume_and_cancel_leave_clean_state` (pause after the first hand-off, resume byte-identical, cancel_remove leaves no .part/.meta) |
+
+Fixture adjustments (assertions unchanged) needed because progress/meta now become visible at the
+512 KiB hand-off / 10 s tick: `core::task::tests::total_conflict_with_resume_progress_still_fails`
+uses a 3 MiB body (was 2 MiB) so the first 512 KiB hand-off commits while the rest still streams.
+
+PC gate on `fix/perf-s1b`:
+
+> `[PASS] verify (12 gates, 214.1s): clippy, test, node-batch, node-sender, node-protocol, node-eligibility, node-timeout, node-router, node-sign-release-feed, whitespace, release, smoke`
