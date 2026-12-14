@@ -14,6 +14,68 @@
 
   // `settings === null` means the worker has not loaded settings yet (cold start). In that case
   // the download is paused defensively and the caller re-checks after loading them.
+  function isPrivateIPv4(host) {
+    const parts = host.split(".");
+    if (parts.length !== 4) return false;
+    const nums = parts.map((p) => (/^\d{1,3}$/.test(p) ? Number(p) : NaN));
+    if (nums.some((n) => Number.isNaN(n) || n < 0 || n > 255)) return false;
+    const [a, b] = nums;
+    return (
+      a === 0 ||
+      a === 10 ||
+      a === 127 ||
+      (a === 100 && b >= 64 && b <= 127) ||
+      (a === 169 && b === 254) ||
+      (a === 172 && b >= 16 && b <= 31) ||
+      (a === 192 && b === 168)
+    );
+  }
+
+  function isPrivateIPv6(host) {
+    const h = host.toLowerCase();
+    if (h === "::" || h === "::1") return true;
+    if (h.startsWith("::ffff:")) {
+      const mapped = h.slice(7);
+      if (mapped.includes(".")) return isPrivateIPv4(mapped);
+      const groups = mapped.split(":");
+      if (groups.length === 2 && groups.every((g) => /^[0-9a-f]{1,4}$/.test(g))) {
+        const hi = parseInt(groups[0], 16);
+        const lo = parseInt(groups[1], 16);
+        return isPrivateIPv4(
+          `${hi >> 8}.${hi & 255}.${lo >> 8}.${lo & 255}`
+        );
+      }
+    }
+    const first = h.split(":")[0];
+    // Unique-local fc00::/7 and link-local fe80::/10.
+    if (/^f[cd][0-9a-f]{0,2}$/.test(first)) return true;
+    if (/^fe[89ab][0-9a-f]?$/.test(first)) return true;
+    return false;
+  }
+
+  // True for loopback, RFC 1918 / link-local / CGNAT IPv4, IPv6 local prefixes, and
+  // single-label/.local intranet hostnames. Used to keep public pages from routing
+  // browser downloads to LAN/loopback targets through the native helper (RB-35).
+  function isLocalOrPrivateHost(rawUrl) {
+    let url;
+    try {
+      url = new URL(rawUrl);
+    } catch {
+      return false;
+    }
+    if (url.protocol !== "http:" && url.protocol !== "https:") return false;
+    let host = url.hostname.toLowerCase().replace(/\.$/, "");
+    if (host.startsWith("[") && host.endsWith("]")) host = host.slice(1, -1);
+    if (!host) return false;
+    if (host === "localhost" || host.endsWith(".localhost")) return true;
+    if (host === "::" || host === "::1") return true;
+    if (host.includes(":")) return isPrivateIPv6(host);
+    if (/^[\d.]+$/.test(host)) return isPrivateIPv4(host);
+    if (host.endsWith(".local")) return true;
+    if (!host.includes(".")) return true;
+    return false;
+  }
+
   function sameUrl(a, b) {
     if (!a || !b) return false;
     try {
@@ -55,6 +117,13 @@
     ) {
       return false;
     }
+    // RB-35: a public page (or a download with no usable initiator) must not route a
+    // loopback/LAN request through the native helper, which bypasses Chrome's own Private
+    // Network Access policy. Leave those downloads to Chrome; explicit context-menu downloads
+    // and same-zone (private -> private) downloads stay intercepted.
+    if (isLocalOrPrivateHost(targetUrl || "") && !isLocalOrPrivateHost(referrer || "")) {
+      return false;
+    }
     const minBytes = Math.max(0, Number(settings.minSizeMB) || 0) * 1024 * 1024;
     // Unknown size (0, e.g. chunked) is intercepted; only known-small downloads are skipped.
     if (typeof totalBytes === "number" && totalBytes > 0 && totalBytes < minBytes) {
@@ -63,7 +132,7 @@
     return true;
   }
 
-  const api = { normalizeHost, shouldIntercept, altBypassApplies };
+  const api = { normalizeHost, isLocalOrPrivateHost, shouldIntercept, altBypassApplies };
   root.LeanGetEligibility = api;
   if (typeof module !== "undefined" && module.exports) {
     module.exports = api;

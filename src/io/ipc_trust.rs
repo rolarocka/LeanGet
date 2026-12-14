@@ -1,0 +1,284 @@
+//! Shared IPC trust-gate primitives (RB-13).
+//!
+//! Both `leanget.exe` and the standalone `leanget-host.exe` include this file
+//! directly (the host is deliberately not linked against the library crate).
+//! Pipe-name validation, process-image normalization and the server-process
+//! trust check therefore live in one place and cannot drift between the two
+//! executables.
+
+use std::path::Path;
+
+use windows::core::PWSTR;
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HLOCAL, LocalFree};
+use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
+use windows::Win32::Security::{GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser};
+use windows::Win32::System::Pipes::GetNamedPipeServerProcessId;
+use windows::Win32::System::Threading::{
+    GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+};
+
+/// Prefix for this user's IPC pipe. The random suffix prevents another local user from
+/// pre-creating (squatting) the name before LeanGet starts.
+pub const PIPE_NAME_PREFIX: &str = r"\\.\pipe\LeanGet.IPC.";
+/// Maximum payload size of one IPC request or response line (framing newline excluded).
+pub const MAX_PIPE_RESPONSE_BYTES: usize = 256 * 1024;
+
+/// Accepts only names in our own namespace with a 32-hex-digit GUID suffix - the only shape
+/// `generate_pipe_name` publishes since LG-021 - so a tampered discovery file cannot
+/// redirect the client to an arbitrary (or predictably squatted) pipe.
+pub fn valid_pipe_name(name: &str) -> bool {
+    name.strip_prefix(PIPE_NAME_PREFIX).is_some_and(|suffix| {
+        suffix.len() == 32 && suffix.bytes().all(|b| b.is_ascii_hexdigit())
+    })
+}
+
+/// Normalized form for process-image comparison (LG-010): no extended-length
+/// prefix, forward slashes folded to backslashes, case folded.
+pub fn normalize_image_path(path: &str) -> String {
+    let trimmed = path.trim();
+    // Extended-length prefixes: `\\?\UNC\server\share` denotes the plain
+    // UNC path `\\server\share`; a plain `\\?\` prefix is simply dropped.
+    let without_prefix = if trimmed.get(..8).is_some_and(|p| p.eq_ignore_ascii_case(r"\\?\UNC\")) {
+        format!(r"\\{}", &trimmed[8..])
+    } else {
+        trimmed.strip_prefix(r"\\?\").unwrap_or(trimmed).to_string()
+    };
+    without_prefix.replace('/', "\\").to_ascii_lowercase()
+}
+
+/// Production check (LG-010): the serving process image must be exactly the expected
+/// executable. A same-name binary in another directory, or a `leanget-*.exe`
+/// lookalike beside it, does not match.
+pub fn pipe_image_matches_expected(image_path: &str, expected: &Path) -> bool {
+    normalize_image_path(image_path) == normalize_image_path(&expected.to_string_lossy())
+}
+
+/// Full gate used by the server-process verification (LG-021/LG-010). Outside tests the
+/// exact-path check above is the only way in; the `leanget-<hash>.exe` basename shape is
+/// the cargo test harness binary, whose name must pass under `cfg(test)` so IPC tests can
+/// exercise the real client/server pair.
+#[allow(unreachable_code, clippy::needless_bool)] // cfg(test) block below changes the result; newer clippy misses it
+pub fn pipe_server_image_is_leanget(image_path: &str, expected: &Path) -> bool {
+    if pipe_image_matches_expected(image_path, expected) {
+        return true;
+    }
+    #[cfg(test)]
+    {
+        let base = image_path.rsplit(['\\', '/']).next().unwrap_or(image_path);
+        let lower = base.to_ascii_lowercase();
+        lower == "leanget.exe"
+            || (lower.starts_with("leanget-") && lower.ends_with(".exe") && lower.len() > "leanget-.exe".len())
+    }
+    #[cfg(not(test))]
+    {
+        false
+    }
+}
+
+/// Why a response line from the pipe is invalid.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResponseLineError {
+    MissingNewline,
+    TooLarge,
+    Empty,
+}
+
+/// Validates one newline-terminated IPC response line (LG-012): the framing newline is
+/// not payload, so exactly `MAX_PIPE_RESPONSE_BYTES` of payload plus `\n` is valid while
+/// one more payload byte (or a missing newline at the cap) is not.
+pub fn validate_pipe_response_line(line: &str) -> Result<&str, ResponseLineError> {
+    let Some(payload) = line.strip_suffix('\n') else {
+        return Err(ResponseLineError::MissingNewline);
+    };
+    if payload.len() > MAX_PIPE_RESPONSE_BYTES {
+        return Err(ResponseLineError::TooLarge);
+    }
+    let trimmed = payload.trim();
+    if trimmed.is_empty() {
+        return Err(ResponseLineError::Empty);
+    }
+    Ok(trimmed)
+}
+
+/// Trust-gate failure when verifying a named-pipe server process.
+#[derive(Debug)]
+pub enum ServerTrustError {
+    ForeignUser,
+    WrongImage(String),
+    Win32(windows::core::Error),
+}
+
+impl std::fmt::Display for ServerTrustError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ServerTrustError::ForeignUser => {
+                write!(f, "the IPC pipe is served by a different user")
+            }
+            ServerTrustError::WrongImage(image) => {
+                write!(f, "the IPC pipe is not served by LeanGet (process image: {image})")
+            }
+            ServerTrustError::Win32(err) => write!(f, "cannot verify the IPC pipe server: {err}"),
+        }
+    }
+}
+
+impl std::error::Error for ServerTrustError {}
+
+pub struct OwnedProcessHandle(pub HANDLE);
+
+impl Drop for OwnedProcessHandle {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            // SAFETY: `self.0` was opened by `OpenProcess` and is owned by this guard.
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+pub struct OwnedTokenHandle(pub HANDLE);
+
+// SAFETY: A Windows token `HANDLE` is a kernel object handle that can be transferred between
+// threads when ownership is moved exclusively; this wrapper only closes it once on drop.
+unsafe impl Send for OwnedTokenHandle {}
+
+impl Drop for OwnedTokenHandle {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            // SAFETY: `self.0` was opened by `OpenProcessToken` and is owned by this guard.
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+/// Returns a token's user SID as a string. The buffer and its OS allocation are owned by
+/// this function; only the copied string escapes.
+pub fn token_user_sid_string(token: HANDLE) -> Result<String, windows::core::Error> {
+    // SAFETY: the token-user buffer is sized from the API's own length query; the returned
+    // SID string is freed with `LocalFree` after copying it.
+    unsafe {
+        let mut needed = 0u32;
+        let _ = GetTokenInformation(token, TokenUser, None, 0, &mut needed);
+        if needed == 0 {
+            return Err(windows::core::Error::from_win32());
+        }
+        let mut buffer = vec![0u8; needed as usize];
+        GetTokenInformation(
+            token,
+            TokenUser,
+            Some(buffer.as_mut_ptr().cast()),
+            needed,
+            &mut needed,
+        )?;
+        if (needed as usize) < std::mem::size_of::<TOKEN_USER>() {
+            // The call succeeded, so there is no fresh last-error to report;
+            // name the actual problem instead of a possibly-stale code.
+            windows::Win32::Foundation::SetLastError(
+                windows::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER,
+            );
+            return Err(windows::core::Error::from_win32());
+        }
+
+        let user = buffer.as_ptr().cast::<TOKEN_USER>().read_unaligned();
+        let mut sid_string = PWSTR::null();
+        ConvertSidToStringSidW(user.User.Sid, &mut sid_string)?;
+        let result = sid_string.to_string();
+        let _ = LocalFree(Some(HLOCAL(sid_string.0.cast())));
+        result.map_err(|_| windows::core::Error::from_win32())
+    }
+}
+
+/// Returns the current process user's SID in string form (`S-1-5-...`).
+pub fn current_user_sid_string() -> Result<String, windows::core::Error> {
+    // SAFETY: the token handle is owned by `OwnedTokenHandle`.
+    unsafe {
+        let mut raw_token = HANDLE::default();
+        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw_token)?;
+        let token = OwnedTokenHandle(raw_token);
+        token_user_sid_string(token.0)
+    }
+}
+
+/// The full executable image path of `process`, via `QueryFullProcessImageNameW` on a
+/// limited-information handle.
+pub fn process_image_path(process: HANDLE) -> Result<String, windows::core::Error> {
+    use windows::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER;
+    use windows::Win32::System::Threading::{
+        PROCESS_NAME_FORMAT, QueryFullProcessImageNameW,
+    };
+
+    let mut buffer = vec![0u16; 1024];
+    loop {
+        let mut len = buffer.len() as u32;
+        // SAFETY: the buffer outlives the call; `len` is in/out (capacity, then written length).
+        match unsafe {
+            QueryFullProcessImageNameW(
+                process,
+                PROCESS_NAME_FORMAT(0),
+                PWSTR(buffer.as_mut_ptr()),
+                &mut len,
+            )
+        } {
+            Ok(()) => {
+                return buffer
+                    .get(..len as usize)
+                    .map(String::from_utf16_lossy)
+                    .ok_or_else(windows::core::Error::from_win32);
+            }
+            Err(err) => {
+                // Too-long image path: grow (bounded) and retry instead of failing identity.
+                if (len as usize) >= buffer.len()
+                    && err.code() == ERROR_INSUFFICIENT_BUFFER.to_hresult()
+                    && buffer.len() < 32768
+                {
+                    buffer.resize(((len as usize) + 1).min(32768), 0);
+                } else {
+                    return Err(err);
+                }
+            }
+        }
+    }
+}
+
+/// Rejects a pipe served by another user's process or by an image other than `expected`.
+/// The DACL already prevents other users from creating the pipe, but this catches a
+/// squatted/redirected discovery target before any payload byte is written.
+/// RB-04 accepted residual: the peer is identified by the PID the pipe reports, opened
+/// and checked for token SID and exact image path; the tiny PID-reuse window between the
+/// query and OpenProcess is accepted (see the trust-model note in src/io/ipc.rs).
+pub fn verify_named_pipe_server(
+    pipe: &std::fs::File,
+    expected: &Path,
+) -> Result<(), ServerTrustError> {
+    use std::os::windows::io::AsRawHandle;
+
+    // SAFETY: `pipe` owns a connected pipe handle; every opened HANDLE is closed by a guard.
+    unsafe {
+        let mut server_pid = 0u32;
+        GetNamedPipeServerProcessId(HANDLE(pipe.as_raw_handle() as *mut _), &mut server_pid)
+            .map_err(ServerTrustError::Win32)?;
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, server_pid)
+            .map_err(ServerTrustError::Win32)?;
+        let process = OwnedProcessHandle(process);
+
+        let mut raw_token = HANDLE::default();
+        OpenProcessToken(process.0, TOKEN_QUERY, &mut raw_token)
+            .map_err(ServerTrustError::Win32)?;
+        let token = OwnedTokenHandle(raw_token);
+
+        let server_sid = token_user_sid_string(token.0).map_err(ServerTrustError::Win32)?;
+        let own_sid = current_user_sid_string().map_err(ServerTrustError::Win32)?;
+        if server_sid != own_sid {
+            return Err(ServerTrustError::ForeignUser);
+        }
+        let image = process_image_path(process.0).map_err(ServerTrustError::Win32)?;
+        if pipe_server_image_is_leanget(&image, expected) {
+            Ok(())
+        } else {
+            Err(ServerTrustError::WrongImage(image))
+        }
+    }
+}

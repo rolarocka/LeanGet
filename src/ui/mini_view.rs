@@ -1485,6 +1485,7 @@ mod tests {
             sha256_verified: None,
             sha256_error: None,
             extract_error: None,
+            post_extract_done: false,
         }
     }
 

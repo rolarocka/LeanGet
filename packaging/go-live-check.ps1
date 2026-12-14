@@ -43,10 +43,9 @@ Add-Result 'INFO' "HEAD $head"
 # --- version consistency ------------------------------------------------------
 $cargoVersion = (Select-String -Path 'Cargo.toml' -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
 $manifest = Get-Content 'extension\manifest.json' -Raw | ConvertFrom-Json
-$issVersion = (Select-String -Path 'packaging\leanget.iss' -Pattern '#define MyAppVersion "([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
 $changelog = Get-Content 'CHANGELOG.md' -Raw
-$versionOk = ($manifest.version -eq $cargoVersion) -and ($issVersion -eq $cargoVersion) -and ($changelog -match [regex]::Escape("## [$cargoVersion]"))
-Check 'version consistency' $versionOk "cargo=$cargoVersion manifest=$($manifest.version) iss=$issVersion changelogSection=$($changelog -match [regex]::Escape("## [$cargoVersion]"))"
+$versionOk = ($manifest.version -eq $cargoVersion) -and ($changelog -match [regex]::Escape("## [$cargoVersion]"))
+Check 'version consistency' $versionOk "cargo=$cargoVersion manifest=$($manifest.version) changelogSection=$($changelog -match [regex]::Escape("## [$cargoVersion]"))"
 
 # --- velopack pin consistency (Cargo.toml = CI tool version = release-local) ------------
 $cargoMatch = Select-String -Path 'Cargo.toml' -Pattern 'velopack[^\n]*?version\s*=\s*"=([0-9.]+)"' | Select-Object -First 1

@@ -2,7 +2,7 @@
 
 // Node test for the pause-before-eligibility decision. Run: node extension/eligibility.test.js
 const assert = require("node:assert");
-const { normalizeHost, shouldIntercept } = require("./eligibility.js");
+const { normalizeHost, isLocalOrPrivateHost, shouldIntercept } = require("./eligibility.js");
 
 const settings = { enabled: true, minSizeMB: 1, disabledSites: [] };
 
@@ -91,5 +91,91 @@ assert.strictEqual(
 
 assert.strictEqual(normalizeHost("https://www.Example.COM/a"), "example.com");
 assert.strictEqual(normalizeHost("not a url"), "");
+
+// RB-35: public initiators must not route private/loopback targets through the native helper;
+// private -> private (LAN sites) and explicit context-menu downloads still work.
+for (const local of [
+  "http://127.0.0.1:8080/file.bin",
+  "http://localhost:3000/download/a.zip",
+  "http://[::1]/a.bin",
+  "http://10.0.0.5/a.zip",
+  "http://172.16.4.2/a.zip",
+  "http://192.168.1.10/a.zip",
+  "http://169.254.1.2/a.zip",
+  "http://nas/a.zip",
+  "http://printer.local/a.zip",
+  "http://[fd00::1]/a.zip",
+  "http://[::ffff:192.168.1.1]/a.zip",
+]) {
+  assert.strictEqual(isLocalOrPrivateHost(local), true, local);
+  assert.strictEqual(
+    shouldIntercept({
+      settings,
+      targetUrl: local,
+      referrer: "https://public.example/page",
+      totalBytes: 2 * 1024 * 1024,
+      now: 1,
+      altBypass: null,
+    }),
+    false,
+    `public page must not intercept ${local}`
+  );
+  assert.strictEqual(
+    shouldIntercept({
+      settings,
+      targetUrl: local,
+      totalBytes: 2 * 1024 * 1024,
+      now: 1,
+      altBypass: null,
+    }),
+    false,
+    `missing initiator must not intercept ${local}`
+  );
+  assert.strictEqual(
+    shouldIntercept({
+      settings,
+      targetUrl: local,
+      referrer: "http://192.168.1.20/index.html",
+      totalBytes: 2 * 1024 * 1024,
+      now: 1,
+      altBypass: null,
+    }),
+    true,
+    `LAN page may still intercept ${local}`
+  );
+}
+for (const publicUrl of [
+  "https://example.com/a.zip",
+  "http://8.8.8.8/a.bin",
+  "https://203.0.113.5/a.bin",
+  "https://[2606:4700:4700::1111]/a.bin",
+]) {
+  assert.strictEqual(isLocalOrPrivateHost(publicUrl), false, publicUrl);
+  assert.strictEqual(
+    shouldIntercept({
+      settings,
+      targetUrl: publicUrl,
+      referrer: "https://public.example/page",
+      totalBytes: 2 * 1024 * 1024,
+      now: 1,
+      altBypass: null,
+    }),
+    true,
+    publicUrl
+  );
+}
+assert.strictEqual(
+  shouldIntercept({
+    settings,
+    targetUrl: "http://192.168.1.10/a.zip",
+    referrer: "https://public.example/page",
+    totalBytes: 2 * 1024 * 1024,
+    now: 100,
+    altBypass: bypass,
+    tabId: 7,
+  }),
+  false
+);
+assert.strictEqual(isLocalOrPrivateHost("not a url"), false);
 
 console.log("eligibility.test.js: ok");

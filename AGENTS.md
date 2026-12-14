@@ -45,7 +45,7 @@ LeanGet is a minimalist, native Windows 11 HTTP/HTTPS download manager built wit
 - `src/io/velopack_hooks.rs` — Velopack startup hooks (`--veloapp-*`), pack id `LeanGet.App`, bridge registration after install/update and cleanup before uninstall.
 - `src/ui/legal.rs` — Embedded `LICENSE`, `THIRD_PARTY_LICENSES.txt` and `PRIVACY.md`, copyright/no-warranty notice, `open_embedded_text` (Settings → About).
 - `src/ui/` — `mod.rs` (`SharedAppContext`, `TextTooltip`/`text_tooltip`, shortcut parsing, formatters), `theme.rs`, `text_input.rs`, `main_view.rs`, `mini_view.rs` (snap, Dynamic Pill auto-collapse, `.url` dropzone, resize/drag), `settings_view.rs`.
-- `extension/`, `packaging/leanget.iss`, `.github/workflows/release.yml` — MV3 extension (Batch Grabber + `Alt+Click`), Inno Setup & GitHub release packaging.
+- `extension/`, `packaging/release-local.ps1`, `.github/workflows/release.yml` — MV3 extension (Batch Grabber + `Alt+Click`), Velopack release packaging.
 
 ## 4. Build & Verification Commands (`pwsh`)
 Run all checks from the repository root:

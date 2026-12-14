@@ -1232,6 +1232,7 @@ mod tests {
             sha256_verified: None,
             sha256_error: None,
             extract_error: None,
+            post_extract_done: false,
         }];
         seal_referrers_with(&mut items, |_| Err("boom".to_string()));
         assert_eq!(items[0].referrer, None);
@@ -1274,6 +1275,7 @@ mod tests {
                 sha256_verified: None,
                 sha256_error: None,
                 extract_error: None,
+                post_extract_done: false,
             }],
             stats: PersistedStats::default(),
             ..Default::default()
@@ -1357,6 +1359,7 @@ mod tests {
             sha256_verified: None,
             sha256_error: None,
             extract_error: None,
+            post_extract_done: false,
         };
         let state = PersistedState {
             items: vec![
@@ -1493,6 +1496,7 @@ mod tests {
             sha256_verified: None,
             sha256_error: None,
             extract_error: None,
+            post_extract_done: false,
         };
         let state = PersistedState {
             items: vec![
@@ -1560,6 +1564,7 @@ mod tests {
                 sha256_verified: None,
                 sha256_error: None,
                 extract_error: None,
+                post_extract_done: false,
             }],
             ..Default::default()
         };
@@ -1606,6 +1611,7 @@ mod tests {
                 sha256_verified: None,
                 sha256_error: None,
                 extract_error: None,
+                post_extract_done: false,
             }],
             stats: PersistedStats::default(),
             ..Default::default()
@@ -2037,6 +2043,7 @@ mod tests {
             sha256_verified: None,
             sha256_error: None,
             extract_error: None,
+            post_extract_done: false,
         };
         let mut state = PersistedState {
             items: (1..=4).map(row).collect(),

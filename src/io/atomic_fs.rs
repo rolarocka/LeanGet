@@ -1,5 +1,4 @@
 use std::collections::HashSet;
-use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -100,6 +99,60 @@ pub fn rename_with_retry_unless<F: Fn() -> bool>(
             std::io::Error::new(std::io::ErrorKind::PermissionDenied, "rename retries exhausted")
         }),
     })
+}
+
+/// Replaces an existing file at `to` with `from`, preserving the target's ACL, file
+/// attributes and alternate data streams. Returns `Ok(true)` when `ReplaceFileW` replaced
+/// the target and `Ok(false)` when the target does not exist or the API failed (the caller
+/// falls back to `rename_with_retry`, matching the old move semantics on exotic filesystems).
+/// RB-08: a plain `MoveFileEx` replacement installs the temp file's inherited ACL/attributes
+/// and drops the target's streams.
+fn replace_file_preserving_target(from: &Path, to: &Path) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+
+    use windows::core::PCWSTR;
+    use windows::Win32::Storage::FileSystem::{REPLACE_FILE_FLAGS, ReplaceFileW};
+
+    const BACKOFF_MS: [u64; 8] = [25, 50, 75, 100, 150, 200, 300, 400];
+    let from_w: Vec<u16> = from.as_os_str().encode_wide().chain(Some(0)).collect();
+    let to_w: Vec<u16> = to.as_os_str().encode_wide().chain(Some(0)).collect();
+    for (attempt, delay_ms) in BACKOFF_MS.iter().enumerate() {
+        // SAFETY: both path buffers are NUL-terminated UTF-16 and stay alive for the call;
+        // no backup file and no merge exclusion/reserved pointers are passed.
+        match unsafe {
+            ReplaceFileW(
+                PCWSTR(to_w.as_ptr()),
+                PCWSTR(from_w.as_ptr()),
+                PCWSTR::null(),
+                REPLACE_FILE_FLAGS(0),
+                None,
+                None,
+            )
+        } {
+            Ok(()) => return true,
+            Err(err) => {
+                // windows-core turns Win32 failures into HRESULT_FROM_WIN32 codes, so unwrap
+                // them before classifying the failure (RB-08 retry/fallback behavior).
+                let raw = err.code().0 as u32;
+                let code = if raw & 0xFFFF_0000 == 0x8007_0000 {
+                    raw & 0xFFFF
+                } else {
+                    raw
+                };
+                // Target vanished (or never existed): the caller renames into a new path.
+                if matches!(code, 2 | 3) {
+                    return false;
+                }
+                // ERROR_ACCESS_DENIED (5) / ERROR_SHARING_VIOLATION (32): transient AV/indexer lock.
+                if matches!(code, 5 | 32) && attempt + 1 < BACKOFF_MS.len() {
+                    std::thread::sleep(Duration::from_millis(*delay_ms));
+                    continue;
+                }
+                return false;
+            }
+        }
+    }
+    false
 }
 
 /// Temp files older than this are leftovers of a crashed write, never of a live writer.
@@ -323,6 +376,21 @@ pub(crate) fn open_no_reparse(
     read: bool,
     truncate: bool,
 ) -> std::io::Result<File> {
+    open_verified_no_reparse(path, read, true, truncate)
+}
+
+/// RB-11: opens an existing file for the Mark-of-the-Web writer without following
+/// symlinks/junctions; never creates or truncates.
+fn open_existing_no_reparse(path: &Path) -> std::io::Result<File> {
+    open_verified_no_reparse(path, true, false, false)
+}
+
+fn open_verified_no_reparse(
+    path: &Path,
+    read: bool,
+    create: bool,
+    truncate: bool,
+) -> std::io::Result<File> {
     use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::io::AsRawHandle;
     use windows::Win32::Storage::FileSystem::BY_HANDLE_FILE_INFORMATION;
@@ -339,7 +407,7 @@ pub(crate) fn open_no_reparse(
     };
     let build_opts = |open_reparse: bool| {
         let mut opts = OpenOptions::new();
-        opts.write(true).create(true).truncate(truncate);
+        opts.write(true).create(create).truncate(truncate);
         if read {
             opts.read(true);
         }
@@ -476,7 +544,9 @@ where
         let _ = fs::remove_file(&tmp_path);
         return Err(err);
     }
-    if let Err(err) = rename_with_retry(&tmp_path, path) {
+    if !replace_file_preserving_target(&tmp_path, path)
+        && let Err(err) = rename_with_retry(&tmp_path, path)
+    {
         let _ = fs::remove_file(&tmp_path);
         return Err(err);
     }
@@ -507,15 +577,7 @@ pub fn is_executable_extension(path: &Path) -> bool {
         })
 }
 
-pub fn write_zone_identifier(
-    path: &Path,
-    referrer: Option<&str>,
-    host_url: Option<&str>,
-) -> Result<(), String> {
-    let mut ads_name = OsString::from(path.as_os_str());
-    ads_name.push(":Zone.Identifier");
-    let ads_path = PathBuf::from(ads_name);
-
+fn zone_identifier_content(referrer: Option<&str>, host_url: Option<&str>) -> String {
     let mut content = String::from("[ZoneTransfer]\r\nZoneId=3\r\n");
     if let Some(ref_url) = referrer.map(str::trim).filter(|s| !s.is_empty()) {
         let safe_ref = strip_zone_control_chars(&crate::core::log_redact::redact_log_text(ref_url));
@@ -527,13 +589,100 @@ pub fn write_zone_identifier(
         let safe_host = safe_host.split(['?', '#']).next().unwrap_or(&safe_host);
         content.push_str(&format!("HostUrl={}\r\n", origin_only(safe_host)));
     }
+    content
+}
 
-    let mut file = File::create(&ads_path).map_err(|err| {
+pub fn write_zone_identifier(
+    path: &Path,
+    referrer: Option<&str>,
+    host_url: Option<&str>,
+) -> Result<(), String> {
+    // RB-11: re-resolving the path here would reopen the TOCTOU window after the earlier
+    // handle check. Open the base file without following reparse points and anchor the
+    // stream creation to that handle; a path swap then cannot redirect the Mark-of-the-Web.
+    let file = open_existing_no_reparse(path).map_err(|err| {
         format!(
-            "could not create Mark-of-the-Web stream for {}: {err}",
+            "could not open Mark-of-the-Web target {}: {err}",
             path.display()
         )
     })?;
+    write_zone_identifier_for_file(&file, path, referrer, host_url)
+}
+
+/// Like [write_zone_identifier], but writes the stream on an already open handle.
+/// Archive extraction uses this so a path swap after the exclusive create cannot redirect
+/// the Mark-of-the-Web to another file object (RB-11).
+pub fn write_zone_identifier_for_file(
+    file: &File,
+    path: &Path,
+    referrer: Option<&str>,
+    host_url: Option<&str>,
+) -> Result<(), String> {
+    let content = zone_identifier_content(referrer, host_url);
+    write_zone_stream_via_handle(file, &content, path)
+}
+
+/// Creates or truncates the ":Zone.Identifier" stream relative to an open handle via
+/// NtCreateFile with RootDirectory, so the stream is bound to the file object the handle
+/// refers to rather than a freshly resolved path (RB-11).
+fn write_zone_stream_via_handle(base: &File, content: &str, path: &Path) -> Result<(), String> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle};
+
+    use windows::core::PWSTR;
+    use windows::Wdk::Foundation::OBJECT_ATTRIBUTES;
+    use windows::Wdk::Storage::FileSystem::{
+        FILE_OVERWRITE_IF, FILE_SYNCHRONOUS_IO_NONALERT, NtCreateFile,
+    };
+    use windows::Win32::Foundation::{HANDLE, OBJ_CASE_INSENSITIVE, UNICODE_STRING};
+    use windows::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_WRITE, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE,
+    };
+    use windows::Win32::System::IO::IO_STATUS_BLOCK;
+
+    let stream_name: Vec<u16> = ":Zone.Identifier".encode_utf16().collect();
+    let unicode = UNICODE_STRING {
+        Length: (stream_name.len() * 2) as u16,
+        MaximumLength: ((stream_name.len() + 1) * 2) as u16,
+        Buffer: PWSTR(stream_name.as_ptr() as *mut _),
+    };
+    let attrs = OBJECT_ATTRIBUTES {
+        Length: std::mem::size_of::<OBJECT_ATTRIBUTES>() as u32,
+        RootDirectory: HANDLE(base.as_raw_handle()),
+        ObjectName: &unicode,
+        Attributes: OBJ_CASE_INSENSITIVE,
+        SecurityDescriptor: std::ptr::null(),
+        SecurityQualityOfService: std::ptr::null(),
+    };
+    let mut ads_handle = HANDLE::default();
+    let mut iosb = IO_STATUS_BLOCK::default();
+    // SAFETY: the base handle is a valid open file handle; the relative stream name,
+    // UNICODE_STRING and OBJECT_ATTRIBUTES stay alive for the call; the returned handle
+    // is owned and transferred into a File below only on success.
+    let status = unsafe {
+        NtCreateFile(
+            &mut ads_handle,
+            FILE_GENERIC_WRITE,
+            &attrs,
+            &mut iosb,
+            None,
+            FILE_ATTRIBUTE_NORMAL,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            FILE_OVERWRITE_IF,
+            FILE_SYNCHRONOUS_IO_NONALERT,
+            None,
+            0,
+        )
+    };
+    if status.0 < 0 {
+        return Err(format!(
+            "could not create Mark-of-the-Web stream for {}: NTSTATUS 0x{:08X}",
+            path.display(),
+            status.0 as u32
+        ));
+    }
+    // SAFETY: NtCreateFile succeeded and returned a valid owned handle to the stream.
+    let mut file = unsafe { File::from_raw_handle(ads_handle.0 as _) };
     file.write_all(content.as_bytes()).map_err(|err| {
         format!(
             "could not write Mark-of-the-Web stream for {}: {err}",
@@ -573,6 +722,7 @@ fn strip_zone_control_chars(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ffi::OsString;
 
     #[test]
     fn executable_extension_list_covers_legacy_and_motw_sensitive_types() {
@@ -651,6 +801,53 @@ mod tests {
         write_atomic(&target, b"second = 2\n").expect("second write");
         assert_eq!(fs::read(&target).expect("read second"), b"second = 2\n");
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // RB-08: replacing an existing target must keep its alternate data streams and file
+    // attributes instead of installing the temp file's fresh metadata.
+    #[test]
+    fn write_atomic_preserves_target_streams_and_attributes_on_overwrite() {
+        use windows::core::HSTRING;
+        use windows::Win32::Storage::FileSystem::{
+            FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_NORMAL, GetFileAttributesW, SetFileAttributesW,
+        };
+
+        let dir = std::env::temp_dir().join(format!(
+            "leanget_atomic_preserve_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        let target = dir.join("state.toml");
+        write_atomic(&target, b"old").expect("seed target");
+
+        let mut stream_name = target.as_os_str().to_os_string();
+        stream_name.push(":leanget-test");
+        let stream_path = PathBuf::from(stream_name);
+        fs::write(&stream_path, b"keep-me").expect("write stream");
+        let wide = HSTRING::from(target.as_os_str());
+        // SAFETY: `wide` is a valid NUL-terminated UTF-16 path for the call.
+        unsafe { SetFileAttributesW(&wide, FILE_ATTRIBUTE_HIDDEN) }.expect("set hidden");
+
+        write_atomic(&target, b"new").expect("overwrite target");
+
+        assert_eq!(fs::read(&target).expect("read target"), b"new");
+        assert_eq!(
+            fs::read(&stream_path).expect("stream survives overwrite"),
+            b"keep-me"
+        );
+        // SAFETY: `wide` is a valid NUL-terminated UTF-16 path; failure returns u32::MAX.
+        let attrs = unsafe { GetFileAttributesW(&wide) };
+        assert_ne!(attrs, u32::MAX, "target must still exist");
+        assert_ne!(
+            attrs & FILE_ATTRIBUTE_HIDDEN.0,
+            0,
+            "hidden attribute must survive the atomic overwrite"
+        );
+
+        // SAFETY: clear the hidden bit so directory cleanup works on every runner.
+        let _ = unsafe { SetFileAttributesW(&wide, FILE_ATTRIBUTE_NORMAL) };
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -833,6 +1030,60 @@ mod tests {
                 "{text}"
             );
         }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // RB-11: the Mark-of-the-Web write is anchored to the verified file handle, not a path
+    // that could be swapped between the handle check and the stream write.
+    #[test]
+    fn zone_identifier_write_is_anchored_to_the_open_handle() {
+        let dir = std::env::temp_dir().join(format!("leanget_motw_handle_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        let original = dir.join("real.bin");
+        let moved = dir.join("moved.bin");
+        fs::write(&original, b"payload").expect("write");
+
+        let handle = open_existing_no_reparse(&original).expect("open verified handle");
+        fs::rename(&original, &moved).expect("move while handle is open");
+        assert!(!original.exists(), "path no longer names the marked object");
+
+        write_zone_identifier_for_file(&handle, &moved, None, Some("https://example.com/x"))
+            .expect("mark via handle");
+
+        let mut moved_ads = OsString::from(moved.as_os_str());
+        moved_ads.push(":Zone.Identifier");
+        let text = fs::read_to_string(PathBuf::from(&moved_ads)).expect("stream on file object");
+        assert!(text.contains("ZoneId=3"), "{text}");
+        assert!(text.contains("HostUrl=https://example.com"), "{text}");
+        assert!(
+            !original.exists(),
+            "writing must not recreate or follow the stale path"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_zone_identifier_refuses_a_symlink_path() {
+        let dir = std::env::temp_dir().join(format!("leanget_motw_link_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        let decoy = dir.join("decoy.bin");
+        fs::write(&decoy, b"decoy").expect("write");
+        let link = dir.join("link.bin");
+        std::os::windows::fs::symlink_file(&decoy, &link).expect("plant symlink");
+
+        let result = write_zone_identifier(&link, None, Some("https://example.com/x"));
+        assert!(result.is_err(), "a symlink target must be refused");
+
+        let mut decoy_ads = OsString::from(decoy.as_os_str());
+        decoy_ads.push(":Zone.Identifier");
+        assert!(
+            fs::read(PathBuf::from(&decoy_ads)).is_err(),
+            "the symlink target must not receive the Mark-of-the-Web"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

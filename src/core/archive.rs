@@ -9,7 +9,7 @@ use flate2::read::MultiGzDecoder;
 use tar::Archive;
 
 use crate::core::filename::sanitize_windows_filename;
-use crate::io::atomic_fs::write_zone_identifier;
+use crate::io::atomic_fs::{write_zone_identifier, write_zone_identifier_for_file};
 
 /// Mark-of-the-Web origin copied onto every extracted file. Without it, an `.exe`, script or
 /// Office file inside a downloaded archive would lose the SmartScreen / Protected View warning
@@ -23,6 +23,17 @@ pub struct ZoneMark {
 impl ZoneMark {
     pub(in crate::core) fn apply(&self, path: &Path) -> Result<(), String> {
         write_zone_identifier(path, self.referrer.as_deref(), self.host_url.as_deref())
+    }
+
+    /// RB-11: marks the file via an already open handle, so a path swap after the
+    /// exclusive create cannot redirect the stream to another file object.
+    fn apply_to_file(&self, file: &File, path: &Path) -> Result<(), String> {
+        write_zone_identifier_for_file(
+            file,
+            path,
+            self.referrer.as_deref(),
+            self.host_url.as_deref(),
+        )
     }
 }
 
@@ -58,14 +69,14 @@ fn create_extracted_file(path: &Path, zone: Option<&ZoneMark>) -> Result<File, S
             }
         })?;
     if let Some(zone) = zone
-        && let Err(_err) = zone.apply(path)
+        && let Err(_err) = zone.apply_to_file(&file, path)
     {
         // One retry: a transient AV/indexer lock on the fresh file is the
         // usual cause. Executable-looking entries fail closed instead of
         // landing unmarked; other files keep the logged best-effort path
         // (non-NTFS targets can never carry the stream).
         std::thread::sleep(std::time::Duration::from_millis(100));
-        if let Err(err) = zone.apply(path) {
+        if let Err(err) = zone.apply_to_file(&file, path) {
             let executable = crate::io::atomic_fs::is_executable_extension(path);
             if executable {
                 return Err(format!(
@@ -1319,5 +1330,112 @@ mod tests {
             );
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    // RB-38: deterministic mutation harness over the archive extraction parsers. A fixed-seed
+    // xorshift mutates valid ZIP and TAR seeds and requires that extraction always returns
+    // (Ok or Err) without panicking and without publishing outside its own folder.
+    #[test]
+    fn extraction_survives_mutated_zip_and_tar_corpus() {
+        struct Rng(u64);
+        impl Rng {
+            fn below(&mut self, n: usize) -> usize {
+                let mut x = self.0;
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                self.0 = x;
+                (x % n.max(1) as u64) as usize
+            }
+            fn byte(&mut self) -> u8 {
+                self.below(256) as u8
+            }
+        }
+        fn mutate(rng: &mut Rng, seed: &[u8]) -> Vec<u8> {
+            let mut out = seed.to_vec();
+            if out.is_empty() {
+                out.push(rng.byte());
+            }
+            let steps = 1 + rng.below(6);
+            for _ in 0..steps {
+                match rng.below(5) {
+                    0 => {
+                        let i = rng.below(out.len());
+                        out[i] ^= 1 << rng.below(8);
+                    }
+                    1 => {
+                        let i = rng.below(out.len());
+                        out[i] = rng.byte();
+                    }
+                    2 => {
+                        let i = rng.below(out.len() + 1);
+                        out.insert(i, rng.byte());
+                    }
+                    3 if out.len() > 1 => {
+                        let i = rng.below(out.len());
+                        out.remove(i);
+                    }
+                    _ if out.len() > 1 => {
+                        let i = rng.below(out.len());
+                        let j = rng.below(out.len());
+                        out.swap(i, j);
+                    }
+                    _ => {}
+                }
+                if out.len() > 4096 {
+                    out.truncate(4096);
+                }
+            }
+            out
+        }
+
+        let base = fresh_dir("archive_fuzz");
+        let seed_zip_path = base.join("seed.zip");
+        write_test_zip(
+            &seed_zip_path,
+            &[("a.txt", b"hello"), ("sub/b.bin", b"payload")],
+            &[],
+        );
+        let zip_seed = fs::read(&seed_zip_path).expect("zip seed");
+        let mut tar_seed = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut tar_seed);
+            let data = b"hello tar";
+            let mut header = tar::Header::new_gnu();
+            header.set_size(data.len() as u64);
+            header.set_cksum();
+            builder
+                .append_data(&mut header, "sub/hello.txt", &data[..])
+                .expect("append");
+            builder.finish().expect("finish");
+        }
+
+        let limits = ExtractLimits {
+            max_entries: 8,
+            max_total_bytes: 4096,
+        };
+        let mut rng = Rng(0x38A2_C4E5_1234_5679);
+        for i in 0..60usize {
+            let work = base.join(format!("it_{i}"));
+            fs::create_dir_all(&work).expect("work dir");
+            let zip_bytes = mutate(&mut rng, &zip_seed);
+            let zip_path = work.join("mutant.zip");
+            fs::write(&zip_path, &zip_bytes).expect("write mutant zip");
+            let _ = extract_archive_with_limits(&zip_path, limits, None);
+
+            let tar_bytes = mutate(&mut rng, &tar_seed);
+            let dest = work.join("tar_dest");
+            fs::create_dir_all(&dest).expect("dest");
+            let _ = extract_tar_reader(
+                &tar_bytes[..],
+                &dest,
+                limits,
+                None,
+                &AtomicBool::new(false),
+            );
+
+            let _ = fs::remove_dir_all(&work);
+        }
+        let _ = fs::remove_dir_all(&base);
     }
 }

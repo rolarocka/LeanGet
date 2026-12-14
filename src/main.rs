@@ -120,7 +120,25 @@ fn forward_to_running(pipe_name: &str, cmd: &IpcCommand, deadline: Instant) -> F
     // fast path for that window; a still-young claim is waited out up to the deadline instead
     // of being unpublished (see the stale check below), so a crash leftover older than ~2 s
     // still clears quickly.
-    let stale_after = Instant::now() + Duration::from_millis(400);
+    forward_to_running_with(
+        pipe_name,
+        cmd,
+        deadline,
+        Duration::from_millis(400),
+        valid_claim_is_stale,
+    )
+}
+
+/// Same as [`forward_to_running`] with injectable stale-claim policy/timing so the
+/// second-instance forwarding loop is unit-testable without the real discovery file (RB-32).
+fn forward_to_running_with<S: Fn(&str) -> bool>(
+    pipe_name: &str,
+    cmd: &IpcCommand,
+    deadline: Instant,
+    stale_wait: Duration,
+    claim_is_stale: S,
+) -> ForwardOutcome {
+    let stale_after = Instant::now() + stale_wait;
     loop {
         match send_ipc_command(pipe_name, cmd) {
             Ok(resp) if resp.ok => return ForwardOutcome::Delivered,
@@ -144,7 +162,7 @@ fn forward_to_running(pipe_name: &str, cmd: &IpcCommand, deadline: Instant) -> F
                     std::thread::sleep(Duration::from_millis(100));
                     continue;
                 }
-                if valid_claim_is_stale(pipe_name) {
+                if claim_is_stale(pipe_name) {
                     return ForwardOutcome::Stale;
                 }
                 if Instant::now() < deadline {
@@ -1342,6 +1360,120 @@ mod tests {
         assert!(needs_open(Some(AppMode::Mini), AppMode::Full, true));
         assert!(!needs_open(Some(AppMode::Full), AppMode::Full, true));
         assert!(needs_open(Some(AppMode::Full), AppMode::Full, false));
+    }
+
+    fn forward_test_pipe(tag: &str) -> String {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static SEQ: AtomicUsize = AtomicUsize::new(0);
+        format!(
+            r"\\.\pipe\LeanGet.IPC.Test.forward.{}.{}.{}",
+            std::process::id(),
+            tag,
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        )
+    }
+
+    // RB-32: the second-instance forwarding path had no tests; it talks to the real IPC
+    // server here instead of relying on a manual two-process check.
+    #[test]
+    fn forwarding_to_the_running_primary_delivers_the_command() {
+        let pipe = forward_test_pipe("deliver");
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let rec = Arc::clone(&received);
+        let _server = IpcServer::start(pipe.clone(), move |cmd| {
+            rec.lock().expect("lock").push(cmd);
+            IpcResponse::ok()
+        })
+        .expect("start primary IPC server");
+
+        let outcome = forward_to_running(
+            &pipe,
+            &IpcCommand::Ping,
+            Instant::now() + Duration::from_secs(5),
+        );
+        assert!(matches!(outcome, ForwardOutcome::Delivered));
+        let log = received.lock().expect("lock");
+        assert_eq!(log.len(), 1);
+        assert!(matches!(log[0], IpcCommand::Ping));
+    }
+
+    #[test]
+    fn forwarding_reports_a_rejected_command_verbatim() {
+        let pipe = forward_test_pipe("reject");
+        let _server = IpcServer::start(pipe.clone(), |_| IpcResponse::err("queue is full"))
+            .expect("start primary IPC server");
+
+        let outcome = forward_to_running(
+            &pipe,
+            &IpcCommand::Ping,
+            Instant::now() + Duration::from_secs(5),
+        );
+        match outcome {
+            ForwardOutcome::Rejected(message) => assert_eq!(message, "queue is full"),
+            _ => panic!("a rejected command must surface the server error"),
+        }
+    }
+
+    #[test]
+    fn forwarding_retries_while_the_primary_is_still_starting() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let pipe = forward_test_pipe("starting");
+        let hits = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&hits);
+        let _server = IpcServer::start(pipe.clone(), move |_| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            IpcResponse::err("still starting: handler not installed")
+        })
+        .expect("start primary IPC server");
+
+        let outcome = forward_to_running(
+            &pipe,
+            &IpcCommand::Ping,
+            Instant::now() + Duration::from_millis(150),
+        );
+        match outcome {
+            ForwardOutcome::Rejected(message) => {
+                assert!(message.contains("still starting"), "{message}");
+            }
+            _ => panic!("a still-starting primary must end in Rejected at the deadline"),
+        }
+        assert!(
+            hits.load(Ordering::SeqCst) >= 2,
+            "the forwarder must retry while the primary is still starting"
+        );
+    }
+
+    #[test]
+    fn forwarding_treats_an_old_dead_claim_as_stale() {
+        let pipe = forward_test_pipe("stale");
+        let outcome = forward_to_running_with(
+            &pipe,
+            &IpcCommand::Ping,
+            Instant::now() + Duration::from_secs(5),
+            Duration::ZERO,
+            |_| true,
+        );
+        assert!(matches!(outcome, ForwardOutcome::Stale));
+    }
+
+    #[test]
+    fn forwarding_waits_for_a_young_claim_until_the_deadline() {
+        let pipe = forward_test_pipe("young");
+        let started = Instant::now();
+        let outcome = forward_to_running_with(
+            &pipe,
+            &IpcCommand::Ping,
+            started + Duration::from_millis(60),
+            Duration::ZERO,
+            |_| false,
+        );
+        match outcome {
+            ForwardOutcome::Rejected(message) => {
+                assert!(message.contains("still starting"), "{message}");
+            }
+            _ => panic!("a young claim must not be declared stale before the deadline"),
+        }
+        assert!(started.elapsed() >= Duration::from_millis(50));
     }
 
     #[test]

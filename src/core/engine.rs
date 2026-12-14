@@ -321,6 +321,9 @@ pub struct DownloadEngine {
     /// Lets a test hold a task between the final rename and its post-processing.
     #[cfg(test)]
     pub(in crate::core) post_processing_gate: Mutex<Option<Arc<PostProcessingGate>>>,
+    /// Lets a test hold a task after auto-extraction was persisted and before finish/recycle.
+    #[cfg(test)]
+    pub(in crate::core) post_extract_gate: Mutex<Option<Arc<PostProcessingGate>>>,
     /// Lets a test force the resume-metadata rewrite in `replace_url_and_cookies` to fail.
     #[cfg(test)]
     pub(in crate::core) fail_meta_save: AtomicBool,
@@ -521,6 +524,8 @@ impl DownloadEngine {
             #[cfg(test)]
             post_processing_gate: Mutex::new(None),
             #[cfg(test)]
+            post_extract_gate: Mutex::new(None),
+            #[cfg(test)]
             fail_meta_save: AtomicBool::new(false),
             #[cfg(test)]
             force_task_panic: AtomicBool::new(false),
@@ -548,7 +553,7 @@ impl DownloadEngine {
             // They are removed below only once classified (started /
             // given-up / row-gone); unstarted ones simply remain.
             let pending = guard.deferred_post_processing.clone();
-            let candidates: Vec<(PendingPostProcessing, PathBuf)> = pending
+            let candidates: Vec<(PendingPostProcessing, PathBuf, bool)> = pending
                 .iter()
                 .filter_map(|entry| {
                     guard
@@ -563,7 +568,17 @@ impl DownloadEngine {
                                 && (entry.target_path.as_os_str().is_empty()
                                     || entry.target_path == item.target_path)
                         })
-                        .map(|item| (entry.clone(), item.target_path.clone()))
+                        .map(|item| {
+                            // RB-15: a crash after extraction (and/or hash) was persisted but
+                            // before the final Completed persist leaves an entry whose work is
+                            // already done; drop it instead of re-extracting into a duplicate
+                            // folder (or waiting forever when the archive was recycled).
+                            let work_done = item.post_extract_done
+                                && (item.expected_sha256.is_none()
+                                    || item.sha256_verified.is_some()
+                                    || item.sha256_error.is_some());
+                            (entry.clone(), item.target_path.clone(), work_done)
+                        })
                 })
                 .collect();
             (!pending.is_empty(), candidates)
@@ -578,14 +593,19 @@ impl DownloadEngine {
             .unwrap_or(false);
         let mut ready = Vec::with_capacity(candidates.len());
         let mut kept = Vec::new();
-        for (entry, target_path) in candidates {
+        let mut finished = Vec::new();
+        for (entry, target_path, work_done) in candidates {
             // Per-entry stop: entries never left the state (see clone
             // above), so returning here leaves every unstarted entry
-            // persisted for the next start — no hand-back needed.
+            // persisted for the next start - no hand-back needed.
             if self.shutting_down.load(Ordering::SeqCst)
                 || self.power_firing.load(Ordering::SeqCst)
             {
                 return given_up;
+            }
+            if work_done {
+                finished.push(entry);
+                continue;
             }
             if !target_path.is_file() {
                 // WHY: the download folder can be a network or removable volume that is not
@@ -653,12 +673,17 @@ impl DownloadEngine {
                 given_up_entries.iter().map(|e| e.id).collect();
             let kept_ids: std::collections::HashSet<DownloadId> =
                 kept.iter().map(|e| e.id).collect();
+            let finished_ids: std::collections::HashSet<DownloadId> =
+                finished.iter().map(|e| e.id).collect();
             if let Ok(mut guard) = self.state.lock() {
                 let before = guard.deferred_post_processing.len();
                 let live_ids: std::collections::HashSet<DownloadId> =
                     guard.items.iter().map(|item| item.id).collect();
                 guard.deferred_post_processing.retain(|entry| {
-                    if started_ids.contains(&entry.id) || given_up_ids.contains(&entry.id) {
+                    if started_ids.contains(&entry.id)
+                        || given_up_ids.contains(&entry.id)
+                        || finished_ids.contains(&entry.id)
+                    {
                         return false;
                     }
                     // Kept entry whose row was removed mid-probe: discard.
@@ -1404,6 +1429,7 @@ impl DownloadEngine {
             sha256_verified: None,
             sha256_error: None,
             extract_error: None,
+            post_extract_done: false,
         };
 
         // Commit-point recheck: the entry check raced disk probes (and a
@@ -2688,6 +2714,7 @@ mod tests {
                     sha256_verified: None,
                     sha256_error: None,
                     extract_error: None,
+                    post_extract_done: false,
                 })
                 .collect();
             let persisted = PersistedState {
@@ -3545,6 +3572,7 @@ mod tests {
             sha256_verified: None,
             sha256_error: None,
             extract_error: None,
+            post_extract_done: false,
         };
         let engine = DownloadEngine::new(
             tokio::runtime::Handle::current(),
@@ -3719,6 +3747,7 @@ mod tests {
                 sha256_verified: None,
                 sha256_error: None,
                 extract_error: None,
+                post_extract_done: false,
             });
         }
         PersistedState {
@@ -4184,6 +4213,7 @@ mod tests {
                     sha256_verified: None,
                     sha256_error: None,
                     extract_error: None,
+                    post_extract_done: false,
                 }],
                 ..Default::default()
             },
@@ -4236,6 +4266,7 @@ mod tests {
             sha256_verified: None,
             sha256_error: None,
             extract_error: None,
+            post_extract_done: false,
         }
     }
 

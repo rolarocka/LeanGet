@@ -514,6 +514,21 @@ fn redact_url_userinfo(input: &str) -> String {
         let authority_end = remainder
             .find(|c: char| matches!(c, '/' | '?' | '#') || c.is_whitespace())
             .unwrap_or(remainder.len());
+        if authority_end == 0 {
+            // The candidate marker is followed directly by a delimiter/whitespace
+            // (e.g. "https://?x@" or "// "), so there is no authority to scan. Consume
+            // one character, otherwise the same marker is found again forever (RB-38).
+            if let Some(ch) = remainder.chars().next() {
+                out.push(ch);
+                rest = &remainder[ch.len_utf8()..];
+            } else {
+                rest = "";
+            }
+            if rest.is_empty() {
+                break;
+            }
+            continue;
+        }
         let authority = &remainder[..authority_end];
         match authority.rfind('@') {
             Some(at) => {
@@ -607,6 +622,25 @@ mod tests {
         let redacted = redact_log_text(raw);
         assert!(!redacted.contains("dblsecret"), "{redacted}");
         assert!(redacted.contains("&ok=1"), "{redacted}");
+    }
+
+    // RB-38: crafted delimiter placement must never make the userinfo scanner spin.
+    #[test]
+    fn malformed_url_markers_terminate() {
+        for raw in [
+            "https://?x=@y",
+            "https://",
+            "https:// ",
+            "http:///foo",
+            "///",
+            "// ",
+            "?user:pass@host",
+            "scheme://#frag@x",
+            "a://?@b",
+        ] {
+            let redacted = redact_log_text(raw);
+            assert!(!redacted.contains("pass@"), "{raw:?} -> {redacted:?}");
+        }
     }
 
     #[test]

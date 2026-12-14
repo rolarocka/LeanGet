@@ -168,7 +168,7 @@ PC-Release-Lauf (Gate 7) unverändert über `leanget.rc`.
 
 ## Gate 7 — Normaler Release danach (RUNBOOK §4)
 
-Version in `Cargo.toml`, `extension/manifest.json`, `packaging/leanget.iss`
+Version in `Cargo.toml`, `extension/manifest.json`
 gleichziehen, CHANGELOG-`[Unreleased]` benennen, `go-live-check.ps1` ohne FAIL,
 `release-local.ps1` oder Tag-Push (Actions), Feed anonym mit 200 prüfen,
 In-App-Update aus der vorherigen Setup-Version gegenprüfen (Gate 2).

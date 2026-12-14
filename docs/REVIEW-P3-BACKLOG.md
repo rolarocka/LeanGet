@@ -4,10 +4,12 @@ Quelle: unabhängiges Review-Board R0–R10 (2026-12-14). Der vollständige Beri
 Impact, Trigger, kleinster Korrektur, Abnahme und Aufwand je Befund liegt als Datei an Orca-Item 81
 (`leanget-review-board-620955f.md`); die Kurzliste hier ist die Arbeitsliste im Repo.
 
-**Status 2026-12-14:** 24 von 36 auf `main` (Wellen 1–6 + AIO LG-001..LG-004, PC-Gate grün):
-RB-03, RB-05, RB-07, RB-09, RB-10, RB-12, RB-14, RB-16, RB-17, RB-18, RB-20, RB-21, RB-22,
-RB-23, RB-24, RB-26, RB-27, RB-30, RB-31, RB-33, RB-34, RB-36, RB-37, RB-39; UI-A1/A3/A4 erledigt.
-Offen: 12 der 36 (RB-04, RB-06, RB-08, RB-11, RB-13, RB-15, RB-25, RB-28, RB-29, RB-32, RB-35, RB-38).
+**Status 2026-12-14 (Welle 7):** 35 von 36 gefixt/abgedeckt (Wellen 1–7 + AIO LG-001..LG-004,
+PC-Gate siehe RUNBOOK §84); 1 akzeptiertes Risiko (RB-04, unten begründet).
+Gefixt: RB-03, RB-05, RB-06, RB-07, RB-08, RB-09, RB-10, RB-11, RB-12, RB-13, RB-14, RB-15, RB-16,
+RB-17, RB-18, RB-20, RB-21, RB-22, RB-23, RB-24, RB-25, RB-26, RB-27, RB-28, RB-29 (bereits durch
+LG-003 erledigt, hier nur nachgetragen), RB-30, RB-31, RB-32, RB-33, RB-34, RB-35, RB-36, RB-37, RB-38,
+RB-39; UI-A1/A3/A4 erledigt.
 
 Kein Befund darf ohne Entscheidung verschwinden: entweder gefixt (Test/Nachweis) oder explizit
 als akzeptiertes Risiko mit Begründung geschlossen.
@@ -89,6 +91,22 @@ als akzeptiertes Risiko mit Begründung geschlossen.
 - **RB-01b** (Vorlauf, `state.toml`-Zeilen-URL im Klartext): dokumentiertes akzeptiertes Risiko
   (RUNBOOK §69.0b), `.meta` ist DPAPI-versiegelt.
 - **Incognito-Persistenz**: in `PRIVACY.md:61` offengelegt, Produktentscheidung.
+- **RB-04** (Pipe-Peer-Identität über PID + Image-Pfad): akzeptiertes Restrisiko (2026-12-14).
+  Windows-Named-Pipes liefern nur die Peer-PID (`GetNamedPipeClientProcessId` /
+  `GetNamedPipeServerProcessId`), kein Peer-Prozess-Handle. Der Trust-Check öffnet die PID,
+  prüft Token-SID (gleicher Benutzer) und exakten Image-Pfad; Pipe-Name (GUID), Pipe-DACL und
+  Discovery-Datei-ACL/Owner begrenzen den Angreifer auf den gleichen Benutzer. Das verbleibende
+  Fenster (Prozessende + PID-Reuse zwischen PID-Abfrage und `OpenProcess`, während ein
+  dupliziertes Pipe-Handle die Verbindung offen hält) erfordert lokale Codeausführung als
+  dieser Benutzer und wird für das Single-User-Desktop-Bedrohungsmodell akzeptiert
+  (Kommentar in `src/io/ipc.rs` / `src/io/ipc_trust.rs`). Revisit bei Mehrmandanten-/
+  Dienst-Szenario oder wenn Windows eine handle-basierte Peer-Identität anbietet.
+- **RB-38** (fortlaufendes Coverage-Fuzzing): als festes Gate durch den deterministischen
+  Mutations-Harness `tests/parser_fuzz.rs` plus `extraction_survives_mutated_zip_and_tar_corpus`
+  abgedeckt (Filename/Content-Disposition, Remote-ZIP-EOCD/CD/Local-Header, Log-Redaction,
+  IPC-JSON/Framing, ZIP/TAR-Extraktion; xorshift, reproduzierbar, ohne neue Dependency).
+  Echte libFuzzer/cargo-fuzz-Ziele bleiben offen (nightly + zweites Manifest/Lockfile würden
+  RB-30 widersprechen); Revisit, wenn eine Fuzzing-Pipeline mit eigenem CI-Job freigegeben ist.
 
 ## Zusätzliche UI-Audit-Punkte (PC, 2026-12-14)
 
@@ -97,4 +115,4 @@ als akzeptiertes Risiko mit Begründung geschlossen.
 | UI-A1 | `is_portable_mode()` pro Render-Frame; `SettingsView::portable_mode` cached beim Bau | Welle 2 |
 | UI-A2 | `.url`-Drop liest Dateien (bis 64 KiB je Datei) auf dem UI-Thread — identisch mit RB-26 | Welle 2 |
 | UI-A3 | „Open Extension Folder“ ruft `extension_folder_path()` (current_exe + Probes) vor dem Offload | Welle 2 |
-| UI-A4 | deferred: `theme.rs` 1-s-TTL-RegReads, `find_existing_completed`-Probe, `set_proxy`-Client-Bau | offen |
+| UI-A4 | deferred: `theme.rs` 1-s-TTL-RegReads, `find_existing_completed`-Probe, `set_proxy`-Client-Bau | Welle 5 |

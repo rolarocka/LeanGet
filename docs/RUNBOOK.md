@@ -16,7 +16,7 @@ LG-001–LG-015 and a local rebuild with an Ed25519-signed feed (sections 25, 24
 
 | Item | State |
 |---|---|
-| Version | `main` is at **0.1.8** (prepared 2026-12-13, **untagged** - see §73 release decision: the signing secret is not set and the repo is private, so no tag run can publish yet); the last published release is **0.1.7**. Version sites: `Cargo.toml`, `Cargo.lock`, extension `manifest.json`, `packaging/leanget.iss`. **GitHub Release `v0.1.7`** exists since 2026-12-06: tag `v0.1.7` -> `a29451e`, built locally (section 23), marked *Latest*; its assets were replaced on 2026-12-07 with a build of the current `main` (Setup SHA-256 `20690bb6…`, portable ZIP `55529fe3…`, all digests verified against `SHA256SUMS.txt`, signed feed incl. `releases.win.json.sig`). 0.1.5 and 0.1.6 never had a release of their own and are contained in 0.1.7. `v0.1.4` (2026-12-02, `45a6bb2`, Setup `959a4117…e11baf`) and `v0.1.0`–`v0.1.3` remain as earlier releases (0.1.0–0.1.2 need the VC++ runtime, see section 10). A local rebuild from current `main` (2026-12-06, incl. zip 9.9.0 + DPAPI referrer sealing) refreshed `Downloads\LeanGet.App-0.1.7-win-Setup.exe` (SHA-256 `f26af871…` of that run, see `SHA256SUMS.txt`); the published v0.1.7 GitHub assets predate it. A further local rebuild on 2026-12-06 (external-review fixes LG-001–LG-015, Ed25519-signed feed, still no delta while the repo is private) refreshed the Downloads installer again (SHA-256 `c2dbb094…`, section 24). Go-live preparation (gated steps, audit ignores, store package) lives in `docs/GO-LIVE.md`, state in `HANDOFF-2026-12-06.md`. |
+| Version | `main` is at **0.1.8** (prepared 2026-12-13, **untagged** - see §73 release decision: the signing secret is not set and the repo is private, so no tag run can publish yet); the last published release is **0.1.7**. Version sites: `Cargo.toml`, `Cargo.lock`, extension `manifest.json`. **GitHub Release `v0.1.7`** exists since 2026-12-06: tag `v0.1.7` -> `a29451e`, built locally (section 23), marked *Latest*; its assets were replaced on 2026-12-07 with a build of the current `main` (Setup SHA-256 `20690bb6…`, portable ZIP `55529fe3…`, all digests verified against `SHA256SUMS.txt`, signed feed incl. `releases.win.json.sig`). 0.1.5 and 0.1.6 never had a release of their own and are contained in 0.1.7. `v0.1.4` (2026-12-02, `45a6bb2`, Setup `959a4117…e11baf`) and `v0.1.0`–`v0.1.3` remain as earlier releases (0.1.0–0.1.2 need the VC++ runtime, see section 10). A local rebuild from current `main` (2026-12-06, incl. zip 9.9.0 + DPAPI referrer sealing) refreshed `Downloads\LeanGet.App-0.1.7-win-Setup.exe` (SHA-256 `f26af871…` of that run, see `SHA256SUMS.txt`); the published v0.1.7 GitHub assets predate it. A further local rebuild on 2026-12-06 (external-review fixes LG-001–LG-015, Ed25519-signed feed, still no delta while the repo is private) refreshed the Downloads installer again (SHA-256 `c2dbb094…`, section 24). Go-live preparation (gated steps, audit ignores, store package) lives in `docs/GO-LIVE.md`, state in `HANDOFF-2026-12-06.md`. |
 | Repository | GitHub `rolarocka/LeanGet`, **private**. The owner decided (2026-11-28) to keep it private until the Actions quota returns and will say when to make it public. Only `main` exists; work lands there directly (section 2). |
 | GitHub Actions | **Working again (2026-12-06).** The `v0.1.7` tag run `47649964205` executed the pipeline and failed only in *Tracked-file whitespace*, because the runner appends `exit $LASTEXITCODE` to every pwsh step and `git grep` exits 1 on a clean scan; fixed in `0266bff`. The billing block from November no longer applies. A tag push now starts a real build; since 2026-12-09 the job refuses to publish when the tag already has release assets (asset immutability, AIO P2-2), and `SHA256SUMS.txt` records the source commit (section 27). |
 | Release assets | `LeanGet.App-win-Setup.exe`, `LeanGet.App-<version>-full.nupkg` (plus `-delta.nupkg` when the previous Velopack release could be downloaded), `releases.win.json`, `assets.win.json`, `RELEASES`, `LeanGet-v<version>-win64-portable.zip`, `SHA256SUMS.txt`, built by `packaging/release-local.ps1`. The standalone exe is no longer published (decided 2026-12-01). |
@@ -143,7 +143,7 @@ or running `cargo clean`, is safe; the next build compiles everything again.
 > shipped.
 
 1. Bump `version` in `Cargo.toml`, keep `Cargo.lock` in sync, set the same version in
-   `extension/manifest.json` and `packaging/leanget.iss` (a mismatch was shipped once, section 21),
+   `extension/manifest.json` (a mismatch was shipped once, section 21),
    rename the `CHANGELOG.md` `[Unreleased]` section to the new version, refresh the section 1
    status snapshot, commit and push `main`.
 2. Build and package:
@@ -362,7 +362,7 @@ attempt's error is kept in the log only (`a_successful_window_retry_is_not_repor
   item from section 13 (shutdown now detaches a wedged fsync after the flush timeout) and the
   "Remote ZIP buffers one entry" item from section 18 (entries stream through a bounded channel;
   per-entry size cap unchanged).
-- Installer with browser integration and auto-update (Velopack preferred, Inno Setup fallback):
+- Installer with browser integration and auto-update (Velopack; the Inno Setup fallback script was removed in RB-28):
   packaging is wired in `release-local.ps1` and `release.yml` (step 7, 2026-11-30), and the owner
   verified install, run and uninstall of the real package in Windows Sandbox on 2026-12-01 (see
   [INSTALLER-PLAN.md](INSTALLER-PLAN.md)). Still open: the update hook (needs a second build) and the
@@ -504,7 +504,7 @@ reconciled in this pass because the registration change invalidated older statem
 | S-01 | Remote ZIP rejects an over-long `Content-Length` before reading and hard-caps a streamed body | `core::remote_zip::tests::content_length_over_expected_is_rejected_before_buffering_the_body`, `core::remote_zip::tests::streamed_body_without_content_length_is_hard_capped` |
 | S-02 | `Zone.Identifier` values lose CR/LF/NUL, so no extra header line can be forged | `io::atomic_fs::tests::write_zone_identifier_strips_referrer_control_chars_on_ntfs` |
 | S-03 | Log redaction masks URL userinfo and strips control characters | `core::log_redact::tests::redacts_userinfo_queries_control_chars_and_plain_text` |
-| S-04 | Native-host registration is opt-in (`--register-native-host`; the Inno Setup installer uses it) | `tests::native_host_registration_is_off_by_default_and_on_with_the_flag` (`src/main.rs`) |
+| S-04 | Native-host registration is opt-in (`--register-native-host`; installs/updates register through the CLI flag) | `tests::native_host_registration_is_off_by_default_and_on_with_the_flag` (`src/main.rs`) |
 | R-01 | Colliding sanitized archive entries get distinct `name (n).ext` targets | `core::archive::tests::colliding_sanitized_entry_names_land_under_distinct_targets` |
 | R-04 | Archive extension stripping is case-insensitive | `core::archive::tests::archive_dest_root_strips_supported_extensions_case_insensitively` |
 | R-06 | Re-deduplication continues an existing ` (n)` counter instead of nesting it | `core::filename::tests::re_dedup_continues_existing_counter` |
@@ -4551,7 +4551,7 @@ no release tag without an explicit owner decision.
 | §69.1 step 2 resume-after-kill GUI cell | **PASS** (automated `scripts/resume-after-kill.ps1`, portable fixture, slow-drip Range server; 2026-12-13): hard-killed mid-transfer after the sealed meta showed real progress, meta on disk contains `dpapi1:` and no plaintext URL, in-flight row restored as Paused on relaunch (by design), Resume continues from the meta segment offsets (server log: resume GETs start at segment start +262144, not from 0) to a byte-identical completion with no `(1)` file and part/meta cleaned up; re-entering the completed URL in the main window shows the duplicate-guard banner (Already downloaded) and creates no file. |
 | Tray-icon left-click itself | **PASS** (2026-12-13, real notification-area click): with the fixture running in tray mode (no main window) and the installed instance also present, the two identical cyan download-glyph tray icons were located by a pixel scan of the taskbar strip (cyan glyph clusters); a synthetic `SendInput` click on the fixture's icon opened exactly the fixture's main window (PID-checked; installed instance untouched, log line `full view open`). The probe script is host-local (icon positions are machine-specific); the pixel-scan method is the reproducible part. |
 | Manual other-user DPAPI cell (§69.1) | **UNVERIFIED** (no second interactive user usable on this PC; the automated equivalent `meta_sealed_for_another_user_loads_as_none` is green in §72 step 1) |
-| Release decision (owner-delegated, 2026-12-13) | **No tag yet.** `gh secret list` is empty, so `LEANGET_FEED_SIGNING_KEY` is unset and the tag path in `release.yml` throws before publishing ("refusing to publish an unsigned update feed"); the repo is also still private, so a published release would be unreachable for users. Prepared instead: version bump to **0.1.8** (Cargo.toml/Cargo.lock, extension manifest, Inno Setup, CHANGELOG section) so that once the owner (1) sets the signing secret and (2) flips the repo public (the §5 audit above is clean), shipping is a single `git tag v0.1.8` + push. CI proof for the prepared state: workflow_dispatch run `49163024918` at `ac95bc7` concluded **success** (all three jobs incl. build-windows). |
+| Release decision (owner-delegated, 2026-12-13) | **No tag yet.** `gh secret list` is empty, so `LEANGET_FEED_SIGNING_KEY` is unset and the tag path in `release.yml` throws before publishing ("refusing to publish an unsigned update feed"); the repo is also still private, so a published release would be unreachable for users. Prepared instead: version bump to **0.1.8** (Cargo.toml/Cargo.lock, extension manifest, CHANGELOG section) so that once the owner (1) sets the signing secret and (2) flips the repo public (the §5 audit above is clean), shipping is a single `git tag v0.1.8` + push. CI proof for the prepared state: workflow_dispatch run `49163024918` at `ac95bc7` concluded **success** (all three jobs incl. build-windows). |
 
 ## 74. RB-01 accepted risk: cookies grant (2026-12-14)
 
@@ -4780,3 +4780,44 @@ waves 5+6 (RB-05, RB-09, RB-10, RB-16, RB-20, RB-24, RB-30, RB-36, RB-37 plus UI
 review fixes LG-001..LG-004; 24 of 36 P3 fixed in total, 12 remain (RB-04, RB-06, RB-08,
 RB-11, RB-13, RB-15, RB-25, RB-28, RB-29, RB-32, RB-35, RB-38). The `workflow_dispatch`
 dry-run was not triggered (Actions billing block unchanged; no CI in this pass).
+
+## 84. P3 wave 7 - 2026-12-14 (branch `fix/p3-wave7`, PC gate PASS)
+
+Base: `main` @ `07302c3`. One PC gate on `fix/p3-wave7` covers the wave. Ten further P3
+findings are fixed, RB-29 is recorded as already fixed by LG-003, and RB-04 plus the continuous
+fuzzing residual of RB-38 are documented as accepted risks in `docs/REVIEW-P3-BACKLOG.md`.
+No new crates were added: `Cargo.toml` only enables further `windows` crate features
+(`Win32_System_DataExchange`, `Win32_System_IO`, `Win32_System_Memory`, `Wdk_Foundation`,
+`Wdk_Storage_FileSystem`).
+
+| Finding | Change | Test |
+|---|---|---|
+| RB-06 | discovery file is created exclusively (`CreateFileW` `CREATE_NEW`) with an explicit current-user DACL (`PipeSecurity::current_user_only()`); reading it now verifies the owner SID via `GetNamedSecurityInfoW`; HRESULT-wrapped Win32 errors are classified correctly | new `io::ipc::tests::discovery_claim_file_is_owned_by_current_user_with_a_private_dacl`; existing `discovery_claim_is_atomic_and_only_removes_its_own_name` |
+| RB-08 | `write_atomic_with` replaces an existing target via `ReplaceFileW` (with transient-lock backoff and rename fallback), preserving target ACL/attributes/streams; Win32 failure codes unwrapped from their HRESULT wrapper for retry/fallback detection | new `io::atomic_fs::tests::write_atomic_preserves_target_streams_and_attributes_on_overwrite` |
+| RB-11 | Mark-of-the-Web opens the target without following reparse points (symlink/junction refused) and creates the `:Zone.Identifier` stream relative to that open handle via `NtCreateFile` + `RootDirectory`; archive extraction marks the already-open exclusive-create handle, closing the path-swap window | new `zone_identifier_write_is_anchored_to_the_open_handle`, `write_zone_identifier_refuses_a_symlink_path` |
+| RB-13 | new shared `src/io/ipc_trust.rs` (pipe-name/image normalization, response-line validation, server trust gate) included by the library and by the standalone host via `#[path]`; the host's duplicated gate was removed | existing lib + host trust/response tests compile against the shared module; full `cargo test` |
+| RB-15 | `DownloadItem.post_extract_done` is persisted together with the hash/extraction outcome before the task completes; extraction is skipped when already done, the archive is recycled only after the outcome is persisted, and restart drops finished pending post-processing entries | new `core::task::tests::extraction_success_is_persisted_before_completion_and_not_repeated_after_restart` |
+| RB-25 | new `src/io/win32_clipboard.rs` reads clipboard text off the UI thread (retry loop, UTF-16 NUL handling, bounded); `MainView` clipboard polling, paste and SHA-256 paste verification run on the background executor with `clipboard_busy` gating | full `cargo test` + PC runtime check of paste/clipboard polling |
+| RB-28 | dead `packaging/leanget.iss` deleted; Inno version gate removed from `.github/workflows/release.yml`, `packaging/release-local.ps1`, `packaging/go-live-check.ps1`; live docs references updated | `git grep leanget.iss` only historical/removal notes |
+| RB-29 | verified current workflow already satisfies LG-003: top-level + `build-windows`/`audit-dependencies` are `contents: read`, write scope only in isolated `publish-windows` | workflow inspection; no code change |
+| RB-32 | `forward_to_running_with` seam (injectable stale-check/timing) plus five tests covering delivered, rejected, still-starting retry, stale claim, young-claim deadline | new tests in `src/main.rs` |
+| RB-35 | `extension/eligibility.js` classifies loopback/RFC1918/CGNAT/link-local/IPv6-local/single-label targets; downloads to private targets from a public or missing initiator are no longer intercepted (Chrome's Private Network Access policy stays in charge), while LAN-to-LAN and context-menu downloads remain intercepted | new cases in `node extension/eligibility.test.js` |
+| RB-38 | dependency-free deterministic xorshift mutation harness over parser seeds: filename/Content-Disposition, Remote-ZIP EOCD/CD/local-header, log redaction, IPC JSON/framing, ZIP/TAR extraction; it immediately found and fixed a hang in `log_redact::redact_url_userinfo` (delimiter directly after `://`/`//`/`@` marker) | new `tests/parser_fuzz.rs` (4 tests), new `archive::tests::extraction_survives_mutated_zip_and_tar_corpus`, new `log_redact::tests::malformed_url_markers_terminate` |
+
+Accepted risks recorded in `docs/REVIEW-P3-BACKLOG.md`: RB-04 (PID-reuse window inherent to
+Windows named-pipe peer PID lookup; code comments in `src/io/ipc.rs`/`src/io/ipc_trust.rs`) and
+the continuous libFuzzer/cargo-fuzz part of RB-38 (needs nightly and a second manifest, which
+would conflict with RB-30).
+
+`fix/p3-wave7` passed the full PC gate on 2026-12-14
+(`pwsh -NoProfile -File scripts/verify.ps1`, exit code 0):
+
+> `[PASS] verify (12 gates, 229.6s): clippy, test, node-batch, node-sender, node-protocol, node-eligibility, node-timeout, node-router, node-sign-release-feed, whitespace, release, smoke`
+
+A final rerun after the documentation edits passed the same 12 gates in 30.2 s.
+
+After the wave: 35 of 36 P3 findings fixed/covered; RB-04 is an accepted risk (PID reuse inherent
+to Windows named-pipe peer lookup) and the continuous libFuzzer part of RB-38 remains deferred
+(nightly + second manifest conflict with RB-30). On `main`: waves 1-7 + AIO LG-001..LG-004.
+The `workflow_dispatch` dry-run was not triggered (Actions billing block unchanged; no CI in
+this pass).

@@ -74,11 +74,6 @@ jobs:
           if ("v$manifestVersion" -ne $expectedTag) {
             throw "Tag $expectedTag does not match extension/manifest.json version $manifestVersion"
           }
-          $issVersion = (Select-String -Path packaging\leanget.iss -Pattern '#define MyAppVersion "([^"]+)"' |
-            Select-Object -First 1).Matches[0].Groups[1].Value
-          if ("v$issVersion" -ne $expectedTag) {
-            throw "Tag $expectedTag does not match packaging/leanget.iss version $issVersion"
-          }
           if (-not (Select-String -Path CHANGELOG.md -Pattern "^## \[${version}\]")) {
             throw "CHANGELOG.md has no ## [$version] section"
           }

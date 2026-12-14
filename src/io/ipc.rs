@@ -5,8 +5,15 @@
 //! the current user only, and clients verify both the server process SID *and* that the
 //! server process image is LeanGet itself before sending any bytes. Residual risk is a
 //! same-user process that is itself LeanGet-named or runs inside the user's session with
-//! equal integrity — accepted for a single-user desktop app; cross-user access is blocked
+//! equal integrity - accepted for a single-user desktop app; cross-user access is blocked
 //! by the GUID name, the DACL and the discovery-file ACL together.
+//!
+//! RB-04 residual (accepted): Windows named pipes expose only the peer PID
+//! (GetNamedPipeClientProcessId / GetNamedPipeServerProcessId), so the peer identity check
+//! opens that PID and compares the token SID and the exact process image path. A same-user
+//! attacker winning a process-exit/PID-reuse race between the PID query and OpenProcess
+//! while a duplicated pipe handle keeps the connection alive is theoretically possible;
+//! it needs local code execution as this user and is accepted for the desktop threat model.
 
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -20,33 +27,38 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_NO_DATA, ERROR_PIPE_CONNECTED,
-    FALSE, HANDLE, HLOCAL, INVALID_HANDLE_VALUE, LocalFree,
+    ERROR_SUCCESS, FALSE, GENERIC_WRITE, HANDLE, HLOCAL, INVALID_HANDLE_VALUE, LocalFree,
 };
 use windows::Win32::Security::{
-    GetTokenInformation, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER,
-    TokenUser,
+    OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY,
 };
 use windows::Win32::Security::Authorization::{
-    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+    GetNamedSecurityInfoW, SDDL_REVISION_1, SE_FILE_OBJECT,
 };
 use windows::Win32::Storage::FileSystem::{
-    FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX, ReadFile, WriteFile,
+    CREATE_NEW, CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_FIRST_PIPE_INSTANCE,
+    FILE_SHARE_READ, PIPE_ACCESS_DUPLEX, ReadFile, WriteFile,
 };
 use windows::Win32::System::Com::CoCreateGuid;
 use windows::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
     PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT, PeekNamedPipe, WaitNamedPipeW,
 };
-use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+use windows::Win32::System::Threading::OpenProcessToken;
 use windows::core::{HSTRING, PWSTR};
 
 use crate::core::log_redact::redact_log_text;
 use crate::core::model::AddDownloadRequest;
 
-/// Prefix for this user's IPC pipe. The random suffix prevents another local user from
-/// pre-creating (squatting) the name before LeanGet starts.
-pub const PIPE_NAME_PREFIX: &str = r"\\.\pipe\LeanGet.IPC.";
-const MAX_PIPE_REQUEST_BYTES: usize = 256 * 1024;
+pub use crate::io::ipc_trust::PIPE_NAME_PREFIX;
+pub use crate::io::ipc_trust::valid_pipe_name;
+use crate::io::ipc_trust::{
+    OwnedProcessHandle, OwnedTokenHandle, ResponseLineError, ServerTrustError,
+    current_user_sid_string, pipe_image_matches_expected, pipe_server_image_is_leanget,
+    process_image_path, token_user_sid_string,
+};
+const MAX_PIPE_REQUEST_BYTES: usize = crate::io::ipc_trust::MAX_PIPE_RESPONSE_BYTES;
 
 /// Upper bound on simultaneously connected clients (one pipe instance + one worker thread each).
 const MAX_PIPE_INSTANCES: u32 = 16;
@@ -221,10 +233,12 @@ fn claim_pipe_name_with<F>(path: &Path, write_claim: F) -> std::io::Result<bool>
 where
     F: FnOnce(&mut std::fs::File) -> std::io::Result<()>,
 {
-    if let Some(parent) = path.parent() {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
         fs::create_dir_all(parent)?;
     }
-    match OpenOptions::new().write(true).create_new(true).open(path) {
+    match create_private_claim_file(path) {
         Ok(mut file) => {
             if let Err(err) = write_claim(&mut file) {
                 // The file was created by this call, so remove the partial/empty claim. Otherwise
@@ -240,10 +254,104 @@ where
     }
 }
 
+/// RB-06: creates the discovery file exclusively with an explicit protected DACL
+/// (current user, SYSTEM, Administrators) instead of inheriting whatever ACL the
+/// parent directory happens to carry, matching the IPC pipe's own security.
+fn create_private_claim_file(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::windows::io::FromRawHandle;
+
+    let security = PipeSecurity::current_user_only().map_err(std::io::Error::from)?;
+    let attrs = security.attributes();
+    let wide = HSTRING::from(path.as_os_str());
+    // SAFETY: `wide` is a NUL-terminated UTF-16 path; `attrs` points to the security
+    // descriptor owned by `security` for the duration of the call, and CreateFileW copies
+    // the DACL into the created file. The returned handle transfers to `File` exclusively.
+    let handle = unsafe {
+        CreateFileW(
+            &wide,
+            GENERIC_WRITE.0,
+            FILE_SHARE_READ,
+            Some(&attrs),
+            CREATE_NEW,
+            FILE_ATTRIBUTE_NORMAL,
+            None,
+        )
+    }
+    .map_err(|err| {
+        // ERROR_FILE_EXISTS (80) / ERROR_ALREADY_EXISTS (183): another claim won the race.
+        // windows::core::Error carries an HRESULT, so compare the Win32 code on it.
+        if err.code() == windows::Win32::Foundation::ERROR_FILE_EXISTS.to_hresult()
+            || err.code() == windows::Win32::Foundation::ERROR_ALREADY_EXISTS.to_hresult()
+        {
+            std::io::Error::new(std::io::ErrorKind::AlreadyExists, err.to_string())
+        } else {
+            std::io::Error::from(err)
+        }
+    })?;
+    // SAFETY: `handle` is a valid owned file handle returned by CreateFileW.
+    Ok(unsafe { std::fs::File::from_raw_handle(handle.0 as _) })
+}
+
+/// RB-06: true only when the file's owner SID is the current process user.
+fn file_is_owned_by_current_user(path: &Path) -> bool {
+    let wide = HSTRING::from(path.as_os_str());
+    let mut owner = windows::Win32::Security::PSID::default();
+    let mut descriptor = PSECURITY_DESCRIPTOR::default();
+    // SAFETY: `wide` is a valid UTF-16 path; the returned owner SID and security descriptor
+    // are backed by one LocalAlloc allocation freed below.
+    let code = unsafe {
+        GetNamedSecurityInfoW(
+            &wide,
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            Some(&mut owner),
+            None,
+            None,
+            None,
+            &mut descriptor,
+        )
+    };
+    if code != ERROR_SUCCESS {
+        if !descriptor.is_invalid() {
+            // SAFETY: descriptor was allocated by GetNamedSecurityInfoW.
+            unsafe {
+                let _ = LocalFree(Some(HLOCAL(descriptor.0)));
+            }
+        }
+        return false;
+    }
+    let mut sid_string = PWSTR::null();
+    // SAFETY: `owner` points into the descriptor allocation, which is alive until freed below.
+    let converted = unsafe { ConvertSidToStringSidW(owner, &mut sid_string) }.is_ok();
+    let owner_string = if converted {
+        // SAFETY: ConvertSidToStringSidW initialized `sid_string`; copy before freeing.
+        let text = unsafe { sid_string.to_string() };
+        // SAFETY: sid_string was allocated by ConvertSidToStringSidW.
+        unsafe {
+            let _ = LocalFree(Some(HLOCAL(sid_string.0.cast())));
+        }
+        text.ok()
+    } else {
+        None
+    };
+    // SAFETY: descriptor was allocated by GetNamedSecurityInfoW; free it after all reads.
+    unsafe {
+        let _ = LocalFree(Some(HLOCAL(descriptor.0)));
+    }
+    owner_string.is_some_and(|owner| {
+        current_user_sid_string().is_ok_and(|current| owner.eq_ignore_ascii_case(&current))
+    })
+}
+
 /// Length-capped discovery-file read: the file holds one short pipe name, so
 /// anything larger is tampered/corrupt and must not be loaded whole.
 fn read_discovery_capped(path: &Path) -> Option<String> {
     let bytes = crate::io::atomic_fs::read_capped(path, 4096)?;
+    // RB-06: a tampered/replaced discovery file owned by another account must never
+    // redirect the client to a foreign pipe, even if it happens to be readable.
+    if !file_is_owned_by_current_user(path) {
+        return None;
+    }
     String::from_utf8(bytes).ok()
 }
 
@@ -252,36 +360,6 @@ pub fn published_pipe_name() -> Option<String> {
     let raw = read_discovery_capped(&pipe_name_file()?)?;
     let name = raw.trim();
     valid_pipe_name(name).then(|| name.to_string())
-}
-
-/// Accepts only names in our own namespace with a 32-hex-digit GUID suffix — the only shape
-/// [`generate_pipe_name`] publishes since LG-021 — so a tampered discovery file cannot
-/// redirect the client to an arbitrary (or predictably squatted) pipe.
-pub fn valid_pipe_name(name: &str) -> bool {
-    name.strip_prefix(PIPE_NAME_PREFIX).is_some_and(|suffix| {
-        suffix.len() == 32 && suffix.bytes().all(|b| b.is_ascii_hexdigit())
-    })
-}
-
-/// Normalized form for process-image comparison (LG-010): no extended-length
-/// prefix, forward slashes folded to backslashes, case folded.
-fn normalize_image_path(path: &str) -> String {
-    let trimmed = path.trim();
-    // Extended-length prefixes: `\\?\UNC\server\share` denotes the plain
-    // UNC path `\\server\share`; a plain `\\?\` prefix is simply dropped.
-    let without_prefix = if trimmed.get(..8).is_some_and(|p| p.eq_ignore_ascii_case(r"\\?\UNC\")) {
-        format!(r"\\{}", &trimmed[8..])
-    } else {
-        trimmed.strip_prefix(r"\\?\").unwrap_or(trimmed).to_string()
-    };
-    without_prefix.replace('/', "\\").to_ascii_lowercase()
-}
-
-/// Production check (LG-010): the serving process image must be exactly the expected
-/// executable. A same-name binary in another directory, or a `leanget-*.exe`
-/// lookalike beside it, does not match.
-fn pipe_image_matches_expected(image_path: &str, expected: &Path) -> bool {
-    normalize_image_path(image_path) == normalize_image_path(&expected.to_string_lossy())
 }
 
 /// The native host is the sibling binary beside the app exe. Delegates to the
@@ -297,28 +375,6 @@ fn pipe_client_is_sibling_host(image_path: &str, expected_app_exe: &Path) -> boo
     }
     let expected_host = expected_app_exe.with_file_name("leanget-host.exe");
     pipe_image_matches_expected(image_path, &expected_host)
-}
-
-/// Full gate used by `verify_pipe_server`. Outside tests the exact-path check above
-/// is the only way in; the `leanget-<hash>.exe` basename shape is the cargo test
-/// harness binary, whose name must pass under `cfg(test)` so IPC tests can
-/// exercise the real client/server pair.
-#[allow(unreachable_code, clippy::needless_bool)] // cfg(test) block below changes the result; newer clippy misses it
-fn pipe_server_image_is_leanget(image_path: &str, expected: &Path) -> bool {
-    if pipe_image_matches_expected(image_path, expected) {
-        return true;
-    }
-    #[cfg(test)]
-    {
-        let base = image_path.rsplit(['\\', '/']).next().unwrap_or(image_path);
-        let lower = base.to_ascii_lowercase();
-        lower == "leanget.exe"
-            || (lower.starts_with("leanget-") && lower.ends_with(".exe") && lower.len() > "leanget-.exe".len())
-    }
-    #[cfg(not(test))]
-    {
-        false
-    }
 }
 
 /// Removes the discovery file if it still points at `pipe_name` (best effort).
@@ -408,23 +464,6 @@ fn discard_stale_discovery_file_at(path: &Path, min_age: Duration) -> bool {
     stale && fs::remove_file(path).is_ok()
 }
 
-struct OwnedTokenHandle(HANDLE);
-
-// SAFETY: A Windows token `HANDLE` is a kernel object handle that can be transferred between
-// threads when ownership is moved exclusively; this wrapper only closes it once on drop.
-unsafe impl Send for OwnedTokenHandle {}
-
-impl Drop for OwnedTokenHandle {
-    fn drop(&mut self) {
-        if !self.0.is_invalid() {
-            // SAFETY: `self.0` was opened by `OpenProcessToken` and is owned by this wrapper.
-            unsafe {
-                let _ = CloseHandle(self.0);
-            }
-        }
-    }
-}
-
 /// Security descriptor that lets only the current user (plus SYSTEM and Administrators) open
 /// the pipe. The process default DACL can be broader (for example for elevated accounts), so
 /// an explicit DACL keeps other local users off the IPC endpoint regardless of token policy.
@@ -477,89 +516,15 @@ impl Drop for PipeSecurity {
     }
 }
 
-/// Returns the current process user's SID in string form (`S-1-5-...`) for the pipe DACL.
-fn current_user_sid_string() -> Result<String, windows::core::Error> {
-    // SAFETY: the token handle is owned by `OwnedTokenHandle`.
-    unsafe {
-        let mut raw_token = HANDLE::default();
-        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw_token)?;
-        let token = OwnedTokenHandle(raw_token);
-        token_user_sid_string(token.0)
-    }
-}
-
-/// Returns a token's user SID as a string. The SID buffer and its OS allocation are owned by
-/// this function; only the copied string escapes.
-fn token_user_sid_string(token: HANDLE) -> Result<String, windows::core::Error> {
-    // SAFETY: the token-user buffer is sized from the API's own length query; the returned SID
-    // string is freed with `LocalFree` after copying it.
-    unsafe {
-        let mut needed = 0u32;
-        let _ = GetTokenInformation(token, TokenUser, None, 0, &mut needed);
-        if needed == 0 {
-            return Err(windows::core::Error::from_win32());
-        }
-        let mut buffer = vec![0u8; needed as usize];
-        GetTokenInformation(
-            token,
-            TokenUser,
-            Some(buffer.as_mut_ptr().cast()),
-            needed,
-            &mut needed,
-        )?;
-        if (needed as usize) < std::mem::size_of::<TOKEN_USER>() {
-            // The call succeeded, so there is no fresh last-error to report;
-            // name the actual problem instead of a possibly-stale code.
-            windows::Win32::Foundation::SetLastError(
-                windows::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER,
-            );
-            return Err(windows::core::Error::from_win32());
-        }
-
-        let user = buffer.as_ptr().cast::<TOKEN_USER>().read_unaligned();
-        let mut sid_string = PWSTR::null();
-        ConvertSidToStringSidW(user.User.Sid, &mut sid_string)?;
-        let result = sid_string.to_string();
-        let _ = LocalFree(Some(HLOCAL(sid_string.0.cast())));
-        result.map_err(|_| windows::core::Error::from_win32())
-    }
-}
-
-/// Rejects a pipe served by another user's process. The DACL already prevents other users from
-/// creating the pipe, but this catches a squatted/redirected discovery target before any cookie
-/// or command bytes are written.
+/// Rejects a pipe served by another user's process or by an image other than LeanGet.
+/// Delegates to the shared trust gate (RB-13) used by both the app and the native host.
 fn verify_pipe_server(pipe: &std::fs::File) -> Result<(), IpcError> {
-    use std::os::windows::io::AsRawHandle;
-
-    use windows::Win32::System::Pipes::GetNamedPipeServerProcessId;
-    use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
-
-    // SAFETY: `pipe` owns a connected pipe handle; every opened HANDLE is closed by a guard.
-    unsafe {
-        let mut server_pid = 0u32;
-        GetNamedPipeServerProcessId(HANDLE(pipe.as_raw_handle() as *mut _), &mut server_pid)?;
-        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, server_pid)?;
-        let process = OwnedProcessHandle(process);
-
-        let mut raw_token = HANDLE::default();
-        OpenProcessToken(process.0, TOKEN_QUERY, &mut raw_token)?;
-        let token = OwnedTokenHandle(raw_token);
-
-        let server_sid = token_user_sid_string(token.0)?;
-        let own_sid = current_user_sid_string()?;
-        if server_sid != own_sid {
-            return Err(IpcError::ForeignServer);
-        }
-        // LG-021: same user is not enough — a same-user squatter that pre-created the pipe
-        // must not receive forwarded downloads (cookies included). The serving process image
-        // has to be LeanGet itself.
-        let image = process_image_path(process.0)?;
-        let expected = std::env::current_exe().map_err(|_| IpcError::WrongServerImage)?;
-        if pipe_server_image_is_leanget(&image, &expected) {
-            Ok(())
-        } else {
-            Err(IpcError::WrongServerImage)
-        }
+    let expected = std::env::current_exe().map_err(|_| IpcError::WrongServerImage)?;
+    match crate::io::ipc_trust::verify_named_pipe_server(pipe, &expected) {
+        Ok(()) => Ok(()),
+        Err(ServerTrustError::ForeignUser) => Err(IpcError::ForeignServer),
+        Err(ServerTrustError::WrongImage(_)) => Err(IpcError::WrongServerImage),
+        Err(ServerTrustError::Win32(err)) => Err(IpcError::Win32(err)),
     }
 }
 
@@ -605,65 +570,6 @@ fn verify_pipe_client(pipe: &OwnedPipeHandle) -> Result<(), IpcError> {
             Ok(())
         } else {
             Err(IpcError::WrongClientImage)
-        }
-    }
-}
-
-/// The full executable image path of `process`, via
-/// `QueryFullProcessImageNameW` on a limited-information handle.
-fn process_image_path(process: HANDLE) -> Result<String, IpcError> {
-    use windows::Win32::System::Threading::{PROCESS_NAME_FORMAT, QueryFullProcessImageNameW};
-
-    let mut buffer = vec![0u16; 1024];
-    loop {
-        let mut len = buffer.len() as u32;
-        // SAFETY: the buffer outlives the call; `len` is in/out (capacity, then written length).
-        match unsafe {
-            QueryFullProcessImageNameW(
-                process,
-                PROCESS_NAME_FORMAT(0),
-                PWSTR(buffer.as_mut_ptr()),
-                &mut len,
-            )
-        } {
-            // `len` is API-reported; guard the slice so a contract-violating
-            // over-report errors instead of panicking.
-            Ok(()) => {
-                return buffer
-                    .get(..len as usize)
-                    .map(String::from_utf16_lossy)
-                    .ok_or_else(|| {
-                        windows::core::Error::from_win32().into()
-                    });
-            }
-            Err(err) => {
-                // Too-long image path: the API reports the required size in
-                // `len`; grow (bounded) and retry instead of failing identity.
-                // Only grow on the documented insufficient-buffer error, not on
-                // unrelated failures (dead process, access denied).
-                if (len as usize) >= buffer.len()
-                    && err.code()
-                        == windows::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER.to_hresult()
-                    && buffer.len() < 32768
-                {
-                    buffer.resize(((len as usize) + 1).min(32768), 0);
-                } else {
-                    return Err(err.into());
-                }
-            }
-        }
-    }
-}
-
-struct OwnedProcessHandle(HANDLE);
-
-impl Drop for OwnedProcessHandle {
-    fn drop(&mut self) {
-        if !self.0.is_invalid() {
-            // SAFETY: `self.0` was opened by `OpenProcess` and is owned by this wrapper.
-            unsafe {
-                let _ = CloseHandle(self.0);
-            }
         }
     }
 }
@@ -1171,25 +1077,16 @@ fn append_request_chunk(acc: &mut Vec<u8>, slice: &[u8]) -> std::io::Result<bool
 }
 
 fn validate_response_line(line: &str) -> Result<&str, IpcError> {
-    // The framing newline is not part of the payload: a response of exactly
-    // `MAX_PIPE_REQUEST_BYTES` bytes plus `\n` is valid, one payload byte more is not.
-    let Some(payload) = line.strip_suffix('\n') else {
-        return Err(IpcError::Io(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "IPC response exceeds maximum size",
-        )));
-    };
-    if payload.len() > MAX_PIPE_REQUEST_BYTES {
-        return Err(IpcError::Io(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "IPC response exceeds maximum size",
-        )));
+    match crate::io::ipc_trust::validate_pipe_response_line(line) {
+        Ok(trimmed) => Ok(trimmed),
+        Err(ResponseLineError::Empty) => Err(IpcError::EmptyResponse),
+        Err(ResponseLineError::MissingNewline | ResponseLineError::TooLarge) => {
+            Err(IpcError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "IPC response exceeds maximum size",
+            )))
+        }
     }
-    let trimmed = payload.trim();
-    if trimmed.is_empty() {
-        return Err(IpcError::EmptyResponse);
-    }
-    Ok(trimmed)
 }
 
 fn read_pipe_line(
@@ -1364,11 +1261,12 @@ mod tests {
 
     use windows::Win32::Foundation::ERROR_SUCCESS;
     use windows::Win32::Security::Authorization::{
-        ConvertStringSidToSidW, GetSecurityInfo, SE_KERNEL_OBJECT,
+        ConvertStringSidToSidW, GetNamedSecurityInfoW, GetSecurityInfo, SE_FILE_OBJECT,
+        SE_KERNEL_OBJECT,
     };
     use windows::Win32::Security::{
         ACCESS_ALLOWED_ACE, ACL, ACL_SIZE_INFORMATION, AclSizeInformation, DACL_SECURITY_INFORMATION,
-        EqualSid, GetAclInformation, GetAce, PSID,
+        EqualSid, GetAclInformation, GetAce, OWNER_SECURITY_INFORMATION, PSID,
     };
     use windows::Win32::Storage::FileSystem::{
         CreateFileW, FILE_ALL_ACCESS, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE,
@@ -1720,6 +1618,58 @@ mod tests {
         unpublish_pipe_name_at(&path, first);
         assert!(!path.exists());
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // RB-06: the discovery file gets an explicit current-user-only DACL/owner instead of
+    // inheriting the parent directory's ACL.
+    #[test]
+    fn discovery_claim_file_is_owned_by_current_user_with_a_private_dacl() {
+        let dir = std::env::temp_dir().join(format!(
+            "leanget_ipc_claim_acl_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("LeanGet").join("ipc-pipe");
+        let name = r"\\.\pipe\LeanGet.IPC.0123456789abcdef0123456789abcdef";
+        assert!(claim_pipe_name_at(&path, name).expect("claim"));
+        assert!(file_is_owned_by_current_user(&path));
+
+        let wide = HSTRING::from(path.as_os_str());
+        let mut owner = PSID::default();
+        let mut dacl: *mut ACL = std::ptr::null_mut();
+        let mut descriptor = PSECURITY_DESCRIPTOR::default();
+        // SAFETY: `wide` is a valid NUL-terminated path; the returned SID/DACL/descriptor
+        // are owned by the single allocation freed below.
+        let code = unsafe {
+            GetNamedSecurityInfoW(
+                &wide,
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                Some(&mut owner),
+                None,
+                Some(&mut dacl),
+                None,
+                &mut descriptor,
+            )
+        };
+        assert_eq!(code, ERROR_SUCCESS, "GetNamedSecurityInfoW failed");
+        assert!(!dacl.is_null(), "the discovery file has no DACL");
+
+        let current = sid_from_string(&current_user_sid_string().expect("current SID"));
+        // SAFETY: both SIDs are valid allocations owned by this test for the comparison.
+        assert!(
+            unsafe { EqualSid(owner, current) }.is_ok(),
+            "the discovery file must be owned by the current user"
+        );
+        assert_pipe_dacl_aces(dacl);
+
+        // SAFETY: allocations/handles are owned by this test.
+        unsafe {
+            let _ = LocalFree(Some(HLOCAL(descriptor.0)));
+            let _ = LocalFree(Some(HLOCAL(current.0)));
+        }
+        assert!(!file_is_owned_by_current_user(&dir.join("missing")));
         let _ = fs::remove_dir_all(&dir);
     }
 

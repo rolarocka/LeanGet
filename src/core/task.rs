@@ -744,7 +744,10 @@ impl DownloadEngine {
             return !gate_cancelled();
         }
 
-        if let Some(expected) = item.expected_sha256.clone() {
+        if let Some(expected) = item.expected_sha256.clone()
+            && item.sha256_verified.is_none()
+            && item.sha256_error.is_none()
+        {
             item.post_phase = Some(PostPhase::Hashing);
             if item.post_started_unix.is_none() {
                 item.post_started_unix = Some(unix_now());
@@ -773,9 +776,16 @@ impl DownloadEngine {
                 // fail silently (P3-6).
                 crate::io::diag::note(&message);
             }
+            // RB-15: persist the finished hash step before moving on, so a crash before the
+            // final `Completed` persist does not redo it on the next start.
+            self.sync_item_metadata(item);
+            self.persist_state_off_runtime().await;
         }
 
-        if should_extract && is_supported_archive(&item.target_path) {
+        if should_extract
+            && !item.post_extract_done
+            && is_supported_archive(&item.target_path)
+        {
             if is_cancelled() {
                 return !gate_cancelled();
             }
@@ -808,41 +818,19 @@ impl DownloadEngine {
             if gate_cancelled() {
                 return false;
             }
-            match outcome {
-                // Recycle only a complete extraction: with skipped entries
-                // the archive is the only copy of the missing content.
+            // Recycle only a complete extraction: with skipped entries
+            // the archive is the only copy of the missing content. The recycle
+            // runs after the extraction outcome is persisted (RB-15).
+            let recycle_after_extract = matches!(
+                &outcome,
                 Ok(Ok(outcome))
                     if outcome.extracted
                         && outcome.skipped_entries == 0
                         && recycle_archive
                         && !was_cancelled
-                        && !is_cancelled() =>
-                {
-                    // SHFileOperationW is synchronous shell work; keep it off the
-                    // 2-worker runtime like the hash/extract steps above.
-                    let recycle_path = archive_path.clone();
-                    match tokio::task::spawn_blocking(move || {
-                        win32_shell::recycle_file(&recycle_path)
-                    })
-                    .await
-                    {
-                        Ok(Ok(())) => {}
-                        Ok(Err(err)) => {
-                            crate::io::diag::note(&format!(
-                                "recycle after extract failed for {}: {}",
-                                archive_path.display(),
-                                redact_log_text(&err.to_string())
-                            ));
-                        }
-                        Err(err) => {
-                            crate::io::diag::note(&format!(
-                                "recycle task failed for {}: {}",
-                                archive_path.display(),
-                                redact_log_text(&err.to_string())
-                            ));
-                        }
-                    }
-                }
+                        && !is_cancelled()
+            );
+            match outcome {
                 Ok(Ok(outcome)) if outcome.extracted && outcome.skipped_entries > 0 => {
                     let message = skipped_entries_message(outcome.skipped_entries);
                     item.extract_error = Some(message.clone());
@@ -874,6 +862,52 @@ impl DownloadEngine {
                         "auto-extract task failed for {}: {message}",
                         archive_path.display()
                     ));
+                }
+            }
+            // RB-15: the extraction step has a recorded outcome (success, skipped entries or
+            // error). Persist it before returning so a crash before `Completed` is persisted
+            // does not re-run extraction into a duplicate `<name> (1)` folder on restart.
+            item.post_extract_done = true;
+            self.sync_item_metadata(item);
+            self.persist_state_off_runtime().await;
+            #[cfg(test)]
+            {
+                // Test hook: hold between the extraction persist and the recycle/finish so a
+                // test can prove the intermediate state is on disk (RB-15).
+                let gate = self
+                    .post_extract_gate
+                    .lock()
+                    .ok()
+                    .and_then(|gate| gate.clone());
+                if let Some(gate) = gate {
+                    gate.reached.notify_one();
+                    gate.release.notified().await;
+                }
+            }
+            if recycle_after_extract {
+                // SHFileOperationW is synchronous shell work; keep it off the
+                // 2-worker runtime like the hash/extract steps above.
+                let recycle_path = archive_path.clone();
+                match tokio::task::spawn_blocking(move || {
+                    win32_shell::recycle_file(&recycle_path)
+                })
+                .await
+                {
+                    Ok(Ok(())) => {}
+                    Ok(Err(err)) => {
+                        crate::io::diag::note(&format!(
+                            "recycle after extract failed for {}: {}",
+                            archive_path.display(),
+                            redact_log_text(&err.to_string())
+                        ));
+                    }
+                    Err(err) => {
+                        crate::io::diag::note(&format!(
+                            "recycle task failed for {}: {}",
+                            archive_path.display(),
+                            redact_log_text(&err.to_string())
+                        ));
+                    }
                 }
             }
         }
@@ -937,6 +971,7 @@ impl DownloadEngine {
             entry.sha256_verified = item.sha256_verified;
             entry.sha256_error = item.sha256_error.clone();
             entry.extract_error = item.extract_error.clone();
+            entry.post_extract_done = item.post_extract_done;
             if matches!(entry.status, DownloadStatus::Finalizing) {
                 entry.speed_bps = 0;
                 entry.eta_secs = Some(0);
@@ -1279,6 +1314,7 @@ mod tests {
             sha256_verified: None,
             sha256_error: None,
             extract_error: None,
+            post_extract_done: false,
         }
     }
 
@@ -2288,6 +2324,64 @@ mod tests {
         assert_eq!(snap.items[0].status, DownloadStatus::Completed);
         assert!(!dir.join("bundle").exists(), "nothing may be extracted any more");
         drop(held);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // RB-15: extraction success (and the hash result) is persisted before the task completes;
+    // a crash in that window must not re-extract the archive into a duplicate `bundle (1)`
+    // folder on the next start.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn extraction_success_is_persisted_before_completion_and_not_repeated_after_restart() {
+        let dir = fresh_dir("post_extract_persist");
+        let source = dir.join("source.bin");
+        write_test_zip(&source, &[("inner.txt", b"inner payload")], &[]);
+        let body = fs::read(&source).expect("zip bytes");
+        let digest = crate::core::hash::compute_sha256_hex(&source).expect("digest");
+        let (url, _log, _server) = spawn_script_server(ranged_handler(body.clone(), "")).await;
+        let engine = engine_for(&dir, |cfg| cfg.auto_extract_zip = true);
+        let gate = Arc::new(PostProcessingGate::default());
+        *engine.post_extract_gate.lock().expect("gate") = Some(Arc::clone(&gate));
+        engine
+            .add_download(AddDownloadRequest {
+                url,
+                filename: Some("bundle.zip".to_string()),
+                expected_sha256: Some(digest),
+                ..Default::default()
+            })
+            .expect("add");
+        tokio::time::timeout(Duration::from_secs(10), gate.reached.notified())
+            .await
+            .expect("extraction outcome persisted");
+
+        let persisted = PersistedState::load_from(&dir.join("state.toml"));
+        assert_eq!(persisted.post_processing.len(), 1);
+        assert!(
+            persisted.items[0].post_extract_done,
+            "post_extract_done must be persisted before completion"
+        );
+        assert_eq!(persisted.items[0].sha256_verified, Some(true));
+        assert!(dir.join("bundle").join("inner.txt").is_file());
+
+        // Simulate a crash right here: the next start sees the completed work in the persisted
+        // snapshot and must drop the pending entry without extracting a second folder.
+        let restarted = restart(&dir, persisted);
+        assert_eq!(restarted.resume_interrupted_post_processing(), 0);
+        restarted.flush_state().expect("flush restarted state");
+        let saved = PersistedState::load_from(&dir.join("state-restarted.toml"));
+        assert!(
+            saved.post_processing.is_empty(),
+            "finished post-processing must not stay pending"
+        );
+        assert_eq!(saved.items[0].status, DownloadStatus::Completed);
+        assert!(
+            !dir.join("bundle (1)").exists(),
+            "restart must not create a duplicate extraction folder"
+        );
+
+        gate.release.notify_one();
+        tokio::task::yield_now().await;
+        drop(restarted);
+        drop(engine);
         let _ = fs::remove_dir_all(&dir);
     }
 

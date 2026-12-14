@@ -183,6 +183,12 @@ pub struct DownloadItem {
     /// complete extraction; `None` after a complete extraction.
     #[serde(default)]
     pub extract_error: Option<String>,
+    /// True once the archive auto-extraction step has finished (success, skipped entries, or
+    /// failure) and that outcome is on disk (RB-15). A crash after extraction but before the
+    /// final `Completed` persist must not re-run extraction into a duplicate `<name> (1)`
+    /// folder on the next start.
+    #[serde(default)]
+    pub post_extract_done: bool,
 }
 
 impl DownloadItem {
@@ -304,6 +310,7 @@ mod tests {
             sha256_verified: None,
             sha256_error: None,
             extract_error: None,
+            post_extract_done: false,
         }
     }
 

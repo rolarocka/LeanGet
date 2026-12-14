@@ -155,7 +155,7 @@ Copy-Item target\release\leanget.exe $smoke -Force; Set-Content "$smoke\portable
 
 No GitHub Actions? `pwsh -File packaging\release-local.ps1` builds a clean local release (see [docs/RUNBOOK.md](docs/RUNBOOK.md), which also documents the release process and project status).
 
-Packaging lives in [packaging/release-local.ps1](packaging/release-local.ps1) and [.github/workflows/release.yml](.github/workflows/release.yml) (Velopack installer and update feed with delta packages, portable ZIP and checksums), with an Inno Setup fallback in [packaging/leanget.iss](packaging/leanget.iss).
+Packaging lives in [packaging/release-local.ps1](packaging/release-local.ps1) and [.github/workflows/release.yml](.github/workflows/release.yml) (Velopack installer and update feed with delta packages, portable ZIP and checksums).
 
 ## Where your data lives
 

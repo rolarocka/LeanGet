@@ -3,15 +3,20 @@
 
 use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+// RB-13: shared with the app library (src/io/ipc.rs) so the pipe-name and
+// process-image trust checks cannot drift between the two executables.
+#[path = "../io/ipc_trust.rs"]
+mod ipc_trust;
+
+use ipc_trust::{ResponseLineError, valid_pipe_name};
+
 const MAX_MESSAGE_BYTES: usize = 256 * 1024;
-const MAX_RESPONSE_BYTES: u64 = 256 * 1024;
-/// Prefix of this user's IPC pipe; the live name is read from the discovery file.
-const PIPE_NAME_PREFIX: &str = r"\\.\pipe\LeanGet.IPC.";
+const MAX_RESPONSE_BYTES: u64 = ipc_trust::MAX_PIPE_RESPONSE_BYTES as u64;
 /// First probe of an already-published pipe (warm start).
 const INITIAL_PROBE_TIMEOUT_SECS: u64 = 3;
 /// Discovery loop after launching LeanGet.
@@ -140,56 +145,6 @@ fn published_pipe_name() -> Option<String> {
     valid_pipe_name(name).then(|| name.to_string())
 }
 
-fn valid_pipe_name(name: &str) -> bool {
-    // Mirror of `leanget::io::ipc::valid_pipe_name`: only the 32-hex-digit GUID shape the
-    // app publishes (LG-021) is accepted.
-    name.strip_prefix(PIPE_NAME_PREFIX).is_some_and(|suffix| {
-        suffix.len() == 32 && suffix.bytes().all(|b| b.is_ascii_hexdigit())
-    })
-}
-
-/// Normalized form for process-image comparison (LG-010): no extended-length
-/// prefix, forward slashes folded to backslashes, case folded.
-fn normalize_image_path(path: &str) -> String {
-    let trimmed = path.trim();
-    // Extended-length prefixes: `\\?\UNC\server\share` denotes the plain
-    // UNC path `\\server\share`; a plain `\\?\` prefix is simply dropped.
-    let without_prefix = if trimmed.get(..8).is_some_and(|p| p.eq_ignore_ascii_case(r"\\?\UNC\")) {
-        format!(r"\\{}", &trimmed[8..])
-    } else {
-        trimmed.strip_prefix(r"\\?\").unwrap_or(trimmed).to_string()
-    };
-    without_prefix.replace('/', "\\").to_ascii_lowercase()
-}
-
-/// Production check (LG-010): the serving process image must be exactly the
-/// expected executable (the `leanget.exe` beside this host). A same-name binary
-/// in another directory, or a `leanget-*.exe` lookalike beside it, is rejected.
-fn pipe_image_matches_expected(image_path: &str, expected: &Path) -> bool {
-    normalize_image_path(image_path) == normalize_image_path(&expected.to_string_lossy())
-}
-
-/// Full gate used by `verify_pipe_server` (LG-021/LG-010). Outside tests the
-/// exact-path check above is the only way in; the `leanget-<hash>.exe` basename
-/// shape is accepted only under `cfg(test)` (the cargo test harness binary).
-#[allow(unreachable_code, clippy::needless_bool)] // cfg(test) block below changes the result; newer clippy misses it
-fn pipe_server_image_is_leanget(image_path: &str, expected: &Path) -> bool {
-    if pipe_image_matches_expected(image_path, expected) {
-        return true;
-    }
-    #[cfg(test)]
-    {
-        let base = image_path.rsplit(['\\', '/']).next().unwrap_or(image_path);
-        let lower = base.to_ascii_lowercase();
-        lower == "leanget.exe"
-            || (lower.starts_with("leanget-") && lower.ends_with(".exe") && lower.len() > "leanget-.exe".len())
-    }
-    #[cfg(not(test))]
-    {
-        false
-    }
-}
-
 /// Connects to the published pipe, launching LeanGet if no instance is running yet. Only a
 /// `NotRunning` outcome triggers the launch/retry path; a `Fatal` outcome (bad server identity or
 /// a failed exchange after connecting) is reported straight back to the browser.
@@ -231,146 +186,12 @@ fn forward_with_discovery(payload: &[u8]) -> Result<String, ForwardError> {
     }
 }
 
-/// Rejects a pipe served by another user's process before any payload bytes are written.
+/// Rejects a pipe served by another user's process or an image other than the sibling
+/// LeanGet executable, using the shared trust gate (RB-13).
 fn verify_pipe_server(pipe: &std::fs::File) -> Result<(), String> {
-    use std::os::windows::io::AsRawHandle;
-
-    use windows::Win32::Foundation::{CloseHandle, HANDLE};
-    use windows::Win32::Security::{
-        EqualSid, GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser,
-    };
-    use windows::Win32::System::Pipes::GetNamedPipeServerProcessId;
-    use windows::Win32::System::Threading::{
-        GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
-    };
-
-    struct Owned(HANDLE);
-    impl Drop for Owned {
-        fn drop(&mut self) {
-            if !self.0.is_invalid() {
-                // SAFETY: the handle was opened by this function and is owned by the guard.
-                unsafe {
-                    let _ = CloseHandle(self.0);
-                }
-            }
-        }
-    }
-
-    fn token_user_sid(token: HANDLE) -> Result<Vec<u8>, String> {
-        // SAFETY: the buffer is sized from the API's own length query and outlives the SID read.
-        unsafe {
-            let mut needed = 0u32;
-            let _ = GetTokenInformation(token, TokenUser, None, 0, &mut needed);
-            if needed == 0 {
-                return Err("cannot size the token user SID".to_string());
-            }
-            let mut buffer = vec![0u8; needed as usize];
-            GetTokenInformation(
-                token,
-                TokenUser,
-                Some(buffer.as_mut_ptr().cast()),
-                needed,
-                &mut needed,
-            )
-            .map_err(|e| format!("cannot read the token user SID: {e}"))?;
-            if (needed as usize) < std::mem::size_of::<TOKEN_USER>() {
-                return Err("token user SID buffer too small".to_string());
-            }
-            Ok(buffer)
-        }
-    }
-
-    // SAFETY: every HANDLE is owned by an `Owned` guard; the SID buffers outlive the comparison.
-    unsafe {
-        let mut server_pid = 0u32;
-        GetNamedPipeServerProcessId(HANDLE(pipe.as_raw_handle() as *mut _), &mut server_pid)
-            .map_err(|e| format!("cannot identify the pipe server process: {e}"))?;
-        let process = Owned(
-            OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, server_pid)
-                .map_err(|e| format!("cannot open the pipe server process: {e}"))?,
-        );
-
-        let mut raw_token = HANDLE::default();
-        OpenProcessToken(process.0, TOKEN_QUERY, &mut raw_token)
-            .map_err(|e| format!("cannot open the pipe server token: {e}"))?;
-        let server_token = Owned(raw_token);
-        let server_sid_buffer = token_user_sid(server_token.0)?;
-
-        let mut own_raw_token = HANDLE::default();
-        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut own_raw_token)
-            .map_err(|e| format!("cannot open our own token: {e}"))?;
-        let own_token = Owned(own_raw_token);
-        let own_sid_buffer = token_user_sid(own_token.0)?;
-
-        let server_sid = server_sid_buffer
-            .as_ptr()
-            .cast::<TOKEN_USER>()
-            .read_unaligned()
-            .User
-            .Sid;
-        let own_sid = own_sid_buffer
-            .as_ptr()
-            .cast::<TOKEN_USER>()
-            .read_unaligned()
-            .User
-            .Sid;
-        EqualSid(server_sid, own_sid)
-            .map_err(|_| "the IPC pipe is served by a different user".to_string())?;
-
-        // LG-021: same user is not enough — the serving process must be LeanGet itself, or
-        // a same-user squatter that pre-created the pipe would receive forwarded payloads
-        // (cookies included). Checked before any payload byte is written.
-        use windows::Win32::System::Threading::{
-            PROCESS_NAME_FORMAT, QueryFullProcessImageNameW,
-        };
-        use windows::core::PWSTR;
-        let mut buffer = vec![0u16; 1024];
-        // SAFETY: the buffer outlives the call; `len` is in/out (capacity in,
-        // written chars out) and is re-initialized on every retry iteration.
-        let full = loop {
-            let mut len = buffer.len() as u32;
-            match QueryFullProcessImageNameW(
-                process.0,
-                PROCESS_NAME_FORMAT(0),
-                PWSTR(buffer.as_mut_ptr()),
-                &mut len,
-            ) {
-                Ok(()) => {
-                    break match buffer.get(..len as usize) {
-                        Some(slice) => String::from_utf16_lossy(slice),
-                        None => {
-                            return Err(
-                                "pipe server image path length out of bounds".to_string()
-                            )
-                        }
-                    }
-                }
-                Err(e) => {
-                    // Too-long image path: grow to the reported size (bounded) and retry.
-                    // Only on the documented insufficient-buffer error.
-                    if (len as usize) >= buffer.len()
-                        && e.code()
-                            == windows::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER.to_hresult()
-                        && buffer.len() < 32768
-                    {
-                        buffer.resize(((len as usize) + 1).min(32768), 0);
-                    } else {
-                        return Err(format!("cannot identify the pipe server image: {e}"));
-                    }
-                }
-            }
-        };
-        // LG-010: the serving image must be exactly the 'leanget.exe' beside this
-        // native host — a same-user 'leanget-*.exe' lookalike receives nothing.
-        let expected = sibling_leanget_exe()
-            .ok_or_else(|| "could not locate leanget.exe beside the native host".to_string())?;
-        if !pipe_server_image_is_leanget(&full, &expected) {
-            return Err(format!(
-                "the IPC pipe is not served by LeanGet (process image: {full})"
-            ));
-        }
-    }
-    Ok(())
+    let expected = sibling_leanget_exe()
+        .ok_or_else(|| "could not locate leanget.exe beside the native host".to_string())?;
+    ipc_trust::verify_named_pipe_server(pipe, &expected).map_err(|err| err.to_string())
 }
 
 /// Mirror of `src/io/ipc.rs::validate_response_line`: the framing newline
@@ -378,17 +199,13 @@ fn verify_pipe_server(pipe: &std::fs::File) -> Result<(), String> {
 /// valid while one more payload byte (or a missing newline at the cap) is
 /// not (LG-012).
 fn validate_pipe_response(line: &str) -> Result<String, String> {
-    let Some(payload) = line.strip_suffix('\n') else {
-        return Err("response from LeanGet exceeds the size cap".to_string());
-    };
-    if payload.len() as u64 > MAX_RESPONSE_BYTES {
-        return Err("response from LeanGet exceeds the size cap".to_string());
+    match ipc_trust::validate_pipe_response_line(line) {
+        Ok(trimmed) => Ok(trimmed.to_string()),
+        Err(ResponseLineError::Empty) => Err("empty response from LeanGet".to_string()),
+        Err(ResponseLineError::MissingNewline | ResponseLineError::TooLarge) => {
+            Err("response from LeanGet exceeds the size cap".to_string())
+        }
     }
-    let trimmed = payload.trim();
-    if trimmed.is_empty() {
-        return Err("empty response from LeanGet".to_string());
-    }
-    Ok(trimmed.to_string())
 }
 
 fn forward_to_pipe(
@@ -512,7 +329,9 @@ fn escape_json_str(input: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::ipc_trust::{pipe_image_matches_expected, pipe_server_image_is_leanget};
     use std::io::Cursor;
+    use std::path::Path;
 
     /// The extension's `NATIVE_TIMEOUT_MS`, parsed from the file the browser actually loads so
     /// the host budget cannot silently outgrow the browser's wait (P3-1).

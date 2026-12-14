@@ -445,6 +445,8 @@ pub struct MainView {
     dismissed_clipboard: RecentSet,
     /// Whether this window is the active one; slows the clipboard poll while it is not.
     window_active: bool,
+    /// True while one clipboard read runs on the background executor (RB-25).
+    clipboard_busy: bool,
     /// Fingerprint (length + head/tail hash) of the last clipboard text:
     /// the full text -- possibly large or sensitive -- is never retained.
     last_clipboard_fingerprint: Option<(usize, u64)>,
@@ -831,6 +833,7 @@ impl MainView {
             speed_display,
             dismissed_clipboard: RecentSet::new(DISMISSED_CLIPBOARD_CAP),
             window_active: true,
+            clipboard_busy: false,
             last_clipboard_fingerprint: None,
             last_clipboard_hash: None,
             clipboard_candidate: None,
@@ -910,15 +913,19 @@ impl MainView {
         cx.notify();
 
         // The clipboard is only ever read here (as the user-supplied expected digest); the computed
-        // digest is shown in the row and copied only through the explicit Copy button.
-        let clip_text = cx.read_from_clipboard().and_then(|item| item.text());
-        let clip_hash = usable_clipboard_hash(clip_text.as_deref(), self.last_copied_hash.as_deref());
-
+        // digest is shown in the row and copied only through the explicit Copy button. Both the
+        // hash and the clipboard read run off the UI thread (RB-25).
+        let last_copied = self.last_copied_hash.clone();
         cx.spawn(async move |weak_self, cx| {
-            let result = cx
+            let (result, clip_text) = cx
                 .background_executor()
-                .spawn(async move { compute_sha256_hex(&path) })
+                .spawn(async move {
+                    let result = compute_sha256_hex(&path);
+                    let clip_text = crate::io::win32_clipboard::read_text();
+                    (result, clip_text)
+                })
                 .await;
+            let clip_hash = usable_clipboard_hash(clip_text.as_deref(), last_copied.as_deref());
 
             let _ = weak_self.update(cx, |this, cx| {
                 let computed = result.ok();
@@ -940,8 +947,26 @@ impl MainView {
         }
     }
 
+    /// Starts one background clipboard read if none is in flight (RB-25).
     fn poll_clipboard(&mut self, cx: &mut Context<Self>) {
-        let text = cx.read_from_clipboard().and_then(|item| item.text());
+        if self.clipboard_busy {
+            return;
+        }
+        self.clipboard_busy = true;
+        cx.spawn(async move |weak_self, cx| {
+            let text = cx
+                .background_executor()
+                .spawn(async { crate::io::win32_clipboard::read_text() })
+                .await;
+            let _ = weak_self.update(cx, |this, cx| {
+                this.clipboard_busy = false;
+                this.apply_clipboard_text(text, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn apply_clipboard_text(&mut self, text: Option<String>, cx: &mut Context<Self>) {
         let fingerprint = text.as_deref().map(clipboard_fingerprint);
         if fingerprint == self.last_clipboard_fingerprint {
             return;
@@ -953,6 +978,22 @@ impl MainView {
         self.last_clipboard_hash = scan.and_then(extract_sha256_from_text);
         self.last_clipboard_fingerprint = fingerprint;
         cx.notify();
+    }
+
+    /// Reads the clipboard off the UI thread and adds any URL it contains.
+    fn paste_clipboard_urls(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |weak_self, cx| {
+            let text = cx
+                .background_executor()
+                .spawn(async { crate::io::win32_clipboard::read_text() })
+                .await;
+            if let Some(text) = text {
+                let _ = weak_self.update(cx, |this, cx| {
+                    this.add_urls_from_text_async(&text, false, cx);
+                });
+            }
+        })
+        .detach();
     }
 
     fn dismiss_clipboard_url(&mut self, url: String, cx: &mut Context<Self>) {
@@ -1269,9 +1310,7 @@ impl MainView {
         if self.show_settings {
             return;
         }
-        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-            self.add_urls_from_text_async(&text, false, cx);
-        }
+        self.paste_clipboard_urls(cx);
     }
 
     fn on_focus_search(&mut self, _: &FocusSearch, window: &mut Window, cx: &mut Context<Self>) {
@@ -1569,9 +1608,7 @@ impl MainView {
 
     fn run_empty_action(&mut self, cx: &mut Context<Self>) {
         if self.snapshot.items.is_empty() {
-            if let Some(text) = cx.read_from_clipboard().and_then(|i| i.text()) {
-                self.add_urls_from_text_async(&text, false, cx);
-            }
+            self.paste_clipboard_urls(cx);
         } else {
             self.status_filter = StatusFilter::All;
             self.search_input
@@ -4008,6 +4045,7 @@ mod tests {
             sha256_verified: None,
             sha256_error: None,
             extract_error: None,
+            post_extract_done: false,
         })
     }
 
