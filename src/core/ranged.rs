@@ -1817,16 +1817,17 @@ mod tests {
     async fn single_stream_partial_response_with_numeric_total_completes() {
         let dir = fresh_dir("rb19_num");
         let body = payload(100);
+        let server_body = body.clone();
         let handler: Handler = Arc::new(move |req: &ParsedReq| {
             if req.method.eq_ignore_ascii_case("HEAD") {
-                return vec![Step::Write(head_ok(body.len(), ""))];
+                return vec![Step::Write(head_ok(server_body.len(), ""))];
             }
             let mut out = format!(
                 "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes 0-99/100\r\nConnection: close\r\n\r\n",
-                body.len()
+                server_body.len()
             )
             .into_bytes();
-            out.extend_from_slice(&body);
+            out.extend_from_slice(&server_body);
             vec![Step::Write(out)]
         });
         let (url, _log, server) = spawn_script_server(handler).await;
