@@ -4763,3 +4763,20 @@ Rust file, `git diff --check` clean, whitespace scan clean, Node suites 7/7 PASS
 / `cargo test` / release build / smoke and the new Rust tests (Windows target), Windows UI
 responsiveness check, and live workflow run. PC step remains one
 `pwsh -NoProfile -File scripts/verify.ps1` on `fix/p3-wave5` (expected 12 gates).
+
+## 83. PC gate PASS for P3 waves 5+6 and AIO LG-001..LG-004 (2026-12-14)
+
+`fix/p3-wave5` @ `7fd82e0` passed the full PC gate on 2026-12-14
+(`pwsh -NoProfile -File scripts/verify.ps1`, exit code 0):
+
+> `[PASS] verify (12 gates, 125.8s): clippy, test, node-batch, node-sender, node-protocol, node-eligibility, node-timeout, node-router, node-sign-release-feed, whitespace, release, smoke`
+
+The first run failed in `clippy` (exit 101, non-Send future at `src/core/task.rs:533`: the
+RB-20 restart stop check held a `watch::Ref` temporary across `.await`); fixed in `7fd82e0` by
+copying the stop reason out first, then re-ran the full gate.
+
+Fast-forward merged `53aab88..7fd82e0` to `main` and pushed to `origin/main`. On `main`: P3
+waves 5+6 (RB-05, RB-09, RB-10, RB-16, RB-20, RB-24, RB-30, RB-36, RB-37 plus UI-A4) and AIO
+review fixes LG-001..LG-004; 24 of 36 P3 fixed in total, 12 remain (RB-04, RB-06, RB-08,
+RB-11, RB-13, RB-15, RB-25, RB-28, RB-29, RB-32, RB-35, RB-38). The `workflow_dispatch`
+dry-run was not triggered (Actions billing block unchanged; no CI in this pass).
