@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "LeanGet",
-  "version": "0.1.8",
+  "version": "0.1.9",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAzEary5x4OX5Uc/H/lAvSkRJup5XTVDChswxMbpkM34zEtetqFUkYXNcv9vIbTvWEm+jzG2FtFwj1HooiR1jl/1ba333Wjv5CUAFp+s1x1SDQLs/BMgegJd4TW7BWQiSnVG7KTHKEhUowiceMv0h9Q7Iq+85hGz/ndV0DR3GTQwm57OlopJ0sE1GGrfiKJ6sTfO4lU0bYavusdLqL3KohY2DO/O8S+vEwmB/HuAw6ta0NxTzAF6rs/9dT0E8MmVbxz2uHRp6wIMNRjUxFxKYOwZcTn9VyhvNJ3z6XJ2z8myEoa245xThx1pZuFK597RsBx/LLgS0zbVczT4EHEDO3OQIDAQAB",
   "description": "Intercepts browser downloads and hands them off to the native LeanGet Windows download manager.",
   "icons": {
