@@ -66,6 +66,9 @@ pub(in crate::core) enum TaskAbort {
 
 pub(in crate::core) enum RangedOutcome {
     ServerRestarted(Box<Response>),
+    /// RB-20: the 206 total disagreed with the probe on a fresh start with no saved progress;
+    /// the caller must discard the segment layout and retry once as a rangeless GET.
+    TotalConflict,
     Abort {
         abort: TaskAbort,
         part_synced: bool,
@@ -86,6 +89,7 @@ pub(in crate::core) enum SegmentErr {
     Removed,
     SiblingRestarted,
     RestartWithResponse(Box<Response>),
+    TotalConflict,
     Failed(String),
 }
 
@@ -123,6 +127,9 @@ pub(in crate::core) fn map_segment_err(err: SegmentErr, stop: StopReason) -> Tas
         SegmentErr::Failed(_) if stop == StopReason::Pause => TaskAbort::Paused,
         SegmentErr::Failed(_) if stop == StopReason::CancelRemove => TaskAbort::Removed,
         SegmentErr::Failed(msg) => TaskAbort::Failed(msg),
+        SegmentErr::TotalConflict => {
+            TaskAbort::Failed("server total changed during a fresh download".to_string())
+        }
         SegmentErr::SiblingRestarted | SegmentErr::RestartWithResponse(_) => {
             match stop {
                 StopReason::Pause => TaskAbort::Paused,
@@ -416,6 +423,10 @@ impl DownloadEngine {
         let (restart_tx, mut restart_rx) = watch::channel(false);
         let validator = if_range_validator(meta, probe.date.as_deref());
         let expected_total = meta.total_bytes;
+        // RB-20: only a fresh start (no saved progress) may adopt a differing 206 total by
+        // falling back to a rangeless GET; resumed partial data must keep failing on a mismatch.
+        let allow_total_conflict_fallback =
+            !meta.segments.iter().any(|segment| segment.downloaded > 0);
         let healthy_workers = Arc::new(AtomicUsize::new(0));
         let allow_retries = self.read_idle_timeout >= Duration::from_secs(5);
         let worker_count = {
@@ -635,6 +646,14 @@ impl DownloadEngine {
                                     delay: Some(Duration::from_millis(100)),
                                 });
                             }
+                            if status == StatusCode::RANGE_NOT_SATISFIABLE
+                                && allow_total_conflict_fallback
+                            {
+                                // RB-20: an overstated HEAD total builds segments past the real
+                                // body; fall back to a rangeless GET instead of failing forever.
+                                let _ = restart_signal.send_replace(true);
+                                return Err(AttemptFailure::Fatal(SegmentErr::TotalConflict));
+                            }
                             if status != StatusCode::PARTIAL_CONTENT {
                                 if is_retryable_status(status) {
                                     if matches!(
@@ -738,6 +757,15 @@ impl DownloadEngine {
                                     )));
                                 }
                             };
+                            if allow_total_conflict_fallback
+                                && let (Some(expected), Some(actual)) = (expected_total, actual_total)
+                                && actual != expected
+                            {
+                                // RB-20: the probe total is stale on a fresh start with no
+                                // progress; stop the segment workers and retry as a single stream.
+                                let _ = restart_signal.send_replace(true);
+                                return Err(AttemptFailure::Fatal(SegmentErr::TotalConflict));
+                            }
                             // End sanity: must not precede the start, and must
                             // stay inside the announced total. (An end short of
                             // the requested segment end is a normal short read.)
@@ -1022,6 +1050,7 @@ impl DownloadEngine {
         meta_interval.tick().await;
         let mut first_error: Option<SegmentErr> = None;
         let mut restart_resp: Option<Response> = None;
+        let mut total_conflict = false;
 
         // WHY: `JoinSet::join_next()` is cancel-safe across `select!` branches (unlike `Vec::remove(0)`).
         loop {
@@ -1051,6 +1080,10 @@ impl DownloadEngine {
                                 restart_resp = Some(*resp);
                             }
                         }
+                        Ok(Err(SegmentErr::TotalConflict)) => {
+                            total_conflict = true;
+                            let _ = restart_tx.send_replace(true);
+                        }
                         Ok(Err(err)) => {
                             if first_error.is_none() {
                                 if matches!(err, SegmentErr::Failed(_)) {
@@ -1077,6 +1110,9 @@ impl DownloadEngine {
 
         if let Some(resp) = restart_resp {
             return Err(RangedOutcome::ServerRestarted(Box::new(resp)));
+        }
+        if total_conflict {
+            return Err(RangedOutcome::TotalConflict);
         }
 
         if let Some(err) = first_error {

@@ -526,6 +526,30 @@ impl DownloadEngine {
                     self.run_single_stream_from_response(item, *resp, cancel_rx, live_bytes)
                         .await?;
                 }
+                Err(RangedOutcome::TotalConflict) => {
+                    // RB-20: the 206 total disagreed with the HEAD probe on a fresh start with
+                    // no saved progress. Retry once as a rangeless GET; the segment offsets built
+                    // from the stale total (and any bytes already written) are discarded.
+                    match *cancel_rx.borrow() {
+                        StopReason::Pause => {
+                            remove_file_async(item.part_path.clone()).await;
+                            remove_file_async(item.meta_path.clone()).await;
+                            item.downloaded_bytes = 0;
+                            live_bytes.store(0, Ordering::Relaxed);
+                            self.sync_item_metadata(item);
+                            return Err(TaskAbort::Paused);
+                        }
+                        StopReason::CancelRemove => return Err(TaskAbort::Removed),
+                        StopReason::Running | StopReason::CancelPostProcessing => {}
+                    }
+                    remove_file_async(item.part_path.clone()).await;
+                    // The HEAD total was wrong; let the GET response supply the total instead.
+                    item.total_bytes = None;
+                    item.supports_ranges = false;
+                    self.sync_item_metadata(item);
+                    self.run_single_stream_fallback(item, &probe.final_url, cancel_rx, live_bytes)
+                        .await?;
+                }
                 Err(RangedOutcome::Abort {
                     abort: TaskAbort::Removed,
                     ..
@@ -544,45 +568,7 @@ impl DownloadEngine {
             }
         } else {
             // Single-stream fallback (ranges unsupported or unknown total length).
-            remove_file_async(item.meta_path.clone()).await;
-            item.downloaded_bytes = 0;
-            live_bytes.store(0, Ordering::Relaxed);
-            let request = self
-                .build_get_request_url(&probe.final_url, item)
-                .header(ACCEPT_ENCODING, "identity");
-            let resp = self
-                .send_with_cancel_redirectless(request, cancel_rx)
-                .await?;
-            let status = resp.status();
-            if !status.is_success() {
-                if matches!(
-                    status,
-                    StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE
-                ) {
-                    self.record_host_throttle(&probe.final_url, 1);
-                }
-                return Err(TaskAbort::Failed(describe_status(status, resp.headers())));
-            }
-            // The probe may have seen no `Content-Type` at all; the body that would actually be
-            // saved gets the same web-page check.
-            let has_attachment = header_str(resp.headers(), CONTENT_DISPOSITION)
-                .as_deref()
-                .is_some_and(is_attachment_disposition);
-            if !has_attachment
-                && is_html_interstitial(
-                    header_str(resp.headers(), CONTENT_TYPE).as_deref(),
-                    &item.filename,
-                )
-            {
-                return Err(TaskAbort::Failed(WEB_PAGE_INSTEAD_OF_FILE.to_string()));
-            }
-            if item.total_bytes.is_none()
-                && let Some(len) = resp.content_length()
-            {
-                item.total_bytes = Some(len);
-                self.sync_item_metadata(item);
-            }
-            self.run_single_stream_from_response(item, resp, cancel_rx, live_bytes)
+            self.run_single_stream_fallback(item, &probe.final_url, cancel_rx, live_bytes)
                 .await?;
         }
 
@@ -640,6 +626,57 @@ impl DownloadEngine {
         } else {
             Err(TaskAbort::Paused)
         }
+    }
+
+    /// Rangeless GET fallback for downloads that cannot continue as ranged segments (ranges
+    /// unsupported or unknown total, or a fresh-start total conflict). The probe may have seen
+    /// no `Content-Type` at all; the body that would actually be saved gets the same checks.
+    async fn run_single_stream_fallback(
+        &self,
+        item: &mut DownloadItem,
+        final_url: &str,
+        cancel_rx: &watch::Receiver<StopReason>,
+        live_bytes: &Arc<AtomicU64>,
+    ) -> Result<(), TaskAbort> {
+        remove_file_async(item.meta_path.clone()).await;
+        item.downloaded_bytes = 0;
+        live_bytes.store(0, Ordering::Relaxed);
+        let request = self
+            .build_get_request_url(final_url, item)
+            .header(ACCEPT_ENCODING, "identity");
+        let resp = self
+            .send_with_cancel_redirectless(request, cancel_rx)
+            .await?;
+        let status = resp.status();
+        if !status.is_success() {
+            if matches!(
+                status,
+                StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE
+            ) {
+                self.record_host_throttle(final_url, 1);
+            }
+            return Err(TaskAbort::Failed(describe_status(status, resp.headers())));
+        }
+        let has_attachment = header_str(resp.headers(), CONTENT_DISPOSITION)
+            .as_deref()
+            .is_some_and(is_attachment_disposition);
+        if !has_attachment
+            && is_html_interstitial(
+                header_str(resp.headers(), CONTENT_TYPE).as_deref(),
+                &item.filename,
+            )
+        {
+            return Err(TaskAbort::Failed(WEB_PAGE_INSTEAD_OF_FILE.to_string()));
+        }
+        if item.total_bytes.is_none()
+            && let Some(len) = resp.content_length()
+        {
+            item.total_bytes = Some(len);
+            self.sync_item_metadata(item);
+        }
+        item.supports_ranges = false;
+        self.run_single_stream_from_response(item, resp, cancel_rx, live_bytes)
+            .await
     }
 
     /// SHA-256 verification and auto-extraction of a finished file. Failures are reported on the
@@ -1827,6 +1864,84 @@ mod tests {
         .await
         .expect("ranged restart with attachment disposition must complete");
         assert_eq!(fs::read(&done.target_path).expect("read target"), body);
+        server.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // RB-20 acceptance: once resume progress exists, a 206 total that disagrees with the probe
+    // must still fail (keeping the partial data) instead of falling back and discarding it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn total_conflict_with_resume_progress_still_fails() {
+        let dir = fresh_dir("rb20_resume_conflict");
+        let body = payload(2 * 1024 * 1024);
+        let conflict = Arc::new(AtomicBool::new(false));
+        let handler_body = body.clone();
+        let flag = Arc::clone(&conflict);
+        let handler: Handler = Arc::new(move |req: &ParsedReq| {
+            if req.method.eq_ignore_ascii_case("HEAD") {
+                return vec![Step::Write(head_ok(
+                    handler_body.len(),
+                    "Accept-Ranges: bytes\r\nETag: \"v1\"\r\n",
+                ))];
+            }
+            let reported_total = if flag.load(Ordering::SeqCst) {
+                handler_body.len() + 1
+            } else {
+                handler_body.len()
+            };
+            match req.range() {
+                Some((s, e)) => {
+                    let e = e.min(handler_body.len() - 1);
+                    let mut steps = vec![Step::Write(partial_head(
+                        s,
+                        e,
+                        reported_total,
+                        "ETag: \"v1\"\r\n",
+                    ))];
+                    for chunk in handler_body[s..=e].chunks(8192) {
+                        steps.push(Step::Write(chunk.to_vec()));
+                        steps.push(Step::Sleep(Duration::from_millis(50)));
+                    }
+                    steps
+                }
+                None => vec![
+                    Step::Write(head_ok(handler_body.len(), "ETag: \"v1\"\r\n")),
+                    Step::Write(handler_body.clone()),
+                ],
+            }
+        });
+        let (url, _log, server) = spawn_script_server(handler).await;
+        let engine = engine_for(&dir, |_| {});
+        let mut rx = engine.subscribe();
+        let id = add_url(&engine, &url);
+        wait_for_item_within(
+            &mut rx,
+            id,
+            |item| matches!(item.status, DownloadStatus::Downloading) && item.downloaded_bytes > 0,
+            10,
+        )
+        .await
+        .expect("progress before pause");
+        engine.pause_all();
+        {
+            let engine = Arc::clone(&engine);
+            tokio::task::spawn_blocking(move || {
+                engine.wait_for_active_tasks(Duration::from_secs(10))
+            })
+            .await
+            .expect("waiter");
+        }
+        conflict.store(true, Ordering::SeqCst);
+        engine.resume_all();
+        let done = wait_within(&mut rx, id, is_failed, 15)
+            .await
+            .expect("resume total mismatch must fail");
+        assert!(is_failed(&done.status), "{:?}", done.status);
+        assert!(!done.target_path.exists());
+        assert!(
+            done.meta_path.exists(),
+            "resume progress must be kept for a later retry"
+        );
         server.abort();
         let _ = fs::remove_dir_all(&dir);
     }
