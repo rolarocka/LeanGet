@@ -4868,3 +4868,28 @@ uses a 3 MiB body (was 2 MiB) so the first 512 KiB hand-off commits while the re
 PC gate on `fix/perf-s1b`:
 
 > `[PASS] verify (12 gates, 214.1s): clippy, test, node-batch, node-sender, node-protocol, node-eligibility, node-timeout, node-router, node-sign-release-feed, whitespace, release, smoke`
+
+## 87. Performance pass - wave S2 (P-07/P-08 DPAPI persist caching and startup path caching), 2026-12-14
+
+Branch `fix/perf-s2` off `main` @ `ed8ae18`.
+
+| Finding | Change | Test |
+|---|---|---|
+| P-07 | `PersistedState::load_from` now delegates to `load_from_with_unsealer` and deduplicates identical stored referrer blobs with a local `HashMap` (one DPAPI unseal per distinct blob; failure counting unchanged per row). `StatePersister` owns an `Arc<Mutex<HashMap<String, String>>>` seal cache (plaintext referrer -> `dpapi1:` blob, per engine session, never global, serialized by `save_lock`); `persist_snapshot` calls the new `PersistedState::save_to_with_seal_cache`; `seal_referrers_with_cache` reuses cached ciphertexts (0 DPAPI calls on unchanged rows), never caches a failed seal, and prunes entries of referrers no longer live so memory stays bounded to the current rows. `save_to` keeps a fresh cache so its behavior and tests are unchanged | new `config::tests::load_unseals_identical_referrer_blobs_once`, new `config::tests::seal_cache_reuses_ciphertext_and_refreshes_changed_referrers`; existing DPAPI roundtrip/migration/corrupt-referrer tests |
+| P-08 | `app_data_dir()` and `is_portable_mode()` resolve once via `OnceLock` (Portable Mode is a startup property; `resolve_app_data_dir` stays pure) | existing `portable_mode_prefers_exe_data_directory`, full startup/smoke gate |
+
+Ignored measurement harness added in `state_persist.rs` (debug profile, 1000 rows / 20 distinct
+referrers repeated 50x; `cargo test --lib measure_state_persist_cost -- --ignored --nocapture`):
+
+| Metric | Before P-07 | After P-07 |
+|---|---|---|
+| seed save (1000 rows) | 265.5 ms | 57.7 ms |
+| load (1000 rows, 20 distinct blobs) | 359.6 ms | 134.5 ms |
+| 10x immediate persist (session cache) | 3.231 s (avg 323.1 ms) | 0.573 s (avg 57.3 ms) |
+
+(DPAPI/LSASS cost dominates the before figures; the after persist time is row-clone + TOML +
+atomic write only.)
+
+PC gate on `fix/perf-s2`:
+
+> `[PASS] verify (12 gates, 195.2s): clippy, test, node-batch, node-sender, node-protocol, node-eligibility, node-timeout, node-router, node-sign-release-feed, whitespace, release, smoke`

@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::fs;
 use std::io::Read;
@@ -596,6 +597,15 @@ fn sanitize_loaded_item_paths(item: &mut DownloadItem) {
 
 impl PersistedState {
     pub fn load_from(path: &Path) -> Self {
+        Self::load_from_with_unsealer(path, crate::io::dpapi::unseal_from_storage)
+    }
+
+    /// [`load_from`](Self::load_from) with an injectable unsealer so the per-blob dedup
+    /// (P-07) is testable without real DPAPI.
+    fn load_from_with_unsealer<F>(path: &Path, unseal: F) -> Self
+    where
+        F: Fn(&str) -> Result<Option<String>, String>,
+    {
         let Some(raw) = read_text_or_preserve(path) else {
             return Self::default();
         };
@@ -605,17 +615,26 @@ impl PersistedState {
                 // DPAPI-sealed referrers (state files written by current builds) are
                 // unsealed here; plaintext referrers from older files pass through
                 // (migration), and values sealed for another user/machine are dropped
-                // with one log line instead of failing the whole load.
+                // with one log line instead of failing the whole load. Identical stored
+                // blobs are unsealed once (P-07): every DPAPI call is an LSASS RPC.
                 let mut unseal_failures = 0u32;
+                let mut unseal_cache: HashMap<String, (Option<String>, bool)> = HashMap::new();
                 for item in &mut state.items {
                     if let Some(referrer) = &item.referrer {
-                        match crate::io::dpapi::unseal_from_storage(referrer) {
-                            Ok(value) => item.referrer = value,
-                            Err(_) => {
-                                item.referrer = None;
-                                unseal_failures += 1;
-                            }
+                        let (decoded, failed) = if let Some(cached) = unseal_cache.get(referrer) {
+                            cached.clone()
+                        } else {
+                            let entry = match unseal(referrer.as_str()) {
+                                Ok(value) => (value, false),
+                                Err(_) => (None, true),
+                            };
+                            unseal_cache.insert(referrer.clone(), entry.clone());
+                            entry
+                        };
+                        if failed {
+                            unseal_failures += 1;
                         }
+                        item.referrer = decoded;
                     }
                     sanitize_loaded_item_paths(item);
                     // Stored row error texts are display strings, not data:
@@ -699,13 +718,40 @@ impl PersistedState {
     }
 
     pub fn save_to(&self, path: &Path) -> Result<(), ConfigError> {
+        let mut cache = HashMap::new();
+        self.save_to_with_sealer(path, &mut cache, crate::io::dpapi::seal_for_storage)
+    }
+
+    /// Like [`save_to`](Self::save_to), but reuses already-sealed referrer ciphertexts from
+    /// `cache` (plaintext referrer -> `dpapi1:` blob) and records newly sealed ones there
+    /// (P-07). The caller owns the cache for the session; [`seal_referrers_with_cache`] prunes
+    /// entries that are no longer live and never caches a failed seal.
+    pub(crate) fn save_to_with_seal_cache(
+        &self,
+        path: &Path,
+        cache: &mut HashMap<String, String>,
+    ) -> Result<(), ConfigError> {
+        self.save_to_with_sealer(path, cache, crate::io::dpapi::seal_for_storage)
+    }
+
+    /// [`save_to_with_seal_cache`](Self::save_to_with_seal_cache) with an injectable sealer so
+    /// the cache reuse is testable without real DPAPI.
+    fn save_to_with_sealer<F>(
+        &self,
+        path: &Path,
+        cache: &mut HashMap<String, String>,
+        seal: F,
+    ) -> Result<(), ConfigError>
+    where
+        F: Fn(&str) -> Result<String, String>,
+    {
         // DPAPI-seal referrers on a clone so the in-memory state (and the caller's copy)
         // always carries plaintext; only the bytes on disk are sealed.
         let mut sealed = self.clone();
         // Save-side defense in depth for the LG-001 intake cap: a state file can
         // never exceed the row/pending caps on disk even if a caller bypassed intake.
         apply_state_item_cap(&mut sealed, MAX_STATE_ITEMS);
-        seal_referrers(&mut sealed.items);
+        seal_referrers_with_cache(&mut sealed.items, cache, seal);
         let encoded = toml::to_string_pretty(&sealed)?;
         atomic_fs::write_atomic(path, encoded.as_bytes())?;
         Ok(())
@@ -731,34 +777,62 @@ where
     })
 }
 
-/// Seals every non-empty referrer for storage (DPAPI, current user). A sealing failure
-/// drops that referrer for this save (reported once) - the download row survives, but a
-/// token-bearing referrer is never persisted in plaintext (PRIVACY.md: sealed at rest).
-fn seal_referrers(items: &mut [DownloadItem]) {
-    seal_referrers_with(items, crate::io::dpapi::seal_for_storage);
-}
-
+/// Test seam: seals with a throwaway cache (the production path uses
+/// [`seal_referrers_with_cache`] through [`PersistedState::save_to_with_seal_cache`]).
+#[cfg(test)]
 fn seal_referrers_with<F>(items: &mut [DownloadItem], seal: F)
 where
     F: Fn(&str) -> Result<String, String>,
 {
+    let mut cache = HashMap::new();
+    let _ = seal_referrers_with_cache(items, &mut cache, seal);
+}
+
+/// Seals every non-empty referrer for storage (DPAPI, current user), reusing ciphertexts from
+/// `cache` (plaintext -> `dpapi1:` blob) and recording newly sealed ones there (P-07). A sealing
+/// failure drops that referrer for this save (reported once) and is never cached, so a later
+/// save retries; the download row survives, but a token-bearing referrer is never persisted in
+/// plaintext (PRIVACY.md: sealed at rest). Entries for referrers no longer present are pruned so
+/// the cache stays bounded to the live history. Returns the number of failed referrers.
+fn seal_referrers_with_cache<F>(
+    items: &mut [DownloadItem],
+    cache: &mut HashMap<String, String>,
+    seal: F,
+) -> u32
+where
+    F: Fn(&str) -> Result<String, String>,
+{
+    let present: std::collections::HashSet<String> = items
+        .iter()
+        .filter_map(|item| item.referrer.clone())
+        .collect();
     let mut failures = 0u32;
     for item in items {
-        if let Some(referrer) = &item.referrer {
-            match seal(referrer) {
-                Ok(sealed) => item.referrer = Some(sealed),
-                Err(_) => {
-                    item.referrer = None;
-                    failures += 1;
-                }
+        let Some(referrer) = item.referrer.clone() else {
+            continue;
+        };
+        if let Some(sealed) = cache.get(&referrer) {
+            item.referrer = Some(sealed.clone());
+            continue;
+        }
+        match seal(&referrer) {
+            Ok(sealed) => {
+                cache.insert(referrer, sealed.clone());
+                item.referrer = Some(sealed);
+            }
+            Err(_) => {
+                item.referrer = None;
+                failures += 1;
             }
         }
     }
+    cache.retain(|plain, _| present.contains(plain));
     if failures > 0 {
         crate::io::diag::note(&format!(
             "DPAPI sealing failed for {failures} referrer(s); dropped instead of stored unsealed"
         ));
     }
+    failures
 }
 
 /// One short retry covers the AV/indexer lock case; the former 10 x 500 ms could hold every
@@ -904,11 +978,16 @@ fn backup_corrupt_file(path: &Path) {
 
 /// Returns true when Portable Mode is activated (`portable.flag` or `leanget.portable` beside exe).
 pub fn is_portable_mode() -> bool {
-    let exe_dir = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(Path::to_path_buf));
-    exe_dir.as_deref().is_some_and(|dir| {
-        dir.join("portable.flag").is_file() || dir.join("leanget.portable").is_file()
+    // P-08: resolved once. Portable Mode is a startup property (the flag sits beside the exe);
+    // every call used to pay current_exe() plus two is_file() probes.
+    static PORTABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *PORTABLE.get_or_init(|| {
+        let exe_dir = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(Path::to_path_buf));
+        exe_dir.as_deref().is_some_and(|dir| {
+            dir.join("portable.flag").is_file() || dir.join("leanget.portable").is_file()
+        })
     })
 }
 
@@ -932,14 +1011,20 @@ pub fn resolve_app_data_dir(
 }
 
 pub fn app_data_dir() -> PathBuf {
-    let exe_dir = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(Path::to_path_buf));
-    resolve_app_data_dir(
-        exe_dir.as_deref(),
-        std::env::var_os("APPDATA").as_deref(),
-        std::env::var_os("USERPROFILE").as_deref(),
-    )
+    // P-08: resolved once (current_exe() + two is_file() probes + env lookups) instead of on
+    // every diag note / path helper call along the startup path.
+    static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| {
+        let exe_dir = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(Path::to_path_buf));
+        resolve_app_data_dir(
+            exe_dir.as_deref(),
+            std::env::var_os("APPDATA").as_deref(),
+            std::env::var_os("USERPROFILE").as_deref(),
+        )
+    })
+    .clone()
 }
 
 pub fn config_path() -> PathBuf {
@@ -1656,6 +1741,114 @@ mod tests {
         let saved = fs::read_to_string(&path).expect("saved text");
         assert!(saved.contains("dpapi1:"), "migrated state must be sealed: {saved}");
         assert!(!saved.contains("SECRET123"), "plaintext token leaked after migration: {saved}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_unseals_identical_referrer_blobs_once() {
+        let dir = std::env::temp_dir().join(format!("leanget_dpapi_dedup_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        let path = dir.join("state.toml");
+        let base = state_with_referrer(&dir, Some("dpapi1:same-blob"));
+        let mut state = base.clone();
+        let mut row2 = state.items[0].clone();
+        row2.id = DownloadId(2);
+        row2.filename = "file2.zip".to_string();
+        row2.target_path = dir.join("file2.zip");
+        row2.part_path = dir.join("file2.zip.leanget.part");
+        row2.meta_path = dir.join("file2.zip.leanget.meta");
+        let mut row3 = row2.clone();
+        row3.id = DownloadId(3);
+        row3.filename = "file3.zip".to_string();
+        row3.target_path = dir.join("file3.zip");
+        row3.part_path = dir.join("file3.zip.leanget.part");
+        row3.meta_path = dir.join("file3.zip.leanget.meta");
+        row2.referrer = Some("dpapi1:same-blob".to_string());
+        row3.referrer = Some("dpapi1:other-blob".to_string());
+        state.items.push(row2);
+        state.items.push(row3);
+        fs::write(&path, toml::to_string_pretty(&state).expect("serialize")).expect("write");
+
+        let calls = std::cell::Cell::new(0usize);
+        let loaded = PersistedState::load_from_with_unsealer(&path, |blob| {
+            calls.set(calls.get() + 1);
+            Ok(Some(format!("plain:{blob}")))
+        });
+        assert_eq!(calls.get(), 2, "one unseal per distinct sealed blob");
+        assert_eq!(loaded.items.len(), 3);
+        assert!(loaded.items.iter().all(|item| {
+            item.referrer
+                .as_deref()
+                .is_some_and(|r| r.starts_with("plain:"))
+        }));
+        assert_eq!(
+            loaded.items[0].referrer.as_deref(),
+            Some("plain:dpapi1:same-blob")
+        );
+        assert_eq!(
+            loaded.items[1].referrer.as_deref(),
+            Some("plain:dpapi1:same-blob")
+        );
+        assert_eq!(
+            loaded.items[2].referrer.as_deref(),
+            Some("plain:dpapi1:other-blob")
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn seal_cache_reuses_ciphertext_and_refreshes_changed_referrers() {
+        let dir = std::env::temp_dir().join(format!("leanget_seal_cache_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("state.toml");
+        let base = state_with_referrer(&dir, Some("https://example.com/page?token=A"));
+        let mut row2 = base.items[0].clone();
+        row2.id = DownloadId(2);
+        row2.filename = "file2.zip".to_string();
+        row2.target_path = dir.join("file2.zip");
+        row2.part_path = dir.join("file2.zip.leanget.part");
+        row2.meta_path = dir.join("file2.zip.leanget.meta");
+        row2.referrer = Some("https://example.com/page?token=B".to_string());
+        let state = PersistedState {
+            items: vec![base.items[0].clone(), row2],
+            stats: PersistedStats::default(),
+            ..Default::default()
+        };
+
+        let calls = std::cell::Cell::new(0usize);
+        let mut cache = HashMap::new();
+        let seal = |plain: &str| -> Result<String, String> {
+            calls.set(calls.get() + 1);
+            Ok(format!("dpapi1:sealed({plain})"))
+        };
+        state
+            .save_to_with_sealer(&path, &mut cache, seal)
+            .expect("save 1");
+        assert_eq!(calls.get(), 2, "first save seals each distinct referrer once");
+        assert_eq!(cache.len(), 2);
+        let first = fs::read_to_string(&path).expect("read 1");
+
+        state
+            .save_to_with_sealer(&path, &mut cache, seal)
+            .expect("save 2");
+        assert_eq!(calls.get(), 2, "second save reuses cached ciphertexts");
+        assert_eq!(fs::read_to_string(&path).expect("read 2"), first);
+
+        // A changed referrer is sealed once; entries for removed referrers are pruned.
+        let mut changed = state.clone();
+        changed.items[0].referrer = Some("https://example.com/page?token=C".to_string());
+        changed.items[1].referrer = None;
+        changed
+            .save_to_with_sealer(&path, &mut cache, seal)
+            .expect("save 3");
+        assert_eq!(calls.get(), 3, "only the newly added referrer is sealed");
+        assert_eq!(cache.len(), 1);
+        assert!(cache.contains_key("https://example.com/page?token=C"));
+        let saved = fs::read_to_string(&path).expect("read 3");
+        assert!(saved.contains("dpapi1:sealed(https://example.com/page?token=C)"));
 
         let _ = fs::remove_dir_all(&dir);
     }

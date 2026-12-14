@@ -1,6 +1,7 @@
 //! Debounced, latest-wins persistence for `state.toml`. UI-triggered mutations mark the state
 //! dirty; critical completion paths write immediately and wait before proceeding.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 #[cfg(test)]
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -21,6 +22,11 @@ pub(in crate::core) struct StatePersister {
     state: Arc<Mutex<EngineState>>,
     path: PathBuf,
     save_lock: Arc<Mutex<()>>,
+    /// Plaintext referrer -> sealed `dpapi1:` blob for this engine session (P-07): avoids one
+    /// DPAPI/LSASS round-trip per historical row on every state save. Owned per persister
+    /// (never process-global), pruned to the live rows on each save (see
+    /// `seal_referrers_with_cache`).
+    seal_cache: Arc<Mutex<HashMap<String, String>>>,
     writer: DebouncedWriter,
 }
 
@@ -33,17 +39,22 @@ impl StatePersister {
         let worker_state = Arc::clone(&state);
         let worker_path = path.clone();
         let worker_lock = Arc::clone(&save_lock);
+        let seal_cache = Arc::new(Mutex::new(HashMap::new()));
+        let worker_cache = Arc::clone(&seal_cache);
         Ok(Self {
             state,
             path,
             save_lock,
+            seal_cache,
             writer: DebouncedWriter::spawn(
                 "leanget-state-persist",
                 DEBOUNCE,
                 "state writer stopped",
                 "timed out waiting for state write",
                 "state writer did not acknowledge shutdown; detaching its thread",
-                move || persist_snapshot(&worker_state, &worker_path, &worker_lock),
+                move || {
+                    persist_snapshot(&worker_state, &worker_path, &worker_lock, &worker_cache)
+                },
             )?,
         })
     }
@@ -76,7 +87,7 @@ impl StatePersister {
 
     /// Snapshot and fsync immediately.
     pub(in crate::core) fn persist_now(&self) -> Result<(), String> {
-        persist_snapshot(&self.state, &self.path, &self.save_lock)
+        persist_snapshot(&self.state, &self.path, &self.save_lock, &self.seal_cache)
     }
 
     /// The same write as [`Self::persist_now`], detached so async code can run it on the
@@ -87,7 +98,8 @@ impl StatePersister {
         let state = Arc::clone(&self.state);
         let path = self.path.clone();
         let save_lock = Arc::clone(&self.save_lock);
-        move || persist_snapshot(&state, &path, &save_lock)
+        let seal_cache = Arc::clone(&self.seal_cache);
+        move || persist_snapshot(&state, &path, &save_lock, &seal_cache)
     }
 }
 
@@ -119,6 +131,7 @@ fn persist_snapshot(
     state: &Mutex<EngineState>,
     path: &Path,
     save_lock: &Mutex<()>,
+    seal_cache: &Mutex<HashMap<String, String>>,
 ) -> Result<(), String> {
     let _save = save_lock
         .lock()
@@ -135,7 +148,15 @@ fn persist_snapshot(
             post_processing: pending_post_processing(&guard),
         }
     };
-    let result = persisted.save_to(path).map_err(|err| err.to_string());
+    let result = {
+        // Serialized by `save_lock`, so the seal cache is only ever touched by one save at a
+        // time; poison recovery mirrors the lock handling above.
+        let mut cache = seal_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        persisted.save_to_with_seal_cache(path, &mut cache)
+    }
+    .map_err(|err| err.to_string());
     if let Err(err) = &result {
         crate::io::diag::note(&format!(
             "failed to persist download state: {}",
@@ -182,6 +203,100 @@ mod tests {
             1,
             "Shutdown after a clean Flush wrote again"
         );
+    }
+
+    /// Measurement harness for P-07: 1000 rows with 20 distinct referrers (each repeated 50
+    /// times). Seeds a sealed state file, times one load and 10 immediate persists through the
+    /// engine's session StatePersister (seal cache).
+    /// Run with: cargo test --lib measure_state_persist_cost -- --ignored --nocapture
+    #[tokio::test]
+    #[ignore = "measurement harness; run with --ignored --nocapture"]
+    async fn measure_state_persist_cost() {
+        use crate::config::Config;
+        use crate::core::engine::DownloadEngine;
+        use crate::core::model::{DownloadId, DownloadItem, PersistedStats};
+        use std::time::Instant;
+
+        fn row(dir: &Path, i: usize) -> DownloadItem {
+            let filename = format!("file-{i}.zip");
+            let target_path = dir.join(&filename);
+            DownloadItem {
+                id: DownloadId(i as u64 + 1),
+                url: format!("https://example.com/file-{i}.zip"),
+                filename,
+                part_path: crate::core::filename::part_path_for(&target_path),
+                meta_path: crate::core::filename::meta_path_for(&target_path),
+                target_path,
+                status: DownloadStatus::Paused,
+                total_bytes: Some(1000),
+                downloaded_bytes: 500,
+                speed_bps: 0,
+                eta_secs: None,
+                supports_ranges: true,
+                etag: None,
+                last_modified: None,
+                referrer: Some(format!(
+                    "https://example.com/page/{}.html?token=SECRET{}",
+                    i % 20,
+                    i % 20
+                )),
+                user_agent: None,
+                cookies: None,
+                had_cookies: false,
+                url_auth_header: None,
+                had_url_auth: false,
+                post_phase: None,
+                post_started_unix: None,
+                created_at_unix: 1,
+                segment_progress: Vec::new(),
+                expected_sha256: None,
+                sha256_verified: None,
+                sha256_error: None,
+                extract_error: None,
+                post_extract_done: false,
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("leanget_state_bench_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let path = dir.join("state.toml");
+        let state = PersistedState {
+            items: (0..1000).map(|i| row(&dir, i)).collect(),
+            stats: PersistedStats::default(),
+            ..Default::default()
+        };
+        let start = Instant::now();
+        state.save_to(&path).expect("seed save");
+        let seed = start.elapsed();
+        let start = Instant::now();
+        let loaded = PersistedState::load_from(&path);
+        let load = start.elapsed();
+        assert_eq!(loaded.items.len(), 1000);
+
+        let cfg = Config {
+            download_dir: dir.clone(),
+            ..Config::default()
+        };
+        let engine = DownloadEngine::new(
+            tokio::runtime::Handle::current(),
+            &cfg,
+            loaded,
+            path.clone(),
+        )
+        .expect("engine");
+        let start = Instant::now();
+        for _ in 0..10 {
+            engine.state_persister.persist_now().expect("persist");
+        }
+        let saves = start.elapsed();
+        eprintln!(
+            "state bench rows=1000 seed_save={seed:?} load={load:?} 10x_persist={saves:?} avg={:?}",
+            saves / 10
+        );
+
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
