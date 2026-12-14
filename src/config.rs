@@ -534,6 +534,19 @@ pub struct PersistedState {
 /// `file (1).zip`) is left 100% untouched; anything else with a valid
 /// parent is rebuilt with its sanitized leaf, and rows without one are
 /// reset under the default download directory.
+/// RB-36: only a drive-letter absolute parent (`C:\...`) is accepted from persisted state.
+/// UNC/network shares, verbatim/device paths and root-relative forms are not trusted: a
+/// tampered `state.toml` must not make startup probe `\\share\...` or write under a system
+/// path it can name.
+fn parent_is_local_disk_path(parent: &Path) -> bool {
+    let mut components = parent.components();
+    matches!(
+        components.next(),
+        Some(Component::Prefix(prefix))
+            if matches!(prefix.kind(), std::path::Prefix::Disk(_))
+    ) && matches!(components.next(), Some(Component::RootDir))
+}
+
 fn sanitize_loaded_item_paths(item: &mut DownloadItem) {
     item.filename = crate::core::filename::sanitize_windows_filename(&item.filename);
     let has_parent_dir = item
@@ -555,7 +568,7 @@ fn sanitize_loaded_item_paths(item: &mut DownloadItem) {
     } else {
         item.target_path
             .parent()
-            .filter(|p| p.is_absolute())
+            .filter(|p| p.is_absolute() && parent_is_local_disk_path(p))
             .map(Path::to_path_buf)
     };
     match valid_parent {
@@ -1430,6 +1443,71 @@ mod tests {
         assert_eq!(loaded.post_processing[0].id, DownloadId(3));
         assert_eq!(loaded.post_processing[0].target_path, dir.join("_CON.txt"));
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn persisted_state_discards_unc_and_device_target_parents() {
+        let dir = std::env::temp_dir().join(format!(
+            "leanget_state_unc_parent_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        let path = dir.join("state.toml");
+        let row = |id: u64, filename: &str, target_path: PathBuf| DownloadItem {
+            id: DownloadId(id),
+            url: "https://example.com/file.zip".into(),
+            filename: filename.into(),
+            part_path: PathBuf::from("stored.part"),
+            meta_path: PathBuf::from("stored.meta"),
+            target_path,
+            status: DownloadStatus::Paused,
+            total_bytes: Some(1000),
+            downloaded_bytes: 0,
+            speed_bps: 0,
+            eta_secs: None,
+            supports_ranges: false,
+            etag: None,
+            last_modified: None,
+            referrer: None,
+            user_agent: None,
+            cookies: None,
+            had_cookies: false,
+            url_auth_header: None,
+            had_url_auth: false,
+            post_phase: None,
+            post_started_unix: None,
+            created_at_unix: 1,
+            segment_progress: Vec::new(),
+            expected_sha256: None,
+            sha256_verified: None,
+            sha256_error: None,
+            extract_error: None,
+        };
+        let state = PersistedState {
+            items: vec![
+                row(1, "unc.zip", PathBuf::from(r"\\server\share\unc.zip")),
+                row(2, "device.zip", PathBuf::from(r"\\?\C:\Windows\device.zip")),
+                row(3, "ok.zip", PathBuf::from(r"C:\Downloads\ok.zip")),
+            ],
+            ..Default::default()
+        };
+        state.save_to(&path).expect("save state");
+        let loaded = PersistedState::load_from(&path);
+        assert_eq!(loaded.items.len(), 3);
+        assert_eq!(
+            loaded.items[0].target_path,
+            default_download_dir().join("unc.zip")
+        );
+        assert_eq!(
+            loaded.items[1].target_path,
+            default_download_dir().join("device.zip")
+        );
+        assert_eq!(
+            loaded.items[2].target_path,
+            PathBuf::from(r"C:\Downloads\ok.zip")
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 

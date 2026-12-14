@@ -69,15 +69,22 @@ impl ChromiumBrowser {
             r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\{}",
             self.exe_name()
         );
-        [HKEY_LOCAL_MACHINE, HKEY_CURRENT_USER]
-            .into_iter()
-            .find_map(|root| match read_default_sz(root, &subkey) {
-                KeyState::Value(value) => {
-                    let path = PathBuf::from(value.trim().trim_matches('"'));
-                    path.is_file().then_some(path)
+        let read = |root: HKEY, require_program_files: bool| match read_default_sz(root, &subkey) {
+            KeyState::Value(value) => {
+                let path = PathBuf::from(value.trim().trim_matches('"'));
+                if !path.is_file() {
+                    return None;
                 }
-                _ => None,
-            })
+                // RB-10: an HKCU App Paths entry is user-writable; only trust it when it
+                // points into Program Files, never at an arbitrary same-user executable.
+                if require_program_files && !is_under_program_files(&path) {
+                    return None;
+                }
+                Some(path)
+            }
+            _ => None,
+        };
+        read(HKEY_LOCAL_MACHINE, false).or_else(|| read(HKEY_CURRENT_USER, true))
     }
 
     /// Brings up a fresh window of this browser so the user can paste `extensions_url()`.
@@ -120,6 +127,27 @@ impl ChromiumBrowser {
         };
         format!(r"{base}\{extension_id}")
     }
+}
+
+/// True when `path` resolves inside one of the given installation roots (canonicalized so a
+/// symlink/junction or `..` cannot escape the root). Used for the HKCU `App Paths` trust rule.
+fn is_under_any_root(path: &Path, roots: &[PathBuf]) -> bool {
+    let Ok(path) = std::fs::canonicalize(path) else {
+        return false;
+    };
+    roots.iter().any(|root| {
+        std::fs::canonicalize(root)
+            .is_ok_and(|root| path.starts_with(&root))
+    })
+}
+
+fn is_under_program_files(path: &Path) -> bool {
+    let roots: Vec<PathBuf> = ["ProgramFiles", "ProgramFiles(x86)"]
+        .into_iter()
+        .filter_map(std::env::var_os)
+        .map(PathBuf::from)
+        .collect();
+    is_under_any_root(path, &roots)
 }
 
 /// Registers the store extension's external-extension `update_url` in HKCU so the browser prompts
@@ -848,6 +876,25 @@ mod tests {
         assert!(!validate_extension_id("short"));
         assert!(!validate_extension_id("ABCDEFGHIJKLMNOPABCDEFGHIJKLMNOP"));
         assert!(!validate_extension_id("abcdefghijklmnopabcdefghijklmnoq"));
+    }
+
+    #[test]
+    fn hkcu_browser_path_must_stay_inside_its_program_files_root() {
+        let base = std::env::temp_dir().join(format!(
+            "leanget_app_path_rule_{}",
+            std::process::id()
+        ));
+        let root = base.join("ProgramFiles");
+        let inside = root.join("Chrome").join("chrome.exe");
+        let outside = base.join("UserApp").join("chrome.exe");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(inside.parent().expect("inside parent")).expect("mkdir inside");
+        std::fs::create_dir_all(outside.parent().expect("outside parent")).expect("mkdir outside");
+        std::fs::write(&inside, b"exe").expect("write inside");
+        std::fs::write(&outside, b"exe").expect("write outside");
+        assert!(is_under_any_root(&inside, std::slice::from_ref(&root)));
+        assert!(!is_under_any_root(&outside, std::slice::from_ref(&root)));
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

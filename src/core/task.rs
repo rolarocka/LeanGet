@@ -526,7 +526,7 @@ impl DownloadEngine {
                     self.run_single_stream_from_response(item, *resp, cancel_rx, live_bytes)
                         .await?;
                 }
-                Err(RangedOutcome::TotalConflict) => {
+                Err(RangedOutcome::RestartSingleStream) => {
                     // RB-20: the 206 total disagreed with the HEAD probe on a fresh start with
                     // no saved progress. Retry once as a rangeless GET; the segment offsets built
                     // from the stale total (and any bytes already written) are discarded.

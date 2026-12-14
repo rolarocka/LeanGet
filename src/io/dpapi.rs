@@ -1,8 +1,9 @@
 //! DPAPI sealing for secrets that must persist at rest (currently: download referrers,
 //! which often carry signed page-URL tokens). Values are sealed with the current Windows
-//! user's DPAPI master key (`CryptProtectData`, no UI, no entropy blob) and stored as
-//! `dpapi1:<base64>`; other users/machines cannot unseal them, and callers drop the value
-//! (with a log line) instead of guessing.
+//! user's DPAPI master key (`CryptProtectData`, no UI) plus an application-specific entropy
+//! value and stored as `dpapi1:<base64>`; other users/machines cannot unseal them, and
+//! callers drop the value (with a log line) instead of guessing. Blobs sealed by older
+//! builds without the entropy still unseal through the legacy no-entropy fallback (RB-09).
 
 use windows::Win32::Foundation::{HLOCAL, LocalFree};
 use windows::Win32::Security::Cryptography::{
@@ -12,6 +13,19 @@ use windows::core::PCWSTR;
 
 /// Stored-value prefix marking DPAPI-sealed text (versioned for future algorithm changes).
 pub(crate) const SEALED_PREFIX: &str = "dpapi1:";
+
+/// RB-09: static application entropy mixed into new DPAPI seals. The marker is prepended to
+/// the plaintext before sealing so a value sealed with the entropy is distinguishable from a
+/// legacy no-entropy blob without changing the stored `dpapi1:` prefix.
+const APP_ENTROPY: &[u8] = b"LeanGet.DPAPI.v1";
+const ENTROPY_MARKER: &[u8] = b"leanget-dpapi-entropy-v1\0";
+
+fn entropy_blob() -> CRYPT_INTEGER_BLOB {
+    CRYPT_INTEGER_BLOB {
+        cbData: APP_ENTROPY.len() as u32,
+        pbData: APP_ENTROPY.as_ptr().cast_mut(),
+    }
+}
 
 /// RAII owner for a DPAPI output blob (`LocalFree` on drop).
 struct BlobGuard(*mut u8);
@@ -41,16 +55,21 @@ fn protect(data: &[u8]) -> Result<Vec<u8>, String> {
     if data.is_empty() {
         return Err("cannot DPAPI-protect an empty value".to_string());
     }
-    let input = crypt_blob(data)?;
+    let mut marked = Vec::with_capacity(ENTROPY_MARKER.len() + data.len());
+    marked.extend_from_slice(ENTROPY_MARKER);
+    marked.extend_from_slice(data);
+    let input = crypt_blob(&marked)?;
+    let entropy = entropy_blob();
     let mut output = CRYPT_INTEGER_BLOB::default();
-    // SAFETY: `input` borrows `data` for the call only; no prompt struct and no reserved
-    // parameter are used, and the UI-forbidden flag keeps a headless GUI build from ever
-    // showing a DPAPI prompt. The output blob is freed by `BlobGuard` after copying.
+    // SAFETY: `input` borrows `marked` and `entropy` borrows the static APP_ENTROPY for the
+    // call only; no prompt struct and no reserved parameter are used, and the UI-forbidden
+    // flag keeps a headless GUI build from ever showing a DPAPI prompt. The output blob is
+    // freed by `BlobGuard` after copying.
     unsafe {
         CryptProtectData(
             &input,
             PCWSTR::null(),
-            None,
+            Some(&entropy as *const CRYPT_INTEGER_BLOB),
             None,
             None,
             CRYPTPROTECT_UI_FORBIDDEN,
@@ -73,18 +92,16 @@ fn protect(data: &[u8]) -> Result<Vec<u8>, String> {
     Ok(sealed)
 }
 
-fn unprotect(data: &[u8]) -> Result<Vec<u8>, String> {
-    if data.is_empty() {
-        return Err("cannot DPAPI-unprotect an empty value".to_string());
-    }
+fn unprotect_raw(data: &[u8], entropy: Option<&CRYPT_INTEGER_BLOB>) -> Result<Vec<u8>, String> {
     let input = crypt_blob(data)?;
     let mut output = CRYPT_INTEGER_BLOB::default();
-    // SAFETY: same call discipline as `protect`; the output blob is freed after copying.
+    // SAFETY: same call discipline as `protect`; `input` borrows `data` and `entropy`
+    // borrows its caller-owned blob for the call only. The output blob is freed after copying.
     unsafe {
         CryptUnprotectData(
             &input,
             None,
-            None,
+            entropy.map(|blob| blob as *const CRYPT_INTEGER_BLOB),
             None,
             None,
             CRYPTPROTECT_UI_FORBIDDEN,
@@ -104,6 +121,23 @@ fn unprotect(data: &[u8]) -> Result<Vec<u8>, String> {
     let plain = unsafe { std::slice::from_raw_parts(output.pbData, output.cbData as usize) }.to_vec();
     drop(guard);
     Ok(plain)
+}
+
+fn unprotect(data: &[u8]) -> Result<Vec<u8>, String> {
+    if data.is_empty() {
+        return Err("cannot DPAPI-unprotect an empty value".to_string());
+    }
+    let entropy = entropy_blob();
+    match unprotect_raw(data, Some(&entropy)) {
+        // New seals carry the marker; keep the payload explicit so a future entropy version can
+        // migrate cleanly instead of silently returning marked bytes.
+        Ok(plain) => match plain.strip_prefix(ENTROPY_MARKER) {
+            Some(stripped) => Ok(stripped.to_vec()),
+            None => Err("DPAPI value has an unexpected entropy payload marker".to_string()),
+        },
+        // RB-09 migration: blobs sealed by older builds used no entropy.
+        Err(_) => unprotect_raw(data, None),
+    }
 }
 
 fn base64_encode(data: &[u8]) -> String {
@@ -227,6 +261,45 @@ mod tests {
             Some("https://example.com/plain".to_string())
         );
         assert_eq!(seal_for_storage("").expect("empty"), "");
+    }
+
+    /// RB-09 fixture: a blob sealed the way older builds did (no application entropy).
+    fn seal_legacy_without_entropy(plain: &str) -> String {
+        let input = crypt_blob(plain.as_bytes()).expect("legacy blob");
+        let mut output = CRYPT_INTEGER_BLOB::default();
+        // SAFETY: same call discipline as `protect`, with no entropy blob.
+        unsafe {
+            CryptProtectData(
+                &input,
+                PCWSTR::null(),
+                None,
+                None,
+                None,
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut output,
+            )
+            .expect("legacy CryptProtectData");
+        }
+        let guard = BlobGuard(output.pbData);
+        let sealed =
+            unsafe { std::slice::from_raw_parts(output.pbData, output.cbData as usize) }.to_vec();
+        drop(guard);
+        format!("{SEALED_PREFIX}{}", base64_encode(&sealed))
+    }
+
+    #[test]
+    fn legacy_no_entropy_blob_still_unseals() {
+        let legacy = seal_legacy_without_entropy("https://example.com/legacy?token=OLD");
+        assert_eq!(
+            unseal_from_storage(&legacy).expect("legacy unseal").as_deref(),
+            Some("https://example.com/legacy?token=OLD")
+        );
+        // New seals use the entropy path (and still round-trip).
+        let fresh = seal_for_storage("https://example.com/new?token=NEW").expect("seal");
+        assert_eq!(
+            unseal_from_storage(&fresh).expect("fresh unseal").as_deref(),
+            Some("https://example.com/new?token=NEW")
+        );
     }
 
     #[test]

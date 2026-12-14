@@ -84,6 +84,8 @@ pub struct MiniView {
     /// Smoothed total and per-item speeds (the raw engine snapshot jumps at 20 Hz).
     speed_display: SpeedDisplay,
     configured: bool,
+    /// Last window scale factor bits whose native clamp was applied (RB-37: re-clamp on DPI change).
+    applied_scale_bits: Option<u32>,
     last_backdrop: MiniBackdrop,
     last_detail_notify: Instant,
     last_active_at: Instant,
@@ -212,6 +214,7 @@ impl MiniView {
             snapshot,
             speed_display,
             configured: false,
+            applied_scale_bits: None,
             last_backdrop: initial_backdrop,
             last_detail_notify: Instant::now(),
             last_active_at: Instant::now(),
@@ -279,18 +282,28 @@ impl MiniView {
     }
 
     fn ensure_native_topmost_and_clamped(&mut self, window: &mut Window) {
-        if self.configured {
+        let scale = window.scale_factor();
+        if !scale.is_finite() || scale <= 0.0 {
+            return;
+        }
+        if self.configured && self.applied_scale_bits == Some(scale.to_bits()) {
             return;
         }
         let Some(hwnd) = hwnd_from_window(window) else {
             return;
         };
-        self.configured = true;
         let cfg = self.shared.config_snapshot();
-        let _ = configure_mini_window(hwnd);
-        apply_mini_backdrop(hwnd, cfg.mini_backdrop);
-        self.last_backdrop = cfg.mini_backdrop;
-        let scale = window.scale_factor().max(1.0);
+        if !self.configured {
+            self.configured = true;
+            let _ = configure_mini_window(hwnd);
+            apply_mini_backdrop(hwnd, cfg.mini_backdrop);
+            self.last_backdrop = cfg.mini_backdrop;
+        }
+        // RB-37: use the real per-monitor scale factor (do not clamp sub-100 % displays up to
+        // 1.0) and re-clamp whenever the scale changes, so a monitor switch with another DPI
+        // scales and clamps the saved logical size against the new work area instead of keeping
+        // stale physical bounds from the previous monitor.
+        self.applied_scale_bits = Some(scale.to_bits());
         if let Some(current_rect) = get_window_rect(hwnd) {
             let desired_rect = match cfg.mini_window_pos {
                 Some(pos) => {
@@ -1201,7 +1214,10 @@ fn keep_expansion_on_screen(window: &Window, width: f32, height: f32) {
     let Some(rect) = get_window_rect(hwnd) else {
         return;
     };
-    let scale = window.scale_factor().max(1.0);
+    let scale = window.scale_factor();
+    if !scale.is_finite() || scale <= 0.0 {
+        return;
+    }
     // `GetWindowRect` includes the invisible DWM border, so clamping the content size as if it
     // were the window rect left the right/bottom border hanging over the taskbar. The collapsed
     // pill's known content size gives the inset without a second window measurement.

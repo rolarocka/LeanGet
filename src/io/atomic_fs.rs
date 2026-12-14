@@ -168,7 +168,7 @@ fn sweep_stale_tmp_files(path: &Path, file_name: &str) {
 /// `cap` — callers treat that exactly like their existing missing/corrupt
 /// fallbacks, without ever allocating a whole oversized file first.
 pub fn read_capped(path: &Path, cap: usize) -> Option<Vec<u8>> {
-    let mut file = File::open(path).ok()?;
+    let mut file = open_read_no_reparse(path).ok()?;
     let mut buf = Vec::new();
     (&mut file)
         .take((cap as u64).saturating_add(1))
@@ -178,6 +178,81 @@ pub fn read_capped(path: &Path, cap: usize) -> Option<Vec<u8>> {
         return None;
     }
     Some(buf)
+}
+
+/// RB-05: read-only sibling of [`open_no_reparse`]. Opens the final path component with
+/// `FILE_FLAG_OPEN_REPARSE_POINT` so a planted symlink/junction on a state, config, manifest
+/// or discovery file is refused instead of redirecting the read; cloud placeholders are
+/// re-opened only after the handle proves the same file identity (same rule as writes).
+fn open_read_no_reparse(path: &Path) -> std::io::Result<File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Storage::FileSystem::BY_HANDLE_FILE_INFORMATION;
+
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+    const IO_REPARSE_TAG_SYMLINK: u32 = 0xA000_000C;
+    const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
+    let refuse_link = || {
+        std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "path is a symbolic link or junction; refusing to follow it",
+        )
+    };
+    let open = |open_reparse: bool| {
+        let mut opts = OpenOptions::new();
+        opts.read(true);
+        if open_reparse {
+            opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        }
+        opts.open(path)
+    };
+
+    let file = open(true)?;
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: `file` is a valid open handle owned by this scope for the call; `info` is a
+    // valid out-parameter.
+    unsafe {
+        windows::Win32::Storage::FileSystem::GetFileInformationByHandle(
+            windows::Win32::Foundation::HANDLE(file.as_raw_handle()),
+            &mut info,
+        )
+    }
+    .map_err(std::io::Error::from)?;
+    if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT == 0 {
+        return Ok(file);
+    }
+    let tag = reparse_tag_of(windows::Win32::Foundation::HANDLE(
+        file.as_raw_handle(),
+    ))?;
+    if tag == IO_REPARSE_TAG_SYMLINK || tag == IO_REPARSE_TAG_MOUNT_POINT {
+        return Err(refuse_link());
+    }
+    if !is_cloud_reparse_tag(tag) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "path is an unsupported reparse point; refusing to follow it",
+        ));
+    }
+    let first_id = (
+        info.dwVolumeSerialNumber,
+        info.nFileIndexHigh,
+        info.nFileIndexLow,
+    );
+    drop(file);
+    let reopened = open(false)?;
+    let reopened_handle = windows::Win32::Foundation::HANDLE(reopened.as_raw_handle());
+    if file_id_of(reopened_handle)? != first_id {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "path changed identity while opening; refusing to follow it",
+        ));
+    }
+    let reopened_tag = reparse_tag_of(reopened_handle)?;
+    if reopened_tag == IO_REPARSE_TAG_SYMLINK || reopened_tag == IO_REPARSE_TAG_MOUNT_POINT {
+        return Err(refuse_link());
+    }
+    Ok(reopened)
 }
 
 /// Microsoft cloud-filter reparse tags (`IO_REPARSE_TAG_CLOUD*`,
@@ -546,6 +621,22 @@ mod tests {
         ] {
             assert!(!is_cloud_reparse_tag(tag), "{tag:#010x} must not classify as cloud");
         }
+    }
+
+    #[test]
+    fn read_capped_reads_a_regular_file_and_enforces_the_cap() {
+        let dir = std::env::temp_dir().join(format!(
+            "leanget_read_capped_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        let path = dir.join("state.toml");
+        fs::write(&path, b"hello").expect("write");
+        assert_eq!(read_capped(&path, 5), Some(b"hello".to_vec()));
+        assert_eq!(read_capped(&path, 4), None);
+        assert!(read_capped(&dir.join("missing.toml"), 10).is_none());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

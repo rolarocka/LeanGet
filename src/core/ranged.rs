@@ -47,6 +47,26 @@ fn response_validator_mismatch(
         .is_some_and(|value| !value.is_empty() && value != sent)
 }
 
+/// RB-24: true when a 206 does not repeat the same-kind validator we sent in `If-Range`.
+/// Once any bytes are already on disk, a missing response validator cannot prove the server
+/// kept the representation, so the range must not be spliced into the existing `.part`.
+fn response_validator_missing(
+    sent_validator: Option<&str>,
+    response_etag: Option<&str>,
+    response_last_modified: Option<&str>,
+) -> bool {
+    let Some(sent) = sent_validator.map(str::trim).filter(|v| !v.is_empty()) else {
+        return false;
+    };
+    let is_etag = sent.starts_with('"') || sent.starts_with("W/\"");
+    let response = if is_etag {
+        response_etag
+    } else {
+        response_last_modified
+    };
+    response.is_none_or(|value| value.trim().is_empty())
+}
+
 /// Minimum size of the stolen half when rebalancing an unfinished segment to an idle worker.
 pub(in crate::core) const MIN_SPLIT_HALF_BYTES: u64 = 512 * 1024;
 
@@ -66,9 +86,10 @@ pub(in crate::core) enum TaskAbort {
 
 pub(in crate::core) enum RangedOutcome {
     ServerRestarted(Box<Response>),
-    /// RB-20: the 206 total disagreed with the probe on a fresh start with no saved progress;
-    /// the caller must discard the segment layout and retry once as a rangeless GET.
-    TotalConflict,
+    /// RB-20 / RB-24: the ranged path cannot be trusted (fresh-start 206 total disagreed with
+    /// the probe, or a resumed 206 omitted the If-Range validator); the caller discards the
+    /// segment layout and retry once as a rangeless GET.
+    RestartSingleStream,
     Abort {
         abort: TaskAbort,
         part_synced: bool,
@@ -89,7 +110,7 @@ pub(in crate::core) enum SegmentErr {
     Removed,
     SiblingRestarted,
     RestartWithResponse(Box<Response>),
-    TotalConflict,
+    RestartSingleStream,
     Failed(String),
 }
 
@@ -127,7 +148,7 @@ pub(in crate::core) fn map_segment_err(err: SegmentErr, stop: StopReason) -> Tas
         SegmentErr::Failed(_) if stop == StopReason::Pause => TaskAbort::Paused,
         SegmentErr::Failed(_) if stop == StopReason::CancelRemove => TaskAbort::Removed,
         SegmentErr::Failed(msg) => TaskAbort::Failed(msg),
-        SegmentErr::TotalConflict => {
+        SegmentErr::RestartSingleStream => {
             TaskAbort::Failed("server total changed during a fresh download".to_string())
         }
         SegmentErr::SiblingRestarted | SegmentErr::RestartWithResponse(_) => {
@@ -425,8 +446,8 @@ impl DownloadEngine {
         let expected_total = meta.total_bytes;
         // RB-20: only a fresh start (no saved progress) may adopt a differing 206 total by
         // falling back to a rangeless GET; resumed partial data must keep failing on a mismatch.
-        let allow_total_conflict_fallback =
-            !meta.segments.iter().any(|segment| segment.downloaded > 0);
+        let had_progress = meta.segments.iter().any(|segment| segment.downloaded > 0);
+        let allow_total_conflict_fallback = !had_progress;
         let healthy_workers = Arc::new(AtomicUsize::new(0));
         let allow_retries = self.read_idle_timeout >= Duration::from_secs(5);
         let worker_count = {
@@ -652,7 +673,7 @@ impl DownloadEngine {
                                 // RB-20: an overstated HEAD total builds segments past the real
                                 // body; fall back to a rangeless GET instead of failing forever.
                                 let _ = restart_signal.send_replace(true);
-                                return Err(AttemptFailure::Fatal(SegmentErr::TotalConflict));
+                                return Err(AttemptFailure::Fatal(SegmentErr::RestartSingleStream));
                             }
                             if status != StatusCode::PARTIAL_CONTENT {
                                 if is_retryable_status(status) {
@@ -764,7 +785,7 @@ impl DownloadEngine {
                                 // RB-20: the probe total is stale on a fresh start with no
                                 // progress; stop the segment workers and retry as a single stream.
                                 let _ = restart_signal.send_replace(true);
-                                return Err(AttemptFailure::Fatal(SegmentErr::TotalConflict));
+                                return Err(AttemptFailure::Fatal(SegmentErr::RestartSingleStream));
                             }
                             // End sanity: must not precede the start, and must
                             // stay inside the announced total. (An end short of
@@ -793,17 +814,36 @@ impl DownloadEngine {
                             // If-Range was sent, but a non-conforming server
                             // can still answer 206 for a changed file of the
                             // same size: compare its validator with ours.
+                            let response_etag =
+                                resp.headers().get(ETAG).and_then(|v| v.to_str().ok());
+                            let response_lm = resp
+                                .headers()
+                                .get(LAST_MODIFIED)
+                                .and_then(|v| v.to_str().ok());
                             if response_validator_mismatch(
                                 validator.as_deref(),
-                                resp.headers().get(ETAG).and_then(|v| v.to_str().ok()),
-                                resp.headers()
-                                    .get(LAST_MODIFIED)
-                                    .and_then(|v| v.to_str().ok()),
+                                response_etag,
+                                response_lm,
                             ) {
                                 return Err(AttemptFailure::Fatal(SegmentErr::Failed(
                                     "server file changed during download (validator mismatch on a ranged response)"
                                         .to_string(),
                                 )));
+                            }
+                            // RB-24: a resume/retry with bytes already on disk requires the 206
+                            // to repeat the strong validator sent in If-Range; otherwise the
+                            // server may have ignored If-Range and spliced a changed file.
+                            if (had_progress || seg.downloaded.load(Ordering::Relaxed) > 0)
+                                && response_validator_missing(
+                                    validator.as_deref(),
+                                    response_etag,
+                                    response_lm,
+                                )
+                            {
+                                let _ = restart_signal.send_replace(true);
+                                return Err(AttemptFailure::Fatal(
+                                    SegmentErr::RestartSingleStream,
+                                ));
                             }
                             if let (Some(expected), Some(actual)) = (expected_total, actual_total)
                                 && actual != expected
@@ -1080,7 +1120,7 @@ impl DownloadEngine {
                                 restart_resp = Some(*resp);
                             }
                         }
-                        Ok(Err(SegmentErr::TotalConflict)) => {
+                        Ok(Err(SegmentErr::RestartSingleStream)) => {
                             total_conflict = true;
                             let _ = restart_tx.send_replace(true);
                         }
@@ -1112,7 +1152,7 @@ impl DownloadEngine {
             return Err(RangedOutcome::ServerRestarted(Box::new(resp)));
         }
         if total_conflict {
-            return Err(RangedOutcome::TotalConflict);
+            return Err(RangedOutcome::RestartSingleStream);
         }
 
         if let Some(err) = first_error {
@@ -1350,6 +1390,20 @@ mod tests {
         // Nothing sent / nothing returned: no check possible.
         assert!(!response_validator_mismatch(None, Some("\"abc\""), None));
         assert!(!response_validator_mismatch(Some("\"abc\""), None, None));
+    }
+
+    #[test]
+    fn response_validator_missing_requires_the_same_kind_we_sent() {
+        let lm = "Wed, 21 Oct 2015 07:28:00 GMT";
+        assert!(response_validator_missing(Some("\"abc\""), None, Some(lm)));
+        assert!(!response_validator_missing(
+            Some("\"abc\""),
+            Some("\"abc\""),
+            None
+        ));
+        assert!(response_validator_missing(Some(lm), Some("\"abc\""), None));
+        assert!(!response_validator_missing(Some(lm), None, Some(lm)));
+        assert!(!response_validator_missing(None, None, None));
     }
 
     #[tokio::test]
