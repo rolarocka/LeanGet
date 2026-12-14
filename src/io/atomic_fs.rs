@@ -467,6 +467,36 @@ fn open_verified_no_reparse(
     Ok(reopened)
 }
 
+/// Marks an open file sparse (`FSCTL_SET_SPARSE`) so growing it with `set_len` does not
+/// force NTFS to synchronously zero-fill the valid-data length once a multi-segment download
+/// writes near the end (P-03). Best-effort: returns `false` on filesystems that do not
+/// support sparse files (FAT32/exFAT) and leaves the file untouched and usable.
+pub fn try_enable_sparse(file: &File) -> bool {
+    use std::os::windows::io::AsRawHandle;
+
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::IO::DeviceIoControl;
+    use windows::Win32::System::Ioctl::{FILE_SET_SPARSE_BUFFER, FSCTL_SET_SPARSE};
+
+    let input = FILE_SET_SPARSE_BUFFER { SetSparse: true };
+    let mut returned: u32 = 0;
+    // SAFETY: `file` is a valid open handle owned by the caller for the duration of the
+    // call; `input` and `returned` are valid in/out buffers sized for FSCTL_SET_SPARSE.
+    unsafe {
+        DeviceIoControl(
+            HANDLE(file.as_raw_handle()),
+            FSCTL_SET_SPARSE,
+            Some(&input as *const FILE_SET_SPARSE_BUFFER as *const std::ffi::c_void),
+            std::mem::size_of::<FILE_SET_SPARSE_BUFFER>() as u32,
+            None,
+            0,
+            Some(&mut returned as *mut u32),
+            None,
+        )
+    }
+    .is_ok()
+}
+
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), FsError> {
     write_atomic_with(path, bytes, |_| Ok(()))
 }
@@ -1062,6 +1092,40 @@ mod tests {
             "writing must not recreate or follow the stale path"
         );
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn try_enable_sparse_keeps_set_len_and_a_high_offset_write_working() {
+        use std::os::windows::fs::FileExt;
+
+        let dir = std::env::temp_dir().join(format!("leanget_sparse_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        let path = dir.join("sparse.bin");
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&path)
+            .expect("open");
+        // Best-effort: FAT32/exFAT refuse FSCTL_SET_SPARSE and keep a regular zero-filled
+        // file; the download path must work either way.
+        let sparse = try_enable_sparse(&file);
+        let total = 8 * 1024 * 1024u64;
+        file.set_len(total).expect("set_len");
+        file.seek_write(&[0xABu8; 4096], total - 4096).expect("write tail");
+        let mut tail = [0u8; 4];
+        file.seek_read(&mut tail, total - 4096).expect("read tail");
+        assert_eq!(tail, [0xAB; 4]);
+        let mut head = [0u8; 4];
+        file.seek_read(&mut head, 0).expect("read head");
+        assert_eq!(
+            head, [0; 4],
+            "a high-offset write must not disturb the zero gap (sparse={sparse})"
+        );
+        drop(file);
         let _ = fs::remove_dir_all(&dir);
     }
 

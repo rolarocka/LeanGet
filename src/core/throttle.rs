@@ -56,6 +56,12 @@ impl GlobalThrottle {
     where
         F: std::future::Future<Output = ()>,
     {
+        // P-04: unlimited (the default) and zero-byte chunks grant immediately without
+        // building the select!/future pair for every transport chunk. Callers re-check
+        // their stop flag right after this returns, so a pending cancel is still honoured.
+        if bytes == 0 || self.rate_bps.load(Ordering::Relaxed) == 0 {
+            return true;
+        }
         tokio::select! {
             biased;
             () = cancelled => false,

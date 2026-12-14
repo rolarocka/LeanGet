@@ -163,6 +163,42 @@ pub(in crate::core) async fn save_part_meta_async(path: PathBuf, meta: &PartMeta
         .unwrap_or(false)
 }
 
+/// A meta URL and its DPAPI ciphertext sealed once per ranged session (P-02). Kept only in
+/// memory; the plaintext mirrors `PartMeta::url`.
+#[derive(Debug, Clone)]
+pub(in crate::core) struct PresealedMetaUrl {
+    plain: String,
+    sealed: String,
+}
+
+/// Seals `url` once for reuse by the periodic resume-metadata saves (P-02), avoiding one
+/// DPAPI/LSASS round-trip per tick. `None` when sealing fails: the periodic save then falls
+/// back to the per-save sealing path with its refusal semantics unchanged.
+pub(in crate::core) fn preseal_meta_url(url: &str) -> Option<PresealedMetaUrl> {
+    crate::io::dpapi::seal_for_storage(url)
+        .ok()
+        .map(|sealed| PresealedMetaUrl {
+            plain: url.to_string(),
+            sealed,
+        })
+}
+
+/// Like [`save_part_meta_async`], reusing the session's presealed ciphertext while the meta URL
+/// is still `presealed.plain`; otherwise seals per save (P-02).
+pub(in crate::core) async fn save_part_meta_presealed_async(
+    path: PathBuf,
+    meta: &PartMeta,
+    presealed: Option<&PresealedMetaUrl>,
+) -> bool {
+    let meta = meta.clone();
+    let presealed = presealed.cloned();
+    tokio::task::spawn_blocking(move || {
+        save_part_meta_owned_presealed(&path, meta, presealed.as_ref())
+    })
+    .await
+    .unwrap_or(false)
+}
+
 /// Best-effort removal off the async worker threads.
 pub(in crate::core) async fn remove_file_async(path: PathBuf) {
     let _ = tokio::task::spawn_blocking(move || fs::remove_file(path)).await;
@@ -211,6 +247,20 @@ pub(in crate::core) fn save_part_meta(path: &Path, meta: &PartMeta) -> bool {
 /// R19): the caller hands over a clone so the seal can replace the URL
 /// in place while the caller's in-memory meta stays plaintext.
 fn save_part_meta_owned(path: &Path, stored: PartMeta) -> bool {
+    save_part_meta_with(path, stored, crate::io::dpapi::seal_for_storage)
+}
+
+fn save_part_meta_owned_presealed(
+    path: &Path,
+    mut stored: PartMeta,
+    presealed: Option<&PresealedMetaUrl>,
+) -> bool {
+    if let Some(presealed) = presealed
+        && stored.url == presealed.plain
+    {
+        stored.url = presealed.sealed.clone();
+        return encode_and_write_part_meta(path, &stored);
+    }
     save_part_meta_with(path, stored, crate::io::dpapi::seal_for_storage)
 }
 
@@ -291,7 +341,7 @@ fn note_seal_failure(path: &Path, err: &str) {
 /// round-trip can never pass the `m.url == item.url` resume gate anyway, so
 /// writing one would only leave a file that looks resumable but always
 /// fresh-starts; refusing loses only this tick's resume snapshot (the next
-/// 5 s tick retries the seal) and never weakens confidentiality.
+/// periodic tick retries the seal) and never weakens confidentiality.
 fn save_part_meta_with<F>(path: &Path, mut stored: PartMeta, seal: F) -> bool
 where
     F: FnOnce(&str) -> Result<String, String>,
@@ -303,7 +353,12 @@ where
             return false;
         }
     };
-    let bytes = match serde_json::to_vec(&stored) {
+    encode_and_write_part_meta(path, &stored)
+}
+
+/// Serializes and atomically writes a meta whose URL is already sealed.
+fn encode_and_write_part_meta(path: &Path, stored: &PartMeta) -> bool {
+    let bytes = match serde_json::to_vec(stored) {
         Ok(bytes) => bytes,
         Err(err) => {
             note_throttled_save_failure(
@@ -382,6 +437,36 @@ mod tests {
 
         remove_file_async(path.clone()).await;
         assert!(!path.exists(), "remove_file_async must delete the file");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn presealed_meta_url_is_reused_and_falls_back_for_a_different_url() {
+        let dir = temp_dir("preseal");
+        fs::create_dir_all(&dir).expect("mkdir");
+        let path = dir.join("download.leanget.meta");
+        let meta = sample_meta();
+        let presealed = preseal_meta_url(&meta.url).expect("preseal");
+
+        assert!(save_part_meta_owned_presealed(
+            &path,
+            meta.clone(),
+            Some(&presealed)
+        ));
+        let raw = fs::read_to_string(&path).expect("read meta");
+        assert!(raw.contains("dpapi1:"), "meta URL must be sealed: {raw}");
+        assert_eq!(load_part_meta(&path), Some(meta));
+
+        // A meta whose URL no longer matches the presealed plaintext seals normally.
+        let mut other = sample_meta();
+        other.url = "https://example.org/other.bin".to_string();
+        assert!(save_part_meta_owned_presealed(
+            &path,
+            other.clone(),
+            Some(&presealed)
+        ));
+        assert_eq!(load_part_meta(&path), Some(other));
 
         let _ = fs::remove_dir_all(&dir);
     }

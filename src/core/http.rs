@@ -19,6 +19,7 @@ use crate::core::ranged::TaskAbort;
 
 pub(in crate::core) const MULTI_SEGMENT_MIN_BYTES: u64 = 64 * 1024;
 
+#[cfg(test)]
 pub(in crate::core) fn build_http_client(proxy_url: Option<&str>) -> Result<Client, EngineError> {
     build_http_client_with_redirects(proxy_url, true)
 }
@@ -61,7 +62,13 @@ fn build_http_client_with_redirects(
         .no_gzip()
         // reqwest would otherwise set `Referer: <previous hop URL>` on every redirect, leaking a
         // download URL with signed query tokens to the redirect target.
-        .referer(false);
+        .referer(false)
+        // P-05: without explicit windows HTTP/2 flow control stays at the 64 KiB default,
+        // capping high-BDP CDN traffic (GitHub/Cloudflare); an adaptive window scales with
+        // the connection's bandwidth-delay product, the explicit sizes are the starting point.
+        .http2_adaptive_window(true)
+        .http2_initial_stream_window_size(2u32 * 1024 * 1024)
+        .http2_initial_connection_window_size(8u32 * 1024 * 1024);
     if let Some(raw) = proxy_url.as_deref() {
         let proxy = Proxy::all(raw).map_err(EngineError::ClientInit)?;
         builder = builder.proxy(proxy);
@@ -671,7 +678,7 @@ impl DownloadEngine {
         item: &DownloadItem,
         cancel_rx: &watch::Receiver<StopReason>,
     ) -> Result<ProbeResult, TaskAbort> {
-        let client = self.http_client();
+        let client = self.transfer_http_client();
         let head_req = self
             .attach_headers(client.head(&item.url), item, &item.url, false)
             .header(ACCEPT_ENCODING, "identity");
@@ -716,7 +723,10 @@ impl DownloadEngine {
             if !advertises_ranges
                 && head_probe.total_bytes.is_some_and(|n| n >= MULTI_SEGMENT_MIN_BYTES)
             {
-                match self.range_probe(item, cancel_rx).await {
+                match self
+                    .range_probe(item, Some(&head_probe.final_url), cancel_rx)
+                    .await
+                {
                     Ok(probe) if probe.supports_ranges => return Ok(probe),
                     Ok(probe) => {
                         return Ok(ProbeResult {
@@ -740,20 +750,25 @@ impl DownloadEngine {
             return Ok(head_probe);
         }
 
-        self.range_probe(item, cancel_rx).await
+        self.range_probe(item, None, cancel_rx).await
     }
 
     /// GET with `Range: bytes=0-0` to learn range support and the total size when HEAD is
     /// rejected or does not advertise ranges (RB-22). A failing GET reports its own status.
+    /// `resolved_url` is the HEAD response's final URL when HEAD already followed redirects, so
+    /// the confirmation GET does not walk the same redirect chain a second time (P-06).
     async fn range_probe(
         &self,
         item: &DownloadItem,
+        resolved_url: Option<&str>,
         cancel_rx: &watch::Receiver<StopReason>,
     ) -> Result<ProbeResult, TaskAbort> {
-        let get_req = self
-            .build_get_request(item)
-            .header(RANGE, "bytes=0-0")
-            .header(ACCEPT_ENCODING, "identity");
+        let get_req = match resolved_url {
+            Some(url) => self.build_get_request_url(url, item),
+            None => self.build_get_request(item),
+        }
+        .header(RANGE, "bytes=0-0")
+        .header(ACCEPT_ENCODING, "identity");
         let get_resp = self
             .send_with_cancel_redirectless(get_req, cancel_rx)
             .await?;
@@ -834,13 +849,13 @@ impl DownloadEngine {
     /// Probe GET to the original URL. Like the probe HEAD it may still be redirected, so the
     /// referrer is origin-only (see [`Self::attach_headers`]).
     pub(in crate::core) fn build_get_request(&self, item: &DownloadItem) -> reqwest::RequestBuilder {
-        let client = self.http_client();
+        let client = self.transfer_http_client();
         self.attach_headers(client.get(&item.url), item, &item.url, false)
     }
 
     /// GET to the resolved `probe.final_url`, where the redirect chain was already followed.
     pub(in crate::core) fn build_get_request_url(&self, url: &str, item: &DownloadItem) -> reqwest::RequestBuilder {
-        let client = self.http_client();
+        let client = self.transfer_http_client();
         self.attach_headers(client.get(url), item, url, true)
     }
 
@@ -1941,6 +1956,68 @@ mod tests {
             "the cross-origin hop must not receive a referrer"
         );
         assert_eq!(target_get.header("cookie"), None, "cookie leaked to target");
+
+        source_server.abort();
+        target_server.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // P-06: when HEAD already resolved a redirect, the confirmation Range GET must go to the
+    // final URL instead of walking the redirect chain a second time.
+    #[tokio::test]
+    async fn range_probe_after_redirect_head_does_not_replay_the_redirect_chain() {
+        let dir = fresh_dir("p06_redirect_probe");
+        let body = payload(100_000);
+        let target_body = body.clone();
+        let (target_url, target_log, target_server) = spawn_script_server(Arc::new(
+            move |req: &ParsedReq| {
+                if req.method.eq_ignore_ascii_case("HEAD") {
+                    // No Accept-Ranges: HEAD success forces the Range GET confirmation.
+                    return vec![Step::Write(head_ok(target_body.len(), ""))];
+                }
+                let (s, e) = req.range().unwrap_or((0, target_body.len() - 1));
+                let chunk = target_body[s..=e].to_vec();
+                vec![
+                    Step::Write(partial_head(s, e, target_body.len(), "")),
+                    Step::Write(chunk),
+                ]
+            },
+        ))
+        .await;
+
+        let location = target_url.clone();
+        let (source_url, source_log, source_server) = spawn_script_server(Arc::new(move |_req| {
+            vec![Step::Write(
+                format!(
+                    "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+                .into_bytes(),
+            )]
+        }))
+        .await;
+
+        let engine = engine_for(&dir, |_| {});
+        let mut rx = engine.subscribe();
+        let id = add_url(&engine, &source_url);
+        let done = wait_within(&mut rx, id, is_final, 10).await.expect("final");
+        assert!(matches!(done.status, DownloadStatus::Completed), "{:?}", done.status);
+        assert_eq!(fs::read(&done.target_path).expect("read"), body);
+
+        let source_gets = source_log
+            .lock()
+            .expect("source log")
+            .iter()
+            .filter(|r| r.method.eq_ignore_ascii_case("GET"))
+            .count();
+        assert_eq!(source_gets, 0, "the range probe must not re-run the source redirect chain");
+        assert!(
+            target_log
+                .lock()
+                .expect("target log")
+                .iter()
+                .any(|r| r.method.eq_ignore_ascii_case("GET")),
+            "the probe GET must go directly to the resolved final URL"
+        );
 
         source_server.abort();
         target_server.abort();

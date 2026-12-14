@@ -468,6 +468,9 @@ impl DownloadEngine {
                     ));
                 }
                 let file = atomic_fs::open_no_reparse(&part_path, true, false)?;
+                // P-03: sparse before set_len so a worker writing near the end of a multi-GB
+                // file does not make NTFS synchronously zero-fill the whole valid-data gap.
+                let _ = atomic_fs::try_enable_sparse(&file);
                 file.set_len(total_bytes)?;
                 Ok::<_, std::io::Error>(file)
             })

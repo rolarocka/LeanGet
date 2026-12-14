@@ -17,7 +17,7 @@ use crate::core::filename::{
 };
 use crate::core::hash::extract_sha256_from_text;
 use crate::core::http::{
-    ProbeResult, build_http_client, build_redirectless_http_client, canonical_url,
+    ProbeResult, build_redirectless_http_client, canonical_url,
     header_value_is_valid, referer_for_request, same_origin, sanitize_stored_url,
     strip_url_userinfo, strip_url_userinfo_str,
 };
@@ -83,8 +83,13 @@ impl EngineError {
 }
 
 pub fn build_engine_runtime() -> Result<tokio::runtime::Runtime, std::io::Error> {
+    // P-05: two workers starved up to 48 rustls streams plus the ticker; scale with the
+    // machine but keep the cap modest for the UI thread and the blocking pool.
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get().clamp(2, 4))
+        .unwrap_or(2);
     tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
+        .worker_threads(workers)
         .thread_name("leanget-net")
         .enable_all()
         .build()
@@ -276,9 +281,10 @@ impl EngineState {
 
 pub struct DownloadEngine {
     pub(in crate::core) runtime: tokio::runtime::Handle,
-    pub(in crate::core) client: RwLock<Client>,
-    /// Same transport/proxy settings, but without automatic redirects, for transfers that
-    /// rebuild each hop to strip the referrer on an origin change.
+    /// Transport/proxy settings without automatic redirects: probe and transfer paths
+    /// rebuild each hop through the origin guard to strip the referrer on a cross-origin
+    /// redirect. The single client for all engine traffic (P-05 removed the unused
+    /// follow-redirects duplicate).
     /// Shared so ranged workers can re-read the current client before every attempt: a proxy
     /// change in Settings then applies to segments that have not started yet (LG-015).
     pub(in crate::core) transfer_client: Arc<RwLock<Client>>,
@@ -414,17 +420,12 @@ impl DownloadEngine {
         header_timeout: Duration,
     ) -> Result<Arc<Self>, EngineError> {
         let proxy_url = config.proxy_url.as_deref();
-        let (client, transfer_client, proxy_error) = match build_http_client(proxy_url) {
-            Ok(client) => (
-                client,
-                build_redirectless_http_client(proxy_url)?,
-                None,
-            ),
+        let (transfer_client, proxy_error) = match build_redirectless_http_client(proxy_url) {
+            Ok(client) => (client, None),
             Err(err) if proxy_url.is_some() => {
                 // An invalid proxy must not exit before the UI: keep the app open and block
                 // downloads so an intended proxy never degrades silently to a direct connection.
                 (
-                    build_http_client(None)?,
                     build_redirectless_http_client(None)?,
                     Some(err.proxy_reason()),
                 )
@@ -503,7 +504,6 @@ impl DownloadEngine {
 
         Ok(Arc::new(Self {
             runtime,
-            client: RwLock::new(client),
             transfer_client: Arc::new(RwLock::new(transfer_client)),
             proxy_error: RwLock::new(proxy_error),
             read_idle_timeout,
@@ -868,13 +868,6 @@ impl DownloadEngine {
         (cancel_rx, live_bytes)
     }
 
-    pub(in crate::core) fn http_client(&self) -> Client {
-        self.client
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-    }
-
     pub(in crate::core) fn transfer_http_client(&self) -> Client {
         self.transfer_client
             .read()
@@ -908,15 +901,9 @@ impl DownloadEngine {
         {
             return Err(EngineError::ShuttingDown);
         }
-        let next = build_http_client(proxy_url).inspect_err(|err| {
-            self.set_proxy_error(Some(err.proxy_reason()));
-        })?;
         let next_transfer = build_redirectless_http_client(proxy_url).inspect_err(|err| {
             self.set_proxy_error(Some(err.proxy_reason()));
         })?;
-        if let Ok(mut guard) = self.client.write() {
-            *guard = next;
-        }
         if let Ok(mut guard) = self.transfer_client.write() {
             *guard = next_transfer;
         }

@@ -4823,3 +4823,23 @@ The `workflow_dispatch` dry-run was not triggered (Actions billing block unchang
 this pass). Post-merge cleanup: the untracked `packaging/velopack-spike/` results were removed
 and the merged remote branches `fix/p3-wave2`..`fix/p3-wave5` were deleted through the GitHub
 API (the shell tool policy blocks `git push --delete`); `origin` now has only `main`.
+
+## 85. Performance pass P-01..P-13 - wave S1a (P-02/P-03/P-04/P-05/P-06), 2026-12-14
+
+Branch `fix/perf-s1a` off `main` @ `50b69bb`. No new crate: `Cargo.toml` enables the
+already-locked `reqwest` `http2` feature (h2/hyper are already in `Cargo.lock` via gpui;
+the lock only gains the `h2` edge on reqwest) and the `windows` feature `Win32_System_Ioctl`
+for `FSCTL_SET_SPARSE`. Baseline before the pass: tick benchmark 9.512us / 59.353us / 228.789us
+for 100 / 1000 / 5000 rows; `leanget.exe` 12,593,152 B; `leanget-host.exe` 372,224 B.
+
+| Finding | Change | Test |
+|---|---|---|
+| P-04 | `GlobalThrottle::acquire_unless` returns immediately when unlimited (or zero bytes), before building the per-chunk `select!`; callers re-check their stop flag right after | existing `core::throttle` tests |
+| P-05 | `build_http_client_with_redirects` enables HTTP/2 adaptive windows (2 MiB stream / 8 MiB connection start); `build_engine_runtime` scales workers to `available_parallelism().clamp(2, 4)`; the unused follow-redirects `DownloadEngine::client` / `http_client()` is gone and probe/transfer request builders use `transfer_http_client()`; `build_http_client` is `#[cfg(test)]` only | `cargo test` (incl. probe/redirect/gzip suites), `cargo clippy --all-targets -D warnings` |
+| P-06 | `range_probe` takes an optional resolved URL: when HEAD succeeded without `Accept-Ranges`, the confirmation Range GET targets `head_probe.final_url` (origin-guarded headers as for the transfer) instead of replaying the redirect chain; HEAD-failure path unchanged | new `core::http::tests::range_probe_after_redirect_head_does_not_replay_the_redirect_chain` |
+| P-03 | new `atomic_fs::try_enable_sparse` (`DeviceIoControl` + `FSCTL_SET_SPARSE`, best-effort, `// SAFETY:`); called before `file.set_len(total_bytes)` in the ranged reserve path | new `io::atomic_fs::tests::try_enable_sparse_keeps_set_len_and_a_high_offset_write_working` |
+| P-02 | `META_FLUSH_INTERVAL` 5 s -> 10 s; URL presealed once per ranged session (`preseal_meta_url` + `save_part_meta_presealed_async`, fallback to per-save sealing with identical refusal semantics); periodic tick syncs counters but skips `FlushFileBuffers` + meta save when the segment sum did not change since the last successful durable save (updated only on success); pause/abort/completion final flush unchanged | new `core::part_file::tests::presealed_meta_url_is_reused_and_falls_back_for_a_different_url`; `tests/crash_resume.rs` drip slowed (60 ms -> 110 ms per 16 KiB chunk) so the transfer is still active at the 10 s tick; assertions unchanged |
+
+PC gate on `fix/perf-s1a` (after the crash_resume fixture timing change):
+
+> `[PASS] verify (12 gates, 215.2s): clippy, test, node-batch, node-sender, node-protocol, node-eligibility, node-timeout, node-router, node-sign-release-feed, whitespace, release, smoke`

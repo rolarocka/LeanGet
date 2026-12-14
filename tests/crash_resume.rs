@@ -111,7 +111,9 @@ fn spawn_drip_server(body: Arc<Vec<u8>>) -> (String, SeenRequests) {
                             return;
                         }
                         let _ = stream.flush();
-                        thread::sleep(Duration::from_millis(60));
+                        // Slow enough that the download is still running when the periodic
+                        // resume-metadata tick (10 s) records mid-transfer progress.
+                        thread::sleep(Duration::from_millis(110));
                     }
                     seen.lock()
                         .expect("seen")
@@ -177,8 +179,9 @@ async fn kill_mid_write_then_resume_completes_byte_identical_via_ranges() {
             ..Default::default()
         })
         .expect("add");
-    // Wait until the .meta file itself records real progress (it flushes every 5 s), so
-    // the crash lands with meta offsets worth resuming from — not just live counters.
+    // Wait until the .meta file itself records real progress (it flushes on the periodic
+    // 10 s tick), so the crash lands with meta offsets worth resuming from - not just live
+    // counters.
     let engine1_poll = Arc::clone(&engine1);
     let meta_downloaded_of = |engine: &DownloadEngine| -> u64 {
         let Some(item) = engine

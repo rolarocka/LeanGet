@@ -388,7 +388,7 @@ async fn flush_single_stream(
 /// How often running segments force their bytes and resume metadata to disk. Each round flushes
 /// the disk cache once per download; pause, abort and completion flush on their own, so this only
 /// bounds what a crash or power loss has to fetch again.
-const META_FLUSH_INTERVAL: Duration = Duration::from_secs(5);
+const META_FLUSH_INTERVAL: Duration = Duration::from_secs(10);
 
 impl DownloadEngine {
     pub(in crate::core) async fn run_ranged_segments(
@@ -404,6 +404,13 @@ impl DownloadEngine {
             cancel_rx,
             live_bytes,
         } = context;
+        // P-02: seal the meta URL once for the whole session; periodic saves reuse the
+        // ciphertext instead of one DPAPI/LSASS RPC per tick. A failed seal degrades to the
+        // ordinary per-save sealing path (with its refusal and throttled-note semantics).
+        let presealed_url = preseal_meta_url(&meta.url);
+        // Bytes already made durable before this session started (task.rs saves the fresh
+        // meta right before starting the workers).
+        let mut last_flushed_bytes: u64 = meta.segments.iter().map(|s| s.downloaded).sum();
         let work_segments: Vec<Arc<ActiveSegment>> = meta
             .segments
             .iter()
@@ -1099,13 +1106,26 @@ impl DownloadEngine {
                     // WHY: snapshot the counters first, then make those bytes durable, and only
                     // then persist the meta: it must never claim bytes the disk may not hold.
                     // WHY (AIO P2-1): the snapshot waits on segment locks that a slow positional
-                    // write can hold for seconds; it runs on the blocking pool so the two Tokio
+                    // write can hold for seconds; it runs on the blocking pool so the Tokio
                     // workers keep servicing body reads.
                     let synced_meta =
                         sync_meta_from_work_async(Arc::clone(&work_table), meta).await;
                     *meta = synced_meta;
-                    if sync_part_file(&shared_file).await {
-                        let _ = save_part_meta_async(item.meta_path.clone(), meta).await;
+                    // P-02: a tick with no new bytes would only pay a whole-file
+                    // FlushFileBuffers plus a meta rewrite, so skip it entirely.
+                    let synced_bytes: u64 = meta.segments.iter().map(|s| s.downloaded).sum();
+                    if synced_bytes == last_flushed_bytes {
+                        continue;
+                    }
+                    if sync_part_file(&shared_file).await
+                        && save_part_meta_presealed_async(
+                            item.meta_path.clone(),
+                            meta,
+                            presealed_url.as_ref(),
+                        )
+                        .await
+                    {
+                        last_flushed_bytes = synced_bytes;
                     }
                 }
                 _ = restart_rx.changed() => {}
