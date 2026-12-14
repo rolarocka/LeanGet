@@ -232,6 +232,9 @@ pub struct EngineSnapshot {
     pub items: Arc<VecDeque<Arc<DownloadItem>>>,
     pub total_speed_bps: u64,
     pub active_count: usize,
+    /// `(id, speed_bps)` of the active rows only (typically 0-6 entries), so UI smoothers can
+    /// update the live rows without scanning the whole history at 20 Hz (P-09).
+    pub active_speeds: Vec<(DownloadId, u64)>,
     /// Number of tasks that are still running, including post-processing whose row was already
     /// removed. `active_count` counts rows by status, so a removed `Finalizing` row is invisible
     /// there; quit and power decisions must use this instead.

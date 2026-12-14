@@ -25,7 +25,7 @@ use crate::io::win32_window::{
 };
 use crate::ui::settings_view::{SettingsBack, SettingsView};
 use crate::ui::text_input::TextInput;
-use crate::ui::theme::{ThemeTokens, metrics};
+use crate::ui::theme::{ThemeCache, ThemeTokens, metrics};
 use crate::ui::{
     AppMode, FOCUS_MODE_BPS, SharedAppContext, SpeedDisplay, detect_direct_download_url,
     extract_http_urls, extract_urls_from_external_paths, finalizing_label, format_bytes,
@@ -55,6 +55,10 @@ const MAX_CUSTOM_LIMIT_MB_S: f64 = 1_000_000.0;
 
 /// Stable element/focus IDs reused every frame for the segmented filter row.
 const FILTER_CHIP_IDS: [&str; 5] = ["flt-All", "flt-Active", "flt-Paused", "flt-Done", "flt-Failed"];
+
+/// Cache for the clipboard duplicate-URL check: key `(clipboard fingerprint, ids_revision)`
+/// plus the cached "already listed" answer (P-10).
+type ClipboardListedCache = Option<((Option<(usize, u64)>, u64), bool)>;
 /// Stable element/focus IDs for the speed-menu pills, so the 20 Hz render allocates none.
 const SPEED_PILLS: [(&str, &str, u64); 4] = [
     ("pill-0", "Unlimited", 0),
@@ -420,12 +424,17 @@ pub struct MainView {
     speed_menu_was_open: bool,
     status_error: Option<String>,
     taskbar: Option<TaskbarProgress>,
+    /// Last `(state, permille)` sent to `ITaskbarList3`: avoids 20 Hz COM calls when the
+    /// target is unchanged (P-10).
+    last_taskbar_progress: Option<(TaskbarProgressState, Option<u64>)>,
     /// A new row arrived since the last frame; the next render flashes the taskbar icon.
     pending_taskbar_flash: bool,
     /// `EngineSnapshot::ids_revision` of the last `prune_removed_rows` pass.
     pruned_ids_revision: u64,
     /// Tokens used for the previous frame; child inputs are re-themed when they change.
     last_theme: ThemeTokens,
+    /// Cached resolved theme (P-10): recomputed only when config, dark mode or accent change.
+    theme_cache: ThemeCache,
     /// `ids_revision` of the last membership scan of `seen_ids`/`seen_completed` (LG-008):
     /// progress-only snapshots skip the O(N) scans entirely.
     scanned_ids_revision: Option<u64>,
@@ -454,6 +463,8 @@ pub struct MainView {
     last_clipboard_hash: Option<String>,
     /// Direct-download URL (url, file name) detected in the clipboard.
     clipboard_candidate: Option<(String, String)>,
+    /// Cached `clipboard_url_is_listed` result keyed by `(fingerprint, ids_revision)` (P-10).
+    clipboard_listed_cache: ClipboardListedCache,
     /// Digest LeanGet last put on the clipboard via the explicit Copy action.
     last_copied_hash: Option<String>,
     speed_input_error: Option<String>,
@@ -820,11 +831,13 @@ impl MainView {
             speed_menu_was_open: false,
             status_error: None,
             taskbar,
+            last_taskbar_progress: None,
             pending_taskbar_flash: false,
             pruned_ids_revision,
             scanned_ids_revision: Some(pruned_ids_revision),
             last_completed_count: initial_completed_count,
             last_theme: theme,
+            theme_cache: ThemeCache::default(),
             applied_frame: None,
             density: crate::config::Density::default(),
             seen_ids,
@@ -837,6 +850,7 @@ impl MainView {
             last_clipboard_fingerprint: None,
             last_clipboard_hash: None,
             clipboard_candidate: None,
+            clipboard_listed_cache: None,
             last_copied_hash: None,
             speed_input_error: None,
             armed_delete: None,
@@ -1126,20 +1140,36 @@ impl MainView {
             return;
         };
 
-        if self.snapshot.active_count > 0 {
-            if let Some(frac) = self.snapshot.aggregate_progress {
-                taskbar.set_state(hwnd, TaskbarProgressState::Normal);
-                taskbar.set_value(hwnd, (frac * 1000.0).round() as u64, 1000);
-            } else {
-                taskbar.set_state(hwnd, TaskbarProgressState::Normal);
-            }
+        // P-10: compute the desired (state, permille) first and only issue the explorer COM
+        // calls when it changed since the previous frame.
+        let desired = if self.snapshot.active_count > 0 {
+            (
+                TaskbarProgressState::Normal,
+                self.snapshot
+                    .aggregate_progress
+                    .map(|frac| (frac * 1000.0).round() as u64),
+            )
         } else if self.snapshot.all_paused {
-            taskbar.set_state(hwnd, TaskbarProgressState::Paused);
+            (TaskbarProgressState::Paused, None)
         } else if self.snapshot.has_error {
-            taskbar.set_state(hwnd, TaskbarProgressState::Error);
+            (TaskbarProgressState::Error, None)
         } else {
-            taskbar.set_state(hwnd, TaskbarProgressState::NoProgress);
+            (TaskbarProgressState::NoProgress, None)
+        };
+        let previous = self.last_taskbar_progress;
+        if previous == Some(desired) {
+            return;
         }
+        let state_changed = previous.map(|(state, _)| state) != Some(desired.0);
+        if state_changed {
+            taskbar.set_state(hwnd, desired.0);
+        }
+        if let Some(value) = desired.1
+            && (state_changed || previous.and_then(|(_, old)| old) != Some(value))
+        {
+            taskbar.set_value(hwnd, value, 1000);
+        }
+        self.last_taskbar_progress = Some(desired);
     }
 
     /// Adds URLs from user input. Both the single-URL duplicate probe
@@ -2339,7 +2369,7 @@ impl Render for MainView {
         self.sync_taskbar_progress(window);
 
         let cfg = self.shared.config_arc();
-        let theme = ThemeTokens::from_config(&cfg);
+        let theme = self.theme_cache.get(&cfg);
         self.density = cfg.density;
         let frame = (cfg.main_backdrop, theme.is_dark);
         if self.applied_frame != Some(frame)
@@ -2400,10 +2430,8 @@ impl Render for MainView {
         }
 
         let add_handle = self.control_handle("add-url-btn", cx);
-        let filter_handles: Vec<FocusHandle> = FILTER_CHIP_IDS
-            .iter()
-            .map(|id| self.control_handle(*id, cx))
-            .collect();
+        let filter_handles: [FocusHandle; FILTER_CHIP_IDS.len()] =
+            std::array::from_fn(|ix| self.control_handle(FILTER_CHIP_IDS[ix], cx));
         let retry_handle = self.control_handle("retry-failed", cx);
         let clear_handle = self.control_handle("clear-completed", cx);
         let after_handle = self.control_handle("after-hook-btn", cx);
@@ -2486,13 +2514,26 @@ impl Render for MainView {
         .size_full();
 
         // Detection result is cached by the poller; render only applies the cheap filters.
-        let clipboard_suggestion = self.clipboard_candidate.clone().filter(|(url, _)| {
-            !self.dismissed_clipboard.contains(url)
-                && !clipboard_url_is_listed(
-                    url,
-                    self.snapshot.items.iter().map(|item| item.url.as_str()),
-                )
-        });
+        // The O(N) duplicate-URL scan is cached by `(clipboard fingerprint, ids_revision)` so a
+        // visible clipboard candidate no longer walks all rows on every 20 Hz frame (P-10).
+        let clipboard_suggestion = match self.clipboard_candidate.clone() {
+            Some(candidate) if !self.dismissed_clipboard.contains(&candidate.0) => {
+                let key = (self.last_clipboard_fingerprint, self.snapshot.ids_revision);
+                let listed = match self.clipboard_listed_cache {
+                    Some((cached_key, listed)) if cached_key == key => listed,
+                    _ => {
+                        let listed = clipboard_url_is_listed(
+                            &candidate.0,
+                            self.snapshot.items.iter().map(|item| item.url.as_str()),
+                        );
+                        self.clipboard_listed_cache = Some((key, listed));
+                        listed
+                    }
+                };
+                (!listed).then_some(candidate)
+            }
+            _ => None,
+        };
         // Focus handles for the banner/ZIP actions below, created up front so
         // the builder closures only borrow them.
         let dup_open_handle = self.control_handle("dup-open-btn", cx);

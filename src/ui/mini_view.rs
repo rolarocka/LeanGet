@@ -17,7 +17,7 @@ use crate::io::win32_window::{
     release_capture, set_capture, set_window_bounds, set_window_position,
     snap_to_nearest_monitor_edges,
 };
-use crate::ui::theme::{ThemeTokens, metrics};
+use crate::ui::theme::{ThemeCache, ThemeTokens, metrics};
 use crate::ui::icon;
 use crate::ui::{
     AppMode, SharedAppContext, SpeedDisplay, extract_urls_from_external_paths, finalizing_label,
@@ -87,6 +87,8 @@ pub struct MiniView {
     /// Last window scale factor bits whose native clamp was applied (RB-37: re-clamp on DPI change).
     applied_scale_bits: Option<u32>,
     last_backdrop: MiniBackdrop,
+    /// Cached resolved theme (P-10): recomputed only when config, dark mode or accent change.
+    theme_cache: ThemeCache,
     last_detail_notify: Instant,
     last_active_at: Instant,
     pill_collapsed: bool,
@@ -216,6 +218,7 @@ impl MiniView {
             configured: false,
             applied_scale_bits: None,
             last_backdrop: initial_backdrop,
+            theme_cache: ThemeCache::default(),
             last_detail_notify: Instant::now(),
             last_active_at: Instant::now(),
             pill_collapsed: false,
@@ -430,7 +433,7 @@ impl Render for MiniView {
             self.last_backdrop = cfg.mini_backdrop;
             apply_mini_backdrop(hwnd, cfg.mini_backdrop);
         }
-        let theme = ThemeTokens::from_config(&cfg);
+        let theme = self.theme_cache.get(&cfg);
         let bg_alpha = if cfg.mini_opacity_enabled {
             f32::from(cfg.mini_opacity_pct.clamp(35, 100)) / 100.0
         } else if cfg.mini_backdrop != MiniBackdrop::None {
@@ -1490,7 +1493,13 @@ mod tests {
     }
 
     fn snapshot(items: Vec<DownloadItem>) -> EngineSnapshot {
-        let active_count = items.iter().filter(|i| i.status.is_active()).count();
+        let active_items: Vec<&DownloadItem> =
+            items.iter().filter(|i| i.status.is_active()).collect();
+        let active_count = active_items.len();
+        let active_speeds: Vec<(crate::core::model::DownloadId, u64)> = active_items
+            .iter()
+            .map(|i| (i.id, i.speed_bps))
+            .collect();
         let all_paused = !items.is_empty()
             && items
                 .iter()
@@ -1498,6 +1507,7 @@ mod tests {
                 .all(|i| matches!(i.status, DownloadStatus::Paused));
         EngineSnapshot {
             active_count,
+            active_speeds,
             all_paused,
             items: Arc::new(
                 items

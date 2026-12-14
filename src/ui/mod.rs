@@ -53,8 +53,13 @@ pub fn is_activation_key(ev: &gpui::KeyDownEvent) -> bool {
 
 /// Enables tabular numerals so dynamic numbers (speed, sizes, timers) keep a stable width.
 pub fn tnum<E: gpui::Styled>(mut el: E) -> E {
+    use std::sync::LazyLock;
+    // P-10: one shared feature list instead of three heap allocations per call; tnum() runs on
+    // every row and number on each 20 Hz frame.
+    static TNUM_FEATURES: LazyLock<gpui::FontFeatures> =
+        LazyLock::new(|| gpui::FontFeatures(Arc::new(vec![("tnum".to_string(), 1)])));
     let style = el.text_style().get_or_insert_with(Default::default);
-    style.font_features = Some(gpui::FontFeatures(Arc::new(vec![("tnum".to_string(), 1)])));
+    style.font_features = Some(TNUM_FEATURES.clone());
     el
 }
 
@@ -582,19 +587,20 @@ impl SpeedDisplay {
             self.rows.retain(|id, _| live.contains(id));
             self.live_ids_revision = Some(snap.ids_revision);
         }
-        for item in snap.items.iter() {
-            let raw = if item.status.is_active() { item.speed_bps } else { 0 };
-            // Untacked inactive rows stay untracked: creating a smoother for
-            // every historical row per tick is O(n) map work at 20 Hz.
-            match self.rows.get_mut(&item.id) {
-                Some(smoother) => {
-                    smoother.update(now, raw);
-                }
-                None if item.status.is_active() => {
-                    self.rows.entry(item.id).or_default().update(now, raw);
-                }
-                None => {}
-            }
+        // P-09: update only the active rows listed by the snapshot plus smoothers already
+        // tracked here; a progress-only tick no longer walks the full history for zeroes.
+        // Untracked inactive rows stay untracked (creating a smoother for every historical
+        // row per tick would be O(n) map work at 20 Hz).
+        for &(id, _) in &snap.active_speeds {
+            self.rows.entry(id).or_default();
+        }
+        for (id, smoother) in &mut self.rows {
+            let raw = snap
+                .active_speeds
+                .iter()
+                .find(|(active_id, _)| active_id == id)
+                .map_or(0, |(_, speed_bps)| *speed_bps);
+            smoother.update(now, raw);
         }
         let total_raw = if snap.active_count == 0 { 0 } else { snap.total_speed_bps };
         self.total.update(now, total_raw)
@@ -1049,14 +1055,16 @@ mod tests {
     }
 
     fn snapshot_of(items: Vec<DownloadItem>, ids_revision: u64) -> EngineSnapshot {
-        let active = items.iter().filter(|i| i.status.is_active()).count();
+        let active_items: Vec<&DownloadItem> =
+            items.iter().filter(|i| i.status.is_active()).collect();
+        let active = active_items.len();
         EngineSnapshot {
-            total_speed_bps: items
-                .iter()
-                .filter(|i| i.status.is_active())
-                .map(|i| i.speed_bps)
-                .sum(),
+            total_speed_bps: active_items.iter().map(|i| i.speed_bps).sum(),
             active_count: active,
+            active_speeds: active_items
+                .iter()
+                .map(|i| (i.id, i.speed_bps))
+                .collect(),
             ids_revision,
             items: Arc::new(
                 items

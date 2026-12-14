@@ -1,4 +1,4 @@
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use gpui::{Hsla, rgb};
@@ -360,6 +360,39 @@ impl ThemeTokens {
     }
 }
 
+/// Per-window cache for the resolved theme (P-10): `ThemeTokens::from_config` runs six
+/// contrast loops with `powf` per call and every render used to recompute them. The cache holds
+/// the config `Arc` it was built from, so pointer equality cannot match a recycled allocation
+/// (the held `Arc` keeps that allocation alive) and matches the cache invalidation done by
+/// `SharedAppContext::update_config`, paired with the Windows dark-mode and accent revisions.
+#[derive(Debug, Default)]
+pub(crate) struct ThemeCache {
+    config: Option<Arc<Config>>,
+    dark_revision: u64,
+    accent_revision: u64,
+    tokens: Option<ThemeTokens>,
+}
+
+impl ThemeCache {
+    pub(crate) fn get(&mut self, cfg: &Arc<Config>) -> ThemeTokens {
+        let dark = crate::io::win32_window::system_dark_mode_revision();
+        let accent = crate::io::win32_window::windows_accent_revision();
+        if self.dark_revision == dark
+            && self.accent_revision == accent
+            && let (Some(cached), Some(tokens)) = (self.config.as_ref(), self.tokens)
+            && Arc::ptr_eq(cached, cfg)
+        {
+            return tokens;
+        }
+        let tokens = ThemeTokens::from_config(cfg);
+        self.config = Some(Arc::clone(cfg));
+        self.dark_revision = dark;
+        self.accent_revision = accent;
+        self.tokens = Some(tokens);
+        tokens
+    }
+}
+
 /// Fallback freshness bound for the theme registry caches. The normal refresh is driven by the
 /// registry change watchers in [`crate::io::win32_window`], so this only matters if a watcher
 /// thread could not start (for example under a restricted token).
@@ -451,6 +484,26 @@ mod tests {
         AccentColor::Mono,
     ];
     const CONTRASTS: [ContrastMode; 2] = [ContrastMode::Default, ContrastMode::Strong];
+
+    #[test]
+    fn theme_cache_reuses_tokens_for_the_same_config_and_refreshes_a_new_one() {
+        let dark = Arc::new(Config {
+            theme: ThemeMode::Dark,
+            ..Config::default()
+        });
+        let mut cache = ThemeCache::default();
+        let first = cache.get(&dark);
+        let second = cache.get(&dark);
+        assert_eq!(first, second, "same Arc must reuse the cached tokens");
+
+        let light = Arc::new(Config {
+            theme: ThemeMode::Light,
+            ..Config::default()
+        });
+        let refreshed = cache.get(&light);
+        assert!(!refreshed.is_dark, "a new config Arc must recompute the theme");
+        assert_ne!(first, refreshed);
+    }
 
     /// Independent WCAG luminance computed from the resolved `Hsla` (not from the hex tables).
     fn luminance(color: Hsla) -> f64 {

@@ -4893,3 +4893,24 @@ atomic write only.)
 PC gate on `fix/perf-s2`:
 
 > `[PASS] verify (12 gates, 195.2s): clippy, test, node-batch, node-sender, node-protocol, node-eligibility, node-timeout, node-router, node-sign-release-feed, whitespace, release, smoke`
+
+## 88. Performance pass - wave S3 (P-09/P-10 20 Hz tick and render loop), 2026-12-14
+
+Branch `fix/perf-s3` off `main` @ `1116a95`.
+
+| Finding | Change | Test |
+|---|---|---|
+| P-09 | `sample_active_progress` leaves the copy-on-write spine untouched when every active update targets a `Finalizing` row, and stops scanning rows as soon as all active updates were applied. `EngineSnapshot` gains `active_speeds: Vec<(DownloadId, u64)>` (active rows only, filled in `build_snapshot`, typically 0-6 entries); `SpeedDisplay::ingest` inserts/updates only those active smoothers and decays tracked ones instead of walking `snap.items` every tick. The unconditional publish after each sample is kept: a "nothing changed" skip would freeze ETA/speed decay | existing `sample_active_progress_updates_every_active_row_in_one_pass`, `speed_display_prunes_rows_and_zeroes_inactive_ones`; full `cargo test` |
+| P-10 | `tnum()` uses a `LazyLock<FontFeatures>` (0 allocations per call); new per-window `ThemeCache` (held config `Arc` + dark/accent revisions) in Main and Mini; `sync_taskbar_progress` caches the last `(state, permille)` and only issues `ITaskbarList3` COM calls on change; `clipboard_url_is_listed` result cached by `(clipboard fingerprint, ids_revision)`; `filter_handles` is `[FocusHandle; 5]` via `std::array::from_fn`. Deviation: the ten overlay focus handles (`dup_*`, `power_*`, `clip_*`, `zip_*`) are still fetched per frame (cheap `HashMap` lookups); lazy creation was dropped as it would force `Option` plumbing into the builder closures | full `cargo test`; new `ui::theme::tests::theme_cache_reuses_tokens_for_the_same_config_and_refreshes_a_new_one`; PC smoke gate |
+
+Release tick benchmark (`cargo test --release --lib measure_publish_snapshot_cost -- --ignored --nocapture`, sample+publish per tick, 200 ticks):
+
+| Rows | Before (main @ 50b69bb) | After S3 |
+|---|---|---|
+| 100 | 9.512 us | 2.2 us |
+| 1,000 | 59.353 us | 11.757 us |
+| 5,000 | 228.789 us | 55.736 us |
+
+PC gate on `fix/perf-s3`:
+
+> `[PASS] verify (12 gates, 259.9s): clippy, test, node-batch, node-sender, node-protocol, node-eligibility, node-timeout, node-router, node-sign-release-feed, whitespace, release, smoke`

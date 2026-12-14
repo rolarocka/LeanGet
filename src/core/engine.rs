@@ -2224,9 +2224,24 @@ impl DownloadEngine {
             sample_updates: scratch,
             ..
         } = state;
+        // P-09: when every active row is Finalizing (skipped below), nothing would change:
+        // skip the copy-on-write spine clone entirely and just return the scratch map.
+        let any_mutable = items_arc.iter().any(|row| {
+            updates.contains_key(&row.id) && !matches!(row.status, DownloadStatus::Finalizing)
+        });
+        if !any_mutable {
+            updates.clear();
+            *scratch = updates;
+            return true;
+        }
         let mut total_sample_speed = 0u64;
         let items = Arc::make_mut(items_arc);
         for row in items.iter_mut() {
+            // Active rows usually sit near the front; stop once every active id was applied
+            // instead of walking the whole history (P-09).
+            if updates.is_empty() {
+                break;
+            }
             let Some((downloaded, speed_bps, eta_bps)) = updates.remove(&row.id) else {
                 continue;
             };
@@ -2577,6 +2592,7 @@ fn site_rule_subfolder_path(sub: &str) -> Option<PathBuf> {
 fn build_snapshot(state: &EngineState, speed_limit_bps: u64) -> EngineSnapshot {
     let mut total_speed_bps = 0u64;
     let mut active_count = 0usize;
+    let mut active_speeds: Vec<(DownloadId, u64)> = Vec::new();
     let mut sum_downloaded = 0u64;
     let mut sum_total = 0u64;
     let mut any_paused = false;
@@ -2589,6 +2605,7 @@ fn build_snapshot(state: &EngineState, speed_limit_bps: u64) -> EngineSnapshot {
         if item.status.is_active() {
             active_count += 1;
             any_running = true;
+            active_speeds.push((item.id, item.speed_bps));
             total_speed_bps = total_speed_bps.saturating_add(item.speed_bps);
             if let Some(total) = item.total_bytes {
                 sum_total = sum_total.saturating_add(total);
@@ -2622,6 +2639,7 @@ fn build_snapshot(state: &EngineState, speed_limit_bps: u64) -> EngineSnapshot {
         items: Arc::clone(&state.items),
         total_speed_bps,
         active_count,
+        active_speeds,
         running_tasks: state.active.len(),
         aggregate_progress,
         speed_limit_bps,
