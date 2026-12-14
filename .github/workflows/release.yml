@@ -131,11 +131,15 @@ jobs:
         shell: pwsh
         run: |
           cargo clippy --locked --all-targets -- -D warnings
+          if ($LASTEXITCODE) { throw "cargo clippy failed with exit code $LASTEXITCODE" }
           cargo test --locked
+          if ($LASTEXITCODE) { throw "cargo test failed with exit code $LASTEXITCODE" }
           Get-ChildItem extension\*.test.js | ForEach-Object {
             node $_.FullName
             if ($LASTEXITCODE) { throw "$($_.Name) failed" }
           }
+          node packaging\sign-release-feed.test.js
+          if ($LASTEXITCODE) { throw "sign-release-feed.test.js failed" }
 
       - name: Third-party license texts are fresh
         shell: pwsh
