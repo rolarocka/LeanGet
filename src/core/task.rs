@@ -530,7 +530,10 @@ impl DownloadEngine {
                     // RB-20: the 206 total disagreed with the HEAD probe on a fresh start with
                     // no saved progress. Retry once as a rangeless GET; the segment offsets built
                     // from the stale total (and any bytes already written) are discarded.
-                    match *cancel_rx.borrow() {
+                    // Copy the stop reason out of the watch guard: holding the `Ref`
+                    // temporary across the file-removal awaits makes the task future non-Send.
+                    let stop_reason = *cancel_rx.borrow();
+                    match stop_reason {
                         StopReason::Pause => {
                             remove_file_async(item.part_path.clone()).await;
                             remove_file_async(item.meta_path.clone()).await;
