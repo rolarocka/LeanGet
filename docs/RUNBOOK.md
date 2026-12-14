@@ -4688,3 +4688,15 @@ merge to `main`. Still open from the review: RB-20 (lying HEAD total with Accept
 | RB-33 | the service-worker `onMessage` handler is extracted to `extension/router.js` with injected dependencies; `background.js` builds the router with the Chrome APIs and registers it | new `extension/router.test.js`: popup-only ping/add_batch, foreign sender refused, content-script batch refused, own-id alt_bypass bound to tab/http(s), 200-item cap, cookie store context, batch payload fields; `scripts/verify.ps1` gate `node-router` |
 
 Local evidence: `node extension/*.test.js` **6/6** (plus `packaging/sign-release-feed.test.js`), `node --check` on the three JS files, `git diff --check`, whitespace. The branch contains waves 2-4; one PC gate on `fix/p3-wave4` covers them, then fast-forward merge.
+
+## 79. PC gate PASS for P3 waves 2-4 (2026-12-14)
+
+`fix/p3-wave4` @ `9ee74cf` passed the full PC gate on 2026-12-14 16:59
+(`pwsh -NoProfile -File scripts/verify.ps1`, exit code 0):
+
+> `[PASS] verify (12 gates, 178.6s): clippy, test, node-batch, node-sender, node-protocol, node-eligibility, node-timeout, node-router, node-sign-release-feed, whitespace, release, smoke`
+
+Fast-forward merged `24ccaa8..9ee74cf` to `main` and pushed to `origin/main`. P3 waves 2-4
+are now on `main`: RB-12, RB-26, RB-27, UI-A1, UI-A3 (wave 2); RB-22, RB-03 (wave 3);
+RB-33 (wave 4). Branches `fix/p3-wave2`, `fix/p3-wave3` and `fix/p3-wave4` deleted locally
+and on `origin`. Remaining P3: 21 of 36 plus UI-A4 (see `docs/REVIEW-P3-BACKLOG.md`).

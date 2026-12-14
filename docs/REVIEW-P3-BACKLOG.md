@@ -4,10 +4,8 @@ Quelle: unabhängiges Review-Board R0–R10 (2026-12-14). Der vollständige Beri
 Impact, Trigger, kleinster Korrektur, Abnahme und Aufwand je Befund liegt als Datei an Orca-Item 81
 (`leanget-review-board-620955f.md`); die Kurzliste hier ist die Arbeitsliste im Repo.
 
-**Status 2026-12-14:** 9 von 36 auf `main` (Welle 1, PC-Gate 11/11 grün):
-RB-07, RB-14, RB-17, RB-18, RB-21, RB-23, RB-31, RB-34, RB-39.
-Auf `fix/p3-wave4` (gestapelt auf Welle 2 und 3, PC-Gate ausstehend): RB-03, RB-12, RB-22,
-RB-26, RB-27, RB-33 sowie UI-A1 und UI-A3 = 6 weitere P3.
+**Status 2026-12-14:** 15 von 36 auf `main` (Welle 1 + Wellen 2–4, PC-Gate grün): RB-03, RB-07, RB-12, RB-14, RB-17,
+RB-18, RB-21, RB-22, RB-23, RB-26, RB-27, RB-31, RB-33, RB-34, RB-39; UI-A1/A3 erledigt.
 Offen: 21 der 36 plus UI-A4.
 
 Kein Befund darf ohne Entscheidung verschwinden: entweder gefixt (Test/Nachweis) oder explizit
