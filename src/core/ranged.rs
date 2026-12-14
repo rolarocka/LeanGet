@@ -1123,7 +1123,9 @@ impl DownloadEngine {
                     start == 0
                         && end.checked_add(1).is_some_and(|past_end| {
                             declared.is_some_and(|len| past_end == len)
-                                && total.is_none_or(|t| past_end == t)
+                                // RB-19: an unknown total (`*`) does not prove this range
+                                // covers the whole representation; require a numeric total.
+                                && total == Some(past_end)
                         })
                 });
             if !range_ok {
@@ -1753,6 +1755,69 @@ mod tests {
         let body = payload(1000);
         let (url, _log, server) =
             spawn_script_server(chunked_get_handler(1000, body.clone())).await;
+        let engine = engine_for(&dir, |_| {});
+        let mut rx = engine.subscribe();
+        let id = add_url(&engine, &url);
+        let done = wait_within(&mut rx, id, is_final, 10).await.expect("final");
+        assert!(matches!(done.status, DownloadStatus::Completed), "{:?}", done.status);
+        assert_eq!(fs::read(&done.target_path).expect("read"), body);
+        server.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // RB-19: a 206 to a rangeless GET whose Content-Range total is unknown (`*`) does not
+    // prove the body is the whole representation. Accepting it would publish a truncated file
+    // as complete, so the transfer must fail and leave no target behind.
+    #[tokio::test]
+    async fn single_stream_partial_response_with_unknown_total_fails() {
+        let dir = fresh_dir("rb19_star");
+        let body = payload(100);
+        let handler: Handler = Arc::new(move |req: &ParsedReq| {
+            if req.method.eq_ignore_ascii_case("HEAD") {
+                // No Accept-Ranges: the engine probes a plain length and takes the single-stream path.
+                return vec![Step::Write(head_ok(body.len(), ""))];
+            }
+            let mut out = format!(
+                "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes 0-99/*\r\nConnection: close\r\n\r\n",
+                body.len()
+            )
+            .into_bytes();
+            out.extend_from_slice(&body);
+            vec![Step::Write(out)]
+        });
+        let (url, _log, server) = spawn_script_server(handler).await;
+        let engine = engine_for(&dir, |_| {});
+        let mut rx = engine.subscribe();
+        let id = add_url(&engine, &url);
+        let done = wait_within(&mut rx, id, is_final, 10).await.expect("final");
+        assert!(is_failed(&done.status), "{:?}", done.status);
+        assert!(
+            !done.target_path.exists(),
+            "a partial response with an unknown total must not publish a target"
+        );
+        server.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // RB-19 control: a 206 with a numeric total that covers the body from byte 0 is still a
+    // complete single-stream download (this is the non-conforming-server leniency we keep).
+    #[tokio::test]
+    async fn single_stream_partial_response_with_numeric_total_completes() {
+        let dir = fresh_dir("rb19_num");
+        let body = payload(100);
+        let handler: Handler = Arc::new(move |req: &ParsedReq| {
+            if req.method.eq_ignore_ascii_case("HEAD") {
+                return vec![Step::Write(head_ok(body.len(), ""))];
+            }
+            let mut out = format!(
+                "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes 0-99/100\r\nConnection: close\r\n\r\n",
+                body.len()
+            )
+            .into_bytes();
+            out.extend_from_slice(&body);
+            vec![Step::Write(out)]
+        });
+        let (url, _log, server) = spawn_script_server(handler).await;
         let engine = engine_for(&dir, |_| {});
         let mut rx = engine.subscribe();
         let id = add_url(&engine, &url);
