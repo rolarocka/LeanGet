@@ -4552,3 +4552,35 @@ no release tag without an explicit owner decision.
 | Tray-icon left-click itself | **PASS** (2026-12-13, real notification-area click): with the fixture running in tray mode (no main window) and the installed instance also present, the two identical cyan download-glyph tray icons were located by a pixel scan of the taskbar strip (cyan glyph clusters); a synthetic `SendInput` click on the fixture's icon opened exactly the fixture's main window (PID-checked; installed instance untouched, log line `full view open`). The probe script is host-local (icon positions are machine-specific); the pixel-scan method is the reproducible part. |
 | Manual other-user DPAPI cell (§69.1) | **UNVERIFIED** (no second interactive user usable on this PC; the automated equivalent `meta_sealed_for_another_user_loads_as_none` is green in §72 step 1) |
 | Release decision (owner-delegated, 2026-12-13) | **No tag yet.** `gh secret list` is empty, so `LEANGET_FEED_SIGNING_KEY` is unset and the tag path in `release.yml` throws before publishing ("refusing to publish an unsigned update feed"); the repo is also still private, so a published release would be unreachable for users. Prepared instead: version bump to **0.1.8** (Cargo.toml/Cargo.lock, extension manifest, Inno Setup, CHANGELOG section) so that once the owner (1) sets the signing secret and (2) flips the repo public (the §5 audit above is clean), shipping is a single `git tag v0.1.8` + push. CI proof for the prepared state: workflow_dispatch run `49163024918` at `ac95bc7` concluded **success** (all three jobs incl. build-windows). |
+
+## 74. RB-01 accepted risk: cookies grant (2026-12-14)
+
+Decision from the review board (item 81, §3.1 RB-01) and the owner: the extension keeps
+`cookies` plus the `http://*/*` / `https://*/*` host permissions for all sites. Per-site
+opt-in would break authenticated downloads and link harvesting for sites the user has not
+visited in the popup yet. No permission change; the risk is documented in
+`PRIVACY.md` §3 ("Accepted risk: cookies grant").
+
+| Item | Detail |
+|---|---|
+| Risk | Any compromise of the extension context (unpacked copy, future popup/worker injection) can read cookies for every logged-in site |
+| Accepted because | Authenticated downloads of arbitrary sites must work without a per-site approval step, and the alternative breaks link harvesting |
+| Mitigations (existing) | popup-only sender gate (`extension/sender.js`), no `innerHTML`/remote code, MV3 default CSP plus an explicit restrictive CSP meta in `popup.html`, cookies memory-only and origin-scoped in the app, incognito store isolation, no history-wide harvesting |
+| Code change | none (docs + popup CSP meta only; manifest permissions untouched) |
+| Revisit trigger | before a public store listing, a Chromium review requirement, or any concrete XSS/injection finding |
+
+### 74.1 PC gate for the P2 fixes (RB-19, RB-02)
+
+Run on the Windows PC at the fix commit on branch `fix/p2-review-620955f`:
+
+| Step | Command | Expected |
+|---|---|---|
+| 1. Full gate | `pwsh -NoProfile -File scripts/verify.ps1` | PASS incl. the new `node-sign-release-feed` gate (11 gates) |
+| 2. RB-19 red/green | `cargo test single_stream_partial_response -- --nocapture` | 2 passed: `..._unknown_total_fails` (206 `bytes 0-99/*` -> Failed, no target) and `..._numeric_total_completes` |
+| 3. RB-02 negative | `node packaging/sign-release-feed.js --verify <feed> <sig-of-another-key>` | exit 1, "does not match the pinned FEED_SIGNING_PUBLIC_KEY" |
+| 4. RB-02 positive | `node packaging/sign-release-feed.test.js` | ok (fixture pin accepts, foreign key rejects, real pin rejects a foreign signature) |
+| 5. CI re-run | workflow_dispatch on the fix commit (owner only; no CI without request) | green, so the clippy/cargo-test/release/smoke evidence is on the fix commit itself |
+
+The Rust compile/test steps are UNVERIFIED on the Linux host (no cargo build/test there); the
+Node suites (`extension/*.test.js` 5/5 plus `packaging/sign-release-feed.test.js`) and the
+whitespace/diff checks are the local evidence.

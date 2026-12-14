@@ -1,6 +1,6 @@
 # Privacy Policy for LeanGet
 
-_Last updated: 2026-12-11_
+_Last updated: 2026-12-14_
 
 LeanGet is an open-source, local-first Windows 11 download manager and companion Chromium Manifest V3 extension. It is built to perform transfers directly on your machine without accounts, telemetry, or third-party tracking.
 
@@ -39,6 +39,21 @@ The companion Chromium MV3 extension (`LeanGet`) requests the following permissi
 | `alarms` | Clear the temporary extension badge indicator (`↓` / `ERR`). |
 | `tabs` | Identify the active tab's hostname for the per-site pause toggle and pass active tab URLs/context for the popup Batch Link Grabber. Also used to classify whether a download started in an incognito window, so only the matching incognito cookie store is queried (regular-profile cookies are never used for incognito downloads). |
 | Content script (`extension/content.js`) | Listens locally for `Alt+Click` bypass on download links and, **only when you click Grab Links in the popup**, reads visible `<a href>`, `<area href>`, `<video src>`, `<audio src>`, and `<source src>` URLs on the active tab so you can choose which files to download. The list stays in the extension popup; only the links you select are sent to LeanGet. No page content is stored or sent anywhere else. |
+
+### Accepted risk: cookies grant
+
+The extension requests `cookies` and the host permissions `http://*/*` / `https://*/*` for **all** HTTP(S) sites, not per site. This is a deliberate product decision (2026-12-14): authenticated downloads of arbitrary sites must work without a per-site approval step, and a per-site opt-in would break authenticated link harvesting for sites the user has not visited with the popup yet.
+
+Mitigations already in the extension and app:
+
+- **Popup-only sender gate**: the background worker hands out cookies (and queues downloads) only for requests from the extension's own popup; web pages and the content script cannot ask for them (`extension/sender.js`).
+- **No injection sinks**: the popup writes through `textContent`, never `innerHTML`, and no page-supplied HTML is rendered. No remote code is loaded; the extension ships only local `.js` files under the MV3 default CSP (the popup additionally carries an explicit restrictive CSP meta tag).
+- **Cookie scope in the app**: cookies are memory-only (never written to `state.toml`, `config.toml` or `.leanget.meta`), are sent only to the origin they were collected for, and incognito downloads query only the incognito cookie store.
+- **No automatic harvesting**: cookies are read for a download URL at handoff time, not swept across browsing history, and only for downloads the user actually hands to LeanGet.
+
+Residual risk: any compromise of the extension context (a compromised unpacked copy, a future popup/worker injection bug) can read cookies for every site the user is logged in to. That blast radius is accepted rather than mitigated by a permission split.
+
+Revisit trigger: before a public store listing, if Chromium review requires narrower permissions, or on any concrete XSS/injection finding in the extension. A revisit means moving `cookies` and the host permissions to `optional_permissions`/`optional_host_permissions` with a per-site opt-in at first intercept, then re-running the five Node suites.
 
 ## 4. Credential & Token Hygiene
 
