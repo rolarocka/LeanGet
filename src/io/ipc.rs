@@ -362,6 +362,18 @@ pub fn valid_claim_is_stale(pipe_name: &str) -> bool {
     }
 }
 
+/// True when a pipe server is listening on `pipe_name` (or the name exists but is busy).
+/// Any error other than "file not found" still means the name exists, matching the
+/// `FILE_FLAG_FIRST_PIPE_INSTANCE` probe.
+fn pipe_name_is_live(pipe_name: &str) -> bool {
+    let wide = HSTRING::from(pipe_name);
+    // SAFETY: `wide` is a valid NUL-terminated UTF-16 pipe name.
+    let waiting = unsafe { WaitNamedPipeW(&wide, 0).as_bool() };
+    waiting
+        || windows::core::Error::from_win32().code()
+            != windows::Win32::Foundation::ERROR_FILE_NOT_FOUND.to_hresult()
+}
+
 fn valid_claim_is_stale_at(path: &Path, pipe_name: &str, now: std::time::SystemTime) -> bool {
     let Some(first) = read_discovery_capped(path) else {
         return false;
@@ -376,6 +388,9 @@ fn valid_claim_is_stale_at(path: &Path, pipe_name: &str, now: std::time::SystemT
         .is_some_and(|age| age >= STALE_DISCOVERY_AGE);
     old_enough
         && read_discovery_capped(path).is_some_and(|second| second.trim() == pipe_name && second == first)
+        // RB-12: a valid claim whose pipe is actually listening is never stale, whatever the
+        // file's mtime granularity says (FAT/exFAT/SMB can round mtime down by up to 2 s).
+        && !pipe_name_is_live(pipe_name)
 }
 
 fn discard_stale_discovery_file_at(path: &Path, min_age: Duration) -> bool {

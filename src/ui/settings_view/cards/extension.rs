@@ -109,21 +109,31 @@ impl SettingsView {
                             window,
                             cx,
                             |this, _, cx| {
-                                this.bridge_feedback =
-                                    Self::extension_folder_path().map_or_else(
-                                        || {
-                                            Some((
+                                // The lookup runs `current_exe()` plus up to three existence
+                                // probes; resolve it on the background executor, not the UI thread.
+                                this.bridge_feedback = None;
+                                cx.notify();
+                                cx.spawn(async move |weak, cx| {
+                                    let found = cx
+                                        .background_executor()
+                                        .spawn(async move { SettingsView::extension_folder_path() })
+                                        .await;
+                                    let _ = weak.update(cx, |this, cx| {
+                                        this.bridge_feedback = match found {
+                                            Some(dir) => {
+                                                shell::open_folder(dir);
+                                                None
+                                            }
+                                            None => Some((
                                                 false,
                                                 "The `extension` folder was not found next to leanget.exe. Use the portable ZIP from the release page, which includes it."
                                                     .to_string(),
-                                            ))
-                                        },
-                                        |dir| {
-                                            shell::open_folder(dir);
-                                            None
-                                        },
-                                    );
-                                cx.notify();
+                                            )),
+                                        };
+                                        cx.notify();
+                                    });
+                                })
+                                .detach();
                             },
                         )),
                 )

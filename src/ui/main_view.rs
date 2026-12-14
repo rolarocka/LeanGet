@@ -1571,9 +1571,24 @@ impl MainView {
     }
 
     fn on_drop_paths(&mut self, paths: &ExternalPaths, _: &mut Window, cx: &mut Context<Self>) {
-        for url in extract_urls_from_external_paths(paths.paths()) {
-            let _ = self.add_urls_from_text(&url, cx);
+        let paths = paths.paths().to_vec();
+        if paths.is_empty() {
+            return;
         }
+        // RB-26: a dropped `.url` file is opened and read (up to 64 KiB each); parse it on the
+        // background executor so a drop from a slow or network folder cannot freeze the window.
+        cx.spawn(async move |weak, cx| {
+            let urls = cx
+                .background_executor()
+                .spawn(async move { extract_urls_from_external_paths(&paths) })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                for url in urls {
+                    let _ = this.add_urls_from_text(&url, cx);
+                }
+            });
+        })
+        .detach();
     }
 
     fn apply_speed_limit(&mut self, bps: u64, cx: &mut Context<Self>) {

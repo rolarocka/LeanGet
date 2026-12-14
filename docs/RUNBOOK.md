@@ -4647,3 +4647,24 @@ moved to the Windows PC.
   `origin/main`; `fix/p3-wave1` deleted locally and on `origin`.
 
 Remaining P3: 27 of 36 (item 83). Next waves in the board report, section 6.
+
+## 76. P3 wave 2 + UI audit offloads - 2026-12-14 (branch `fix/p3-wave2`, PC gate pending)
+
+Branch `fix/p3-wave2` on top of `24ccaa8`. Findings from the review board (item 81) and the
+PC UI audit (HANDOFF-2026-12-14.md):
+
+| Finding | Change | Test |
+|---|---|---|
+| RB-12 | stale-claim check also probes `WaitNamedPipeW`; a live pipe is never stale regardless of mtime granularity | existing `valid_claim_is_stale_only_when_old_and_unchanged` (pipe absent) |
+| RB-26 / UI-A2 | `.url` drop parses on `background_executor` in `MainView` and `MiniView` | - |
+| RB-27 | MiniView idle tick reads `config_arc()` instead of deep-cloning; skips the intake probe when auto-collapse is off | - |
+| UI-A1 | `SettingsView` caches `portable_mode` once at construction | - |
+| UI-A3 | "Open Extension Folder" resolves `extension_folder_path()` on the background executor | - |
+
+The P3 working list is now in the repo: `docs/REVIEW-P3-BACKLOG.md` (36 findings, statuses,
+plus UI-A1..A4).
+
+Local evidence: rustfmt parses every touched Rust file, `git diff --check` and the whitespace
+scan are clean, extension Node suites unchanged. **`cargo clippy` / `cargo test` not run here**
+(Windows-only). PC step: `git switch fix/p3-wave2 && pwsh -NoProfile -File scripts/verify.ps1`;
+fast-forward merge to `main` if green.

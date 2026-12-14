@@ -75,6 +75,9 @@ pub struct SettingsView {
     bridge_feedback: Option<(bool, String)>,
     /// True while a native-host registration or browser-setup task is running off the UI thread.
     bridge_busy: bool,
+    /// Portable Mode is a startup property (`portable.flag` beside the exe); probe it once at
+    /// construction instead of calling `current_exe()` + two `is_file()` checks on every frame.
+    portable_mode: bool,
     update_ui: UpdateUi,
     registration_probe: RegistrationProbeState,
     /// True while a login-autostart registry write is running off the UI thread.
@@ -370,6 +373,7 @@ impl SettingsView {
             schedule_error: None,
             bridge_feedback: None,
             bridge_busy: false,
+            portable_mode: is_portable_mode(),
             update_ui: UpdateUi::Idle,
             registration_probe: RegistrationProbeState::new(REGISTRATION_STATUS_TTL),
             autostart_busy: false,
@@ -1297,7 +1301,7 @@ impl SettingsView {
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .child("Settings"),
                             )
-                            .when(is_portable_mode(), |el| {
+                            .when(self.portable_mode, |el| {
                                 el.child(
                                     div()
                                         .px_2()

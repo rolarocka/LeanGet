@@ -164,9 +164,15 @@ impl MiniView {
             loop {
                 cx.background_executor().timer(Duration::from_secs(1)).await;
                 let keep_going = weak_self.update(cx, |this, cx| {
-                    let cfg = this.shared.config_snapshot();
-                    let intake_pulse = this.shared.active_browser_intake().is_some();
-                    let should_collapse = this.wants_pill(&cfg, intake_pulse);
+                    // RB-27: read the shared Arc instead of deep-cloning the whole config every
+                    // tick, and skip the browser-intake probe while auto-collapse is off.
+                    let cfg = this.shared.config_arc();
+                    let should_collapse = if cfg.mini_auto_collapse {
+                        let intake_pulse = this.shared.active_browser_intake().is_some();
+                        this.wants_pill(&cfg, intake_pulse)
+                    } else {
+                        false
+                    };
                     if should_collapse != this.pill_collapsed {
                         cx.notify();
                     }
@@ -219,15 +225,28 @@ impl MiniView {
     }
 
     fn on_drop_paths(&mut self, paths: &ExternalPaths, _: &mut Window, cx: &mut Context<Self>) {
-        let urls = extract_urls_from_external_paths(paths.paths());
-        for url in urls {
-            let _ = self.shared.engine.add_download(AddDownloadRequest {
-                url,
-                ..Default::default()
-            });
+        let paths = paths.paths().to_vec();
+        if paths.is_empty() {
+            return;
         }
-        self.last_active_at = Instant::now();
-        cx.notify();
+        // RB-26: parse dropped `.url` files off the UI thread (each file is read up to 64 KiB).
+        cx.spawn(async move |weak, cx| {
+            let urls = cx
+                .background_executor()
+                .spawn(async move { extract_urls_from_external_paths(&paths) })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                for url in urls {
+                    let _ = this.shared.engine.add_download(AddDownloadRequest {
+                        url,
+                        ..Default::default()
+                    });
+                }
+                this.last_active_at = Instant::now();
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// Single source of truth for the Dynamic Pill decision. The 1 s idle check and `render`
