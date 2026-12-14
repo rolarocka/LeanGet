@@ -4600,10 +4600,10 @@ passes `-AllowUnsignedFeed` and skips the signature check). The first tag run or
 `sign-release-feed.test.js`.
 
 
-## 75. P3 wave 1 - 2026-12-14 (branch `fix/p3-wave1`, UNVERIFIED-compile)
+## 75. P3 wave 1 - 2026-12-14 (PC gate PASS, merged to `main` @ `5e746f3`)
 
-Branch `fix/p3-wave1` @ `bb6eca1`, based on `2ce7e2f` (main after the P2 merge), **not merged**.
-Nine P3 findings from the review board (item 81) are implemented:
+Branch `fix/p3-wave1` (initially `@ bb6eca1`, based on `2ce7e2f` after the P2 merge)
+implemented nine P3 findings from the review board (item 81):
 
 | Finding | Change | Test |
 |---|---|---|
@@ -4617,13 +4617,33 @@ Nine P3 findings from the review board (item 81) are implemented:
 | RB-31 | PRIVACY notices path matches the per-open temp folder | - |
 | RB-34 | `serde_json` in the notices table matches the lock (1.0.157) | - |
 
-Local evidence: rustfmt parses every touched Rust file, `git diff --check` and the tracked
-whitespace scan are clean, the five extension Node suites pass (plus the RB-02 signature test).
+GitHub Actions was billing-blocked when wave 1 was pushed (runs `49297984023` and
+`49298096665` failed without a runner: *"The job was not started because recent account
+payments have failed or your spending limit needs to be increased"*), so the Rust gate
+moved to the Windows PC.
 
-**Not run: `cargo clippy` / `cargo test`.** GitHub Actions is billing-blocked:
-runs `49297984023` and `49298096665` failed with *"The job was not started because recent
-account payments have failed or your spending limit needs to be increased"* (no runner was
-assigned). Do **not** merge this branch until a gate runs on the PC
-(`pwsh -NoProfile -File scripts/verify.ps1`) or CI billing is restored.
+### 75.1 PC gate PASS, RB-19 test fix, and CI exit-code finding - 2026-12-14
+
+- **First PC gate run (`5bf4101`):** `pwsh -NoProfile -File scripts/verify.ps1` failed in
+  `clippy` (exit 101) with `E0382` in `src/core/ranged.rs:1838` (`body` moved into the
+  handler closure in `single_stream_partial_response_with_numeric_total_completes`,
+  introduced by RB-19 commit `89012bb` already on `main`).
+- **CI exit-code finding (revises §74.2):** In `.github/workflows/release.yml`
+  (`Lint and test`, `shell: pwsh`), neither `cargo clippy` nor `cargo test` checked
+  `$LASTEXITCODE`. Without `$PSNativeCommandUseErrorActionPreference = $true`, PowerShell
+  does not halt on native command errors, and the trailing `node extension\*.test.js` loop
+  overwrote `$LASTEXITCODE` with `0` - allowing run `49282112564` to report green despite
+  the compile error in `lib test`. The step also omitted `packaging\sign-release-feed.test.js`.
+- **Fixes committed on `fix/p3-wave1`:**
+  - `880e9da` (`src/core/ranged.rs`): clone `body` into `server_body` before moving into the closure.
+  - `5e746f3` (`.github/workflows/release.yml`): fail immediately on non-zero `$LASTEXITCODE`
+    after `cargo clippy` and `cargo test`, and run `node packaging\sign-release-feed.test.js`.
+- **PC gate re-run (`5e746f3`):** `pwsh -NoProfile -File scripts/verify.ps1` **PASS** —
+  **11/11 gates in 189.2 s** (`clippy`, `test`, `node-batch`, `node-sender`, `node-protocol`,
+  `node-eligibility`, `node-timeout`, `node-sign-release-feed`, `whitespace`, `release`,
+  `smoke`). Retires the unverified compile/test state for both P2 (`89012bb`) and wave 1
+  (`bb6eca1`).
+- **Merge & cleanup:** Fast-forward merged `2ce7e2f..5e746f3` to `main` and pushed to
+  `origin/main`; `fix/p3-wave1` deleted locally and on `origin`.
 
 Remaining P3: 27 of 36 (item 83). Next waves in the board report, section 6.
