@@ -695,108 +695,140 @@ impl DownloadEngine {
                 .get(CONTENT_LENGTH)
                 .and_then(|v| v.to_str().ok())
                 .and_then(|s| s.parse::<u64>().ok());
-            let supports_ranges = headers
+            let advertises_ranges = headers
                 .get(ACCEPT_RANGES)
                 .and_then(|v| v.to_str().ok())
-                .is_some_and(|v| v.eq_ignore_ascii_case("bytes"))
-                && total_bytes.is_some_and(|n| n >= MULTI_SEGMENT_MIN_BYTES);
-
-            return Ok(ProbeResult {
+                .is_some_and(|v| v.eq_ignore_ascii_case("bytes"));
+            let head_probe = ProbeResult {
                 final_url,
                 total_bytes,
-                supports_ranges,
+                supports_ranges: advertises_ranges
+                    && total_bytes.is_some_and(|n| n >= MULTI_SEGMENT_MIN_BYTES),
                 etag: header_str(headers, ETAG),
                 last_modified: header_str(headers, LAST_MODIFIED),
                 date: header_str(headers, DATE),
                 content_disposition: cd,
                 content_type: ct,
-            });
-        }
-
-        // Fallback to GET with Range: bytes=0-0 when HEAD is rejected for any reason (many
-        // servers answer HEAD with 403/404/400 while serving GET); a failing GET reports its own
-        // status as the final error.
-        {
-            let get_req = self
-                .build_get_request(item)
-                .header(RANGE, "bytes=0-0")
-                .header(ACCEPT_ENCODING, "identity");
-            let get_resp = self
-                .send_with_cancel_redirectless(get_req, cancel_rx)
-                .await?;
-            let final_url = get_resp.url().to_string();
-            let status = get_resp.status();
-            let headers = get_resp.headers();
-            if status == StatusCode::RANGE_NOT_SATISFIABLE {
-                let total_from_range = headers
-                    .get(CONTENT_RANGE)
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(parse_content_range_total);
-                if total_from_range == Some(0) {
-                    return Ok(ProbeResult {
-                        final_url,
-                        total_bytes: Some(0),
-                        supports_ranges: false,
-                        etag: header_str(headers, ETAG),
-                        last_modified: header_str(headers, LAST_MODIFIED),
-                        date: header_str(headers, DATE),
-                        content_disposition: header_str(headers, CONTENT_DISPOSITION),
-                        content_type: header_str(headers, CONTENT_TYPE),
-                    });
-                }
-                return Err(TaskAbort::Failed(describe_status(status, headers)));
-            }
-            if !status.is_success() {
-                if matches!(
-                    status,
-                    StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE
-                ) {
-                    self.record_host_throttle(&final_url, 1);
-                }
-                return Err(TaskAbort::Failed(describe_status(status, headers)));
-            }
-            let cd = header_str(headers, CONTENT_DISPOSITION);
-            let ct = header_str(headers, CONTENT_TYPE);
-            let effective_name = resolve_filename(cd.as_deref(), &final_url, Some(&item.filename));
-            let has_attachment = cd.as_deref().is_some_and(is_attachment_disposition);
-            if !has_attachment && is_html_interstitial(ct.as_deref(), &effective_name) {
-                return Err(TaskAbort::Failed(WEB_PAGE_INSTEAD_OF_FILE.to_string()));
-            }
-            // A Content-Range on a 200 is not authoritative for the total
-            // (the lax parse would accept any `x/<n>`); only 206/416
-            // responses carry a meaningful range total.
-            let total_from_range = if status == StatusCode::OK {
-                None
-            } else {
-                headers
-                    .get(CONTENT_RANGE)
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(parse_content_range_total)
             };
-            let total_bytes = total_from_range.or_else(|| {
-                if status == StatusCode::OK {
-                    headers
-                        .get(CONTENT_LENGTH)
-                        .and_then(|v| v.to_str().ok())
-                        .and_then(|s| s.parse::<u64>().ok())
-                } else {
-                    None
+            // RB-22: many servers honour Range requests but omit `Accept-Ranges` on HEAD.
+            // Confirm with a one-byte Range GET before falling back to single-stream; the 206
+            // Content-Range total is also fresher than the HEAD Content-Length (RB-20).
+            if !advertises_ranges
+                && head_probe.total_bytes.is_some_and(|n| n >= MULTI_SEGMENT_MIN_BYTES)
+            {
+                match self.range_probe(item, cancel_rx).await {
+                    Ok(probe) if probe.supports_ranges => return Ok(probe),
+                    Ok(probe) => {
+                        return Ok(ProbeResult {
+                            final_url: probe.final_url,
+                            total_bytes: head_probe.total_bytes.or(probe.total_bytes),
+                            supports_ranges: false,
+                            etag: head_probe.etag.or(probe.etag),
+                            last_modified: head_probe.last_modified.or(probe.last_modified),
+                            date: head_probe.date.or(probe.date),
+                            content_disposition: probe
+                                .content_disposition
+                                .or(head_probe.content_disposition),
+                            content_type: probe.content_type.or(head_probe.content_type),
+                        });
+                    }
+                    // HEAD already succeeded; a failed confirmation keeps the HEAD result.
+                    Err(TaskAbort::Failed(_)) => {}
+                    Err(abort) => return Err(abort),
                 }
-            });
-            let supports_ranges = status == StatusCode::PARTIAL_CONTENT
-                && total_bytes.is_some_and(|n| n >= MULTI_SEGMENT_MIN_BYTES);
-
-            Ok(ProbeResult {
-                final_url,
-                total_bytes,
-                supports_ranges,
-                etag: header_str(headers, ETAG),
-                last_modified: header_str(headers, LAST_MODIFIED),
-                date: header_str(headers, DATE),
-                content_disposition: cd,
-                content_type: ct,
-            })
+            }
+            return Ok(head_probe);
         }
+
+        self.range_probe(item, cancel_rx).await
+    }
+
+    /// GET with `Range: bytes=0-0` to learn range support and the total size when HEAD is
+    /// rejected or does not advertise ranges (RB-22). A failing GET reports its own status.
+    async fn range_probe(
+        &self,
+        item: &DownloadItem,
+        cancel_rx: &watch::Receiver<StopReason>,
+    ) -> Result<ProbeResult, TaskAbort> {
+        let get_req = self
+            .build_get_request(item)
+            .header(RANGE, "bytes=0-0")
+            .header(ACCEPT_ENCODING, "identity");
+        let get_resp = self
+            .send_with_cancel_redirectless(get_req, cancel_rx)
+            .await?;
+        let final_url = get_resp.url().to_string();
+        let status = get_resp.status();
+        let headers = get_resp.headers();
+        if status == StatusCode::RANGE_NOT_SATISFIABLE {
+            let total_from_range = headers
+                .get(CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok())
+                .and_then(parse_content_range_total);
+            if total_from_range == Some(0) {
+                return Ok(ProbeResult {
+                    final_url,
+                    total_bytes: Some(0),
+                    supports_ranges: false,
+                    etag: header_str(headers, ETAG),
+                    last_modified: header_str(headers, LAST_MODIFIED),
+                    date: header_str(headers, DATE),
+                    content_disposition: header_str(headers, CONTENT_DISPOSITION),
+                    content_type: header_str(headers, CONTENT_TYPE),
+                });
+            }
+            return Err(TaskAbort::Failed(describe_status(status, headers)));
+        }
+        if !status.is_success() {
+            if matches!(
+                status,
+                StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE
+            ) {
+                self.record_host_throttle(&final_url, 1);
+            }
+            return Err(TaskAbort::Failed(describe_status(status, headers)));
+        }
+        let cd = header_str(headers, CONTENT_DISPOSITION);
+        let ct = header_str(headers, CONTENT_TYPE);
+        let effective_name = resolve_filename(cd.as_deref(), &final_url, Some(&item.filename));
+        let has_attachment = cd.as_deref().is_some_and(is_attachment_disposition);
+        if !has_attachment && is_html_interstitial(ct.as_deref(), &effective_name) {
+            return Err(TaskAbort::Failed(WEB_PAGE_INSTEAD_OF_FILE.to_string()));
+        }
+        // A Content-Range on a 200 is not authoritative for the total
+        // (the lax parse would accept any `x/<n>`); only 206/416
+        // responses carry a meaningful range total.
+        let total_from_range = if status == StatusCode::OK {
+            None
+        } else {
+            headers
+                .get(CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok())
+                .and_then(parse_content_range_total)
+        };
+        let total_bytes = total_from_range.or_else(|| {
+            if status == StatusCode::OK {
+                headers
+                    .get(CONTENT_LENGTH)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.parse::<u64>().ok())
+            } else {
+                None
+            }
+        });
+        let supports_ranges = status == StatusCode::PARTIAL_CONTENT
+            && total_bytes.is_some_and(|n| n >= MULTI_SEGMENT_MIN_BYTES);
+
+        Ok(ProbeResult {
+            final_url,
+            total_bytes,
+            supports_ranges,
+            etag: header_str(headers, ETAG),
+            last_modified: header_str(headers, LAST_MODIFIED),
+            date: header_str(headers, DATE),
+            content_disposition: cd,
+            content_type: ct,
+        })
     }
 
     /// Probe GET to the original URL. Like the probe HEAD it may still be redirected, so the

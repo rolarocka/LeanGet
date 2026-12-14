@@ -600,15 +600,15 @@ unsafe extern "system" fn tray_wnd_proc(
             LRESULT(0)
         }
         WM_CLOSE => {
-            if let Some(shared) = shared_opt {
-                (shared.on_event)(TrayEvent::Quit);
-            }
-            // Destroy ourselves: relying on the owner dropping the
-            // controller would ghost the tray if that never happens
-            // (WM_DESTROY completes the teardown).
-            // SAFETY: `hwnd` is this thread's own tray window.
-            unsafe {
-                let _ = DestroyWindow(hwnd);
+            // RB-03: any same-desktop process can post WM_CLOSE to this window. Only our own
+            // teardown sets stop_requested (TrayController::drop does so before posting
+            // WM_TRAY_SHUTDOWN); an unsolicited close must not quit the app or destroy the
+            // tray window.
+            if shared_opt.is_some_and(|shared| shared.stop_requested.load(Ordering::Acquire)) {
+                // SAFETY: `hwnd` is this thread's own tray window.
+                unsafe {
+                    let _ = DestroyWindow(hwnd);
+                }
             }
             LRESULT(0)
         }
@@ -621,9 +621,12 @@ unsafe extern "system" fn tray_wnd_proc(
             LRESULT(0)
         }
         WM_TRAY_SHUTDOWN => {
-            // SAFETY: `hwnd` is owned by this thread.
-            unsafe {
-                let _ = DestroyWindow(hwnd);
+            // RB-03: only honour our own shutdown request, not a posted WM_APP+3.
+            if shared_opt.is_some_and(|shared| shared.stop_requested.load(Ordering::Acquire)) {
+                // SAFETY: `hwnd` is owned by this thread.
+                unsafe {
+                    let _ = DestroyWindow(hwnd);
+                }
             }
             LRESULT(0)
         }

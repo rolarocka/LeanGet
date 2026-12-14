@@ -4668,3 +4668,15 @@ Local evidence: rustfmt parses every touched Rust file, `git diff --check` and t
 scan are clean, extension Node suites unchanged. **`cargo clippy` / `cargo test` not run here**
 (Windows-only). PC step: `git switch fix/p3-wave2 && pwsh -NoProfile -File scripts/verify.ps1`;
 fast-forward merge to `main` if green.
+
+## 77. P3 wave 3 - 2026-12-14 (branch `fix/p3-wave3`, stacked on `fix/p3-wave2`)
+
+| Finding | Change | Test |
+|---|---|---|
+| RB-22 | a successful HEAD without `Accept-Ranges` (total >= 64 KiB) is confirmed with a `Range: bytes=0-0` GET; a 206 enables multi-segment and its Content-Range total is used | new `range_get_confirms_ranges_when_head_omits_accept_ranges` |
+| RB-03 | tray `WM_CLOSE` / `WM_TRAY_SHUTDOWN` are honoured only after `stop_requested` is set (TrayController teardown), so a posted message cannot quit the app | PC runtime |
+
+Local evidence: rustfmt parse of the touched files, `git diff --check`, whitespace. `cargo` not run
+here. The branch contains wave 2; one PC gate on `fix/p3-wave3` covers both, then fast-forward
+merge to `main`. Still open from the review: RB-20 (lying HEAD total with Accept-Ranges), RB-16
+(silent post-processing give-up), and the rest of `docs/REVIEW-P3-BACKLOG.md`.

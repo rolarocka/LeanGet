@@ -1502,6 +1502,46 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    // RB-22: HEAD omits Accept-Ranges but GET honours Range; the probe confirms with a one-byte
+    // Range GET and the download runs multi-segment instead of single-stream.
+    #[tokio::test]
+    async fn range_get_confirms_ranges_when_head_omits_accept_ranges() {
+        let dir = fresh_dir("rb22_no_accept_ranges");
+        let body = payload(100_000);
+        let handler_body = body.clone();
+        let handler: Handler = Arc::new(move |req: &ParsedReq| {
+            if req.method.eq_ignore_ascii_case("HEAD") {
+                return vec![Step::Write(head_ok(handler_body.len(), ""))];
+            }
+            match req.range() {
+                Some((s, e)) => {
+                    let e = e.min(handler_body.len() - 1);
+                    vec![
+                        Step::Write(partial_head(s, e, handler_body.len(), "")),
+                        Step::Write(handler_body[s..=e].to_vec()),
+                    ]
+                }
+                None => vec![
+                    Step::Write(head_ok(handler_body.len(), "")),
+                    Step::Write(handler_body.clone()),
+                ],
+            }
+        });
+        let (url, _log, server) = spawn_script_server(handler).await;
+        let engine = engine_for(&dir, |_| {});
+        let mut rx = engine.subscribe();
+        let id = add_url(&engine, &url);
+        let done = wait_within(&mut rx, id, is_final, 15).await.expect("final");
+        assert!(matches!(done.status, DownloadStatus::Completed), "{:?}", done.status);
+        assert!(
+            done.supports_ranges,
+            "a confirming Range GET must enable the multi-segment path"
+        );
+        assert_eq!(fs::read(&done.target_path).expect("read"), body);
+        server.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[tokio::test]
     async fn pausing_a_single_stream_keeps_received_progress_visible() {
         let dir = fresh_dir("single_pause");
