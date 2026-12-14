@@ -73,6 +73,8 @@ pub struct SettingsView {
     rule_error: Option<String>,
     schedule_error: Option<String>,
     bridge_feedback: Option<(bool, String)>,
+    /// True while a native-host registration or browser-setup task is running off the UI thread.
+    bridge_busy: bool,
     update_ui: UpdateUi,
     registration_cache: TtlCache<RegistrationStatus>,
     autostart_error: Option<String>,
@@ -161,6 +163,40 @@ fn try_set_autostart<E: Display>(
     let exe = exe.map_err(|e| format!("Cannot locate the LeanGet executable: {e}"))?;
     set(enabled, &exe, start_minimized)
         .map_err(|e| format!("Could not update the Windows startup entry: {e}"))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum BrowserSetupOutcome {
+    RegisterFailed(String),
+    Offered,
+    OfferFailed(String),
+    Sideload(PathBuf),
+    ExtensionFolderMissing,
+}
+
+/// Runs the blocking browser-setup sequence off the UI thread: register the native host first,
+/// then either write the store offer or locate the unpacked `extension` folder for sideloading.
+fn run_browser_setup<R, O, F>(
+    register: R,
+    offer: O,
+    find_extension_dir: F,
+) -> BrowserSetupOutcome
+where
+    R: FnOnce() -> Result<(), String>,
+    O: FnOnce() -> Result<bool, String>,
+    F: FnOnce() -> Option<PathBuf>,
+{
+    if let Err(err) = register() {
+        return BrowserSetupOutcome::RegisterFailed(err);
+    }
+    match offer() {
+        Ok(true) => BrowserSetupOutcome::Offered,
+        Ok(false) => match find_extension_dir() {
+            Some(dir) => BrowserSetupOutcome::Sideload(dir),
+            None => BrowserSetupOutcome::ExtensionFolderMissing,
+        },
+        Err(err) => BrowserSetupOutcome::OfferFailed(err),
+    }
 }
 
 impl SettingsView {
@@ -272,6 +308,7 @@ impl SettingsView {
             rule_error: None,
             schedule_error: None,
             bridge_feedback: None,
+            bridge_busy: false,
             update_ui: UpdateUi::Idle,
             registration_cache: TtlCache::new(REGISTRATION_STATUS_TTL),
             autostart_error: None,
@@ -872,23 +909,47 @@ impl SettingsView {
     }
 
     fn register_bridge(&mut self, cx: &mut Context<Self>) {
+        if self.bridge_busy {
+            return;
+        }
         let ext_id = self.ext_id_input.read(cx).text().trim().to_string();
         let host_exe = Self::host_exe_path();
-        match native_host_reg::register_native_host(&ext_id, &host_exe) {
-            Ok(manifest_path) => {
-                self.shared.update_config(|cfg| cfg.extension_id = ext_id);
-                self.bridge_feedback = Some((
-                    true,
-                    format!("Registered for Chrome/Brave/Edge ({})", manifest_path.display()),
-                ));
-            }
-            Err(err) => {
-                self.bridge_feedback = Some((false, err.to_string()));
-            }
-        }
-        // The registry/manifest just changed: show the new status immediately.
-        self.registration_cache.invalidate();
+        let shared = Arc::clone(&self.shared);
+        self.bridge_busy = true;
+        self.bridge_feedback = None;
         cx.notify();
+
+        // WHY: `register_native_host` reads/writes the manifest and HKCU registry keys
+        // (including rollback I/O on failure); keep blocking OS calls off the GPUI UI thread.
+        cx.spawn(async move |weak, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let registered = native_host_reg::register_native_host(&ext_id, &host_exe);
+                    if registered.is_ok() {
+                        shared.update_config(|cfg| cfg.extension_id = ext_id);
+                    }
+                    registered
+                })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                this.bridge_busy = false;
+                this.bridge_feedback = Some(match result {
+                    Ok(manifest_path) => (
+                        true,
+                        format!(
+                            "Registered for Chrome/Brave/Edge ({})",
+                            manifest_path.display()
+                        ),
+                    ),
+                    Err(err) => (false, err.to_string()),
+                });
+                // The registry/manifest just changed: show the new status immediately.
+                this.registration_cache.invalidate();
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn add_extension_for_browser(
@@ -896,83 +957,105 @@ impl SettingsView {
         browser: native_host_reg::ChromiumBrowser,
         cx: &mut Context<Self>,
     ) {
+        if self.bridge_busy {
+            return;
+        }
         let ext_id = self.ext_id_input.read(cx).text().trim().to_string();
         let host_exe = Self::host_exe_path();
         let name = browser.display_name();
-
-        // The extension is useless without the native host, so a failed registration (for example
-        // the standalone exe without `leanget-host.exe`) must be shown, not swallowed.
-        let registered = native_host_reg::register_native_host(&ext_id, &host_exe);
-        self.registration_cache.invalidate();
-        if let Err(err) = registered {
-            self.bridge_feedback = Some((
-                false,
-                format!(
-                    "Browser bridge not registered: {err}. The portable ZIP ships `leanget-host.exe` and the `extension` folder next to `leanget.exe`."
-                ),
-            ));
-            cx.notify();
-            return;
-        }
-        self.shared.update_config(|cfg| cfg.extension_id = ext_id.clone());
-
-        match native_host_reg::offer_extension(browser) {
-            Ok(true) => {
-                self.bridge_feedback = Some((
-                    true,
-                    format!("{name}: extension offer written. Restart {name} and click Enable when prompted."),
-                ));
-            }
-            Ok(false) => self.sideload_extension(browser, cx),
-            Err(err) => self.bridge_feedback = Some((false, err.to_string())),
-        }
-        cx.notify();
-    }
-
-    /// Manual (developer-mode) install. Browsers refuse to open their `extensions` page from
-    /// another program, so LeanGet does the parts it can: the page address goes to the clipboard,
-    /// the `extension` folder is shown in Explorer for dragging, and a new browser window is
-    /// opened last so it ends up in front with the address bar ready for Ctrl+V.
-    fn sideload_extension(&mut self, browser: native_host_reg::ChromiumBrowser, cx: &mut Context<Self>) {
-        let name = browser.display_name();
-        let url = browser.extensions_url();
-        let Some(dir) = Self::extension_folder_path() else {
-            self.bridge_feedback = Some((
-                false,
-                "The `extension` folder was not found next to leanget.exe. Use the portable ZIP from the release page, which includes it."
-                    .to_string(),
-            ));
-            return;
-        };
-
-        cx.write_to_clipboard(gpui::ClipboardItem::new_string(url.to_string()));
+        let shared = Arc::clone(&self.shared);
+        self.bridge_busy = true;
         self.bridge_feedback = None;
-        let dir_display = dir.display().to_string();
-        // Reveal and browser launch run on one background worker in this order: the browser
-        // must be the last window raised, otherwise Explorer can cover the new tab.
+        cx.notify();
+
+        // WHY: registration, store-offer registry writes and extension-folder probing are blocking
+        // OS calls; serialize them under `bridge_busy` and run them off the GPUI UI thread.
         cx.spawn(async move |weak, cx| {
-            let launch = cx
+            let outcome = cx
                 .background_executor()
                 .spawn(async move {
-                    let _ = shell::open_folder_blocking(&dir);
-                    browser.open_new_window()
+                    run_browser_setup(
+                        || {
+                            native_host_reg::register_native_host(&ext_id, &host_exe)
+                                .map_err(|err| err.to_string())?;
+                            shared.update_config(|cfg| cfg.extension_id = ext_id);
+                            Ok(())
+                        },
+                        || {
+                            native_host_reg::offer_extension(browser)
+                                .map_err(|err| err.to_string())
+                        },
+                        Self::extension_folder_path,
+                    )
                 })
                 .await;
+
+            let feedback = match outcome {
+                BrowserSetupOutcome::Sideload(dir) => {
+                    let url = browser.extensions_url();
+                    let alive = weak.update(cx, |this, cx| {
+                        this.registration_cache.invalidate();
+                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(url.to_string()));
+                        cx.notify();
+                    });
+                    if alive.is_err() {
+                        return;
+                    }
+                    let dir_display = dir.display().to_string();
+                    // Manual (developer-mode) install: reveal the `extension` folder and launch a
+                    // fresh browser window in this order on one background worker so the browser
+                    // ends up in front with the address bar ready for Ctrl+V.
+                    let launch = cx
+                        .background_executor()
+                        .spawn(async move {
+                            let _ = shell::open_folder_blocking(&dir);
+                            browser.open_new_window()
+                        })
+                        .await;
+                    let _ = weak.update(cx, |this, cx| {
+                        this.bridge_busy = false;
+                        this.bridge_feedback = Some(match launch {
+                            Ok(()) => (
+                                true,
+                                format!(
+                                    "Copied `{url}`. In the new {name} window press Ctrl+V and Enter, turn on Developer mode, then drag the highlighted `extension` folder onto the page (or click Load unpacked and choose {dir_display})."
+                                ),
+                            ),
+                            Err(err) => (
+                                false,
+                                format!(
+                                    "{err}. Open {name} yourself and paste `{url}` (copied) into its address bar, turn on Developer mode, then drag the highlighted `extension` folder onto the page."
+                                ),
+                            ),
+                        });
+                        cx.notify();
+                    });
+                    return;
+                }
+                BrowserSetupOutcome::RegisterFailed(err) => (
+                    false,
+                    format!(
+                        "Browser bridge not registered: {err}. The portable ZIP ships `leanget-host.exe` and the `extension` folder next to `leanget.exe`."
+                    ),
+                ),
+                BrowserSetupOutcome::Offered => (
+                    true,
+                    format!(
+                        "{name}: extension offer written. Restart {name} and click Enable when prompted."
+                    ),
+                ),
+                BrowserSetupOutcome::OfferFailed(err) => (false, err),
+                BrowserSetupOutcome::ExtensionFolderMissing => (
+                    false,
+                    "The `extension` folder was not found next to leanget.exe. Use the portable ZIP from the release page, which includes it."
+                        .to_string(),
+                ),
+            };
+
             let _ = weak.update(cx, |this, cx| {
-                this.bridge_feedback = Some(match launch {
-                    Ok(()) => (
-                        true,
-                        format!(
-                            "Copied `{url}`. In the new {name} window press Ctrl+V and Enter, turn on Developer mode, then drag the highlighted `extension` folder onto the page (or click Load unpacked and choose {dir_display})."
-                        ),
-                    ),
-                    Err(err) => (
-                        false,
-                        format!(
-                            "{err}. Open {name} yourself and paste `{url}` (copied) into its address bar, turn on Developer mode, then drag the highlighted `extension` folder onto the page."
-                        ),
-                    ),
-                });
+                this.bridge_busy = false;
+                this.registration_cache.invalidate();
+                this.bridge_feedback = Some(feedback);
                 cx.notify();
             });
         })
@@ -1325,5 +1408,71 @@ mod tests {
         );
         assert!(result.is_err());
         assert!(!touched);
+    }
+
+    #[test]
+    fn browser_setup_stops_when_registration_fails() {
+        let mut offer_called = false;
+        let mut dir_called = false;
+        let outcome = run_browser_setup(
+            || Err("missing host exe".to_string()),
+            || {
+                offer_called = true;
+                Ok(true)
+            },
+            || {
+                dir_called = true;
+                Some(PathBuf::from("extension"))
+            },
+        );
+        assert_eq!(
+            outcome,
+            BrowserSetupOutcome::RegisterFailed("missing host exe".to_string())
+        );
+        assert!(!offer_called);
+        assert!(!dir_called);
+    }
+
+    #[test]
+    fn browser_setup_returns_offered_without_probing_extension_dir() {
+        let mut dir_called = false;
+        let outcome = run_browser_setup(
+            || Ok(()),
+            || Ok(true),
+            || {
+                dir_called = true;
+                Some(PathBuf::from("extension"))
+            },
+        );
+        assert_eq!(outcome, BrowserSetupOutcome::Offered);
+        assert!(!dir_called);
+    }
+
+    #[test]
+    fn browser_setup_reports_offer_error() {
+        let mut dir_called = false;
+        let outcome = run_browser_setup(
+            || Ok(()),
+            || Err("registry denied".to_string()),
+            || {
+                dir_called = true;
+                Some(PathBuf::from("extension"))
+            },
+        );
+        assert_eq!(
+            outcome,
+            BrowserSetupOutcome::OfferFailed("registry denied".to_string())
+        );
+        assert!(!dir_called);
+    }
+
+    #[test]
+    fn browser_setup_falls_back_to_sideload_or_missing_folder() {
+        let dir = PathBuf::from(r"C:\app\extension");
+        let sideload = run_browser_setup(|| Ok(()), || Ok(false), || Some(dir.clone()));
+        assert_eq!(sideload, BrowserSetupOutcome::Sideload(dir));
+
+        let missing = run_browser_setup(|| Ok(()), || Ok(false), || None);
+        assert_eq!(missing, BrowserSetupOutcome::ExtensionFolderMissing);
     }
 }
