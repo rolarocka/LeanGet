@@ -4914,3 +4914,36 @@ Release tick benchmark (`cargo test --release --lib measure_publish_snapshot_cos
 PC gate on `fix/perf-s3`:
 
 > `[PASS] verify (12 gates, 259.9s): clippy, test, node-batch, node-sender, node-protocol, node-eligibility, node-timeout, node-router, node-sign-release-feed, whitespace, release, smoke`
+
+## 89. Performance pass - wave S4 (P-11/P-12/P-13 clipboard, tray, post-processing I/O), 2026-12-14
+
+Branch `fix/perf-s4` off `main` @ `95e4075`.
+
+| Finding | Change | Test |
+|---|---|---|
+| P-11 | `win32_clipboard` exports `sequence_number()` (`GetClipboardSequenceNumber`, lock-free) and `ClipboardRead { Text, NoText, Unavailable }`; `read_clipboard` retries only a busy/locked clipboard, while a clipboard without `CF_UNICODETEXT` returns `NoText` immediately with no sleep/retry. `MainView::poll_clipboard` compares the sequence number first and skips spawn + `OpenClipboard` while unchanged (sequence 0 always polls; `Unavailable` keeps the old sequence so the next poll retries); `read_text()` stays for explicit paste and hash verification | full `cargo test`; `io::win32_clipboard::tests::decodes_nul_terminated_utf16_and_unterminated_buffers`; live clipboard polling is a manual smoke item |
+| P-12 | tray loop waits on a manual-reset Win32 event (`StopEvent`, RAII `CreateEventW`/`SetEvent`/`CloseHandle`, `unsafe impl Send/Sync` with SAFETY comments) plus the message queue with `INFINITE` timeout instead of a 250 ms timer + 250 ms timed wait, so an idle tray has zero wakeups. `TrayShared::request_stop` sets the flag and signals the event (called from `Drop` and the ready-timeout path); if event creation fails the previous 250 ms timed wait is used. `TIMER_STOP_CHECK` and its `WM_TIMER` arm are removed; RB-03 `WM_CLOSE`/`WM_TRAY_SHUTDOWN` gating and LG-026 bounded join are unchanged | `io::win32_tray` tests incl. `tray_create_update_and_drop_cleanly`; full `cargo test`; live idle-CPU observation is a manual smoke item |
+| P-13 | `hash.rs`: 256 KiB heap buffer (was 64 KiB stack), `Ordering::Relaxed` cancel poll, hex lookup table instead of `format!` per byte. `archive.rs`: zip opened once (`precheck_zip_eocd` on the same handle, rewind, `BufReader` 256 KiB); `.tar`/`.tar.gz` read through `BufReader` 256 KiB; `copy_entry_bounded` uses a 256 KiB buffer + `Relaxed` cancel poll and callers wrap the entry file in a 256 KiB `BufWriter` with explicit `flush` | existing archive (20) and hash (2) tests incl. mutation harness and MOTW propagation |
+
+PC gate on `fix/perf-s4`:
+
+> `[PASS] verify (12 gates, 165s): clippy, test, node-batch, node-sender, node-protocol, node-eligibility, node-timeout, node-router, node-sign-release-feed, whitespace, release, smoke`
+
+## 90. Performance pass - final measurements (all waves), 2026-12-14
+
+- Waves S1a (`7edf330`), S1b (`ed8ae18`), S2 (`1116a95`), S3 (`95e4075`), S4 merged on
+  `main`; each wave passed the full 12-gate PC gate before its fast-forward merge.
+- Tick benchmark (release, `measure_publish_snapshot_cost`, sample+publish per tick): 100 /
+  1,000 / 5,000 rows: 9.512 / 59.353 / 228.789 us before -> 2.2 / 11.757 / 55.736 us after
+  (measured after S3; S4 does not touch this path).
+- State persistence benchmark (debug, `measure_state_persist_cost`, 1,000 rows / 20 distinct
+  referrers): load 359.6 -> 134.5 ms; 10x immediate persist 3.231 s (avg 323.1 ms) -> 0.573 s
+  (avg 57.3 ms).
+- Binary sizes: `leanget.exe` 12,593,152 -> 12,622,336 B (+29,184 B, +0.23%);
+  `leanget-host.exe` 372,224 B unchanged.
+- `Cargo.lock`: only the existing `h2` crate is added to reqwest's dependency list (already in
+  the lockfile via gpui); no new crate, no version bump.
+- Deferred/not done in this pass: lazy overlay focus handles (kept eager; documented in RUNBOOK
+  §88), single-stream double buffering (out of P-01 scope), live manual smoke checks (clipboard
+  polling, tray idle CPU, LAN interception unchanged) and the previously blocked
+  `workflow_dispatch` dry-run.

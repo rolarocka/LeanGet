@@ -5,13 +5,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use sha2::{Digest, Sha256};
 
-/// Computes lowercase hex SHA-256 of `path` using a 64 KiB streaming buffer.
+/// Computes lowercase hex SHA-256 of `path` using a 256 KiB streaming buffer.
 pub fn compute_sha256_hex(path: &Path) -> std::io::Result<String> {
     compute_sha256_hex_inner(path, None)
 }
 
 /// Like [`compute_sha256_hex`], but aborts with `Interrupted` as soon as `cancelled` is set
-/// (checked between 64 KiB reads), so cancelling post-processing hashing is responsive even
+/// (checked between 256 KiB reads), so cancelling post-processing hashing is responsive even
 /// on multi-gigabyte files (LG-011).
 pub fn compute_sha256_hex_cancellable(
     path: &Path,
@@ -23,9 +23,11 @@ pub fn compute_sha256_hex_cancellable(
 fn compute_sha256_hex_inner(path: &Path, cancelled: Option<&AtomicBool>) -> std::io::Result<String> {
     let mut file = File::open(path)?;
     let mut hasher = Sha256::new();
-    let mut buf = [0u8; 64 * 1024];
+    // P-13: 256 KiB heap buffer (was 64 KiB on the stack) to cut read syscalls by 4x on large
+    // post-processing files; the cancel flag is a plain poll, Relaxed is enough.
+    let mut buf = vec![0u8; 256 * 1024];
     loop {
-        if cancelled.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+        if cancelled.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
             return Err(io::Error::new(
                 io::ErrorKind::Interrupted,
                 "hashing cancelled",
@@ -38,9 +40,11 @@ fn compute_sha256_hex_inner(path: &Path, cancelled: Option<&AtomicBool>) -> std:
         hasher.update(&buf[..n]);
     }
     let digest = hasher.finalize();
+    const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(64);
     for b in digest {
-        out.push_str(&format!("{b:02x}"));
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
     }
     Ok(out)
 }

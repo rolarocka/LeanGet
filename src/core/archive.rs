@@ -2,7 +2,7 @@
 
 use std::fs::{self, File};
 use std::path::{Component, Path, PathBuf};
-use std::io::Read;
+use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use flate2::read::MultiGzDecoder;
@@ -255,9 +255,10 @@ pub(in crate::core) fn copy_entry_bounded<R: std::io::Read, W: std::io::Write>(
     // chunks instead of only after the whole entry lands (LG-011).
     let mut limited = reader.take(remaining.saturating_add(1));
     let mut written: u64 = 0;
-    let mut buf = [0u8; 64 * 1024];
+    // P-13: 256 KiB copy buffer (was 64 KiB on the stack); the cancel flag is a plain poll.
+    let mut buf = vec![0u8; 256 * 1024];
     loop {
-        if cancelled.load(Ordering::SeqCst) {
+        if cancelled.load(Ordering::Relaxed) {
             return Err("extraction cancelled".to_string());
         }
         let n = limited.read(&mut buf).map_err(|e| e.to_string())?;
@@ -326,13 +327,15 @@ pub(in crate::core) fn extract_tar_reader<R: std::io::Read>(
                 )
             })?;
             let mut out_file = create_extracted_file(&target, zone)?;
+            let mut out_buf = BufWriter::with_capacity(256 * 1024, &mut out_file);
             copy_entry_bounded(
                 &mut entry,
-                &mut out_file,
+                &mut out_buf,
                 &mut remaining,
                 &rel.to_string_lossy(),
                 cancelled,
             )?;
+            out_buf.flush().map_err(|e| e.to_string())?;
         } else {
             // Device/FIFO/other non-file types are never materialised.
             skipped_entries = skipped_entries.saturating_add(1);
@@ -666,14 +669,16 @@ fn extract_into(
         .unwrap_or_default();
 
     if lower.ends_with(".zip") {
-        let file = File::open(archive_path).map_err(|e| e.to_string())?;
+        // P-13: open the archive once, run the EOCD precheck on that handle, rewind and hand a
+        // buffered reader to the zip crate (previously the file was opened twice and read
+        // unbuffered).
+        let mut file = File::open(archive_path).map_err(|e| e.to_string())?;
         // Entry-count / CD-size precheck from the EOCD (and ZIP64) record
         // before the zip crate parses the whole central directory (LG-003).
-        {
-            let mut tail_file = File::open(archive_path).map_err(|e| e.to_string())?;
-            precheck_zip_eocd(&mut tail_file, limits.max_entries, MAX_LOCAL_ZIP_CD_BYTES)?;
-        }
-        let mut archive = zip::ZipArchive::new(file).map_err(|e| e.to_string())?;
+        precheck_zip_eocd(&mut file, limits.max_entries, MAX_LOCAL_ZIP_CD_BYTES)?;
+        file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
+        let buffered = BufReader::with_capacity(256 * 1024, file);
+        let mut archive = zip::ZipArchive::new(buffered).map_err(|e| e.to_string())?;
         if archive.len() > limits.max_entries {
             return Err(format!(
                 "archive has {} entries; limit is {}",
@@ -686,7 +691,7 @@ fn extract_into(
         let mut skipped_entries = 0usize;
 
         for idx in 0..archive.len() {
-            if cancelled.load(Ordering::SeqCst) {
+            if cancelled.load(Ordering::Relaxed) {
                 return Err("extraction cancelled".to_string());
             }
             let mut entry = archive.by_index(idx).map_err(|e| e.to_string())?;
@@ -720,13 +725,15 @@ fn extract_into(
                 )
             })?;
             let mut out_file = create_extracted_file(&target, zone)?;
+            let mut out_buf = BufWriter::with_capacity(256 * 1024, &mut out_file);
             copy_entry_bounded(
                 &mut entry,
-                &mut out_file,
+                &mut out_buf,
                 &mut remaining,
                 &raw_name,
                 cancelled,
             )?;
+            out_buf.flush().map_err(|e| e.to_string())?;
         }
         return Ok(skipped_entries);
     }
@@ -735,14 +742,22 @@ fn extract_into(
         let file = File::open(archive_path).map_err(|e| e.to_string())?;
         fs::create_dir_all(dest_root).map_err(|e| e.to_string())?;
         // Multi-member gzip is valid gzip: a plain GzDecoder would silently
-        // stop after the first member and drop later TAR entries.
-        return extract_tar_reader(MultiGzDecoder::new(file), dest_root, limits, zone, cancelled);
+        // stop after the first member and drop later TAR entries. P-13: buffered reads.
+        let buffered = BufReader::with_capacity(256 * 1024, file);
+        return extract_tar_reader(
+            MultiGzDecoder::new(buffered),
+            dest_root,
+            limits,
+            zone,
+            cancelled,
+        );
     }
 
     if lower.ends_with(".tar") {
         let file = File::open(archive_path).map_err(|e| e.to_string())?;
         fs::create_dir_all(dest_root).map_err(|e| e.to_string())?;
-        return extract_tar_reader(file, dest_root, limits, zone, cancelled);
+        let buffered = BufReader::with_capacity(256 * 1024, file);
+        return extract_tar_reader(buffered, dest_root, limits, zone, cancelled);
     }
 
     Ok(0)

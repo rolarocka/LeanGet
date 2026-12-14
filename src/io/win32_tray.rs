@@ -5,8 +5,11 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WAIT_FAILED, WPARAM};
+use windows::Win32::Foundation::{
+    CloseHandle, HANDLE, HWND, LPARAM, LRESULT, POINT, WAIT_FAILED, WAIT_OBJECT_0, WPARAM,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::{CreateEventW, INFINITE, SetEvent};
 use windows::Win32::UI::Shell::{
     NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE, NIM_MODIFY,
     NOTIFYICONDATAW, Shell_NotifyIconW,
@@ -34,8 +37,6 @@ const WM_TRAY_BALLOON: u32 = WM_APP + 4;
 
 /// Timer id used to retry adding the notification icon until the shell accepts it.
 const TIMER_ICON_RETRY: usize = 1;
-/// Timer id for the periodic stop-request recheck inside the message loop.
-const TIMER_STOP_CHECK: usize = 2;
 const ICON_RETRY_INTERVAL_MS: u32 = 3_000;
 
 /// Balloons queued while the tray thread is busy (e.g. in the popup menu loop); oldest dropped first.
@@ -85,6 +86,10 @@ struct TrayShared {
     /// this before entering its message loop and exits instead of running a
     /// tray nobody can stop.
     stop_requested: AtomicBool,
+    /// Manual-reset event signalled whenever `stop_requested` is set (P-12): wakes the tray
+    /// message loop immediately instead of a 250 ms poll. `None` when creation failed; the
+    /// loop then falls back to a 250 ms timed wait.
+    stop_event: Option<Arc<StopEvent>>,
     /// Set in `WM_DESTROY`: the loop-exit cleanup must not destroy the same
     /// HWND value a second time — it may already be recycled by another
     /// thread's window creation.
@@ -94,6 +99,51 @@ struct TrayShared {
     /// on that thread before it exits.
     inhibitor: Mutex<SleepInhibitor>,
     on_event: Box<dyn Fn(TrayEvent) + Send + Sync>,
+}
+
+/// Owned manual-reset Win32 event that wakes the tray loop on shutdown (P-12).
+struct StopEvent(HANDLE);
+
+// SAFETY: a Win32 event object is a kernel object that may be signalled and waited on from any
+// thread; the raw handle is only ever passed to the thread-safe Win32 calls below and closed
+// in `Drop` once the last `Arc` owner is gone.
+unsafe impl Send for StopEvent {}
+// SAFETY: same as above; the handle value is immutable after creation.
+unsafe impl Sync for StopEvent {}
+
+impl StopEvent {
+    fn new() -> Result<Self, windows::core::Error> {
+        // SAFETY: null attributes/name create an unnamed manual-reset event; the returned
+        // handle is owned by this wrapper and closed in `Drop`.
+        let handle = unsafe { CreateEventW(None, true, false, PCWSTR::null()) }?;
+        Ok(Self(handle))
+    }
+
+    fn signal(&self) {
+        // SAFETY: `self.0` is a live event handle owned by this value while `&self` is alive.
+        unsafe {
+            let _ = SetEvent(self.0);
+        }
+    }
+}
+
+impl Drop for StopEvent {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` is the owned event handle; no other owner of the raw value exists.
+        unsafe {
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
+
+impl TrayShared {
+    /// Requests the tray loop to stop and wakes it if the event is available (P-12).
+    fn request_stop(&self) {
+        self.stop_requested.store(true, Ordering::Release);
+        if let Some(event) = &self.stop_event {
+            event.signal();
+        }
+    }
 }
 
 pub struct TrayController {
@@ -107,6 +157,15 @@ impl TrayController {
     where
         F: Fn(TrayEvent) + Send + Sync + 'static,
     {
+        let stop_event = match StopEvent::new() {
+            Ok(event) => Some(Arc::new(event)),
+            Err(err) => {
+                crate::io::diag::note(&format!(
+                    "tray stop event could not be created ({err}); falling back to the 250 ms stop poll"
+                ));
+                None
+            }
+        };
         let shared = Arc::new(TrayShared {
             tooltip: Mutex::new(initial_tooltip.to_string()),
             pending_balloons: Mutex::new(VecDeque::new()),
@@ -117,6 +176,7 @@ impl TrayController {
             taskbar_created_msg: AtomicU32::new(0),
             icon_visible: AtomicBool::new(false),
             stop_requested: AtomicBool::new(false),
+            stop_event,
             destroyed: AtomicBool::new(false),
             inhibitor: Mutex::new(SleepInhibitor::new()),
             on_event: Box::new(on_event),
@@ -135,7 +195,7 @@ impl TrayController {
         let hwnd_raw = match ready_rx.recv_timeout(TRAY_READY_TIMEOUT) {
             Ok(Ok(hwnd)) => hwnd,
             _ => {
-                shared.stop_requested.store(true, Ordering::Release);
+                shared.request_stop();
                 return Err(TrayError::InitFailed);
             }
         };
@@ -223,10 +283,10 @@ impl TrayController {
 
 impl Drop for TrayController {
     fn drop(&mut self) {
-        // FC2: ask the loop to stop via the shared flag first — it polls
-        // every 250 ms, so even a failed PostMessageW below cannot leave a
-        // ghost tray (with its sleep inhibitor) running until process exit.
-        self.shared.stop_requested.store(true, Ordering::Release);
+        // FC2: ask the loop to stop via the shared flag and event first, so even a failed
+        // PostMessageW below cannot leave a ghost tray (with its sleep inhibitor) running
+        // until process exit.
+        self.shared.request_stop();
         let raw = self.hwnd_raw.swap(0, Ordering::AcqRel);
         if raw != 0 {
             let hwnd = HWND(raw as *mut _);
@@ -420,28 +480,25 @@ fn run_tray_loop(shared: Arc<TrayShared>, ready_tx: std::sync::mpsc::SyncSender<
             // end state as after a normal loop exit.
             let _ = DestroyWindow(hwnd);
         } else {
-            // Periodic stop recheck on this thread's own window: the ready
-            // timeout can fire after the pre-loop check above (while the loop
-            // is already blocked in GetMessageW), and the WM_TIMER arm in the
-            // wndproc then posts the quit that ends the loop.
-            // SAFETY: `hwnd` is this thread's live window; a null TIMERPROC posts WM_TIMER to it.
-            if SetTimer(Some(hwnd), TIMER_STOP_CHECK, 250, None) == 0 {
-                crate::io::diag::note(
-                    "tray stop-check timer could not be set; stop relies on the timed wait below",
-                );
-            }
-            // Wait with a 250 ms timeout instead of blocking in GetMessageW:
-            // the stop recheck must work even if the stop-check timer above
-            // could not be set (a detached loop after a ready timeout would
-            // otherwise run forever with a ghost icon).
+            // P-12: wait on the manual-reset stop event plus this thread's message queue. An
+            // idle tray wakes only on real messages or the stop signal (zero idle wakeups); if
+            // the event could not be created, fall back to the previous 250 ms timed wait.
+            let stop_handle = shared.stop_event.as_ref().map(|event| event.0);
+            let wait_ms = if stop_handle.is_some() { INFINITE } else { 250 };
             let mut msg = MSG::default();
             'msgloop: loop {
                 if shared.stop_requested.load(Ordering::Acquire) {
                     break 'msgloop;
                 }
-                // No handles are waited on; `msg` outlives the calls below.
-                let wait = MsgWaitForMultipleObjectsEx(None, 250, QS_ALLINPUT, MWMO_NONE);
+                let handles: Option<&[HANDLE]> =
+                    stop_handle.as_ref().map(std::slice::from_ref);
+                // `stop_handle` references a live event owned by `shared`; `msg` outlives the
+                // calls below.
+                let wait = MsgWaitForMultipleObjectsEx(handles, wait_ms, QS_ALLINPUT, MWMO_NONE);
                 if wait.0 == WAIT_FAILED.0 {
+                    break 'msgloop;
+                }
+                if stop_handle.is_some() && wait.0 == WAIT_OBJECT_0.0 {
                     break 'msgloop;
                 }
                 loop {
@@ -558,17 +615,6 @@ unsafe extern "system" fn tray_wnd_proc(
             {
                 cancel_icon_retry(hwnd);
                 flush_pending_balloons(hwnd, shared);
-            }
-            LRESULT(0)
-        }
-        WM_TIMER if wparam.0 == TIMER_STOP_CHECK => {
-            if let Some(shared) = shared_opt
-                && shared.stop_requested.load(Ordering::Acquire)
-            {
-                // SAFETY: PostQuitMessage only posts to this thread's own queue.
-                unsafe {
-                    PostQuitMessage(0);
-                }
             }
             LRESULT(0)
         }

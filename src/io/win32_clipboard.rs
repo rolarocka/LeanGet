@@ -1,15 +1,16 @@
-//! Off-UI-thread clipboard text reader (RB-25).
+//! Off-UI-thread clipboard text reader (RB-25, P-11).
 //!
 //! GPUI's `read_from_clipboard` calls the Win32 clipboard synchronously on the
 //! calling thread, so the clipboard poller in `MainView` would block the UI
 //! thread whenever another application briefly holds the clipboard open. This
 //! module reads `CF_UNICODETEXT` directly and is only called from the
-//! background executor; it retries a held clipboard a few times instead of
-//! dropping a poll.
+//! background executor; it retries only a temporarily locked clipboard, never a
+//! clipboard that simply holds no text.
 
 use windows::Win32::Foundation::HGLOBAL;
 use windows::Win32::System::DataExchange::{
-    CloseClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
+    CloseClipboard, GetClipboardData, GetClipboardSequenceNumber, IsClipboardFormatAvailable,
+    OpenClipboard,
 };
 use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
 
@@ -18,48 +19,95 @@ const CF_UNICODETEXT_FORMAT: u32 = 13;
 const OPEN_ATTEMPTS: u32 = 5;
 const OPEN_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(10);
 
-/// Reads the clipboard's Unicode text, or `None` when there is no text or the
-/// clipboard stays unavailable. Never called from the UI thread.
-pub fn read_text() -> Option<String> {
+/// Outcome of one clipboard read (P-11): the poller must not retry a clipboard that simply
+/// holds no Unicode text, and must not mark a locked/unreadable clipboard as handled.
+pub enum ClipboardRead {
+    /// The clipboard holds Unicode text.
+    Text(String),
+    /// The clipboard was opened but has no Unicode text (image, files, ...): final for this
+    /// poll, no sleep/retry.
+    NoText,
+    /// `OpenClipboard` (or the data lock) stayed unavailable for the whole retry budget; the
+    /// next poll should try again.
+    Unavailable,
+}
+
+/// One non-blocking open attempt.
+enum ReadAttempt {
+    Text(String),
+    NoText,
+    Busy,
+}
+
+/// Reads the clipboard's Unicode text, retrying only while the clipboard is temporarily busy.
+pub fn read_clipboard() -> ClipboardRead {
     for attempt in 0..OPEN_ATTEMPTS {
-        if let Some(text) = try_read_text() {
-            return Some(text);
+        match try_read_text() {
+            ReadAttempt::Text(text) => return ClipboardRead::Text(text),
+            ReadAttempt::NoText => return ClipboardRead::NoText,
+            ReadAttempt::Busy => {}
         }
         if attempt + 1 < OPEN_ATTEMPTS {
             std::thread::sleep(OPEN_RETRY_DELAY);
         }
     }
-    None
+    ClipboardRead::Unavailable
+}
+
+/// Reads the clipboard's Unicode text, or `None` when there is no text or the
+/// clipboard stays unavailable. Never called from the UI thread.
+pub fn read_text() -> Option<String> {
+    match read_clipboard() {
+        ClipboardRead::Text(text) => Some(text),
+        ClipboardRead::NoText | ClipboardRead::Unavailable => None,
+    }
+}
+
+/// Lock-free clipboard change counter (P-11): the poller compares it before reading, so an
+/// unchanged clipboard costs neither an executor spawn nor an `OpenClipboard` call. It is
+/// bumped by Windows whenever any application changes the clipboard contents (0 when the
+/// caller cannot access the clipboard).
+pub fn sequence_number() -> u32 {
+    // SAFETY: `GetClipboardSequenceNumber` takes no arguments, has no failure mode and does
+    // not touch any memory owned by the caller.
+    unsafe { GetClipboardSequenceNumber() }
 }
 
 /// One non-blocking attempt after opening the clipboard.
-fn try_read_text() -> Option<String> {
+fn try_read_text() -> ReadAttempt {
     // SAFETY: `OpenClipboard(None)` associates the clipboard with this
     // thread; every successful open is paired with `CloseClipboard` before
     // returning. Global memory is only read while locked and the lock is
     // released before the handle is used by anything else.
     unsafe {
         if OpenClipboard(None).is_err() {
-            return None;
+            return ReadAttempt::Busy;
         }
         let result = if IsClipboardFormatAvailable(CF_UNICODETEXT_FORMAT).is_err() {
-            None
+            // Opened, but no Unicode text is offered: retrying within this poll cannot help.
+            ReadAttempt::NoText
         } else {
-            GetClipboardData(CF_UNICODETEXT_FORMAT).ok().and_then(|handle| {
-                let global = HGLOBAL(handle.0);
-                let size = GlobalSize(global);
-                if size < 2 {
-                    return None;
+            match GetClipboardData(CF_UNICODETEXT_FORMAT) {
+                Err(_) => ReadAttempt::Busy,
+                Ok(handle) => {
+                    let global = HGLOBAL(handle.0);
+                    let size = GlobalSize(global);
+                    if size < 2 {
+                        ReadAttempt::NoText
+                    } else {
+                        let ptr = GlobalLock(global);
+                        if ptr.is_null() {
+                            ReadAttempt::Busy
+                        } else {
+                            let units =
+                                std::slice::from_raw_parts(ptr.cast::<u16>(), size / 2);
+                            let text = decode_clipboard_utf16(units);
+                            let _ = GlobalUnlock(global);
+                            ReadAttempt::Text(text)
+                        }
+                    }
                 }
-                let ptr = GlobalLock(global);
-                if ptr.is_null() {
-                    return None;
-                }
-                let units = std::slice::from_raw_parts(ptr.cast::<u16>(), size / 2);
-                let text = decode_clipboard_utf16(units);
-                let _ = GlobalUnlock(global);
-                Some(text)
-            })
+            }
         };
         let _ = CloseClipboard();
         result

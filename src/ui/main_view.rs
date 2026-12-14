@@ -456,6 +456,9 @@ pub struct MainView {
     window_active: bool,
     /// True while one clipboard read runs on the background executor (RB-25).
     clipboard_busy: bool,
+    /// Last clipboard sequence number handled by the poller (P-11): an unchanged sequence skips
+    /// the executor spawn and `OpenClipboard` entirely.
+    last_clipboard_seq: Option<u32>,
     /// Fingerprint (length + head/tail hash) of the last clipboard text:
     /// the full text -- possibly large or sensitive -- is never retained.
     last_clipboard_fingerprint: Option<(usize, u64)>,
@@ -847,6 +850,7 @@ impl MainView {
             dismissed_clipboard: RecentSet::new(DISMISSED_CLIPBOARD_CAP),
             window_active: true,
             clipboard_busy: false,
+            last_clipboard_seq: None,
             last_clipboard_fingerprint: None,
             last_clipboard_hash: None,
             clipboard_candidate: None,
@@ -966,15 +970,37 @@ impl MainView {
         if self.clipboard_busy {
             return;
         }
+        // P-11: `GetClipboardSequenceNumber` is a lock-free query; an unchanged clipboard skips
+        // the executor spawn and `OpenClipboard` entirely. Sequence 0 (no access) always polls.
+        let seq = crate::io::win32_clipboard::sequence_number();
+        if seq != 0 && self.last_clipboard_seq == Some(seq) {
+            return;
+        }
         self.clipboard_busy = true;
         cx.spawn(async move |weak_self, cx| {
-            let text = cx
+            let (attempt, seq_before) = cx
                 .background_executor()
-                .spawn(async { crate::io::win32_clipboard::read_text() })
+                .spawn(async {
+                    let seq_before = crate::io::win32_clipboard::sequence_number();
+                    let attempt = crate::io::win32_clipboard::read_clipboard();
+                    (attempt, seq_before)
+                })
                 .await;
             let _ = weak_self.update(cx, |this, cx| {
                 this.clipboard_busy = false;
-                this.apply_clipboard_text(text, cx);
+                match attempt {
+                    crate::io::win32_clipboard::ClipboardRead::Text(text) => {
+                        this.last_clipboard_seq = Some(seq_before);
+                        this.apply_clipboard_text(Some(text), cx);
+                    }
+                    crate::io::win32_clipboard::ClipboardRead::NoText => {
+                        this.last_clipboard_seq = Some(seq_before);
+                        this.apply_clipboard_text(None, cx);
+                    }
+                    crate::io::win32_clipboard::ClipboardRead::Unavailable => {
+                        // Keep the previous sequence so the next poll retries a locked clipboard.
+                    }
+                }
             });
         })
         .detach();
