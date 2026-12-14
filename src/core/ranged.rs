@@ -535,6 +535,11 @@ impl DownloadEngine {
                             },
                         }
 
+                        // RB-21: retries are budgeted by *consecutive* failures. Bytes that
+                        // arrived during this attempt reset both budgets; progress is bounded
+                        // by the segment length, so this cannot loop forever.
+                        let downloaded_before = seg.downloaded.load(Ordering::Relaxed);
+
                         let attempt_outcome: Result<(), AttemptFailure> = async {
                             enum HeaderOutcome {
                                 Stopped(StopReason),
@@ -966,6 +971,13 @@ impl DownloadEngine {
                             Err(AttemptFailure::Retry { msg, delay }) => {
                                 if !allow_retries {
                                     return Err(SegmentErr::Failed(msg));
+                                }
+                                if seg.downloaded.load(Ordering::Relaxed)
+                                    .saturating_sub(downloaded_before)
+                                    >= MIN_EOF_RETRY_BYTES
+                                {
+                                    own_retries = 0;
+                                    coop_retries = 0;
                                 }
                                 if healthy.load(Ordering::Acquire) > 0
                                     && coop_retries < MAX_COOPERATIVE_RETRIES

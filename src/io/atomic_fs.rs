@@ -135,7 +135,19 @@ fn sweep_stale_tmp_files(path: &Path, file_name: &str) {
     let prefix = format!("{file_name}.tmp.");
     let now = SystemTime::now();
     for entry in entries.flatten().take(MAX_SWEEP_DIR_ENTRIES) {
-        if !entry.file_name().to_string_lossy().starts_with(&prefix) {
+        let entry_name = entry.file_name();
+        let entry_name = entry_name.to_string_lossy();
+        let Some(suffix) = entry_name.strip_prefix(prefix.as_str()) else {
+            continue;
+        };
+        // RB-07: only our own `<name>.tmp.<pid>.<seq>` files are candidates. Another
+        // application's `<name>.tmp.<anything>` in the same (possibly shared) folder must
+        // never be deleted by LeanGet.
+        let mut parts = suffix.split('.');
+        let (Some(pid), Some(seq)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        if parts.next().is_some() || pid.parse::<u32>().is_err() || seq.parse::<u64>().is_err() {
             continue;
         }
         let is_stale = entry
@@ -618,17 +630,23 @@ mod tests {
 
         let stale = dir.join("state.toml.tmp.99999.1");
         let fresh = dir.join("state.toml.tmp.99998.2");
+        let foreign_tmp = dir.join("state.toml.tmp.user-backup");
         let unrelated = dir.join("other.toml.tmp.99999.1");
-        for p in [&stale, &fresh, &unrelated] {
+        for p in [&stale, &fresh, &foreign_tmp, &unrelated] {
             fs::write(p, b"partial").expect("seed tmp");
         }
         set_age(&stale, Duration::from_secs(3 * 3600));
+        set_age(&foreign_tmp, Duration::from_secs(3 * 3600));
         set_age(&unrelated, Duration::from_secs(3 * 3600));
 
         write_atomic(&target, b"x = 1\n").expect("write");
 
         assert!(!stale.exists(), "stale tmp should be removed");
         assert!(fresh.exists(), "a recent tmp may belong to a live writer");
+        assert!(
+            foreign_tmp.exists(),
+            "a tmp name that is not our <pid>.<seq> shape must never be removed"
+        );
         assert!(unrelated.exists(), "tmp of another target must be untouched");
         assert_eq!(fs::read(&target).expect("read"), b"x = 1\n");
 

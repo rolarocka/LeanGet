@@ -2442,8 +2442,7 @@ fn new_download_dir(
     let base = state.download_dir.clone();
     if let Some(sub) = matching_site_rule(&state.site_rules, url)
         .and_then(|r| r.subfolder.as_deref())
-        .map(sanitize_windows_filename)
-        .filter(|s| !s.is_empty())
+        .and_then(site_rule_subfolder_path)
     {
         base.join(sub)
     } else if state.organize_by_file_type
@@ -2453,6 +2452,33 @@ fn new_download_dir(
     } else {
         base
     }
+}
+
+/// RB-39: a configured site-rule subfolder may be nested (`Work/Invoices`). Split it into
+/// safe components instead of collapsing it to its last path segment. Absolute/drive
+/// components and `..` are rejected; every component goes through the Windows filename
+/// sanitizer; depth is capped so a hostile state file cannot build a deep tree.
+fn site_rule_subfolder_path(sub: &str) -> Option<PathBuf> {
+    let mut path = PathBuf::new();
+    let mut depth = 0usize;
+    for part in sub.split(['/', '\\']) {
+        if part.is_empty() || part == "." {
+            continue;
+        }
+        if part == ".." || part.contains(':') {
+            return None;
+        }
+        let safe = sanitize_windows_filename(part);
+        if safe.is_empty() {
+            continue;
+        }
+        path.push(safe);
+        depth += 1;
+        if depth > 8 {
+            return None;
+        }
+    }
+    (depth > 0).then_some(path)
 }
 
 fn build_snapshot(state: &EngineState, speed_limit_bps: u64) -> EngineSnapshot {
@@ -3686,6 +3712,22 @@ mod tests {
         assert_eq!(loaded.items.len(), 1);
         assert_eq!(loaded.items[0].url, "https://example.com/flush-me.bin");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn site_rule_subfolder_keeps_components_and_rejects_escapes() {
+        assert_eq!(
+            site_rule_subfolder_path("Work/Invoices").as_deref(),
+            Some(std::path::Path::new("Work/Invoices"))
+        );
+        assert_eq!(
+            site_rule_subfolder_path("Work\\Invoices").as_deref(),
+            Some(std::path::Path::new("Work/Invoices"))
+        );
+        assert!(site_rule_subfolder_path("..").is_none());
+        assert!(site_rule_subfolder_path("A/../../B").is_none());
+        assert!(site_rule_subfolder_path("C:\\Windows").is_none());
+        assert_eq!(site_rule_subfolder_path(""), None);
     }
 
     #[tokio::test]

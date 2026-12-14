@@ -193,8 +193,18 @@ pub(in crate::core) struct ProbeResult {
 pub(in crate::core) const WEB_PAGE_INSTEAD_OF_FILE: &str =
     "Server returned a web page instead of a file (login or confirmation may be required)";
 
-pub(in crate::core) fn is_html_interstitial(content_type: Option<&str>, filename: &str) -> bool {
-    let Some(ct) = content_type else {
+/// True only when the `Content-Disposition` type token is `attachment` (case-insensitive).
+/// A filename that merely contains the word (`inline; filename="attachment_123"`) must not
+/// exempt an HTML interstitial from the web-page check.
+pub(in crate::core) fn is_attachment_disposition(value: &str) -> bool {
+    value
+        .split(';')
+        .next()
+        .map(str::trim)
+        .is_some_and(|token| token.eq_ignore_ascii_case("attachment"))
+}
+
+pub(in crate::core) fn is_html_interstitial(content_type: Option<&str>, filename: &str) -> bool {    let Some(ct) = content_type else {
         return false;
     };
     let mime = ct.split(';').next().unwrap_or("").trim();
@@ -677,9 +687,7 @@ impl DownloadEngine {
             let cd = header_str(headers, CONTENT_DISPOSITION);
             let ct = header_str(headers, CONTENT_TYPE);
             let effective_name = resolve_filename(cd.as_deref(), &final_url, Some(&item.filename));
-            let has_attachment = cd
-                .as_deref()
-                .is_some_and(|d| d.to_ascii_lowercase().contains("attachment"));
+            let has_attachment = cd.as_deref().is_some_and(is_attachment_disposition);
             if !has_attachment && is_html_interstitial(ct.as_deref(), &effective_name) {
                 return Err(TaskAbort::Failed(WEB_PAGE_INSTEAD_OF_FILE.to_string()));
             }
@@ -750,9 +758,7 @@ impl DownloadEngine {
             let cd = header_str(headers, CONTENT_DISPOSITION);
             let ct = header_str(headers, CONTENT_TYPE);
             let effective_name = resolve_filename(cd.as_deref(), &final_url, Some(&item.filename));
-            let has_attachment = cd
-                .as_deref()
-                .is_some_and(|d| d.to_ascii_lowercase().contains("attachment"));
+            let has_attachment = cd.as_deref().is_some_and(is_attachment_disposition);
             if !has_attachment && is_html_interstitial(ct.as_deref(), &effective_name) {
                 return Err(TaskAbort::Failed(WEB_PAGE_INSTEAD_OF_FILE.to_string()));
             }
@@ -924,6 +930,14 @@ mod tests {
 
         let plain = describe_status(StatusCode::NOT_FOUND, &reqwest::header::HeaderMap::new());
         assert_eq!(plain, "HTTP 404 Not Found");
+    }
+
+    #[test]
+    fn attachment_disposition_matches_the_type_token_not_a_filename() {
+        assert!(is_attachment_disposition("attachment"));
+        assert!(is_attachment_disposition("ATTACHMENT; filename=\"x.bin\""));
+        assert!(!is_attachment_disposition("inline; filename=\"attachment_123\""));
+        assert!(!is_attachment_disposition("inline"));
     }
 
     #[test]

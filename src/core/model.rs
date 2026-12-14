@@ -77,8 +77,11 @@ pub struct PartMeta {
 
 impl PartMeta {
     /// True when the recorded segments tile `0..total_bytes` without gaps or overlaps and no
-    /// segment claims more downloaded bytes than its length. A hand-edited or poisoned `.meta`
-    /// must not turn the zero-filled gaps that `set_len(total)` creates into a published file.
+    /// segment claims more downloaded bytes than its length. This validates the *claimed*
+    /// progress only: it cannot prove the bytes were physically written (a planted `.meta`
+    /// plus a same-length `.part` can still claim completion). Local write access to the
+    /// download folder already implies writing the target, so that stays out of the threat
+    /// model; the check exists to reject corrupt/poisoned metadata and counter bugs.
     pub fn segments_form_partition(&self) -> bool {
         if !self.supports_ranges {
             return self.segments.is_empty();

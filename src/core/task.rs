@@ -152,12 +152,7 @@ impl DownloadEngine {
             .execute_download(&mut item, max_segments, &cancel_rx, &live_bytes)
             .await;
 
-        let stop_reason = *cancel_rx.borrow();
-        let is_removed =
-            matches!(outcome, Err(TaskAbort::Removed)) || stop_reason == StopReason::CancelRemove;
-        let finished_ok = outcome.is_ok();
-        let delete_target;
-        let should_persist = {
+        let (is_removed, finished_ok, delete_target) = {
             let mut guard = match self.state.lock() {
                 Ok(guard) => guard,
                 Err(poisoned) => {
@@ -168,10 +163,18 @@ impl DownloadEngine {
                     poisoned.into_inner()
                 }
             };
+            // RB-14: read the stop reason under the same lock `cancel_remove` uses to set it.
+            // Reading before the lock let a removal land in between: the task saw `Running`,
+            // the remover saw an active control and skipped its own deletion, and neither side
+            // removed `.part`/`.meta`/the claim marker.
+            let stop_reason = *cancel_rx.borrow();
+            let is_removed = matches!(outcome, Err(TaskAbort::Removed))
+                || stop_reason == StopReason::CancelRemove;
+            let finished_ok = outcome.is_ok();
             let removed_ctrl = guard.active.remove(&item.id);
             guard.post_resumes.remove(&item.id);
             let resume_after_stop = removed_ctrl.as_ref().is_some_and(|c| c.resume_after_stop);
-            delete_target = removed_ctrl
+            let delete_target = removed_ctrl
                 .as_ref()
                 .is_some_and(|c| c.delete_target_on_remove);
 
@@ -238,7 +241,7 @@ impl DownloadEngine {
                     }
                 }
             }
-            true
+            (is_removed, finished_ok, delete_target)
         };
 
         // The slot is removed and the final status published above; a later failure here
@@ -256,9 +259,7 @@ impl DownloadEngine {
             }
         }
 
-        if should_persist {
-            self.persist_state_off_runtime().await;
-        }
+        self.persist_state_off_runtime().await;
         self.publish_snapshot();
         self.schedule_queue();
     }
@@ -502,7 +503,8 @@ impl DownloadEngine {
                     // Mirror the single-stream gate: an explicit attachment
                     // disposition wins over a text/html content type (LG-007).
                     let has_attachment = header_str(resp.headers(), CONTENT_DISPOSITION)
-                        .is_some_and(|d| d.to_ascii_lowercase().contains("attachment"));
+                        .as_deref()
+                        .is_some_and(is_attachment_disposition);
                     if !has_attachment
                         && is_html_interstitial(
                             header_str(resp.headers(), CONTENT_TYPE).as_deref(),
@@ -564,7 +566,8 @@ impl DownloadEngine {
             // The probe may have seen no `Content-Type` at all; the body that would actually be
             // saved gets the same web-page check.
             let has_attachment = header_str(resp.headers(), CONTENT_DISPOSITION)
-                .is_some_and(|d| d.to_ascii_lowercase().contains("attachment"));
+                .as_deref()
+                .is_some_and(is_attachment_disposition);
             if !has_attachment
                 && is_html_interstitial(
                     header_str(resp.headers(), CONTENT_TYPE).as_deref(),
@@ -935,6 +938,16 @@ pub(in crate::core) fn sweep_stale_download_artifacts(dir: &Path) {
             .and_then(|modified| now.duration_since(modified).ok())
             .is_some_and(|age| age >= STALE_DOWNLOAD_ARTIFACT_AGE);
         if is_stale && claim_marker_has_magic(&entry.path()) {
+            // RB-17: a crash between claiming the final name and the rename leaves an empty
+            // placeholder next to our marker. Sweep both together, or the orphan blocks the
+            // name forever and the retry lands on `name (1).ext`. Only a 0-byte regular file
+            // is removed; a real user file is never touched.
+            if let Some(target_name) = file_name.strip_suffix(".leanget.claim") {
+                let target = entry.path().with_file_name(target_name);
+                if fs::metadata(&target).is_ok_and(|m| m.is_file() && m.len() == 0) {
+                    let _ = fs::remove_file(&target);
+                }
+            }
             let _ = fs::remove_file(entry.path());
         }
     }
@@ -1394,9 +1407,11 @@ mod tests {
         let fresh_claim = dir.join("b.bin.leanget.claim");
         let foreign_claim = dir.join("g.bin.leanget.claim");
         let stale_tmp = dir.join("c.bin.tmp.123.7");
+        let stale_target = dir.join("a.bin");
         let ordinary = dir.join("f.bin");
         fs::write(&stale_claim, format!("{CLAIM_MARKER_MAGIC}\nid=1\nname=a.bin\n"))
             .expect("seed claim");
+        fs::write(&stale_target, b"").expect("seed crash placeholder");
         fs::write(&fresh_claim, format!("{CLAIM_MARKER_MAGIC}\nid=2\nname=b.bin\n"))
             .expect("seed fresh claim");
         for path in [&foreign_claim, &stale_tmp, &ordinary] {
@@ -1410,6 +1425,10 @@ mod tests {
         sweep_stale_download_artifacts(&dir);
 
         assert!(!stale_claim.exists(), "stale magic claim marker must be swept");
+        assert!(
+            !stale_target.exists(),
+            "the 0-byte placeholder of a swept magic claim must go with it"
+        );
         assert!(
             foreign_claim.exists(),
             "a claim-named user file without our magic is never swept"
