@@ -6,7 +6,8 @@ Impact, Trigger, kleinster Korrektur, Abnahme und Aufwand je Befund liegt als Da
 
 **Status 2026-12-14:** 15 von 36 auf `main` (Welle 1 + Wellen 2–4, PC-Gate grün): RB-03, RB-07, RB-12, RB-14, RB-17,
 RB-18, RB-21, RB-22, RB-23, RB-26, RB-27, RB-31, RB-33, RB-34, RB-39; UI-A1/A3 erledigt.
-Offen: 21 der 36 plus UI-A4.
+Auf `fix/p3-wave5` (PC-Gate ausstehend): RB-16, RB-20 sowie UI-A4 = 2 weitere P3 + UI-A4.
+Offen: 19 der 36.
 
 Kein Befund darf ohne Entscheidung verschwinden: entweder gefixt (Test/Nachweis) oder explizit
 als akzeptiertes Risiko mit Begründung geschlossen.

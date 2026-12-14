@@ -4700,3 +4700,27 @@ Fast-forward merged `24ccaa8..9ee74cf` to `main` and pushed to `origin/main`. P3
 are now on `main`: RB-12, RB-26, RB-27, UI-A1, UI-A3 (wave 2); RB-22, RB-03 (wave 3);
 RB-33 (wave 4). Branches `fix/p3-wave2`, `fix/p3-wave3` and `fix/p3-wave4` deleted locally
 and on `origin`. Remaining P3: 21 of 36 plus UI-A4 (see `docs/REVIEW-P3-BACKLOG.md`).
+
+## 80. P3 wave 5 - 2026-12-14 (branch `fix/p3-wave5`, PC gate pending)
+
+Base: `main` @ `53aab88`. One PC gate on `fix/p3-wave5` covers the whole wave.
+
+| Finding | Change | Test |
+|---|---|---|
+| RB-16 | `resume_interrupted_post_processing` records the abandoned SHA-256/extraction work on the row (`sha256_error` / `extract_error`, persisted, snapshot published) instead of silently dropping the entry and logging | new `core::task::tests::post_processing_give_up_marks_the_abandoned_steps_on_the_row` (PC gate) |
+| RB-20 | `probe_url` is back to the committed logic (no extra Range probe on every HEAD). A fresh-start 206 total that disagrees with the HEAD probe (or a 416 from segments built past the real body) stops the segment workers and retries once as a rangeless GET; any partial segment layout is discarded. With saved progress > 0 a mismatch still fails and keeps `.part`/`.meta`, as pinned by the review acceptance criteria | `core::ranged::tests::head_total_conflict_uses_the_get_range_total` (new, PC gate) and `core::task::tests::total_conflict_with_resume_progress_still_fails` (new, PC gate); existing `core::http::tests::changed_content_range_total_fails` still expects a failing 206 mismatch |
+| UI-A4 | `src/io/win32_window.rs` starts two `RegNotifyChangeKeyValue` watcher threads and exposes monotonic revisions; `src/ui/theme.rs` refreshes its caches on revision change (30 s fallback TTL) instead of calling `RegGetValueW` during render frames; `SettingsView` builds proxy clients on the background executor under `proxy_busy`; `MainView` runs the single-URL `find_existing_completed` probe on the background executor (`add_urls_from_text_async`, submit epoch), while multi-URL/forced adds stay synchronous | `ui::theme::tests::registry_cache_refreshes_when_the_watcher_revision_changes` + PC runtime |
+
+History: the earlier WIP commit `f5cf911` used a Range probe on every multi-segment HEAD; that
+regressed 6 lib tests (`changed_content_range_total_fails`, `content_range_star_total_completes`,
+`partial_content_with_unknown_total_is_accepted_when_start_matches`,
+`strong_etag_is_still_used_as_if_range`, `weak_etag_is_not_used_as_if_range`,
+`ranged_restart_attachment_html_completes_instead_of_failing`) and was replaced by the
+mismatch recovery above.
+
+Local evidence on the phone: rustfmt parses every touched Rust file, `git diff --check` and the
+whitespace scan are clean, extension Node suites unchanged. **`cargo check` / `cargo clippy` /
+`cargo test` were not re-run after the RB-20 rework** (Windows target; the WIP commit was
+compile/clippy clean). PC step: `git switch fix/p3-wave5 && pwsh -NoProfile -File scripts/verify.ps1`;
+fast-forward merge to `main` on green, then delete `fix/p3-wave5`. Remaining P3: 19 of 36
+(see `docs/REVIEW-P3-BACKLOG.md`).
