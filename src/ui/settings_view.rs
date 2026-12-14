@@ -63,6 +63,8 @@ pub struct SettingsView {
     custom_accent_input: Entity<TextInput>,
     custom_bg_input: Entity<TextInput>,
     proxy_input: Entity<TextInput>,
+    /// True while `set_proxy` (two `reqwest::Client` builds) runs off the UI thread.
+    proxy_busy: bool,
     rule_domain_input: Entity<TextInput>,
     rule_subfolder_input: Entity<TextInput>,
     rule_conns_input: Entity<TextInput>,
@@ -362,6 +364,7 @@ impl SettingsView {
             custom_accent_input,
             custom_bg_input,
             proxy_input,
+            proxy_busy: false,
             rule_domain_input,
             rule_subfolder_input,
             rule_conns_input,
@@ -842,17 +845,37 @@ impl SettingsView {
     }
 
     fn apply_proxy_input(&mut self, cx: &mut Context<Self>) {
+        if self.proxy_busy {
+            return;
+        }
         let raw = self.proxy_input.read(cx).text().trim().to_string();
         let next = if raw.is_empty() { None } else { Some(raw) };
-        match self.shared.engine.set_proxy(next.as_deref()) {
-            Ok(()) => {
-                self.proxy_error = None;
-                self.shared.update_config(|c| c.proxy_url = next);
-            }
-            Err(err) => {
-                self.proxy_error = Some(err.to_string());
-            }
-        }
+        let shared = Arc::clone(&self.shared);
+        self.proxy_busy = true;
+        // WHY: `set_proxy` builds two `reqwest::Client`s (TLS/proxy setup) and swaps them under
+        // locks; keep that off the GPUI UI thread and serialize apply/clear clicks.
+        cx.spawn(async move |weak, cx| {
+            let next_for_config = next.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let applied = shared.engine.set_proxy(next.as_deref());
+                    if applied.is_ok() {
+                        shared.update_config(|c| c.proxy_url = next_for_config);
+                    }
+                    applied
+                })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                this.proxy_busy = false;
+                match result {
+                    Ok(()) => this.proxy_error = None,
+                    Err(err) => this.proxy_error = Some(err.to_string()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
         cx.notify();
     }
 

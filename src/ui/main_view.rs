@@ -471,6 +471,8 @@ pub struct MainView {
     clear_epoch: u64,
     /// Bumped on every window resize; only the last resize of a drag is persisted.
     size_save_epoch: u64,
+    /// Bumped on every URL-bar submit; a slower earlier duplicate probe must not add or prompt.
+    url_submit_epoch: u64,
     duplicate_prompt: Option<(DownloadItem, String)>,
     seen_completed: HashSet<DownloadId>,
     power_countdown: Option<(AfterCompletionAction, u8)>,
@@ -846,6 +848,7 @@ impl MainView {
             armed_clear_completed: false,
             clear_epoch: 0,
             size_save_epoch: 0,
+            url_submit_epoch: 0,
             duplicate_prompt: None,
             seen_completed,
             power_countdown: None,
@@ -1105,8 +1108,95 @@ impl MainView {
         }
     }
 
-    fn add_urls_from_text(&mut self, text: &str, cx: &mut Context<Self>) -> AddOutcome {
-        self.add_urls_from_text_inner(text, false, cx)
+    /// Adds URLs from user input. The single-URL duplicate probe (`find_existing_completed`
+    /// runs `is_file()` disk I/O) is offloaded to the background executor (UI-A4); multi-URL
+    /// and forced adds have no probe and stay synchronous. `update_input` is true only for the
+    /// URL bar submit, which also applies the returned outcome to the input field.
+    fn add_urls_from_text_async(
+        &mut self,
+        text: &str,
+        update_input: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let text = text.to_string();
+        if update_input {
+            self.url_submit_epoch = self.url_submit_epoch.wrapping_add(1);
+        }
+        let epoch = self.url_submit_epoch;
+        let urls = extract_http_urls(&text);
+        if urls.is_empty() {
+            if !text.trim().is_empty() {
+                self.status_error = Some("Enter a valid http:// or https:// URL.".to_string());
+                cx.notify();
+            }
+            return;
+        }
+        if urls.len() != 1 {
+            let outcome = self.add_urls_from_text_inner(&text, false, cx);
+            if update_input && self.url_submit_epoch == epoch {
+                self.apply_submit_outcome(&text, outcome, cx);
+            }
+            return;
+        }
+        let url = urls[0].clone();
+        let probe_url = url.clone();
+        let engine = Arc::clone(&self.shared.engine);
+        cx.spawn(async move |weak, cx| {
+            let existing = cx
+                .background_executor()
+                .spawn(async move { engine.find_existing_completed(&probe_url) })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                if update_input && this.url_submit_epoch != epoch {
+                    return;
+                }
+                if let Some(existing) = existing {
+                    this.duplicate_prompt = Some((existing, url));
+                    this.status_error = None;
+                    if update_input {
+                        this.clear_submitted_url_if_unchanged(&text, cx);
+                    }
+                    cx.notify();
+                    return;
+                }
+                let outcome = this.add_urls_from_text_inner(&text, false, cx);
+                if update_input {
+                    this.apply_submit_outcome(&text, outcome, cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn clear_submitted_url_if_unchanged(&mut self, submitted: &str, cx: &mut Context<Self>) {
+        if self.url_input.read(cx).text().trim() == submitted.trim() {
+            self.url_input.update(cx, |input, cx| input.clear(cx));
+        }
+    }
+
+    fn apply_submit_outcome(
+        &mut self,
+        submitted: &str,
+        outcome: AddOutcome,
+        cx: &mut Context<Self>,
+    ) {
+        // Keep whatever the user typed while the duplicate probe ran.
+        if self.url_input.read(cx).text().trim() != submitted.trim() {
+            return;
+        }
+        match outcome {
+            AddOutcome::NothingToAdd => {}
+            AddOutcome::Done { failed } if failed.is_empty() => {
+                self.url_input.update(cx, |input, cx| input.clear(cx));
+            }
+            AddOutcome::Done { failed } => {
+                // Keep only the URLs that were not queued so a resubmit cannot re-add the others.
+                let remaining = failed.join(" ");
+                self.url_input
+                    .update(cx, |input, cx| input.set_text(remaining, cx));
+            }
+        }
     }
 
     fn add_urls_from_text_inner(
@@ -1122,15 +1212,6 @@ impl MainView {
                 cx.notify();
             }
             return AddOutcome::NothingToAdd;
-        }
-        if !force_duplicate
-            && urls.len() == 1
-            && let Some(existing) = self.shared.engine.find_existing_completed(&urls[0])
-        {
-            self.duplicate_prompt = Some((existing, urls[0].clone()));
-            self.status_error = None;
-            cx.notify();
-            return AddOutcome::Done { failed: Vec::new() };
         }
         self.duplicate_prompt = None;
         let expected_sha = expected_hash_for_urls(
@@ -1171,18 +1252,7 @@ impl MainView {
         if text.trim().is_empty() {
             return;
         }
-        match self.add_urls_from_text(&text, cx) {
-            AddOutcome::NothingToAdd => {}
-            AddOutcome::Done { failed } if failed.is_empty() => {
-                self.url_input.update(cx, |input, cx| input.clear(cx));
-            }
-            AddOutcome::Done { failed } => {
-                // Keep only the URLs that were not queued so a resubmit cannot re-add the others.
-                let remaining = failed.join(" ");
-                self.url_input
-                    .update(cx, |input, cx| input.set_text(remaining, cx));
-            }
-        }
+        self.add_urls_from_text_async(&text, true, cx);
     }
 
     fn on_main_paste(&mut self, _: &MainPaste, _: &mut Window, cx: &mut Context<Self>) {
@@ -1190,7 +1260,7 @@ impl MainView {
             return;
         }
         if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-            let _ = self.add_urls_from_text(&text, cx);
+            self.add_urls_from_text_async(&text, false, cx);
         }
     }
 
@@ -1490,7 +1560,7 @@ impl MainView {
     fn run_empty_action(&mut self, cx: &mut Context<Self>) {
         if self.snapshot.items.is_empty() {
             if let Some(text) = cx.read_from_clipboard().and_then(|i| i.text()) {
-                let _ = self.add_urls_from_text(&text, cx);
+                self.add_urls_from_text_async(&text, false, cx);
             }
         } else {
             self.status_filter = StatusFilter::All;
@@ -1584,7 +1654,7 @@ impl MainView {
                 .await;
             let _ = weak.update(cx, |this, cx| {
                 for url in urls {
-                    let _ = this.add_urls_from_text(&url, cx);
+                    this.add_urls_from_text_async(&url, false, cx);
                 }
             });
         })
@@ -2869,7 +2939,7 @@ impl Render for MainView {
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.pending_focus_restore =
                                                 Some(this.url_input.read(cx).focus_handle(cx));
-                                            let _ = this.add_urls_from_text(&url_add, cx);
+                                            this.add_urls_from_text_async(&url_add, false, cx);
                                             this.dismiss_clipboard_url(url_add.clone(), cx);
                                         }))
                                         .child(format!("↓ Download {clip_name}")),
@@ -2880,7 +2950,7 @@ impl Render for MainView {
                                     move |this, cx| {
                                         this.pending_focus_restore =
                                             Some(this.url_input.read(cx).focus_handle(cx));
-                                        let _ = this.add_urls_from_text(&url_add_key, cx);
+                                        this.add_urls_from_text_async(&url_add_key, false, cx);
                                         this.dismiss_clipboard_url(url_add_key.clone(), cx);
                                     },
                                 ))

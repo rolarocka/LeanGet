@@ -1,4 +1,6 @@
 use std::mem::size_of;
+use std::sync::Once;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_NOT_ALL_ASSIGNED, ERROR_SUCCESS, GetLastError, HANDLE, HWND, LUID, POINT,
@@ -350,6 +352,107 @@ pub fn dwm_accent_abgr_to_rgb(abgr: u32) -> u32 {
     let g = (abgr >> 8) & 0xff;
     let b = (abgr >> 16) & 0xff;
     (r << 16) | (g << 8) | b
+}
+
+/// Registry keys behind `read_windows_accent_rgb` and `read_system_dark_mode`. A change watcher
+/// per key bumps these revisions, so the UI can refresh on the OS event instead of polling the
+/// registry from render frames.
+static THEME_REGISTRY_WATCHERS: Once = Once::new();
+static DARK_MODE_REVISION: AtomicU64 = AtomicU64::new(0);
+static ACCENT_REVISION: AtomicU64 = AtomicU64::new(0);
+
+/// Monotonic counter bumped whenever `AppsUseLightTheme` changes.
+pub fn system_dark_mode_revision() -> u64 {
+    THEME_REGISTRY_WATCHERS.call_once(spawn_theme_registry_watchers);
+    DARK_MODE_REVISION.load(Ordering::Acquire)
+}
+
+/// Monotonic counter bumped whenever the DWM `AccentColor` changes.
+pub fn windows_accent_revision() -> u64 {
+    THEME_REGISTRY_WATCHERS.call_once(spawn_theme_registry_watchers);
+    ACCENT_REVISION.load(Ordering::Acquire)
+}
+
+fn spawn_theme_registry_watchers() {
+    spawn_registry_watcher(
+        r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
+        &DARK_MODE_REVISION,
+        "leanget-theme-dark-mode",
+    );
+    spawn_registry_watcher(
+        r"Software\Microsoft\Windows\DWM",
+        &ACCENT_REVISION,
+        "leanget-theme-accent",
+    );
+}
+
+fn spawn_registry_watcher(
+    subkey: &'static str,
+    revision: &'static AtomicU64,
+    thread_name: &'static str,
+) {
+    let _ = std::thread::Builder::new()
+        .name(thread_name.to_string())
+        .spawn(move || watch_registry_key(subkey, revision));
+}
+
+/// Blocks on `RegNotifyChangeKeyValue` for one key and bumps `revision` on every change. The
+/// thread owns its key/event handles for the process lifetime; a setup failure simply leaves the
+/// cache on its fallback TTL.
+fn watch_registry_key(subkey: &'static str, revision: &'static AtomicU64) {
+    use windows::Win32::Foundation::{ERROR_SUCCESS, WAIT_OBJECT_0};
+    use windows::Win32::System::Registry::{
+        HKEY_CURRENT_USER, KEY_NOTIFY, REG_NOTIFY_CHANGE_LAST_SET, RegNotifyChangeKeyValue,
+        RegOpenKeyExW,
+    };
+    use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
+    use windows::core::PCWSTR;
+
+    let wide_subkey = windows::core::HSTRING::from(subkey);
+    let mut hkey = Default::default();
+    // SAFETY: `wide_subkey` is a NUL-terminated UTF-16 key path and `hkey` is a valid out pointer.
+    let status = unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            &wide_subkey,
+            None,
+            KEY_NOTIFY,
+            &mut hkey,
+        )
+    };
+    if status != ERROR_SUCCESS {
+        return;
+    }
+    let event = match unsafe { CreateEventW(None, false, false, PCWSTR::null()) } {
+        Ok(handle) => handle,
+        Err(_) => {
+            // SAFETY: `hkey` was opened by `RegOpenKeyExW` above and is owned by this thread.
+            unsafe {
+                let _ = windows::Win32::System::Registry::RegCloseKey(hkey);
+            }
+            return;
+        }
+    };
+    loop {
+        // SAFETY: `hkey` is an open key and `event` is a valid auto-reset event owned here.
+        let notify = unsafe {
+            RegNotifyChangeKeyValue(hkey, false, REG_NOTIFY_CHANGE_LAST_SET, Some(event), true)
+        };
+        if notify != ERROR_SUCCESS {
+            break;
+        }
+        // SAFETY: `event` is a valid event handle; INFINITE waits until the key changes.
+        let waited = unsafe { WaitForSingleObject(event, INFINITE) };
+        if waited != WAIT_OBJECT_0 {
+            break;
+        }
+        revision.fetch_add(1, Ordering::Release);
+    }
+    // SAFETY: both handles were created/opened above and are owned by this thread.
+    unsafe {
+        let _ = windows::Win32::Foundation::CloseHandle(event);
+        let _ = windows::Win32::System::Registry::RegCloseKey(hkey);
+    }
 }
 
 /// Reads the user's Windows accent colour as `0xRRGGBB`; `None` if the value is missing.

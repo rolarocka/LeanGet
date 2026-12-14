@@ -710,12 +710,12 @@ impl DownloadEngine {
                 content_disposition: cd,
                 content_type: ct,
             };
-            // RB-22: many servers honour Range requests but omit `Accept-Ranges` on HEAD.
-            // Confirm with a one-byte Range GET before falling back to single-stream; the 206
-            // Content-Range total is also fresher than the HEAD Content-Length (RB-20).
-            if !advertises_ranges
-                && head_probe.total_bytes.is_some_and(|n| n >= MULTI_SEGMENT_MIN_BYTES)
-            {
+            // RB-22 / RB-20: many servers honour Range requests but omit `Accept-Ranges` on
+            // HEAD, and others report a stale or lying Content-Length there even when they do
+            // advertise ranges. Confirm every multi-segment decision with a one-byte Range GET;
+            // the 206 Content-Range total is authoritative and prevents a HEAD/GET total
+            // conflict that would otherwise fail and repeat on every retry.
+            if head_probe.total_bytes.is_some_and(|n| n >= MULTI_SEGMENT_MIN_BYTES) {
                 match self.range_probe(item, cancel_rx).await {
                     Ok(probe) if probe.supports_ranges => return Ok(probe),
                     Ok(probe) => {

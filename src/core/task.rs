@@ -2173,6 +2173,45 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    // RB-16: giving up on interrupted post-processing must be visible on the row (hash/
+    // extraction were requested but abandoned), not just in the log.
+    #[tokio::test]
+    async fn post_processing_give_up_marks_the_abandoned_steps_on_the_row() {
+        let (dir, held, _body) = interrupted_in_post_processing("resume_limit_visible", true).await;
+        let mut persisted = PersistedState::load_from(&dir.join("state.toml"));
+        assert_eq!(persisted.post_processing.len(), 1);
+        persisted.post_processing[0].resumes = MAX_POST_PROCESSING_RESUMES;
+
+        let engine = restart(&dir, persisted);
+        assert_eq!(engine.resume_interrupted_post_processing(), 1);
+        let snap = engine.snapshot();
+        let row = &snap.items[0];
+        assert_eq!(row.status, DownloadStatus::Completed);
+        assert!(row.expected_sha256.is_some());
+        assert!(
+            row.sha256_error
+                .as_deref()
+                .is_some_and(|error| error.contains("repeated interruptions")),
+            "hash give-up must be visible on the row: {:?}",
+            row.sha256_error
+        );
+        assert!(
+            row.extract_error
+                .as_deref()
+                .is_some_and(|error| error.contains("repeated interruptions")),
+            "extraction give-up must be visible on the row: {:?}",
+            row.extract_error
+        );
+
+        engine.flush_state().expect("flush");
+        let saved = PersistedState::load_from(&dir.join("state-restarted.toml"));
+        assert!(saved.items[0].sha256_error.is_some());
+        assert!(saved.items[0].extract_error.is_some());
+        assert!(saved.post_processing.is_empty());
+        drop(held);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     // Smoke runs and instances without IPC share the state file with the real app: merely
     // starting an engine must not start work, and saving its state must not lose the entry.
     #[tokio::test]

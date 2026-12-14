@@ -360,22 +360,55 @@ impl ThemeTokens {
     }
 }
 
-/// How long a registry read of the system theme stays valid. Renders run at up to ~20 Hz, so this
-/// bounds registry traffic to about one read per second while still following OS theme flips.
-const SYSTEM_DARK_MODE_TTL: Duration = Duration::from_secs(1);
+/// Fallback freshness bound for the theme registry caches. The normal refresh is driven by the
+/// registry change watchers in [`crate::io::win32_window`], so this only matters if a watcher
+/// thread could not start (for example under a restricted token).
+const THEME_REGISTRY_FALLBACK_TTL: Duration = Duration::from_secs(30);
 
-static SYSTEM_DARK_MODE_CACHE: Mutex<TtlCache<bool>> =
-    Mutex::new(TtlCache::new(SYSTEM_DARK_MODE_TTL));
+/// A [`TtlCache`] that also refreshes when the underlying registry key reports a change. Renders
+/// run at up to ~20 Hz; without this every second spent in the theme cache still performed a
+/// synchronous `RegGetValueW` on the UI thread.
+struct RevisionedTtlCache<T> {
+    cache: TtlCache<T>,
+    revision: u64,
+}
 
-static WINDOWS_ACCENT_CACHE: Mutex<TtlCache<Option<u32>>> =
-    Mutex::new(TtlCache::new(SYSTEM_DARK_MODE_TTL));
+impl<T: Clone> RevisionedTtlCache<T> {
+    const fn new(ttl: Duration) -> Self {
+        Self {
+            cache: TtlCache::new(ttl),
+            revision: 0,
+        }
+    }
 
-/// Windows accent colour as `0xRRGGBB` (cached like the dark-mode flag).
+    fn get_or_refresh(&mut self, now: Instant, revision: u64, read: impl FnOnce() -> T) -> T {
+        if self.revision != revision {
+            self.cache.invalidate();
+            self.revision = revision;
+        }
+        self.cache.get_or_refresh(now, read)
+    }
+}
+
+static SYSTEM_DARK_MODE_CACHE: Mutex<RevisionedTtlCache<bool>> = Mutex::new(
+    RevisionedTtlCache::new(THEME_REGISTRY_FALLBACK_TTL),
+);
+
+static WINDOWS_ACCENT_CACHE: Mutex<RevisionedTtlCache<Option<u32>>> = Mutex::new(
+    RevisionedTtlCache::new(THEME_REGISTRY_FALLBACK_TTL),
+);
+
+/// Windows accent colour as `0xRRGGBB` (cached until the registry watcher reports a change).
 fn windows_accent() -> Option<u32> {
+    let revision = crate::io::win32_window::windows_accent_revision();
     let mut cache = WINDOWS_ACCENT_CACHE
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
-    cache.get_or_refresh(Instant::now(), crate::io::win32_window::read_windows_accent_rgb)
+    cache.get_or_refresh(
+        Instant::now(),
+        revision,
+        crate::io::win32_window::read_windows_accent_rgb,
+    )
 }
 
 /// Background alpha for the main window: lets a DWM Mica/Acrylic backdrop show through.
@@ -387,13 +420,16 @@ pub fn backdrop_alpha(backdrop: MiniBackdrop) -> f32 {
     }
 }
 
-/// Returns `true` when Windows Dark Mode is active (cached for [`SYSTEM_DARK_MODE_TTL`]).
+/// Returns `true` when Windows Dark Mode is active (cached until the registry watcher reports a
+/// change, with a slow fallback refresh).
 pub fn detect_system_dark_mode() -> bool {
+    let revision = crate::io::win32_window::system_dark_mode_revision();
     let mut cache = SYSTEM_DARK_MODE_CACHE
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
     cache.get_or_refresh(
         Instant::now(),
+        revision,
         crate::io::win32_window::read_system_dark_mode,
     )
 }
@@ -433,6 +469,28 @@ mod tests {
     fn ratio(a: Hsla, b: Hsla) -> f64 {
         let (la, lb) = (luminance(a), luminance(b));
         (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+    }
+
+    #[test]
+    fn registry_cache_refreshes_when_the_watcher_revision_changes() {
+        let mut cache = RevisionedTtlCache::new(Duration::from_secs(30));
+        let start = Instant::now();
+        let mut reads = 0;
+        let first = cache.get_or_refresh(start, 0, || {
+            reads += 1;
+            10
+        });
+        let cached = cache.get_or_refresh(start + Duration::from_secs(1), 0, || {
+            reads += 1;
+            20
+        });
+        assert_eq!((first, cached, reads), (10, 10, 1));
+
+        let changed = cache.get_or_refresh(start + Duration::from_secs(2), 1, || {
+            reads += 1;
+            30
+        });
+        assert_eq!((changed, reads), (30, 2));
     }
 
     #[test]

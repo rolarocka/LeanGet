@@ -528,6 +528,11 @@ impl DownloadEngine {
 
         let mut given_up = 0usize;
         let mut given_up_entries: Vec<PendingPostProcessing> = Vec::new();
+        let auto_extract_zip = self
+            .state
+            .lock()
+            .map(|guard| guard.auto_extract_zip)
+            .unwrap_or(false);
         let mut ready = Vec::with_capacity(candidates.len());
         let mut kept = Vec::new();
         for (entry, target_path) in candidates {
@@ -628,12 +633,42 @@ impl DownloadEngine {
                             .count()
                     ));
                 }
+                // RB-16: dropping the entry must not leave a `Completed` row looking as if the
+                // requested verification/extraction never existed. Record the abandoned steps
+                // on the row (persisted like any other post-processing failure) so the UI shows
+                // "Hash failed" / "Extract: ..." instead of a silent success.
+                for entry in &given_up_entries {
+                    let Some(item) = guard.item_mut(entry.id) else {
+                        continue;
+                    };
+                    if item.expected_sha256.is_some()
+                        && item.sha256_verified.is_none()
+                        && item.sha256_error.is_none()
+                    {
+                        item.sha256_error = Some(
+                            "SHA-256 verification abandoned after repeated interruptions during post-processing"
+                                .to_string(),
+                        );
+                    }
+                    if auto_extract_zip
+                        && item.extract_error.is_none()
+                        && crate::core::archive::is_supported_archive(&item.target_path)
+                    {
+                        item.extract_error = Some(
+                            "Extraction abandoned after repeated interruptions during post-processing"
+                                .to_string(),
+                        );
+                    }
+                }
             }
         }
         if taken {
             self.persist_state();
         }
         if started.is_empty() {
+            if given_up > 0 {
+                self.publish_snapshot();
+            }
             return given_up;
         }
         self.publish_snapshot();

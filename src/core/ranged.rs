@@ -1542,6 +1542,60 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    // RB-20: HEAD advertises ranges but reports a lying Content-Length; the confirming Range
+    // GET's 206 Content-Range total is authoritative, so the download completes instead of
+    // failing on a HEAD/GET total conflict and looping on every retry.
+    #[tokio::test]
+    async fn head_total_conflict_uses_the_get_range_total() {
+        let dir = fresh_dir("rb20_head_total_conflict");
+        let body = payload(180_000);
+        let handler_body = body.clone();
+        let lying_total = handler_body.len() + 50_000;
+        let handler: Handler = Arc::new(move |req: &ParsedReq| {
+            if req.method.eq_ignore_ascii_case("HEAD") {
+                return vec![Step::Write(head_ok(
+                    lying_total,
+                    "Accept-Ranges: bytes\r\nETag: \"v1\"\r\n",
+                ))];
+            }
+            match req.range() {
+                Some((s, e)) => {
+                    let e = e.min(handler_body.len() - 1);
+                    vec![
+                        Step::Write(partial_head(
+                            s,
+                            e,
+                            handler_body.len(),
+                            "ETag: \"v1\"\r\n",
+                        )),
+                        Step::Write(handler_body[s..=e].to_vec()),
+                    ]
+                }
+                None => vec![
+                    Step::Write(head_ok(
+                        handler_body.len(),
+                        "ETag: \"v1\"\r\n",
+                    )),
+                    Step::Write(handler_body.clone()),
+                ],
+            }
+        });
+        let (url, _log, server) = spawn_script_server(handler).await;
+        let engine = engine_for(&dir, |_| {});
+        let mut rx = engine.subscribe();
+        let id = add_url(&engine, &url);
+        let done = wait_within(&mut rx, id, is_final, 15).await.expect("final");
+        assert!(
+            matches!(done.status, DownloadStatus::Completed),
+            "{:?}",
+            done.status
+        );
+        assert_eq!(done.total_bytes, Some(body.len() as u64));
+        assert_eq!(fs::read(&done.target_path).expect("read"), body);
+        server.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[tokio::test]
     async fn pausing_a_single_stream_keeps_received_progress_visible() {
         let dir = fresh_dir("single_pause");
