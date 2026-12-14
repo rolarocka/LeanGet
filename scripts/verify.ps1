@@ -73,6 +73,7 @@ try {
     Invoke-QuietGate 'node-protocol' { node extension\protocol.test.js }
     Invoke-QuietGate 'node-eligibility' { node extension\eligibility.test.js }
     Invoke-QuietGate 'node-timeout' { node extension\timeout.test.js }
+    Invoke-QuietGate 'node-sign-release-feed' { node packaging\sign-release-feed.test.js }
     Invoke-QuietGate 'whitespace' {
         $wsMatches = git grep -nI -E '[[:blank:]]+$'
         $wsCode = $LASTEXITCODE

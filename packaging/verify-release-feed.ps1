@@ -11,7 +11,9 @@
 # Assets referenced by the feed but absent locally only warn: they belong to previous
 # releases, whose files stay in their own GitHub release (the updater fetches each asset
 # from its version-specific release URL, LG-007).
-#   - the sibling '<feed>.sig' exists and is a 128-hex-char Ed25519 signature (LG-002);
+#   - the sibling '<feed>.sig' exists and is a 128-hex-char Ed25519 signature (LG-002) that
+#     verifies against FEED_SIGNING_PUBLIC_KEY in src/core/app_update.rs (RB-02), so a feed
+#     signed with a rotated/wrong key fails here instead of on every installed client;
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $true)]
@@ -88,6 +90,16 @@ if ($AllowUnsignedFeed) {
     $problems.Add("update feed signature missing: $sigPath (sign it with packaging/sign-release-feed.js)")
 } elseif ((Get-Content $sigPath -Raw).Trim() -notmatch '^[0-9a-fA-F]{128}$') {
     $problems.Add("update feed signature is not 128 hex characters: $sigPath")
+} else {
+    # RB-02: the 128-hex shape alone lets a feed signed with a rotated or wrong private key
+    # pass this gate, and every installed client then rejects the published feed. Verify the
+    # signature against the same pinned key the clients use (src/core/app_update.rs).
+    $signer = Join-Path $PSScriptRoot 'sign-release-feed.js'
+    $verifyOutput = & node $signer --verify $feedPath $sigPath 2>&1
+    if ($LASTEXITCODE -ne 0) {
+        $detail = (($verifyOutput | Out-String).Trim())
+        $problems.Add("update feed signature does not match the pinned public key: $detail")
+    }
 }
 
 foreach ($warning in $warnings) {

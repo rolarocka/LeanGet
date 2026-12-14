@@ -7,16 +7,26 @@
 // Usage:
 //   node packaging/sign-release-feed.js <feed.json> <out.sig>
 //   node packaging/sign-release-feed.js --generate <privateKeyOut>
+//   node packaging/sign-release-feed.js --verify <feed.json> <feed.sig>
 //
 // Key lookup (sign mode): $LEANGET_FEED_SIGNING_KEY (PEM text, CI secret), else
 // $LEANGET_FEED_SIGNING_KEY_PATH, else %LOCALAPPDATA%\LeanGet\signing\releases-win-ed25519.pem.
 // The private key must never be committed; back it up offline (password manager /
 // encrypted media). Rotating the key means shipping a new pinned public key.
+//
+// Verify mode (RB-02): checks the signature against FEED_SIGNING_PUBLIC_KEY parsed from
+// src/core/app_update.rs, so the release gate fails when the feed was signed with a key the
+// installed clients do not trust. $LEANGET_FEED_PIN_PATH overrides that source file (tests).
 'use strict';
 
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
+
+// DER prefix of an Ed25519 SPKI public key; the raw 32-byte key follows it.
+const ED25519_SPKI_PREFIX = Buffer.from('302a300506032b6570032100', 'hex');
+const PIN_PATTERN =
+  /FEED_SIGNING_PUBLIC_KEY\s*:\s*\[\s*u8\s*;\s*32\s*\]\s*=\s*\[([^\]]*)\]/g;
 
 function fail(message) {
   console.error(`sign-release-feed: ERROR: ${message}`);
@@ -35,6 +45,97 @@ function publicKeyHex(privateKey) {
   const der = crypto.createPublicKey(privateKey).export({ type: 'spki', format: 'der' });
   // The raw 32-byte Ed25519 public key is the last 32 bytes of the SPKI DER form.
   return Buffer.from(der).subarray(der.length - 32).toString('hex');
+}
+
+function defaultPinPath() {
+  return (
+    process.env.LEANGET_FEED_PIN_PATH ||
+    path.join(__dirname, '..', 'src', 'core', 'app_update.rs')
+  );
+}
+
+// Parses the 32-byte pinned key out of the Rust source. The array must be present exactly
+// once and hold 32 `0xNN` bytes; anything else is a broken pin, not a signature failure.
+function parsePinnedPublicKey(source) {
+  const matches = [...source.matchAll(PIN_PATTERN)];
+  if (matches.length !== 1) {
+    throw new Error(
+      `expected exactly one FEED_SIGNING_PUBLIC_KEY: [u8; 32] definition, found ${matches.length}`
+    );
+  }
+  const tokens = matches[0][1]
+    .split(',')
+    .map((token) => token.trim())
+    .filter((token) => token.length > 0);
+  if (tokens.length !== 32) {
+    throw new Error(`FEED_SIGNING_PUBLIC_KEY must hold 32 bytes, found ${tokens.length}`);
+  }
+  const bytes = tokens.map((token) => {
+    if (!/^0x[0-9a-fA-F]{2}$/.test(token)) {
+      throw new Error(`FEED_SIGNING_PUBLIC_KEY byte is not 0xNN: '${token}'`);
+    }
+    return parseInt(token.slice(2), 16);
+  });
+  return Buffer.from(bytes);
+}
+
+function publicKeyFromRaw(rawKey) {
+  if (!Buffer.isBuffer(rawKey) || rawKey.length !== 32) {
+    throw new Error('raw Ed25519 public key must be a 32-byte buffer');
+  }
+  return crypto.createPublicKey({
+    key: Buffer.concat([ED25519_SPKI_PREFIX, rawKey]),
+    format: 'der',
+    type: 'spki',
+  });
+}
+
+// Returns true only when `signature` is a valid Ed25519 signature of `feed` under the raw
+// 32-byte public key. Malformed signatures/keys return false instead of throwing.
+function verifyFeedSignature(feed, signature, rawKey) {
+  if (!Buffer.isBuffer(signature) || signature.length !== 64) return false;
+  let key;
+  try {
+    key = publicKeyFromRaw(rawKey);
+  } catch {
+    return false;
+  }
+  try {
+    return crypto.verify(null, feed, key, signature);
+  } catch {
+    return false;
+  }
+}
+
+// Reads the feed, the 128-hex signature file and the pinned key; returns a reason string on
+// failure so callers (CLI and the PowerShell gate) can print it without re-implementing checks.
+function verifyFeedFile(feedPath, sigPath, pinPath) {
+  if (!fs.existsSync(feedPath)) return `feed file not found: ${feedPath}`;
+  if (!fs.existsSync(sigPath)) return `signature file not found: ${sigPath}`;
+  const sigText = fs.readFileSync(sigPath, 'utf8').trim();
+  if (!/^[0-9a-fA-F]{128}$/.test(sigText)) {
+    return `signature is not 128 hex characters: ${sigPath}`;
+  }
+  const sourcePath = pinPath || defaultPinPath();
+  if (!fs.existsSync(sourcePath)) return `pinned key source not found: ${sourcePath}`;
+  const rawKey = parsePinnedPublicKey(fs.readFileSync(sourcePath, 'utf8'));
+  const feed = fs.readFileSync(feedPath);
+  const signature = Buffer.from(sigText, 'hex');
+  if (!verifyFeedSignature(feed, signature, rawKey)) {
+    return `signature does not match the pinned FEED_SIGNING_PUBLIC_KEY (${sourcePath})`;
+  }
+  return null;
+}
+
+function verify(feedPath, sigPath) {
+  let reason;
+  try {
+    reason = verifyFeedFile(feedPath, sigPath);
+  } catch (err) {
+    fail(err.message);
+  }
+  if (reason) fail(reason);
+  console.log(`sign-release-feed: signature verified against the pinned key: ${sigPath}`);
 }
 
 function loadPrivateKey() {
@@ -83,12 +184,27 @@ function sign(feedPath, outPath) {
   console.log(`sign-release-feed: public key (hex): ${publicKeyHex(key)}`);
 }
 
-const args = process.argv.slice(2);
-if (args[0] === '--generate') {
-  if (args.length !== 2) fail('usage: node packaging/sign-release-feed.js --generate <privateKeyOut>');
-  generate(path.resolve(args[1]));
-} else if (args.length === 2) {
-  sign(path.resolve(args[0]), path.resolve(args[1]));
-} else {
-  fail('usage: node packaging/sign-release-feed.js <feed.json> <out.sig> | node packaging/sign-release-feed.js --generate <privateKeyOut>');
+const USAGE =
+  'node packaging/sign-release-feed.js <feed.json> <out.sig> | --generate <privateKeyOut> | --verify <feed.json> <feed.sig>';
+
+if (require.main === module) {
+  const args = process.argv.slice(2);
+  if (args[0] === '--generate') {
+    if (args.length !== 2) fail(`usage: ${USAGE}`);
+    generate(path.resolve(args[1]));
+  } else if (args[0] === '--verify') {
+    if (args.length !== 3) fail(`usage: ${USAGE}`);
+    verify(path.resolve(args[1]), path.resolve(args[2]));
+  } else if (args.length === 2) {
+    sign(path.resolve(args[0]), path.resolve(args[1]));
+  } else {
+    fail(`usage: ${USAGE}`);
+  }
 }
+
+module.exports = {
+  parsePinnedPublicKey,
+  publicKeyFromRaw,
+  verifyFeedSignature,
+  verifyFeedFile,
+};
