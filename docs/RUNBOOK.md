@@ -4584,3 +4584,18 @@ Run on the Windows PC at the fix commit on branch `fix/p2-review-620955f`:
 The Rust compile/test steps are UNVERIFIED on the Linux host (no cargo build/test there); the
 Node suites (`extension/*.test.js` 5/5 plus `packaging/sign-release-feed.test.js`) and the
 whitespace/diff checks are the local evidence.
+
+### 74.2 CI dry-run on the fix commit — 2026-12-14
+
+Run [49282112564](https://github.com/rolarocka/LeanGet/actions/runs/49282112564) on `b4ce08c`
+(`workflow_dispatch`, branch; nothing published): **success**, all three jobs.
+`build-windows` steps `Lint and test` (clippy `-D warnings` + `cargo test --locked` + the
+extension Node tests), `Third-party license texts are fresh`, `Build release binaries` and
+`Smoke test` are green. This covers the Rust source of the P2 fixes at `b4ce08c`; the
+docs-only RUNBOOK commit after it does not change `.rs` files.
+
+Still not executed: the PowerShell invocation of `verify-release-feed.ps1` itself (the dry run
+passes `-AllowUnsignedFeed` and skips the signature check). The first tag run or a local
+`scripts/verify.ps1` on the PC exercises it; the Node CLI it calls is covered by
+`sign-release-feed.test.js`.
+
