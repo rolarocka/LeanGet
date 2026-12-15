@@ -1796,11 +1796,11 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    // P-18: the lazy chunk cap must not read the segment bounds mutex that an in-flight
-    // 512 KiB blocking write holds, and must not subtract the pending write twice. With the
-    // old `remaining() - write_buf - pending` cap the write committing between the lock
-    // acquisition and the subtraction dropped the sub-buffer tail of every segment, hit
-    // unexpected EOF and retried with an extra Range request after a 1 s backoff.
+    // P-18: the chunk cap must not read the segment bounds mutex that an in-flight 512 KiB
+    // blocking write holds, and must not subtract the pending write twice. With the old
+    // `remaining() - write_buf - pending` cap, a pending write that committed before the lock
+    // was read was subtracted twice; near segment end this could drop the sub-buffer tail, hit
+    // unexpected EOF and retry with an extra Range request after a 1 s backoff.
     #[tokio::test]
     async fn double_buffered_multi_segment_download_does_not_retry_the_sub_buffer_tail() {
         let dir = fresh_dir("dblbuf_tail");

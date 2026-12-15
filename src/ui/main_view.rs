@@ -601,8 +601,9 @@ fn row_controls(status: &DownloadStatus, had_cookies: bool, show_copy_hash: bool
 /// cached status text (P-21). Built the first time a row is rendered so the steady 20 Hz repaint
 /// looks the entry up by `DownloadId` without formatting/looking up those IDs or handles; focus
 /// handles stay `None` until the matching control is actually shown. Status text is only rebuilt
-/// when its inputs change (`RowStatusCache`), so inert rows allocate nothing per repaint; dynamic
-/// downloading text and the SHA chip label when shown still format per visible row.
+/// when its inputs change (`RowStatusCache`), so inert rows reuse the cached status `SharedString`
+/// without formatting a fresh status text per repaint; dynamic downloading text and the SHA chip
+/// label when shown still format per visible row.
 struct RowIdCache {
     row_id: SharedString,
     row_filename_id: SharedString,
@@ -4763,12 +4764,16 @@ mod tests {
         let key = RowStatusCache::capture(&item, 2048, true, 7, 100);
         assert!(key.matches(&item, 2048, true, 7, 100));
         assert!(!key.matches(&item, 4096, true, 7, 100), "speed change");
+        // Downloading text ignores schedule flags and the render clock; changing only those
+        // inputs must NOT invalidate the cached string.
         assert!(
-            !key.matches(&item, 2048, false, 7, 100),
-            "schedule_waiting change"
+            key.matches(&item, 2048, false, 7, 100),
+            "unrelated schedule flag must not invalidate downloading text"
         );
-        assert!(!key.matches(&item, 2048, true, 8, 100), "start hour change");
-        assert!(!key.matches(&item, 2048, true, 7, 101), "now change");
+        assert!(
+            key.matches(&item, 2048, true, 8, 101),
+            "unrelated start hour/clock must not invalidate downloading text"
+        );
         item.downloaded_bytes = 2048;
         assert!(!key.matches(&item, 2048, true, 7, 100), "downloaded change");
         item.downloaded_bytes = 1024;

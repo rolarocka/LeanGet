@@ -614,10 +614,10 @@ impl Render for MiniView {
         };
 
         // P-19: borrow the shared row allocation (one Arc bump per frame), count matching active
-        // rows in one pass, and render rows straight from the snapshot iterator instead of
-        // cloning up to 64 `Arc<DownloadItem>` through an intermediate Vec. Visible order, the
-        // 64-row cap, the first-5 fallback when nothing is active and the overflow count stay
-        // identical.
+        // rows once for the overflow count, and render the visible rows straight from the
+        // snapshot iterator instead of cloning up to 64 `Arc<DownloadItem>` through an
+        // intermediate Vec. Visible order, the 64-row cap, the first-5 fallback when nothing is
+        // active and the overflow count stay identical.
         let detail_snapshot_items = Arc::clone(&self.snapshot.items);
         let mut detail_overflow = 0usize;
         let mut detail_fallback = false;
