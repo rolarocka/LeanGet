@@ -4989,7 +4989,8 @@ instead of the transport error (`CancelRemove` is still cleaned up by `task.rs` 
 stop-reason check); there is no in-flight idle-timeout drain test, and
 `row_id_cache_builds_exact_ids_and_keeps_handles_lazy` covers the cache constructor only;
 dynamic status/SHA/tooltip formatting and `offers_reauth` lowercasing remain next levers
-(`src/ui/main_view.rs` 1943-1998, 2150-2205, 2480, 535).
+(`src/ui/main_view.rs` 1943-1998, 2150-2205, 2480, 535). Re-verified at `416178c` (docs/comments
+only, no code or behaviour change): **GO** — P2 resolved, P3 notes accepted as non-blocking.
 
 Expected gain and PC measurement:
 
@@ -4999,9 +5000,10 @@ Expected gain and PC measurement:
   `main` vs `fix/perf-s5`, verify the output SHA-256 is identical, and run the new pause/resume/
   cancel tests to confirm clean state. The ranged path is unchanged.
 - **P-15/P-16/P-17:** removes per-visible-row ID/tooltip/filename/handle formatting and
-  allocations from the 20 Hz repaint loop (13 ID formats, lookup and tooltip filename clone only
-  on first render; reauth URL and SHA label skipped when hidden); dynamic status/hash/tooltip
-  text still formats per visible row where it changes. Run `cargo test --release --lib
+  allocations from the 20 Hz repaint loop (13 ID formats, lookup and tooltip filename allocation
+  only on first render/first change — the per-repaint `SharedString` clone is a refcount bump;
+  reauth URL and SHA label skipped when hidden); dynamic status/hash/tooltip text still formats
+  per visible row where it changes. Run `cargo test --release --lib
   measure_publish_snapshot_cost -- --ignored --nocapture` to confirm no tick regression, sample
   UI CPU/allocation profile with many visible rows and check steady frame time, then manually
   verify tab order and focus restore. Record `leanget.exe`/`leanget-host.exe` sizes on the PC
