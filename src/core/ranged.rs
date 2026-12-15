@@ -230,13 +230,6 @@ impl ActiveSegment {
         let b = self.bounds.lock().ok()?;
         (b.pos <= b.end).then_some((b.pos, b.end))
     }
-
-    fn remaining(&self) -> u64 {
-        self.bounds
-            .lock()
-            .map(|b| (b.end.saturating_add(1)).saturating_sub(b.pos))
-            .unwrap_or(0)
-    }
 }
 
 pub(in crate::core) struct WorkTable {
@@ -269,7 +262,12 @@ pub(in crate::core) fn claim_or_steal_segment(
     // Rebalance by splitting the back half of whichever active segment has the most bytes left.
     let mut best_victim: Option<(usize, u64)> = None;
     for (idx, seg) in wt.segments.iter().enumerate() {
-        let rem = seg.remaining();
+        // Lock-free victim scan: reading the bounds mutex here would wait on an in-flight
+        // blocking write. The actual split check below re-reads the bounds under the lock.
+        let rem = seg
+            .len
+            .load(Ordering::Acquire)
+            .saturating_sub(seg.downloaded.load(Ordering::Relaxed));
         if rem >= MIN_SPLIT_HALF_BYTES * 2 && best_victim.is_none_or(|(_, r)| rem > r) {
             best_victim = Some((idx, rem));
         }
@@ -320,9 +318,10 @@ pub(in crate::core) fn claim_or_steal_segment(
 /// front buffer; the blocking closure returns the cleared allocation so the worker reuses it.
 struct PendingSegmentWrite {
     handle: tokio::task::JoinHandle<(Result<bool, SegmentErr>, Vec<u8>)>,
-    /// Bytes handed to the blocking write. They still count against the segment's
-    /// `remaining()` until the write commits by advancing `pos`.
-    bytes: usize,
+    // The bytes handed to this write are already counted in the attempt's
+    // `bytes_this_attempt`; the chunk loop caps new chunks with the lock-free atomics
+    // (`seg.len - downloaded_before - bytes_this_attempt`) instead of reading the bounds lock
+    // that this in-flight write may hold.
 }
 
 /// Starts one segment flush on the blocking pool without awaiting it. The segment bounds lock is
@@ -688,6 +687,11 @@ impl DownloadEngine {
                         // arrived during this attempt reset both budgets; progress is bounded
                         // by the segment length, so this cannot loop forever.
                         let downloaded_before = seg.downloaded.load(Ordering::Relaxed);
+                        // Total bytes this attempt may accept for the requested range. Combined
+                        // with `seg.len` (which a work-steal can shrink) it caps every chunk.
+                        let segment_len = end_offset
+                            .saturating_sub(request_offset)
+                            .saturating_add(1);
 
                         let attempt_outcome: Result<(), AttemptFailure> = async {
                             enum HeaderOutcome {
@@ -1107,15 +1111,18 @@ impl DownloadEngine {
 
                                         // Slice the transport chunk into the bounded write
                                         // buffer: a huge chunk must not grow it past
-                                        // WRITE_BUF_BYTES. Bytes handed to an in-flight write
-                                        // still count against the segment's remaining range
-                                        // until that write commits (P-01).
-                                        let pending_bytes =
-                                            pending.as_ref().map_or(0u64, |p| p.bytes as u64);
-                                        let remaining_in_seg = seg
-                                            .remaining()
-                                            .saturating_sub(write_buf.len() as u64)
-                                            .saturating_sub(pending_bytes);
+                                        // WRITE_BUF_BYTES. The per-attempt cap is computed
+                                        // lock-free from the segment atomics and
+                                        // `bytes_this_attempt` (which includes buffered and
+                                        // in-flight bytes), so an in-flight blocking write
+                                        // never blocks the async read loop on the bounds lock.
+                                        let accepted_limit = seg
+                                            .len
+                                            .load(Ordering::Acquire)
+                                            .saturating_sub(downloaded_before)
+                                            .min(segment_len);
+                                        let remaining_in_seg =
+                                            accepted_limit.saturating_sub(bytes_this_attempt);
                                         let to_copy = chunk.len().min(remaining_in_seg as usize);
                                         let mut copied = 0usize;
                                         while copied < to_copy {
@@ -1145,32 +1152,44 @@ impl DownloadEngine {
                                                     seg_done = true;
                                                     break;
                                                 }
-                                                let bytes = write_buf.len();
                                                 let handle = spawn_flush_segment_buf(
                                                     &file,
                                                     &seg,
                                                     &mut write_buf,
                                                     &total_live,
                                                 );
-                                                pending = Some(PendingSegmentWrite {
-                                                    handle,
-                                                    bytes,
-                                                });
+                                                pending = Some(PendingSegmentWrite { handle });
                                                 std::mem::swap(&mut write_buf, &mut spare_buf);
                                             }
                                         }
+                                        // Near-end check without the bounds lock: `accepted_limit`
+                                        // is the total this attempt may accept (from the atomic
+                                        // segment length at attempt start) and `bytes_this_attempt`
+                                        // already includes buffered + in-flight bytes, so nothing
+                                        // is double-counted. Draining the pending write before the
+                                        // tail flush keeps per-segment writes strictly ordered and
+                                        // propagates a failed write.
                                         if !seg_done
-                                            && (write_buf.len() as u64) >= seg.remaining()
                                             && !write_buf.is_empty()
+                                            && bytes_this_attempt >= accepted_limit
                                         {
-                                            seg_done = flush_segment_buf(
-                                                &file,
-                                                &seg,
-                                                &mut write_buf,
-                                                &total_live,
-                                            )
-                                            .await
-                                            .map_err(AttemptFailure::Fatal)?;
+                                            let prev_done =
+                                                drain_pending_write(&mut pending, &mut spare_buf)
+                                                    .await
+                                                    .map_err(AttemptFailure::Fatal)?;
+                                            if prev_done {
+                                                seg_done = true;
+                                                write_buf.clear();
+                                            } else {
+                                                seg_done = flush_segment_buf(
+                                                    &file,
+                                                    &seg,
+                                                    &mut write_buf,
+                                                    &total_live,
+                                                )
+                                                .await
+                                                .map_err(AttemptFailure::Fatal)?;
+                                            }
                                         }
                                         if seg_done {
                                             break;
@@ -1772,6 +1791,42 @@ mod tests {
         assert_eq!(fs::read(&done.target_path).expect("read target"), payload);
         assert!(!done.part_path.exists());
         assert!(!done.meta_path.exists());
+
+        server.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // P-18: the lazy chunk cap must not read the segment bounds mutex that an in-flight
+    // 512 KiB blocking write holds, and must not subtract the pending write twice. With the
+    // old `remaining() - write_buf - pending` cap the write committing between the lock
+    // acquisition and the subtraction dropped the sub-buffer tail of every segment, hit
+    // unexpected EOF and retried with an extra Range request after a 1 s backoff.
+    #[tokio::test]
+    async fn double_buffered_multi_segment_download_does_not_retry_the_sub_buffer_tail() {
+        let dir = fresh_dir("dblbuf_tail");
+        let total = 3 * 1024 * 1024 + 7_777;
+        let payload: Vec<u8> = (0..total).map(|i| ((i * 29 + 5) % 251) as u8).collect();
+        let range_requests = Arc::new(AtomicUsize::new(0));
+        let (url, server) = spawn_mock_server(MockServerConfig {
+            body: Arc::new(Mutex::new(payload.clone())),
+            etag: Arc::new(Mutex::new("\"dbl-tail\"".to_string())),
+            accept_ranges: true,
+            chunk_delay: Duration::ZERO,
+            range_requests: Arc::clone(&range_requests),
+        })
+        .await;
+
+        let engine = engine_for(&dir, |_| {});
+        let mut rx = engine.subscribe();
+        let id = add_url(&engine, &url);
+        let done = wait_for_status(&mut rx, id, |s| matches!(s, DownloadStatus::Completed)).await;
+        assert_eq!(fs::read(&done.target_path).expect("read target"), payload);
+        assert!(!done.part_path.exists());
+        assert!(!done.meta_path.exists());
+        // 4 segments of ~788 KiB each: above the 512 KiB write buffer (so each worker hands
+        // off a full buffer and has a tail) and below the work-steal split threshold (so
+        // exactly one Range request per segment when no tail retry happens).
+        assert_eq!(range_requests.load(Ordering::Relaxed), 4);
 
         server.abort();
         let _ = fs::remove_dir_all(&dir);
