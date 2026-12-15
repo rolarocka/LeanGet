@@ -595,8 +595,10 @@ fn row_controls(status: &DownloadStatus, had_cookies: bool, show_copy_hash: bool
 }
 
 /// Per-row element IDs, tooltip filename and lazily created focus handles (P-15). Built the
-/// first time a row is rendered so the 20 Hz repaint only looks the entry up by `DownloadId`
-/// and formats nothing; focus handles stay `None` until the matching control is actually shown.
+/// first time a row is rendered so the steady 20 Hz repaint looks the entry up by `DownloadId`
+/// without formatting/looking up those IDs or handles; focus handles stay `None` until the
+/// matching control is actually shown. Dynamic display strings (status text, SHA chip label
+/// when shown, tooltip text, `offers_reauth` error matching) still format per visible row.
 struct RowIdCache {
     row_id: SharedString,
     row_filename_id: SharedString,
@@ -1882,7 +1884,9 @@ impl MainView {
         // WHY: Only create the per-row focus handles for buttons this row actually shows; the
         // list repaints at 20 Hz and eagerly formatting all ten IDs dominated the frame. P-15:
         // the IDs, tooltip filename and handles are cached per row, so the steady repaint only
-        // looks the entry up by DownloadId and formats nothing.
+        // looks the entry up by DownloadId instead of formatting/looking up those IDs; dynamic
+        // display strings (status text, SHA chip label when shown, tooltip text, offers_reauth
+        // error matching) still format per visible row.
         let controls = row_controls(&item.status, item.had_cookies, show_copy_hash);
         let cache = self
             .row_caches

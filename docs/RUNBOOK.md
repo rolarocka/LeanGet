@@ -4972,7 +4972,7 @@ untouched (no measured hotspot).
 | Finding | Change | Test |
 |---|---|---|
 | P-14 | Single-stream fallback now double-buffers like the P-01 ranged workers: `PendingSingleStreamWrite`, `spawn_flush_single_stream_buf` and `drain_pending_single_stream` hand a full 512 KiB front buffer to the blocking pool and keep reading into a reusable spare buffer; at most one write is in flight and drain-before-swap keeps writes ordered, with each hand-off using the committed offset. `offset`/`live_bytes` advance only when a drained write succeeds (no in-flight bytes counted); pause, cancel/remove, read-idle timeout, stream error and EOF/completion drain+flush before returning, removing `.part` or calling `sync_data`, so no blocking write outlives the task or races deletion. Single-stream protocol checks, error strings and `item.downloaded_bytes` commit semantics are unchanged | new `core::ranged::tests::double_buffered_single_stream_download_is_byte_identical`, `core::ranged::tests::double_buffered_single_stream_pause_resume_and_cancel_leave_clean_state`; existing `single_stream_*`, `pausing_a_single_stream_keeps_received_progress_visible`, `stalled_body_fails_after_read_idle_timeout`; full `cargo test` (PC) |
-| P-15 | `MainView` caches per-row UI state in `row_caches: HashMap<DownloadId, RowIdCache>` (prebuilt `SharedString` element/control IDs, cached filename tooltip `SharedString`, lazy `Option<FocusHandle>` per control) pruned in `prune_removed_rows`; the steady-path row render looks the entry up by `DownloadId` and formats/clones no `String`, only refcount `SharedString` clones. Context-menu and ZIP-preview focus restores look up the cache by id; `control_handle` remains for global/static IDs and `focus_handles` keeps its defensive row-key prune. IDs, tab order and lazy handle creation are unchanged | new `ui::main_view::tests::row_id_cache_builds_exact_ids_and_keeps_handles_lazy`; existing `row_control_keys_recover_only_row_download_ids`, `row_controls_match_each_status_and_never_lookup_hidden_handles`; manual tab/focus smoke on PC |
+| P-15 | `MainView` caches per-row UI state in `row_caches: HashMap<DownloadId, RowIdCache>` (prebuilt `SharedString` element/control IDs, cached filename tooltip `SharedString`, lazy `Option<FocusHandle>` per control) pruned in `prune_removed_rows`; the steady-path row render looks the entry up by `DownloadId`, so the cached element/control IDs, filename tooltip and lazy focus handles are no longer formatted or looked up per repaint (dynamic status/hash/tooltip text still formats per visible row where it changes). Context-menu and ZIP-preview focus restores look up the cache by id; `control_handle` remains for global/static IDs and `focus_handles` keeps its defensive row-key prune. IDs, tab order and lazy handle creation are unchanged | new `ui::main_view::tests::row_id_cache_builds_exact_ids_and_keeps_handles_lazy`; existing `row_control_keys_recover_only_row_download_ids`, `row_controls_match_each_status_and_never_lookup_hidden_handles`; manual tab/focus smoke on PC |
 | P-16 (optional) | `render_download_row` builds the Re-auth URL (referrer/url clone) only inside the auth-failure branch instead of cloning per visible row on every 20 Hz repaint | full `cargo test`; manual auth-failure row check on PC |
 | P-17 (optional) | The SHA chip label/color is computed only inside the completed-row branch; active/queued/paused/failed rows no longer allocate a label string per repaint | full `cargo test`; manual completed-row hash chip check on PC |
 
@@ -4981,6 +4981,16 @@ Local evidence (Linux/phone host; no Windows toolchain and no cargo build): Node
 parse PASS for `src/core/ranged.rs` and `src/ui/main_view.rs`; `git diff --check` PASS;
 trailing-whitespace grep PASS. **Rust compile/tests and Windows runtime are UNVERIFIED here.**
 
+**Verifier review (2026-12-15):** NO-GO with one P2: the comments and the P-15 row above claimed
+the steady-path row render formats/clones no `String`; corrected here and in the code comment
+(P-15 caches the ID/tooltip/handle work only). P3 notes recorded, not blocking: on the P-14
+read-idle-timeout and stream-error exit paths a drain/write failure returns the disk error
+instead of the transport error (`CancelRemove` is still cleaned up by `task.rs` via its
+stop-reason check); there is no in-flight idle-timeout drain test, and
+`row_id_cache_builds_exact_ids_and_keeps_handles_lazy` covers the cache constructor only;
+dynamic status/SHA/tooltip formatting and `offers_reauth` lowercasing remain next levers
+(`src/ui/main_view.rs` 1943-1998, 2150-2205, 2480, 535).
+
 Expected gain and PC measurement:
 
 - **P-14:** overlaps the single-stream socket read with the blocking 512 KiB disk write
@@ -4988,9 +4998,10 @@ Expected gain and PC measurement:
   `Accept-Ranges` (e.g. 100-500 MB served locally), compare wall-clock elapsed and CPU time on
   `main` vs `fix/perf-s5`, verify the output SHA-256 is identical, and run the new pause/resume/
   cancel tests to confirm clean state. The ranged path is unchanged.
-- **P-15/P-16/P-17:** removes per-visible-row formatting and allocations from the 20 Hz repaint
-  loop (13 ID formats, lookup and tooltip filename clone only on first render; reauth URL and
-  SHA label skipped when hidden). Run `cargo test --release --lib
+- **P-15/P-16/P-17:** removes per-visible-row ID/tooltip/filename/handle formatting and
+  allocations from the 20 Hz repaint loop (13 ID formats, lookup and tooltip filename clone only
+  on first render; reauth URL and SHA label skipped when hidden); dynamic status/hash/tooltip
+  text still formats per visible row where it changes. Run `cargo test --release --lib
   measure_publish_snapshot_cost -- --ignored --nocapture` to confirm no tick regression, sample
   UI CPU/allocation profile with many visible rows and check steady frame time, then manually
   verify tab order and focus restore. Record `leanget.exe`/`leanget-host.exe` sizes on the PC
