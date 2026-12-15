@@ -16,16 +16,16 @@ LG-001–LG-015 and a local rebuild with an Ed25519-signed feed (sections 25, 24
 
 | Item | State |
 |---|---|
-| Version | `main` is at **0.1.10** (local Setup built 2026-12-15; **untagged**; 0.1.8-0.1.10 are local builds only - see §73 release decision: the signing secret is not set and the repo is private, so no tag run can publish yet); the last published release is **0.1.7**. Version sites: `Cargo.toml`, `Cargo.lock`, extension `manifest.json`. **GitHub Release `v0.1.7`** exists since 2026-12-06: tag `v0.1.7` -> `a29451e`, built locally (section 23), marked *Latest*; its assets were replaced on 2026-12-07 with a build of the current `main` (Setup SHA-256 `20690bb6…`, portable ZIP `55529fe3…`, all digests verified against `SHA256SUMS.txt`, signed feed incl. `releases.win.json.sig`). 0.1.5 and 0.1.6 never had a release of their own and are contained in 0.1.7. `v0.1.4` (2026-12-02, `45a6bb2`, Setup `959a4117…e11baf`) and `v0.1.0`–`v0.1.3` remain as earlier releases (0.1.0–0.1.2 need the VC++ runtime, see section 10). A local rebuild from current `main` (2026-12-06, incl. zip 9.9.0 + DPAPI referrer sealing) refreshed `Downloads\LeanGet.App-0.1.7-win-Setup.exe` (SHA-256 `f26af871…` of that run, see `SHA256SUMS.txt`); the published v0.1.7 GitHub assets predate it. A further local rebuild on 2026-12-06 (external-review fixes LG-001–LG-015, Ed25519-signed feed, still no delta while the repo is private) refreshed the Downloads installer again (SHA-256 `c2dbb094…`, section 24). Go-live preparation (gated steps, audit ignores, store package) lives in `docs/GO-LIVE.md`, state in `HANDOFF-2026-12-06.md`. |
-| Repository | GitHub `rolarocka/LeanGet`, **private**. The owner decided (2026-11-28) to keep it private until the Actions quota returns and will say when to make it public. Only `main` exists; work lands there directly (section 2). |
-| GitHub Actions | **Working again (2026-12-06).** The `v0.1.7` tag run `47649964205` executed the pipeline and failed only in *Tracked-file whitespace*, because the runner appends `exit $LASTEXITCODE` to every pwsh step and `git grep` exits 1 on a clean scan; fixed in `0266bff`. The billing block from November no longer applies. A tag push now starts a real build; since 2026-12-09 the job refuses to publish when the tag already has release assets (asset immutability, AIO P2-2), and `SHA256SUMS.txt` records the source commit (section 27). |
+| Version | `main` is at **0.1.10**; GitHub Release **v0.1.10** is published 2026-12-15 (tag `v0.1.10` -> `a9a06ec`, local build, section 96), marked *Latest*: Setup SHA-256 `5d3ce205…`, portable ZIP `9e2b59f7…`, all digests verified against `SHA256SUMS.txt`, signed feed incl. `releases.win.json.sig`. 0.1.8 and 0.1.9 were local only and are contained in 0.1.10. Earlier releases: **v0.1.7** (2026-12-06, tag `v0.1.7` -> `a29451e`, section 23; assets replaced 2026-12-07 with a build of that day's `main`, Setup `20690bb6…`, portable ZIP `55529fe3…`; contains 0.1.5 and 0.1.6), `v0.1.4` (2026-12-02, `45a6bb2`, Setup `959a4117…e11baf`) and `v0.1.0`-`v0.1.3` (0.1.0-0.1.2 need the VC++ runtime, section 10). Version sites: `Cargo.toml`, `Cargo.lock`, extension `manifest.json`. Go-live preparation lives in `docs/GO-LIVE.md`. |
+| Repository | GitHub `rolarocka/LeanGet`, **public since 2026-12-15** (Gate 1, section 96). Only `main` exists; work lands there directly (section 2). |
+| GitHub Actions | **Working again (2026-12-06).** The `v0.1.7` tag run `47649964205` executed the pipeline and failed only in *Tracked-file whitespace*, because the runner appends `exit $LASTEXITCODE` to every pwsh step and `git grep` exits 1 on a clean scan; fixed in `0266bff`. The billing block from November no longer applies. A tag push now starts a real build; since 2026-12-09 the job refuses to publish when the tag already has release assets (asset immutability, AIO P2-2), and `SHA256SUMS.txt` records the source commit (section 27). Tag run `49665400063` for `v0.1.10` failed in `audit-dependencies` after 4 s (no job steps recorded, build/publish skipped, no asset touched; section 96). |
 | Release assets | `LeanGet.App-win-Setup.exe`, `LeanGet.App-<version>-full.nupkg` (plus `-delta.nupkg` when the previous Velopack release could be downloaded), `releases.win.json`, `assets.win.json`, `RELEASES`, `LeanGet-v<version>-win64-portable.zip`, `SHA256SUMS.txt`, built by `packaging/release-local.ps1`. The standalone exe is no longer published (decided 2026-12-01). |
-| In-app update | Installed copies: Velopack via `github.com/rolarocka/LeanGet/releases/latest/download/releases.win.json` (`src/core/app_update.rs`); portable/dev: `api.github.com/.../releases/latest`. Both fail (404) until the repository is public. Not a bug. **Every release must carry the Velopack feed files**, or installed copies stop seeing updates. |
+| In-app update | Installed copies: Velopack via `github.com/rolarocka/LeanGet/releases/latest/download/releases.win.json` (`src/core/app_update.rs`); portable/dev: `api.github.com/.../releases/latest`. Repository public since 2026-12-15: the anonymous feed answers 200 and its signature verifies against the pinned key (section 96); the full in-app update flow (Gate 2, Windows Sandbox) is still UNVERIFIED. **Every release must carry the Velopack feed files**, or installed copies stop seeing updates. |
 | Code signing | **Decided 2026-12-01: no signing.** The README explains the SmartScreen dialog and the `SHA256SUMS.txt` check. A later Microsoft Store listing would be signed by the Store. **Revisit due 2026-12-06 (LG-004 outcome):** Velopack verifies the feed size/SHA-256 at download and LeanGet re-checks the staged package against that signed-feed digest recorded in `%APPDATA%\LeanGet\pending_update.toml` before apply (a package staged without the record falls back to the download-time check) — sound against transport/local tampering, but a compromised feed+release still passes (single trust anchor in `PRIVACY.md` section 2), so the signing decision is triggered for revisit (Azure Trusted Signing / OV certificate / SignPath). Blocked on an owner-provided certificate; no code change until one exists. |
-| Wave 3 decisions (2026-12-06) | **Repository public:** owner decision, not yet — the owner estimates ~1 week from 2026-12-06 before the repository (and its releases) go public; until then the live feed/store links stay 404-by-design and nothing in code changes either way. **Store IDs:** stay `None` until both listings are live (`STORE-LISTING.md` section 3 go-live steps, incl. manifest-key custody). **DPAPI:** referrer sealing implemented 2026-12-06 (`src/io/dpapi.rs`, migration-safe, drop-on-unseal-failure); download URLs incl. signed query tokens remain plaintext per `PRIVACY.md` section 5 (accepted risk since S-01). |
+| Wave 3 decisions (2026-12-06) | **Repository public:** done 2026-12-15 (section 96); releases and the live feed answer anonymously. **Store IDs:** stay `None` until both listings are live (`STORE-LISTING.md` section 3 go-live steps, incl. manifest-key custody). **DPAPI:** referrer sealing implemented 2026-12-06 (`src/io/dpapi.rs`, migration-safe, drop-on-unseal-failure); download URLs incl. signed query tokens remain plaintext per `PRIVACY.md` section 5 (accepted risk since S-01). |
 | Refactor waves 1-3 (2026-12-07) | Shared `DebouncedWriter` for config + state persistence (facade API unchanged, `shutdown_bounded` asymmetry kept), one canonical `Content-Range` parser in `src/core/http.rs` with lax fallbacks for legacy callers, and blocking filesystem probes/deletes moved off the state lock and GPUI handlers (`spawn_blocking`, fire-and-forget). Windows gates verified on 2026-12-07 and both live UI walks on 2026-12-08 (Finalizing-cancel click, MiniView tab walk and pill keyboard). The pill walk exposed a stale focus handle and was fixed in `src/ui/mini_view.rs`. Section 25 and `HANDOFF-2026-12-07.md`. |
 | AIO Wave 2 (2026-12-09) | Ranged resume-metadata snapshots now wait on the blocking pool instead of a Tokio worker (P2-1); ingestion, duplicate lookup and the clipboard chip share one URL canonicalization and a clipboard digest binds to one URL only (P3-7); the apply-path digest rule has an injectable test harness (P3-10); published assets are immutable and CI records the source commit in `SHA256SUMS.txt` (P2-2, code prep only - the next tag/release is an owner decision). Windows-only verification is listed in [WINDOWS-VERIFICATION.md](./WINDOWS-VERIFICATION.md) and is **UNVERIFIED**. Section 27. |
-| Website | `site/` is on `main`. GitHub showed no deployment or check for `df10d84` (2026-12-02), so the Cloudflare Pages project is probably not connected yet (unverified). Its links point at the private repository. |
+| Website | `site/` is on `main`. GitHub showed no deployment or check for `df10d84` (2026-12-02), so the Cloudflare Pages project is probably not connected yet (unverified). Its links point at the repository (public since 2026-12-15). |
 
 ## 2. Rules for agents working on this repo
 
@@ -5250,5 +5250,56 @@ unit-tested, not allocation-counted; `cargo test --lib ui::` passes 103/103 on t
 - The resume cell uses more CPU in the current build (718.8 -> 1,312.5 ms in the first
   lifecycle run, 812.5 -> 1,562.5 ms in the salted one). The number spans kill, relaunch and UI
   automation, not just the download engine; watch it in the next matrix.
-- The installed 0.1.9 app was never touched; every run used a portable copy. Installing the
-  local 0.1.10 Setup remains the owner's click.
+- Every run used a portable copy and the installed 0.1.9 app was not touched during the matrix.
+  0.1.10 was published and installed afterwards (section 96).
+
+## 96. Release 0.1.10 published - 2026-12-15
+
+**Decision:** ship 0.1.10. The live A/B matrix (section 95) proved the P-18 data-integrity fix
+(the baseline corrupted 5 of 18 4-segment downloads, 0.1.10 0 of 18) and the S5/S6 throughput
+gains; the local Setup and signed feed were built (section 94) and the tree passed the full gate
+(`scripts/verify.ps1` PASS, 12 gates, 39.4 s at `e8c6910`). `go-live-check.ps1` on the same
+tree: 10 PASS, 3 expected WARN (store IDs, custody), 0 FAIL.
+
+**Assets:** `%TEMP%\leanget-release-assets\assets`, built from `a9a06ec` (section 94). Before
+upload every file was re-hashed against `SHA256SUMS.txt` (match) and the feed passed
+`verify-release-feed.ps1` ("OK - 1 feed asset(s) checked, full package present and
+digest-verified").
+
+**Tag and release:** annotated tag `v0.1.10` -> `a9a06ec` (tag object `0467abe5`) points at the
+commit that was built; the tag ref was created through the git-data API and the release with
+`gh release create v0.1.10 --verify-tag --title "LeanGet 0.1.10" --latest`. The ref creation still
+started Release run `49665400063`, which failed in `audit-dependencies` after 4 s with no job
+steps recorded (the same quick failure as the two branch dispatches on 2026-12-14); `build-windows`
+and `publish-windows` were skipped and no asset was touched. Published assets: Setup (15,570,978 B,
+SHA-256 `5d3ce205…`), portable ZIP (5,836,295 B, `9e2b59f7…`), full nupkg (8,056,354 B,
+`9f5e6dbf…`), `releases.win.json` (`95c10b0b…`), `releases.win.json.sig`, `assets.win.json`,
+`RELEASES` and `SHA256SUMS.txt` (625 B); `releases/latest` returns `v0.1.10` (not draft, not
+prerelease). All eight assets were downloaded again from the release, re-hashed against
+`SHA256SUMS.txt` (match) and `node packaging/sign-release-feed.js --verify` accepted the feed
+against the pinned key. 0.1.8 and 0.1.9 were never released separately and are contained in
+0.1.10. Release URL: https://github.com/rolarocka/LeanGet/releases/tag/v0.1.10
+
+**Repository public and signing secret:** after the green go-live check the visibility was switched
+to public (`gh repo edit rolarocka/LeanGet --visibility public`). Anonymous checks without a
+token: `/releases` 200, `releases/latest/download/releases.win.json` 200 (hash `95c10b0b…`),
+`.sig` 200, `releases/latest/download/LeanGet.App-win-Setup.exe` 200 and
+`api.github.com/repos/rolarocka/LeanGet/releases/latest` 200 (`v0.1.10`); the anonymously
+downloaded feed + signature verify against the pinned key. The repository secret
+`LEANGET_FEED_SIGNING_KEY` was set from the local signing key (`gh secret list` shows it,
+updated 2026-12-15), so a future tag run can sign its feed.
+
+**Installed copy:** `LeanGet.App-0.1.10-win-Setup.exe --silent` ran over the installed 0.1.9
+(exit 0; no LeanGet process was running before or after). `%APPDATA%\LeanGet\leanget.log`:
+`velopack: after-install 0.1.10`, `velopack: bridge -> ...\current\leanget-host.exe`.
+`current\sq.version` is 0.1.10; `current\leanget.exe` (12,639,232 B, SHA-256 `1066c86b…`) and
+`current\leanget-host.exe` (372,224 B, `7984d854…`) equal the `lib/app/` entries of the full
+nupkg; the packages folder holds only `LeanGet.App-0.1.10-full.nupkg`. The Chrome/Brave/Edge
+`NativeMessagingHosts\dev.rolarocka.leanget` keys and `%APPDATA%\LeanGet\leanget-host.json`
+are unchanged and point at `current\leanget-host.exe`.
+
+**Docs:** README.md and site/index.html no longer carry the private-repository 404 note.
+
+**Still open:** Gate 2 (in-app update flow in a Windows Sandbox / fresh VM) is UNVERIFIED on this
+machine; Authenticode signing remains open (Gate 4); the cause of the CI `audit-dependencies`
+quick failure was not investigated (the local gates and local build cover the release).

@@ -37,6 +37,10 @@ kein neuer Tag, kein Publish. Details: `HANDOFF-2026-12-11.md`, RUNBOOK §29.
 
 ## Gate 1 — Repository public (Owner-"Go" erforderlich)
 
+> **Nachtrag 2026-12-15:** Der Public-Schalter wurde umgelegt (RUNBOOK §96): Sichtbarkeit
+> `PUBLIC`, Release `v0.1.10` ist *Latest*, anonyme Checks 200 (Releases-Seite, Feed, Signatur,
+> Setup, API latest). Gate 2 (In-App-Update in Windows Sandbox) bleibt offen.
+
 Stand 2026-12-11 (Handy-Host, Äquivalente zu `go-live-check.ps1` gelaufen):
 Branch `main`, Arbeitsbaum vor diesem Pass sauber, Versionen konsistent
 (`0.1.7` in Cargo/manifest/ISS/CHANGELOG), keine Trailing-Whitespace-Funde in

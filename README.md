@@ -101,8 +101,6 @@ A small Manifest V3 extension for Chrome, Brave and Edge hands downloads to Lean
 ### Install
 Everything is on the [Releases page](https://github.com/rolarocka/LeanGet/releases), with a `SHA256SUMS.txt` to verify each file.
 
-> **Note:** the repository and its releases are currently private, so these links may return a 404 for anonymous visitors. Building from source below works today; the published installer and ZIP follow once the repository goes public.
-
 - **Installer** (`LeanGet.App-win-Setup.exe`, recommended): installs per user without administrator rights, sets up the browser bridge for you, **updates itself** when you ask (delta packages when the release feed provides them) and removes the program and bridge registration on uninstall. Your settings and queue stay in `%APPDATA%\LeanGet\` unless you delete them.
 - **Portable ZIP** (`LeanGet-v<version>-win64-portable.zip`): unpack anywhere and run `leanget.exe`. Nothing is installed; **Check for updates** links to the newest release.
 
