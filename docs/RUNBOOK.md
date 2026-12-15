@@ -5306,3 +5306,37 @@ are unchanged and point at `current\leanget-host.exe`.
 machine; Authenticode signing remains open (Gate 4); GitHub Actions is billing-blocked again
 (owner action: Billing & plans), so future tag runs cannot build or publish until that is
 cleared (the local gates and local build cover this release).
+
+## 97. Tray reopen leak fixed - 2026-12-16
+
+The §95 open item (Private Bytes and handles growing with every tray reopen) was diagnosed and
+fixed. Probe on the 0.1.10 build with isolated `LOCALAPPDATA`/`APPDATA`, starting in the tray
+(`start_minimized_to_tray`), opening the full window via a second instance (ShowMain) and
+closing it with `WM_CLOSE`: 20 cycles grew Private Bytes 115.8 -> 425.5 MB and handles
+575 -> 728 (about 15.5 MB and 7.6 handles per reopen, threads constant); the HWNDs were
+destroyed every cycle and USER/GDI object counts stayed flat, while closing via minimize kept
+the handle growth but avoided most of the memory growth.
+
+Root cause: the `on_window_should_close` handlers returned `true`, so DefWindowProc destroyed
+the HWND re-entrantly inside GPUI's window procedure. That ran GPUI's `on_close` callback,
+which dropped the Window and queued the drop task (`RevokeDragDrop` + `DestroyWindow`); with
+the HWND already destroyed `RevokeDragDrop` failed and OLE kept the registered
+`WindowsDragDropHandler(Rc<WindowsWindowInner>)`, so the window's `DirectXRenderer`
+(swapchain, textures, pipelines, atlas) stayed alive forever. The handle growth disappeared
+first when the HWND was closed on the valid-window path; the remaining Private Bytes steps are
+a bounded warm-up.
+
+Fix (`src/ui/main_view.rs`, `src/ui/mini_view.rs`): both `on_window_should_close` handlers
+return `false` after requesting the mode change (Tray or Quit), blocking the default
+destruction. The mode watcher removes the window through `Window::remove_window()`; GPUI then
+drops the Window and runs `RevokeDragDrop`/`DestroyWindow` on the still-valid HWND (the same
+path minimize already used).
+
+Measurements on the fixed build (same probe, 20 cycles): Private Bytes 81.0 -> 129.9 MB
+(bounded warm-up, flat from cycle 9 on; one allocator step down to 127.7 MB in a 10-cycle
+re-check), handles 450 -> 567 (flat from cycle 9 on; 533 after the first close), threads
+constant. Mini window (IPC `show_mini`, 5 cycles): handles 508 -> 514, Private Bytes
+106.1 -> 125.6 MB (flat). `close_behavior = "quit"` via `WM_CLOSE`: process exits with code 0
+and removes the discovery file. Minimizing still goes to tray; X-close with
+`minimize_to_tray` still hides to tray and reopens through the second-instance forwarder.
+`scripts/verify.ps1`: PASS (12 gates, 55.8 s) with the change.

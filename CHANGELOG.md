@@ -4,6 +4,11 @@ All notable changes to **LeanGet** are documented in this file.
 
 ## [Unreleased]
 
+## [0.1.11] - 2026-12-16
+
+### Fixed
+- **Tray reopen leak (RUNBOOK §97):** closing the full or mini window to the tray no longer leaks the window state. The `on_window_should_close` handlers in `MainView` and `MiniView` now return `false` after requesting the mode change, so the default `WM_CLOSE` destruction (which destroyed the HWND re-entrantly inside GPUI's window procedure, made the drop-path `RevokeDragDrop` fail, and left OLE's drop target holding the window's `Rc<WindowsWindowInner>` and its DirectX renderer alive) is blocked; the mode watcher removes the window through `Window::remove_window()` while the HWND is still valid. Measured over 20 close/reopen cycles: handles 533 -> 567 and Private Bytes 99 -> 130 MB (plateau from cycle 9) instead of 575 -> 728 handles and 116 -> 425 MB; the mini window stays at 508 -> 514 handles / 126 MB, and `close_behavior = "quit"` still exits with code 0.
+
 ## [0.1.10] - 2026-12-15
 
 ### Changed
