@@ -944,6 +944,13 @@ impl MainView {
 
         let shared_close = Arc::clone(&shared);
         window.on_window_should_close(cx, move |_window, _cx| {
+            // Block the default WM_CLOSE destruction (return false): DefWindowProc would
+            // destroy the HWND re-entrantly inside GPUI's window procedure, after which the
+            // drop-path RevokeDragDrop(hwnd) fails and the OLE drop target keeps the
+            // window's Rc<WindowsWindowInner> (and DirectX renderer) alive - measured as
+            // ~16 MB and ~10 handles leaked per reopen. The mode watcher removes the window
+            // through Window::remove_window(), which drops GPUI's Window and runs
+            // RevokeDragDrop/DestroyWindow on the still-valid HWND (the minimize path).
             if shared_close.current_mode() == AppMode::Full {
                 let behavior = shared_close.config_snapshot().close_behavior;
                 let next = match behavior {
@@ -952,7 +959,7 @@ impl MainView {
                 };
                 shared_close.request_mode(next);
             }
-            true
+            false
         });
 
         // Subscribe to 20 Hz engine snapshots.

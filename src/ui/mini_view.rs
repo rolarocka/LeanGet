@@ -139,7 +139,10 @@ impl MiniView {
             if shared_close.current_mode() == AppMode::Mini {
                 shared_close.request_mode(AppMode::Tray);
             }
-            true
+            // Let the mode watcher close the window via remove_window() instead of the
+            // default WM_CLOSE destruction; see MainView's handler for the leak this avoids
+            // (the drop-path RevokeDragDrop must run while the HWND is still valid).
+            false
         });
 
         let mut rx = shared.engine.subscribe();
