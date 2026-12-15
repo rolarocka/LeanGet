@@ -5054,6 +5054,19 @@ parse PASS for every touched `.rs` file; `git diff --check` PASS; trailing-white
 **Rust compile/tests and Windows runtime are UNVERIFIED here** (the P-20 tray monitor change is
 code-reviewed only).
 
+**Verifier review (2026-12-15):** first pass NO-GO at `c3c69d2`: P1 — the new
+`row_status_cache_reuses_unchanged_inputs_and_updates_on_change` test asserted that
+`Downloading` keys are invalidated by `schedule_waiting`/`start_hour`/`now_unix`, which do not
+affect the `Downloading` text and are correctly ignored by `RowStatusCache::matches` (Queued and
+Finalizing already test those inputs); P2 — the `RowIdCache` doc comment overclaimed "inert rows
+allocate nothing per repaint"; P3 — doc precision for the race-dependent old tail-retry wording,
+the P-19 two-pass (count, then visible rows) render, and the P-20 active-ETA-only O(1) comparison.
+Fixed in `7d705de` (test assertions + comments/docs only, no runtime logic change; the test now
+asserts the correct non-invalidation and keeps the Queued/Finalizing invalidation checks).
+Re-verified at `7d705de`: **GO** — no new findings, Node 7/7, rustfmt parse 7/7,
+`git diff --check` and trailing-whitespace grep PASS. Rust compile/clippy/tests, Windows runtime,
+live measurements and the tray-loop manual check remain UNVERIFIED.
+
 Expected gain and PC measurement plan:
 
 - **P-18:** removes the async-read blocking on the segment bounds mutex during in-flight 512 KiB
