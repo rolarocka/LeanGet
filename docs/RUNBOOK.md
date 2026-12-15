@@ -5028,3 +5028,78 @@ ID/tooltip cache (P-15 covers `MainView` only); dynamic `status_text`/tooltip fo
 runs per visible row where the text changes with progress; `item.sha256_error.clone()` in the
 completed-row SHA tooltip; live manual smoke checks (PC-only); no extension JS change was
 justified by a measured hotspot. Single-stream double buffering deferred in §90 is now done.
+
+## 93. Performance pass - wave S6 (P-18..P-21), 2026-12-15
+
+Branch `fix/perf-s6` off `fix/perf-s5` @ `c5e72c9` (stacked: S5 is still unmerged until its PC
+gate passes). No new dependencies; `Cargo.toml`/`Cargo.lock` and the release profile are
+unchanged; extension JS is untouched (no measured hotspot).
+
+| Finding | Change | Test |
+|---|---|---|
+| P-18 | The ranged chunk loop no longer calls a bounds-mutex helper (`ActiveSegment::remaining` removed): the per-chunk cap is computed lock-free from `seg.len`, `seg.downloaded` sampled once per attempt (`downloaded_before`), the requested range length (`segment_len`) and `bytes_this_attempt` (which already counts buffered and handed-off bytes), so an in-flight 512 KiB blocking write can no longer block a Tokio worker on the `bounds` mutex and the pending write is not double-subtracted (the old `remaining() - write_buf - pending` dropped sub-512 KiB tails at segment end, causing unexpected EOF + a 1 s backoff + an extra Range request per segment). The work-steal victim scan is lock-free atomics (the split check still re-reads the bounds lock); the near-end check drains the pending write before the tail flush (per-segment order and error propagation preserved); `PendingSegmentWrite` drops its now-unused byte count. Single-stream P-14 logic, protocol validation, retry budgets, pause/cancel and error strings are unchanged | new `core::ranged::tests::double_buffered_multi_segment_download_does_not_retry_the_sub_buffer_tail` (3 MiB + 7,777 B, 4 segments, asserts byte-identical target, clean `.part`/`.meta`, exactly 4 Range requests; the old cap produced an extra retry request per segment); existing P-01/P-14 tests retained; full `cargo test` (PC) |
+| P-19 | `MiniView` caches per-row detail state in `mini_row_caches: HashMap<DownloadId, MiniRowCache>`: prebuilt `SharedString` IDs (`mini-filename-{id}`, `mini-status-{id}`), cached filename (refreshed on rename), cached percent text keyed on `frac.to_bits()`, and cached status text + `MiniRowStatusKey` covering every branch input (Downloading speed/downloaded/total/eta, Paused/Finalizing/Completed downloaded/total, constant Probing/Queued, Failed error compared without allocation on hit, cloned only on miss). The cache is seeded in `MiniView::new` and pruned when `snapshot.ids_revision` changes in the subscription loop. The detail list renders from the shared snapshot `Arc` in one pass (no `refs` intermediate Vec and no 64 row `Arc` clones): active rows counted once for the overflow count, then iterated directly with `take(64)` / first-5 fallback; visible order, IDs, tooltip behavior and `+N more — open the full view` text are unchanged | new `ui::mini_view::tests::mini_row_cache_builds_exact_ids_and_refreshes_changed_text`; existing `compact_subtitle_*` tests; full `cargo test` (PC) |
+| P-20 | `EngineSnapshot::active_eta_max: Option<u64>` is computed inside `build_snapshot`'s existing active-row loop (max `eta_secs` over active rows only); MiniView's `mini_visible_changed` compares it instead of scanning every item twice per 20 Hz tick and `compact_subtitle` reads it instead of scanning for the active ETA. The tray monitor checks the 1 s body throttle before cloning `rx.borrow()` so throttled 20 Hz wakes only wait on `rx.changed()` and never clone `EngineSnapshot`/its `active_speeds` Vec (shutdown check, last_body update, countdown/power logic, tooltip updates and wait semantics unchanged; no unit test for this loop — code-reviewed only) | new `ui::mini_view::tests::mini_visible_changed_detects_active_eta_and_progress_changes`, `core::engine::tests::snapshot_reports_max_active_eta_and_ignores_inactive_rows`; snapshot test helpers now populate `active_eta_max`; tray loop code-reviewed only; full `cargo test` (PC) |
+| P-21 | `HashVerifyState::Computed` stores `SharedString` (one copy at hash completion; the `uniform_list` row processor's per-frame `hash_states` clone is a refcount bump; `copy_hash` converts to `String` only on click). `offers_reauth` no longer lowercases the error (uses `contains_ascii_case_insensitive` and static `HTTP 4xx/5xx` needles, same condition order) and is evaluated once per failed row via `row_controls` (the duplicate `is_auth_failure` check is removed). New `push_format_bytes`/`push_format_speed`/`push_format_eta` single-buffer formatters back the existing `format_*` helpers and the row status builders. `MainView` samples `unix_now_secs()` once per render frame and caches each row's status text in `RowIdCache` with a `RowStatusCache` key covering every status branch (Queued schedule/hour, Probing, Downloading speed/downloaded/total/eta, Paused downloaded/total, Finalizing phase/start/now, Completed downloaded/total/extract error compared via `as_deref`, Failed error); cache hits reuse the `SharedString`, misses rebuild via `row_status_text` with the push formatters. MiniView's `mini_status_text` also uses the push helpers | new `ui::main_view::tests::row_status_text_matches_previous_formatting_for_every_status`, `ui::main_view::tests::row_status_cache_reuses_unchanged_inputs_and_updates_on_change`, `ui::main_view::tests::reauth_checks_mixed_case_errors_without_lowercasing`, `ui::tests::push_formatters_match_the_string_formatters`; existing hash/reauth/row-control tests updated; full `cargo test` (PC) |
+
+Precise scope of the UI caching: prebuilt element IDs, tooltip/filename `SharedString`s, cached
+status text and single-buffer formatting are reused when inputs are unchanged; dynamic
+`Downloading` text still rebuilds whenever downloaded/speed/ETA change (expected), cache-hit
+`SharedString` clones are refcount bumps (not zero allocations), and the SHA chip label when
+shown still formats per visible completed row. No claim of zero allocations is made.
+
+Local evidence (Linux/phone host; no Windows toolchain and no cargo build): Node suites 7/7 PASS
+(`batch`, `sender`, `protocol`, `eligibility`, `timeout`, `router`, `sign-release-feed`); rustfmt
+parse PASS for every touched `.rs` file; `git diff --check` PASS; trailing-whitespace grep PASS.
+**Rust compile/tests and Windows runtime are UNVERIFIED here** (the P-20 tray monitor change is
+code-reviewed only).
+
+Expected gain and PC measurement plan:
+
+- **P-18:** removes the async-read blocking on the segment bounds mutex during in-flight 512 KiB
+  writes (restores the intended P-01 overlap and avoids stalling sibling downloads on the 2-4
+  worker runtime) and removes the extra tail retry + 1 s backoff per segment. On a large 4/8
+  segment LAN fixture, compare wall time and the mock/server Range request count between `main`
+  and `fix/perf-s6` to confirm exactly one request per segment (no extra tail retry, no 1 s tail
+  stall), with a byte-identical output.
+- **P-19/P-21:** removes per-frame element-ID formatting, `Arc` row clones/`refs` Vec in the mini
+  detail list, repeated string formatting for unchanged mini/main row text (inert rows rebuild
+  nothing; active `Downloading` text still rebuilds when values change), per-row `offers_reauth`
+  lowercasing/`format!` status strings, and per-finalizing-row clock reads; the `uniform_list`
+  hash-state clone is a refcount bump. Allocation-heavy work still present: per-frame chrome and
+  sparkline elements, `active_speeds` Vec on snapshot clones, SHA chip labels for completed
+  rows.
+- **P-20:** makes MiniView change detection O(1) instead of two full-history scans per 20 Hz
+  tick, removes the active-ETA scan in `compact_subtitle`, and stops throttled tray-monitor wakes
+  from cloning the snapshot at 20 Hz.
+- **Live matrix on PC:** run baseline `main` vs S6 over a LAN fixture (single file with 1/4/8
+  segments, many small files, throttle on/off, resume after kill, If-Range mismatch) and record
+  median/p90 throughput, CPU per MB, Private Bytes, allocation per tick, startup time and tray
+  reopen x20. Record `leanget.exe`/`leanget-host.exe` binary sizes on the PC (not buildable on
+  the phone; the ~10 MB / ~370 KB budgets remain an open gap).
+
+PC gate steps:
+
+```powershell
+git fetch origin --prune
+# S5 must be gated and merged first (stacked branch):
+git switch fix/perf-s5
+git pull --ff-only
+pwsh -NoProfile -File scripts/verify.ps1
+git switch main
+git merge --ff-only fix/perf-s5
+git switch fix/perf-s6
+git pull --ff-only
+pwsh -NoProfile -File scripts/verify.ps1
+```
+
+Run `cargo test --lib` on the PC (covering the new P-18 request-count regression test and the
+P-19/P-20/P-21 unit tests; the full `scripts/verify.ps1` 12 gates include clippy `-D warnings`,
+all tests, the seven Node suites, whitespace, release build and portable smoke). On PASS record
+the result in §93 and fast-forward merge `fix/perf-s6` to `main`; on FAIL keep the branch
+unmerged and report the failing gate and first error lines.
+
+Next levers (not code in S6): lazy overlay focus handles (still eager; §88); `SettingsView`
+per-render card/nav IDs and text allocations; `TextInput` line shaping per prepaint; `MainView`
+chrome/sparkline allocations; `active_speeds` Vec allocation on snapshot clones; live manual
+smoke checks (PC-only); extension JS untouched (no measured hotspot).
