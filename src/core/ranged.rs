@@ -406,6 +406,57 @@ pub(in crate::core) async fn flush_segment_buf(
     }
 }
 
+/// A single-stream write running on the blocking pool (P-14). Its bytes were taken out of the
+/// front buffer; the blocking closure returns the cleared allocation so the reader reuses it.
+struct PendingSingleStreamWrite {
+    handle: tokio::task::JoinHandle<(std::io::Result<()>, Vec<u8>)>,
+    /// Bytes handed to the blocking write. They count toward `offset`/`live_bytes` only once
+    /// the write commits by draining it.
+    bytes: usize,
+}
+
+/// Starts one single-stream flush on the blocking pool without awaiting it. The buffer is taken
+/// out of the caller and returned cleared by the closure; the reader keeps reading into the
+/// spare buffer while the disk write runs (P-14).
+fn spawn_flush_single_stream_buf(
+    file: &Arc<File>,
+    buf: &mut Vec<u8>,
+    offset: u64,
+) -> tokio::task::JoinHandle<(std::io::Result<()>, Vec<u8>)> {
+    let file = Arc::clone(file);
+    let bytes = std::mem::take(buf);
+    tokio::task::spawn_blocking(move || {
+        let result = write_all_at(&file, &bytes, offset);
+        (result, bytes)
+    })
+}
+
+/// Awaits an in-flight single-stream write (P-14), advances the committed offset only when the
+/// write succeeded, and parks its cleared allocation in `spare_buf` for the next hand-off.
+async fn drain_pending_single_stream(
+    pending: &mut Option<PendingSingleStreamWrite>,
+    spare_buf: &mut Vec<u8>,
+    offset: &mut u64,
+    live_bytes: &Arc<AtomicU64>,
+) -> Result<(), TaskAbort> {
+    let Some(pending) = pending.take() else {
+        return Ok(());
+    };
+    match pending.handle.await {
+        Ok((result, mut returned)) => {
+            returned.clear();
+            if returned.capacity() >= spare_buf.capacity() {
+                *spare_buf = returned;
+            }
+            result.map_err(|err| TaskAbort::Failed(err.to_string()))?;
+            *offset = offset.saturating_add(pending.bytes as u64);
+            live_bytes.store(*offset, Ordering::Relaxed);
+            Ok(())
+        }
+        Err(join_err) => Err(TaskAbort::Failed(join_err.to_string())),
+    }
+}
+
 /// Flushes the single-stream write buffer through the blocking pool and advances the offset.
 async fn flush_single_stream(
     file: &Arc<File>,
@@ -423,6 +474,21 @@ async fn flush_single_stream(
     *offset = offset.saturating_add(written);
     live_bytes.store(*offset, Ordering::Relaxed);
     Ok(())
+}
+
+/// Drains the in-flight write first, then flushes the front buffer so single-stream writes stay
+/// strictly ordered and every byte received before an exit lands before `offset` is published
+/// (P-14). Used on pause, cancel/remove, timeout, stream error and EOF/completion.
+async fn drain_and_flush_single_stream(
+    file: &Arc<File>,
+    pending: &mut Option<PendingSingleStreamWrite>,
+    write_buf: &mut Vec<u8>,
+    spare_buf: &mut Vec<u8>,
+    offset: &mut u64,
+    live_bytes: &Arc<AtomicU64>,
+) -> Result<(), TaskAbort> {
+    drain_pending_single_stream(pending, spare_buf, offset, live_bytes).await?;
+    flush_single_stream(file, write_buf, offset, live_bytes).await
 }
 
 /// How often running segments force their bytes and resume metadata to disk. Each round flushes
@@ -1380,7 +1446,11 @@ impl DownloadEngine {
         let mut offset = 0u64;
         let mut stream = resp.bytes_stream();
         let mut cancel_watch = cancel_rx.clone();
+        // P-14: the two reusable 512 KiB buffers mirror the ranged workers: a full front buffer
+        // is handed to the blocking pool while the socket read continues into the spare buffer.
         let mut write_buf = Vec::with_capacity(WRITE_BUF_BYTES);
+        let mut spare_buf = Vec::with_capacity(WRITE_BUF_BYTES);
+        let mut pending: Option<PendingSingleStreamWrite> = None;
 
         loop {
             tokio::select! {
@@ -1389,12 +1459,28 @@ impl DownloadEngine {
                     let stop_reason = *cancel_watch.borrow();
                     match stop_reason {
                         StopReason::Pause => {
-                            flush_single_stream(&file, &mut write_buf, &mut offset, live_bytes)
-                                .await?;
+                            drain_and_flush_single_stream(
+                                &file,
+                                &mut pending,
+                                &mut write_buf,
+                                &mut spare_buf,
+                                &mut offset,
+                                live_bytes,
+                            )
+                            .await?;
                             item.downloaded_bytes = offset;
                             return Err(TaskAbort::Paused);
                         }
                         StopReason::CancelRemove => {
+                            drain_and_flush_single_stream(
+                                &file,
+                                &mut pending,
+                                &mut write_buf,
+                                &mut spare_buf,
+                                &mut offset,
+                                live_bytes,
+                            )
+                            .await?;
                             drop(file);
                             remove_file_async(item.part_path.clone()).await;
                             return Err(TaskAbort::Removed);
@@ -1403,12 +1489,41 @@ impl DownloadEngine {
                     }
                 }
                 chunk_res = tokio::time::timeout(self.read_idle_timeout, stream.next()) => {
-                    let Some(chunk_res) = chunk_res.map_err(|_| {
-                        TaskAbort::Failed("read idle timeout".to_string())
-                    })? else {
+                    let chunk_res = match chunk_res {
+                        Ok(value) => value,
+                        Err(_) => {
+                            drain_and_flush_single_stream(
+                                &file,
+                                &mut pending,
+                                &mut write_buf,
+                                &mut spare_buf,
+                                &mut offset,
+                                live_bytes,
+                            )
+                            .await?;
+                            item.downloaded_bytes = offset;
+                            return Err(TaskAbort::Failed("read idle timeout".to_string()));
+                        }
+                    };
+                    let Some(chunk_res) = chunk_res else {
                         break;
                     };
-                    let chunk = chunk_res.map_err(|e| TaskAbort::Failed(e.to_string()))?;
+                    let chunk = match chunk_res {
+                        Ok(chunk) => chunk,
+                        Err(e) => {
+                            drain_and_flush_single_stream(
+                                &file,
+                                &mut pending,
+                                &mut write_buf,
+                                &mut spare_buf,
+                                &mut offset,
+                                live_bytes,
+                            )
+                            .await?;
+                            item.downloaded_bytes = offset;
+                            return Err(TaskAbort::Failed(e.to_string()));
+                        }
+                    };
                     if chunk.is_empty() {
                         continue;
                     }
@@ -1419,12 +1534,28 @@ impl DownloadEngine {
                     let stop_reason = *cancel_watch.borrow();
                     match stop_reason {
                         StopReason::Pause => {
-                            flush_single_stream(&file, &mut write_buf, &mut offset, live_bytes)
-                                .await?;
+                            drain_and_flush_single_stream(
+                                &file,
+                                &mut pending,
+                                &mut write_buf,
+                                &mut spare_buf,
+                                &mut offset,
+                                live_bytes,
+                            )
+                            .await?;
                             item.downloaded_bytes = offset;
                             return Err(TaskAbort::Paused);
                         }
                         StopReason::CancelRemove => {
+                            drain_and_flush_single_stream(
+                                &file,
+                                &mut pending,
+                                &mut write_buf,
+                                &mut spare_buf,
+                                &mut offset,
+                                live_bytes,
+                            )
+                            .await?;
                             drop(file);
                             remove_file_async(item.part_path.clone()).await;
                             return Err(TaskAbort::Removed);
@@ -1439,15 +1570,38 @@ impl DownloadEngine {
                         write_buf.extend_from_slice(&chunk[copied..copied + take]);
                         copied += take;
                         if write_buf.len() >= WRITE_BUF_BYTES {
-                            flush_single_stream(&file, &mut write_buf, &mut offset, live_bytes)
-                                .await?;
+                            // Drain the previous in-flight write first: writes stay strictly
+                            // ordered and the hand-off uses the committed offset. Then swap to
+                            // the spare buffer so the next read overlaps this disk write.
+                            drain_pending_single_stream(
+                                &mut pending,
+                                &mut spare_buf,
+                                &mut offset,
+                                live_bytes,
+                            )
+                            .await?;
+                            let bytes = write_buf.len();
+                            let handle = spawn_flush_single_stream_buf(&file, &mut write_buf, offset);
+                            pending = Some(PendingSingleStreamWrite { handle, bytes });
+                            std::mem::swap(&mut write_buf, &mut spare_buf);
                         }
                     }
                 }
             }
         }
 
-        flush_single_stream(&file, &mut write_buf, &mut offset, live_bytes).await?;
+        // P-14: drain the in-flight write first, then flush the remaining front buffer so
+        // per-stream writes stay ordered and every received byte lands before the length check
+        // and the final `sync_data`.
+        drain_and_flush_single_stream(
+            &file,
+            &mut pending,
+            &mut write_buf,
+            &mut spare_buf,
+            &mut offset,
+            live_bytes,
+        )
+        .await?;
         item.downloaded_bytes = offset;
         if let Some(total) = item.total_bytes
             && offset != total
@@ -1698,6 +1852,153 @@ mod tests {
             .expect("add second");
         wait_for_status(&mut rx, id2, |s| matches!(s, DownloadStatus::Downloading)).await;
         tokio::time::sleep(Duration::from_millis(80)).await;
+        let paths2 = {
+            let snap = engine.snapshot();
+            snap.items
+                .iter()
+                .find(|i| i.id == id2)
+                .map(|i| (i.part_path.clone(), i.meta_path.clone()))
+        };
+        let Some((part_path2, meta_path2)) = paths2 else {
+            panic!("second row vanished before cancel");
+        };
+        engine.cancel_remove(id2, false);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while engine.snapshot().items.iter().any(|i| i.id == id2) {
+            assert!(Instant::now() < deadline, "cancelled row was not removed");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            !part_path2.exists(),
+            "no .part may remain after cancel_remove (no orphaned write)"
+        );
+        assert!(!meta_path2.exists(), "no .meta may remain after cancel_remove");
+
+        server.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // P-14: a single-stream download larger than one 512 KiB buffer hands full buffers to the
+    // blocking pool while reading the next bytes; the non-multiple tail and every earlier
+    // hand-off must come out byte-identical.
+    #[tokio::test]
+    async fn double_buffered_single_stream_download_is_byte_identical() {
+        let dir = fresh_dir("dblbuf_single");
+        let total = 2 * 1024 * 1024 + 7_777;
+        let body: Vec<u8> = (0..total).map(|i| ((i * 19 + 5) % 251) as u8).collect();
+        let (url, server) = spawn_mock_server(MockServerConfig {
+            body: Arc::new(Mutex::new(body.clone())),
+            etag: Arc::new(Mutex::new("\"dbl-s1\"".to_string())),
+            accept_ranges: false,
+            chunk_delay: Duration::ZERO,
+            range_requests: Arc::new(AtomicUsize::new(0)),
+        })
+        .await;
+        let engine = engine_for(&dir, |_| {});
+        let mut rx = engine.subscribe();
+        let id = add_url(&engine, &url);
+        let done = wait_for_status(&mut rx, id, |s| matches!(s, DownloadStatus::Completed)).await;
+        assert!(!done.supports_ranges);
+        assert_eq!(done.downloaded_bytes, total as u64);
+        assert_eq!(fs::read(&done.target_path).expect("read target"), body);
+        assert!(!done.part_path.exists());
+        assert!(!done.meta_path.exists());
+        server.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // P-14: pausing mid-transfer drains the in-flight write and flushes the front buffer, keeps
+    // every committed byte visible and on disk, and resuming finishes byte-identical with no
+    // .part/.meta left; cancel_remove drains before deleting so no blocking write outlives the
+    // worker and no .part/.meta is recreated.
+    #[tokio::test]
+    async fn double_buffered_single_stream_pause_resume_and_cancel_leave_clean_state() {
+        let dir = fresh_dir("dblbuf_single_pr");
+        let total = 4 * 1024 * 1024 + 12_345;
+        let body: Vec<u8> = (0..total).map(|i| ((i * 29 + 11) % 251) as u8).collect();
+        let handler_body = body.clone();
+        let handler: Handler = Arc::new(move |req: &ParsedReq| {
+            if req.method.eq_ignore_ascii_case("HEAD") {
+                return vec![Step::Write(head_ok(handler_body.len(), ""))];
+            }
+            if req.range().is_some() {
+                // RB-22 confirmation probe: a 200 without Accept-Ranges keeps single-stream.
+                return vec![Step::Write(head_ok(handler_body.len(), ""))];
+            }
+            let mut steps = vec![Step::Write(head_ok(handler_body.len(), ""))];
+            // 16 KiB per 5 ms: long enough to pause/cancel after the first 512 KiB hand-offs.
+            for chunk in handler_body.chunks(16 * 1024) {
+                steps.push(Step::Write(chunk.to_vec()));
+                steps.push(Step::Sleep(Duration::from_millis(5)));
+            }
+            steps
+        });
+        let (url, _log, server) = spawn_script_server(handler).await;
+        let engine = engine_for(&dir, |_| {});
+        let mut rx = engine.subscribe();
+        let id = add_url(&engine, &url);
+        wait_for_status(&mut rx, id, |s| matches!(s, DownloadStatus::Downloading)).await;
+        // Wait until at least one 512 KiB hand-off committed, then pause while the rest is
+        // still streaming.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let downloaded = rx
+                .borrow()
+                .items
+                .iter()
+                .find(|i| i.id == id)
+                .map_or(0, |i| i.downloaded_bytes);
+            if downloaded >= 512 * 1024 || Instant::now() >= deadline {
+                break;
+            }
+            let _ = tokio::time::timeout(Duration::from_millis(50), rx.changed()).await;
+        }
+        engine.pause(id);
+        let paused = wait_for_status(&mut rx, id, |s| matches!(s, DownloadStatus::Paused)).await;
+        assert!(
+            paused.downloaded_bytes > 0,
+            "paused single-stream must keep its committed bytes"
+        );
+        assert_eq!(
+            paused.downloaded_bytes,
+            fs::metadata(&paused.part_path).expect("part file").len(),
+            "reported progress must match the bytes written to .part"
+        );
+        assert!(paused.part_path.exists(), "paused partial must stay on disk");
+        assert!(
+            !paused.meta_path.exists(),
+            "single-stream has no resume metadata to leave behind"
+        );
+
+        engine.resume(id);
+        let done = wait_for_status(&mut rx, id, |s| matches!(s, DownloadStatus::Completed)).await;
+        assert_eq!(fs::read(&done.target_path).expect("read target"), body);
+        assert!(!done.part_path.exists());
+        assert!(!done.meta_path.exists());
+
+        // A second download cancelled mid-transfer must leave no .part or .meta behind, and no
+        // blocking write may recreate the .part after removal.
+        let id2 = engine
+            .add_download(AddDownloadRequest {
+                url,
+                ..Default::default()
+            })
+            .expect("add second");
+        wait_for_status(&mut rx, id2, |s| matches!(s, DownloadStatus::Downloading)).await;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let downloaded = rx
+                .borrow()
+                .items
+                .iter()
+                .find(|i| i.id == id2)
+                .map_or(0, |i| i.downloaded_bytes);
+            if downloaded >= 512 * 1024 || Instant::now() >= deadline {
+                break;
+            }
+            let _ = tokio::time::timeout(Duration::from_millis(50), rx.changed()).await;
+        }
         let paths2 = {
             let snap = engine.snapshot();
             snap.items
