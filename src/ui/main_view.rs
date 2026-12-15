@@ -447,6 +447,8 @@ pub struct MainView {
     density: crate::config::Density,
     seen_ids: HashSet<DownloadId>,
     hash_states: HashMap<DownloadId, HashVerifyState>,
+    /// Per-row element IDs, filename tooltip text and lazily created focus handles (P-15).
+    row_caches: HashMap<DownloadId, RowIdCache>,
     speed_history: VecDeque<u64>,
     /// Smoothed header/row speeds (the raw engine snapshot jumps at 20 Hz).
     speed_display: SpeedDisplay,
@@ -485,7 +487,8 @@ pub struct MainView {
     duplicate_prompt: Option<(DownloadItem, String)>,
     seen_completed: HashSet<DownloadId>,
     power_countdown: Option<(AfterCompletionAction, u8)>,
-    /// Stable focus handles for toolbar/footer/row controls (tab navigation).
+    /// Stable focus handles for toolbar/footer/global controls (tab navigation). Per-row
+    /// handles live in `row_caches`; the prune still filters row-style keys defensively.
     focus_handles: HashMap<SharedString, FocusHandle>,
     /// Invoker handle to refocus when the ZIP preview closes.
     zip_return_focus: Option<FocusHandle>,
@@ -589,6 +592,79 @@ fn row_controls(status: &DownloadStatus, had_cookies: bool, show_copy_hash: bool
         toggle: !is_completed,
         delete: !is_finalizing,
     }
+}
+
+/// Per-row element IDs, tooltip filename and lazily created focus handles (P-15). Built the
+/// first time a row is rendered so the 20 Hz repaint only looks the entry up by `DownloadId`
+/// and formats nothing; focus handles stay `None` until the matching control is actually shown.
+struct RowIdCache {
+    row_id: SharedString,
+    row_filename_id: SharedString,
+    row_status_id: SharedString,
+    open_id: SharedString,
+    sha_id: SharedString,
+    copy_id: SharedString,
+    reveal_id: SharedString,
+    next_id: SharedString,
+    now_id: SharedString,
+    reauth_id: SharedString,
+    url_id: SharedString,
+    toggle_id: SharedString,
+    delete_id: SharedString,
+    filename: SharedString,
+    open_handle: Option<FocusHandle>,
+    sha_handle: Option<FocusHandle>,
+    copy_handle: Option<FocusHandle>,
+    reveal_handle: Option<FocusHandle>,
+    next_handle: Option<FocusHandle>,
+    now_handle: Option<FocusHandle>,
+    reauth_handle: Option<FocusHandle>,
+    url_handle: Option<FocusHandle>,
+    toggle_handle: Option<FocusHandle>,
+    delete_handle: Option<FocusHandle>,
+}
+
+impl RowIdCache {
+    fn new(id: DownloadId, filename: &str) -> Self {
+        let n = id.0;
+        Self {
+            row_id: SharedString::from(format!("row-{n}")),
+            row_filename_id: SharedString::from(format!("row-filename-{n}")),
+            row_status_id: SharedString::from(format!("row-status-{n}")),
+            open_id: SharedString::from(format!("open-{n}")),
+            sha_id: SharedString::from(format!("sha-{n}")),
+            copy_id: SharedString::from(format!("cpy-{n}")),
+            reveal_id: SharedString::from(format!("rev-{n}")),
+            next_id: SharedString::from(format!("next-{n}")),
+            now_id: SharedString::from(format!("now-{n}")),
+            reauth_id: SharedString::from(format!("reauth-{n}")),
+            url_id: SharedString::from(format!("url-{n}")),
+            toggle_id: SharedString::from(format!("tog-{n}")),
+            delete_id: SharedString::from(format!("del-{n}")),
+            filename: SharedString::new(filename),
+            open_handle: None,
+            sha_handle: None,
+            copy_handle: None,
+            reveal_handle: None,
+            next_handle: None,
+            now_handle: None,
+            reauth_handle: None,
+            url_handle: None,
+            toggle_handle: None,
+            delete_handle: None,
+        }
+    }
+}
+
+/// Returns the cached focus handle for one row control, creating it the first time the control
+/// is actually rendered (P-15), mirroring the old lazy `control_handle` behavior.
+fn row_focus_handle(slot: &mut Option<FocusHandle>, cx: &mut Context<MainView>) -> FocusHandle {
+    if let Some(handle) = slot.as_ref() {
+        return handle.clone();
+    }
+    let handle = cx.focus_handle().tab_stop(true);
+    *slot = Some(handle.clone());
+    handle
 }
 
 #[derive(Clone)]
@@ -845,6 +921,7 @@ impl MainView {
             density: crate::config::Density::default(),
             seen_ids,
             hash_states: HashMap::new(),
+            row_caches: HashMap::new(),
             speed_history: VecDeque::from(vec![0; SPARKLINE_SAMPLES]),
             speed_display,
             dismissed_clipboard: RecentSet::new(DISMISSED_CLIPBOARD_CAP),
@@ -1137,6 +1214,7 @@ impl MainView {
         self.seen_ids.retain(|id| live.contains(id));
         self.seen_completed.retain(|id| live.contains(id));
         self.hash_states.retain(|id, _| live.contains(id));
+        self.row_caches.retain(|id, _| live.contains(id));
         self.focus_handles.retain(|key, _| {
             row_control_id(key).is_none_or(|id| live.contains(&id))
         });
@@ -1382,9 +1460,9 @@ impl MainView {
             self.close_zip_preview(cx);
         } else if let Some(menu) = self.context_menu.take() {
             if let Some(handle) = self
-                .focus_handles
-                .get(&gpui::SharedString::from(format!("tog-{}", menu.id.0)))
-                .cloned()
+                .row_caches
+                .get(&menu.id)
+                .and_then(|cache| cache.toggle_handle.clone())
             {
                 self.pending_focus_restore = Some(handle);
             }
@@ -1485,15 +1563,12 @@ impl MainView {
             self.zip_preview
                 .open(url.clone(), display_name, headers.clone());
         self.context_menu = None;
-        self.zip_return_focus = self
-            .focus_handles
-            .get(&gpui::SharedString::from(format!("open-{}", item.id.0)))
-            .cloned()
-            .or_else(|| {
-                self.focus_handles
-                    .get(&gpui::SharedString::from(format!("tog-{}", item.id.0)))
-                    .cloned()
-            });
+        self.zip_return_focus = self.row_caches.get(&item.id).and_then(|cache| {
+            cache
+                .open_handle
+                .clone()
+                .or_else(|| cache.toggle_handle.clone())
+        });
         // Land keyboard focus inside the picker so Tab reaches entries and
         // actions immediately instead of cycling the controls behind it.
         let close_handle = self.control_handle("zip-close-btn", cx);
@@ -1805,38 +1880,63 @@ impl MainView {
         );
 
         // WHY: Only create the per-row focus handles for buttons this row actually shows; the
-        // list repaints at 20 Hz and eagerly formatting all ten IDs dominated the frame.
+        // list repaints at 20 Hz and eagerly formatting all ten IDs dominated the frame. P-15:
+        // the IDs, tooltip filename and handles are cached per row, so the steady repaint only
+        // looks the entry up by DownloadId and formats nothing.
         let controls = row_controls(&item.status, item.had_cookies, show_copy_hash);
+        let cache = self
+            .row_caches
+            .entry(id)
+            .or_insert_with(|| RowIdCache::new(id, &item.filename));
+        if cache.filename.as_str() != item.filename.as_str() {
+            cache.filename = SharedString::new(item.filename.as_str());
+        }
         let open_handle = controls
             .open
-            .then(|| self.control_handle(format!("open-{}", id.0), cx));
+            .then(|| row_focus_handle(&mut cache.open_handle, cx));
         let sha_handle = controls
             .sha
-            .then(|| self.control_handle(format!("sha-{}", id.0), cx));
+            .then(|| row_focus_handle(&mut cache.sha_handle, cx));
         let copy_handle = controls
             .copy
-            .then(|| self.control_handle(format!("cpy-{}", id.0), cx));
+            .then(|| row_focus_handle(&mut cache.copy_handle, cx));
         let reveal_handle = controls
             .reveal
-            .then(|| self.control_handle(format!("rev-{}", id.0), cx));
+            .then(|| row_focus_handle(&mut cache.reveal_handle, cx));
         let next_handle = controls
             .next
-            .then(|| self.control_handle(format!("next-{}", id.0), cx));
+            .then(|| row_focus_handle(&mut cache.next_handle, cx));
         let now_handle = controls
             .start_now
-            .then(|| self.control_handle(format!("now-{}", id.0), cx));
+            .then(|| row_focus_handle(&mut cache.now_handle, cx));
         let reauth_handle = controls
             .reauth
-            .then(|| self.control_handle(format!("reauth-{}", id.0), cx));
+            .then(|| row_focus_handle(&mut cache.reauth_handle, cx));
         let url_handle = controls
             .update_url
-            .then(|| self.control_handle(format!("url-{}", id.0), cx));
+            .then(|| row_focus_handle(&mut cache.url_handle, cx));
         let toggle_handle = controls
             .toggle
-            .then(|| self.control_handle(format!("tog-{}", id.0), cx));
+            .then(|| row_focus_handle(&mut cache.toggle_handle, cx));
         let delete_handle = controls
             .delete
-            .then(|| self.control_handle(format!("del-{}", id.0), cx));
+            .then(|| row_focus_handle(&mut cache.delete_handle, cx));
+        // Clone the cached IDs out before the rest of the render uses `self` again; SharedString
+        // clones are refcount bumps and allocate nothing.
+        let row_id = cache.row_id.clone();
+        let row_filename_id = cache.row_filename_id.clone();
+        let row_status_id = cache.row_status_id.clone();
+        let open_id = cache.open_id.clone();
+        let sha_id = cache.sha_id.clone();
+        let copy_id = cache.copy_id.clone();
+        let reveal_id = cache.reveal_id.clone();
+        let next_id = cache.next_id.clone();
+        let now_id = cache.now_id.clone();
+        let reauth_id = cache.reauth_id.clone();
+        let url_id = cache.url_id.clone();
+        let toggle_id = cache.toggle_id.clone();
+        let delete_id = cache.delete_id.clone();
+        let filename = cache.filename.clone();
         let progress = item.progress_fraction().unwrap_or(0.0);
         let pct_width = (progress * 100.0).clamp(0.0, 100.0);
 
@@ -1966,7 +2066,7 @@ impl MainView {
         // separated by a line and lit on hover. `uniform_list` needs every row to be equally
         // tall, so a completed row keeps its (invisible) 4 px progress slot.
         div()
-            .id(SharedString::from(format!("row-{}", id.0)))
+            .id(row_id)
             .flex()
             .flex_col()
             .gap(px(if compact { 2.0 } else { 3.0 }))
@@ -2041,8 +2141,8 @@ impl MainView {
                             .font_weight(gpui::FontWeight::MEDIUM)
                             .text_color(theme.text_primary)
                             .line_clamp(1).text_ellipsis()
-                            .id(SharedString::from(format!("row-filename-{}", id.0))).tooltip(text_tooltip(theme, item.filename.clone()))
-                            .child(item.filename.clone()),
+                            .id(row_filename_id).tooltip(text_tooltip(theme, filename.clone()))
+                            .child(filename),
                     )
                     .child(
                         div()
@@ -2066,7 +2166,7 @@ impl MainView {
                                 el.child(focus_button(
                                     row_button(
                                         theme,
-                                        SharedString::from(format!("open-{}", id.0)),
+                                        open_id.clone(),
                                         "Open",
                                     )
                                     .text_color(theme.accent_text)
@@ -2084,7 +2184,7 @@ impl MainView {
                                 .child(focus_button(
                                     row_button(
                                         theme,
-                                        SharedString::from(format!("sha-{}", id.0)),
+                                        sha_id.clone(),
                                         SharedString::from(sha_label),
                                     )
                                     .text_color(sha_color)
@@ -2109,7 +2209,7 @@ impl MainView {
                                     el.child(focus_button(
                                         row_button(
                                             theme,
-                                            SharedString::from(format!("cpy-{}", id.0)),
+                                            copy_id.clone(),
                                             "Copy hash",
                                         )
                                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -2125,7 +2225,7 @@ impl MainView {
                                 .child(focus_button(
                                     row_button(
                                         theme,
-                                        SharedString::from(format!("rev-{}", id.0)),
+                                        reveal_id.clone(),
                                         "Reveal",
                                     )
                                     .on_click(move |_, _, _| {
@@ -2160,7 +2260,7 @@ impl MainView {
                                     el.child(focus_button(
                                         row_button(
                                             theme,
-                                            SharedString::from(format!("next-{}", id.0)),
+                                            next_id.clone(),
                                             "Next",
                                         )
                                         .on_click(move |_, _, _| {
@@ -2177,7 +2277,7 @@ impl MainView {
                                     .child(focus_button(
                                         row_button(
                                             theme,
-                                            SharedString::from(format!("now-{}", id.0)),
+                                            now_id.clone(),
                                             "Start now",
                                         )
                                         .text_color(theme.accent_text)
@@ -2202,7 +2302,7 @@ impl MainView {
                                     el.child(focus_button(
                                         row_button(
                                             theme,
-                                            SharedString::from(format!("reauth-{}", id.0)),
+                                            reauth_id.clone(),
                                             "Re-auth",
                                         )
                                         .text_color(theme.warning)
@@ -2229,7 +2329,7 @@ impl MainView {
                                     el.child(focus_button(
                                         row_button(
                                             theme,
-                                            SharedString::from(format!("url-{}", id.0)),
+                                            url_id.clone(),
                                             "Update URL",
                                         )
                                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -2251,7 +2351,7 @@ impl MainView {
                                         };
                                         row_button(
                                             theme,
-                                            SharedString::from(format!("tog-{}", id.0)),
+                                            toggle_id.clone(),
                                             label,
                                         )
                                         .on_click(move |_, _, _| match toggle {
@@ -2278,7 +2378,7 @@ impl MainView {
                                 el.child(focus_button(
                                     row_button(
                                         theme,
-                                        SharedString::from(format!("tog-{}", id.0)),
+                                        toggle_id.clone(),
                                         "Cancel",
                                     )
                                     .tooltip(text_tooltip(
@@ -2303,15 +2403,14 @@ impl MainView {
                                 };
                                 el.child(focus_button(
                                     {
-                                        let delete_id = SharedString::from(format!("del-{}", id.0));
                                         if delete_armed {
-                                            row_button(theme, delete_id, "Confirm delete")
+                                            row_button(theme, delete_id.clone(), "Confirm delete")
                                                 .text_color(theme.danger)
                                                 .border_color(theme.danger)
                                         } else {
                                             row_icon_button(
                                                 theme,
-                                                delete_id,
+                                                delete_id.clone(),
                                                 "icons/close.svg",
                                                 theme.text_muted,
                                             )
@@ -2359,7 +2458,7 @@ impl MainView {
                         theme.text_muted
                     })
                     .line_clamp(1).text_ellipsis()
-                    .id(SharedString::from(format!("row-status-{}", id.0))).tooltip(text_tooltip(theme, status_text.clone()))
+                    .id(row_status_id).tooltip(text_tooltip(theme, status_text.clone()))
                     .child(status_text),
             ))
     }
@@ -2380,9 +2479,9 @@ impl Render for MainView {
             if self.pending_focus_restore.is_none()
                 && let Some(id) = self.last_context_menu_id
                 && let Some(handle) = self
-                    .focus_handles
-                    .get(&SharedString::from(format!("tog-{}", id.0)))
-                    .cloned()
+                    .row_caches
+                    .get(&id)
+                    .and_then(|cache| cache.toggle_handle.clone())
             {
                 self.pending_focus_restore = Some(handle);
             }
@@ -4177,6 +4276,50 @@ mod tests {
         assert_eq!(row_control_id("flt-All"), None);
         assert_eq!(row_control_id("zip-close"), None);
         assert_eq!(row_control_id("url-not-a-number"), None);
+    }
+
+    #[test]
+    fn row_id_cache_builds_exact_ids_and_keeps_handles_lazy() {
+        let cache = RowIdCache::new(DownloadId(42), "movie.mkv");
+        assert_eq!(cache.row_id.as_str(), "row-42");
+        assert_eq!(cache.row_filename_id.as_str(), "row-filename-42");
+        assert_eq!(cache.row_status_id.as_str(), "row-status-42");
+        assert_eq!(cache.open_id.as_str(), "open-42");
+        assert_eq!(cache.sha_id.as_str(), "sha-42");
+        assert_eq!(cache.copy_id.as_str(), "cpy-42");
+        assert_eq!(cache.reveal_id.as_str(), "rev-42");
+        assert_eq!(cache.next_id.as_str(), "next-42");
+        assert_eq!(cache.now_id.as_str(), "now-42");
+        assert_eq!(cache.reauth_id.as_str(), "reauth-42");
+        assert_eq!(cache.url_id.as_str(), "url-42");
+        assert_eq!(cache.toggle_id.as_str(), "tog-42");
+        assert_eq!(cache.delete_id.as_str(), "del-42");
+        assert_eq!(cache.filename.as_str(), "movie.mkv");
+        // Handles are created lazily by the render path, never in the cache constructor.
+        assert!(cache.open_handle.is_none());
+        assert!(cache.sha_handle.is_none());
+        assert!(cache.copy_handle.is_none());
+        assert!(cache.reveal_handle.is_none());
+        assert!(cache.next_handle.is_none());
+        assert!(cache.now_handle.is_none());
+        assert!(cache.reauth_handle.is_none());
+        assert!(cache.url_handle.is_none());
+        assert!(cache.toggle_handle.is_none());
+        assert!(cache.delete_handle.is_none());
+        for control in [
+            &cache.open_id,
+            &cache.sha_id,
+            &cache.copy_id,
+            &cache.reveal_id,
+            &cache.next_id,
+            &cache.now_id,
+            &cache.reauth_id,
+            &cache.url_id,
+            &cache.toggle_id,
+            &cache.delete_id,
+        ] {
+            assert_eq!(row_control_id(control.as_str()), Some(DownloadId(42)));
+        }
     }
 
     fn controls_for(status: DownloadStatus) -> RowControls {
