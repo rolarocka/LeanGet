@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -10,7 +10,9 @@ use gpui::{
 use crate::ui::main_view::{FocusNext, FocusPrev};
 
 use crate::config::{Config, MiniBackdrop, MiniWindowPos};
-use crate::core::model::{AddDownloadRequest, DownloadItem, DownloadStatus, EngineSnapshot};
+use crate::core::model::{
+    AddDownloadRequest, DownloadId, DownloadItem, DownloadStatus, EngineSnapshot,
+};
 use crate::io::win32_window::{
     PhysicalPoint, PhysicalRect, apply_mini_backdrop, clamp_rect_to_monitor_at_point,
     clamp_to_nearest_monitor, configure_mini_window, get_cursor_pos, get_window_rect,
@@ -98,6 +100,11 @@ pub struct MiniView {
     last_requested_size: Option<(f32, f32)>,
     /// Stable tab-stop handles for the compact/pill buttons (LG-010 keyboard operation).
     focus_handles: HashMap<SharedString, FocusHandle>,
+    /// Per-row detail list caches (P-19): prebuilt element IDs, filename, percent and status
+    /// strings, refreshed only when their inputs change and pruned when rows disappear.
+    mini_row_caches: HashMap<DownloadId, MiniRowCache>,
+    /// `EngineSnapshot::ids_revision` of the last `mini_row_caches` membership prune.
+    pruned_ids_revision: u64,
 }
 
 /// Tab / Shift+Tab bindings for the Mini-View's own key context (LG-006). The main
@@ -148,6 +155,12 @@ impl MiniView {
                         || (now.duration_since(this.last_detail_notify) >= DETAIL_NOTIFY_MIN_INTERVAL
                             && this.snapshot.active_count > 0);
                     this.snapshot = next_snap;
+                    if this.snapshot.ids_revision != this.pruned_ids_revision {
+                        let live: HashSet<DownloadId> =
+                            this.snapshot.items.iter().map(|item| item.id).collect();
+                        this.mini_row_caches.retain(|id, _| live.contains(id));
+                        this.pruned_ids_revision = this.snapshot.ids_revision;
+                    }
                     if this.snapshot.active_count > 0 {
                         this.last_active_at = now;
                     }
@@ -211,6 +224,17 @@ impl MiniView {
         window.focus(&root_handle);
         let mut focus_handles: HashMap<SharedString, FocusHandle> = HashMap::new();
         focus_handles.insert(SharedString::from("mini-root"), root_handle);
+        let mini_row_caches: HashMap<DownloadId, MiniRowCache> = snapshot
+            .items
+            .iter()
+            .map(|item| {
+                (
+                    item.id,
+                    MiniRowCache::new(item, speed_display.row(item.id)),
+                )
+            })
+            .collect();
+        let pruned_ids_revision = snapshot.ids_revision;
         Self {
             shared,
             snapshot,
@@ -227,6 +251,8 @@ impl MiniView {
             resize_origin: None,
             last_requested_size: None,
             focus_handles,
+            mini_row_caches,
+            pruned_ids_revision,
         }
     }
 
@@ -587,38 +613,26 @@ impl Render for MiniView {
             "◐".to_string()
         };
 
+        // P-19: borrow the shared row allocation (one Arc bump per frame), count matching active
+        // rows in one pass, and render rows straight from the snapshot iterator instead of
+        // cloning up to 64 `Arc<DownloadItem>` through an intermediate Vec. Visible order, the
+        // 64-row cap, the first-5 fallback when nothing is active and the overflow count stay
+        // identical.
+        let detail_snapshot_items = Arc::clone(&self.snapshot.items);
         let mut detail_overflow = 0usize;
-        // Rows stay `Arc`-shared here too (LG-005): rendering borrows the
-        // shared allocation instead of deep-cloning up to 64 rows per frame.
-        let detail_items: Vec<Arc<DownloadItem>> = if detail_mode {
-            let refs: Vec<Arc<DownloadItem>> = self
-                .snapshot
-                .items
+        let mut detail_fallback = false;
+        if detail_mode {
+            let active_rows = detail_snapshot_items
                 .iter()
-                .filter(|i| {
-                    matches!(
-                        i.status,
-                        DownloadStatus::Downloading
-                            | DownloadStatus::Probing
-                            | DownloadStatus::Finalizing
-                            | DownloadStatus::Queued
-                            | DownloadStatus::Paused
-                    )
-                })
-                .cloned()
-                .collect();
-            detail_overflow = refs.len().saturating_sub(64);
-            let mut list: Vec<Arc<DownloadItem>> = refs.into_iter().take(64).collect();
-            if list.is_empty() {
-                list = self.snapshot.items.iter().take(5).cloned().collect();
-            }
-            list
-        } else {
-            Vec::new()
-        };
+                .filter(|i| is_mini_detail_active(i))
+                .count();
+            detail_overflow = active_rows.saturating_sub(64);
+            detail_fallback = active_rows == 0;
+        }
 
         let root_handle = self.mini_handle("mini-root", cx);
         let root_focused = root_handle.is_focused(window);
+        let detail_show_segments = cfg.show_segment_progress;
         div()
             .id("mini-root")
             .relative()
@@ -959,6 +973,8 @@ impl Render for MiniView {
                     ),
             )
             .when(detail_mode, |el| {
+                let row_caches = &mut self.mini_row_caches;
+                let speed_display = &self.speed_display;
                 el.child(
                     div()
                         .id("mini-detail-list")
@@ -969,7 +985,7 @@ impl Render for MiniView {
                         .overflow_y_scroll()
                         .gap_1()
                         .py_1()
-                        .when(detail_items.is_empty(), |list| {
+                        .when(detail_fallback && detail_snapshot_items.is_empty(), |list| {
                             list.child(
                                 div()
                                     .text_size(px(13.0))
@@ -977,16 +993,28 @@ impl Render for MiniView {
                                     .child("No active downloads"),
                             )
                         })
-                        .children(detail_items.into_iter().map(|item| {
-                            let shown_speed = self.speed_display.row(item.id);
-                            render_mini_detail_row(
-                                theme,
-                                surface_alpha,
-                                &item,
-                                shown_speed,
-                                cfg.show_segment_progress,
-                            )
-                        }))
+                        .children(
+                            detail_snapshot_items
+                                .iter()
+                                .filter(|item| {
+                                    detail_fallback || is_mini_detail_active(item)
+                                })
+                                .take(if detail_fallback { 5 } else { 64 })
+                                .map(|item| {
+                                    let shown_speed = speed_display.row(item.id);
+                                    let cache = row_caches
+                                        .entry(item.id)
+                                        .or_insert_with(|| MiniRowCache::new(item, shown_speed));
+                                    render_mini_detail_row(
+                                        theme,
+                                        surface_alpha,
+                                        item,
+                                        cache,
+                                        shown_speed,
+                                        detail_show_segments,
+                                    )
+                                }),
+                        )
                         .when(detail_overflow > 0, |d| {
                             d.child(
                                 div()
@@ -1119,15 +1147,118 @@ impl Render for MiniView {
     }
 }
 
-fn render_mini_detail_row(
-    theme: ThemeTokens,
-    surface_alpha: f32,
-    item: &DownloadItem,
-    shown_speed_bps: u64,
-    show_segments: bool,
-) -> impl IntoElement + use<> {
-    let frac = item.progress_fraction().unwrap_or(0.0).clamp(0.0, 1.0);
-    let size_text = match item.total_bytes {
+/// Whether the detail list shows this row as an "active" entry (the 64-row filtered list);
+/// everything else only appears through the first-5 fallback when no such row exists.
+fn is_mini_detail_active(item: &DownloadItem) -> bool {
+    matches!(
+        item.status,
+        DownloadStatus::Downloading
+            | DownloadStatus::Probing
+            | DownloadStatus::Finalizing
+            | DownloadStatus::Queued
+            | DownloadStatus::Paused
+    )
+}
+
+/// Inputs that determine a detail row's status text. Keeping the failed error as an owned
+/// `String` here is what lets a cache hit compare it with `&str`/`String` without allocating;
+/// it is cloned only when the key is (re)built on a miss.
+enum MiniRowStatusKey {
+    Downloading {
+        downloaded: u64,
+        total: Option<u64>,
+        shown_speed_bps: u64,
+        eta_secs: Option<u64>,
+    },
+    Probing,
+    Queued,
+    Paused {
+        downloaded: u64,
+        total: Option<u64>,
+    },
+    Finalizing {
+        downloaded: u64,
+        total: Option<u64>,
+    },
+    Completed {
+        downloaded: u64,
+        total: Option<u64>,
+    },
+    Failed {
+        error: String,
+    },
+}
+
+impl MiniRowStatusKey {
+    fn capture(item: &DownloadItem, shown_speed_bps: u64) -> Self {
+        match &item.status {
+            DownloadStatus::Downloading => Self::Downloading {
+                downloaded: item.downloaded_bytes,
+                total: item.total_bytes,
+                shown_speed_bps,
+                eta_secs: item.eta_secs,
+            },
+            DownloadStatus::Probing => Self::Probing,
+            DownloadStatus::Queued => Self::Queued,
+            DownloadStatus::Paused => Self::Paused {
+                downloaded: item.downloaded_bytes,
+                total: item.total_bytes,
+            },
+            DownloadStatus::Finalizing => Self::Finalizing {
+                downloaded: item.downloaded_bytes,
+                total: item.total_bytes,
+            },
+            DownloadStatus::Completed => Self::Completed {
+                downloaded: item.downloaded_bytes,
+                total: item.total_bytes,
+            },
+            DownloadStatus::Failed { error } => Self::Failed {
+                error: error.clone(),
+            },
+        }
+    }
+
+    /// Compares the cached inputs against the current row without allocating.
+    fn matches_item(&self, item: &DownloadItem, shown_speed_bps: u64) -> bool {
+        match (self, &item.status) {
+            (
+                Self::Downloading {
+                    downloaded,
+                    total,
+                    shown_speed_bps: speed,
+                    eta_secs,
+                },
+                DownloadStatus::Downloading,
+            ) => {
+                *downloaded == item.downloaded_bytes
+                    && *total == item.total_bytes
+                    && *speed == shown_speed_bps
+                    && *eta_secs == item.eta_secs
+            }
+            (Self::Probing, DownloadStatus::Probing) => true,
+            (Self::Queued, DownloadStatus::Queued) => true,
+            (Self::Paused { downloaded, total }, DownloadStatus::Paused) => {
+                *downloaded == item.downloaded_bytes && *total == item.total_bytes
+            }
+            (
+                Self::Finalizing { downloaded, total },
+                DownloadStatus::Finalizing,
+            ) => *downloaded == item.downloaded_bytes && *total == item.total_bytes,
+            (
+                Self::Completed { downloaded, total },
+                DownloadStatus::Completed,
+            ) => *downloaded == item.downloaded_bytes && *total == item.total_bytes,
+            (Self::Failed { error }, DownloadStatus::Failed { error: current }) => {
+                error == current
+            }
+            _ => false,
+        }
+    }
+}
+
+/// Exact status string for one detail row (kept free of GPUI types so it is unit-testable).
+fn mini_status_text(item: &DownloadItem, shown_speed_bps: u64) -> String {
+    let size_text = || match item.total_bytes {
         Some(total) => format!(
             "{} / {}",
             format_bytes(item.downloaded_bytes),
@@ -1135,19 +1266,87 @@ fn render_mini_detail_row(
         ),
         None => format_bytes(item.downloaded_bytes),
     };
-    let status_text = match &item.status {
+    match &item.status {
         DownloadStatus::Downloading => format!(
-            "{size_text} · {} · {}",
+            "{} · {} · {}",
+            size_text(),
             format_speed(shown_speed_bps),
             format_eta(item.eta_secs)
         ),
         DownloadStatus::Probing => "Probing…".to_string(),
         DownloadStatus::Queued => "Queued".to_string(),
-        DownloadStatus::Paused => format!("Paused · {size_text}"),
-        DownloadStatus::Finalizing => format!("Finalizing… · {size_text}"),
-        DownloadStatus::Completed => format!("Done · {size_text}"),
+        DownloadStatus::Paused => format!("Paused · {}", size_text()),
+        DownloadStatus::Finalizing => format!("Finalizing… · {}", size_text()),
+        DownloadStatus::Completed => format!("Done · {}", size_text()),
         DownloadStatus::Failed { error } => format!("Failed: {error}"),
-    };
+    }
+}
+
+/// Per-row cache for the Mini-View detail list (P-19): prebuilt element IDs, filename and the
+/// last percent/status strings, so the 20 Hz repaint skips ID formatting and leaves unchanged
+/// rows without fresh string allocations.
+struct MiniRowCache {
+    filename_id: SharedString,
+    status_id: SharedString,
+    filename: SharedString,
+    percent_key: Option<u32>,
+    percent_text: SharedString,
+    status_key: Option<MiniRowStatusKey>,
+    status_text: SharedString,
+}
+
+impl MiniRowCache {
+    fn new(item: &DownloadItem, shown_speed_bps: u64) -> Self {
+        let n = item.id.0;
+        let mut cache = Self {
+            filename_id: SharedString::from(format!("mini-filename-{n}")),
+            status_id: SharedString::from(format!("mini-status-{n}")),
+            filename: SharedString::new(item.filename.as_str()),
+            percent_key: None,
+            percent_text: SharedString::from(""),
+            status_key: None,
+            status_text: SharedString::from(""),
+        };
+        cache.update(item, shown_speed_bps);
+        cache
+    }
+
+    fn update(&mut self, item: &DownloadItem, shown_speed_bps: u64) {
+        if self.filename.as_str() != item.filename.as_str() {
+            self.filename = SharedString::new(item.filename.as_str());
+        }
+        let frac = item.progress_fraction().unwrap_or(0.0).clamp(0.0, 1.0);
+        let frac_bits = frac.to_bits();
+        if self.percent_key != Some(frac_bits) {
+            self.percent_key = Some(frac_bits);
+            self.percent_text = SharedString::from(format!("{:.0}%", frac * 100.0));
+        }
+        let status_matches = self
+            .status_key
+            .as_ref()
+            .is_some_and(|key| key.matches_item(item, shown_speed_bps));
+        if !status_matches {
+            self.status_text = SharedString::from(mini_status_text(item, shown_speed_bps));
+            self.status_key = Some(MiniRowStatusKey::capture(item, shown_speed_bps));
+        }
+    }
+}
+
+fn render_mini_detail_row(
+    theme: ThemeTokens,
+    surface_alpha: f32,
+    item: &DownloadItem,
+    cache: &mut MiniRowCache,
+    shown_speed_bps: u64,
+    show_segments: bool,
+) -> impl IntoElement + use<> {
+    cache.update(item, shown_speed_bps);
+    let frac = item.progress_fraction().unwrap_or(0.0).clamp(0.0, 1.0);
+    let filename_id = cache.filename_id.clone();
+    let status_id = cache.status_id.clone();
+    let filename = cache.filename.clone();
+    let percent_text = cache.percent_text.clone();
+    let status_text = cache.status_text.clone();
 
     let bar = if show_segments && !item.segment_progress.is_empty() {
         div()
@@ -1204,14 +1403,14 @@ fn render_mini_detail_row(
                         .text_size(px(13.0))
                         .text_color(theme.text_primary)
                         .line_clamp(1).text_ellipsis()
-                        .id(SharedString::from(format!("mini-filename-{}", item.id.0))).tooltip(text_tooltip(theme, item.filename.clone()))
-                        .child(item.filename.clone()),
+                        .id(filename_id).tooltip(text_tooltip(theme, filename.clone()))
+                        .child(filename),
                 )
                 .child(
                     tnum(div()
                         .text_size(px(13.0))
                         .text_color(theme.text_muted)
-                        .child(format!("{:.0}%", frac * 100.0))),
+                        .child(percent_text)),
                 ),
         )
         .child(
@@ -1219,7 +1418,7 @@ fn render_mini_detail_row(
                 .text_size(px(13.0))
                 .text_color(theme.text_muted)
                 .line_clamp(1).text_ellipsis()
-                .id(SharedString::from(format!("mini-status-{}", item.id.0))).tooltip(text_tooltip(theme, status_text.clone()))
+                .id(status_id).tooltip(text_tooltip(theme, status_text.clone()))
                 .child(status_text)),
         )
         .child(bar)
@@ -1554,6 +1753,94 @@ mod tests {
         assert_eq!(rect.top, 977);
         assert_eq!(rect.width(), 375 + 18);
         assert_eq!(rect.height(), 95 + 10);
+    }
+
+    #[test]
+    fn mini_row_cache_builds_exact_ids_and_refreshes_changed_text() {
+        let mut downloading = item(DownloadStatus::Downloading);
+        downloading.total_bytes = Some(1024);
+        downloading.downloaded_bytes = 0;
+        downloading.eta_secs = None;
+        let mut cache = MiniRowCache::new(&downloading, 0);
+        assert_eq!(cache.filename_id.as_str(), "mini-filename-1");
+        assert_eq!(cache.status_id.as_str(), "mini-status-1");
+        assert_eq!(cache.filename.as_str(), "a.bin");
+        assert_eq!(cache.percent_text.as_str(), "0%");
+        assert_eq!(
+            cache.status_text.as_str(),
+            format!(
+                "{} / {} · {} · {}",
+                format_bytes(0),
+                format_bytes(1024),
+                format_speed(0),
+                format_eta(None)
+            )
+        );
+
+        // Changed download values refresh the status and percent text.
+        downloading.downloaded_bytes = 512;
+        downloading.eta_secs = Some(65);
+        let before_status = cache.status_text.clone();
+        cache.update(&downloading, 1_048_576);
+        assert_eq!(cache.percent_text.as_str(), "50%");
+        assert_eq!(
+            cache.status_text.as_str(),
+            format!(
+                "{} / {} · {} · {}",
+                format_bytes(512),
+                format_bytes(1024),
+                format_speed(1_048_576),
+                format_eta(Some(65))
+            )
+        );
+        assert_ne!(cache.status_text.as_str(), before_status.as_str());
+
+        // Changing only the filename refreshes the filename and leaves the cached status as-is.
+        let status_before_rename = cache.status_text.clone();
+        downloading.filename = "renamed.bin".to_string();
+        cache.update(&downloading, 1_048_576);
+        assert_eq!(cache.filename.as_str(), "renamed.bin");
+        assert_eq!(
+            cache.status_text.as_str(),
+            status_before_rename.as_str()
+        );
+
+        // Changing speed or ETA alone still refreshes the downloading status text.
+        let status_before_speed = cache.status_text.clone();
+        cache.update(&downloading, 2 * 1_048_576);
+        assert_ne!(cache.status_text.as_str(), status_before_speed.as_str());
+        let status_before_eta = cache.status_text.clone();
+        downloading.eta_secs = Some(90);
+        cache.update(&downloading, 2 * 1_048_576);
+        assert_ne!(cache.status_text.as_str(), status_before_eta.as_str());
+        assert!(cache.status_text.as_str().ends_with(&format_eta(Some(90))));
+
+        // Representative statuses match the exact old strings.
+        let paused = {
+            let mut i = item(DownloadStatus::Paused);
+            i.total_bytes = None;
+            i.downloaded_bytes = 2048;
+            i
+        };
+        let cached = MiniRowCache::new(&paused, 0);
+        assert_eq!(cached.status_text.as_str(), "Paused · 2 KB");
+        assert_eq!(cached.percent_text.as_str(), "0%");
+
+        let queued = MiniRowCache::new(&item(DownloadStatus::Queued), 0);
+        assert_eq!(queued.status_text.as_str(), "Queued");
+        let probing = MiniRowCache::new(&item(DownloadStatus::Probing), 0);
+        assert_eq!(probing.status_text.as_str(), "Probing…");
+        let finalizing = MiniRowCache::new(&item(DownloadStatus::Finalizing), 0);
+        assert_eq!(finalizing.status_text.as_str(), "Finalizing… · 0 B / 1 KB");
+        let completed = MiniRowCache::new(&item(DownloadStatus::Completed), 0);
+        assert_eq!(completed.status_text.as_str(), "Done · 0 B / 1 KB");
+        let failed = MiniRowCache::new(
+            &item(DownloadStatus::Failed {
+                error: "boom".to_string(),
+            }),
+            0,
+        );
+        assert_eq!(failed.status_text.as_str(), "Failed: boom");
     }
 
     #[test]
