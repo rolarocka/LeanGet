@@ -23,8 +23,8 @@ use crate::ui::theme::{ThemeCache, ThemeTokens, metrics};
 use crate::ui::icon;
 use crate::ui::{
     AppMode, SharedAppContext, SpeedDisplay, extract_urls_from_external_paths, finalizing_label,
-    format_bytes, format_eta, format_speed, hwnd_from_window, is_activation_key, text_tooltip,
-    tnum, unix_now_secs,
+    format_eta, format_speed, hwnd_from_window, is_activation_key, push_format_bytes,
+    push_format_eta, push_format_speed, text_tooltip, tnum, unix_now_secs,
 };
 
 pub const MINI_WIDTH_PX: f32 = 300.0;
@@ -1256,30 +1256,49 @@ impl MiniRowStatusKey {
     }
 }
 
-/// Exact status string for one detail row (kept free of GPUI types so it is unit-testable).
-fn mini_status_text(item: &DownloadItem, shown_speed_bps: u64) -> String {
-    let size_text = || match item.total_bytes {
-        Some(total) => format!(
-            "{} / {}",
-            format_bytes(item.downloaded_bytes),
-            format_bytes(total)
-        ),
-        None => format_bytes(item.downloaded_bytes),
-    };
-    match &item.status {
-        DownloadStatus::Downloading => format!(
-            "{} · {} · {}",
-            size_text(),
-            format_speed(shown_speed_bps),
-            format_eta(item.eta_secs)
-        ),
-        DownloadStatus::Probing => "Probing…".to_string(),
-        DownloadStatus::Queued => "Queued".to_string(),
-        DownloadStatus::Paused => format!("Paused · {}", size_text()),
-        DownloadStatus::Finalizing => format!("Finalizing… · {}", size_text()),
-        DownloadStatus::Completed => format!("Done · {}", size_text()),
-        DownloadStatus::Failed { error } => format!("Failed: {error}"),
+fn push_mini_size_text(out: &mut String, item: &DownloadItem) {
+    match item.total_bytes {
+        Some(total) => {
+            push_format_bytes(out, item.downloaded_bytes);
+            out.push_str(" / ");
+            push_format_bytes(out, total);
+        }
+        None => push_format_bytes(out, item.downloaded_bytes),
     }
+}
+
+/// Exact status string for one detail row (kept free of GPUI types so it is unit-testable).
+/// Uses the single-buffer formatters (P-21) to avoid intermediate string allocations.
+fn mini_status_text(item: &DownloadItem, shown_speed_bps: u64) -> String {
+    let mut out = String::new();
+    match &item.status {
+        DownloadStatus::Downloading => {
+            push_mini_size_text(&mut out, item);
+            out.push_str(" · ");
+            push_format_speed(&mut out, shown_speed_bps);
+            out.push_str(" · ");
+            push_format_eta(&mut out, item.eta_secs);
+        }
+        DownloadStatus::Probing => out.push_str("Probing…"),
+        DownloadStatus::Queued => out.push_str("Queued"),
+        DownloadStatus::Paused => {
+            out.push_str("Paused · ");
+            push_mini_size_text(&mut out, item);
+        }
+        DownloadStatus::Finalizing => {
+            out.push_str("Finalizing… · ");
+            push_mini_size_text(&mut out, item);
+        }
+        DownloadStatus::Completed => {
+            out.push_str("Done · ");
+            push_mini_size_text(&mut out, item);
+        }
+        DownloadStatus::Failed { error } => {
+            out.push_str("Failed: ");
+            out.push_str(error);
+        }
+    }
+    out
 }
 
 /// Per-row cache for the Mini-View detail list (P-19): prebuilt element IDs, filename and the
@@ -1642,6 +1661,7 @@ fn focus_target_for_mode(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::format_bytes;
 
     fn item(status: DownloadStatus) -> DownloadItem {
         DownloadItem {

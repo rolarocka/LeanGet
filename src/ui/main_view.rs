@@ -14,7 +14,7 @@ use crate::core::filename::sanitize_windows_filename;
 use crate::core::hash::{compute_sha256_hex, extract_sha256_from_text};
 use crate::core::http::canonical_url;
 use crate::core::model::{
-    AddDownloadRequest, DownloadId, DownloadItem, DownloadStatus, EngineSnapshot,
+    AddDownloadRequest, DownloadId, DownloadItem, DownloadStatus, EngineSnapshot, PostPhase,
 };
 use crate::ui::shell;
 use crate::ui::zip_preview::ZipPreviewController;
@@ -29,8 +29,8 @@ use crate::ui::theme::{ThemeCache, ThemeTokens, metrics};
 use crate::ui::{
     AppMode, FOCUS_MODE_BPS, SharedAppContext, SpeedDisplay, detect_direct_download_url,
     extract_http_urls, extract_urls_from_external_paths, finalizing_label, format_bytes,
-    format_eta, format_speed, hwnd_from_window, icon, is_activation_key, text_tooltip, tnum,
-    unix_now_secs,
+    format_speed, hwnd_from_window, icon, is_activation_key, push_format_bytes, push_format_eta,
+    push_format_speed, text_tooltip, tnum, unix_now_secs,
 };
 
 actions!(leanget_main, [MainPaste, FocusSearch, CloseOverlay, FocusNext, FocusPrev]);
@@ -72,7 +72,7 @@ enum HashVerifyState {
     Computing,
     Verified,
     Mismatch,
-    Computed(String),
+    Computed(SharedString),
     Error,
 }
 
@@ -83,7 +83,7 @@ fn decide_hash_state(computed: Option<&str>, expected: Option<&str>) -> HashVeri
         (None, _) => HashVerifyState::Error,
         (Some(hex), Some(want)) if hex.eq_ignore_ascii_case(want) => HashVerifyState::Verified,
         (Some(_), Some(_)) => HashVerifyState::Mismatch,
-        (Some(hex), None) => HashVerifyState::Computed(hex.to_string()),
+        (Some(hex), None) => HashVerifyState::Computed(SharedString::new(hex)),
     }
 }
 
@@ -296,6 +296,8 @@ struct RowView<'a> {
     show_segments: bool,
     hash_state: Option<&'a HashVerifyState>,
     delete_armed: bool,
+    /// `unix_now_secs()` sampled once per render frame for finalizing elapsed labels (P-21).
+    now_unix: u64,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -532,24 +534,25 @@ fn looks_like_zip_url(url: &str) -> bool {
 /// errors that a fresh login could plausibly fix, not for transient server-side failures such as
 /// `429 Too Many Requests` or `5xx`, where re-authenticating changes nothing.
 fn offers_reauth(error: &str, had_cookies: bool) -> bool {
-    let lower = error.to_ascii_lowercase();
     if error.contains("401")
         || error.contains("403")
         || error.contains("410")
-        || lower.contains("cookie")
-        || lower.contains("web page")
+        || crate::ui::contains_ascii_case_insensitive(error, "cookie")
+        || crate::ui::contains_ascii_case_insensitive(error, "web page")
     {
         return true;
     }
     if !had_cookies {
         return false;
     }
-    let transient_status = ["408", "429", "500", "502", "503", "504"]
-        .iter()
-        .any(|code| error.contains(&format!("HTTP {code}")))
-        || lower.contains("too many requests")
-        || lower.contains("timeout")
-        || lower.contains("timed out");
+    let transient_status = [
+        "HTTP 408", "HTTP 429", "HTTP 500", "HTTP 502", "HTTP 503", "HTTP 504",
+    ]
+    .iter()
+    .any(|needle| error.contains(needle))
+        || crate::ui::contains_ascii_case_insensitive(error, "too many requests")
+        || crate::ui::contains_ascii_case_insensitive(error, "timeout")
+        || crate::ui::contains_ascii_case_insensitive(error, "timed out");
     !transient_status
 }
 
@@ -594,11 +597,12 @@ fn row_controls(status: &DownloadStatus, had_cookies: bool, show_copy_hash: bool
     }
 }
 
-/// Per-row element IDs, tooltip filename and lazily created focus handles (P-15). Built the
-/// first time a row is rendered so the steady 20 Hz repaint looks the entry up by `DownloadId`
-/// without formatting/looking up those IDs or handles; focus handles stay `None` until the
-/// matching control is actually shown. Dynamic display strings (status text, SHA chip label
-/// when shown, tooltip text, `offers_reauth` error matching) still format per visible row.
+/// Per-row element IDs, tooltip filename and lazily created focus handles (P-15), plus the
+/// cached status text (P-21). Built the first time a row is rendered so the steady 20 Hz repaint
+/// looks the entry up by `DownloadId` without formatting/looking up those IDs or handles; focus
+/// handles stay `None` until the matching control is actually shown. Status text is only rebuilt
+/// when its inputs change (`RowStatusCache`), so inert rows allocate nothing per repaint; dynamic
+/// downloading text and the SHA chip label when shown still format per visible row.
 struct RowIdCache {
     row_id: SharedString,
     row_filename_id: SharedString,
@@ -614,6 +618,8 @@ struct RowIdCache {
     toggle_id: SharedString,
     delete_id: SharedString,
     filename: SharedString,
+    status_text: SharedString,
+    status_key: Option<RowStatusCache>,
     open_handle: Option<FocusHandle>,
     sha_handle: Option<FocusHandle>,
     copy_handle: Option<FocusHandle>,
@@ -644,6 +650,8 @@ impl RowIdCache {
             toggle_id: SharedString::from(format!("tog-{n}")),
             delete_id: SharedString::from(format!("del-{n}")),
             filename: SharedString::new(filename),
+            status_text: SharedString::default(),
+            status_key: None,
             open_handle: None,
             sha_handle: None,
             copy_handle: None,
@@ -656,6 +664,206 @@ impl RowIdCache {
             delete_handle: None,
         }
     }
+}
+
+/// Inputs that determine one row's status text (P-21). Owned error strings are compared without
+/// allocating on a cache hit and cloned only when a key is captured on a cache miss.
+enum RowStatusCache {
+    Queued {
+        schedule_waiting: bool,
+        start_hour: u8,
+    },
+    Probing,
+    Downloading {
+        shown_speed_bps: u64,
+        downloaded: u64,
+        total: Option<u64>,
+        eta_secs: Option<u64>,
+    },
+    Paused {
+        downloaded: u64,
+        total: Option<u64>,
+    },
+    Finalizing {
+        post_phase: Option<PostPhase>,
+        post_started_unix: Option<u64>,
+        now_unix: u64,
+    },
+    Completed {
+        downloaded: u64,
+        total: Option<u64>,
+        extract_error: Option<String>,
+    },
+    Failed {
+        error: String,
+    },
+}
+
+impl RowStatusCache {
+    fn capture(
+        item: &DownloadItem,
+        shown_speed_bps: u64,
+        schedule_waiting: bool,
+        start_hour: u8,
+        now_unix: u64,
+    ) -> Self {
+        match &item.status {
+            DownloadStatus::Queued => Self::Queued {
+                schedule_waiting,
+                start_hour,
+            },
+            DownloadStatus::Probing => Self::Probing,
+            DownloadStatus::Downloading => Self::Downloading {
+                shown_speed_bps,
+                downloaded: item.downloaded_bytes,
+                total: item.total_bytes,
+                eta_secs: item.eta_secs,
+            },
+            DownloadStatus::Paused => Self::Paused {
+                downloaded: item.downloaded_bytes,
+                total: item.total_bytes,
+            },
+            DownloadStatus::Finalizing => Self::Finalizing {
+                post_phase: item.post_phase,
+                post_started_unix: item.post_started_unix,
+                now_unix,
+            },
+            DownloadStatus::Completed => Self::Completed {
+                downloaded: item.downloaded_bytes,
+                total: item.total_bytes,
+                extract_error: item.extract_error.clone(),
+            },
+            DownloadStatus::Failed { error } => Self::Failed {
+                error: error.clone(),
+            },
+        }
+    }
+
+    fn matches(
+        &self,
+        item: &DownloadItem,
+        shown_speed_bps: u64,
+        schedule_waiting: bool,
+        start_hour: u8,
+        now_unix: u64,
+    ) -> bool {
+        match (self, &item.status) {
+            (
+                Self::Queued {
+                    schedule_waiting: cached_waiting,
+                    start_hour: cached_hour,
+                },
+                DownloadStatus::Queued,
+            ) => *cached_waiting == schedule_waiting && *cached_hour == start_hour,
+            (Self::Probing, DownloadStatus::Probing) => true,
+            (
+                Self::Downloading {
+                    shown_speed_bps: cached_speed,
+                    downloaded,
+                    total,
+                    eta_secs,
+                },
+                DownloadStatus::Downloading,
+            ) => {
+                *cached_speed == shown_speed_bps
+                    && *downloaded == item.downloaded_bytes
+                    && *total == item.total_bytes
+                    && *eta_secs == item.eta_secs
+            }
+            (Self::Paused { downloaded, total }, DownloadStatus::Paused) => {
+                *downloaded == item.downloaded_bytes && *total == item.total_bytes
+            }
+            (
+                Self::Finalizing {
+                    post_phase,
+                    post_started_unix,
+                    now_unix: cached_now,
+                },
+                DownloadStatus::Finalizing,
+            ) => {
+                *post_phase == item.post_phase
+                    && *post_started_unix == item.post_started_unix
+                    && *cached_now == now_unix
+            }
+            (
+                Self::Completed {
+                    downloaded,
+                    total,
+                    extract_error,
+                },
+                DownloadStatus::Completed,
+            ) => {
+                *downloaded == item.downloaded_bytes
+                    && *total == item.total_bytes
+                    && extract_error.as_deref() == item.extract_error.as_deref()
+            }
+            (Self::Failed { error }, DownloadStatus::Failed { error: current }) => {
+                error == current
+            }
+            _ => false,
+        }
+    }
+}
+
+/// Exact status text for one download row (free of GPUI types so it is unit-testable).
+/// Writes into one `String` with the single-buffer formatters (P-21), avoiding intermediate
+/// `format_bytes`/`format_speed`/`format_eta` allocations.
+fn row_status_text(
+    item: &DownloadItem,
+    shown_speed_bps: u64,
+    schedule_waiting: bool,
+    start_hour: u8,
+    now_unix: u64,
+) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    match &item.status {
+        DownloadStatus::Queued => {
+            if schedule_waiting {
+                let _ = write!(out, "Scheduled · starts {start_hour:02}:00");
+            } else {
+                out.push_str("Queued");
+            }
+        }
+        DownloadStatus::Probing => out.push_str("Connecting…"),
+        DownloadStatus::Downloading => {
+            push_format_speed(&mut out, shown_speed_bps);
+            out.push_str(" · ");
+            push_format_bytes(&mut out, item.downloaded_bytes);
+            out.push_str(" of ");
+            match item.total_bytes {
+                Some(total) => push_format_bytes(&mut out, total),
+                None => out.push('?'),
+            }
+            out.push_str(" · ETA ");
+            push_format_eta(&mut out, item.eta_secs);
+        }
+        DownloadStatus::Paused => {
+            out.push_str("Paused · ");
+            push_format_bytes(&mut out, item.downloaded_bytes);
+            out.push_str(" of ");
+            match item.total_bytes {
+                Some(total) => push_format_bytes(&mut out, total),
+                None => out.push('?'),
+            }
+        }
+        DownloadStatus::Finalizing => {
+            out.push_str(&finalizing_label(item, now_unix));
+        }
+        DownloadStatus::Completed => {
+            out.push_str("Completed · ");
+            push_format_bytes(&mut out, item.total_bytes.unwrap_or(item.downloaded_bytes));
+            if let Some(error) = &item.extract_error {
+                out.push_str(" · Extract: ");
+                out.push_str(error);
+            }
+        }
+        DownloadStatus::Failed { error } => {
+            out.push_str("Failed · ");
+            out.push_str(error);
+        }
+    }
+    out
 }
 
 /// Returns the cached focus handle for one row control, creating it the first time the control
@@ -1037,7 +1245,7 @@ impl MainView {
     /// Explicit user action: copy the full computed digest of row `id` to the clipboard.
     fn copy_hash(&mut self, id: DownloadId, cx: &mut Context<Self>) {
         if let Some(HashVerifyState::Computed(hex)) = self.hash_states.get(&id) {
-            let hex = hex.clone();
+            let hex = hex.as_str().to_string();
             cx.write_to_clipboard(ClipboardItem::new_string(hex.clone()));
             self.last_copied_hash = Some(hex);
             cx.notify();
@@ -1867,6 +2075,7 @@ impl MainView {
             show_segments,
             hash_state,
             delete_armed,
+            now_unix,
         } = view;
         let id = item.id;
         let is_completed = item.status.is_terminal();
@@ -1876,18 +2085,17 @@ impl MainView {
         // the remaining hash/extract steps (LG-001/LG-005).
         let is_finalizing = matches!(item.status, DownloadStatus::Finalizing);
         let show_copy_hash = matches!(hash_state, Some(HashVerifyState::Computed(_)));
-        let is_auth_failure = matches!(
-            &item.status,
-            DownloadStatus::Failed { error } if offers_reauth(error, item.had_cookies)
-        );
 
         // WHY: Only create the per-row focus handles for buttons this row actually shows; the
         // list repaints at 20 Hz and eagerly formatting all ten IDs dominated the frame. P-15:
         // the IDs, tooltip filename and handles are cached per row, so the steady repaint only
-        // looks the entry up by DownloadId instead of formatting/looking up those IDs; dynamic
-        // display strings (status text, SHA chip label when shown, tooltip text, offers_reauth
-        // error matching) still format per visible row.
+        // looks the entry up by DownloadId instead of formatting/looking up those IDs. P-21:
+        // status text is cached by its inputs too; the SHA chip label when shown still formats
+        // per visible row.
         let controls = row_controls(&item.status, item.had_cookies, show_copy_hash);
+        // Copy the schedule summary into locals before mutably borrowing `row_caches`.
+        let schedule_waiting = self.snapshot.schedule_waiting;
+        let schedule_start_hour = self.snapshot.schedule_start_hour;
         let cache = self
             .row_caches
             .entry(id)
@@ -1940,65 +2148,53 @@ impl MainView {
         let url_id = cache.url_id.clone();
         let toggle_id = cache.toggle_id.clone();
         let delete_id = cache.delete_id.clone();
+        // P-21: reuse the cached status text when its inputs are unchanged; only a cache miss
+        // builds the string (and clones error strings into the captured key).
+        let status_matches = cache.status_key.as_ref().is_some_and(|key| {
+            key.matches(
+                item,
+                shown_speed_bps,
+                schedule_waiting,
+                schedule_start_hour,
+                now_unix,
+            )
+        });
+        if !status_matches {
+            cache.status_text = SharedString::from(row_status_text(
+                item,
+                shown_speed_bps,
+                schedule_waiting,
+                schedule_start_hour,
+                now_unix,
+            ));
+            cache.status_key = Some(RowStatusCache::capture(
+                item,
+                shown_speed_bps,
+                schedule_waiting,
+                schedule_start_hour,
+                now_unix,
+            ));
+        }
+        let status_text = cache.status_text.clone();
         let filename = cache.filename.clone();
         let progress = item.progress_fraction().unwrap_or(0.0);
         let pct_width = (progress * 100.0).clamp(0.0, 100.0);
 
-        let (status_text, accent_color) = match &item.status {
-            DownloadStatus::Queued => (
-                if self.snapshot.schedule_waiting {
-                    format!(
-                        "Scheduled · starts {:02}:00",
-                        self.snapshot.schedule_start_hour
-                    )
+        // The accent only depends on the status (and a present extract error), never on text.
+        let accent_color = match &item.status {
+            DownloadStatus::Queued => theme.text_muted,
+            DownloadStatus::Probing => theme.accent,
+            DownloadStatus::Downloading => theme.accent,
+            DownloadStatus::Paused => theme.warning,
+            DownloadStatus::Finalizing => theme.accent,
+            DownloadStatus::Completed => {
+                if item.extract_error.is_some() {
+                    theme.warning
                 } else {
-                    "Queued".to_string()
-                },
-                theme.text_muted,
-            ),
-            DownloadStatus::Probing => ("Connecting…".to_string(), theme.accent),
-            DownloadStatus::Downloading => (
-                format!(
-                    "{} · {} of {} · ETA {}",
-                    format_speed(shown_speed_bps),
-                    format_bytes(item.downloaded_bytes),
-                    item.total_bytes
-                        .map(format_bytes)
-                        .unwrap_or_else(|| "?".to_string()),
-                    format_eta(item.eta_secs)
-                ),
-                theme.accent,
-            ),
-            DownloadStatus::Paused => (
-                format!(
-                    "Paused · {} of {}",
-                    format_bytes(item.downloaded_bytes),
-                    item.total_bytes
-                        .map(format_bytes)
-                        .unwrap_or_else(|| "?".to_string())
-                ),
-                theme.warning,
-            ),
-            DownloadStatus::Finalizing => (finalizing_label(item, unix_now_secs()), theme.accent),
-            DownloadStatus::Completed => match &item.extract_error {
-                // A partial/failed extraction must not read as plain success;
-                // the full reason is in the status tooltip.
-                Some(error) => (
-                    format!(
-                        "Completed · {} · Extract: {error}",
-                        format_bytes(item.total_bytes.unwrap_or(item.downloaded_bytes))
-                    ),
-                    theme.warning,
-                ),
-                None => (
-                    format!(
-                        "Completed · {}",
-                        format_bytes(item.total_bytes.unwrap_or(item.downloaded_bytes))
-                    ),
-                    theme.success,
-                ),
-            },
-            DownloadStatus::Failed { error } => (format!("Failed · {error}"), theme.danger),
+                    theme.success
+                }
+            }
+            DownloadStatus::Failed { .. } => theme.danger,
         };
 
         let progress_bar = if is_completed {
@@ -2311,7 +2507,7 @@ impl MainView {
                                         },
                                     ))
                                 })
-                                .when(is_auth_failure, |el| {
+                                .when(controls.reauth, |el| {
                                     let Some(reauth_handle) = reauth_handle.as_ref() else {
                                         return el;
                                     };
@@ -2620,6 +2816,8 @@ impl Render for MainView {
         // inside the list processor on every paint.
         let row_theme = theme;
         let show_segment_progress = cfg.show_segment_progress;
+        // P-21: sample the clock once per render frame instead of once per finalizing row.
+        let now_unix = unix_now_secs();
         let download_list = uniform_list(
             "download-rows",
             list_indices.len(),
@@ -2647,6 +2845,7 @@ impl Render for MainView {
                                             show_segments: show_segment_progress,
                                             hash_state: hash_state.as_ref(),
                                             delete_armed,
+                                            now_unix,
                                         },
                                         row_theme,
                                         window,
@@ -4197,7 +4396,7 @@ fn focus_button(
 mod tests {
     use super::*;
     use crate::core::remote_zip::RemoteZipEntry;
-    use crate::ui::{parse_internet_shortcut, parse_internet_shortcut_text};
+    use crate::ui::{format_eta, parse_internet_shortcut, parse_internet_shortcut_text};
     use reqwest::header::HeaderMap;
     use std::fs;
 
@@ -4440,6 +4639,202 @@ mod tests {
         assert!(!offers_reauth("HTTP 404 Not Found", false));
     }
 
+    #[test]
+    fn reauth_checks_mixed_case_errors_without_lowercasing() {
+        assert!(!offers_reauth("HTTP 503 Service Unavailable", true));
+        assert!(!offers_reauth("Too Many Requests", true));
+        assert!(!offers_reauth("Request TIMED OUT", true));
+        assert!(offers_reauth("COOKIE expired", false));
+        assert!(offers_reauth("HTTP 403", true));
+        assert!(offers_reauth("Web Page returned", false));
+    }
+
+    fn status_item(status: DownloadStatus) -> DownloadItem {
+        (*map_item(1, status, "a.bin")).clone()
+    }
+
+    #[test]
+    fn row_status_text_matches_previous_formatting_for_every_status() {
+        let queued = status_item(DownloadStatus::Queued);
+        assert_eq!(row_status_text(&queued, 0, false, 0, 100), "Queued");
+        assert_eq!(
+            row_status_text(&queued, 0, true, 9, 100),
+            "Scheduled · starts 09:00"
+        );
+
+        let probing = status_item(DownloadStatus::Probing);
+        assert_eq!(row_status_text(&probing, 0, false, 0, 100), "Connecting…");
+
+        let mut downloading = status_item(DownloadStatus::Downloading);
+        downloading.total_bytes = Some(1_048_576);
+        downloading.downloaded_bytes = 524_288;
+        downloading.eta_secs = Some(65);
+        assert_eq!(
+            row_status_text(&downloading, 1_048_576, false, 0, 100),
+            format!(
+                "{} · {} of {} · ETA {}",
+                format_speed(1_048_576),
+                format_bytes(524_288),
+                format_bytes(1_048_576),
+                format_eta(Some(65))
+            )
+        );
+        downloading.total_bytes = None;
+        downloading.eta_secs = None;
+        assert_eq!(
+            row_status_text(&downloading, 0, false, 0, 100),
+            format!(
+                "{} · {} of ? · ETA {}",
+                format_speed(0),
+                format_bytes(524_288),
+                format_eta(None)
+            )
+        );
+
+        let mut paused = status_item(DownloadStatus::Paused);
+        paused.total_bytes = Some(2048);
+        paused.downloaded_bytes = 1024;
+        assert_eq!(
+            row_status_text(&paused, 0, false, 0, 100),
+            format!("Paused · {} of {}", format_bytes(1024), format_bytes(2048))
+        );
+        paused.total_bytes = None;
+        assert_eq!(
+            row_status_text(&paused, 0, false, 0, 100),
+            format!("Paused · {} of ?", format_bytes(1024))
+        );
+
+        let mut finalizing = status_item(DownloadStatus::Finalizing);
+        assert_eq!(
+            row_status_text(&finalizing, 0, false, 0, 100),
+            "Finalizing…"
+        );
+        finalizing.post_phase = Some(PostPhase::Hashing);
+        finalizing.post_started_unix = Some(97);
+        assert_eq!(
+            row_status_text(&finalizing, 0, false, 0, 100),
+            "Hashing… · 3s"
+        );
+        finalizing.post_phase = Some(PostPhase::Extracting);
+        assert_eq!(
+            row_status_text(&finalizing, 0, false, 0, 90),
+            "Extracting…"
+        );
+
+        let mut completed = status_item(DownloadStatus::Completed);
+        completed.downloaded_bytes = 1024;
+        completed.total_bytes = Some(2048);
+        assert_eq!(
+            row_status_text(&completed, 0, false, 0, 100),
+            format!("Completed · {}", format_bytes(2048))
+        );
+        completed.extract_error = Some("skipped a.txt".to_string());
+        assert_eq!(
+            row_status_text(&completed, 0, false, 0, 100),
+            format!(
+                "Completed · {} · Extract: skipped a.txt",
+                format_bytes(2048)
+            )
+        );
+        completed.total_bytes = None;
+        assert_eq!(
+            row_status_text(&completed, 0, false, 0, 100),
+            format!(
+                "Completed · {} · Extract: skipped a.txt",
+                format_bytes(1024)
+            )
+        );
+
+        let failed = status_item(DownloadStatus::Failed {
+            error: "HTTP 403 Forbidden".to_string(),
+        });
+        assert_eq!(
+            row_status_text(&failed, 0, false, 0, 100),
+            "Failed · HTTP 403 Forbidden"
+        );
+    }
+
+    #[test]
+    fn row_status_cache_reuses_unchanged_inputs_and_updates_on_change() {
+        let mut item = status_item(DownloadStatus::Downloading);
+        item.total_bytes = Some(1_048_576);
+        item.downloaded_bytes = 1024;
+        item.eta_secs = Some(30);
+        let key = RowStatusCache::capture(&item, 2048, true, 7, 100);
+        assert!(key.matches(&item, 2048, true, 7, 100));
+        assert!(!key.matches(&item, 4096, true, 7, 100), "speed change");
+        assert!(
+            !key.matches(&item, 2048, false, 7, 100),
+            "schedule_waiting change"
+        );
+        assert!(!key.matches(&item, 2048, true, 8, 100), "start hour change");
+        assert!(!key.matches(&item, 2048, true, 7, 101), "now change");
+        item.downloaded_bytes = 2048;
+        assert!(!key.matches(&item, 2048, true, 7, 100), "downloaded change");
+        item.downloaded_bytes = 1024;
+        item.total_bytes = Some(2048);
+        assert!(!key.matches(&item, 2048, true, 7, 100), "total change");
+        item.total_bytes = Some(1_048_576);
+        item.eta_secs = Some(60);
+        assert!(!key.matches(&item, 2048, true, 7, 100), "eta change");
+
+        let failed = status_item(DownloadStatus::Failed {
+            error: "HTTP 403".to_string(),
+        });
+        let failed_key = RowStatusCache::capture(&failed, 0, false, 0, 100);
+        assert!(failed_key.matches(&failed, 0, false, 0, 100));
+        assert!(!failed_key.matches(
+            &status_item(DownloadStatus::Failed {
+                error: "HTTP 401".to_string()
+            }),
+            0,
+            false,
+            0,
+            100
+        ));
+
+        let mut completed = status_item(DownloadStatus::Completed);
+        let completed_key = RowStatusCache::capture(&completed, 0, false, 0, 100);
+        assert!(completed_key.matches(&completed, 0, false, 0, 100));
+        completed.extract_error = Some("partial".to_string());
+        assert!(
+            !completed_key.matches(&completed, 0, false, 0, 100),
+            "extract error change"
+        );
+
+        let mut finalizing = status_item(DownloadStatus::Finalizing);
+        finalizing.post_phase = Some(PostPhase::Hashing);
+        finalizing.post_started_unix = Some(95);
+        let fin_key = RowStatusCache::capture(&finalizing, 0, false, 0, 100);
+        assert!(fin_key.matches(&finalizing, 0, false, 0, 100));
+        assert!(
+            !fin_key.matches(&finalizing, 0, false, 0, 101),
+            "elapsed second change"
+        );
+        finalizing.post_started_unix = None;
+        assert!(
+            !fin_key.matches(&finalizing, 0, false, 0, 100),
+            "post start change"
+        );
+        finalizing.post_phase = None;
+        assert!(
+            !fin_key.matches(&finalizing, 0, false, 0, 100),
+            "phase change"
+        );
+
+        let queued = status_item(DownloadStatus::Queued);
+        let queued_key = RowStatusCache::capture(&queued, 0, false, 12, 100);
+        assert!(queued_key.matches(&queued, 0, false, 12, 100));
+        assert!(
+            !queued_key.matches(&queued, 0, true, 12, 100),
+            "schedule wait change"
+        );
+        assert!(
+            !queued_key.matches(&queued, 0, false, 13, 100),
+            "start hour change"
+        );
+    }
+
     fn zip_entry(name: &str, method: u16, flags: u16, is_dir: bool) -> RemoteZipEntry {
         RemoteZipEntry {
             name: name.to_string(),
@@ -4486,7 +4881,7 @@ mod tests {
     fn hash_state_is_computed_without_expected_digest() {
         assert_eq!(
             decide_hash_state(Some(HASH_A), None),
-            HashVerifyState::Computed(HASH_A.to_string())
+            HashVerifyState::Computed(SharedString::new_static(HASH_A))
         );
     }
 
@@ -4512,11 +4907,11 @@ mod tests {
         assert_eq!(expected, None);
         assert_eq!(
             decide_hash_state(Some(HASH_A), expected.as_deref()),
-            HashVerifyState::Computed(HASH_A.to_string())
+            HashVerifyState::Computed(SharedString::new_static(HASH_A))
         );
         assert_eq!(
             decide_hash_state(Some(HASH_B), expected.as_deref()),
-            HashVerifyState::Computed(HASH_B.to_string())
+            HashVerifyState::Computed(SharedString::new_static(HASH_B))
         );
     }
 

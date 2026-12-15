@@ -9,6 +9,7 @@ pub mod theme;
 pub(crate) mod zip_preview;
 
 use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -453,7 +454,9 @@ pub(crate) fn finalizing_label(item: &DownloadItem, now_unix: u64) -> String {
     }
 }
 
-pub fn format_bytes(bytes: u64) -> String {
+/// Appends `bytes` formatted like [`format_bytes`] into an existing buffer (P-21), avoiding a
+/// fresh string allocation per formatted value.
+pub(crate) fn push_format_bytes(out: &mut String, bytes: u64) {
     const KIB: f64 = 1024.0;
     const MIB: f64 = 1024.0 * 1024.0;
     const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
@@ -463,21 +466,36 @@ pub fn format_bytes(bytes: u64) -> String {
     let mb_tenths = (b / MIB * 10.0).round() as u64;
     let kb = (b / KIB).round() as u64;
     if b >= GIB || mb_tenths >= 10_240 {
-        format!("{:.2} GB", b / GIB)
+        let _ = write!(out, "{:.2} GB", b / GIB);
     } else if b >= MIB || kb >= 1024 {
-        format!("{}.{} MB", mb_tenths / 10, mb_tenths % 10)
+        let _ = write!(out, "{}.{} MB", mb_tenths / 10, mb_tenths % 10);
     } else if b >= KIB {
-        format!("{kb} KB")
+        let _ = write!(out, "{kb} KB");
     } else {
-        format!("{bytes} B")
+        let _ = write!(out, "{bytes} B");
     }
 }
 
-pub fn format_speed(bps: u64) -> String {
+pub fn format_bytes(bytes: u64) -> String {
+    let mut out = String::new();
+    push_format_bytes(&mut out, bytes);
+    out
+}
+
+/// Appends `bps` formatted like [`format_speed`] into an existing buffer (P-21).
+pub(crate) fn push_format_speed(out: &mut String, bps: u64) {
     if bps == 0 {
-        return "0 B/s".to_string();
+        out.push_str("0 B/s");
+        return;
     }
-    format!("{}/s", format_bytes(bps))
+    push_format_bytes(out, bps);
+    out.push_str("/s");
+}
+
+pub fn format_speed(bps: u64) -> String {
+    let mut out = String::new();
+    push_format_speed(&mut out, bps);
+    out
 }
 
 /// Speed limit applied by the "Focus 2M" button and the tray's Focus toggle.
@@ -620,17 +638,25 @@ impl SpeedDisplay {
     }
 }
 
-pub fn format_eta(secs: Option<u64>) -> String {
+/// Appends `secs` formatted like [`format_eta`] into an existing buffer (P-21).
+pub(crate) fn push_format_eta(out: &mut String, secs: Option<u64>) {
     let Some(s) = secs else {
-        return "—".to_string();
+        out.push('—');
+        return;
     };
     if s >= 3600 {
-        format!("{}h {}m", s / 3600, (s % 3600) / 60)
+        let _ = write!(out, "{}h {}m", s / 3600, (s % 3600) / 60);
     } else if s >= 60 {
-        format!("{}m {:02}s", s / 60, s % 60)
+        let _ = write!(out, "{}m {:02}s", s / 60, s % 60);
     } else {
-        format!("{s}s")
+        let _ = write!(out, "{s}s");
     }
+}
+
+pub fn format_eta(secs: Option<u64>) -> String {
+    let mut out = String::new();
+    push_format_eta(&mut out, secs);
+    out
 }
 
 pub fn format_tray_tooltip(snap: &EngineSnapshot) -> String {
@@ -781,6 +807,45 @@ mod tests {
         assert_eq!(format_bytes(1_073_741_823), "1.00 GB");
         assert_eq!(format_bytes(1_073_741_824), "1.00 GB");
         assert_eq!(format_bytes(u64::MAX), "17179869184.00 GB");
+    }
+
+    #[test]
+    fn push_formatters_match_the_string_formatters() {
+        for bytes in [
+            0u64,
+            1023,
+            1024,
+            1_048_575,
+            1_048_576,
+            1_073_741_824,
+            u64::MAX,
+        ] {
+            let mut out = String::from("prefix:");
+            push_format_bytes(&mut out, bytes);
+            assert_eq!(
+                out,
+                format!("prefix:{}", format_bytes(bytes)),
+                "bytes {bytes}"
+            );
+        }
+        for bps in [0u64, 512, 1024, 2 * 1_048_576] {
+            let mut out = String::new();
+            push_format_speed(&mut out, bps);
+            assert_eq!(out, format_speed(bps), "speed {bps}");
+        }
+        for eta in [
+            None,
+            Some(0u64),
+            Some(59),
+            Some(60),
+            Some(125),
+            Some(3600),
+            Some(3725),
+        ] {
+            let mut out = String::new();
+            push_format_eta(&mut out, eta);
+            assert_eq!(out, format_eta(eta), "eta {eta:?}");
+        }
     }
 
     fn temp_config_path(tag: &str) -> PathBuf {
