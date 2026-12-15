@@ -16,9 +16,9 @@ LG-001–LG-015 and a local rebuild with an Ed25519-signed feed (sections 25, 24
 
 | Item | State |
 |---|---|
-| Version | `main` is at **0.1.10**; GitHub Release **v0.1.10** is published 2026-12-15 (tag `v0.1.10` -> `a9a06ec`, local build, section 96), marked *Latest*: Setup SHA-256 `5d3ce205…`, portable ZIP `9e2b59f7…`, all digests verified against `SHA256SUMS.txt`, signed feed incl. `releases.win.json.sig`. 0.1.8 and 0.1.9 were local only and are contained in 0.1.10. Earlier releases: **v0.1.7** (2026-12-06, tag `v0.1.7` -> `a29451e`, section 23; assets replaced 2026-12-07 with a build of that day's `main`, Setup `20690bb6…`, portable ZIP `55529fe3…`; contains 0.1.5 and 0.1.6), `v0.1.4` (2026-12-02, `45a6bb2`, Setup `959a4117…e11baf`) and `v0.1.0`-`v0.1.3` (0.1.0-0.1.2 need the VC++ runtime, section 10). Version sites: `Cargo.toml`, `Cargo.lock`, extension `manifest.json`. Go-live preparation lives in `docs/GO-LIVE.md`. |
+| Version | `main` is at **0.1.11**; GitHub Release **v0.1.11** is published 2026-12-16 (tag `v0.1.11` -> `9861c0b`, local build, section 98), marked *Latest*: Setup SHA-256 `231c096b…`, portable ZIP `6fc7a1a5…`, full nupkg `fd2a5248…`, delta 0.1.10->0.1.11 `77f19c58…`, all digests verified against `SHA256SUMS.txt`, signed feed incl. `releases.win.json.sig`. Includes the tray reopen leak fix (section 97); the installed copy was updated to 0.1.11. Earlier releases: **v0.1.10** (2026-12-15, tag `v0.1.10` -> `a9a06ec`, section 96; contains 0.1.8 and 0.1.9), **v0.1.7** (2026-12-06, tag `v0.1.7` -> `a29451e`, section 23; contains 0.1.5 and 0.1.6), `v0.1.4` (2026-12-02, `45a6bb2`, Setup `959a4117…e11baf`) and `v0.1.0`-`v0.1.3` (0.1.0-0.1.2 need the VC++ runtime, section 10). Version sites: `Cargo.toml`, `Cargo.lock`, extension `manifest.json`. Go-live preparation lives in `docs/GO-LIVE.md`. |
 | Repository | GitHub `rolarocka/LeanGet`, **public since 2026-12-15** (Gate 1, section 96). Only `main` exists; work lands there directly (section 2). |
-| GitHub Actions | **Working again (2026-12-06).** The `v0.1.7` tag run `47649964205` executed the pipeline and failed only in *Tracked-file whitespace*, because the runner appends `exit $LASTEXITCODE` to every pwsh step and `git grep` exits 1 on a clean scan; fixed in `0266bff`. The billing block from November no longer applies. A tag push now starts a real build; since 2026-12-09 the job refuses to publish when the tag already has release assets (asset immutability, AIO P2-2), and `SHA256SUMS.txt` records the source commit (section 27). The 2026-12-14 branch dispatches and the `v0.1.10` tag run `49665400063` (2026-12-15) were not started because GitHub Actions is billing-blocked again (account payment/spending limit, owner action; build/publish skipped, no asset touched; section 96). |
+| GitHub Actions | **Working again (2026-12-06).** The `v0.1.7` tag run `47649964205` executed the pipeline and failed only in *Tracked-file whitespace*, because the runner appends `exit $LASTEXITCODE` to every pwsh step and `git grep` exits 1 on a clean scan; fixed in `0266bff`. The billing block from November no longer applies. A tag push now starts a real build; since 2026-12-09 the job refuses to publish when the tag already has release assets (asset immutability, AIO P2-2), and `SHA256SUMS.txt` records the source commit (section 27). The 2026-12-14 branch dispatches and the `v0.1.10` tag run `49665400063` (2026-12-15) were not started because GitHub Actions was billing-blocked at that time (account payment/spending limit; check-run annotation). The `v0.1.11` tag run `49671465669` (2026-12-16) passed `audit-dependencies` and stopped in `build-windows` at *Refuse to replace an already published release* (the release already had its assets), publish skipped (section 98). |
 | Release assets | `LeanGet.App-win-Setup.exe`, `LeanGet.App-<version>-full.nupkg` (plus `-delta.nupkg` when the previous Velopack release could be downloaded), `releases.win.json`, `assets.win.json`, `RELEASES`, `LeanGet-v<version>-win64-portable.zip`, `SHA256SUMS.txt`, built by `packaging/release-local.ps1`. The standalone exe is no longer published (decided 2026-12-01). |
 | In-app update | Installed copies: Velopack via `github.com/rolarocka/LeanGet/releases/latest/download/releases.win.json` (`src/core/app_update.rs`); portable/dev: `api.github.com/.../releases/latest`. Repository public since 2026-12-15: the anonymous feed answers 200 and its signature verifies against the pinned key (section 96); the full in-app update flow (Gate 2, Windows Sandbox) is still UNVERIFIED. **Every release must carry the Velopack feed files**, or installed copies stop seeing updates. |
 | Code signing | **Decided 2026-12-01: no signing.** The README explains the SmartScreen dialog and the `SHA256SUMS.txt` check. A later Microsoft Store listing would be signed by the Store. **Revisit due 2026-12-06 (LG-004 outcome):** Velopack verifies the feed size/SHA-256 at download and LeanGet re-checks the staged package against that signed-feed digest recorded in `%APPDATA%\LeanGet\pending_update.toml` before apply (a package staged without the record falls back to the download-time check) — sound against transport/local tampering, but a compromised feed+release still passes (single trust anchor in `PRIVACY.md` section 2), so the signing decision is triggered for revisit (Azure Trusted Signing / OV certificate / SignPath). Blocked on an owner-provided certificate; no code change until one exists. |
@@ -5303,9 +5303,9 @@ are unchanged and point at `current\leanget-host.exe`.
 **Docs:** README.md and site/index.html no longer carry the private-repository 404 note.
 
 **Still open:** Gate 2 (in-app update flow in a Windows Sandbox / fresh VM) is UNVERIFIED on this
-machine; Authenticode signing remains open (Gate 4); GitHub Actions is billing-blocked again
-(owner action: Billing & plans), so future tag runs cannot build or publish until that is
-cleared (the local gates and local build cover this release).
+machine; Authenticode signing remains open (Gate 4); GitHub Actions was billing-blocked at
+that time (owner action: Billing & plans), so the tag run did not start; the `v0.1.11` tag
+run executed afterwards (section 98).
 
 ## 97. Tray reopen leak fixed - 2026-12-16
 
@@ -5339,4 +5339,51 @@ constant. Mini window (IPC `show_mini`, 5 cycles): handles 508 -> 514, Private B
 106.1 -> 125.6 MB (flat). `close_behavior = "quit"` via `WM_CLOSE`: process exits with code 0
 and removes the discovery file. Minimizing still goes to tray; X-close with
 `minimize_to_tray` still hides to tray and reopens through the second-instance forwarder.
-`scripts/verify.ps1`: PASS (12 gates, 55.8 s) with the change.
+`scripts/verify.ps1`: PASS (12 gates, 55.8 s) with the change. Shipped in 0.1.11 (section 98).
+
+## 98. Release 0.1.11 published - 2026-12-16
+
+**Decision:** the tray reopen leak diagnosed in section 97 is a real, unbounded leak in the
+default close-to-tray path (20 cycles: +310 MB Private Bytes and +153 handles on 0.1.10), so it
+is shipped as a patch release instead of waiting for the next feature wave. The built commit is
+`9861c0b` (fix `758e5a0` + version bump); `scripts/verify.ps1`: PASS (12 gates, 149.7 s) before
+the build.
+
+**Build:** `pwsh -NoProfile -File packaging\release-local.ps1` (full run, no `-SkipChecks`) from
+`9861c0b`: clippy, tests, Node suites, license check, clean release build, binary scans, smoke
+and feed signing passed. Because the repository is now public, `vpk download github` could fetch
+the previous release and the build produced the first **delta package** `0.1.10 -> 0.1.11`
+(552,510 B, "5 patched, 18 unchanged"); `verify-release-feed: OK - 3 feed asset(s) checked, full
+package present and digest-verified` (the warning about the previous release's full package not
+being in the folder is expected).
+
+**Tag and release:** annotated tag `v0.1.11` -> `9861c0b` (tag object `b56f6c8f`), release
+published 2026-12-15T23:13:17Z (local time 2026-12-16) with
+`gh release create v0.1.11 --verify-tag --title "LeanGet 0.1.11" --latest`. Assets: Setup
+(15,571,037 B, SHA-256 `231c096b…`), portable ZIP (5,836,167 B, `6fc7a1a5…`), full nupkg
+(8,056,413 B, `fd2a5248…`), delta nupkg (552,510 B, `77f19c58…`), `releases.win.json`
+(`9e1d236b…`), `releases.win.json.sig`, `assets.win.json`, `RELEASES`, `SHA256SUMS.txt`.
+`releases/latest` returns `v0.1.11` (not draft, not prerelease); `target_commitish` was patched
+to `9861c0b`. All nine assets were downloaded again from the release, re-hashed against
+`SHA256SUMS.txt` (match) and `sign-release-feed.js --verify` accepted the feed against the
+pinned key. Anonymous checks (no token): feed, `.sig`, Setup and the delta nupkg all 200; the
+anonymously downloaded feed + sig verify against the pinned key. Release URL:
+https://github.com/rolarocka/LeanGet/releases/tag/v0.1.11
+
+**CI run:** the tag ref started Release run `49671465669`: `audit-dependencies` passed;
+`build-windows` stopped at *Refuse to replace an already published release* (the release already
+has its 9 assets) and `publish-windows` was skipped; no asset was touched. The earlier
+`v0.1.10` tag run `49665400063` had failed in `audit-dependencies` before starting a job
+because GitHub Actions was billing-blocked at that time.
+
+**Installed copy:** `LeanGet.App-0.1.11-win-Setup.exe --silent` ran over the installed 0.1.10
+(exit 0; no LeanGet process was running). `current\sq.version` is 0.1.11; `current\leanget.exe`
+(12,639,232 B, SHA-256 `6b71c4f1…`) and `current\leanget-host.exe` (372,224 B, `5c551190…`)
+equal the `lib/app/` entries of the 0.1.11 full nupkg; `%APPDATA%\LeanGet\leanget.log` shows
+`velopack: after-install 0.1.11` and `velopack: bridge -> ...\current\leanget-host.exe`; the
+Chrome/Brave/Edge keys and `leanget-host.json` are unchanged; the packages folder holds only
+`LeanGet.App-0.1.11-full.nupkg`; the silent install started no process.
+
+**Open items:** Gate 2 (in-app update flow in a Windows Sandbox / fresh VM) remains UNVERIFIED;
+with the delta package now published it should be re-run there (0.1.10 -> 0.1.11 exercises the
+delta path). Authenticode signing remains open (Gate 4).
