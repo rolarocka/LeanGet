@@ -2015,11 +2015,6 @@ impl MainView {
                 (None, None) => ("SHA256".to_string(), theme.text_primary),
             },
         };
-        let reauth_target = item
-            .referrer
-            .clone()
-            .unwrap_or_else(|| item.url.clone());
-
         let progress_bar = if is_completed {
             // The status line already says "Completed"; a full green bar is just noise.
             div().w_full().h(px(4.0)).into_any_element()
@@ -2297,8 +2292,13 @@ impl MainView {
                                     let Some(reauth_handle) = reauth_handle.as_ref() else {
                                         return el;
                                     };
-                                    let browser_url = reauth_target.clone();
-                                    let browser_url_key = reauth_target.clone();
+                                    // P-16: only auth-failed rows need the reauth URL; the
+                                    // common render path no longer clones referrer/url per row.
+                                    let browser_url = item
+                                        .referrer
+                                        .clone()
+                                        .unwrap_or_else(|| item.url.clone());
+                                    let browser_url_key = browser_url.clone();
                                     el.child(focus_button(
                                         row_button(
                                             theme,
