@@ -5135,6 +5135,8 @@ smoke checks (PC-only); extension JS untouched (no measured hotspot).
 `fix/perf-s6` tree: **PASS** (12 gates, 178.7 s, exit 0). The first run failed in `test`
 (exit 101) on the P-14 regression described in §92 and was fixed in `99af23f`; the full gate was
 then re-run before the merge. `fix/perf-s5` (`c5e72c9`) and `fix/perf-s6` (`99af23f` plus this
-docs commit) were fast-forward merged to `main` in one push and both branches deleted. Still
-open: the live matrix/measurement plan above (throughput, CPU per MB, Private Bytes, allocation
-per tick, startup time, tray reopen x20, binary sizes) and the deferred levers.
+docs commit) were fast-forward merged to `main` in one push and both branches deleted. Release
+binary sizes on the fixed tree: `leanget.exe` 12,643,328 B (+20,992 B / +0.17% vs the 12,622,336 B
+in §90) and `leanget-host.exe` 372,224 B (unchanged). Still open: the live matrix/measurement plan
+above (throughput, CPU per MB, Private Bytes, allocation per tick, startup time, tray reopen x20)
+and the deferred levers.
