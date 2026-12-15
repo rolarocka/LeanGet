@@ -235,6 +235,9 @@ pub struct EngineSnapshot {
     /// `(id, speed_bps)` of the active rows only (typically 0-6 entries), so UI smoothers can
     /// update the live rows without scanning the whole history at 20 Hz (P-09).
     pub active_speeds: Vec<(DownloadId, u64)>,
+    /// Maximum `eta_secs` over active rows (None when no active row has an ETA), so MiniView
+    /// can compare snapshot changes in O(1) instead of scanning the whole history at 20 Hz.
+    pub active_eta_max: Option<u64>,
     /// Number of tasks that are still running, including post-processing whose row was already
     /// removed. `active_count` counts rows by status, so a removed `Finalizing` row is invisible
     /// there; quit and power decisions must use this instead.

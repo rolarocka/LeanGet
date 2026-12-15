@@ -636,10 +636,12 @@ fn main() -> ExitCode {
                 if shared_monitor.engine.is_shutting_down() {
                     break;
                 }
-                let snap = rx.borrow().clone();
                 // Throttle the body while idle: snapshots publish at 20 Hz
                 // while active, but tooltip/balloon/power decisions only
-                // need ~1 Hz unless a power countdown is running.
+                // need ~1 Hz unless a power countdown is running. P-20: check
+                // the throttle before borrowing/cloning the snapshot so a
+                // throttled 20 Hz wake only waits on `rx.changed()` and never
+                // clones `EngineSnapshot` (including its `active_speeds` Vec).
                 if shared_monitor.power_countdown().is_none()
                     && last_body.elapsed() < Duration::from_secs(1)
                 {
@@ -647,6 +649,7 @@ fn main() -> ExitCode {
                     let _ = tokio::time::timeout(remaining, rx.changed()).await;
                     continue;
                 }
+                let snap = rx.borrow().clone();
                 last_body = std::time::Instant::now();
                 // Downloads are never re-added under the same id, so forgetting ids that left
                 // the list keeps this set bounded across a long session. The id set only changes

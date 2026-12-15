@@ -1065,6 +1065,7 @@ mod tests {
                 .iter()
                 .map(|i| (i.id, i.speed_bps))
                 .collect(),
+            active_eta_max: active_items.iter().filter_map(|i| i.eta_secs).max(),
             ids_revision,
             items: Arc::new(
                 items

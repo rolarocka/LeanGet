@@ -1513,13 +1513,11 @@ fn compact_subtitle(snapshot: &EngineSnapshot, speed_bps: u64) -> String {
             None => "Finalizing…".to_string(),
         }
     } else if snapshot.active_count > 0 {
-        let active_eta = snapshot
-            .items
-            .iter()
-            .filter(|i| i.status.is_active())
-            .filter_map(|i| i.eta_secs)
-            .max();
-        format!("{} · ETA {}", format_speed(speed_bps), format_eta(active_eta))
+        format!(
+            "{} · ETA {}",
+            format_speed(speed_bps),
+            format_eta(snapshot.active_eta_max)
+        )
     } else if snapshot.all_paused {
         let paused = snapshot
             .items
@@ -1579,19 +1577,7 @@ fn mini_visible_changed(prev: &EngineSnapshot, next: &EngineSnapshot) -> bool {
     {
         return true;
     }
-    let prev_eta = prev
-        .items
-        .iter()
-        .filter(|i| i.status.is_active())
-        .filter_map(|i| i.eta_secs)
-        .max();
-    let next_eta = next
-        .items
-        .iter()
-        .filter(|i| i.status.is_active())
-        .filter_map(|i| i.eta_secs)
-        .max();
-    if prev_eta != next_eta {
+    if prev.active_eta_max != next.active_eta_max {
         return true;
     }
     if next.active_count == 1 {
@@ -1699,6 +1685,7 @@ mod tests {
             .iter()
             .map(|i| (i.id, i.speed_bps))
             .collect();
+        let active_eta_max = active_items.iter().filter_map(|i| i.eta_secs).max();
         let all_paused = !items.is_empty()
             && items
                 .iter()
@@ -1707,6 +1694,7 @@ mod tests {
         EngineSnapshot {
             active_count,
             active_speeds,
+            active_eta_max,
             all_paused,
             items: Arc::new(
                 items
@@ -1841,6 +1829,33 @@ mod tests {
             0,
         );
         assert_eq!(failed.status_text.as_str(), "Failed: boom");
+    }
+
+    #[test]
+    fn mini_visible_changed_detects_active_eta_and_progress_changes() {
+        let mut first = item(DownloadStatus::Downloading);
+        first.eta_secs = Some(30);
+        let snap_30 = snapshot(vec![first.clone()]);
+        let mut second = first.clone();
+        second.eta_secs = Some(90);
+        let snap_90 = snapshot(vec![second]);
+        assert!(mini_visible_changed(&snap_30, &snap_90));
+        assert!(!mini_visible_changed(&snap_30, &snap_30));
+
+        // A progress change below 1 px of the 300 px bar does not notify.
+        let mut a = snapshot(vec![first.clone()]);
+        a.aggregate_progress = Some(0.500);
+        let mut b = snapshot(vec![first.clone()]);
+        b.aggregate_progress = Some(0.5001);
+        assert!(!mini_visible_changed(&a, &b));
+        b.aggregate_progress = Some(0.51);
+        assert!(mini_visible_changed(&a, &b));
+
+        // A single active row keeps rename detection through the filename check.
+        let mut renamed = first.clone();
+        renamed.filename = "renamed.bin".to_string();
+        let snap_renamed = snapshot(vec![renamed]);
+        assert!(mini_visible_changed(&snap_30, &snap_renamed));
     }
 
     #[test]

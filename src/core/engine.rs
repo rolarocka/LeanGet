@@ -2593,6 +2593,7 @@ fn build_snapshot(state: &EngineState, speed_limit_bps: u64) -> EngineSnapshot {
     let mut total_speed_bps = 0u64;
     let mut active_count = 0usize;
     let mut active_speeds: Vec<(DownloadId, u64)> = Vec::new();
+    let mut active_eta_max: Option<u64> = None;
     let mut sum_downloaded = 0u64;
     let mut sum_total = 0u64;
     let mut any_paused = false;
@@ -2607,6 +2608,9 @@ fn build_snapshot(state: &EngineState, speed_limit_bps: u64) -> EngineSnapshot {
             any_running = true;
             active_speeds.push((item.id, item.speed_bps));
             total_speed_bps = total_speed_bps.saturating_add(item.speed_bps);
+            if let Some(eta) = item.eta_secs {
+                active_eta_max = Some(active_eta_max.map_or(eta, |m| m.max(eta)));
+            }
             if let Some(total) = item.total_bytes {
                 sum_total = sum_total.saturating_add(total);
                 sum_downloaded = sum_downloaded.saturating_add(item.downloaded_bytes.min(total));
@@ -2640,6 +2644,7 @@ fn build_snapshot(state: &EngineState, speed_limit_bps: u64) -> EngineSnapshot {
         total_speed_bps,
         active_count,
         active_speeds,
+        active_eta_max,
         running_tasks: state.active.len(),
         aggregate_progress,
         speed_limit_bps,
@@ -4048,6 +4053,50 @@ mod tests {
         assert_eq!(engine.snapshot().ids_revision, revision.wrapping_add(1));
 
         server.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn snapshot_reports_max_active_eta_and_ignores_inactive_rows() {
+        let dir = fresh_dir("snapshot_active_eta");
+        let engine = engine_for(&dir, |_| {});
+        // Spawned transfer tasks do not run before this synchronous test body finishes (it
+        // has no awaits), so the statuses/ETAs set under the lock are what build_snapshot sees.
+        let first = add_url(&engine, "https://example.com/first.bin");
+        let second = add_url(&engine, "https://example.com/second.bin");
+        let paused = add_url(&engine, "https://example.com/paused.bin");
+        let completed = add_url(&engine, "https://example.com/completed.bin");
+        {
+            let mut guard = engine.state.lock().expect("state lock");
+            {
+                let row = guard.item_mut(first).expect("first row");
+                row.status = DownloadStatus::Downloading;
+                row.eta_secs = Some(30);
+            }
+            {
+                let row = guard.item_mut(second).expect("second row");
+                row.status = DownloadStatus::Downloading;
+                row.eta_secs = Some(90);
+            }
+            {
+                let row = guard.item_mut(paused).expect("paused row");
+                row.status = DownloadStatus::Paused;
+                row.eta_secs = Some(900);
+            }
+            {
+                let row = guard.item_mut(completed).expect("completed row");
+                row.status = DownloadStatus::Completed;
+                row.eta_secs = Some(500);
+            }
+            assert_eq!(build_snapshot(&guard, 0).active_eta_max, Some(90));
+
+            // An active row without an ETA stops contributing; inactive ETAs are ignored.
+            guard.item_mut(second).expect("second row").eta_secs = None;
+            assert_eq!(build_snapshot(&guard, 0).active_eta_max, Some(30));
+
+            guard.item_mut(first).expect("first row").eta_secs = None;
+            assert_eq!(build_snapshot(&guard, 0).active_eta_max, None);
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 
