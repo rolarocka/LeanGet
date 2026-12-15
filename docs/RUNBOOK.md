@@ -4962,3 +4962,56 @@ Installer in Downloads: `LeanGet.App-0.1.9-win-Setup.exe` (15,560,811 bytes, SHA
 `LeanGet-v0.1.9-win64-portable.zip` (5,825,009 B), `releases.win.json` + `.sig`,
 `assets.win.json`, `RELEASES`, `SHA256SUMS.txt`. The earlier `LeanGet.App-0.1.8-win-Setup.exe`
 in Downloads was left in place. Nothing was tagged or published.
+
+## 92. Performance pass - wave S5 (P-14/P-15, optional P-16/P-17), 2026-12-15
+
+Branch `fix/perf-s5` off `main` @ `3801991` (v0.1.9 local build, RUNBOOK §91). No new
+dependencies; `Cargo.toml`/`Cargo.lock` and the release profile are unchanged; extension JS is
+untouched (no measured hotspot).
+
+| Finding | Change | Test |
+|---|---|---|
+| P-14 | Single-stream fallback now double-buffers like the P-01 ranged workers: `PendingSingleStreamWrite`, `spawn_flush_single_stream_buf` and `drain_pending_single_stream` hand a full 512 KiB front buffer to the blocking pool and keep reading into a reusable spare buffer; at most one write is in flight and drain-before-swap keeps writes ordered, with each hand-off using the committed offset. `offset`/`live_bytes` advance only when a drained write succeeds (no in-flight bytes counted); pause, cancel/remove, read-idle timeout, stream error and EOF/completion drain+flush before returning, removing `.part` or calling `sync_data`, so no blocking write outlives the task or races deletion. Single-stream protocol checks, error strings and `item.downloaded_bytes` commit semantics are unchanged | new `core::ranged::tests::double_buffered_single_stream_download_is_byte_identical`, `core::ranged::tests::double_buffered_single_stream_pause_resume_and_cancel_leave_clean_state`; existing `single_stream_*`, `pausing_a_single_stream_keeps_received_progress_visible`, `stalled_body_fails_after_read_idle_timeout`; full `cargo test` (PC) |
+| P-15 | `MainView` caches per-row UI state in `row_caches: HashMap<DownloadId, RowIdCache>` (prebuilt `SharedString` element/control IDs, cached filename tooltip `SharedString`, lazy `Option<FocusHandle>` per control) pruned in `prune_removed_rows`; the steady-path row render looks the entry up by `DownloadId` and formats/clones no `String`, only refcount `SharedString` clones. Context-menu and ZIP-preview focus restores look up the cache by id; `control_handle` remains for global/static IDs and `focus_handles` keeps its defensive row-key prune. IDs, tab order and lazy handle creation are unchanged | new `ui::main_view::tests::row_id_cache_builds_exact_ids_and_keeps_handles_lazy`; existing `row_control_keys_recover_only_row_download_ids`, `row_controls_match_each_status_and_never_lookup_hidden_handles`; manual tab/focus smoke on PC |
+| P-16 (optional) | `render_download_row` builds the Re-auth URL (referrer/url clone) only inside the auth-failure branch instead of cloning per visible row on every 20 Hz repaint | full `cargo test`; manual auth-failure row check on PC |
+| P-17 (optional) | The SHA chip label/color is computed only inside the completed-row branch; active/queued/paused/failed rows no longer allocate a label string per repaint | full `cargo test`; manual completed-row hash chip check on PC |
+
+Local evidence (Linux/phone host; no Windows toolchain and no cargo build): Node suites 7/7 PASS
+(`batch`, `sender`, `protocol`, `eligibility`, `timeout`, `router`, `sign-release-feed`); rustfmt
+parse PASS for `src/core/ranged.rs` and `src/ui/main_view.rs`; `git diff --check` PASS;
+trailing-whitespace grep PASS. **Rust compile/tests and Windows runtime are UNVERIFIED here.**
+
+Expected gain and PC measurement:
+
+- **P-14:** overlaps the single-stream socket read with the blocking 512 KiB disk write
+  (previously each flush stalled the read). On a large single-stream fixture without
+  `Accept-Ranges` (e.g. 100-500 MB served locally), compare wall-clock elapsed and CPU time on
+  `main` vs `fix/perf-s5`, verify the output SHA-256 is identical, and run the new pause/resume/
+  cancel tests to confirm clean state. The ranged path is unchanged.
+- **P-15/P-16/P-17:** removes per-visible-row formatting and allocations from the 20 Hz repaint
+  loop (13 ID formats, lookup and tooltip filename clone only on first render; reauth URL and
+  SHA label skipped when hidden). Run `cargo test --release --lib
+  measure_publish_snapshot_cost -- --ignored --nocapture` to confirm no tick regression, sample
+  UI CPU/allocation profile with many visible rows and check steady frame time, then manually
+  verify tab order and focus restore. Record `leanget.exe`/`leanget-host.exe` sizes on the PC
+  (not buildable on the phone).
+
+PC gate steps:
+
+```powershell
+git fetch origin --prune
+git switch fix/perf-s5
+git pull --ff-only
+pwsh -NoProfile -File scripts/verify.ps1
+```
+
+Expected PASS line: `[PASS] verify (12 gates, <n>s): clippy, test, node-batch, node-sender,
+node-protocol, node-eligibility, node-timeout, node-router, node-sign-release-feed, whitespace,
+release, smoke`. On PASS record the result in §92 and fast-forward merge `fix/perf-s5` to
+`main`; on FAIL keep the branch unmerged and report the failing gate and first error lines.
+
+Deferred / next levers: lazy overlay focus handles (still eager; §88); MiniView per-row element
+ID/tooltip cache (P-15 covers `MainView` only); dynamic `status_text`/tooltip formatting still
+runs per visible row where the text changes with progress; `item.sha256_error.clone()` in the
+completed-row SHA tooltip; live manual smoke checks (PC-only); no extension JS change was
+justified by a measured hotspot. Single-stream double buffering deferred in §90 is now done.

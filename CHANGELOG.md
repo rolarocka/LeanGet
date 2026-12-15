@@ -2,6 +2,11 @@
 
 All notable changes to **LeanGet** are documented in this file.
 
+## [Unreleased]
+
+### Changed
+- **Performance pass wave S5 (P-14..P-17, RUNBOOK §92):** single-stream downloads now double-buffer their 512 KiB writes on the blocking pool like the ranged workers, with strict drain-before-swap ordering, commit-only `offset`/`live_bytes` accounting, and drain+flush on pause/cancel/timeout/error/EOF before `sync_data` or `.part` removal (protocol checks and error strings unchanged); `MainView` caches per-row element/control IDs, tooltip filename and lazy focus handles by `DownloadId` so the 20 Hz repaint formats/looks up nothing new per row (pruned with removed rows; same IDs and tab order); optional render-path cleanup builds the Re-auth URL only for auth-failed rows and the SHA chip label only for completed rows. New Rust tests cover byte-exact double-buffered single-stream transfers and pause/resume/cancel cleanup plus the row ID cache; phone evidence only (Node 7/7, rustfmt parse, whitespace), Rust compile/tests and Windows runtime remain a PC gate.
+
 ## [0.1.9] - 2026-12-14
 
 ### Fixed
