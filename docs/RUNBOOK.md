@@ -5140,3 +5140,22 @@ binary sizes on the fixed tree: `leanget.exe` 12,643,328 B (+20,992 B / +0.17% v
 in §90) and `leanget-host.exe` 372,224 B (unchanged). Still open: the live matrix/measurement plan
 above (throughput, CPU per MB, Private Bytes, allocation per tick, startup time, tray reopen x20)
 and the deferred levers.
+
+## 94. Local build 0.1.10 - 2026-12-15 (not published, untagged)
+
+Built from `main` @ `a9a06ec` with `pwsh -NoProfile -File packaging\release-local.ps1
+-SkipChecks`. The duplicate clippy/tests/JS-suite/license-freshness checks were skipped because
+the same tree had just passed the full 12-gate `scripts/verify.ps1` run (142.9 s, exit 0). The
+build remaps the home directory out of every embedded path, scans both executables for the
+profile path and computer name (clean), verifies the static C runtime (clean), signs the feed
+with the local Ed25519 key and verifies it against the pinned public key
+(`verify-release-feed: OK`), writes `SHA256SUMS.txt`, and passes the full-window and tray
+smokes. `vpk download github` returned 404 while the repository is private, so this build ships
+without a delta package (warning only).
+
+Installer in Downloads: `LeanGet.App-0.1.10-win-Setup.exe` (15,570,978 bytes, SHA-256
+`5d3ce205f34c07f444281da1f8125ba240773f1472e631cd2a06f41829b997c7`, independently re-hashed
+after the build). Assets in `%TEMP%\leanget-release-assets\assets`: Setup,
+`LeanGet.App-0.1.10-full.nupkg` (8,056,354 B), `LeanGet-v0.1.10-win64-portable.zip`
+(5,836,295 B), `releases.win.json` + `.sig`, `assets.win.json`, `RELEASES`,
+`SHA256SUMS.txt`. Nothing was tagged or published; installing the Setup is the owner's step.
