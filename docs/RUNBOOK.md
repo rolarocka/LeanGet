@@ -5029,6 +5029,18 @@ runs per visible row where the text changes with progress; `item.sha256_error.cl
 completed-row SHA tooltip; live manual smoke checks (PC-only); no extension JS change was
 justified by a measured hotspot. Single-stream double buffering deferred in §90 is now done.
 
+**PC gate (2026-12-15):** the first full `scripts/verify.ps1` run on the stacked `fix/perf-s6`
+branch failed in `test` (exit 101): the existing
+`core::ranged::tests::pausing_a_single_stream_keeps_received_progress_visible` timed out after
+10 s. P-14 advanced `offset`/`live_bytes` only when the previous write was drained at the next
+512 KiB hand-off, so the 1 MiB fixture published its first progress together with EOF and the
+pause landed after `Completed` (never `Paused`). Fixed in `99af23f` by committing a finished
+in-flight write at the top of every read iteration (non-blocking `JoinHandle::is_finished` poll;
+a still-running write is drained by the next hand-off or exit). Write ordering and the
+"reported progress == bytes on disk" invariant are unchanged. The fix landed on the stacked S6
+branch, which is merged together with S5. Re-run on the fixed tree: **PASS** (12 gates, 178.7 s,
+exit 0).
+
 ## 93. Performance pass - wave S6 (P-18..P-21), 2026-12-15
 
 Branch `fix/perf-s6` off `fix/perf-s5` @ `c5e72c9` (stacked: S5 is still unmerged until its PC
@@ -5118,3 +5130,11 @@ Next levers (not code in S6): lazy overlay focus handles (still eager; §88); `S
 per-render card/nav IDs and text allocations; `TextInput` line shaping per prepaint; `MainView`
 chrome/sparkline allocations; `active_speeds` Vec allocation on snapshot clones; live manual
 smoke checks (PC-only); extension JS untouched (no measured hotspot).
+
+**PC gate PASS and merge (2026-12-15):** `pwsh -NoProfile -File scripts/verify.ps1` on the fixed
+`fix/perf-s6` tree: **PASS** (12 gates, 178.7 s, exit 0). The first run failed in `test`
+(exit 101) on the P-14 regression described in §92 and was fixed in `99af23f`; the full gate was
+then re-run before the merge. `fix/perf-s5` (`c5e72c9`) and `fix/perf-s6` (`99af23f` plus this
+docs commit) were fast-forward merged to `main` in one push and both branches deleted. Still
+open: the live matrix/measurement plan above (throughput, CPU per MB, Private Bytes, allocation
+per tick, startup time, tray reopen x20, binary sizes) and the deferred levers.
