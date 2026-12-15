@@ -18,7 +18,7 @@ LG-001–LG-015 and a local rebuild with an Ed25519-signed feed (sections 25, 24
 |---|---|
 | Version | `main` is at **0.1.10**; GitHub Release **v0.1.10** is published 2026-12-15 (tag `v0.1.10` -> `a9a06ec`, local build, section 96), marked *Latest*: Setup SHA-256 `5d3ce205…`, portable ZIP `9e2b59f7…`, all digests verified against `SHA256SUMS.txt`, signed feed incl. `releases.win.json.sig`. 0.1.8 and 0.1.9 were local only and are contained in 0.1.10. Earlier releases: **v0.1.7** (2026-12-06, tag `v0.1.7` -> `a29451e`, section 23; assets replaced 2026-12-07 with a build of that day's `main`, Setup `20690bb6…`, portable ZIP `55529fe3…`; contains 0.1.5 and 0.1.6), `v0.1.4` (2026-12-02, `45a6bb2`, Setup `959a4117…e11baf`) and `v0.1.0`-`v0.1.3` (0.1.0-0.1.2 need the VC++ runtime, section 10). Version sites: `Cargo.toml`, `Cargo.lock`, extension `manifest.json`. Go-live preparation lives in `docs/GO-LIVE.md`. |
 | Repository | GitHub `rolarocka/LeanGet`, **public since 2026-12-15** (Gate 1, section 96). Only `main` exists; work lands there directly (section 2). |
-| GitHub Actions | **Working again (2026-12-06).** The `v0.1.7` tag run `47649964205` executed the pipeline and failed only in *Tracked-file whitespace*, because the runner appends `exit $LASTEXITCODE` to every pwsh step and `git grep` exits 1 on a clean scan; fixed in `0266bff`. The billing block from November no longer applies. A tag push now starts a real build; since 2026-12-09 the job refuses to publish when the tag already has release assets (asset immutability, AIO P2-2), and `SHA256SUMS.txt` records the source commit (section 27). Tag run `49665400063` for `v0.1.10` failed in `audit-dependencies` after 4 s (no job steps recorded, build/publish skipped, no asset touched; section 96). |
+| GitHub Actions | **Working again (2026-12-06).** The `v0.1.7` tag run `47649964205` executed the pipeline and failed only in *Tracked-file whitespace*, because the runner appends `exit $LASTEXITCODE` to every pwsh step and `git grep` exits 1 on a clean scan; fixed in `0266bff`. The billing block from November no longer applies. A tag push now starts a real build; since 2026-12-09 the job refuses to publish when the tag already has release assets (asset immutability, AIO P2-2), and `SHA256SUMS.txt` records the source commit (section 27). The 2026-12-14 branch dispatches and the `v0.1.10` tag run `49665400063` (2026-12-15) were not started because GitHub Actions is billing-blocked again (account payment/spending limit, owner action; build/publish skipped, no asset touched; section 96). |
 | Release assets | `LeanGet.App-win-Setup.exe`, `LeanGet.App-<version>-full.nupkg` (plus `-delta.nupkg` when the previous Velopack release could be downloaded), `releases.win.json`, `assets.win.json`, `RELEASES`, `LeanGet-v<version>-win64-portable.zip`, `SHA256SUMS.txt`, built by `packaging/release-local.ps1`. The standalone exe is no longer published (decided 2026-12-01). |
 | In-app update | Installed copies: Velopack via `github.com/rolarocka/LeanGet/releases/latest/download/releases.win.json` (`src/core/app_update.rs`); portable/dev: `api.github.com/.../releases/latest`. Repository public since 2026-12-15: the anonymous feed answers 200 and its signature verifies against the pinned key (section 96); the full in-app update flow (Gate 2, Windows Sandbox) is still UNVERIFIED. **Every release must carry the Velopack feed files**, or installed copies stop seeing updates. |
 | Code signing | **Decided 2026-12-01: no signing.** The README explains the SmartScreen dialog and the `SHA256SUMS.txt` check. A later Microsoft Store listing would be signed by the Store. **Revisit due 2026-12-06 (LG-004 outcome):** Velopack verifies the feed size/SHA-256 at download and LeanGet re-checks the staged package against that signed-feed digest recorded in `%APPDATA%\LeanGet\pending_update.toml` before apply (a package staged without the record falls back to the download-time check) — sound against transport/local tampering, but a compromised feed+release still passes (single trust anchor in `PRIVACY.md` section 2), so the signing decision is triggered for revisit (Azure Trusted Signing / OV certificate / SignPath). Blocked on an owner-provided certificate; no code change until one exists. |
@@ -5269,9 +5269,11 @@ digest-verified").
 **Tag and release:** annotated tag `v0.1.10` -> `a9a06ec` (tag object `0467abe5`) points at the
 commit that was built; the tag ref was created through the git-data API and the release with
 `gh release create v0.1.10 --verify-tag --title "LeanGet 0.1.10" --latest`. The ref creation still
-started Release run `49665400063`, which failed in `audit-dependencies` after 4 s with no job
-steps recorded (the same quick failure as the two branch dispatches on 2026-12-14); `build-windows`
-and `publish-windows` were skipped and no asset was touched. Published assets: Setup (15,570,978 B,
+started Release run `49665400063`, which failed in `audit-dependencies` after 4 s without
+starting a job: the check-run annotation says "The job was not started because recent account
+payments have failed or your spending limit needs to be increased" (GitHub Actions is
+billing-blocked again since 2026-12-14 13:31Z; owner action); `build-windows` and
+`publish-windows` were skipped and no asset was touched. Published assets: Setup (15,570,978 B,
 SHA-256 `5d3ce205…`), portable ZIP (5,836,295 B, `9e2b59f7…`), full nupkg (8,056,354 B,
 `9f5e6dbf…`), `releases.win.json` (`95c10b0b…`), `releases.win.json.sig`, `assets.win.json`,
 `RELEASES` and `SHA256SUMS.txt` (625 B); `releases/latest` returns `v0.1.10` (not draft, not
@@ -5301,5 +5303,6 @@ are unchanged and point at `current\leanget-host.exe`.
 **Docs:** README.md and site/index.html no longer carry the private-repository 404 note.
 
 **Still open:** Gate 2 (in-app update flow in a Windows Sandbox / fresh VM) is UNVERIFIED on this
-machine; Authenticode signing remains open (Gate 4); the cause of the CI `audit-dependencies`
-quick failure was not investigated (the local gates and local build cover the release).
+machine; Authenticode signing remains open (Gate 4); GitHub Actions is billing-blocked again
+(owner action: Billing & plans), so future tag runs cannot build or publish until that is
+cleared (the local gates and local build cover this release).
