@@ -1997,24 +1997,6 @@ impl MainView {
             DownloadStatus::Failed { error } => (format!("Failed · {error}"), theme.danger),
         };
 
-        let (sha_label, sha_color) = match hash_state {
-            Some(HashVerifyState::Computing) => ("Hashing…".to_string(), theme.text_muted),
-            Some(HashVerifyState::Verified) => ("✓ Verified".to_string(), theme.success),
-            Some(HashVerifyState::Mismatch) => ("✗ Mismatch".to_string(), theme.danger),
-            Some(HashVerifyState::Computed(h)) => {
-                let short: String = h.chars().take(8).collect();
-                (format!("SHA: {short}…"), theme.accent)
-            }
-            Some(HashVerifyState::Error) => ("Hash Err".to_string(), theme.danger),
-            None => match (item.sha256_error.as_deref(), item.sha256_verified) {
-                // The check was requested but could not run (deleted/locked file, worker
-                // failure): show the failure instead of the neutral "SHA256" chip (P3-6).
-                (Some(_), _) => ("Hash failed".to_string(), theme.danger),
-                (None, Some(true)) => ("✓ Verified".to_string(), theme.success),
-                (None, Some(false)) => ("✗ Mismatch".to_string(), theme.danger),
-                (None, None) => ("SHA256".to_string(), theme.text_primary),
-            },
-        };
         let progress_bar = if is_completed {
             // The status line already says "Completed"; a full green bar is just noise.
             div().w_full().h(px(4.0)).into_any_element()
@@ -2151,6 +2133,43 @@ impl MainView {
                                     reveal_handle.as_ref(),
                                 ) else {
                                     return el;
+                                };
+                                // P-17: compute the SHA chip label/color only when a completed
+                                // row actually renders the chip; active/queued rows no longer
+                                // allocate a label string per repaint.
+                                let (sha_label, sha_color) = match hash_state {
+                                    Some(HashVerifyState::Computing) => {
+                                        ("Hashing…".to_string(), theme.text_muted)
+                                    }
+                                    Some(HashVerifyState::Verified) => {
+                                        ("✓ Verified".to_string(), theme.success)
+                                    }
+                                    Some(HashVerifyState::Mismatch) => {
+                                        ("✗ Mismatch".to_string(), theme.danger)
+                                    }
+                                    Some(HashVerifyState::Computed(h)) => {
+                                        let short: String = h.chars().take(8).collect();
+                                        (format!("SHA: {short}…"), theme.accent)
+                                    }
+                                    Some(HashVerifyState::Error) => {
+                                        ("Hash Err".to_string(), theme.danger)
+                                    }
+                                    None => match (item.sha256_error.as_deref(), item.sha256_verified)
+                                    {
+                                        // The check was requested but could not run (deleted/locked
+                                        // file, worker failure): show the failure instead of the
+                                        // neutral "SHA256" chip (P3-6).
+                                        (Some(_), _) => ("Hash failed".to_string(), theme.danger),
+                                        (None, Some(true)) => {
+                                            ("✓ Verified".to_string(), theme.success)
+                                        }
+                                        (None, Some(false)) => {
+                                            ("✗ Mismatch".to_string(), theme.danger)
+                                        }
+                                        (None, None) => {
+                                            ("SHA256".to_string(), theme.text_primary)
+                                        }
+                                    },
                                 };
                                 let open_row = Arc::clone(item);
                                 let open_row_key = Arc::clone(item);
