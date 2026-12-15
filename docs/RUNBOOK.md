@@ -5159,3 +5159,96 @@ after the build). Assets in `%TEMP%\leanget-release-assets\assets`: Setup,
 `LeanGet.App-0.1.10-full.nupkg` (8,056,354 B), `LeanGet-v0.1.10-win64-portable.zip`
 (5,836,295 B), `releases.win.json` + `.sig`, `assets.win.json`, `RELEASES`,
 `SHA256SUMS.txt`. Nothing was tagged or published; installing the Setup is the owner's step.
+
+## 95. Live A/B matrix S5/S6 - 2026-12-15
+
+Baseline `3801991` (v0.1.9, pre-S5/S6; `leanget.exe` 12,622,336 B) vs `main` @ `bd37aef`
+(v0.1.10, S5+S6; 12,643,328 B), both as portable copies with isolated
+`LOCALAPPDATA`/`APPDATA`, the same config (4 segments, tray close, MOTW on, no auto-extract)
+and the local Python Range fixture (127.0.0.1:18755, 64 KiB pattern, RFC 7233 Range/If-Range,
+ETag switch, `/sha`, `/stats`, JSONL request log; body served from memory). Machine: i7-12650H
+(10C/16T), 31.6 GB RAM, Windows 11 IoT Enterprise LTSC 26100. Five interleaved passes
+(baseline/current alternating); medians are reported and p90 follows the table. The timing
+table ran with no other benchmark or build active. A second, salted throughput matrix (unique
+run IDs per pass) ran at ~71% system load and is used only for its SHA results and per-run
+request counts, not for timing; the resume/If-Range phase bytes come from a salted lifecycle
+re-run (3 passes, unique run IDs so `/stats` and the ETag switch are per pass).
+
+### Throughput and resources (median of 5; 512 MiB unless noted)
+
+| Scenario | wall base -> cur (ms) | delta | CPU/MB base -> cur (ms) | delta | Private Bytes peak base -> cur (MB) |
+|---|---|---|---|---|---|
+| range-s1 | 3,848.7 -> 513.5 | -86.7% | 1.56 -> 1.40 | -10.3% | 103.0 -> 101.0 |
+| range-s4 | 1,557.5 -> 485.2 | -68.8% | 1.95 -> 1.37 | -29.7% | 106.8 -> 102.5 |
+| range-s8 | 1,561.9 -> 595.5 | -61.9% | 1.68 -> 1.62 | -3.6% | 113.2 -> 104.1 |
+| single (no Range) | 1,668.6 -> 472.0 | -71.7% | 1.98 -> 1.40 | -29.3% | 102.4 -> 102.8 |
+| 12 x 256 KiB | 643.4 -> 688.6 | +7.0% | 166.67 -> 156.25 | -6.3% | n/a (UI not up yet) |
+| 8 MiB @ 4 MB/s | 2,841.3 -> 2,057.7 | -27.6% | 68.36 -> 91.80 | +34.3% | 109.8 -> 111.1 |
+| startup, log delta | 341.0 -> 340.0 | -0.3% | n/a | n/a | 99.4 -> 98.3 |
+
+p90 wall (base -> cur): range-s1 4,054.6 -> 925.0; range-s4 1,602.7 -> 664.3; range-s8
+1,735.8 -> 691.3; single 3,444.8 -> 661.7; small 801.3 -> 869.9; throttle 2,913.2 -> 2,088.1.
+The startup row uses the log delta (`start v` -> `full view open`); launch-to-window wall is
+376.5 -> 378.4 ms (p90 415.5 -> 438.5). The 512 MiB cells move from 133-329 MiB/s end-to-end to
+860-1,085 MiB/s; the 4 MB/s throttle cell moves from 2.84 s to 2.06 s (floor 2.00 s). The
+small-file batch is flat within the noise band (p90 +9%) with lower CPU per MB. The throttle
+CPU/MB cell is noisy (speed-limited 8 MiB transfer, token-bucket wakeups); treat the +34% as a
+watch item, not a blocker.
+
+Per-run GET counts from the salted matrix (median, baseline -> current): range-s1 2 -> 1,
+range-s4 8 -> 9, range-s8 16 -> 12, single 2 -> 2, 12 x 256 KiB 48 -> 48, 8 MiB throttle
+8 -> 6. The 4-segment cell pays one extra GET in the current build (the overlapping tail
+re-request); the 8-segment cell needs four fewer.
+
+### Data integrity: baseline corrupts 4-segment downloads
+
+The baseline `range-s4` cell failed SHA-256 in **5 of 18 runs** (3/5 in the first matrix, 1/5
+in the salted matrix, 1/8 in a focused finalize probe); the current build is **0/18**. The
+failure is permanent, not a harness race: the file keeps its full 536,870,912 B length, the
+first byte difference sits at offset 402,128,896 (exactly 524,288 B before the segment-3 end at
+402,653,184), 147,753 bytes are wrong, and they are still wrong after a 2 s wait. The server
+log names the cause: the engine retried `bytes=402276649-402653183` (376,535 B), i.e. 524,288 -
+147,753 bytes too short, leaving exactly that gap. This is the P-18 double-subtract signature
+from section 93: the pending 512 KiB write was counted as downloaded before it committed, so the
+tail retry starts too late. The current build re-requests tails with overlapping ranges (no gap)
+and never failed SHA.
+
+### Lifecycle (3 passes; salted run for resume/If-Range)
+
+| Scenario | wall base -> cur (ms) | delta | CPU base -> cur (ms) | phase2 bytes base -> cur | SHA |
+|---|---|---|---|---|---|
+| resume after kill | 20,325.7 -> 19,435.6 | -4.4% | 812.5 -> 1,562.5 | 28,311,552 -> 27,131,904 | 3/3 / 3/3 |
+| If-Range mismatch (full restart) | 30,365.0 -> 29,220.3 | -3.8% | n/a | 70,426,747 -> 69,730,304 | 3/3 / 3/3 |
+
+The resume cell kills the first app after a durable meta flush (~48 MB of the 64 MiB file) and
+re-fetches ~27-28 MB; the If-Range cell switches the ETag, so the second app restarts from 0 and
+re-fetches ~70 MB (full file plus retry overlap). Both stay byte-identical in every pass. The
+resume CPU number includes the UI automation window and is noisy (3 samples); the wall delta is
+small because the 4 MB/s limit dominates.
+
+- Idle full window: 4.79% -> 2.50% CPU (-48%) over 15 s, Private Bytes ~98.6 -> 98.5 MB.
+- Idle tray: 0.73% -> 0.21% CPU (-71%) over 15 s, Private Bytes ~97.9 -> 98.4 MB.
+- Tray reopen x20 (60 cycles per build): 48.1/61.7 -> 47.7/59.6 ms (lower median of 60 / p90);
+  handles 575 -> 724 vs 575 -> 694; threads 47 -> 47 vs 47 -> 46; Private Bytes 115.7 -> 425.4
+  vs 115.8 -> 436.7 MB. The growth is pre-existing and unchanged by S5/S6 (neither wave touches
+  the window lifecycle); it remains an open item.
+
+### Allocation per tick: UNVERIFIED
+
+The shipped release binary has no allocation counter, and a global allocator shim would change
+the measured object and the release profile, so "allocation per tick" is **not measured**. The
+proxies are idle CPU (the 20 Hz tick is the dominant idle wake) and Private Bytes drift: full
+window 4.79% -> 2.50% CPU (-48%) and tray 0.73% -> 0.21% (-71%), with flat Private Bytes
+(~98 MB) over the 15 s windows. The P-19/P-21 caching claims remain code-reviewed and
+unit-tested, not allocation-counted; `cargo test --lib ui::` passes 103/103 on this tree.
+
+### Open items
+
+- Tray reopen x20 grows Private Bytes from ~116 MB to ~425/437 MB and handles by ~119-149 in
+  both builds: pre-existing, not introduced by S5/S6.
+- The small-file batch wall is +7% (p90 +9%) with lower CPU/MB; watch in the next matrix.
+- The resume cell uses more CPU in the current build (718.8 -> 1,312.5 ms in the first
+  lifecycle run, 812.5 -> 1,562.5 ms in the salted one). The number spans kill, relaunch and UI
+  automation, not just the download engine; watch it in the next matrix.
+- The installed 0.1.9 app was never touched; every run used a portable copy. Installing the
+  local 0.1.10 Setup remains the owner's click.
