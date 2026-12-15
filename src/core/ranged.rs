@@ -1472,6 +1472,15 @@ impl DownloadEngine {
         let mut pending: Option<PendingSingleStreamWrite> = None;
 
         loop {
+            // P-14: commit a finished in-flight write as soon as it lands instead of waiting for
+            // the next 512 KiB hand-off. Otherwise `live_bytes` (progress, speed sampling and the
+            // pause/abort paths) lags a whole buffer, and a small single-stream download would
+            // publish its first progress only at EOF. `is_finished` keeps this a cheap poll: a
+            // still-running write is left alone and drained by the next hand-off or exit.
+            if pending.as_ref().is_some_and(|p| p.handle.is_finished()) {
+                drain_pending_single_stream(&mut pending, &mut spare_buf, &mut offset, live_bytes)
+                    .await?;
+            }
             tokio::select! {
                 biased;
                 _ = cancel_watch.changed() => {
