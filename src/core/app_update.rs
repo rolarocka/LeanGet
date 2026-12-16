@@ -662,8 +662,12 @@ pub fn download(
     manager
         .download_updates(update, Some(progress))
         .map_err(|err| format!("Update download failed: {err}"))?;
-    match record_staged_package(update) {
-        Ok(()) => Ok(()),
+    let staged = measure_staged_package(update).and_then(|staged| {
+        record_staged_package(&staged)?;
+        Ok(staged)
+    });
+    match staged {
+        Ok(_) => Ok(()),
         Err(err) => {
             // Quarantine the staged package: leaving it in place would let the
             // next check short-circuit to Ready and apply it without the digest
@@ -712,13 +716,14 @@ fn package_hash_matches(expected: &str, actual: &str) -> bool {
     !expected.trim().is_empty() && expected.eq_ignore_ascii_case(actual)
 }
 
-/// Size and SHA-256 that the authenticated update feed announced for one package.
+/// Size and SHA-256 LeanGet recorded for one staged package at the end of its verified download.
 ///
 /// Velopack's `get_update_pending_restart` rebuilds its asset from the package on disk with
 /// `local_path_to_asset`, which hard-codes `SHA256: String::new()` (velopack 1.2.161), so the
 /// pending asset itself carries no digest to compare against at apply time (P1-1). LeanGet
-/// records the signed-feed values here after a successful download and re-checks the staged
-/// package against them immediately before applying.
+/// records the digest of the staged bytes here after a successful download (the signed-feed
+/// digest for a full download, the measured digest of the re-packed full package for a delta
+/// download) and re-checks the staged package against it immediately before applying.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct StagedPackage {
     version: String,
@@ -750,19 +755,77 @@ fn staged_package_for(update: &PackageUpdate) -> Option<StagedPackage> {
     })
 }
 
-/// Persists the authenticated-feed digest after a successful download. A failed
-/// write is fatal to the download: without the record the apply step would have
-/// to accept the staged package on Velopack's download-time check alone, and a
-/// package swapped in between would then go unverified. A feed that carries no
-/// valid digest is refused the same way (the caller quarantines the package).
-fn record_staged_package(update: &PackageUpdate) -> Result<(), String> {
-    let Some(staged) = staged_package_for(update) else {
-        return Err(
-            "update feed carries no valid SHA-256 for the package; refusing to stage it"
-                .to_string(),
-        );
-    };
-    let bytes = toml::to_string(&staged)
+/// Measures the package Velopack left in the packages directory after a successful download
+/// and turns it into the record the apply step re-checks against.
+fn measure_staged_package(update: &PackageUpdate) -> Result<StagedPackage, String> {
+    let name = &update.TargetFullRelease.FileName;
+    if !is_plain_asset_name(name) {
+        return Err(format!(
+            "invalid package name {name:?} in the update feed; refusing to stage it"
+        ));
+    }
+    let locator = velopack::locator::auto_locate_app_manifest(
+        velopack::locator::LocationContext::FromCurrentExe,
+    )
+    .map_err(|err| format!("could not locate the Velopack install: {err}"))?;
+    let package = locator.get_packages_dir().join(name);
+    let sha256 = crate::core::hash::compute_sha256_hex(&package)
+        .map_err(|err| format!("could not hash the downloaded update package {name}: {err}"))?;
+    let size = std::fs::metadata(&package)
+        .map_err(|err| format!("could not read the downloaded update package {name}: {err}"))?
+        .len();
+    staged_record_from_download(update, &sha256, size)
+}
+
+/// Digest record for a package Velopack just staged, built from the bytes on disk.
+///
+/// A full download is checksum-verified by Velopack against the signed feed, so the measured
+/// bytes equal the feed's SHA-256 and size. A delta download patches the installed base
+/// package with the checksum-verified delta and re-packs a new full package whose bytes and
+/// size differ from the published full release (observed for 0.1.11 -> 0.1.12: 8,257,957 B /
+/// `6a4616f0...` against 8,056,778 B / `6d1c5052...`), so the full release's feed digest does
+/// not describe it. Either way the record binds the bytes the verified download produced to
+/// the bytes re-checked right before applying (P1-1, LG-004); a full download whose bytes do
+/// not match the feed digest is refused.
+fn staged_record_from_download(
+    update: &PackageUpdate,
+    measured_sha256: &str,
+    measured_size: u64,
+) -> Result<StagedPackage, String> {
+    let feed = staged_package_for(update).ok_or_else(|| {
+        "update feed carries no valid SHA-256 for the package; refusing to stage it".to_string()
+    })?;
+    let measured_sha256 = measured_sha256.trim().to_ascii_lowercase();
+    if measured_sha256.len() != 64 || !measured_sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("staged update package has no valid SHA-256; refusing to stage it".to_string());
+    }
+    if package_hash_matches(&feed.sha256, &measured_sha256)
+        && (feed.size == 0 || feed.size == measured_size)
+    {
+        return Ok(feed);
+    }
+    if update.BaseRelease.is_some() && !update.DeltasToTarget.is_empty() {
+        // Delta path: Velopack verified the delta file against the signed feed, patched the
+        // local base package and re-packed the result; record those exact bytes.
+        return Ok(StagedPackage {
+            version: feed.version,
+            file_name: feed.file_name,
+            sha256: measured_sha256,
+            size: measured_size,
+        });
+    }
+    Err(format!(
+        "staged update package is {measured_size} bytes with SHA-256 {measured_sha256}, but the signed feed announced {} bytes with {}; refusing to stage it",
+        feed.size, feed.sha256
+    ))
+}
+
+/// Persists the staged-package digest record. A failed write is fatal to the
+/// download: without the record the apply step would have to accept the staged
+/// package on Velopack's download-time check alone, and a package swapped in
+/// between would then go unverified (the caller quarantines the package).
+fn record_staged_package(staged: &StagedPackage) -> Result<(), String> {
+    let bytes = toml::to_string(staged)
         .map_err(|err| format!("could not serialise the staged-package digest: {err}"))?;
     crate::io::atomic_fs::write_atomic(&staged_package_path(), bytes.as_bytes())
         .map_err(|err| format!("could not persist the staged-package digest: {err}"))
@@ -786,11 +849,11 @@ fn read_staged_package_strict() -> Result<Option<StagedPackage>, String> {
         .map_err(|err| format!("staged-package digest record is corrupt: {err}"))
 }
 
-/// Picks the digest the staged package must match: only the signed-feed
-/// digest LeanGet recorded at download time. A digest carried on the pending
-/// asset itself comes from the local package manifest, not the signed feed,
-/// so it is never an authenticated source. `None` means no authenticated
-/// digest is available and the apply must be refused.
+/// Picks the digest the staged package must match: only the digest LeanGet
+/// recorded at download time. A digest carried on the pending asset itself
+/// comes from the local package manifest, never from an authenticated source,
+/// so it is never used. `None` means no recorded digest is available and the
+/// apply must be refused.
 fn expected_staged_digest(
     pending: &VelopackAsset,
     record: Option<&StagedPackage>,
@@ -843,12 +906,14 @@ fn verify_staged_package(
     Ok(())
 }
 
-/// Re-verifies the pending package on disk against the SHA-256 the authenticated feed announced
-/// when LeanGet downloaded it (LG-004). Velopack 1.2.161 checks the same digest at download time
-/// (`verify_package_checksum`), but `get_update_pending_restart` rebuilds the asset with an empty
-/// `SHA256`, so that value cannot be the pre-apply source (P1-1). This second check closes the
-/// window in which the staged package in `%LOCALAPPDATA%\LeanGet.App\packages\` could be swapped
-/// between download and restart/exit-apply. A package without a matching
+/// Re-verifies the pending package on disk against the digest LeanGet recorded when it
+/// downloaded the update (the signed feed's SHA-256 for a full download, or the measured digest
+/// of the delta-reconstructed package; LG-004). Velopack 1.2.161 checks the feed digest at
+/// download time (`verify_package_checksum`), but `get_update_pending_restart` rebuilds the asset
+/// with an empty `SHA256`, so that value cannot be the pre-apply source (P1-1). This second
+/// check closes the window in which the staged package in
+/// `%LOCALAPPDATA%\LeanGet.App\packages\` could be swapped between download and
+/// restart/exit-apply. A package without a matching
 /// `pending_update.toml` (legacy or planted) is discarded and must be
 /// re-downloaded through the signed feed; it is never applied on readability
 /// alone. The feed itself is authenticated by the pinned Ed25519 signature
@@ -1391,5 +1456,135 @@ mod tests {
         assert!(verify_staged_package_with_record(&pending, &path, Some(&stale)).is_err());
         let empty = staged("0.1.8", "pkg.nupkg", "", size);
         assert!(verify_staged_package_with_record(&pending, &path, Some(&empty)).is_err());
+    }
+
+    fn staged_update(
+        version: &str,
+        file_name: &str,
+        sha256: &str,
+        size: u64,
+        delta: bool,
+    ) -> PackageUpdate {
+        let target = VelopackAsset {
+            PackageId: "LeanGet.App".to_string(),
+            Version: version.to_string(),
+            Type: "Full".to_string(),
+            FileName: file_name.to_string(),
+            SHA256: sha256.to_string(),
+            Size: size,
+            ..Default::default()
+        };
+        if delta {
+            PackageUpdate {
+                TargetFullRelease: target,
+                BaseRelease: Some(VelopackAsset {
+                    PackageId: "LeanGet.App".to_string(),
+                    Version: "0.1.11".to_string(),
+                    Type: "Full".to_string(),
+                    FileName: "LeanGet.App-0.1.11-full.nupkg".to_string(),
+                    ..Default::default()
+                }),
+                DeltasToTarget: vec![VelopackAsset {
+                    PackageId: "LeanGet.App".to_string(),
+                    Version: version.to_string(),
+                    Type: "Delta".to_string(),
+                    FileName: format!("LeanGet.App-{version}-delta.nupkg"),
+                    ..Default::default()
+                }],
+                IsDowngrade: false,
+            }
+        } else {
+            PackageUpdate {
+                TargetFullRelease: target,
+                BaseRelease: None,
+                DeltasToTarget: Vec::new(),
+                IsDowngrade: false,
+            }
+        }
+    }
+
+    #[test]
+    fn full_download_records_the_feed_digest_of_the_staged_bytes() {
+        let feed_sha = "A".repeat(64);
+        let update = staged_update("0.1.12", "LeanGet.App-0.1.12-full.nupkg", &feed_sha, 100, false);
+        let record = staged_record_from_download(&update, &feed_sha.to_ascii_lowercase(), 100)
+            .expect("full download matches the feed");
+        assert_eq!(record.sha256, feed_sha.to_ascii_lowercase());
+        assert_eq!(record.size, 100);
+        assert_eq!(record.file_name, "LeanGet.App-0.1.12-full.nupkg");
+        assert_eq!(record.version, "0.1.12");
+    }
+
+    #[test]
+    fn full_download_that_differs_from_the_feed_digest_is_refused() {
+        let update = staged_update(
+            "0.1.12",
+            "LeanGet.App-0.1.12-full.nupkg",
+            &"a".repeat(64),
+            100,
+            false,
+        );
+        let err = staged_record_from_download(&update, &"b".repeat(64), 100)
+            .expect_err("a full download must match the signed feed");
+        assert!(err.contains("refusing to stage"), "{err}");
+        let size_err = staged_record_from_download(&update, &"a".repeat(64), 101)
+            .expect_err("a full download's size must match the signed feed");
+        assert!(size_err.contains("refusing to stage"), "{size_err}");
+    }
+
+    #[test]
+    fn delta_download_records_the_reconstructed_package_digest() {
+        // 0.1.12 observed: the delta-reconstructed full package is 8,257,957 B with SHA-256
+        // 6a4616f0..., while the feed's full asset is 8,056,778 B with SHA-256 6d1c5052....
+        let feed_sha = "6d1c5052".repeat(8);
+        let reconstructed_sha = "6a4616f0".repeat(8);
+        let update = staged_update(
+            "0.1.12",
+            "LeanGet.App-0.1.12-full.nupkg",
+            &feed_sha,
+            8_056_778,
+            true,
+        );
+        let record = staged_record_from_download(&update, &reconstructed_sha, 8_257_957)
+            .expect("a delta-reconstructed package is recorded by its measured bytes");
+        assert_eq!(record.sha256, reconstructed_sha);
+        assert_eq!(record.size, 8_257_957);
+        assert_eq!(record.file_name, "LeanGet.App-0.1.12-full.nupkg");
+        assert_eq!(record.version, "0.1.12");
+    }
+
+    #[test]
+    fn delta_fallback_full_download_keeps_the_feed_digest() {
+        // Velopack falls back to downloading the full package when the delta fails; those
+        // bytes match the feed digest even though the update carries a delta list.
+        let feed_sha = "c".repeat(64);
+        let update = staged_update(
+            "0.1.12",
+            "LeanGet.App-0.1.12-full.nupkg",
+            &feed_sha,
+            100,
+            true,
+        );
+        let record = staged_record_from_download(&update, &feed_sha, 100)
+            .expect("fallback full download matches the feed");
+        assert_eq!(record.sha256, feed_sha);
+        assert_eq!(record.size, 100);
+    }
+
+    #[test]
+    fn staged_record_requires_a_valid_feed_digest_and_measured_digest() {
+        let update = staged_update("0.1.12", "LeanGet.App-0.1.12-full.nupkg", "", 100, true);
+        let err = staged_record_from_download(&update, &"d".repeat(64), 100)
+            .expect_err("a feed without a digest must not stage");
+        assert!(err.contains("no valid SHA-256"), "{err}");
+
+        let valid = staged_update(
+            "0.1.12",
+            "LeanGet.App-0.1.12-full.nupkg",
+            &"e".repeat(64),
+            100,
+            true,
+        );
+        assert!(staged_record_from_download(&valid, "not-a-digest", 100).is_err());
     }
 }
