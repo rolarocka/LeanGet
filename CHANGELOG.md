@@ -4,6 +4,11 @@ All notable changes to **LeanGet** are documented in this file.
 
 ## [Unreleased]
 
+## [0.1.12] - 2026-12-16
+
+### Fixed
+- **Elevated start blocked by the discovery-file owner check (RUNBOOK §99):** a process started with an elevated admin token (Windows Sandbox, "Run as administrator") never got past the single-instance gate. Windows stamps a file created without an explicit owner with the token owner — the Administrators group for an elevated token — while `file_is_owned_by_current_user` only accepted the token user SID, so `published_pipe_name()` returned `None` right after the claim and the app logged `single-instance: discovery claim lost to a concurrent start; exiting` (exit code 1). The owner check now accepts both identities of the current token (user and token owner); the discovery file's DACL and the pipe trust checks are unchanged. Found by a fresh Windows Sandbox run of 0.1.10: setup exit 0, version 0.1.10, app exited 1; the sandbox re-run of 0.1.12 starts, serves IPC and stays up.
+
 ## [0.1.11] - 2026-12-16
 
 ### Fixed
