@@ -16,11 +16,11 @@ LG-001–LG-015 and a local rebuild with an Ed25519-signed feed (sections 25, 24
 
 | Item | State |
 |---|---|
-| Version | `main` is at **0.1.11**; GitHub Release **v0.1.11** is published 2026-12-16 (tag `v0.1.11` -> `9861c0b`, local build, section 98), marked *Latest*: Setup SHA-256 `231c096b…`, portable ZIP `6fc7a1a5…`, full nupkg `fd2a5248…`, delta 0.1.10->0.1.11 `77f19c58…`, all digests verified against `SHA256SUMS.txt`, signed feed incl. `releases.win.json.sig`. Includes the tray reopen leak fix (section 97); the installed copy was updated to 0.1.11. Earlier releases: **v0.1.10** (2026-12-15, tag `v0.1.10` -> `a9a06ec`, section 96; contains 0.1.8 and 0.1.9), **v0.1.7** (2026-12-06, tag `v0.1.7` -> `a29451e`, section 23; contains 0.1.5 and 0.1.6), `v0.1.4` (2026-12-02, `45a6bb2`, Setup `959a4117…e11baf`) and `v0.1.0`-`v0.1.3` (0.1.0-0.1.2 need the VC++ runtime, section 10). Version sites: `Cargo.toml`, `Cargo.lock`, extension `manifest.json`. Go-live preparation lives in `docs/GO-LIVE.md`. |
+| Version | `main` is at **0.1.13**; GitHub Release **v0.1.13** is published 2026-12-16 (tag `v0.1.13` -> `edf7181`, local build, section 100), marked *Latest*: Setup SHA-256 `26f45cfb…`, portable ZIP `97793198…`, full nupkg `40d5d722…`, delta 0.1.12->0.1.13 `ea630966…`, all digests verified against `SHA256SUMS.txt`, signed feed incl. `releases.win.json.sig`. Includes the delta-update digest fix (section 100) and 0.1.12's elevated-start owner-check fix (section 99). Earlier releases: **v0.1.12** (2026-12-16, tag `v0.1.12` -> `72bb0ff`, section 99), **v0.1.11** (2026-12-16, tag `v0.1.11` -> `9861c0b`, section 98), **v0.1.10** (2026-12-15, tag `v0.1.10` -> `a9a06ec`, section 96; contains 0.1.8 and 0.1.9), **v0.1.7** (2026-12-06, tag `v0.1.7` -> `a29451e`, section 23; contains 0.1.5 and 0.1.6), `v0.1.4` (2026-12-02, `45a6bb2`, Setup `959a4117.e11baf`) and `v0.1.0`-`v0.1.3` (0.1.0-0.1.2 need the VC++ runtime, section 10). Version sites: `Cargo.toml`, `Cargo.lock`, extension `manifest.json`. Go-live preparation lives in `docs/GO-LIVE.md`. |
 | Repository | GitHub `rolarocka/LeanGet`, **public since 2026-12-15** (Gate 1, section 96). Only `main` exists; work lands there directly (section 2). |
-| GitHub Actions | **Working again (2026-12-06).** The `v0.1.7` tag run `47649964205` executed the pipeline and failed only in *Tracked-file whitespace*, because the runner appends `exit $LASTEXITCODE` to every pwsh step and `git grep` exits 1 on a clean scan; fixed in `0266bff`. The billing block from November no longer applies. A tag push now starts a real build; since 2026-12-09 the job refuses to publish when the tag already has release assets (asset immutability, AIO P2-2), and `SHA256SUMS.txt` records the source commit (section 27). The 2026-12-14 branch dispatches and the `v0.1.10` tag run `49665400063` (2026-12-15) were not started because GitHub Actions was billing-blocked at that time (account payment/spending limit; check-run annotation). The `v0.1.11` tag run `49671465669` (2026-12-16) passed `audit-dependencies` and stopped in `build-windows` at *Refuse to replace an already published release* (the release already had its assets), publish skipped (section 98). |
+| GitHub Actions | **Working again (2026-12-06).** The `v0.1.7` tag run `47649964205` executed the pipeline and failed only in *Tracked-file whitespace*, because the runner appends `exit $LASTEXITCODE` to every pwsh step and `git grep` exits 1 on a clean scan; fixed in `0266bff`. The billing block from November no longer applies. A tag push now starts a real build; since 2026-12-09 the job refuses to publish when the tag already has release assets (asset immutability, AIO P2-2), and `SHA256SUMS.txt` records the source commit (section 27). The 2026-12-14 branch dispatches and the `v0.1.10` tag run `49665400063` (2026-12-15) were not started because GitHub Actions was billing-blocked at that time (account payment/spending limit; check-run annotation). The `v0.1.11` tag run `49671465669` (2026-12-16) passed `audit-dependencies` and stopped in `build-windows` at *Refuse to replace an already published release* (the release already had its assets), publish skipped (section 98). The `v0.1.11` tag run `49671465669` (2026-12-16) passed `audit-dependencies` and stopped in `build-windows` at *Refuse to replace an already published release*, publish skipped (section 98); the `v0.1.12` tag run `49744327808` behaved the same way (section 99); the `v0.1.13` tag run `49749455082` is recorded in section 100. |
 | Release assets | `LeanGet.App-win-Setup.exe`, `LeanGet.App-<version>-full.nupkg` (plus `-delta.nupkg` when the previous Velopack release could be downloaded), `releases.win.json`, `assets.win.json`, `RELEASES`, `LeanGet-v<version>-win64-portable.zip`, `SHA256SUMS.txt`, built by `packaging/release-local.ps1`. The standalone exe is no longer published (decided 2026-12-01). |
-| In-app update | Installed copies: Velopack via `github.com/rolarocka/LeanGet/releases/latest/download/releases.win.json` (`src/core/app_update.rs`); portable/dev: `api.github.com/.../releases/latest`. Repository public since 2026-12-15: the anonymous feed answers 200 and its signature verifies against the pinned key (section 96); the full in-app update flow (Gate 2, Windows Sandbox) is still UNVERIFIED. **Every release must carry the Velopack feed files**, or installed copies stop seeing updates. |
+| In-app update | Installed copies: Velopack via `github.com/rolarocka/LeanGet/releases/latest/download/releases.win.json` (`src/core/app_update.rs`); portable/dev: `api.github.com/.../releases/latest`. Repository public since 2026-12-15: the anonymous feed answers 200 and its signature verifies against the pinned key. Windows Sandbox 2026-12-16: fresh installs of 0.1.12 and 0.1.13 start elevated (section 99), feed and delta URLs answer 200 from inside the sandbox, and the 0.1.12 -> 0.1.13 delta-reconstructed package was applied through LeanGet's real exit path (`apply_pending_on_exit`, section 100). The Settings -> Updates click path (Check / Download / Restart to update) is still UNVERIFIED. **Every release must carry the Velopack feed files**, or installed copies stop seeing updates. |
 | Code signing | **Decided 2026-12-01: no signing.** The README explains the SmartScreen dialog and the `SHA256SUMS.txt` check. A later Microsoft Store listing would be signed by the Store. **Revisit due 2026-12-06 (LG-004 outcome):** Velopack verifies the feed size/SHA-256 at download and LeanGet re-checks the staged package against that signed-feed digest recorded in `%APPDATA%\LeanGet\pending_update.toml` before apply (a package staged without the record falls back to the download-time check) — sound against transport/local tampering, but a compromised feed+release still passes (single trust anchor in `PRIVACY.md` section 2), so the signing decision is triggered for revisit (Azure Trusted Signing / OV certificate / SignPath). Blocked on an owner-provided certificate; no code change until one exists. |
 | Wave 3 decisions (2026-12-06) | **Repository public:** done 2026-12-15 (section 96); releases and the live feed answer anonymously. **Store IDs:** stay `None` until both listings are live (`STORE-LISTING.md` section 3 go-live steps, incl. manifest-key custody). **DPAPI:** referrer sealing implemented 2026-12-06 (`src/io/dpapi.rs`, migration-safe, drop-on-unseal-failure); download URLs incl. signed query tokens remain plaintext per `PRIVACY.md` section 5 (accepted risk since S-01). |
 | Refactor waves 1-3 (2026-12-07) | Shared `DebouncedWriter` for config + state persistence (facade API unchanged, `shutdown_bounded` asymmetry kept), one canonical `Content-Range` parser in `src/core/http.rs` with lax fallbacks for legacy callers, and blocking filesystem probes/deletes moved off the state lock and GPUI handlers (`spawn_blocking`, fire-and-forget). Windows gates verified on 2026-12-07 and both live UI walks on 2026-12-08 (Finalizing-cancel click, MiniView tab walk and pill keyboard). The pill walk exposed a stale focus handle and was fixed in `src/ui/mini_view.rs`. Section 25 and `HANDOFF-2026-12-07.md`. |
@@ -5387,3 +5387,139 @@ Chrome/Brave/Edge keys and `leanget-host.json` are unchanged; the packages folde
 **Open items:** Gate 2 (in-app update flow in a Windows Sandbox / fresh VM) remains UNVERIFIED;
 with the delta package now published it should be re-run there (0.1.10 -> 0.1.11 exercises the
 delta path). Authenticode signing remains open (Gate 4).
+
+## 99. Elevated start blocked by the discovery-file owner check; release 0.1.12 - 2026-12-16
+
+Found by the Gate 2 Windows Sandbox run with 0.1.10 (fresh Windows 11 Enterprise LTSC,
+`WDAGUtilityAccount`). `LeanGet.App-0.1.10-win-Setup.exe --silent` exited 0 and installed
+0.1.10 (`sq.version`), but the app exited with code 1 in the same millisecond as the
+single-instance claim:
+
+    08:18:15.280 start v0.1.10 pid=5696 ...
+    08:18:15.280 single-instance: primary
+    08:18:15.280 single-instance: discovery claim lost to a concurrent start; exiting
+
+A second start logged `single-instance: forwarding failed: the IPC pipe name is claimed but
+the owner is unreachable`; the host ping answered `{"ok":false,"error":"LeanGet did not
+publish an IPC pipe"}` and `%LOCALAPPDATA%\LeanGet\ipc-pipe` stayed behind. The discovery
+file held the valid pipe name; `icacls` showed its owner as `VORDEFINIERT\Administratoren`
+(`S-1-5-32-544`) while the DACL granted the user full access, and `whoami /groups` showed
+the high integrity level (`S-1-16-12288`).
+
+Root cause: the Sandbox account runs elevated, so Windows stamped the newly created discovery
+file with the token **owner** (the Administrators group) rather than the token **user**
+(`S-1-5-21-...-504`). `file_is_owned_by_current_user` (`src/io/ipc.rs`) compared the file
+owner only against `token_user_sid_string`, so `published_pipe_name()` returned `None`
+right after `claim_single_instance` had created the file itself, and the post-claim re-check
+(`src/main.rs`, "discovery claim lost to a concurrent start; exiting") failed the start. This
+hit every elevated start (Windows Sandbox, "Run as administrator"); the non-elevated host start
+never saw it, and smoke runs skip the single-instance gate.
+
+Fix: `src/io/ipc_trust.rs` gains `token_owner_sid_string` / `current_token_owner_sid_string`
+(`TokenOwner` via the shared `token_info_buffer` / `sid_to_string` helpers; the host build
+includes the file directly, so the two owner helpers carry `#[allow(dead_code)]`).
+`file_is_owned_by_current_user` now accepts either identity of the current process token
+(`owner_matches_current_token`: token user SID or token owner SID, case-insensitive). The
+discovery file's DACL, `create_private_claim_file` and the pipe trust checks are unchanged.
+Tests: `owner_check_accepts_user_and_token_owner_but_not_foreign_sids`,
+`token_owner_sid_is_available`. `scripts/verify.ps1`: PASS (12 gates, 157.8 s).
+
+**Release 0.1.12:** build commit `72bb0ff` (fix `e63608b` + version bump), tag `v0.1.12`,
+published 2026-12-16 with the 9 usual assets: Setup 15,571,402 B SHA-256 `221b6c21.`, portable
+ZIP 5,836,590 B `a234c18b.`, full nupkg 8,056,778 B `6d1c5052.`, delta 0.1.11->0.1.12
+505,380 B `0a927726.` (4 patched, 19 unchanged), signed feed `c6a1e9eb.` + `.sig`. All
+assets were downloaded from the release, re-hashed against `SHA256SUMS.txt` and the feed
+signature verified against the pinned key; anonymous feed, `.sig`, Setup and delta URLs
+answered 200. CI run `49744327808`: `audit-dependencies` and `Security audit` succeeded,
+`build-windows` stopped at *Refuse to replace an already published release*, publish skipped.
+
+**Sandbox check (0.1.12, fresh Windows 11 Enterprise LTSC, elevated `WDAGUtilityAccount`):**
+Setup `--silent` exit 0, `sq.version` 0.1.12, `current\leanget.exe` 12,640,768 B SHA-256
+`95ecf520.` and `current\leanget-host.exe` 372,224 B `14200702.` equal the `lib/app/` entries
+of the full nupkg. The app starts: `single-instance: primary`, the sentinel window fails with
+DirectX `0x8007000E` and `open_window_with_fallback` retries without DirectComposition
+(`full view open`), window title `LeanGet`, IPC ping answers
+`{"ok":true,"error":null,"protocol":1,"app_version":"0.1.12"}`. After a hard kill the second
+start comes up the same way; the signed feed and the delta nupkg URL answer 200 anonymously
+from inside the sandbox. The 0.1.11 -> 0.1.12 delta was exercised with the updater's own
+commands: `Update.exe patch --old <installed 0.1.11 full> --delta <0.1.12 delta> --output
+<...-full.partial>` exited 0 and produced a re-packed full package of 8,257,957 B with SHA-256
+`6a4616f0.` (not byte-identical to the published 8,056,778 B / `6d1c5052.` full package — see
+section 100); `Update.exe apply` of that package exited 0, `sq.version` became 0.1.12, the
+installed exe/host hashes matched the 0.1.12 binaries, the log showed `velopack:
+after-update 0.1.12` and the repaired bridge path `...\current\leanget-host.exe`, and the
+app started elevated and answered the IPC ping with `app_version` 0.1.12.
+
+**Open after 0.1.12:** the installed host copy stayed on 0.1.11 while the app was running
+(install 0.1.13 once it is closed); the Settings -> Updates click path is still unclicked (Gate
+2); the delta-reconstruction digest mismatch is fixed in 0.1.13 (section 100).
+
+## 100. In-app delta updates refused by the staged-package digest check; release 0.1.13 - 2026-12-16
+
+Found while exercising the 0.1.11 -> 0.1.12 delta in the Windows Sandbox (section 99). On an
+installed copy, `packages\` holds the current full package (`LeanGet.App-0.1.11-full.nupkg`).
+Velopack's `check_for_updates` finds the `Delta` asset for the new version and returns an
+update with `BaseRelease` + `DeltasToTarget`; `download_updates` checks the delta against the
+signed feed, runs `Update.exe patch --old <base full> --delta <delta> --output
+<target-full.partial>` (per-file SHA-1 + size in the delta's `.shasum` entries) and renames
+the result to the target full name. The re-packed package is **not** byte-identical to the
+published full package, and Velopack does not verify it against the full asset's feed digest:
+
+- 0.1.11 -> 0.1.12: reconstructed 8,257,957 B SHA-256 `6a4616f0.` vs published full 8,056,778 B
+  `6d1c5052.`.
+- 0.1.12 -> 0.1.13: reconstructed 8,260,047 B SHA-256 `cdbdcba6.` vs published full 8,058,422 B
+  `40d5d722.`.
+
+LeanGet's `staged_package_for(update)` built the `pending_update.toml` record from the feed's
+**full asset** SHA-256/size, and `verify_pending_package` (P1-1 / LG-004) compares the staged
+package on disk with that record before `restart_to_apply` / `apply_pending_on_exit`. For a
+delta-staged package the check fails ("has N bytes, but the signed feed announced M" or
+"failed its integrity check"), and the mismatch handler deletes the package and the record, so
+the next download repeats the same delta. That would break the in-app update on every install
+whose `packages\` folder holds the previous full package (all Setup installs; the 0.1.10 ->
+0.1.11 delta had the same shape and the same bug in 0.1.10/0.1.11).
+
+Fix (`src/core/app_update.rs`): after `download_updates` returns Ok, `measure_staged_package`
+hashes and sizes the package Velopack left in `packages\`, and `staged_record_from_download`
+builds the record. Bytes matching the feed's full digest (full download, or Velopack's full
+fallback after a failed delta) keep the feed record; if the update carries a delta strategy
+(`BaseRelease` plus non-empty `DeltasToTarget`) and the bytes differ, the record stores the
+measured SHA-256 and size; any other mismatch, an invalid digest, or a record write failure is
+refused and quarantines the package. `pending_update.toml`'s format and the pre-apply
+verification are unchanged. Tests: `full_download_records_the_feed_digest_of_the_staged_bytes`,
+`full_download_that_differs_from_the_feed_digest_is_refused`,
+`delta_download_records_the_reconstructed_package_digest`,
+`delta_fallback_full_download_keeps_the_feed_digest`,
+`staged_record_requires_a_valid_feed_digest_and_measured_digest`.
+`scripts/verify.ps1`: PASS (12 gates, 134.3 s).
+
+**Release 0.1.13:** build commit `edf7181` (fix `0ee7492` + version bump), tag `v0.1.13`
+(tag object `a7e44822.`), published 2026-12-16T08:03:31Z with 9 assets: Setup 15,573,046 B
+SHA-256 `26f45cfb.`, portable ZIP 5,838,672 B `97793198.`, full nupkg 8,058,422 B `40d5d722.`,
+delta 0.1.12 -> 0.1.13 725,382 B `ea630966.` (4 patched, 19 unchanged), signed feed
+`f8edac5d.` + `.sig`. All assets were downloaded again from the release, re-hashed against
+`SHA256SUMS.txt` and the feed signature verified against the pinned key; anonymous feed,
+`.sig`, Setup and delta URLs answered 200; `releases/latest` returns `v0.1.13` (not draft,
+not prerelease); `target_commitish` was patched to `edf71816`; the tag push started CI run
+`49749455082`.
+
+**Sandbox check (0.1.13, fresh Windows 11 Enterprise LTSC, elevated `WDAGUtilityAccount`):**
+0.1.12 Setup installs (exit 0, `sq.version` 0.1.12, `packages\LeanGet.App-0.1.12-full.nupkg`
+8,056,778 B `6d1c5052.`), the 0.1.13 delta is patched with `Update.exe patch` (exit 0,
+reconstructed 8,260,047 B `cdbdcba6.`), and `pending_update.toml` is written with that
+measured SHA-256/size exactly as the fixed `download()` records it. With
+`close_behavior = "quit"`, the real 0.1.12 app starts elevated (`primary`, DirectComposition
+sentinel `0x8007000E` -> retry -> `full view open`, ping `app_version` 0.1.12) and a
+`WM_CLOSE` to its main window runs the normal quit path: `gpui loop returned, mode=Quit`,
+exit code 0, log `velopack: update 0.1.13 applies after exit`. The updater applies the
+package; the log shows `velopack: after-update 0.1.13` and
+`velopack: bridge -> ...\current\leanget-host.exe`; `sq.version` is 0.1.13; `current\leanget.exe`
+(12,644,352 B `d7068e16.`) and `current\leanget-host.exe` (372,224 B `d6bd4987.`) equal the
+`lib/app/` entries of the 0.1.13 full nupkg. The 0.1.13 app starts elevated (`LeanGet` window)
+and the IPC ping answers `app_version` 0.1.13. No script errors.
+
+**Still open:** the Settings -> Updates click path (Check -> Download -> Restart to update) was
+not clicked; the sandbox runs covered feed/delta reachability (0.1.12), `Update.exe patch`,
+the fixed record format and exit-apply through the real app (0.1.13), the hook/bridge repair and
+start/IPC of the new version. The installed host copy is still 0.1.11 while the app is running (install 0.1.13
+when closed). The UI path and the restart-to-apply variant remain the Gate 2 gaps.

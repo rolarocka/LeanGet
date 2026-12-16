@@ -3,8 +3,10 @@
 _Status: steps 1–4 and 7 are done (fact check and Windows Sandbox spike 2026-11-29, product integration
 and packaging 2026-11-30), and the real package was verified by the owner in Windows Sandbox on
 2026-12-01 (install, run, uninstall). Spike verdict: keep **Velopack**. Pack id decided:
-**`LeanGet.App`**. Step 5 (in-app update flow) is next; the hook check got its second version
-(0.1.4) and a sandbox `update` phase, see the notes below. The Inno Setup fallback script was removed in RB-28; Velopack is the only installer path.
+**`LeanGet.App`**. Step 5 (in-app update flow): the sandbox pieces (signed public feed, delta
+patch, exit-apply through the real app, `after-update` hook, bridge and start/IPC) were verified
+with 0.1.12/0.1.13 on 2026-12-16 (see Verification); the Settings click path itself is still
+unclicked. The Inno Setup fallback script was removed in RB-28; Velopack is the only installer path.
 Releases ship the Setup and the portable ZIP; the standalone exe was dropped on 2026-12-01._
 
 > 2026-12-02: a rebuilt 0.1.4 Setup installed over 0.1.4 on the host (`velopack: after-install
@@ -211,10 +213,29 @@ Run in Windows Sandbox or a clean VM, never on the owner's machine (RUNBOOK trap
 > open: the update check in the sandbox `update` phase (0.1.4 Setup vs install) and the browser
 > handoff through the installed `current\leanget-host.exe`.
 >
-> Update 2026-12-06 (LG-005): the in-app Check→Download→Restart / quit-apply end-to-end run is
-> still **not recorded** — it needs a sandbox with a reachable test feed (the repository is
-> private; the live feed answers 404 anonymously). Do not claim it proven until a recorded run
-> (feed URL, versions, `velopack: after-update` log line, bridge keys) lands here.
+> 2026-12-16 (RUNBOOK sections 99, 100): the repository is public, the live feed answers 200 and
+> its signature verifies against the pinned key. Recorded sandbox runs on fresh Windows 11
+> Enterprise LTSC (elevated `WDAGUtilityAccount`):
+>
+> - 0.1.12: Setup installs (exit 0), the app starts elevated (DirectComposition retry opens the
+>   full view), window `LeanGet`, IPC ping `app_version` 0.1.12; feed, `.sig` and delta URLs
+>   answer 200 from inside the sandbox (RUNBOOK section 99).
+> - 0.1.13: 0.1.12 Setup installs; the 0.1.13 delta is patched with `Update.exe patch`
+>   (reconstructed full package 8,260,047 B `cdbdcba6.`, not byte-identical to the published
+>   8,058,422 B `40d5d722.`); a `pending_update.toml` with the measured digest/size is staged;
+>   the real 0.1.12 app (`close_behavior = "quit"`) quits via `WM_CLOSE` with exit code 0 and
+>   applies the package on exit; `leanget.log` shows `velopack: update 0.1.13 applies after exit`,
+>   `velopack: after-update 0.1.13` and the bridge line pointing at
+>   `...\current\leanget-host.exe`; `sq.version` is 0.1.13; the installed exe/host hashes equal
+>   the full nupkg entries; 0.1.13 starts elevated, window `LeanGet`, ping `app_version` 0.1.13
+>   (RUNBOOK section 100).
+> - Found and fixed on the way: the elevated-start discovery owner check (0.1.12) and the in-app
+>   delta digest record (0.1.13).
+>
+> Still **not recorded**: the Settings -> Updates -> Check -> Download -> Restart to update clicks
+> themselves and the separate restart-to-apply path through the UI. The exit-apply path was
+> exercised through the real app; its `pending_update.toml` was written with the record the fixed
+> `download()` produces (unit-tested) rather than by clicking Download.
 
 - Fresh install: Start menu entry, app starts, native-host keys point into the install folder, the
   extension loads unpacked from there and hands a download to LeanGet.

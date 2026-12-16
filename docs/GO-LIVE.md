@@ -68,6 +68,27 @@ Der Schalter selbst wurde in diesem Pass **nicht** umgelegt.
 
 ## Gate 2 — LG-005: In-App-Update live beweisen (nach Gate 1)
 
+> **Nachtrag 2026-12-16 (RUNBOOK §§99, 100):** Die Windows-Sandbox-Läufe fanden zwei Blocker.
+> Erstens beendete sich die App bei elevated Start (Sandbox-`WDAGUtilityAccount`, „Als
+> Administrator ausführen“) nach dem Single-Instance-Claim mit Exit 1, weil die Discovery-Datei
+> unter elevated Token der Administratoren-Gruppe gehört, der Owner-Check aber nur die
+> TokenUser-SID prüfte — behoben in 0.1.12. Zweitens erzeugt Velopacks Delta-Pfad
+> (`download_updates` → `Update.exe patch`) ein neu gepacktes Full-Paket, dessen Größe und
+> SHA-256 sich vom publizierten Full-Paket unterscheiden; Leangets `pending_update.toml`
+> speicherte den Feed-Digest des Full-Pakets und lehnte genau dieses Paket beim Apply ab —
+> behoben in 0.1.13 (gemessener Digest des gestagten Pakets bei Delta-Strategie, Feed-Digest
+> weiter Pflicht bei Full-Download).
+>
+> Belegt in frischer Sandbox: 0.1.12 startet elevated, Ping `app_version` 0.1.12, Feed/Delta
+> anonym 200; 0.1.12 wird per 0.1.13-Delta gepatcht, die echte 0.1.12-App beendet sich mit
+> `close_behavior = "quit"` per `WM_CLOSE` (Exit 0, `velopack: update 0.1.13 applies after
+> exit`), danach `velopack: after-update 0.1.13`, Bridge auf `current\leanget-host.exe`,
+> `sq.version` 0.1.13, exe/host-Hashes = Nupkg, 0.1.13 startet elevated und antwortet mit
+> `app_version` 0.1.13. **Weiterhin offen (Gate 2):** der Klickpfad Settings → Updates →
+> Check → Download → Restart to update selbst und der separate Restart-to-apply-Pfad über die
+> UI. `pending_update.toml` wurde im Sandbox-Lauf mit dem Record geschrieben, den das
+> gefixte `download()` erzeugt (unit-getestet), nicht durch einen Download-Klick.
+
 In Windows Sandbox oder frischer VM (nie auf dem Owner-System, RUNBOOK-Fallen 1/2):
 
 1. Setup der vorherigen Version installieren, App startet, Bridge-Schlüssel zeigen
