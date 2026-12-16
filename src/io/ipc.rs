@@ -55,8 +55,8 @@ pub use crate::io::ipc_trust::PIPE_NAME_PREFIX;
 pub use crate::io::ipc_trust::valid_pipe_name;
 use crate::io::ipc_trust::{
     OwnedProcessHandle, OwnedTokenHandle, ResponseLineError, ServerTrustError,
-    current_user_sid_string, pipe_image_matches_expected, pipe_server_image_is_leanget,
-    process_image_path, token_user_sid_string,
+    current_token_owner_sid_string, current_user_sid_string, pipe_image_matches_expected,
+    pipe_server_image_is_leanget, process_image_path, token_user_sid_string,
 };
 const MAX_PIPE_REQUEST_BYTES: usize = crate::io::ipc_trust::MAX_PIPE_RESPONSE_BYTES;
 
@@ -338,9 +338,26 @@ fn file_is_owned_by_current_user(path: &Path) -> bool {
     unsafe {
         let _ = LocalFree(Some(HLOCAL(descriptor.0)));
     }
+    let user_sid = current_user_sid_string().ok();
+    let token_owner_sid = current_token_owner_sid_string().ok();
     owner_string.is_some_and(|owner| {
-        current_user_sid_string().is_ok_and(|current| owner.eq_ignore_ascii_case(&current))
+        owner_matches_current_token(&owner, user_sid.as_deref(), token_owner_sid.as_deref())
     })
+}
+
+/// True when `owner` names this process's identity. A file created without an explicit
+/// owner gets the token owner: the user for a normal token, the Administrators group for
+/// an elevated admin token (Windows Sandbox, "Run as administrator"). Both identities of
+/// the current token are accepted; any other owner is foreign.
+fn owner_matches_current_token(
+    owner: &str,
+    user_sid: Option<&str>,
+    token_owner_sid: Option<&str>,
+) -> bool {
+    [user_sid, token_owner_sid]
+        .into_iter()
+        .flatten()
+        .any(|sid| owner.eq_ignore_ascii_case(sid))
 }
 
 /// Length-capped discovery-file read: the file holds one short pipe name, so
@@ -1599,6 +1616,32 @@ mod tests {
             r"\\Server\Share\LeanGet\leanget-host.exe",
             Path::new(r"\\?\UNC\Server\Share\LeanGet\leanget.exe")
         ), "plain UNC image must match an extended-length UNC expected path");
+    }
+
+    #[test]
+    fn owner_check_accepts_user_and_token_owner_but_not_foreign_sids() {
+        let user = "S-1-5-21-1-2-3-1001";
+        let admins = "S-1-5-32-544";
+        assert!(owner_matches_current_token(user, Some(user), Some(admins)));
+        // Elevated admin token: Windows stamps the Administrators group as file owner.
+        assert!(owner_matches_current_token(admins, Some(user), Some(admins)));
+        assert!(owner_matches_current_token(
+            "s-1-5-32-544",
+            Some(user),
+            Some(admins)
+        ));
+        assert!(!owner_matches_current_token(
+            "S-1-5-21-9-9-9-1001",
+            Some(user),
+            Some(admins)
+        ));
+        assert!(!owner_matches_current_token(admins, None, None));
+    }
+
+    #[test]
+    fn token_owner_sid_is_available() {
+        let owner = current_token_owner_sid_string().expect("token owner SID");
+        assert!(owner.starts_with("S-1-"), "unexpected owner SID: {owner}");
     }
 
     #[test]

@@ -9,9 +9,14 @@
 use std::path::Path;
 
 use windows::core::PWSTR;
-use windows::Win32::Foundation::{CloseHandle, HANDLE, HLOCAL, LocalFree};
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_INSUFFICIENT_BUFFER, HANDLE, HLOCAL, LocalFree, SetLastError,
+};
 use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
-use windows::Win32::Security::{GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser};
+use windows::Win32::Security::{
+    GetTokenInformation, PSID, TOKEN_INFORMATION_CLASS, TOKEN_OWNER, TOKEN_QUERY, TOKEN_USER,
+    TokenOwner, TokenUser,
+};
 use windows::Win32::System::Pipes::GetNamedPipeServerProcessId;
 use windows::Win32::System::Threading::{
     GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -154,40 +159,83 @@ impl Drop for OwnedTokenHandle {
     }
 }
 
-/// Returns a token's user SID as a string. The buffer and its OS allocation are owned by
-/// this function; only the copied string escapes.
-pub fn token_user_sid_string(token: HANDLE) -> Result<String, windows::core::Error> {
-    // SAFETY: the token-user buffer is sized from the API's own length query; the returned
-    // SID string is freed with `LocalFree` after copying it.
+/// Reads a SID-bearing token information class (e.g. `TokenUser`, `TokenOwner`) into a
+/// buffer sized from the API's own length query.
+fn token_info_buffer(
+    token: HANDLE,
+    class: TOKEN_INFORMATION_CLASS,
+    min_size: usize,
+) -> Result<Vec<u8>, windows::core::Error> {
+    // SAFETY: the buffer is sized from the API's own length query and written only by
+    // `GetTokenInformation`, which reports the bytes used back through `needed`.
     unsafe {
         let mut needed = 0u32;
-        let _ = GetTokenInformation(token, TokenUser, None, 0, &mut needed);
+        let _ = GetTokenInformation(token, class, None, 0, &mut needed);
         if needed == 0 {
             return Err(windows::core::Error::from_win32());
         }
         let mut buffer = vec![0u8; needed as usize];
         GetTokenInformation(
             token,
-            TokenUser,
+            class,
             Some(buffer.as_mut_ptr().cast()),
             needed,
             &mut needed,
         )?;
-        if (needed as usize) < std::mem::size_of::<TOKEN_USER>() {
+        if (needed as usize) < min_size {
             // The call succeeded, so there is no fresh last-error to report;
             // name the actual problem instead of a possibly-stale code.
-            windows::Win32::Foundation::SetLastError(
-                windows::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER,
-            );
+            SetLastError(ERROR_INSUFFICIENT_BUFFER);
             return Err(windows::core::Error::from_win32());
         }
+        Ok(buffer)
+    }
+}
 
-        let user = buffer.as_ptr().cast::<TOKEN_USER>().read_unaligned();
+/// Copies a SID the OS handed out inside a token-information buffer into a string.
+fn sid_to_string(sid: PSID) -> Result<String, windows::core::Error> {
+    // SAFETY: `sid` points into a live token-information buffer; the returned string is
+    // freed with `LocalFree` after copying it.
+    unsafe {
         let mut sid_string = PWSTR::null();
-        ConvertSidToStringSidW(user.User.Sid, &mut sid_string)?;
+        ConvertSidToStringSidW(sid, &mut sid_string)?;
         let result = sid_string.to_string();
         let _ = LocalFree(Some(HLOCAL(sid_string.0.cast())));
         result.map_err(|_| windows::core::Error::from_win32())
+    }
+}
+
+/// Returns a token's user SID as a string. The buffer and its OS allocation are owned by
+/// this function; only the copied string escapes.
+pub fn token_user_sid_string(token: HANDLE) -> Result<String, windows::core::Error> {
+    let buffer = token_info_buffer(token, TokenUser, std::mem::size_of::<TOKEN_USER>())?;
+    // SAFETY: `token_info_buffer` returned at least `size_of::<TOKEN_USER>()` valid bytes.
+    let user = unsafe { buffer.as_ptr().cast::<TOKEN_USER>().read_unaligned() };
+    sid_to_string(user.User.Sid)
+}
+
+/// Returns a token's owner SID as a string. Windows stamps a newly created file (no
+/// explicit owner in its security descriptor) with this SID: the user for a normal token,
+/// the Administrators group for an elevated admin token.
+// Shared with the host build, which includes this file but never checks file owners.
+#[allow(dead_code)]
+pub fn token_owner_sid_string(token: HANDLE) -> Result<String, windows::core::Error> {
+    let buffer = token_info_buffer(token, TokenOwner, std::mem::size_of::<TOKEN_OWNER>())?;
+    // SAFETY: `token_info_buffer` returned at least `size_of::<TOKEN_OWNER>()` valid bytes.
+    let owner = unsafe { buffer.as_ptr().cast::<TOKEN_OWNER>().read_unaligned() };
+    sid_to_string(owner.Owner)
+}
+
+/// Returns the current process token's owner SID in string form (`S-1-5-...`).
+// Shared with the host build, which includes this file but never checks file owners.
+#[allow(dead_code)]
+pub fn current_token_owner_sid_string() -> Result<String, windows::core::Error> {
+    // SAFETY: the token handle is owned by `OwnedTokenHandle`.
+    unsafe {
+        let mut raw_token = HANDLE::default();
+        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw_token)?;
+        let token = OwnedTokenHandle(raw_token);
+        token_owner_sid_string(token.0)
     }
 }
 
