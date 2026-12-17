@@ -124,8 +124,8 @@ fn write_native_message(payload: &[u8]) -> Result<(), String> {
 }
 
 /// Reads the pipe name that LeanGet published for this user. The file lives under
-/// `%LOCALAPPDATA%`, which is ACL-protected per user, so another local user cannot point the
-/// host at their own pipe.
+/// `%LOCALAPPDATA%`, which is ACL-protected per user, and is opened without following
+/// reparse points while verifying the open handle's owner SID (LG-004).
 fn published_pipe_name() -> Option<String> {
     // Fail closed without LOCALAPPDATA (mirror of the app): never read a
     // predictable discovery file from shared temp.
@@ -133,14 +133,7 @@ fn published_pipe_name() -> Option<String> {
         .map(PathBuf::from)
         .filter(|p| !p.as_os_str().is_empty())?;
     let path = base.join("LeanGet").join("ipc-pipe");
-    use std::io::Read as _;
-    let mut buf = Vec::new();
-    let mut file = std::fs::File::open(&path).ok()?;
-    (&mut file).take(4097).read_to_end(&mut buf).ok()?;
-    if buf.len() > 4096 {
-        return None;
-    }
-    let raw = String::from_utf8(buf).ok()?;
+    let raw = ipc_trust::read_discovery_file_safe(&path, 4096)?;
     let name = raw.trim();
     valid_pipe_name(name).then(|| name.to_string())
 }
@@ -493,5 +486,31 @@ mod tests {
         assert!(!payload_has_line_break(br#"{"cmd":"ping"}"#));
         assert!(payload_has_line_break(b"{\"cmd\":\"ping\"}\n"));
         assert!(payload_has_line_break(b"{\"cmd\":\"ping\"}\r\n"));
+    }
+
+    #[test]
+    fn discovery_file_reader_reads_owned_regular_file_and_enforces_cap() {
+        let dir = std::env::temp_dir().join(format!("leanget_host_disc_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let path = dir.join("ipc-pipe");
+        let pipe_name = r"\\.\pipe\LeanGet.IPC.0123456789abcdef0123456789abcdef";
+        std::fs::write(&path, pipe_name).expect("write");
+
+        assert_eq!(
+            ipc_trust::read_discovery_file_safe(&path, 4096).as_deref(),
+            Some(pipe_name)
+        );
+        assert_eq!(
+            ipc_trust::read_discovery_file_safe(&path, 8),
+            None,
+            "oversized discovery file must be rejected"
+        );
+        assert_eq!(
+            ipc_trust::read_discovery_file_safe(&dir.join("missing"), 4096),
+            None
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -94,19 +94,26 @@ fn create_extracted_file(path: &Path, zone: Option<&ZoneMark>) -> Result<File, S
 }
 
 /// First of `<name>`, `<name> (1)`, `<name> (2)` ... below `parent` that does not exist yet, so
-/// extraction never writes into (and overwrites files of) an existing folder.
-pub(in crate::core) fn unique_dir(parent: &Path, name: &str) -> PathBuf {
+/// extraction never writes into (and overwrites files of) an existing folder. Fails closed if
+/// every candidate is already taken (LG-009).
+pub(in crate::core) fn unique_dir(parent: &Path, name: &str) -> Result<PathBuf, String> {
+    unique_dir_with_limit(parent, name, 10_000)
+}
+
+fn unique_dir_with_limit(parent: &Path, name: &str, max_suffix: u32) -> Result<PathBuf, String> {
     let first = parent.join(name);
     if !first.exists() {
-        return first;
+        return Ok(first);
     }
-    for idx in 1..10_000u32 {
+    for idx in 1..max_suffix {
         let next = parent.join(format!("{name} ({idx})"));
         if !next.exists() {
-            return next;
+            return Ok(next);
         }
     }
-    parent.join(format!("{name} ({})", std::process::id()))
+    Err(format!(
+        "no free extraction folder name available for '{name}'"
+    ))
 }
 
 pub(in crate::core) fn is_supported_archive(path: &Path) -> bool {
@@ -139,7 +146,7 @@ pub(in crate::core) const DEFAULT_EXTRACT_LIMITS: ExtractLimits = ExtractLimits 
     max_total_bytes: 16 * 1024 * 1024 * 1024,
 };
 
-pub(in crate::core) fn archive_dest_root(archive_path: &Path) -> PathBuf {
+pub(in crate::core) fn archive_dest_root(archive_path: &Path) -> Result<PathBuf, String> {
     let file_name = archive_path
         .file_name()
         .map(|s| s.to_string_lossy().into_owned())
@@ -469,7 +476,7 @@ fn extract_archive_with_limits_cancellable(
         return Ok(ExtractOutcome::default());
     }
 
-    let dest_root = archive_dest_root(archive_path);
+    let dest_root = archive_dest_root(archive_path)?;
     // Exclusive creation is the ownership proof: cleanup below only ever
     // removes this freshly created folder, never a pre-existing one.
     let staging = create_extract_staging_dir(&dest_root)?;
@@ -1337,13 +1344,29 @@ mod tests {
             ("bundle", "bundle"),
             ("bundle.txt", "bundle"),
         ] {
-            let root = archive_dest_root(&dir.join(name));
+            let root = archive_dest_root(&dir.join(name)).expect("free root");
             assert_eq!(
                 root.file_name().and_then(|n| n.to_str()),
                 Some(expected),
                 "name {name:?}"
             );
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unique_dir_fails_closed_when_all_candidates_exist() {
+        let dir = fresh_dir("unique_dir_exhaust");
+        fs::create_dir_all(dir.join("bundle")).expect("base");
+        fs::create_dir_all(dir.join("bundle (1)")).expect("first");
+        fs::create_dir_all(dir.join("bundle (2)")).expect("second");
+        let err = unique_dir_with_limit(&dir, "bundle", 3)
+            .expect_err("exhausted candidates must fail closed");
+        assert!(err.contains("no free extraction folder"), "{err}");
+        assert_eq!(
+            unique_dir_with_limit(&dir, "bundle", 4).expect("next free"),
+            dir.join("bundle (3)")
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 

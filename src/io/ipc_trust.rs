@@ -330,3 +330,98 @@ pub fn verify_named_pipe_server(
         }
     }
 }
+
+/// True when `owner` names this process's identity (user SID or token owner SID, so
+/// elevated admin tokens whose new files are owned by `BUILTIN\Administrators` match too).
+#[allow(dead_code)]
+pub fn owner_matches_current_token(
+    owner: &str,
+    user_sid: Option<&str>,
+    token_owner_sid: Option<&str>,
+) -> bool {
+    [user_sid, token_owner_sid]
+        .into_iter()
+        .flatten()
+        .any(|sid| owner.eq_ignore_ascii_case(sid))
+}
+
+/// Reads a local IPC discovery file safely (LG-004): opens with
+/// `FILE_FLAG_OPEN_REPARSE_POINT`, refuses any reparse point (symlink/junction),
+/// verifies the open handle's owner SID against the current process token via
+/// `GetSecurityInfo` (no path TOCTOU), and enforces `cap` bytes before UTF-8 decode.
+#[allow(dead_code)]
+pub fn read_discovery_file_safe(path: &Path, cap: usize) -> Option<String> {
+    use std::fs::OpenOptions;
+    use std::io::Read as _;
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+
+    use windows::Win32::Foundation::ERROR_SUCCESS;
+    use windows::Win32::Security::Authorization::{GetSecurityInfo, SE_FILE_OBJECT};
+    use windows::Win32::Security::{OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR};
+    use windows::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+    };
+
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .ok()?;
+    let handle = HANDLE(file.as_raw_handle());
+
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: `handle` is a valid open file handle owned by `file`; `info` is a valid out-param.
+    unsafe { GetFileInformationByHandle(handle, &mut info) }.ok()?;
+    if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return None;
+    }
+
+    let mut owner = PSID::default();
+    let mut descriptor = PSECURITY_DESCRIPTOR::default();
+    // SAFETY: `handle` is live for the call; `GetSecurityInfo` allocates `descriptor` with
+    // LocalAlloc and returns `owner` pointing inside it, freed unconditionally below.
+    let code = unsafe {
+        GetSecurityInfo(
+            handle,
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            Some(&mut owner),
+            None,
+            None,
+            None,
+            Some(&mut descriptor),
+        )
+    };
+    let owner_sid = if code == ERROR_SUCCESS {
+        sid_to_string(owner).ok()
+    } else {
+        None
+    };
+    if !descriptor.is_invalid() {
+        // SAFETY: `descriptor` was allocated by `GetSecurityInfo`.
+        unsafe {
+            let _ = LocalFree(Some(HLOCAL(descriptor.0)));
+        }
+    }
+    let user_sid = current_user_sid_string().ok();
+    let token_owner_sid = current_token_owner_sid_string().ok();
+    if !owner_sid.is_some_and(|o| {
+        owner_matches_current_token(&o, user_sid.as_deref(), token_owner_sid.as_deref())
+    }) {
+        return None;
+    }
+
+    let mut buf = Vec::new();
+    (&mut file)
+        .take((cap as u64).saturating_add(1))
+        .read_to_end(&mut buf)
+        .ok()?;
+    if buf.len() > cap {
+        return None;
+    }
+    String::from_utf8(buf).ok()
+}
