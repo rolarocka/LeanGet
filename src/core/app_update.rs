@@ -78,6 +78,7 @@ pub fn note_restart_intent() {
 /// failure) so the on-exit apply is not suppressed for the whole session.
 pub fn clear_restart_intent() {
     RESTART_INTENT.store(false, Ordering::SeqCst);
+    RESTART_APPLY_RUNNING.store(false, Ordering::SeqCst);
 }
 
 /// Set while the restart-apply thread runs (cleared by guard on every exit).
@@ -592,10 +593,13 @@ fn classify_manager(
 
 /// A package a previous download left waiting for a restart, resolved without touching the
 /// network. Checked before the feed so an offline machine or a broken proxy still offers the
-/// update that is already on disk.
+/// update that is already on disk, provided LeanGet recorded its signed-feed digest.
 pub fn pending_restart() -> Option<(String, UpdateManager)> {
     let manager = UpdateManager::new(NoneSource {}, None, None).ok()?;
     let pending = manager.get_update_pending_restart()?;
+    if !pending_has_matching_record(&pending) {
+        return None;
+    }
     Some((pending.Version, manager))
 }
 
@@ -607,16 +611,24 @@ pub enum InstalledCheck {
     Available { version: String, update: Box<PackageUpdate> },
 }
 
-/// True only when LeanGet's own digest record describes exactly this
-/// pending package. A missing/corrupt/mismatched record is not a match.
-fn pending_has_matching_record(pending: &VelopackAsset) -> bool {
+/// Pure check behind [`pending_has_matching_record`] so callers and tests share one rule.
+fn pending_asset_matches_record(
+    pending: &VelopackAsset,
+    record: &Result<Option<StagedPackage>, String>,
+) -> bool {
     matches!(
-        read_staged_package_strict(),
+        record,
         Ok(Some(record))
             if record.version == pending.Version
                 && record.file_name == pending.FileName
                 && !record.sha256.trim().is_empty()
     )
+}
+
+/// True only when LeanGet's own digest record describes exactly this
+/// pending package. A missing/corrupt/mismatched record is not a match.
+fn pending_has_matching_record(pending: &VelopackAsset) -> bool {
+    pending_asset_matches_record(pending, &read_staged_package_strict())
 }
 
 /// Checks the feed. A package that was downloaded earlier (and not applied yet) wins, so the user
@@ -1586,5 +1598,48 @@ mod tests {
             true,
         );
         assert!(staged_record_from_download(&valid, "not-a-digest", 100).is_err());
+    }
+
+    #[test]
+    fn pending_asset_requires_matching_non_empty_digest_record() {
+        let pending = asset("0.1.13", "LeanGet.App-0.1.13-full.nupkg");
+        let good = Ok(Some(staged(
+            "0.1.13",
+            "LeanGet.App-0.1.13-full.nupkg",
+            &"a".repeat(64),
+            100,
+        )));
+        assert!(pending_asset_matches_record(&pending, &good));
+        assert!(!pending_asset_matches_record(&pending, &Ok(None)));
+        assert!(!pending_asset_matches_record(
+            &pending,
+            &Err("corrupt".to_string())
+        ));
+        let wrong_version = Ok(Some(staged(
+            "0.1.12",
+            "LeanGet.App-0.1.13-full.nupkg",
+            &"a".repeat(64),
+            100,
+        )));
+        assert!(!pending_asset_matches_record(&pending, &wrong_version));
+        let empty_digest = Ok(Some(staged(
+            "0.1.13",
+            "LeanGet.App-0.1.13-full.nupkg",
+            "   ",
+            100,
+        )));
+        assert!(!pending_asset_matches_record(&pending, &empty_digest));
+    }
+
+    #[test]
+    fn clear_restart_intent_resets_both_intent_and_running_flags() {
+        note_restart_intent();
+        assert!(restart_intent_pending());
+        assert!(RESTART_APPLY_RUNNING.load(Ordering::SeqCst));
+
+        clear_restart_intent();
+        assert!(!restart_intent_pending());
+        assert!(!RESTART_INTENT.load(Ordering::SeqCst));
+        assert!(!RESTART_APPLY_RUNNING.load(Ordering::SeqCst));
     }
 }

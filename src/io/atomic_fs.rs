@@ -670,10 +670,10 @@ fn write_zone_stream_via_handle(base: &File, content: &str, path: &Path) -> Resu
     };
     use windows::Win32::System::IO::IO_STATUS_BLOCK;
 
-    let stream_name: Vec<u16> = ":Zone.Identifier".encode_utf16().collect();
+    let stream_name: Vec<u16> = ":Zone.Identifier".encode_utf16().chain(Some(0)).collect();
     let unicode = UNICODE_STRING {
-        Length: (stream_name.len() * 2) as u16,
-        MaximumLength: ((stream_name.len() + 1) * 2) as u16,
+        Length: ((stream_name.len() - 1) * 2) as u16,
+        MaximumLength: (stream_name.len() * 2) as u16,
         Buffer: PWSTR(stream_name.as_ptr() as *mut _),
     };
     let attrs = OBJECT_ATTRIBUTES {

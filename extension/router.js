@@ -8,6 +8,7 @@
       runtimeId,
       extensionBaseUrl,
       isHttpUrl,
+      isLocalOrPrivateHost,
       senderApi,
       gatherCookies,
       sendNative,
@@ -47,9 +48,21 @@
           const rawItems = Array.isArray(message.items)
             ? message.items.slice(0, batchApi.MAX_BATCH_ITEMS)
             : [];
+          // Mirror eligibility.js (RB-35 / LG-005): a public page must not route
+          // loopback/LAN targets through the native helper via Batch Link Grabber.
+          const referrerIsLocal =
+            typeof isLocalOrPrivateHost === "function" &&
+            isLocalOrPrivateHost(message.referrer || "");
           const payloadItems = [];
           for (const entry of rawItems) {
             if (!entry || !isHttpUrl(entry.url)) continue;
+            if (
+              typeof isLocalOrPrivateHost === "function" &&
+              isLocalOrPrivateHost(entry.url) &&
+              !referrerIsLocal
+            ) {
+              continue;
+            }
             const cookies = await gatherCookies(entry.url, {
               tabId: message.tabId,
               incognito: message.incognito,

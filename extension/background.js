@@ -313,6 +313,7 @@ const messageRouter = LeanGetRouter.createRouter({
   runtimeId: chrome.runtime.id,
   extensionBaseUrl: chrome.runtime.getURL(""),
   isHttpUrl,
+  isLocalOrPrivateHost: LeanGetEligibility.isLocalOrPrivateHost,
   senderApi: LeanGetSender,
   gatherCookies,
   sendNative,

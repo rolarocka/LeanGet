@@ -7,6 +7,7 @@ const assert = require("node:assert");
 
 const { createRouter } = require("./router.js");
 const LeanGetSender = require("./sender.js");
+const { isLocalOrPrivateHost } = require("./eligibility.js");
 const batchApi = require("./batch.js");
 
 const ID = "abcdefghijklmnopabcdefghijklmnop";
@@ -19,6 +20,7 @@ function buildRouter(overrides = {}) {
     runtimeId: ID,
     extensionBaseUrl: BASE,
     isHttpUrl,
+    isLocalOrPrivateHost,
     senderApi: LeanGetSender,
     gatherCookies: async (url, ctx) => {
       calls.gather.push({ url, ctx });
@@ -181,6 +183,53 @@ async function main() {
       .reduce((sum, entry) => sum + entry.payload.items.length, 0);
     assert.strictEqual(sent, batchApi.MAX_BATCH_ITEMS);
     assert.strictEqual(r.response.count, batchApi.MAX_BATCH_ITEMS);
+  }
+  // LG-005: PNA parity — public pages must not route loopback/LAN URLs through add_batch.
+  {
+    const { router, calls } = buildRouter();
+    const loopbackUrl = `http://${"127.0.0.1"}:8080/secret.zip`;
+    const lanUrl = `http://${"192.168.1.10"}/lan.zip`;
+    const publicUrl = `https://${"public.example"}/ok.zip`;
+    const items = [
+      { url: loopbackUrl, filename: "secret.zip" },
+      { url: lanUrl, filename: "lan.zip" },
+      { url: publicUrl, filename: "ok.zip" },
+    ];
+    const r = invoke(
+      router,
+      { type: "add_batch", items, tabId: 3, incognito: false, referrer: `https://${"public.example"}/page` },
+      popup
+    );
+    assert.strictEqual(r.returned, true);
+    await waitFor(() => r.called);
+    assert.deepStrictEqual(
+      calls.gather.map((c) => c.url),
+      [publicUrl],
+      "public page must not gather cookies or queue loopback/LAN targets"
+    );
+    const add = calls.native.find((entry) => entry.payload.cmd === "add_batch");
+    assert.strictEqual(add.payload.items.length, 1);
+    assert.strictEqual(add.payload.items[0].url, publicUrl);
+    assert.strictEqual(r.response.count, 1);
+  }
+  {
+    const { router, calls } = buildRouter();
+    const localTarget = `http://${"127.0.0.1"}:8080/local.zip`;
+    const items = [{ url: localTarget, filename: "local.zip" }];
+    const r = invoke(
+      router,
+      { type: "add_batch", items, tabId: 4, incognito: false, referrer: `http://${"127.0.0.1"}:3000/` },
+      popup
+    );
+    assert.strictEqual(r.returned, true);
+    await waitFor(() => r.called);
+    assert.deepStrictEqual(
+      calls.gather.map((c) => c.url),
+      [localTarget],
+      "same-zone local referrer may batch-download local targets"
+    );
+    assert.strictEqual(r.response.ok, true);
+    assert.strictEqual(r.response.count, 1);
   }
 
   console.log("router.test.js: ok");

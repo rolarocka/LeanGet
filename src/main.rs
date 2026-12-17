@@ -563,7 +563,7 @@ fn main() -> ExitCode {
         });
     }
 
-    // Dedicated Win32 Tray thread (stays alive across Zero-VRAM Tray transitions).
+    // Dedicated Win32 Tray thread (stays alive across Full / Mini / Tray mode transitions).
     let shared_tray = Arc::clone(&shared);
     let tray_result = TrayController::start("LeanGet · Idle", move |event| match event {
         TrayEvent::LeftClick => {
