@@ -85,8 +85,8 @@ pub enum ContrastMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum CloseBehavior {
-    #[default]
     MinimizeToTray,
+    #[default]
     Quit,
 }
 
@@ -331,7 +331,9 @@ impl Default for Config {
             max_concurrent_downloads: 3,
             segments_per_download: 4,
             theme: ThemeMode::Dark,
-            close_behavior: CloseBehavior::MinimizeToTray,
+            // Fresh installs quit on close; minimizing to the tray is an explicit
+            // Settings choice, not a silent surprise on the first X click.
+            close_behavior: CloseBehavior::Quit,
             extension_id: crate::io::native_host_reg::DEFAULT_EXTENSION_ID.to_string(),
             mini_window_pos: None,
             main_window_size: None,
@@ -2085,6 +2087,13 @@ mod tests {
         assert_eq!(d.density, Density::Comfortable);
         assert_eq!(d.mini_backdrop, MiniBackdrop::Mica);
         assert!(d.mini_auto_collapse);
+        assert_eq!(
+            d.close_behavior,
+            CloseBehavior::Quit,
+            "first close quits; tray residency is opt-in via Settings"
+        );
+        assert!(!d.start_with_windows);
+        assert!(!d.start_minimized_to_tray);
         assert_eq!(d.custom_accent_hex, None);
         assert_eq!(d.custom_bg_hex, None);
     }
