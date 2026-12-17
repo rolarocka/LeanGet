@@ -47,7 +47,8 @@ fn create_notices_dir() -> Result<PathBuf, String> {
 /// Writes `text` into a fresh temp notices folder and opens it with the shell.
 pub fn open_embedded_text(file_name: &str, text: &str) -> Result<(), String> {
     let path = create_notices_dir()?.join(file_name);
-    write_atomic(&path, text.as_bytes()).map_err(|err| format!("could not write {file_name}: {err}"))?;
+    write_atomic(&path, text.as_bytes())
+        .map_err(|err| format!("could not write {file_name}: {err}"))?;
     shell::open_file(path);
     Ok(())
 }
@@ -103,7 +104,10 @@ mod tests {
     fn embedded_texts_are_the_real_documents() {
         assert!(LICENSE_TEXT.contains("GNU GENERAL PUBLIC LICENSE"));
         assert!(LICENSE_TEXT.contains("Version 3, 29 June 2007"));
-        assert!(THIRD_PARTY_TEXT.contains("MIT License") || THIRD_PARTY_TEXT.contains("Permission is hereby granted"));
+        assert!(
+            THIRD_PARTY_TEXT.contains("MIT License")
+                || THIRD_PARTY_TEXT.contains("Permission is hereby granted")
+        );
         assert!(THIRD_PARTY_TEXT.contains("Apache License"));
         assert!(PRIVACY_TEXT.contains("Privacy Policy for LeanGet"));
     }

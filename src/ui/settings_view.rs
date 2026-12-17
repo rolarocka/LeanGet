@@ -20,20 +20,18 @@ type BackHandler = std::rc::Rc<dyn Fn(&mut Window, &mut gpui::App)>;
 
 use crate::config::{
     AccentColor, BrowserDownloadBehavior, CloseBehavior, ContrastMode, MAX_SITE_RULES,
-    MiniBackdrop, SiteRule,
-    ThemeMode, format_hex_rgb, is_portable_mode, normalize_site_domain, parse_hex_rgb,
+    MiniBackdrop, SiteRule, ThemeMode, format_hex_rgb, is_portable_mode, normalize_site_domain,
+    parse_hex_rgb,
 };
 use crate::core::app_update::{self, InstalledCheck, PackageUpdate};
 use crate::core::engine::DownloadEngine;
 use crate::core::update::UpdateInfo;
-use crate::io::native_host_reg::RegistrationStatus;
 use crate::io::native_host_reg;
+use crate::io::native_host_reg::RegistrationStatus;
 use crate::ui::shell;
 use crate::ui::text_input::TextInput;
 use crate::ui::theme::ThemeTokens;
-use crate::ui::{
-    AppMode, SharedAppContext, hwnd_from_window, is_activation_key, text_tooltip,
-};
+use crate::ui::{AppMode, SharedAppContext, hwnd_from_window, is_activation_key, text_tooltip};
 
 /// Registration status touches the registry and filesystem; refresh it at most this often.
 const REGISTRATION_STATUS_TTL: Duration = Duration::from_secs(2);
@@ -147,9 +145,7 @@ fn check_updates_blocking(engine: &DownloadEngine) -> UpdateUi {
             Err(err) => UpdateUi::Failed(err),
         },
         Ok(None) => {
-            let checked = engine
-                .runtime_handle()
-                .block_on(engine.check_for_updates());
+            let checked = engine.runtime_handle().block_on(engine.check_for_updates());
             match checked {
                 Ok(info) if info.is_newer => UpdateUi::Release(info),
                 Ok(info) => UpdateUi::UpToDate(info.latest_tag),
@@ -212,7 +208,12 @@ impl RegistrationProbeState {
         Some(self.generation)
     }
 
-    fn finish_refresh(&mut self, generation: u64, status: RegistrationStatus, now: Instant) -> bool {
+    fn finish_refresh(
+        &mut self,
+        generation: u64,
+        status: RegistrationStatus,
+        now: Instant,
+    ) -> bool {
         if self.in_flight_gen != Some(generation) {
             return false;
         }
@@ -242,11 +243,7 @@ enum BrowserSetupOutcome {
 
 /// Runs the blocking browser-setup sequence off the UI thread: register the native host first,
 /// then either write the store offer or locate the unpacked `extension` folder for sideloading.
-fn run_browser_setup<R, O, F>(
-    register: R,
-    offer: O,
-    find_extension_dir: F,
-) -> BrowserSetupOutcome
+fn run_browser_setup<R, O, F>(register: R, offer: O, find_extension_dir: F) -> BrowserSetupOutcome
 where
     R: FnOnce() -> Result<(), String>,
     O: FnOnce() -> Result<bool, String>,
@@ -266,11 +263,7 @@ where
 }
 
 impl SettingsView {
-    pub fn new(
-        shared: Arc<SharedAppContext>,
-        theme: ThemeTokens,
-        cx: &mut Context<Self>,
-    ) -> Self {
+    pub fn new(shared: Arc<SharedAppContext>, theme: ThemeTokens, cx: &mut Context<Self>) -> Self {
         let cfg = shared.config_arc();
         let startup_proxy_error = shared.engine.proxy_config_error();
         let initial_ext_id = cfg.extension_id.clone();
@@ -322,8 +315,7 @@ impl SettingsView {
         });
 
         let rule_domain_input = cx.new(|cx| TextInput::new(cx, "Domain", theme));
-        let rule_subfolder_input =
-            cx.new(|cx| TextInput::new(cx, "Subfolder (optional)", theme));
+        let rule_subfolder_input = cx.new(|cx| TextInput::new(cx, "Subfolder (optional)", theme));
         let rule_conns_input = cx.new(|cx| TextInput::new(cx, "e.g. 4", theme));
 
         let start_h = cfg.schedule.start_hour.to_string();
@@ -494,11 +486,13 @@ impl SettingsView {
         el.track_focus(&handle)
             .tab_stop(true)
             .when(focused, |el| el.border_color(ring))
-            .on_key_down(cx.listener(move |this, ev: &gpui::KeyDownEvent, window, cx| {
-                if is_activation_key(ev) {
-                    activate(this, window, cx);
-                }
-            }))
+            .on_key_down(
+                cx.listener(move |this, ev: &gpui::KeyDownEvent, window, cx| {
+                    if is_activation_key(ev) {
+                        activate(this, window, cx);
+                    }
+                }),
+            )
             .on_click(cx.listener(move |this, _: &gpui::ClickEvent, window, cx| {
                 on_click(this, window, cx);
             }))
@@ -522,7 +516,12 @@ impl SettingsView {
             .flex()
             .items_center()
             .justify_between()
-            .child(div().text_size(px(13.0)).text_color(theme.text_muted).child(label.to_string()))
+            .child(
+                div()
+                    .text_size(px(13.0))
+                    .text_color(theme.text_muted)
+                    .child(label.to_string()),
+            )
             .child(
                 div()
                     .flex()
@@ -563,7 +562,8 @@ impl SettingsView {
             return;
         }
         self.input_theme = theme;
-        self.ext_id_input.update(cx, |input, cx| input.set_theme(theme, cx));
+        self.ext_id_input
+            .update(cx, |input, cx| input.set_theme(theme, cx));
         self.custom_accent_input
             .update(cx, |input, cx| input.set_theme(theme, cx));
         self.custom_bg_input
@@ -583,7 +583,13 @@ impl SettingsView {
     }
 
     fn apply_schedule_hours(&mut self, cx: &mut Context<Self>) {
-        let Ok(start_h) = self.schedule_start_input.read(cx).text().trim().parse::<u8>() else {
+        let Ok(start_h) = self
+            .schedule_start_input
+            .read(cx)
+            .text()
+            .trim()
+            .parse::<u8>()
+        else {
             self.schedule_error = Some("Enter start/end hours as 0..23".to_string());
             cx.notify();
             return;
@@ -647,7 +653,8 @@ impl SettingsView {
         }
         self.rule_error = None;
         self.shared.update_config(|c| {
-            c.site_rules.retain(|r| !r.domain.eq_ignore_ascii_case(&domain));
+            c.site_rules
+                .retain(|r| !r.domain.eq_ignore_ascii_case(&domain));
             c.site_rules.push(SiteRule {
                 domain,
                 subfolder,
@@ -722,7 +729,8 @@ impl SettingsView {
                 let _ = done_tx.send(app_update::download(&worker_manager, &update, progress_tx));
             });
         if let Err(err) = spawned {
-            self.update_ui = UpdateUi::Failed(format!("Could not start the update download: {err}"));
+            self.update_ui =
+                UpdateUi::Failed(format!("Could not start the update download: {err}"));
             return;
         }
 
@@ -803,8 +811,7 @@ impl SettingsView {
             })
         {
             app_update::clear_restart_intent();
-            self.update_ui =
-                UpdateUi::Failed(format!("could not start the updater thread: {err}"));
+            self.update_ui = UpdateUi::Failed(format!("could not start the updater thread: {err}"));
             cx.notify();
             return;
         }
@@ -968,9 +975,7 @@ impl SettingsView {
                 .spawn(async move {
                     std::thread::Builder::new()
                         .name("leanget-folder-picker".into())
-                        .spawn(move || {
-                            shell::pick_folder_blocking(owner)
-                        })
+                        .spawn(move || shell::pick_folder_blocking(owner))
                         .map_err(|err| format!("could not start the folder picker: {err}"))?
                         .join()
                         .map_err(|_| "the folder picker stopped unexpectedly".to_string())?
@@ -1214,12 +1219,7 @@ impl SettingsView {
             cx.notify();
             return;
         }
-        self.apply_autostart_async(
-            true,
-            next,
-            move |c| c.start_minimized_to_tray = next,
-            cx,
-        );
+        self.apply_autostart_async(true, next, move |c| c.start_minimized_to_tray = next, cx);
     }
 
     fn apply_autostart_async(
@@ -1285,18 +1285,18 @@ impl SettingsView {
             .key_context("LeanGetSettings")
             .track_focus(&self.focus_handle)
             .tab_stop(false)
-            .on_action(cx.listener(
-                |this, _: &crate::ui::main_view::FocusNext, window, cx| {
+            .on_action(
+                cx.listener(|this, _: &crate::ui::main_view::FocusNext, window, cx| {
                     window.focus_next();
                     this.reveal_focused(window, cx);
-                },
-            ))
-            .on_action(cx.listener(
-                |this, _: &crate::ui::main_view::FocusPrev, window, cx| {
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &crate::ui::main_view::FocusPrev, window, cx| {
                     window.focus_prev();
                     this.reveal_focused(window, cx);
-                },
-            ))
+                }),
+            )
             .on_action({
                 let on_back = std::rc::Rc::clone(&on_back);
                 move |_: &SettingsBack, window: &mut Window, cx: &mut gpui::App| {
@@ -1359,13 +1359,11 @@ impl SettingsView {
                             .active(|s| s.bg(theme.surface_hover).border_color(theme.accent))
                             .on_key_down({
                                 let on_back = std::rc::Rc::clone(&on_back);
-                                cx.listener(
-                                    move |_, ev: &gpui::KeyDownEvent, window, cx| {
-                                        if is_activation_key(ev) {
-                                            on_back(window, cx);
-                                        }
-                                    },
-                                )
+                                cx.listener(move |_, ev: &gpui::KeyDownEvent, window, cx| {
+                                    if is_activation_key(ev) {
+                                        on_back(window, cx);
+                                    }
+                                })
                             })
                             .on_click({
                                 let on_back = std::rc::Rc::clone(&on_back);
@@ -1382,35 +1380,35 @@ impl SettingsView {
                     .gap_4()
                     .child(self.render_nav(theme, window, cx))
                     .child(
-                div()
-                    .id("settings-scroll")
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_h_0()
-                    // Without min_w_0 the cards widen the column past the window next to the sidebar.
-                    .min_w_0()
-                    .overflow_y_scroll()
-                    .track_scroll(&self.scroll_handle)
-                    .gap_3()
-                    .when_some(save_error, |el, err| {
-                        el.child(
-                            div()
-                                .text_size(px(13.0))
-                                .text_color(theme.danger)
-                                .child(format!("Could not save settings: {err}")),
-                        )
-                    })
-                    .child(self.card_download(theme, &cfg, window, cx))
-                    .child(self.card_speed_limit(theme, &cfg, window, cx))
-                    .child(self.card_concurrency(theme, &cfg, window, cx))
-                    .child(self.card_appearance(theme, &cfg, window, cx))
-                    .child(self.card_close_behavior(theme, &cfg, window, cx))
-                    .child(self.card_startup(theme, &cfg, window, cx))
-                    .child(self.card_extension(theme, window, cx))
-                    .child(self.card_schedule(theme, &cfg, window, cx))
-                    .child(self.card_site_rules(theme, &cfg, window, cx))
-                    .child(self.card_updates(theme, window, cx))
+                        div()
+                            .id("settings-scroll")
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_h_0()
+                            // Without min_w_0 the cards widen the column past the window next to the sidebar.
+                            .min_w_0()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.scroll_handle)
+                            .gap_3()
+                            .when_some(save_error, |el, err| {
+                                el.child(
+                                    div()
+                                        .text_size(px(13.0))
+                                        .text_color(theme.danger)
+                                        .child(format!("Could not save settings: {err}")),
+                                )
+                            })
+                            .child(self.card_download(theme, &cfg, window, cx))
+                            .child(self.card_speed_limit(theme, &cfg, window, cx))
+                            .child(self.card_concurrency(theme, &cfg, window, cx))
+                            .child(self.card_appearance(theme, &cfg, window, cx))
+                            .child(self.card_close_behavior(theme, &cfg, window, cx))
+                            .child(self.card_startup(theme, &cfg, window, cx))
+                            .child(self.card_extension(theme, window, cx))
+                            .child(self.card_schedule(theme, &cfg, window, cx))
+                            .child(self.card_site_rules(theme, &cfg, window, cx))
+                            .child(self.card_updates(theme, window, cx)),
                     ),
             )
     }
@@ -1451,30 +1449,38 @@ impl SettingsView {
                     .px_2()
                     .rounded(crate::ui::theme::metrics::RADIUS_MD)
                     .border_1()
-                    .border_color(if focused { theme.text_primary } else { gpui::transparent_black() })
+                    .border_color(if focused {
+                        theme.text_primary
+                    } else {
+                        gpui::transparent_black()
+                    })
                     .when(active, |el| el.bg(theme.surface_alt))
                     .text_size(px(13.0))
-                    .text_color(if active { theme.text_primary } else { theme.text_muted })
+                    .text_color(if active {
+                        theme.text_primary
+                    } else {
+                        theme.text_muted
+                    })
                     .when(active, |el| el.font_weight(gpui::FontWeight::SEMIBOLD))
                     .cursor_pointer()
                     .hover(|s| s.bg(theme.surface_hover).text_color(theme.text_primary))
                     .track_focus(&handle)
                     .tab_stop(true)
-                    .on_key_down(cx.listener(move |this, ev: &gpui::KeyDownEvent, window, cx| {
-                        if is_activation_key(ev) {
-                            go(this, window, cx);
-                        }
-                    }))
+                    .on_key_down(
+                        cx.listener(move |this, ev: &gpui::KeyDownEvent, window, cx| {
+                            if is_activation_key(ev) {
+                                go(this, window, cx);
+                            }
+                        }),
+                    )
                     .on_click(cx.listener(move |this, _: &gpui::ClickEvent, window, cx| {
                         go(this, window, cx);
                     }))
-                    .child(
-                        div()
-                            .w(px(3.0))
-                            .h(px(16.0))
-                            .rounded(px(2.0))
-                            .bg(if active { theme.accent } else { gpui::transparent_black() }),
-                    )
+                    .child(div().w(px(3.0)).h(px(16.0)).rounded(px(2.0)).bg(if active {
+                        theme.accent
+                    } else {
+                        gpui::transparent_black()
+                    }))
                     .child(label)
             }))
     }
@@ -1531,10 +1537,15 @@ mod tests {
     #[test]
     fn autostart_success_passes_arguments_through() {
         let calls = RefCell::new(Vec::new());
-        let result = try_set_autostart(Ok(PathBuf::from(r"C:\app\leanget.exe")), true, false, |e, p, m| {
-            calls.borrow_mut().push((e, p.to_path_buf(), m));
-            Ok::<(), String>(())
-        });
+        let result = try_set_autostart(
+            Ok(PathBuf::from(r"C:\app\leanget.exe")),
+            true,
+            false,
+            |e, p, m| {
+                calls.borrow_mut().push((e, p.to_path_buf(), m));
+                Ok::<(), String>(())
+            },
+        );
         assert_eq!(result, Ok(()));
         assert_eq!(
             calls.into_inner(),

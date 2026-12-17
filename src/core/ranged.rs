@@ -151,19 +151,21 @@ pub(in crate::core) fn map_segment_err(err: SegmentErr, stop: StopReason) -> Tas
         SegmentErr::RestartSingleStream => {
             TaskAbort::Failed("server total changed during a fresh download".to_string())
         }
-        SegmentErr::SiblingRestarted | SegmentErr::RestartWithResponse(_) => {
-            match stop {
-                StopReason::Pause => TaskAbort::Paused,
-                StopReason::CancelRemove => TaskAbort::Removed,
-                StopReason::Running | StopReason::CancelPostProcessing => {
-                    TaskAbort::Failed("unexpected segment restart".to_string())
-                }
+        SegmentErr::SiblingRestarted | SegmentErr::RestartWithResponse(_) => match stop {
+            StopReason::Pause => TaskAbort::Paused,
+            StopReason::CancelRemove => TaskAbort::Removed,
+            StopReason::Running | StopReason::CancelPostProcessing => {
+                TaskAbort::Failed("unexpected segment restart".to_string())
             }
-        }
+        },
     }
 }
 
-pub(in crate::core) fn build_segments(total_bytes: Option<u64>, supports_ranges: bool, max_segments: u8) -> Vec<SegmentState> {
+pub(in crate::core) fn build_segments(
+    total_bytes: Option<u64>,
+    supports_ranges: bool,
+    max_segments: u8,
+) -> Vec<SegmentState> {
     if !supports_ranges {
         return Vec::new();
     }
@@ -293,7 +295,9 @@ pub(in crate::core) fn claim_or_steal_segment(
                 end: old_end,
             }),
             downloaded: Arc::new(AtomicU64::new(0)),
-            len: Arc::new(AtomicU64::new(old_end.saturating_sub(mid).saturating_add(1))),
+            len: Arc::new(AtomicU64::new(
+                old_end.saturating_sub(mid).saturating_add(1),
+            )),
         })
     };
 
@@ -533,11 +537,11 @@ impl DownloadEngine {
             })
             .collect();
 
-        let ctrl_counters = self
-            .state
-            .lock()
-            .ok()
-            .and_then(|g| g.active.get(&item.id).map(|c| Arc::clone(&c.segment_counters)));
+        let ctrl_counters = self.state.lock().ok().and_then(|g| {
+            g.active
+                .get(&item.id)
+                .map(|c| Arc::clone(&c.segment_counters))
+        });
 
         if let Some(ref seg_list_arc) = ctrl_counters
             && let Ok(mut seg_list) = seg_list_arc.lock()
@@ -1375,9 +1379,7 @@ impl DownloadEngine {
 
         if !part_synced {
             return Err(RangedOutcome::Abort {
-                abort: TaskAbort::Failed(
-                    "failed to flush the downloaded data to disk".to_string(),
-                ),
+                abort: TaskAbort::Failed("failed to flush the downloaded data to disk".to_string()),
                 part_synced: false,
             });
         }
@@ -1660,13 +1662,13 @@ impl DownloadEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::*;
+    use crate::core::model::*;
     use crate::core::test_support::*;
     use std::fs;
     use std::sync::atomic::AtomicUsize;
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
-    use crate::config::*;
-    use crate::core::model::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
@@ -1846,10 +1848,8 @@ mod tests {
     // behind and no blocking write outlives its worker to race the removal.
     #[tokio::test]
     async fn double_buffered_download_pause_resume_and_cancel_leave_clean_state() {
-        let dir = std::env::temp_dir().join(format!(
-            "leanget_eng_dblbuf_pr_{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("leanget_eng_dblbuf_pr_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("mkdir");
 
@@ -1899,7 +1899,10 @@ mod tests {
         }
         engine.pause(id);
         let paused = wait_for_status(&mut rx, id, |s| matches!(s, DownloadStatus::Paused)).await;
-        assert!(paused.part_path.exists(), "paused partial must stay on disk");
+        assert!(
+            paused.part_path.exists(),
+            "paused partial must stay on disk"
+        );
         assert!(paused.meta_path.exists(), "paused meta must stay on disk");
 
         engine.resume(id);
@@ -1937,7 +1940,10 @@ mod tests {
             !part_path2.exists(),
             "no .part may remain after cancel_remove (no orphaned write)"
         );
-        assert!(!meta_path2.exists(), "no .meta may remain after cancel_remove");
+        assert!(
+            !meta_path2.exists(),
+            "no .meta may remain after cancel_remove"
+        );
 
         server.abort();
         let _ = fs::remove_dir_all(&dir);
@@ -2029,7 +2035,10 @@ mod tests {
             fs::metadata(&paused.part_path).expect("part file").len(),
             "reported progress must match the bytes written to .part"
         );
-        assert!(paused.part_path.exists(), "paused partial must stay on disk");
+        assert!(
+            paused.part_path.exists(),
+            "paused partial must stay on disk"
+        );
         assert!(
             !paused.meta_path.exists(),
             "single-stream has no resume metadata to leave behind"
@@ -2084,7 +2093,10 @@ mod tests {
             !part_path2.exists(),
             "no .part may remain after cancel_remove (no orphaned write)"
         );
-        assert!(!meta_path2.exists(), "no .meta may remain after cancel_remove");
+        assert!(
+            !meta_path2.exists(),
+            "no .meta may remain after cancel_remove"
+        );
 
         server.abort();
         let _ = fs::remove_dir_all(&dir);
@@ -2185,7 +2197,10 @@ mod tests {
 
         engine.resume(id);
         let done = wait_for_status(&mut rx, id, |s| matches!(s, DownloadStatus::Completed)).await;
-        assert_eq!(fs::read(&done.target_path).expect("read target"), new_payload);
+        assert_eq!(
+            fs::read(&done.target_path).expect("read target"),
+            new_payload
+        );
 
         server.abort();
         let _ = fs::remove_dir_all(&dir);
@@ -2262,7 +2277,11 @@ mod tests {
         let mut rx = engine.subscribe();
         let id = add_url(&engine, &url);
         let done = wait_within(&mut rx, id, is_final, 15).await.expect("final");
-        assert!(matches!(done.status, DownloadStatus::Completed), "{:?}", done.status);
+        assert!(
+            matches!(done.status, DownloadStatus::Completed),
+            "{:?}",
+            done.status
+        );
         assert!(
             done.supports_ranges,
             "a confirming Range GET must enable the multi-segment path"
@@ -2292,20 +2311,12 @@ mod tests {
                 Some((s, e)) => {
                     let e = e.min(handler_body.len() - 1);
                     vec![
-                        Step::Write(partial_head(
-                            s,
-                            e,
-                            handler_body.len(),
-                            "ETag: \"v1\"\r\n",
-                        )),
+                        Step::Write(partial_head(s, e, handler_body.len(), "ETag: \"v1\"\r\n")),
                         Step::Write(handler_body[s..=e].to_vec()),
                     ]
                 }
                 None => vec![
-                    Step::Write(head_ok(
-                        handler_body.len(),
-                        "ETag: \"v1\"\r\n",
-                    )),
+                    Step::Write(head_ok(handler_body.len(), "ETag: \"v1\"\r\n")),
                     Step::Write(handler_body.clone()),
                 ],
             }
@@ -2359,7 +2370,10 @@ mod tests {
             if progressed {
                 break;
             }
-            assert!(Instant::now() < deadline, "single-stream download never started");
+            assert!(
+                Instant::now() < deadline,
+                "single-stream download never started"
+            );
             let _ = tokio::time::timeout(Duration::from_millis(50), rx.changed()).await;
         }
         engine.pause(id);
@@ -2595,7 +2609,11 @@ mod tests {
         let mut rx = engine.subscribe();
         let id = add_url(&engine, &url);
         let done = wait_within(&mut rx, id, is_final, 10).await.expect("final");
-        assert!(matches!(done.status, DownloadStatus::Completed), "{:?}", done.status);
+        assert!(
+            matches!(done.status, DownloadStatus::Completed),
+            "{:?}",
+            done.status
+        );
         assert_eq!(fs::read(&done.target_path).expect("read"), body);
         server.abort();
         let _ = fs::remove_dir_all(&dir);
@@ -2659,7 +2677,11 @@ mod tests {
         let mut rx = engine.subscribe();
         let id = add_url(&engine, &url);
         let done = wait_within(&mut rx, id, is_final, 10).await.expect("final");
-        assert!(matches!(done.status, DownloadStatus::Completed), "{:?}", done.status);
+        assert!(
+            matches!(done.status, DownloadStatus::Completed),
+            "{:?}",
+            done.status
+        );
         assert_eq!(fs::read(&done.target_path).expect("read"), body);
         server.abort();
         let _ = fs::remove_dir_all(&dir);
@@ -2828,7 +2850,11 @@ mod tests {
         let done = wait_within(&mut rx, id, is_final, 20)
             .await
             .expect("long-body 206 download must finish");
-        assert!(matches!(done.status, DownloadStatus::Completed), "{:?}", done.status);
+        assert!(
+            matches!(done.status, DownloadStatus::Completed),
+            "{:?}",
+            done.status
+        );
         assert_eq!(
             fs::read(&done.target_path).expect("read target"),
             payload,

@@ -95,9 +95,7 @@ fn spawn_drip_server(body: Arc<Vec<u8>>) -> (String, SeenRequests) {
                         slice.len()
                     );
                     if status == 206 {
-                        head.push_str(&format!(
-                            "Content-Range: bytes {start}-{end}/{size}\r\n"
-                        ));
+                        head.push_str(&format!("Content-Range: bytes {start}-{end}/{size}\r\n"));
                     }
                     head.push_str("\r\n");
                     if stream.write_all(head.as_bytes()).is_err() {
@@ -184,13 +182,7 @@ async fn kill_mid_write_then_resume_completes_byte_identical_via_ranges() {
     // counters.
     let engine1_poll = Arc::clone(&engine1);
     let meta_downloaded_of = |engine: &DownloadEngine| -> u64 {
-        let Some(item) = engine
-            .snapshot()
-            .items
-            .iter()
-            .find(|i| i.id == id)
-            .cloned()
-        else {
+        let Some(item) = engine.snapshot().items.iter().find(|i| i.id == id).cloned() else {
             return 0;
         };
         let Ok(text) = std::fs::read_to_string(&item.meta_path) else {
@@ -201,11 +193,7 @@ async fn kill_mid_write_then_resume_completes_byte_identical_via_ranges() {
         };
         meta["segments"]
             .as_array()
-            .map(|segs| {
-                segs.iter()
-                    .filter_map(|s| s["downloaded"].as_u64())
-                    .sum()
-            })
+            .map(|segs| segs.iter().filter_map(|s| s["downloaded"].as_u64()).sum())
             .unwrap_or(0)
     };
     wait_until(
@@ -233,7 +221,10 @@ async fn kill_mid_write_then_resume_completes_byte_identical_via_ranges() {
     // Failed. Both are resumable — what matters is that .part/.meta survived with real
     // progress and the row did not vanish or complete.
     assert!(
-        matches!(row.status, DownloadStatus::Paused | DownloadStatus::Failed { .. }),
+        matches!(
+            row.status,
+            DownloadStatus::Paused | DownloadStatus::Failed { .. }
+        ),
         "interrupted row must be resumable (Paused after load or Failed via guard), got {:?}",
         row.status
     );
@@ -247,9 +238,7 @@ async fn kill_mid_write_then_resume_completes_byte_identical_via_ranges() {
         let downloaded = seg["downloaded"].as_u64().expect("downloaded");
         meta_downloaded += downloaded;
         if downloaded > 0 {
-            kill_offsets.push(
-                seg["start"].as_u64().expect("start") + downloaded,
-            );
+            kill_offsets.push(seg["start"].as_u64().expect("start") + downloaded);
         }
     }
     assert!(

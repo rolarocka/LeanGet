@@ -16,14 +16,13 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    DispatchMessageW, GetCursorPos, GetWindowLongPtrW, GWLP_USERDATA, HICON, IsWindow,
-    IDI_APPLICATION, KillTimer, LoadIconW, MF_SEPARATOR, MF_STRING, MSG,
-    MWMO_NONE, MsgWaitForMultipleObjectsEx, PM_REMOVE, PeekMessageW, PostMessageW,
-    PostQuitMessage,
+    DispatchMessageW, GWLP_USERDATA, GetCursorPos, GetWindowLongPtrW, HICON, IDI_APPLICATION,
+    IsWindow, KillTimer, LoadIconW, MF_SEPARATOR, MF_STRING, MSG, MWMO_NONE,
+    MsgWaitForMultipleObjectsEx, PM_REMOVE, PeekMessageW, PostMessageW, PostQuitMessage,
     QS_ALLINPUT, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, SetTimer,
-    SetWindowLongPtrW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TrackPopupMenu,
-    WINDOW_STYLE, WM_APP, WM_CANCELMODE, WM_CLOSE, WM_DESTROY, WM_ENDSESSION, WM_LBUTTONUP,
-    WM_NULL, WM_QUIT, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_EX_TOOLWINDOW,
+    SetWindowLongPtrW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TrackPopupMenu, WINDOW_STYLE,
+    WM_APP, WM_CANCELMODE, WM_CLOSE, WM_DESTROY, WM_ENDSESSION, WM_LBUTTONUP, WM_NULL, WM_QUIT,
+    WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_EX_TOOLWINDOW,
 };
 use windows::core::{PCWSTR, w};
 
@@ -231,10 +230,19 @@ impl TrayController {
         }
     }
 
-    pub fn update_status(&self, tooltip: &str, all_paused: bool, inhibit_sleep: bool, focus_mode: bool) {
+    pub fn update_status(
+        &self,
+        tooltip: &str,
+        all_paused: bool,
+        inhibit_sleep: bool,
+        focus_mode: bool,
+    ) {
         self.shared.all_paused.store(all_paused, Ordering::Release);
         self.shared.focus_mode.store(focus_mode, Ordering::Release);
-        let prev_inhibit = self.shared.inhibit_sleep.swap(inhibit_sleep, Ordering::AcqRel);
+        let prev_inhibit = self
+            .shared
+            .inhibit_sleep
+            .swap(inhibit_sleep, Ordering::AcqRel);
         let tip_changed = if let Ok(mut guard) = self.shared.tooltip.lock() {
             if *guard == tooltip {
                 false
@@ -363,10 +371,7 @@ fn ensure_tray_icon(hwnd: HWND, shared: &TrayShared) -> bool {
 
 /// Posts `WM_TRAY_BALLOON` if any balloons were queued before the icon was accepted.
 fn flush_pending_balloons(hwnd: HWND, shared: &TrayShared) {
-    let has_pending = shared
-        .pending_balloons
-        .lock()
-        .is_ok_and(|q| !q.is_empty());
+    let has_pending = shared.pending_balloons.lock().is_ok_and(|q| !q.is_empty());
     if has_pending {
         // SAFETY: `hwnd` is the tray thread's own live window.
         unsafe {
@@ -406,7 +411,10 @@ fn update_needs_icon_retry(icon_visible: &AtomicBool, modify_ok: bool) -> bool {
     icon_visible.swap(false, Ordering::AcqRel)
 }
 
-fn run_tray_loop(shared: Arc<TrayShared>, ready_tx: std::sync::mpsc::SyncSender<Result<isize, ()>>) {
+fn run_tray_loop(
+    shared: Arc<TrayShared>,
+    ready_tx: std::sync::mpsc::SyncSender<Result<isize, ()>>,
+) {
     // SAFETY: Registers a hidden window class and runs a standard `GetMessageW` loop.
     // The `Arc` cloned into `GWLP_USERDATA` via `Arc::into_raw` below is reclaimed
     // exactly once with `Arc::from_raw` after the loop exits (the wndproc only ever
@@ -459,9 +467,10 @@ fn run_tray_loop(shared: Arc<TrayShared>, ready_tx: std::sync::mpsc::SyncSender<
 
         let icon = load_tray_icon(hmodule.into());
         shared.icon.store(icon.0 as isize, Ordering::Release);
-        shared
-            .taskbar_created_msg
-            .store(RegisterWindowMessageW(w!("TaskbarCreated")), Ordering::Release);
+        shared.taskbar_created_msg.store(
+            RegisterWindowMessageW(w!("TaskbarCreated")),
+            Ordering::Release,
+        );
 
         if !ensure_tray_icon(hwnd, &shared) {
             // WHY: The shell may not be ready yet (Explorer starting at logon); keep trying.
@@ -472,9 +481,7 @@ fn run_tray_loop(shared: Arc<TrayShared>, ready_tx: std::sync::mpsc::SyncSender<
         let _ = ready_tx.send(Ok(hwnd.0 as isize));
 
         if shared.stop_requested.load(Ordering::Acquire) {
-            crate::io::diag::note(
-                "tray start timed out earlier; exiting the detached tray loop",
-            );
+            crate::io::diag::note("tray start timed out earlier; exiting the detached tray loop");
             // Destroy explicitly instead of relying on thread-exit cleanup:
             // the cleanup below (icon delete, Arc reclaim) expects the same
             // end state as after a normal loop exit.
@@ -490,8 +497,7 @@ fn run_tray_loop(shared: Arc<TrayShared>, ready_tx: std::sync::mpsc::SyncSender<
                 if shared.stop_requested.load(Ordering::Acquire) {
                     break 'msgloop;
                 }
-                let handles: Option<&[HANDLE]> =
-                    stop_handle.as_ref().map(std::slice::from_ref);
+                let handles: Option<&[HANDLE]> = stop_handle.as_ref().map(std::slice::from_ref);
                 // `stop_handle` references a live event owned by `shared`; `msg` outlives the
                 // calls below.
                 let wait = MsgWaitForMultipleObjectsEx(handles, wait_ms, QS_ALLINPUT, MWMO_NONE);
@@ -534,9 +540,7 @@ fn run_tray_loop(shared: Arc<TrayShared>, ready_tx: std::sync::mpsc::SyncSender<
         // null check makes any late dispatch harmless. Skipped entirely when
         // WM_DESTROY already ran — a second DestroyWindow on a recycled HWND
         // value could hit a stranger's window.
-        if !shared.destroyed.load(Ordering::Acquire)
-            && DestroyWindow(hwnd).is_err()
-        {
+        if !shared.destroyed.load(Ordering::Acquire) && DestroyWindow(hwnd).is_err() {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
         }
         // Reclaim the `Arc` stored in `GWLP_USERDATA` directly (HWND may already be destroyed).
@@ -762,9 +766,12 @@ fn load_tray_icon(hinstance: windows::Win32::Foundation::HINSTANCE) -> HICON {
     // SAFETY: Loads embedded resource icon #1 (`leanget.ico`), falling back to `IDI_APPLICATION`.
     // WHY: `without_provenance(1)` encodes Win32 `MAKEINTRESOURCEW(1)` without triggering clippy's dangling-ptr lint.
     unsafe {
-        LoadIconW(Some(hinstance), PCWSTR(std::ptr::without_provenance::<u16>(1)))
-            .or_else(|_| LoadIconW(None, IDI_APPLICATION))
-            .unwrap_or_default()
+        LoadIconW(
+            Some(hinstance),
+            PCWSTR(std::ptr::without_provenance::<u16>(1)),
+        )
+        .or_else(|_| LoadIconW(None, IDI_APPLICATION))
+        .unwrap_or_default()
     }
 }
 
@@ -810,7 +817,10 @@ mod tests {
     fn join_thread_bounded_detaches_a_wedged_thread_and_joins_a_fast_one() {
         // LG-026: a hung tray thread must not block shutdown forever.
         let wedged = thread::spawn(|| thread::sleep(std::time::Duration::from_millis(300)));
-        assert!(!join_thread_bounded(wedged, std::time::Duration::from_millis(20)));
+        assert!(!join_thread_bounded(
+            wedged,
+            std::time::Duration::from_millis(20)
+        ));
         let fast = thread::spawn(|| {});
         assert!(join_thread_bounded(fast, std::time::Duration::from_secs(2)));
     }

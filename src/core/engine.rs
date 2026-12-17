@@ -11,26 +11,26 @@ use tokio::sync::watch;
 use url::Url;
 
 use crate::config::{Config, MAX_STATE_ITEMS, PersistedState, ScheduleConfig, SiteRule};
+use crate::core::archive::ZoneMark;
 use crate::core::filename::{
     category_subfolder_for, deduplicate_path_avoiding, meta_path_for, part_path_for,
     resolve_filename, sanitize_windows_filename,
 };
 use crate::core::hash::extract_sha256_from_text;
 use crate::core::http::{
-    ProbeResult, build_redirectless_http_client, canonical_url,
-    header_value_is_valid, referer_for_request, same_origin, sanitize_stored_url,
-    strip_url_userinfo, strip_url_userinfo_str,
+    ProbeResult, build_redirectless_http_client, canonical_url, header_value_is_valid,
+    referer_for_request, same_origin, sanitize_stored_url, strip_url_userinfo,
+    strip_url_userinfo_str,
 };
+use crate::core::log_redact::redact_log_text;
 use crate::core::model::{
     AddDownloadRequest, DownloadId, DownloadItem, DownloadStatus, EngineSnapshot,
     PendingPostProcessing, PersistedStats,
 };
 use crate::core::part_file::{load_part_meta, save_part_meta, unix_now};
-use crate::core::archive::ZoneMark;
 use crate::core::remote_zip::{self, ExtractDestination, RemoteZipEntry, RemoteZipIndex};
 use crate::core::state_persist::StatePersister;
 use crate::core::throttle::GlobalThrottle;
-use crate::core::log_redact::redact_log_text;
 use crate::core::update::{UpdateInfo, check_latest_release};
 use crate::io::{atomic_fs, win32_window};
 
@@ -496,11 +496,8 @@ impl DownloadEngine {
         let (snapshot_tx, _) = watch::channel(initial_snapshot);
         let state = Arc::new(Mutex::new(initial_state));
         let state_save_lock = Arc::new(Mutex::new(()));
-        let state_persister = StatePersister::new(
-            Arc::clone(&state),
-            state_path,
-            Arc::clone(&state_save_lock),
-        )?;
+        let state_persister =
+            StatePersister::new(Arc::clone(&state), state_path, Arc::clone(&state_save_lock))?;
 
         Ok(Arc::new(Self {
             runtime,
@@ -598,8 +595,7 @@ impl DownloadEngine {
             // Per-entry stop: entries never left the state (see clone
             // above), so returning here leaves every unstarted entry
             // persisted for the next start - no hand-back needed.
-            if self.shutting_down.load(Ordering::SeqCst)
-                || self.power_firing.load(Ordering::SeqCst)
+            if self.shutting_down.load(Ordering::SeqCst) || self.power_firing.load(Ordering::SeqCst)
             {
                 return given_up;
             }
@@ -622,9 +618,7 @@ impl DownloadEngine {
             ready.push((entry, target_path));
         }
 
-        if self.shutting_down.load(Ordering::SeqCst)
-            || self.power_firing.load(Ordering::SeqCst)
-        {
+        if self.shutting_down.load(Ordering::SeqCst) || self.power_firing.load(Ordering::SeqCst) {
             // Entries never left the state (clone above), so returning
             // here persists every unstarted one for the next start.
             return given_up;
@@ -687,8 +681,7 @@ impl DownloadEngine {
                         return false;
                     }
                     // Kept entry whose row was removed mid-probe: discard.
-                    if kept_ids.contains(&entry.id) && !live_ids.contains(&entry.id)
-                    {
+                    if kept_ids.contains(&entry.id) && !live_ids.contains(&entry.id) {
                         return false;
                     }
                     true
@@ -896,9 +889,7 @@ impl DownloadEngine {
     /// A successful change also resumes scheduling: while the proxy was invalid every queued
     /// download was parked, so without this the queue would idle until the next 30 s tick.
     pub fn set_proxy(self: &Arc<Self>, proxy_url: Option<&str>) -> Result<(), EngineError> {
-        if self.shutting_down.load(Ordering::SeqCst)
-            || self.power_firing.load(Ordering::SeqCst)
-        {
+        if self.shutting_down.load(Ordering::SeqCst) || self.power_firing.load(Ordering::SeqCst) {
             return Err(EngineError::ShuttingDown);
         }
         let next_transfer = build_redirectless_http_client(proxy_url).inspect_err(|err| {
@@ -913,9 +904,7 @@ impl DownloadEngine {
     }
 
     pub fn set_auto_extract_zip(&self, enabled: bool) {
-        if self.is_shutting_down()
-            || self.power_firing.load(Ordering::SeqCst)
-        {
+        if self.is_shutting_down() || self.power_firing.load(Ordering::SeqCst) {
             return;
         }
         if let Ok(mut guard) = self.state.lock() {
@@ -930,9 +919,7 @@ impl DownloadEngine {
     }
 
     pub fn set_recycle_archive_after_extract(&self, enabled: bool) {
-        if self.is_shutting_down()
-            || self.power_firing.load(Ordering::SeqCst)
-        {
+        if self.is_shutting_down() || self.power_firing.load(Ordering::SeqCst) {
             return;
         }
         if let Ok(mut guard) = self.state.lock() {
@@ -947,9 +934,7 @@ impl DownloadEngine {
     }
 
     pub fn set_write_zone_identifier(&self, enabled: bool) {
-        if self.is_shutting_down()
-            || self.power_firing.load(Ordering::SeqCst)
-        {
+        if self.is_shutting_down() || self.power_firing.load(Ordering::SeqCst) {
             return;
         }
         if let Ok(mut guard) = self.state.lock() {
@@ -964,9 +949,7 @@ impl DownloadEngine {
     }
 
     pub fn set_site_rules(&self, rules: Vec<SiteRule>) {
-        if self.is_shutting_down()
-            || self.power_firing.load(Ordering::SeqCst)
-        {
+        if self.is_shutting_down() || self.power_firing.load(Ordering::SeqCst) {
             return;
         }
         if let Ok(mut guard) = self.state.lock() {
@@ -981,9 +964,7 @@ impl DownloadEngine {
     }
 
     pub fn set_schedule(self: &Arc<Self>, schedule: ScheduleConfig) {
-        if self.is_shutting_down()
-            || self.power_firing.load(Ordering::SeqCst)
-        {
+        if self.is_shutting_down() || self.power_firing.load(Ordering::SeqCst) {
             return;
         }
         if let Ok(mut guard) = self.state.lock() {
@@ -1039,9 +1020,7 @@ impl DownloadEngine {
         headers: &HeaderMap,
         cancel: &tokio::sync::watch::Receiver<()>,
     ) -> Result<RemoteZipIndex, String> {
-        if self.shutting_down.load(Ordering::SeqCst)
-            || self.power_firing.load(Ordering::SeqCst)
-        {
+        if self.shutting_down.load(Ordering::SeqCst) || self.power_firing.load(Ordering::SeqCst) {
             return Err("shutting down".to_string());
         }
         if let Some(message) = self.proxy_config_error() {
@@ -1081,9 +1060,7 @@ impl DownloadEngine {
         validator: Option<&str>,
         dest_root: PathBuf,
     ) -> Result<Vec<PathBuf>, String> {
-        if self.shutting_down.load(Ordering::SeqCst)
-            || self.power_firing.load(Ordering::SeqCst)
-        {
+        if self.shutting_down.load(Ordering::SeqCst) || self.power_firing.load(Ordering::SeqCst) {
             return Err("shutting down".to_string());
         }
         if let Some(message) = self.proxy_config_error() {
@@ -1125,10 +1102,18 @@ impl DownloadEngine {
             root: &dest_root,
             zone: zone.as_ref(),
         };
-        remote_zip::extract_entries(&client, url, headers, entries, destination, validator, cancel)
-            .await
-            // LG-009: see 'inspect_remote_zip'.
-            .map_err(|err| redact_log_text(&err.to_string()))
+        remote_zip::extract_entries(
+            &client,
+            url,
+            headers,
+            entries,
+            destination,
+            validator,
+            cancel,
+        )
+        .await
+        // LG-009: see 'inspect_remote_zip'.
+        .map_err(|err| redact_log_text(&err.to_string()))
     }
 
     /// Returns a completed item matching `url` whose destination file still exists on disk.
@@ -1227,9 +1212,7 @@ impl DownloadEngine {
     }
 
     pub fn set_speed_limit(&self, bytes_per_sec: u64) {
-        if self.shutting_down.load(Ordering::SeqCst)
-            || self.power_firing.load(Ordering::SeqCst)
-        {
+        if self.shutting_down.load(Ordering::SeqCst) || self.power_firing.load(Ordering::SeqCst) {
             return;
         }
         self.throttle.set_limit_bps(bytes_per_sec);
@@ -1237,9 +1220,7 @@ impl DownloadEngine {
     }
 
     pub fn set_organize_by_file_type(&self, enabled: bool) {
-        if self.shutting_down.load(Ordering::SeqCst)
-            || self.power_firing.load(Ordering::SeqCst)
-        {
+        if self.shutting_down.load(Ordering::SeqCst) || self.power_firing.load(Ordering::SeqCst) {
             return;
         }
         if let Ok(mut guard) = self.state.lock() {
@@ -1259,9 +1240,7 @@ impl DownloadEngine {
         segments_per_download: u8,
         download_dir: PathBuf,
     ) {
-        if self.shutting_down.load(Ordering::SeqCst)
-            || self.power_firing.load(Ordering::SeqCst)
-        {
+        if self.shutting_down.load(Ordering::SeqCst) || self.power_firing.load(Ordering::SeqCst) {
             return;
         }
         if let Ok(mut guard) = self.state.lock() {
@@ -1315,8 +1294,7 @@ impl DownloadEngine {
         parsed.set_fragment(None);
 
         let initial_name = resolve_filename(None, parsed.as_str(), req.filename.as_deref());
-        let poisoned =
-            || EngineError::Io(std::io::Error::other("engine state mutex poisoned"));
+        let poisoned = || EngineError::Io(std::io::Error::other("engine state mutex poisoned"));
         // Name deduplication probes the disk, so it runs outside the state lock: snapshot the
         // reserved names, probe, then commit only if the name is still free.
         // Batch callers pass their reserved set in (built once, maintained
@@ -1359,9 +1337,7 @@ impl DownloadEngine {
                 .map(|i| i.target_path.to_string_lossy().to_lowercase())
                 .collect();
         };
-        if guard.next_id == u64::MAX
-            && guard.items.iter().any(|i| i.id.0 == u64::MAX)
-        {
+        if guard.next_id == u64::MAX && guard.items.iter().any(|i| i.id.0 == u64::MAX) {
             return Err(EngineError::IdSpaceExhausted);
         }
         let id = DownloadId(guard.next_id);
@@ -1470,9 +1446,7 @@ impl DownloadEngine {
                 .items
                 .iter()
                 .any(|i| i.id == id && matches!(i.status, DownloadStatus::Finalizing));
-            if is_finalizing
-                && let Some(ctrl) = guard.active.get_mut(&id)
-            {
+            if is_finalizing && let Some(ctrl) = guard.active.get_mut(&id) {
                 ctrl.resume_after_stop = false;
                 let _ = ctrl
                     .cancel_tx
@@ -1482,15 +1456,12 @@ impl DownloadEngine {
     }
 
     pub fn resume(self: &Arc<Self>, id: DownloadId) {
-        if self.shutting_down.load(Ordering::SeqCst)
-            || self.power_firing.load(Ordering::SeqCst)
-        {
+        if self.shutting_down.load(Ordering::SeqCst) || self.power_firing.load(Ordering::SeqCst) {
             return;
         }
         let mut changed = false;
         if let Ok(mut guard) = self.state.lock() {
-            if self.shutting_down.load(Ordering::SeqCst)
-                || self.power_firing.load(Ordering::SeqCst)
+            if self.shutting_down.load(Ordering::SeqCst) || self.power_firing.load(Ordering::SeqCst)
             {
                 return;
             }
@@ -1519,9 +1490,7 @@ impl DownloadEngine {
 
     /// Immediately starts a queued, paused, or failed download, bypassing `max_concurrent`.
     pub fn start_now(self: &Arc<Self>, id: DownloadId) {
-        if self.shutting_down.load(Ordering::SeqCst)
-            || self.power_firing.load(Ordering::SeqCst)
-        {
+        if self.shutting_down.load(Ordering::SeqCst) || self.power_firing.load(Ordering::SeqCst) {
             return;
         }
         if self.proxy_config_error().is_some() {
@@ -1529,8 +1498,7 @@ impl DownloadEngine {
         }
         let mut spawned = None;
         if let Ok(mut guard) = self.state.lock() {
-            if self.shutting_down.load(Ordering::SeqCst)
-                || self.power_firing.load(Ordering::SeqCst)
+            if self.shutting_down.load(Ordering::SeqCst) || self.power_firing.load(Ordering::SeqCst)
             {
                 return;
             }
@@ -1571,24 +1539,19 @@ impl DownloadEngine {
     /// Moves a queued, paused, or failed download to the front of the queue without exceeding
     /// `max_concurrent`.
     pub fn download_next(self: &Arc<Self>, id: DownloadId) -> bool {
-        if self.shutting_down.load(Ordering::SeqCst)
-            || self.power_firing.load(Ordering::SeqCst)
-        {
+        if self.shutting_down.load(Ordering::SeqCst) || self.power_firing.load(Ordering::SeqCst) {
             return false;
         }
         let mut changed = false;
         if let Ok(mut guard) = self.state.lock() {
-            if self.shutting_down.load(Ordering::SeqCst)
-                || self.power_firing.load(Ordering::SeqCst)
+            if self.shutting_down.load(Ordering::SeqCst) || self.power_firing.load(Ordering::SeqCst)
             {
                 return false;
             }
             if let Some(item) = guard.item_mut(id)
                 && matches!(
                     item.status,
-                    DownloadStatus::Queued
-                        | DownloadStatus::Paused
-                        | DownloadStatus::Failed { .. }
+                    DownloadStatus::Queued | DownloadStatus::Paused | DownloadStatus::Failed { .. }
                 )
             {
                 item.status = DownloadStatus::Queued;
@@ -1652,8 +1615,7 @@ impl DownloadEngine {
                     "the URL of this download is already being updated".to_string(),
                 ));
             }
-            let Some(item) = guard.item_mut(id)
-            else {
+            let Some(item) = guard.item_mut(id) else {
                 return Err(EngineError::NotFound(id));
             };
             if item.status.is_terminal() {
@@ -1675,7 +1637,9 @@ impl DownloadEngine {
             if origin_changed {
                 item.cookies = None;
             }
-            if let Some(c) = new_cookies.filter(|s| !s.trim().is_empty() && header_value_is_valid(s)) {
+            if let Some(c) =
+                new_cookies.filter(|s| !s.trim().is_empty() && header_value_is_valid(s))
+            {
                 item.cookies = Some(c);
             }
             // Not startable until the resume metadata carries the new URL as well; a task
@@ -1718,8 +1682,7 @@ impl DownloadEngine {
             // keeps the next start from deleting the valid partial data.
             if let Ok(mut guard) = self.state.lock() {
                 guard.relinking.remove(&id);
-                if let Some(item) = guard.item_mut(id)
-                {
+                if let Some(item) = guard.item_mut(id) {
                     item.url = previous_url;
                     item.cookies = previous_cookies;
                     item.had_cookies = previous_had_cookies;
@@ -1806,7 +1769,11 @@ impl DownloadEngine {
 
     /// Replaces the URL on an inactive, non-completed download (e.g. an expired signed link) and
     /// queues it to resume against any existing `.part`/`.meta` data.
-    pub fn update_url(self: &Arc<Self>, id: DownloadId, new_url: String) -> Result<(), EngineError> {
+    pub fn update_url(
+        self: &Arc<Self>,
+        id: DownloadId,
+        new_url: String,
+    ) -> Result<(), EngineError> {
         self.replace_url_and_cookies(id, new_url, None)
     }
 
@@ -1857,15 +1824,12 @@ impl DownloadEngine {
 
     /// Re-queues every failed download so the user can retry them in one click.
     pub fn retry_failed(self: &Arc<Self>) -> usize {
-        if self.shutting_down.load(Ordering::SeqCst)
-            || self.power_firing.load(Ordering::SeqCst)
-        {
+        if self.shutting_down.load(Ordering::SeqCst) || self.power_firing.load(Ordering::SeqCst) {
             return 0;
         }
         let mut count = 0usize;
         if let Ok(mut guard) = self.state.lock() {
-            if self.shutting_down.load(Ordering::SeqCst)
-                || self.power_firing.load(Ordering::SeqCst)
+            if self.shutting_down.load(Ordering::SeqCst) || self.power_firing.load(Ordering::SeqCst)
             {
                 return 0;
             }
@@ -1888,15 +1852,12 @@ impl DownloadEngine {
     }
 
     pub fn resume_all(self: &Arc<Self>) {
-        if self.shutting_down.load(Ordering::SeqCst)
-            || self.power_firing.load(Ordering::SeqCst)
-        {
+        if self.shutting_down.load(Ordering::SeqCst) || self.power_firing.load(Ordering::SeqCst) {
             return;
         }
         let mut changed = false;
         if let Ok(mut guard) = self.state.lock() {
-            if self.shutting_down.load(Ordering::SeqCst)
-                || self.power_firing.load(Ordering::SeqCst)
+            if self.shutting_down.load(Ordering::SeqCst) || self.power_firing.load(Ordering::SeqCst)
             {
                 return;
             }
@@ -2011,7 +1972,12 @@ impl DownloadEngine {
         guard: &mut EngineState,
         host_caps: &Mutex<HashMap<String, (u8, Instant)>>,
         idx: usize,
-    ) -> (DownloadItem, u8, watch::Receiver<StopReason>, Arc<AtomicU64>) {
+    ) -> (
+        DownloadItem,
+        u8,
+        watch::Receiver<StopReason>,
+        Arc<AtomicU64>,
+    ) {
         let mut segments = guard.segments_per_download;
         if let Ok(parsed) = Url::parse(&guard.items[idx].url) {
             if let Some(rule_cap) =
@@ -2044,22 +2010,24 @@ impl DownloadEngine {
         if self.publish_hold.load(Ordering::SeqCst) > 0 {
             return;
         }
-        if self.shutting_down.load(Ordering::SeqCst)
-            || self.power_firing.load(Ordering::SeqCst)
-        {
+        if self.shutting_down.load(Ordering::SeqCst) || self.power_firing.load(Ordering::SeqCst) {
             return;
         }
         if self.proxy_config_error().is_some() {
             return;
         }
-        let to_start: Vec<(DownloadItem, u8, watch::Receiver<StopReason>, Arc<AtomicU64>)> = {
+        let to_start: Vec<(
+            DownloadItem,
+            u8,
+            watch::Receiver<StopReason>,
+            Arc<AtomicU64>,
+        )> = {
             let Ok(mut guard) = self.state.lock() else {
                 return;
             };
             // Re-check under the lock: the entry check above races claims made
             // while this thread waited for the lock (power gate / shutdown).
-            if self.shutting_down.load(Ordering::SeqCst)
-                || self.power_firing.load(Ordering::SeqCst)
+            if self.shutting_down.load(Ordering::SeqCst) || self.power_firing.load(Ordering::SeqCst)
             {
                 return;
             }
@@ -2137,7 +2105,8 @@ impl DownloadEngine {
         {
             let engine = Arc::clone(self);
             self.runtime.spawn(async move {
-                let mut interval = tokio::time::interval(Duration::from_millis(SNAPSHOT_INTERVAL_MS));
+                let mut interval =
+                    tokio::time::interval(Duration::from_millis(SNAPSHOT_INTERVAL_MS));
                 // After a stall (blocked disk, sleep/resume) `Burst` would fire every missed tick
                 // back-to-back, cloning the whole item list dozens of times in a row. Delay keeps
                 // the 20 Hz cadence without the catch-up storm.
@@ -2157,12 +2126,7 @@ impl DownloadEngine {
                         if !has_active
                             || engine
                                 .ticker_running
-                                .compare_exchange(
-                                    false,
-                                    true,
-                                    Ordering::AcqRel,
-                                    Ordering::Acquire,
-                                )
+                                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
                                 .is_err()
                         {
                             break;
@@ -2278,9 +2242,7 @@ impl DownloadEngine {
                 }));
             }
             item.eta_secs = match (item.total_bytes, active.get_mut(&item.id)) {
-                (Some(total), Some(ctrl)) => {
-                    stable_eta_secs(ctrl, total, downloaded, eta_bps, now)
-                }
+                (Some(total), Some(ctrl)) => stable_eta_secs(ctrl, total, downloaded, eta_bps, now),
                 _ => None,
             };
         }
@@ -2904,13 +2866,17 @@ mod tests {
         );
 
         assert!(
-            engine.set_proxy(Some("socks5h://proxy.example:1080")).is_err(),
+            engine
+                .set_proxy(Some("socks5h://proxy.example:1080"))
+                .is_err(),
             "set_proxy must refuse an unsupported scheme"
         );
         assert!(engine.proxy_config_error().is_some());
 
         // A later valid HTTP proxy clears the block.
-        engine.set_proxy(Some("http://127.0.0.1:8080")).expect("http proxy");
+        engine
+            .set_proxy(Some("http://127.0.0.1:8080"))
+            .expect("http proxy");
         assert!(engine.proxy_config_error().is_none());
         let _ = fs::remove_dir_all(&dir);
     }
@@ -2950,7 +2916,12 @@ mod tests {
         engine.resume(id);
         let paused_task_done = engine.snapshot();
         assert!(matches!(
-            paused_task_done.items.iter().find(|i| i.id == id).expect("item").status,
+            paused_task_done
+                .items
+                .iter()
+                .find(|i| i.id == id)
+                .expect("item")
+                .status,
             DownloadStatus::Queued
         ));
         assert_eq!(
@@ -2963,7 +2934,11 @@ mod tests {
         let done = wait_within(&mut rx, id, is_final, 5)
             .await
             .expect("parked download must start as soon as the proxy is fixed");
-        assert!(matches!(done.status, DownloadStatus::Completed), "{:?}", done.status);
+        assert!(
+            matches!(done.status, DownloadStatus::Completed),
+            "{:?}",
+            done.status
+        );
 
         server.abort();
         let _ = fs::remove_dir_all(&dir);
@@ -3068,7 +3043,10 @@ mod tests {
         }
         let before = avg;
         avg = ema_step(avg, 10_000_000.0, 0.05, ETA_SPEED_TAU_SECS);
-        assert!((avg - before) / before < 0.07, "burst moved the average too much: {avg}");
+        assert!(
+            (avg - before) / before < 0.07,
+            "burst moved the average too much: {avg}"
+        );
     }
 
     #[test]
@@ -3119,7 +3097,11 @@ mod tests {
         let mut max_step_back = 0.0_f64;
         for tick in 0..60 {
             let truth = 600.0 - f64::from(tick + 1);
-            let noisy = if tick % 2 == 0 { truth - 250.0 } else { truth + 250.0 };
+            let noisy = if tick % 2 == 0 {
+                truth - 250.0
+            } else {
+                truth + 250.0
+            };
             let next = eta_countdown_step(shown, Some(noisy), 1.0);
             let (prev, now) = (shown.unwrap_or(0.0), next.unwrap_or(0.0));
             // Counting down is 1 s per second; noise may add or remove only a few seconds.
@@ -3127,7 +3109,10 @@ mod tests {
             shown = next;
         }
         // Raw estimates swing by 500 s per second; the shown value may move only a few seconds.
-        assert!(max_step_back < 30.0, "ETA jumped by {max_step_back} s in one second");
+        assert!(
+            max_step_back < 30.0,
+            "ETA jumped by {max_step_back} s in one second"
+        );
         // After a minute the display must still sit near the real remaining time (540 s).
         let end = shown.unwrap_or(0.0);
         assert!((end - 540.0).abs() < 30.0, "ETA drifted to {end}");
@@ -3165,11 +3150,11 @@ mod tests {
         assert_eq!(stable_eta_secs(&mut fresh, 1000, 100, 0, now), None);
         assert_eq!(stable_eta_secs(&mut fresh, 1000, 1000, 0, now), Some(0));
     }
-    use std::sync::{Arc, Mutex};
-    use std::time::Duration;
     use crate::config::*;
     use crate::core::hash::compute_sha256_hex;
     use crate::core::model::*;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
 
     #[tokio::test]
     async fn start_now_bypasses_max_concurrent_limit() {
@@ -3239,10 +3224,20 @@ mod tests {
         })
         .await;
         let snap_after = engine.snapshot();
-        assert!(snap_after.active_count >= 2 || matches!(
-            snap_after.items.iter().find(|i| i.id == id2).expect("item 2").status,
-            DownloadStatus::Downloading | DownloadStatus::Finalizing | DownloadStatus::Completed
-        ));
+        assert!(
+            snap_after.active_count >= 2
+                || matches!(
+                    snap_after
+                        .items
+                        .iter()
+                        .find(|i| i.id == id2)
+                        .expect("item 2")
+                        .status,
+                    DownloadStatus::Downloading
+                        | DownloadStatus::Finalizing
+                        | DownloadStatus::Completed
+                )
+        );
 
         engine.cancel_remove(id1, false);
         engine.cancel_remove(id2, false);
@@ -3256,8 +3251,7 @@ mod tests {
     async fn a_row_being_relinked_cannot_be_started_or_relinked_again() {
         let dir = fresh_dir("relink_guard");
         let engine = engine_for(&dir, |_| {});
-        let (url, _log, server) =
-            spawn_script_server(Arc::new(|_req| vec![Step::Hang])).await;
+        let (url, _log, server) = spawn_script_server(Arc::new(|_req| vec![Step::Hang])).await;
         let mut rx = engine.subscribe();
         let id = add_url(&engine, &url);
         engine.pause(id);
@@ -3277,7 +3271,10 @@ mod tests {
         engine.update_url(id, url).expect("relink");
         let state = engine.state.lock().expect("state");
         assert!(state.relinking.is_empty());
-        assert!(state.active.contains_key(&id), "a relinked row starts again");
+        assert!(
+            state.active.contains_key(&id),
+            "a relinked row starts again"
+        );
         drop(state);
 
         server.abort();
@@ -3290,8 +3287,7 @@ mod tests {
     async fn a_failed_relink_meta_write_restores_the_previous_url() {
         let dir = fresh_dir("relink_meta_fail");
         let engine = engine_for(&dir, |_| {});
-        let (url, _log, server) =
-            spawn_script_server(Arc::new(|_req| vec![Step::Hang])).await;
+        let (url, _log, server) = spawn_script_server(Arc::new(|_req| vec![Step::Hang])).await;
         let mut rx = engine.subscribe();
         let id = add_url(&engine, &url);
         engine.pause(id);
@@ -3339,8 +3335,7 @@ mod tests {
     async fn parallel_adds_of_one_name_get_distinct_targets() {
         let dir = fresh_dir("parallel_names");
         let engine = engine_for(&dir, |cfg| cfg.max_concurrent_downloads = 1);
-        let (url, _log, server) =
-            spawn_script_server(Arc::new(|_req| vec![Step::Hang])).await;
+        let (url, _log, server) = spawn_script_server(Arc::new(|_req| vec![Step::Hang])).await;
         let workers: Vec<_> = (0..8)
             .map(|_| {
                 let engine = Arc::clone(&engine);
@@ -3424,7 +3419,10 @@ mod tests {
                      canceled: &HashSet<DownloadId>,
                      terminal_seen: &mut HashMap<DownloadId, DownloadStatus>| {
             let active = snap.items.iter().filter(|i| i.status.is_active()).count();
-            assert!(active <= 6, "more than 6 downloads active at once: {active}");
+            assert!(
+                active <= 6,
+                "more than 6 downloads active at once: {active}"
+            );
             assert_eq!(
                 snap.active_count, active,
                 "active_count disagrees with the per-item statuses"
@@ -3529,7 +3527,12 @@ mod tests {
 
         let final_snap = engine.snapshot();
         assert_eq!(final_snap.items.len(), 200 - canceled.len());
-        assert!(final_snap.items.iter().all(|item| matches!(item.status, DownloadStatus::Completed)));
+        assert!(
+            final_snap
+                .items
+                .iter()
+                .all(|item| matches!(item.status, DownloadStatus::Completed))
+        );
         assert_eq!(final_snap.active_count, 0);
         let completed_rows = final_snap
             .items
@@ -3587,7 +3590,10 @@ mod tests {
         let engine = DownloadEngine::new(
             tokio::runtime::Handle::current(),
             &test_config(&dir),
-            PersistedState { items: vec![item], ..Default::default() },
+            PersistedState {
+                items: vec![item],
+                ..Default::default()
+            },
             dir.join("state.toml"),
         )
         .expect("engine");
@@ -3616,7 +3622,11 @@ mod tests {
         let dir = fresh_dir("state_save_lock");
         let engine = engine_for(&dir, |_| {});
         let path = dir.join("state.toml");
-        let guard = engine.state_persister.test_save_lock().lock().expect("hold save lock");
+        let guard = engine
+            .state_persister
+            .test_save_lock()
+            .lock()
+            .expect("hold save lock");
 
         let worker = Arc::clone(&engine);
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
@@ -3700,10 +3710,7 @@ mod tests {
         assert_eq!(item.url, "https://127.0.0.1:1/secret.zip");
         assert!(item.had_url_auth);
         assert_eq!(item.url_auth_header.as_deref(), Some("Basic dXNlcjpwYXNz"));
-        assert_eq!(
-            item.referrer.as_deref(),
-            Some("https://example.com/page")
-        );
+        assert_eq!(item.referrer.as_deref(), Some("https://example.com/page"));
 
         engine.flush_state().expect("flush");
         let saved = fs::read_to_string(dir.join("state.toml")).expect("state file");
@@ -3804,17 +3811,27 @@ mod tests {
         .expect("a 200-item state must not block startup");
         let snap = engine.snapshot();
         assert_eq!(snap.items.len(), 200);
-        assert_eq!(snap.active_count, 0, "nothing may start before the user asks");
+        assert_eq!(
+            snap.active_count, 0,
+            "nothing may start before the user asks"
+        );
         assert_eq!(snap.stats.total_completed_count, 50);
         // A missing final file is left untouched at startup; the duplicate guard ignores it.
-        assert!(engine.find_existing_completed("https://example.com/item-000.bin").is_none());
+        assert!(
+            engine
+                .find_existing_completed("https://example.com/item-000.bin")
+                .is_none()
+        );
         let next = engine
             .add_download(AddDownloadRequest {
                 url: "https://127.0.0.1:1/next.bin".to_string(),
                 ..Default::default()
             })
             .expect("add after restore");
-        assert_eq!(next.0, 201, "ids must continue after the largest persisted id");
+        assert_eq!(
+            next.0, 201,
+            "ids must continue after the largest persisted id"
+        );
         assert_eq!(engine.snapshot().items.len(), 201);
         engine.cancel_remove(next, false);
 
@@ -3883,7 +3900,11 @@ mod tests {
         )
         .await
         .expect("final with sha result");
-        assert!(matches!(done.status, DownloadStatus::Completed), "{:?}", done.status);
+        assert!(
+            matches!(done.status, DownloadStatus::Completed),
+            "{:?}",
+            done.status
+        );
         assert_eq!(done.sha256_verified, Some(true));
         assert!(done.target_path.to_string_lossy().contains("LocalHost"));
         assert!(engine.find_existing_completed(&url).is_some());
@@ -3903,10 +3924,12 @@ mod tests {
         let mut rx = engine.subscribe();
 
         let id = add_url(&engine, &format!("{url}#section-2"));
-        let done = wait_within(&mut rx, id, is_final, 10)
-            .await
-            .expect("final");
-        assert!(matches!(done.status, DownloadStatus::Completed), "{:?}", done.status);
+        let done = wait_within(&mut rx, id, is_final, 10).await.expect("final");
+        assert!(
+            matches!(done.status, DownloadStatus::Completed),
+            "{:?}",
+            done.status
+        );
         assert_eq!(
             done.url, url,
             "the stored URL must drop the fragment that is never sent on the wire"
@@ -3916,7 +3939,9 @@ mod tests {
             "a fragment-less lookup must find the completed row"
         );
         assert!(
-            engine.find_existing_completed(&format!("{url}#another")).is_some(),
+            engine
+                .find_existing_completed(&format!("{url}#another"))
+                .is_some(),
             "a new fragment must not make the same resource look new"
         );
 
@@ -4034,7 +4059,11 @@ mod tests {
         let done = wait_within(&mut rx, done_id, is_final, 5)
             .await
             .expect("first final");
-        assert!(matches!(done.status, DownloadStatus::Completed), "{:?}", done.status);
+        assert!(
+            matches!(done.status, DownloadStatus::Completed),
+            "{:?}",
+            done.status
+        );
 
         let before = engine.snapshot();
         assert!(before.has_completed);
@@ -4043,7 +4072,11 @@ mod tests {
 
         engine.clear_completed();
         let after = engine.snapshot();
-        assert_eq!(after.items.len(), 1, "only the completed row may be removed");
+        assert_eq!(
+            after.items.len(),
+            1,
+            "only the completed row may be removed"
+        );
         assert_eq!(after.items[0].id, held_id);
         assert!(!after.has_completed);
         assert_eq!(after.ids_revision, revision.wrapping_add(1));
@@ -4168,7 +4201,11 @@ mod tests {
             "a row without an active control must stay untouched"
         );
         // Segment fractions landed in the rows' own buffers with the old values.
-        let first_row = guard.items.iter().find(|i| i.id == first).expect("active row");
+        let first_row = guard
+            .items
+            .iter()
+            .find(|i| i.id == first)
+            .expect("active row");
         assert_eq!(first_row.segment_progress, vec![0.5, 1.0]);
         let second_row = guard
             .items
@@ -4211,7 +4248,11 @@ mod tests {
         }
         assert!(engine.sample_active_progress());
         let guard = engine.state.lock().expect("state lock");
-        let first_row = guard.items.iter().find(|i| i.id == first).expect("first row");
+        let first_row = guard
+            .items
+            .iter()
+            .find(|i| i.id == first)
+            .expect("first row");
         assert_eq!(first_row.downloaded_bytes, 8_192);
         // The reused buffer is rewritten (clear+extend), not appended to.
         assert_eq!(first_row.segment_progress, vec![0.5, 1.0]);
@@ -4282,7 +4323,10 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        assert!(!marker.exists(), "the claim marker must be swept with the row");
+        assert!(
+            !marker.exists(),
+            "the claim marker must be swept with the row"
+        );
         assert!(
             target.exists(),
             "delete_completed_file=false must keep the target"

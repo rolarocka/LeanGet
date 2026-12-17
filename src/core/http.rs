@@ -211,7 +211,8 @@ pub(in crate::core) fn is_attachment_disposition(value: &str) -> bool {
         .is_some_and(|token| token.eq_ignore_ascii_case("attachment"))
 }
 
-pub(in crate::core) fn is_html_interstitial(content_type: Option<&str>, filename: &str) -> bool {    let Some(ct) = content_type else {
+pub(in crate::core) fn is_html_interstitial(content_type: Option<&str>, filename: &str) -> bool {
+    let Some(ct) = content_type else {
         return false;
     };
     let mime = ct.split(';').next().unwrap_or("").trim();
@@ -289,8 +290,15 @@ pub(in crate::core) fn parse_imf_date_unix(raw: &str) -> Option<i64> {
 
 /// Weak ETags (`W/`) are not valid in `If-Range`; fall back to a strong `Last-Modified`
 /// validator when available (`Date` at least 1 second newer, or `Date` absent).
-pub(in crate::core) fn if_range_validator(meta: &PartMeta, response_date: Option<&str>) -> Option<String> {
-    strong_validator(meta.etag.as_deref(), meta.last_modified.as_deref(), response_date)
+pub(in crate::core) fn if_range_validator(
+    meta: &PartMeta,
+    response_date: Option<&str>,
+) -> Option<String> {
+    strong_validator(
+        meta.etag.as_deref(),
+        meta.last_modified.as_deref(),
+        response_date,
+    )
 }
 
 /// The `If-Range` value for one representation: a strong `ETag`, else a strong `Last-Modified`.
@@ -382,7 +390,11 @@ fn base64_encode(data: &[u8]) -> String {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
     for chunk in data.chunks(3) {
-        let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
+        let b = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
         let n = u32::from(b[0]) << 16 | u32::from(b[1]) << 8 | u32::from(b[2]);
         out.push(ALPHABET[(n >> 18) as usize & 63] as char);
         out.push(ALPHABET[(n >> 12) as usize & 63] as char);
@@ -494,7 +506,10 @@ pub(in crate::core) fn origin_only_referer(referrer: &str) -> Option<String> {
     matches!(parsed.scheme(), "http" | "https").then(|| parsed.origin().ascii_serialization())
 }
 
-pub(in crate::core) fn header_str(headers: &reqwest::header::HeaderMap, name: reqwest::header::HeaderName) -> Option<String> {
+pub(in crate::core) fn header_str(
+    headers: &reqwest::header::HeaderMap,
+    name: reqwest::header::HeaderName,
+) -> Option<String> {
     headers
         .get(name)
         .and_then(|v| v.to_str().ok())
@@ -721,7 +736,9 @@ impl DownloadEngine {
             // Confirm with a one-byte Range GET before falling back to single-stream; the 206
             // Content-Range total is also fresher than the HEAD Content-Length (RB-20).
             if !advertises_ranges
-                && head_probe.total_bytes.is_some_and(|n| n >= MULTI_SEGMENT_MIN_BYTES)
+                && head_probe
+                    .total_bytes
+                    .is_some_and(|n| n >= MULTI_SEGMENT_MIN_BYTES)
             {
                 match self
                     .range_probe(item, Some(&head_probe.final_url), cancel_rx)
@@ -848,13 +865,20 @@ impl DownloadEngine {
 
     /// Probe GET to the original URL. Like the probe HEAD it may still be redirected, so the
     /// referrer is origin-only (see [`Self::attach_headers`]).
-    pub(in crate::core) fn build_get_request(&self, item: &DownloadItem) -> reqwest::RequestBuilder {
+    pub(in crate::core) fn build_get_request(
+        &self,
+        item: &DownloadItem,
+    ) -> reqwest::RequestBuilder {
         let client = self.transfer_http_client();
         self.attach_headers(client.get(&item.url), item, &item.url, false)
     }
 
     /// GET to the resolved `probe.final_url`, where the redirect chain was already followed.
-    pub(in crate::core) fn build_get_request_url(&self, url: &str, item: &DownloadItem) -> reqwest::RequestBuilder {
+    pub(in crate::core) fn build_get_request_url(
+        &self,
+        url: &str,
+        item: &DownloadItem,
+    ) -> reqwest::RequestBuilder {
         let client = self.transfer_http_client();
         self.attach_headers(client.get(url), item, url, true)
     }
@@ -869,7 +893,9 @@ impl DownloadEngine {
         request_url: &str,
         full_referrer: bool,
     ) -> reqwest::RequestBuilder {
-        if let Some(ref ua) = item.user_agent && header_value_is_valid(ua) {
+        if let Some(ref ua) = item.user_agent
+            && header_value_is_valid(ua)
+        {
             req = req.header(USER_AGENT, ua);
         }
         if let Some(referer) = item.referrer.as_deref().and_then(|value| {
@@ -906,15 +932,18 @@ impl DownloadEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::model::*;
     use crate::core::test_support::*;
     use std::fs;
     use std::sync::Arc;
     use std::time::{Duration, Instant};
-    use crate::core::model::*;
 
     #[test]
     fn http_dates_outside_the_calendar_are_rejected_without_overflow() {
-        assert_eq!(parse_imf_date_unix("Thu, 01 Jan 1970 00:00:00 GMT"), Some(0));
+        assert_eq!(
+            parse_imf_date_unix("Thu, 01 Jan 1970 00:00:00 GMT"),
+            Some(0)
+        );
         assert!(parse_imf_date_unix("Tue, 31 Dec 9999 23:59:60 GMT").is_some());
         for raw in [
             "Thu, 01 Jan 9223372036854775807 00:00:00 GMT",
@@ -983,7 +1012,9 @@ mod tests {
     fn attachment_disposition_matches_the_type_token_not_a_filename() {
         assert!(is_attachment_disposition("attachment"));
         assert!(is_attachment_disposition("ATTACHMENT; filename=\"x.bin\""));
-        assert!(!is_attachment_disposition("inline; filename=\"attachment_123\""));
+        assert!(!is_attachment_disposition(
+            "inline; filename=\"attachment_123\""
+        ));
         assert!(!is_attachment_disposition("inline"));
     }
 
@@ -998,10 +1029,22 @@ mod tests {
 
     #[test]
     fn origin_policy_helpers_are_strict_and_origin_only_for_cross_origin_referrers() {
-        assert!(same_origin("http://example.com/a", "http://example.com:80/b"));
-        assert!(same_origin("https://example.com/a", "https://example.com/b"));
-        assert!(!same_origin("http://example.com/a", "https://example.com/a"));
-        assert!(!same_origin("http://example.com/a", "http://example.com:8080/a"));
+        assert!(same_origin(
+            "http://example.com/a",
+            "http://example.com:80/b"
+        ));
+        assert!(same_origin(
+            "https://example.com/a",
+            "https://example.com/b"
+        ));
+        assert!(!same_origin(
+            "http://example.com/a",
+            "https://example.com/a"
+        ));
+        assert!(!same_origin(
+            "http://example.com/a",
+            "http://example.com:8080/a"
+        ));
         assert!(!same_origin("not a url", "http://example.com/a"));
 
         assert_eq!(
@@ -1058,7 +1101,10 @@ mod tests {
             canonical_url("https://user:pw@Example.com:443#download").as_deref(),
             Some("https://example.com/")
         );
-        assert_eq!(canonical_url("  https://example.com/a.zip  ").as_deref(), Some("https://example.com/a.zip"));
+        assert_eq!(
+            canonical_url("  https://example.com/a.zip  ").as_deref(),
+            Some("https://example.com/a.zip")
+        );
         assert_eq!(canonical_url("not a url"), None);
         // Legacy/unparseable stored values keep their old passthrough form.
         assert_eq!(sanitize_stored_url("not a url").0, "not a url");
@@ -1087,12 +1133,24 @@ mod tests {
 
         assert!(!validators_match(&base_meta, &probe));
         assert!(!validators_match(
-            &PartMeta { etag: Some("W/\"v1\"".to_string()), ..base_meta.clone() },
-            &ProbeResult { etag: Some("W/\"v1\"".to_string()), ..probe.clone() },
+            &PartMeta {
+                etag: Some("W/\"v1\"".to_string()),
+                ..base_meta.clone()
+            },
+            &ProbeResult {
+                etag: Some("W/\"v1\"".to_string()),
+                ..probe.clone()
+            },
         ));
         assert!(validators_match(
-            &PartMeta { etag: Some("\"v1\"".to_string()), ..base_meta.clone() },
-            &ProbeResult { etag: Some("\"v1\"".to_string()), ..probe.clone() },
+            &PartMeta {
+                etag: Some("\"v1\"".to_string()),
+                ..base_meta.clone()
+            },
+            &ProbeResult {
+                etag: Some("\"v1\"".to_string()),
+                ..probe.clone()
+            },
         ));
         assert!(validators_match(
             &PartMeta {
@@ -1194,7 +1252,11 @@ mod tests {
         let done = wait_within(&mut rx, id, is_final, 10)
             .await
             .expect("redirect download final");
-        assert!(matches!(done.status, DownloadStatus::Completed), "{:?}", done.status);
+        assert!(
+            matches!(done.status, DownloadStatus::Completed),
+            "{:?}",
+            done.status
+        );
         assert_eq!(fs::read(&done.target_path).expect("read target"), body);
 
         let get = target_log
@@ -1204,7 +1266,11 @@ mod tests {
             .find(|r| r.method.eq_ignore_ascii_case("GET"))
             .cloned()
             .expect("GET reached redirect target");
-        assert_eq!(get.header("cookie"), None, "cookie leaked to redirect target");
+        assert_eq!(
+            get.header("cookie"),
+            None,
+            "cookie leaked to redirect target"
+        );
         assert_eq!(
             get.header("referer"),
             Some("https://source.example"),
@@ -1258,7 +1324,11 @@ mod tests {
         let done = wait_within(&mut rx, id, is_final, 10)
             .await
             .expect("same-origin download final");
-        assert!(matches!(done.status, DownloadStatus::Completed), "{:?}", done.status);
+        assert!(
+            matches!(done.status, DownloadStatus::Completed),
+            "{:?}",
+            done.status
+        );
         let get = log
             .lock()
             .expect("log")
@@ -1277,8 +1347,7 @@ mod tests {
     #[tokio::test]
     async fn request_header_timeout_fails_and_releases_slot() {
         let dir = fresh_dir("header_timeout");
-        let (url, _log, server) =
-            spawn_script_server(Arc::new(|_req| vec![Step::Hang])).await;
+        let (url, _log, server) = spawn_script_server(Arc::new(|_req| vec![Step::Hang])).await;
         let engine = engine_with_header_timeout(&dir, Duration::from_millis(150));
         let mut rx = engine.subscribe();
         let id = add_url(&engine, &url);
@@ -1306,8 +1375,7 @@ mod tests {
     #[tokio::test]
     async fn cancel_during_request_header_wait_releases_slot() {
         let dir = fresh_dir("header_cancel");
-        let (url, _log, server) =
-            spawn_script_server(Arc::new(|_req| vec![Step::Hang])).await;
+        let (url, _log, server) = spawn_script_server(Arc::new(|_req| vec![Step::Hang])).await;
         let engine = engine_with_header_timeout(&dir, Duration::from_secs(10));
         let mut rx = engine.subscribe();
         let id = add_url(&engine, &url);
@@ -1319,16 +1387,14 @@ mod tests {
 
         let deadline = Instant::now() + Duration::from_secs(2);
         loop {
-            let removed = !engine
-                .state
-                .lock()
-                .expect("state")
-                .active
-                .contains_key(&id);
+            let removed = !engine.state.lock().expect("state").active.contains_key(&id);
             if removed {
                 break;
             }
-            assert!(Instant::now() < deadline, "cancel did not release the header wait");
+            assert!(
+                Instant::now() < deadline,
+                "cancel did not release the header wait"
+            );
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         assert!(engine.snapshot().items.iter().all(|item| item.id != id));
@@ -1357,7 +1423,11 @@ mod tests {
         let mut rx = engine.subscribe();
         let id = add_url(&engine, &url);
         let done = wait_within(&mut rx, id, is_final, 10).await.expect("final");
-        assert!(matches!(done.status, DownloadStatus::Completed), "{:?}", done.status);
+        assert!(
+            matches!(done.status, DownloadStatus::Completed),
+            "{:?}",
+            done.status
+        );
         assert_eq!(fs::read(&done.target_path).expect("read"), body);
         server.abort();
         let _ = fs::remove_dir_all(&dir);
@@ -1402,7 +1472,10 @@ mod tests {
         let lm = "Wed, 21 Oct 2015 07:28:00 GMT";
         let weak_and_lm = if_range_values(Some("W/\"v1\""), Some(lm)).await;
         assert!(!weak_and_lm.is_empty());
-        assert!(weak_and_lm.iter().all(|v| v.as_deref() == Some(lm)), "{weak_and_lm:?}");
+        assert!(
+            weak_and_lm.iter().all(|v| v.as_deref() == Some(lm)),
+            "{weak_and_lm:?}"
+        );
     }
 
     // E6 control: a strong ETag still drives If-Range.
@@ -1410,7 +1483,10 @@ mod tests {
     async fn strong_etag_is_still_used_as_if_range() {
         let strong = if_range_values(Some("\"v1\""), None).await;
         assert!(!strong.is_empty());
-        assert!(strong.iter().all(|v| v.as_deref() == Some("\"v1\"")), "{strong:?}");
+        assert!(
+            strong.iter().all(|v| v.as_deref() == Some("\"v1\"")),
+            "{strong:?}"
+        );
     }
 
     // E8: the single-stream GET must request identity encoding.
@@ -1433,7 +1509,11 @@ mod tests {
         let mut rx = engine.subscribe();
         let id = add_url(&engine, &url);
         let done = wait_within(&mut rx, id, is_final, 10).await.expect("final");
-        assert!(matches!(done.status, DownloadStatus::Completed), "{:?}", done.status);
+        assert!(
+            matches!(done.status, DownloadStatus::Completed),
+            "{:?}",
+            done.status
+        );
         assert_eq!(fs::read(&done.target_path).expect("read"), body);
         let encodings: Vec<Option<String>> = log
             .lock()
@@ -1460,10 +1540,7 @@ mod tests {
         let body_len = 100_000usize;
         let handler: Handler = Arc::new(move |req: &ParsedReq| {
             if req.method.eq_ignore_ascii_case("HEAD") {
-                return vec![Step::Write(head_ok(
-                    body_len,
-                    "Accept-Ranges: bytes\r\n",
-                ))];
+                return vec![Step::Write(head_ok(body_len, "Accept-Ranges: bytes\r\n"))];
             }
             let (s, e) = req.range().unwrap_or((0, body_len - 1));
             let len = e - s + 1;
@@ -1613,7 +1690,10 @@ mod tests {
         let id = add_url(&engine, &url);
         let done = wait_within(&mut rx, id, is_final, 10).await.expect("final");
         assert!(!is_failed(&done.status), "{:?}", done.status);
-        assert_eq!(fs::read(&done.target_path).expect("target read"), expected_body);
+        assert_eq!(
+            fs::read(&done.target_path).expect("target read"),
+            expected_body
+        );
         server.abort();
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1683,7 +1763,10 @@ mod tests {
         let id = add_url(&engine, &url);
         let done = wait_within(&mut rx, id, is_final, 10).await.expect("final");
         assert!(!is_failed(&done.status), "{:?}", done.status);
-        assert_eq!(fs::read(&done.target_path).expect("target read"), expected_body);
+        assert_eq!(
+            fs::read(&done.target_path).expect("target read"),
+            expected_body
+        );
         server.abort();
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1726,9 +1809,10 @@ mod tests {
     #[tokio::test]
     async fn download_client_keeps_gzip_responses_raw() {
         use std::io::Write;
-        let mut encoder =
-            flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
-        encoder.write_all(b"raw payload that must not be decompressed").expect("gzip");
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder
+            .write_all(b"raw payload that must not be decompressed")
+            .expect("gzip");
         let gz = encoder.finish().expect("finish");
         let len = gz.len();
         let gz_for_handler = gz.clone();
@@ -1799,8 +1883,7 @@ mod tests {
         use std::io::Write;
 
         let dir = fresh_dir("e10_gzip_200");
-        let mut encoder =
-            flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
         encoder
             .write_all(b"logical payload that must not be saved encoded")
             .expect("gzip");
@@ -1866,7 +1949,10 @@ mod tests {
             "a 206 with `*` total and a matching start must complete: {:?}",
             done.status
         );
-        assert_eq!(fs::read(&done.target_path).expect("read"), vec![7u8; body_len]);
+        assert_eq!(
+            fs::read(&done.target_path).expect("read"),
+            vec![7u8; body_len]
+        );
         server.abort();
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1927,7 +2013,11 @@ mod tests {
             })
             .expect("add");
         let done = wait_within(&mut rx, id, is_final, 10).await.expect("final");
-        assert!(matches!(done.status, DownloadStatus::Completed), "{:?}", done.status);
+        assert!(
+            matches!(done.status, DownloadStatus::Completed),
+            "{:?}",
+            done.status
+        );
         assert_eq!(fs::read(&done.target_path).expect("read"), body);
 
         let source_get = source_log
@@ -1969,8 +2059,8 @@ mod tests {
         let dir = fresh_dir("p06_redirect_probe");
         let body = payload(100_000);
         let target_body = body.clone();
-        let (target_url, target_log, target_server) = spawn_script_server(Arc::new(
-            move |req: &ParsedReq| {
+        let (target_url, target_log, target_server) =
+            spawn_script_server(Arc::new(move |req: &ParsedReq| {
                 if req.method.eq_ignore_ascii_case("HEAD") {
                     // No Accept-Ranges: HEAD success forces the Range GET confirmation.
                     return vec![Step::Write(head_ok(target_body.len(), ""))];
@@ -1981,9 +2071,8 @@ mod tests {
                     Step::Write(partial_head(s, e, target_body.len(), "")),
                     Step::Write(chunk),
                 ]
-            },
-        ))
-        .await;
+            }))
+            .await;
 
         let location = target_url.clone();
         let (source_url, source_log, source_server) = spawn_script_server(Arc::new(move |_req| {
@@ -2000,7 +2089,11 @@ mod tests {
         let mut rx = engine.subscribe();
         let id = add_url(&engine, &source_url);
         let done = wait_within(&mut rx, id, is_final, 10).await.expect("final");
-        assert!(matches!(done.status, DownloadStatus::Completed), "{:?}", done.status);
+        assert!(
+            matches!(done.status, DownloadStatus::Completed),
+            "{:?}",
+            done.status
+        );
         assert_eq!(fs::read(&done.target_path).expect("read"), body);
 
         let source_gets = source_log
@@ -2009,7 +2102,10 @@ mod tests {
             .iter()
             .filter(|r| r.method.eq_ignore_ascii_case("GET"))
             .count();
-        assert_eq!(source_gets, 0, "the range probe must not re-run the source redirect chain");
+        assert_eq!(
+            source_gets, 0,
+            "the range probe must not re-run the source redirect chain"
+        );
         assert!(
             target_log
                 .lock()
@@ -2120,21 +2216,30 @@ mod tests {
             .await
             .expect("304 is not an error");
         assert_eq!(response.status(), StatusCode::NOT_MODIFIED);
-        assert_eq!(log.lock().expect("log").len(), 1, "304 must not be re-requested");
+        assert_eq!(
+            log.lock().expect("log").len(),
+            1,
+            "304 must not be re-requested"
+        );
         server.abort();
     }
 
     #[test]
     fn redirect_scheme_rejection_covers_https_downgrade_and_foreign_schemes() {
-        let https = reqwest::Url::parse("https://api.github.com/repos/x/y/releases/latest").expect("https url");
+        let https = reqwest::Url::parse("https://api.github.com/repos/x/y/releases/latest")
+            .expect("https url");
         let http = reqwest::Url::parse("http://api.github.com/insecure").expect("http url");
         let file = reqwest::Url::parse("file:///C:/Windows/win.ini").expect("file url");
-        let https_next = reqwest::Url::parse("https://objects.githubusercontent.com/asset").expect("https next");
+        let https_next =
+            reqwest::Url::parse("https://objects.githubusercontent.com/asset").expect("https next");
         assert_eq!(
             redirect_scheme_rejection(&https, &http).as_deref(),
             Some("https->http downgrade")
         );
-        assert_eq!(redirect_scheme_rejection(&https, &file).as_deref(), Some("file"));
+        assert_eq!(
+            redirect_scheme_rejection(&https, &file).as_deref(),
+            Some("file")
+        );
         assert_eq!(redirect_scheme_rejection(&https, &https_next), None);
         assert_eq!(redirect_scheme_rejection(&http, &https_next), None);
     }
@@ -2178,10 +2283,7 @@ mod tests {
         .await;
         let client = build_redirectless_http_client(None).expect("client");
         let result = send_with_origin_guarded_redirects(&client, client.get(&url)).await;
-        assert!(matches!(
-            result,
-            Err(RedirectError::TooManyRedirects(10))
-        ));
+        assert!(matches!(result, Err(RedirectError::TooManyRedirects(10))));
         assert_eq!(
             log.lock().expect("log").len(),
             11,

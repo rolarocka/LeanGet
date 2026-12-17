@@ -3,7 +3,11 @@
 use super::*;
 use crate::ui::theme::metrics;
 
-pub(crate) fn section_card(theme: ThemeTokens, title: &str, id: &'static str) -> gpui::Stateful<gpui::Div> {
+pub(crate) fn section_card(
+    theme: ThemeTokens,
+    title: &str,
+    id: &'static str,
+) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
         // Cards live in a scrolling flex column; without this they shrink to
@@ -34,7 +38,11 @@ pub(crate) fn segmented_group(theme: ThemeTokens) -> gpui::Div {
         .gap(px(2.0))
         .p(px(3.0))
         .rounded(metrics::RADIUS_LG)
-        .bg(if theme.is_dark { theme.bg } else { theme.surface_hover })
+        .bg(if theme.is_dark {
+            theme.bg
+        } else {
+            theme.surface_hover
+        })
 }
 
 /// One option inside a [`segmented_group`]. The transparent border is where the keyboard focus
@@ -45,7 +53,11 @@ pub(crate) fn segment(
     label: &str,
     active: bool,
 ) -> gpui::Stateful<gpui::Div> {
-    let active_bg = if theme.is_dark { theme.surface_hover } else { theme.bg };
+    let active_bg = if theme.is_dark {
+        theme.surface_hover
+    } else {
+        theme.bg
+    };
     div()
         .id(id)
         .h(px(28.0))
@@ -55,9 +67,17 @@ pub(crate) fn segment(
         .rounded(metrics::RADIUS_MD)
         .border_1()
         .border_color(gpui::transparent_black())
-        .bg(if active { active_bg } else { gpui::transparent_black() })
+        .bg(if active {
+            active_bg
+        } else {
+            gpui::transparent_black()
+        })
         .text_size(metrics::TEXT_BODY)
-        .text_color(if active { theme.text_primary } else { theme.text_muted })
+        .text_color(if active {
+            theme.text_primary
+        } else {
+            theme.text_muted
+        })
         .when(active, |el| el.font_weight(gpui::FontWeight::SEMIBOLD))
         .cursor_pointer()
         .hover(move |s| s.bg(active_bg).text_color(theme.text_primary))
@@ -79,7 +99,11 @@ pub(crate) fn preset_tile(
         preset.custom_bg_hex,
     );
     let bar = |width: f32, color: gpui::Hsla| {
-        div().h(px(3.0)).w(gpui::relative(width)).rounded(px(2.0)).bg(color)
+        div()
+            .h(px(3.0))
+            .w(gpui::relative(width))
+            .rounded(px(2.0))
+            .bg(color)
     };
     div()
         .id(id)
@@ -93,7 +117,13 @@ pub(crate) fn preset_tile(
         .border_2()
         .border_color(if active { theme.accent } else { theme.hairline })
         .cursor_pointer()
-        .hover(move |s| s.border_color(if active { theme.accent } else { theme.control_border }))
+        .hover(move |s| {
+            s.border_color(if active {
+                theme.accent
+            } else {
+                theme.control_border
+            })
+        })
         .child(
             div()
                 .h(px(56.0))
@@ -129,7 +159,11 @@ pub(crate) fn preset_tile(
             div()
                 .px_0p5()
                 .text_size(metrics::TEXT_CAPTION)
-                .text_color(if active { theme.text_primary } else { theme.text_muted })
+                .text_color(if active {
+                    theme.text_primary
+                } else {
+                    theme.text_muted
+                })
                 .when(active, |el| el.font_weight(gpui::FontWeight::SEMIBOLD))
                 .child(preset.label),
         )
@@ -150,7 +184,11 @@ pub(crate) fn action_chip(
         .py_1()
         .rounded_sm()
         .border_1()
-        .border_color(if active { theme.accent } else { theme.control_border })
+        .border_color(if active {
+            theme.accent
+        } else {
+            theme.control_border
+        })
         .bg(if active {
             theme.selection_bg
         } else {
@@ -326,7 +364,13 @@ pub(crate) fn accent_swatch(
             gpui::transparent_black()
         })
         .cursor_pointer()
-        .hover(|s| s.border_color(if selected { theme.text_primary } else { theme.border }))
+        .hover(|s| {
+            s.border_color(if selected {
+                theme.text_primary
+            } else {
+                theme.border
+            })
+        })
         .child(
             div()
                 .w(px(20.0))

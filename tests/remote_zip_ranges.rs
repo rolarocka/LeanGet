@@ -11,8 +11,8 @@ use leanget::core::remote_zip::{
 };
 use reqwest::header::HeaderMap;
 use tokio::sync::watch;
-use zip::write::SimpleFileOptions;
 use zip::ZipWriter;
+use zip::write::SimpleFileOptions;
 
 fn build_zip() -> Vec<u8> {
     let mut buf = Cursor::new(Vec::new());
@@ -25,9 +25,7 @@ fn build_zip() -> Vec<u8> {
         writer.add_directory("docs/", stored).unwrap();
         writer.start_file("docs/readme.txt", deflated).unwrap();
         writer.write_all(b"Hello LeanGet Remote ZIP!").unwrap();
-        writer
-            .start_file("bin/tool.bin", stored)
-            .unwrap();
+        writer.start_file("bin/tool.bin", stored).unwrap();
         writer.write_all(&[0xAB; 4096]).unwrap();
         writer.finish().unwrap();
     }
@@ -433,10 +431,15 @@ async fn unchanged_archive_extracts_with_its_validator_and_mark_of_the_web() {
         assert!(stream.contains("ZoneId=3"), "{}: {stream}", path.display());
     }
     let seen = served.lock().expect("served").if_range_seen.clone();
-    assert_eq!(seen[0], None, "the first request has nothing to compare with");
+    assert_eq!(
+        seen[0], None,
+        "the first request has nothing to compare with"
+    );
     assert!(seen.len() > 1);
     assert!(
-        seen[1..].iter().all(|value| value.as_deref() == Some("\"v1\"")),
+        seen[1..]
+            .iter()
+            .all(|value| value.as_deref() == Some("\"v1\"")),
         "{seen:?}"
     );
     std::fs::remove_dir_all(&dest).ok();

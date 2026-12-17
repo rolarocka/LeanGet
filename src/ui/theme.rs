@@ -241,7 +241,11 @@ impl ThemeTokens {
             .and_then(parse_hex_rgb)
             .or_else(|| mode.preset_bg());
         let palette = if let Some(bg_hex) = custom_bg {
-            if hex_luminance(bg_hex) < 0.18 { Palette::Graphite } else { Palette::Light }
+            if hex_luminance(bg_hex) < 0.18 {
+                Palette::Graphite
+            } else {
+                Palette::Light
+            }
         } else {
             match mode {
                 ThemeMode::System if detect_system_dark_mode() => Palette::Graphite,
@@ -264,7 +268,11 @@ impl ThemeTokens {
     /// Pure token table for an already-decided brightness.
     /// `true` maps to the OLED palette, matching [`ThemeMode::OledDark`].
     pub fn resolve_for(is_dark: bool, accent: AccentColor, contrast: ContrastMode) -> Self {
-        let palette = if is_dark { Palette::Oled } else { Palette::Light };
+        let palette = if is_dark {
+            Palette::Oled
+        } else {
+            Palette::Light
+        };
         Self::resolve_palette(palette, accent, contrast)
     }
 
@@ -322,7 +330,8 @@ impl ThemeTokens {
         let canvas = [bg_hex, surface_hex, surface_alt_hex];
         let text_primary_hex = ensure_contrast_hex(n.text_primary, &canvas, 4.5, is_dark);
         let text_muted_hex = ensure_contrast_hex(n.text_muted, &canvas, 4.5, is_dark);
-        let progress_track_hex = ensure_contrast_hex(n.progress_track, &[surface_hex], 1.2, is_dark);
+        let progress_track_hex =
+            ensure_contrast_hex(n.progress_track, &[surface_hex], 1.2, is_dark);
         let control_border_hex =
             ensure_contrast_hex(n.border, &[surface_hex, surface_alt_hex], 2.0, is_dark);
         let accent_text_hex = ensure_contrast_hex(accent_hex, &canvas, 4.5, is_dark);
@@ -423,13 +432,11 @@ impl<T: Clone> RevisionedTtlCache<T> {
     }
 }
 
-static SYSTEM_DARK_MODE_CACHE: Mutex<RevisionedTtlCache<bool>> = Mutex::new(
-    RevisionedTtlCache::new(THEME_REGISTRY_FALLBACK_TTL),
-);
+static SYSTEM_DARK_MODE_CACHE: Mutex<RevisionedTtlCache<bool>> =
+    Mutex::new(RevisionedTtlCache::new(THEME_REGISTRY_FALLBACK_TTL));
 
-static WINDOWS_ACCENT_CACHE: Mutex<RevisionedTtlCache<Option<u32>>> = Mutex::new(
-    RevisionedTtlCache::new(THEME_REGISTRY_FALLBACK_TTL),
-);
+static WINDOWS_ACCENT_CACHE: Mutex<RevisionedTtlCache<Option<u32>>> =
+    Mutex::new(RevisionedTtlCache::new(THEME_REGISTRY_FALLBACK_TTL));
 
 /// Windows accent colour as `0xRRGGBB` (cached until the registry watcher reports a change).
 fn windows_accent() -> Option<u32> {
@@ -501,7 +508,10 @@ mod tests {
             ..Config::default()
         });
         let refreshed = cache.get(&light);
-        assert!(!refreshed.is_dark, "a new config Arc must recompute the theme");
+        assert!(
+            !refreshed.is_dark,
+            "a new config Arc must recompute the theme"
+        );
         assert_ne!(first, refreshed);
     }
 
@@ -599,12 +609,30 @@ mod tests {
                     let t = ThemeTokens::resolve_for(is_dark, accent, contrast);
                     let label = format!("{accent:?} dark={is_dark} {contrast:?}");
                     assert!(ratio(t.accent, t.bg) >= 3.0, "accent vs bg: {label}");
-                    assert!(ratio(t.on_accent, t.accent) >= 4.5, "label on accent: {label}");
-                    assert!(ratio(t.on_accent, t.accent_hover) >= 3.0, "label on hover: {label}");
-                    assert!(ratio(t.primary_fg, t.primary_bg) >= 4.5, "primary fg on bg: {label}");
-                    assert!(ratio(t.primary_fg, t.primary_hover) >= 4.5, "primary fg on hover: {label}");
-                    assert!(ratio(t.progress_track, t.surface) >= 1.15, "track visible: {label}");
-                    assert!(ratio(t.accent, t.progress_track) >= 2.0, "fill vs track: {label}");
+                    assert!(
+                        ratio(t.on_accent, t.accent) >= 4.5,
+                        "label on accent: {label}"
+                    );
+                    assert!(
+                        ratio(t.on_accent, t.accent_hover) >= 3.0,
+                        "label on hover: {label}"
+                    );
+                    assert!(
+                        ratio(t.primary_fg, t.primary_bg) >= 4.5,
+                        "primary fg on bg: {label}"
+                    );
+                    assert!(
+                        ratio(t.primary_fg, t.primary_hover) >= 4.5,
+                        "primary fg on hover: {label}"
+                    );
+                    assert!(
+                        ratio(t.progress_track, t.surface) >= 1.15,
+                        "track visible: {label}"
+                    );
+                    assert!(
+                        ratio(t.accent, t.progress_track) >= 2.0,
+                        "fill vs track: {label}"
+                    );
                 }
             }
         }
@@ -618,8 +646,14 @@ mod tests {
                 let s = ThemeTokens::resolve_for(is_dark, accent, ContrastMode::Strong);
                 let label = format!("{accent:?} dark={is_dark}");
 
-                assert!(ratio(s.border, s.bg) > ratio(d.border, d.bg) + 1.0, "border: {label}");
-                assert!(ratio(s.border, s.bg) >= 3.0, "strong border >= 3:1: {label}");
+                assert!(
+                    ratio(s.border, s.bg) > ratio(d.border, d.bg) + 1.0,
+                    "border: {label}"
+                );
+                assert!(
+                    ratio(s.border, s.bg) >= 3.0,
+                    "strong border >= 3:1: {label}"
+                );
                 assert!(
                     ratio(s.border, s.surface_alt) > ratio(d.border, d.surface_alt),
                     "border on card: {label}"
@@ -628,8 +662,14 @@ mod tests {
                     ratio(s.text_muted, s.surface_alt) > ratio(d.text_muted, d.surface_alt),
                     "muted text on card: {label}"
                 );
-                assert!(ratio(s.text_muted, s.surface_alt) >= 7.0, "strong muted AAA: {label}");
-                assert!(ratio(s.text_muted, s.bg) >= 7.0, "strong muted on bg: {label}");
+                assert!(
+                    ratio(s.text_muted, s.surface_alt) >= 7.0,
+                    "strong muted AAA: {label}"
+                );
+                assert!(
+                    ratio(s.text_muted, s.bg) >= 7.0,
+                    "strong muted on bg: {label}"
+                );
                 assert!(
                     ratio(s.text_primary, s.bg) >= ratio(d.text_primary, d.bg),
                     "primary text: {label}"
@@ -689,10 +729,16 @@ mod tests {
 
     #[test]
     fn custom_backgrounds_keep_text_and_progress_visible() {
-        for bg in ["#151515", "#0B0B14", "#0F172A", "#1B1B1F", "#F6F7F9", "#FFFFFF"] {
+        for bg in [
+            "#151515", "#0B0B14", "#0F172A", "#1B1B1F", "#F6F7F9", "#FFFFFF",
+        ] {
             for is_dark_mode in [true, false] {
                 let t = ThemeTokens::resolve_with_custom(
-                    if is_dark_mode { ThemeMode::OledDark } else { ThemeMode::Light },
+                    if is_dark_mode {
+                        ThemeMode::OledDark
+                    } else {
+                        ThemeMode::Light
+                    },
                     AccentColor::Sky,
                     ContrastMode::Default,
                     None,
@@ -729,10 +775,19 @@ mod tests {
                 let t = ThemeTokens::resolve(mode, AccentColor::Sky, contrast);
                 assert_eq!(t.is_dark, dark, "{mode:?} brightness");
                 assert_eq!(t.bg, rgb(base).into(), "{mode:?} background");
-                assert!(ratio(t.text_primary, t.surface_alt) >= 4.5, "{mode:?} primary text");
-                assert!(ratio(t.text_muted, t.surface_alt) >= 4.5, "{mode:?} muted text");
+                assert!(
+                    ratio(t.text_primary, t.surface_alt) >= 4.5,
+                    "{mode:?} primary text"
+                );
+                assert!(
+                    ratio(t.text_muted, t.surface_alt) >= 4.5,
+                    "{mode:?} muted text"
+                );
                 assert!(ratio(t.progress_track, t.surface) >= 1.18, "{mode:?} track");
-                assert!(ratio(t.control_border, t.surface_alt) >= 2.0, "{mode:?} border");
+                assert!(
+                    ratio(t.control_border, t.surface_alt) >= 2.0,
+                    "{mode:?} border"
+                );
             }
         }
     }
@@ -753,8 +808,14 @@ mod tests {
     #[test]
     fn dwm_accent_dword_is_read_as_abgr() {
         // Windows default blue 0x0078D4 is stored as 0xFFD47800.
-        assert_eq!(crate::io::win32_window::dwm_accent_abgr_to_rgb(0xFFD4_7800), 0x0078d4);
-        assert_eq!(crate::io::win32_window::dwm_accent_abgr_to_rgb(0x0000_00FF), 0xff0000);
+        assert_eq!(
+            crate::io::win32_window::dwm_accent_abgr_to_rgb(0xFFD4_7800),
+            0x0078d4
+        );
+        assert_eq!(
+            crate::io::win32_window::dwm_accent_abgr_to_rgb(0x0000_00FF),
+            0xff0000
+        );
     }
 
     #[test]
@@ -767,7 +828,11 @@ mod tests {
                 Some("#003E92"),
                 None,
             );
-            assert!(ratio(t.accent, t.bg) >= 3.0, "{mode:?}: {:.2}", ratio(t.accent, t.bg));
+            assert!(
+                ratio(t.accent, t.bg) >= 3.0,
+                "{mode:?}: {:.2}",
+                ratio(t.accent, t.bg)
+            );
             assert!(ratio(t.on_accent, t.accent) >= 4.5, "{mode:?} on_accent");
         }
     }
@@ -775,14 +840,22 @@ mod tests {
     #[test]
     fn dark_mode_uses_graphite_and_oled_keeps_pure_black() {
         let dark = ThemeTokens::resolve(ThemeMode::Dark, AccentColor::Sky, ContrastMode::Default);
-        let oled = ThemeTokens::resolve(ThemeMode::OledDark, AccentColor::Sky, ContrastMode::Default);
+        let oled =
+            ThemeTokens::resolve(ThemeMode::OledDark, AccentColor::Sky, ContrastMode::Default);
         assert_eq!(
             dark,
-            ThemeTokens::resolve_palette(Palette::Graphite, AccentColor::Sky, ContrastMode::Default)
+            ThemeTokens::resolve_palette(
+                Palette::Graphite,
+                AccentColor::Sky,
+                ContrastMode::Default
+            )
         );
         assert!(dark.is_dark && oled.is_dark);
         assert!(luminance(oled.bg) < 1e-9, "OLED base must stay pure black");
-        assert!(luminance(dark.bg) > luminance(oled.bg), "graphite base is lifted off black");
+        assert!(
+            luminance(dark.bg) > luminance(oled.bg),
+            "graphite base is lifted off black"
+        );
     }
 
     #[test]
@@ -793,7 +866,10 @@ mod tests {
                 let label = format!("{accent:?} {contrast:?}");
                 let steps = [t.bg, t.surface, t.surface_alt, t.surface_hover];
                 for pair in steps.windows(2) {
-                    assert!(luminance(pair[1]) > luminance(pair[0]), "tonal order: {label}");
+                    assert!(
+                        luminance(pair[1]) > luminance(pair[0]),
+                        "tonal order: {label}"
+                    );
                 }
                 for surface in [t.bg, t.surface, t.surface_alt] {
                     assert!(ratio(t.text_primary, surface) >= 4.5, "primary: {label}");
@@ -802,7 +878,10 @@ mod tests {
                 }
                 assert!(ratio(t.accent, t.bg) >= 3.0, "accent vs bg: {label}");
                 assert!(ratio(t.progress_track, t.surface) >= 1.15, "track: {label}");
-                assert!(ratio(t.control_border, t.surface) >= 2.0, "control border: {label}");
+                assert!(
+                    ratio(t.control_border, t.surface) >= 2.0,
+                    "control border: {label}"
+                );
             }
         }
     }

@@ -7,10 +7,14 @@ use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use crate::core::model::{PartMeta, SegmentState};
-use crate::io::atomic_fs;
 use crate::core::ranged::WorkTable;
+use crate::io::atomic_fs;
 
-pub(in crate::core) fn write_all_at(file: &File, mut buf: &[u8], mut offset: u64) -> std::io::Result<()> {
+pub(in crate::core) fn write_all_at(
+    file: &File,
+    mut buf: &[u8],
+    mut offset: u64,
+) -> std::io::Result<()> {
     while !buf.is_empty() {
         let written = file.seek_write(buf, offset)?;
         if written == 0 {
@@ -361,10 +365,7 @@ fn encode_and_write_part_meta(path: &Path, stored: &PartMeta) -> bool {
     let bytes = match serde_json::to_vec(stored) {
         Ok(bytes) => bytes,
         Err(err) => {
-            note_throttled_save_failure(
-                path,
-                format!("failed to encode resume metadata: {err}"),
-            );
+            note_throttled_save_failure(path, format!("failed to encode resume metadata: {err}"));
             return false;
         }
     };
@@ -485,7 +486,10 @@ mod tests {
             !save_part_meta_with(&path, meta, |_| Err("boom".to_string())),
             "seal failure must refuse the save"
         );
-        assert!(!path.exists(), "no meta file may be written on seal failure");
+        assert!(
+            !path.exists(),
+            "no meta file may be written on seal failure"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -515,11 +519,7 @@ mod tests {
             "a repeat within the hour must stay silent"
         );
         assert!(
-            seal_failure_note_due(
-                &last_notified,
-                path_a,
-                now + SEAL_FAILURE_NOTE_INTERVAL
-            ),
+            seal_failure_note_due(&last_notified, path_a, now + SEAL_FAILURE_NOTE_INTERVAL),
             "a repeat once the interval elapsed must note again"
         );
         assert!(
@@ -577,7 +577,10 @@ mod tests {
 
         let mut buf = b"hello".to_vec();
         write_buf_at_async(&file, &mut buf, 4).await.expect("write");
-        assert!(buf.is_empty(), "the buffer must be cleared for the next chunk");
+        assert!(
+            buf.is_empty(),
+            "the buffer must be cleared for the next chunk"
+        );
         assert!(
             buf.capacity() >= 5,
             "the write buffer allocation must be reused, not dropped"
@@ -585,8 +588,16 @@ mod tests {
         drop(file);
 
         let written = fs::read(&path).expect("read part");
-        assert_eq!(&written[4..9], b"hello", "bytes must land at the given offset");
-        assert_eq!(&written[..4], &[0, 0, 0, 0], "bytes before the offset stay zero");
+        assert_eq!(
+            &written[4..9],
+            b"hello",
+            "bytes must land at the given offset"
+        );
+        assert_eq!(
+            &written[..4],
+            &[0, 0, 0, 0],
+            "bytes before the offset stay zero"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -594,9 +605,7 @@ mod tests {
     fn active_segment(start: u64, pos: u64, end: u64) -> Arc<ActiveSegment> {
         Arc::new(ActiveSegment {
             bounds: Mutex::new(SegmentBounds { start, pos, end }),
-            downloaded: Arc::new(std::sync::atomic::AtomicU64::new(
-                pos.saturating_sub(start),
-            )),
+            downloaded: Arc::new(std::sync::atomic::AtomicU64::new(pos.saturating_sub(start))),
             len: Arc::new(std::sync::atomic::AtomicU64::new(
                 end.saturating_sub(start).saturating_add(1),
             )),

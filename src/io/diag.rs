@@ -185,7 +185,11 @@ mod tests {
     #[test]
     fn append_line_redacts_secrets_and_keeps_one_line() {
         let path = temp_log("redact");
-        append_line(&path, "GET https://h/f.zip?token=SECRET-A&auth_token=SECRET-B\nforged line").expect("append");
+        append_line(
+            &path,
+            "GET https://h/f.zip?token=SECRET-A&auth_token=SECRET-B\nforged line",
+        )
+        .expect("append");
         let text = fs::read_to_string(&path).expect("read log");
         assert_eq!(text.lines().count(), 1, "one line per call: {text}");
         assert!(!text.contains("SECRET"), "secret leaked: {text}");

@@ -52,9 +52,7 @@ impl StatePersister {
                 "state writer stopped",
                 "timed out waiting for state write",
                 "state writer did not acknowledge shutdown; detaching its thread",
-                move || {
-                    persist_snapshot(&worker_state, &worker_path, &worker_lock, &worker_cache)
-                },
+                move || persist_snapshot(&worker_state, &worker_path, &worker_lock, &worker_cache),
             )?,
         })
     }
@@ -192,7 +190,11 @@ mod tests {
         let (ack_tx, ack_rx) = mpsc::channel();
         tx.send(Command::Flush(ack_tx)).expect("flush");
         assert!(ack_rx.recv_timeout(FLUSH_TIMEOUT).expect("ack").is_ok());
-        assert_eq!(writes.load(Ordering::SeqCst), 1, "Flush during debounce wrote twice");
+        assert_eq!(
+            writes.load(Ordering::SeqCst),
+            1,
+            "Flush during debounce wrote twice"
+        );
 
         let (ack_tx, ack_rx) = mpsc::channel();
         tx.send(Command::Shutdown(ack_tx)).expect("shutdown");

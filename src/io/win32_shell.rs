@@ -311,7 +311,10 @@ mod tests {
     #[test]
     fn shell_execute_failure_reports_the_return_code_not_last_error() {
         let msg = shell_execute_failure(2);
-        assert!(msg.contains("code 2") && msg.contains("file not found"), "{msg}");
+        assert!(
+            msg.contains("code 2") && msg.contains("file not found"),
+            "{msg}"
+        );
         let msg = shell_execute_failure(31);
         assert!(msg.contains("no application associated"), "{msg}");
         assert!(shell_execute_failure(999).contains("unknown error"));

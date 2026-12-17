@@ -106,7 +106,13 @@ pub(crate) fn text_tooltip(
 ) -> impl Fn(&mut gpui::Window, &mut gpui::App) -> gpui::AnyView + 'static {
     use gpui::AppContext as _;
     let text = text.into();
-    move |_, cx| cx.new(|_| TextTooltip { text: text.clone(), theme }).into()
+    move |_, cx| {
+        cx.new(|_| TextTooltip {
+            text: text.clone(),
+            theme,
+        })
+        .into()
+    }
 }
 
 /// Shared countdown for an after-completion sleep/shutdown. Living in `SharedAppContext` keeps
@@ -513,7 +519,9 @@ pub struct FocusChange {
 pub fn toggle_focus(current_limit_bps: u64, stored_pre_focus: Option<u64>) -> FocusChange {
     if current_limit_bps == FOCUS_MODE_BPS {
         FocusChange {
-            limit_bps: stored_pre_focus.filter(|&bps| bps != FOCUS_MODE_BPS).unwrap_or(0),
+            limit_bps: stored_pre_focus
+                .filter(|&bps| bps != FOCUS_MODE_BPS)
+                .unwrap_or(0),
             pre_focus_limit_bps: None,
         }
     } else {
@@ -526,7 +534,10 @@ pub fn toggle_focus(current_limit_bps: u64, stored_pre_focus: Option<u64>) -> Fo
 
 /// What to remember after the user picks `new_limit_bps` by hand. Any other limit ends Focus, so
 /// the stored value is dropped; re-picking the Focus limit itself (the "2 MB/s" preset) keeps it.
-pub fn pre_focus_after_manual_limit(new_limit_bps: u64, stored_pre_focus: Option<u64>) -> Option<u64> {
+pub fn pre_focus_after_manual_limit(
+    new_limit_bps: u64,
+    stored_pre_focus: Option<u64>,
+) -> Option<u64> {
     if new_limit_bps == FOCUS_MODE_BPS {
         stored_pre_focus
     } else {
@@ -620,7 +631,11 @@ impl SpeedDisplay {
                 .map_or(0, |(_, speed_bps)| *speed_bps);
             smoother.update(now, raw);
         }
-        let total_raw = if snap.active_count == 0 { 0 } else { snap.total_speed_bps };
+        let total_raw = if snap.active_count == 0 {
+            0
+        } else {
+            snap.total_speed_bps
+        };
         self.total.update(now, total_raw)
     }
 
@@ -876,7 +891,10 @@ mod tests {
             panic!("poison the config lock");
         })
         .join();
-        assert!(config.lock().is_err(), "lock must be poisoned for this test");
+        assert!(
+            config.lock().is_err(),
+            "lock must be poisoned for this test"
+        );
 
         apply_config_update(&config, |c| c.global_speed_limit_bps = 777);
         persist_config(&config, &path).expect("save");
@@ -898,22 +916,47 @@ mod tests {
         let mut cache = TtlCache::new(Duration::from_secs(2));
         let t0 = Instant::now();
         let mut reads = 0;
-        assert_eq!(cache.get_or_refresh(t0, || { reads += 1; 10 }), 10);
+        assert_eq!(
+            cache.get_or_refresh(t0, || {
+                reads += 1;
+                10
+            }),
+            10
+        );
         // Within the TTL the reader must not run again, even if it would return something else.
-        assert_eq!(cache.get_or_refresh(t0 + Duration::from_millis(1999), || { reads += 1; 20 }), 10);
+        assert_eq!(
+            cache.get_or_refresh(t0 + Duration::from_millis(1999), || {
+                reads += 1;
+                20
+            }),
+            10
+        );
         assert_eq!(reads, 1);
         // At/after the TTL the value is recomputed.
-        assert_eq!(cache.get_or_refresh(t0 + Duration::from_secs(2), || { reads += 1; 30 }), 30);
+        assert_eq!(
+            cache.get_or_refresh(t0 + Duration::from_secs(2), || {
+                reads += 1;
+                30
+            }),
+            30
+        );
         assert_eq!(reads, 2);
         // Explicit invalidation forces a recompute even inside the TTL.
         cache.invalidate();
-        assert_eq!(cache.get_or_refresh(t0 + Duration::from_secs(2), || { reads += 1; 40 }), 40);
+        assert_eq!(
+            cache.get_or_refresh(t0 + Duration::from_secs(2), || {
+                reads += 1;
+                40
+            }),
+            40
+        );
         assert_eq!(reads, 3);
     }
 
     #[test]
     fn extracts_valid_http_urls() {
-        let input = "  https://example.com/a.zip\nftp://ignored.org/b  \"http://localhost:8080/c.exe\" ";
+        let input =
+            "  https://example.com/a.zip\nftp://ignored.org/b  \"http://localhost:8080/c.exe\" ";
         assert_eq!(
             extract_http_urls(input),
             vec![
@@ -949,7 +992,10 @@ mod tests {
                 "app-1.2.zip".to_string()
             ))
         );
-        assert_eq!(detect_direct_download_url("https://example.com/blog/post"), None);
+        assert_eq!(
+            detect_direct_download_url("https://example.com/blog/post"),
+            None
+        );
         assert_eq!(detect_direct_download_url("not a url"), None);
     }
 
@@ -959,14 +1005,23 @@ mod tests {
     fn focus_enter_remembers_the_previous_limit() {
         assert_eq!(
             toggle_focus(0, None),
-            FocusChange { limit_bps: FOCUS_MODE_BPS, pre_focus_limit_bps: Some(0) }
+            FocusChange {
+                limit_bps: FOCUS_MODE_BPS,
+                pre_focus_limit_bps: Some(0)
+            }
         );
         assert_eq!(
             toggle_focus(5 * MIB, None),
-            FocusChange { limit_bps: FOCUS_MODE_BPS, pre_focus_limit_bps: Some(5 * MIB) }
+            FocusChange {
+                limit_bps: FOCUS_MODE_BPS,
+                pre_focus_limit_bps: Some(5 * MIB)
+            }
         );
         // A stale stored value never survives entering Focus.
-        assert_eq!(toggle_focus(10 * MIB, Some(MIB)).pre_focus_limit_bps, Some(10 * MIB));
+        assert_eq!(
+            toggle_focus(10 * MIB, Some(MIB)).pre_focus_limit_bps,
+            Some(10 * MIB)
+        );
     }
 
     #[test]
@@ -974,15 +1029,27 @@ mod tests {
         for before in [0, 300_000, 5 * MIB, 10 * MIB] {
             let on = toggle_focus(before, None);
             let off = toggle_focus(on.limit_bps, on.pre_focus_limit_bps);
-            assert_eq!(off, FocusChange { limit_bps: before, pre_focus_limit_bps: None });
+            assert_eq!(
+                off,
+                FocusChange {
+                    limit_bps: before,
+                    pre_focus_limit_bps: None
+                }
+            );
         }
         // Focus active (e.g. the 2 MB/s preset or the tray) with nothing stored: unlimited.
         assert_eq!(
             toggle_focus(FOCUS_MODE_BPS, None),
-            FocusChange { limit_bps: 0, pre_focus_limit_bps: None }
+            FocusChange {
+                limit_bps: 0,
+                pre_focus_limit_bps: None
+            }
         );
         // A hand-edited config storing the Focus limit itself must not trap the user in Focus.
-        assert_eq!(toggle_focus(FOCUS_MODE_BPS, Some(FOCUS_MODE_BPS)).limit_bps, 0);
+        assert_eq!(
+            toggle_focus(FOCUS_MODE_BPS, Some(FOCUS_MODE_BPS)).limit_bps,
+            0
+        );
     }
 
     #[test]
@@ -991,7 +1058,10 @@ mod tests {
         assert_eq!(pre_focus_after_manual_limit(0, Some(5 * MIB)), None);
         assert_eq!(pre_focus_after_manual_limit(10 * MIB, None), None);
         // Picking the 2 MB/s preset while Focus is on is no change: keep what leaving restores.
-        assert_eq!(pre_focus_after_manual_limit(FOCUS_MODE_BPS, Some(5 * MIB)), Some(5 * MIB));
+        assert_eq!(
+            pre_focus_after_manual_limit(FOCUS_MODE_BPS, Some(5 * MIB)),
+            Some(5 * MIB)
+        );
         assert_eq!(pre_focus_after_manual_limit(FOCUS_MODE_BPS, None), None);
     }
 
@@ -1012,7 +1082,11 @@ mod tests {
         // Step to a new level: the shown value approaches it within 1% after 15 s.
         feed(&mut s, t0, 3_000, 18_000, 3 * MIB);
         let target = (3 * MIB) as f64;
-        assert!((s.value() as f64 - target).abs() / target < 0.01, "{}", s.value());
+        assert!(
+            (s.value() as f64 - target).abs() / target < 0.01,
+            "{}",
+            s.value()
+        );
     }
 
     #[test]
@@ -1030,7 +1104,10 @@ mod tests {
         }
         // Raw jumped 10x for one sample; the display may not move more than 30% above baseline.
         assert!(peak < 2 * MIB * 13 / 10, "peak {peak}");
-        assert!(peak >= 2 * MIB * 99 / 100, "display must not dip below the baseline: {peak}");
+        assert!(
+            peak >= 2 * MIB * 99 / 100,
+            "display must not dip below the baseline: {peak}"
+        );
     }
 
     #[test]
@@ -1061,11 +1138,18 @@ mod tests {
             let refreshed = s.update(now, raw);
             if refreshed {
                 if let Some(prev) = last_refresh {
-                    assert!(now - prev >= SPEED_REFRESH_INTERVAL, "refresh too early at {i}");
+                    assert!(
+                        now - prev >= SPEED_REFRESH_INTERVAL,
+                        "refresh too early at {i}"
+                    );
                 }
                 last_refresh = Some(now);
             } else {
-                assert_eq!(s.value(), shown_before, "value moved without a refresh at {i}");
+                assert_eq!(
+                    s.value(),
+                    shown_before,
+                    "value moved without a refresh at {i}"
+                );
             }
             shown_before = s.value();
         }
@@ -1126,10 +1210,7 @@ mod tests {
         EngineSnapshot {
             total_speed_bps: active_items.iter().map(|i| i.speed_bps).sum(),
             active_count: active,
-            active_speeds: active_items
-                .iter()
-                .map(|i| (i.id, i.speed_bps))
-                .collect(),
+            active_speeds: active_items.iter().map(|i| (i.id, i.speed_bps)).collect(),
             active_eta_max: active_items.iter().filter_map(|i| i.eta_secs).max(),
             ids_revision,
             items: Arc::new(
@@ -1146,16 +1227,23 @@ mod tests {
     fn speed_display_prunes_rows_and_zeroes_inactive_ones() {
         let t0 = Instant::now();
         let mut display = SpeedDisplay::default();
-        let snap = snapshot_of(vec![
-            running_item(1, DownloadStatus::Downloading, 2 * MIB),
-            running_item(2, DownloadStatus::Downloading, MIB),
-            running_item(3, DownloadStatus::Paused, 999),
-        ], 1);
+        let snap = snapshot_of(
+            vec![
+                running_item(1, DownloadStatus::Downloading, 2 * MIB),
+                running_item(2, DownloadStatus::Downloading, MIB),
+                running_item(3, DownloadStatus::Paused, 999),
+            ],
+            1,
+        );
         display.ingest(t0, &snap);
         assert_eq!(display.tracked_rows(), 2);
         assert_eq!(display.row(DownloadId(1)), 2 * MIB);
         assert_eq!(display.row(DownloadId(2)), MIB);
-        assert_eq!(display.row(DownloadId(3)), 0, "paused rows never show a speed");
+        assert_eq!(
+            display.row(DownloadId(3)),
+            0,
+            "paused rows never show a speed"
+        );
         assert_eq!(display.total(), 3 * MIB);
 
         // Item 2 disappears and item 1 finishes: its smoother is gone / shows 0 at once.

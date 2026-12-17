@@ -96,7 +96,10 @@ pub fn rename_with_retry_unless<F: Fn() -> bool>(
         from: from.to_path_buf(),
         to: to.to_path_buf(),
         source: last_err.unwrap_or_else(|| {
-            std::io::Error::new(std::io::ErrorKind::PermissionDenied, "rename retries exhausted")
+            std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "rename retries exhausted",
+            )
         }),
     })
 }
@@ -110,8 +113,8 @@ pub fn rename_with_retry_unless<F: Fn() -> bool>(
 fn replace_file_preserving_target(from: &Path, to: &Path) -> bool {
     use std::os::windows::ffi::OsStrExt;
 
-    use windows::core::PCWSTR;
     use windows::Win32::Storage::FileSystem::{REPLACE_FILE_FLAGS, ReplaceFileW};
+    use windows::core::PCWSTR;
 
     const BACKOFF_MS: [u64; 8] = [25, 50, 75, 100, 150, 200, 300, 400];
     let from_w: Vec<u16> = from.as_os_str().encode_wide().chain(Some(0)).collect();
@@ -275,9 +278,7 @@ fn open_read_no_reparse(path: &Path) -> std::io::Result<File> {
     if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT == 0 {
         return Ok(file);
     }
-    let tag = reparse_tag_of(windows::Win32::Foundation::HANDLE(
-        file.as_raw_handle(),
-    ))?;
+    let tag = reparse_tag_of(windows::Win32::Foundation::HANDLE(file.as_raw_handle()))?;
     if tag == IO_REPARSE_TAG_SYMLINK || tag == IO_REPARSE_TAG_MOUNT_POINT {
         return Err(refuse_link());
     }
@@ -340,9 +341,7 @@ fn reparse_tag_of(handle: windows::Win32::Foundation::HANDLE) -> std::io::Result
 
 /// `(volume serial, file index high, file index low)` of an open handle:
 /// the identity used to prove a re-opened handle is the same file object.
-fn file_id_of(
-    handle: windows::Win32::Foundation::HANDLE,
-) -> std::io::Result<(u32, u32, u32)> {
+fn file_id_of(handle: windows::Win32::Foundation::HANDLE) -> std::io::Result<(u32, u32, u32)> {
     use windows::Win32::Storage::FileSystem::{
         BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
     };
@@ -371,11 +370,7 @@ fn file_id_of(
 /// symlink/mount-point tag — the identity check is what keeps the
 /// re-open from reopening the symlink-swap window (LG-010 part 2).
 /// Callers keep their cheap `symlink_metadata` pre-check as defense in depth.
-pub(crate) fn open_no_reparse(
-    path: &Path,
-    read: bool,
-    truncate: bool,
-) -> std::io::Result<File> {
+pub(crate) fn open_no_reparse(path: &Path, read: bool, truncate: bool) -> std::io::Result<File> {
     open_verified_no_reparse(path, read, true, truncate)
 }
 
@@ -431,9 +426,7 @@ fn open_verified_no_reparse(
     if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT == 0 {
         return Ok(file);
     }
-    let tag = reparse_tag_of(windows::Win32::Foundation::HANDLE(
-        file.as_raw_handle(),
-    ))?;
+    let tag = reparse_tag_of(windows::Win32::Foundation::HANDLE(file.as_raw_handle()))?;
     if tag == IO_REPARSE_TAG_SYMLINK || tag == IO_REPARSE_TAG_MOUNT_POINT {
         return Err(refuse_link());
     }
@@ -530,7 +523,11 @@ where
     let mut attempt = 0u32;
     let (tmp_path, mut file) = loop {
         let candidate = path.with_file_name(format!("{file_name}.tmp.{pid}.{seq}"));
-        match OpenOptions::new().write(true).create_new(true).open(&candidate) {
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
             Ok(created) => break (candidate, created),
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists && attempt < 64 => {
                 seq = seq.wrapping_add(1);
@@ -596,13 +593,61 @@ pub fn is_executable_extension(path: &Path) -> bool {
         .is_some_and(|e| {
             matches!(
                 e.as_str(),
-                "exe" | "msi" | "msix" | "appx" | "jar" | "inf" | "cpl" | "msc" | "bat" | "cmd"
-                    | "ps1" | "psm1" | "psd1" | "scr" | "com" | "pif" | "reg" | "hta" | "js" | "vbs"
-                    | "vbe" | "jse" | "wsf" | "wsh" | "lnk" | "dll" | "sys" | "ocx" | "drv"
-                    | "iso" | "img" | "vhd" | "vhdx" | "chm" | "url" | "docm" | "xlsm" | "pptm"
-                    | "appref-ms" | "diagcab" | "msixbundle" | "appxbundle" | "application"
-                    | "xbap" | "gadget" | "scf" | "shb" | "sct" | "wsc" | "dotm" | "xltm"
-                    | "potm" | "mde" | "ade" | "xll"
+                "exe"
+                    | "msi"
+                    | "msix"
+                    | "appx"
+                    | "jar"
+                    | "inf"
+                    | "cpl"
+                    | "msc"
+                    | "bat"
+                    | "cmd"
+                    | "ps1"
+                    | "psm1"
+                    | "psd1"
+                    | "scr"
+                    | "com"
+                    | "pif"
+                    | "reg"
+                    | "hta"
+                    | "js"
+                    | "vbs"
+                    | "vbe"
+                    | "jse"
+                    | "wsf"
+                    | "wsh"
+                    | "lnk"
+                    | "dll"
+                    | "sys"
+                    | "ocx"
+                    | "drv"
+                    | "iso"
+                    | "img"
+                    | "vhd"
+                    | "vhdx"
+                    | "chm"
+                    | "url"
+                    | "docm"
+                    | "xlsm"
+                    | "pptm"
+                    | "appref-ms"
+                    | "diagcab"
+                    | "msixbundle"
+                    | "appxbundle"
+                    | "application"
+                    | "xbap"
+                    | "gadget"
+                    | "scf"
+                    | "shb"
+                    | "sct"
+                    | "wsc"
+                    | "dotm"
+                    | "xltm"
+                    | "potm"
+                    | "mde"
+                    | "ade"
+                    | "xll"
             )
         })
 }
@@ -658,7 +703,6 @@ pub fn write_zone_identifier_for_file(
 fn write_zone_stream_via_handle(base: &File, content: &str, path: &Path) -> Result<(), String> {
     use std::os::windows::io::{AsRawHandle, FromRawHandle};
 
-    use windows::core::PWSTR;
     use windows::Wdk::Foundation::OBJECT_ATTRIBUTES;
     use windows::Wdk::Storage::FileSystem::{
         FILE_OVERWRITE_IF, FILE_SYNCHRONOUS_IO_NONALERT, NtCreateFile,
@@ -669,6 +713,7 @@ fn write_zone_stream_via_handle(base: &File, content: &str, path: &Path) -> Resu
         FILE_SHARE_WRITE,
     };
     use windows::Win32::System::IO::IO_STATUS_BLOCK;
+    use windows::core::PWSTR;
 
     let stream_name: Vec<u16> = ":Zone.Identifier".encode_utf16().chain(Some(0)).collect();
     let unicode = UNICODE_STRING {
@@ -758,17 +803,65 @@ mod tests {
     fn executable_extension_list_covers_legacy_and_motw_sensitive_types() {
         for ext in [
             // Legacy list.
-            "exe", "msi", "msix", "appx", "jar", "inf", "cpl", "msc", "bat", "cmd", "ps1",
-            "scr", "com", "pif", "reg", "hta", "js", "vbs", "jse", "wsf", "wsh", "lnk", "dll",
-            "sys", "ocx", "drv",
+            "exe",
+            "msi",
+            "msix",
+            "appx",
+            "jar",
+            "inf",
+            "cpl",
+            "msc",
+            "bat",
+            "cmd",
+            "ps1",
+            "scr",
+            "com",
+            "pif",
+            "reg",
+            "hta",
+            "js",
+            "vbs",
+            "jse",
+            "wsf",
+            "wsh",
+            "lnk",
+            "dll",
+            "sys",
+            "ocx",
+            "drv",
             // LG-009 additions: disk images / containers, help + shortcuts,
             // macro-enabled Office formats, extra script formats.
-            "iso", "img", "vhd", "vhdx", "chm", "url", "docm", "xlsm", "pptm", "vbe", "psm1",
-            "psd1", "appref-ms", "diagcab",
+            "iso",
+            "img",
+            "vhd",
+            "vhdx",
+            "chm",
+            "url",
+            "docm",
+            "xlsm",
+            "pptm",
+            "vbe",
+            "psm1",
+            "psd1",
+            "appref-ms",
+            "diagcab",
             // AIO 2026-12-12: bundle/ClickOnce/gadget/scriptlet and macro
             // template/add-in types that ShellExecute/SmartScreen treat as code.
-            "msixbundle", "appxbundle", "application", "xbap", "gadget", "scf", "shb",
-            "sct", "wsc", "dotm", "xltm", "potm", "mde", "ade", "xll",
+            "msixbundle",
+            "appxbundle",
+            "application",
+            "xbap",
+            "gadget",
+            "scf",
+            "shb",
+            "sct",
+            "wsc",
+            "dotm",
+            "xltm",
+            "potm",
+            "mde",
+            "ade",
+            "xll",
         ] {
             assert!(
                 is_executable_extension(Path::new(&format!("file.{ext}"))),
@@ -790,7 +883,10 @@ mod tests {
     #[test]
     fn cloud_reparse_tag_classifier_accepts_only_microsoft_cloud_tags() {
         for tag in [0x9000_001A, 0x9000_101A, 0x9000_801A, 0x9000_F01A] {
-            assert!(is_cloud_reparse_tag(tag), "{tag:#010x} must classify as cloud");
+            assert!(
+                is_cloud_reparse_tag(tag),
+                "{tag:#010x} must classify as cloud"
+            );
         }
         for tag in [
             0xA000_000C, // symlink
@@ -799,16 +895,16 @@ mod tests {
             0x9000_001B,
             0x1234_5678,
         ] {
-            assert!(!is_cloud_reparse_tag(tag), "{tag:#010x} must not classify as cloud");
+            assert!(
+                !is_cloud_reparse_tag(tag),
+                "{tag:#010x} must not classify as cloud"
+            );
         }
     }
 
     #[test]
     fn read_capped_reads_a_regular_file_and_enforces_the_cap() {
-        let dir = std::env::temp_dir().join(format!(
-            "leanget_read_capped_{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("leanget_read_capped_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("mkdir");
         let path = dir.join("state.toml");
@@ -838,15 +934,13 @@ mod tests {
     // attributes instead of installing the temp file's fresh metadata.
     #[test]
     fn write_atomic_preserves_target_streams_and_attributes_on_overwrite() {
-        use windows::core::HSTRING;
         use windows::Win32::Storage::FileSystem::{
             FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_NORMAL, GetFileAttributesW, SetFileAttributesW,
         };
+        use windows::core::HSTRING;
 
-        let dir = std::env::temp_dir().join(format!(
-            "leanget_atomic_preserve_{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("leanget_atomic_preserve_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("mkdir");
         let target = dir.join("state.toml");
@@ -899,8 +993,14 @@ mod tests {
         })
         .expect("write");
 
-        assert!(!hook_saw_target, "the target must not exist before the rename");
-        assert!(tmp_was_written, "the hook must see the fully written temp file");
+        assert!(
+            !hook_saw_target,
+            "the target must not exist before the rename"
+        );
+        assert!(
+            tmp_was_written,
+            "the hook must see the fully written temp file"
+        );
         assert_eq!(fs::read(&target).expect("read"), b"payload");
 
         let _ = fs::remove_dir_all(&dir);
@@ -908,7 +1008,8 @@ mod tests {
 
     #[test]
     fn write_atomic_with_removes_the_temp_file_when_the_hook_fails() {
-        let dir = std::env::temp_dir().join(format!("leanget_atomic_hookfail_{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("leanget_atomic_hookfail_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let target = dir.join("entry.bin");
         let mut tmp_path = None;
@@ -923,7 +1024,10 @@ mod tests {
         .unwrap_err();
 
         assert!(matches!(err, FsError::Io { .. }));
-        assert!(!target.exists(), "a failed hook must not publish the target");
+        assert!(
+            !target.exists(),
+            "a failed hook must not publish the target"
+        );
         assert!(
             tmp_path.is_some_and(|path| !path.exists()),
             "the temp file must be removed on failure"
@@ -933,7 +1037,10 @@ mod tests {
     }
 
     fn set_age(path: &Path, age: Duration) {
-        let file = fs::OpenOptions::new().write(true).open(path).expect("open tmp");
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .expect("open tmp");
         file.set_modified(std::time::SystemTime::now() - age)
             .expect("set mtime");
     }
@@ -965,7 +1072,10 @@ mod tests {
             foreign_tmp.exists(),
             "a tmp name that is not our <pid>.<seq> shape must never be removed"
         );
-        assert!(unrelated.exists(), "tmp of another target must be untouched");
+        assert!(
+            unrelated.exists(),
+            "tmp of another target must be untouched"
+        );
         assert_eq!(fs::read(&target).expect("read"), b"x = 1\n");
 
         let _ = fs::remove_dir_all(&dir);
@@ -1115,7 +1225,8 @@ mod tests {
         let sparse = try_enable_sparse(&file);
         let total = 8 * 1024 * 1024u64;
         file.set_len(total).expect("set_len");
-        file.seek_write(&[0xABu8; 4096], total - 4096).expect("write tail");
+        file.seek_write(&[0xABu8; 4096], total - 4096)
+            .expect("write tail");
         let mut tail = [0u8; 4];
         file.seek_read(&mut tail, total - 4096).expect("read tail");
         assert_eq!(tail, [0xAB; 4]);

@@ -8,7 +8,6 @@
 
 use std::path::Path;
 
-use windows::core::PWSTR;
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_INSUFFICIENT_BUFFER, HANDLE, HLOCAL, LocalFree, SetLastError,
 };
@@ -21,6 +20,7 @@ use windows::Win32::System::Pipes::GetNamedPipeServerProcessId;
 use windows::Win32::System::Threading::{
     GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
 };
+use windows::core::PWSTR;
 
 /// Prefix for this user's IPC pipe. The random suffix prevents another local user from
 /// pre-creating (squatting) the name before LeanGet starts.
@@ -32,9 +32,8 @@ pub const MAX_PIPE_RESPONSE_BYTES: usize = 256 * 1024;
 /// `generate_pipe_name` publishes since LG-021 - so a tampered discovery file cannot
 /// redirect the client to an arbitrary (or predictably squatted) pipe.
 pub fn valid_pipe_name(name: &str) -> bool {
-    name.strip_prefix(PIPE_NAME_PREFIX).is_some_and(|suffix| {
-        suffix.len() == 32 && suffix.bytes().all(|b| b.is_ascii_hexdigit())
-    })
+    name.strip_prefix(PIPE_NAME_PREFIX)
+        .is_some_and(|suffix| suffix.len() == 32 && suffix.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
 /// Normalized form for process-image comparison (LG-010): no extended-length
@@ -43,7 +42,10 @@ pub fn normalize_image_path(path: &str) -> String {
     let trimmed = path.trim();
     // Extended-length prefixes: `\\?\UNC\server\share` denotes the plain
     // UNC path `\\server\share`; a plain `\\?\` prefix is simply dropped.
-    let without_prefix = if trimmed.get(..8).is_some_and(|p| p.eq_ignore_ascii_case(r"\\?\UNC\")) {
+    let without_prefix = if trimmed
+        .get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case(r"\\?\UNC\"))
+    {
         format!(r"\\{}", &trimmed[8..])
     } else {
         trimmed.strip_prefix(r"\\?\").unwrap_or(trimmed).to_string()
@@ -72,7 +74,9 @@ pub fn pipe_server_image_is_leanget(image_path: &str, expected: &Path) -> bool {
         let base = image_path.rsplit(['\\', '/']).next().unwrap_or(image_path);
         let lower = base.to_ascii_lowercase();
         lower == "leanget.exe"
-            || (lower.starts_with("leanget-") && lower.ends_with(".exe") && lower.len() > "leanget-.exe".len())
+            || (lower.starts_with("leanget-")
+                && lower.ends_with(".exe")
+                && lower.len() > "leanget-.exe".len())
     }
     #[cfg(not(test))]
     {
@@ -120,7 +124,10 @@ impl std::fmt::Display for ServerTrustError {
                 write!(f, "the IPC pipe is served by a different user")
             }
             ServerTrustError::WrongImage(image) => {
-                write!(f, "the IPC pipe is not served by LeanGet (process image: {image})")
+                write!(
+                    f,
+                    "the IPC pipe is not served by LeanGet (process image: {image})"
+                )
             }
             ServerTrustError::Win32(err) => write!(f, "cannot verify the IPC pipe server: {err}"),
         }
@@ -254,9 +261,7 @@ pub fn current_user_sid_string() -> Result<String, windows::core::Error> {
 /// limited-information handle.
 pub fn process_image_path(process: HANDLE) -> Result<String, windows::core::Error> {
     use windows::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER;
-    use windows::Win32::System::Threading::{
-        PROCESS_NAME_FORMAT, QueryFullProcessImageNameW,
-    };
+    use windows::Win32::System::Threading::{PROCESS_NAME_FORMAT, QueryFullProcessImageNameW};
 
     let mut buffer = vec![0u16; 1024];
     loop {

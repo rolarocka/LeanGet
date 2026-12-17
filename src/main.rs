@@ -8,8 +8,7 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     AnyWindowHandle, App, Application, AsyncApp, Bounds, Context, TitlebarOptions, Window,
-    WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions, div, prelude::*, px,
-    size,
+    WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions, div, prelude::*, px, size,
 };
 use tokio::sync::watch;
 
@@ -18,8 +17,8 @@ use leanget::config::{
     PersistedState, config_path, state_path,
 };
 use leanget::core::engine::{DownloadEngine, build_engine_runtime};
-use leanget::core::log_redact::redact_log_text;
 use leanget::core::filename::resolve_filename;
+use leanget::core::log_redact::redact_log_text;
 use leanget::core::model::{AddDownloadRequest, DownloadId, DownloadStatus};
 use leanget::io::diag;
 use leanget::io::ipc::{
@@ -37,7 +36,9 @@ use leanget::io::win32_window::{
 use leanget::ui::main_view::{MainView, bind_main_keys};
 use leanget::ui::mini_view::{MINI_HEIGHT_PX, MINI_WIDTH_PX, MiniView, bind_mini_keys};
 use leanget::ui::text_input::bind_text_input_keys;
-use leanget::ui::{AppMode, FOCUS_MODE_BPS, SharedAppContext, format_tray_tooltip, hwnd_from_window};
+use leanget::ui::{
+    AppMode, FOCUS_MODE_BPS, SharedAppContext, format_tray_tooltip, hwnd_from_window,
+};
 
 /// How long a quit waits for running post-processing, and then for blocking work.
 const QUIT_GRACE: Duration = Duration::from_secs(2);
@@ -229,9 +230,7 @@ fn claim_single_instance(cli: &CliArgs) -> InstanceRole {
             // LG-021: no predictable fallback name — fail closed rather than
             // risk a same-user squatter receiving forwarded commands or a
             // second primary sharing the state file.
-            return InstanceRole::NoIpc(
-                "could not generate a random IPC pipe name".to_string(),
-            );
+            return InstanceRole::NoIpc("could not generate a random IPC pipe name".to_string());
         };
         match try_claim_pipe_name(&pipe_name) {
             Ok(true) => {
@@ -414,12 +413,16 @@ fn main() -> ExitCode {
     let show_dialog = cli.smoke_exit_ms.is_none();
     let runtime = match build_engine_runtime() {
         Ok(runtime) => runtime,
-        Err(err) => return startup_failed("failed to create the network runtime", &err, show_dialog),
+        Err(err) => {
+            return startup_failed("failed to create the network runtime", &err, show_dialog);
+        }
     };
 
     let engine = match DownloadEngine::new(runtime.handle().clone(), &config, persisted, st_path) {
         Ok(engine) => engine,
-        Err(err) => return startup_failed("failed to start the download engine", &err, show_dialog),
+        Err(err) => {
+            return startup_failed("failed to start the download engine", &err, show_dialog);
+        }
     };
 
     // Only the single-instance owner picks up interrupted post-processing: smoke runs and
@@ -456,13 +459,12 @@ fn main() -> ExitCode {
 
     // `--tray` also applies to smoke runs (LG-009 tray smoke): a smoke run must be able to
     // prove the headless tray lifecycle, not just the full window.
-    let initial_mode = if cli.start_in_tray
-        || (cli.smoke_exit_ms.is_none() && config.start_minimized_to_tray)
-    {
-        AppMode::Tray
-    } else {
-        AppMode::Full
-    };
+    let initial_mode =
+        if cli.start_in_tray || (cli.smoke_exit_ms.is_none() && config.start_minimized_to_tray) {
+            AppMode::Tray
+        } else {
+            AppMode::Full
+        };
 
     let (mode_tx, _) = watch::channel(initial_mode);
     let config = Arc::new(Mutex::new(config));
@@ -549,15 +551,16 @@ fn main() -> ExitCode {
                 }
             }
             IpcCommand::AddBatch { items } => {
-                let (added, first_url, last_err) =
-                    shared_ipc.engine.add_downloads_batch(items);
+                let (added, first_url, last_err) = shared_ipc.engine.add_downloads_batch(items);
                 let first_url = first_url.unwrap_or_default();
                 if added > 0 {
                     let label = format!("{added} downloads queued");
                     notify_intake_mode(&shared_ipc, &tray_ipc, &first_url, &label);
                     IpcResponse::ok()
                 } else {
-                    IpcResponse::err(last_err.unwrap_or_else(|| "no valid URLs in batch".to_string()))
+                    IpcResponse::err(
+                        last_err.unwrap_or_else(|| "no valid URLs in batch".to_string()),
+                    )
                 }
             }
         });
@@ -682,9 +685,7 @@ fn main() -> ExitCode {
                 let mut completed_now = 0usize;
                 // Scan only when completions or membership may have changed;
                 // progress-only snapshots (the 20 Hz common case) skip the O(n) pass.
-                if membership_changed
-                    || snap.stats.total_completed_count != last_completed_count
-                {
+                if membership_changed || snap.stats.total_completed_count != last_completed_count {
                     last_completed_count = snap.stats.total_completed_count;
                     for item in snap.items.iter() {
                         if matches!(item.status, DownloadStatus::Completed)
@@ -701,8 +702,7 @@ fn main() -> ExitCode {
                 if completed_now > 0 && snap.running_tasks == 0 && !has_queued {
                     match shared_monitor.after_completion_action() {
                         AfterCompletionAction::OpenFolder => {
-                            shared_monitor
-                                .set_after_completion_action(AfterCompletionAction::None);
+                            shared_monitor.set_after_completion_action(AfterCompletionAction::None);
                             let dir = shared_monitor.config_snapshot().download_dir;
                             win32_shell::open_folder_in_explorer_async(dir);
                         }
@@ -755,8 +755,10 @@ fn main() -> ExitCode {
                         match outcome {
                             Ok(Ok(())) => {}
                             Ok(Err(err)) => {
-                                let message =
-                                    format!("power action failed: {}", redact_log_text(&err.to_string()));
+                                let message = format!(
+                                    "power action failed: {}",
+                                    redact_log_text(&err.to_string())
+                                );
                                 diag::note(&message);
                                 if let Some(ref t) = tray_monitor {
                                     t.show_balloon("LeanGet · Power action failed", &message);
@@ -899,7 +901,9 @@ fn main() -> ExitCode {
     // writer: wait them out too, or the pipe could be released while one still
     // renames a state snapshot over a successor instance's file.
     if !engine.wait_for_persist_jobs(Duration::from_secs(10)) {
-        diag::note("quit: off-runtime persist jobs still running after the bounded wait; detaching them");
+        diag::note(
+            "quit: off-runtime persist jobs still running after the bounded wait; detaching them",
+        );
     }
     // Tracked deletion jobs (cancel-remove cleanup, sweep) must not outlive
     // the pipe release either: a late delete could hit a successor's file
@@ -918,15 +922,11 @@ fn main() -> ExitCode {
     // (the .download sibling temp makes that obvious, but finishing is cleaner).
     {
         let deadline = Instant::now() + Duration::from_secs(10);
-        while leanget::core::app_update::download_in_flight()
-            && Instant::now() < deadline
-        {
+        while leanget::core::app_update::download_in_flight() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(25));
         }
         if leanget::core::app_update::download_in_flight() {
-            diag::note(
-                "quit: update download still running after the bounded wait; detaching it",
-            );
+            diag::note("quit: update download still running after the bounded wait; detaching it");
         }
     }
     // Same for a user-requested restart-apply thread: while it runs, the
@@ -934,9 +934,7 @@ fn main() -> ExitCode {
     // silently defer the update to the next start.
     {
         let deadline = Instant::now() + Duration::from_secs(10);
-        while leanget::core::app_update::restart_intent_pending()
-            && Instant::now() < deadline
-        {
+        while leanget::core::app_update::restart_intent_pending() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(25));
         }
         if leanget::core::app_update::restart_intent_pending() {
@@ -1085,9 +1083,7 @@ fn run_app(
                 is_minimizable: false,
                 ..Default::default()
             };
-            if let Err(err) =
-                cx.open_window(sentinel_options, |_, cx| cx.new(|_| SentinelView))
-            {
+            if let Err(err) = cx.open_window(sentinel_options, |_, cx| cx.new(|_| SentinelView)) {
                 diag::note(&format!("sentinel window failed: {err:#}"));
                 {
                     let mut slot = outcome_run
@@ -1119,9 +1115,7 @@ fn run_app(
                         }
                         AppMode::Tray => {
                             if let Some((_, handle)) = tracked.take() {
-                                let _ = handle.update(cx, |_, window, _| {
-                                    window.remove_window()
-                                });
+                                let _ = handle.update(cx, |_, window, _| window.remove_window());
                             }
                             if !tray_present {
                                 // Closing to tray without a tray controller would leave a
@@ -1142,9 +1136,8 @@ fn run_app(
                             };
                             if needs_open(tracked_mode, mode, tracked_alive) {
                                 if let Some((_, handle)) = tracked.take() {
-                                    let _ = handle.update(cx, |_, window, _| {
-                                        window.remove_window()
-                                    });
+                                    let _ =
+                                        handle.update(cx, |_, window, _| window.remove_window());
                                 }
                                 match open_visible_window(cx, &shared_watch, mode) {
                                     Ok(handle) => {
@@ -1211,13 +1204,14 @@ fn open_visible_window(
         AppMode::Full => {
             let saved = shared.config_snapshot().main_window_size;
             let (win_w, win_h) = saved.map_or(
-                (MainWindowSize::DEFAULT_WIDTH, MainWindowSize::DEFAULT_HEIGHT),
+                (
+                    MainWindowSize::DEFAULT_WIDTH,
+                    MainWindowSize::DEFAULT_HEIGHT,
+                ),
                 |s| (s.width, s.height),
             );
             let bounds = cx
-                .update(|app| {
-                    Bounds::centered(None, size(px(win_w as f32), px(win_h as f32)), app)
-                })
+                .update(|app| Bounds::centered(None, size(px(win_w as f32), px(win_h as f32)), app))
                 .map_err(|err| format!("window bounds: {err:#}"))?;
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -1230,24 +1224,25 @@ fn open_visible_window(
                 ..Default::default()
             };
             let shared_view = Arc::clone(shared);
-            let opened = cx.open_window(options, |window, cx| {
-                let view = cx.new(|cx| MainView::new(shared_view, window, cx));
-                // A 760x520 window at 200% DPI is taller than a 1080p work area;
-                // clamp before the first paint so the footer stays reachable.
-                if let Some(hwnd) = hwnd_from_window(window)
-                    && let Some(rect) = get_window_rect(hwnd)
-                {
-                    let clamped = clamp_to_nearest_monitor(rect);
-                    if clamped != rect {
-                        set_window_bounds(hwnd, clamped);
+            let opened = cx
+                .open_window(options, |window, cx| {
+                    let view = cx.new(|cx| MainView::new(shared_view, window, cx));
+                    // A 760x520 window at 200% DPI is taller than a 1080p work area;
+                    // clamp before the first paint so the footer stays reachable.
+                    if let Some(hwnd) = hwnd_from_window(window)
+                        && let Some(rect) = get_window_rect(hwnd)
+                    {
+                        let clamped = clamp_to_nearest_monitor(rect);
+                        if clamped != rect {
+                            set_window_bounds(hwnd, clamped);
+                        }
                     }
-                }
-                view
-            })
-            .map_err(|err| {
-                diag::note(&format!("open_window failed: {err:#}"));
-                format!("The main window could not be opened.\n\n{err:#}")
-            })?;
+                    view
+                })
+                .map_err(|err| {
+                    diag::note(&format!("open_window failed: {err:#}"));
+                    format!("The main window could not be opened.\n\n{err:#}")
+                })?;
             diag::note("full view open");
             Ok(*opened)
         }
@@ -1271,17 +1266,20 @@ fn open_visible_window(
                 ..Default::default()
             };
             let shared_view = Arc::clone(shared);
-            let opened = cx.open_window(options, |window, cx| {
-                cx.new(|cx| MiniView::new(shared_view, window, cx))
-            })
-            .map_err(|err| {
-                diag::note(&format!("open_window failed (mini): {err:#}"));
-                format!("The mini window could not be opened.\n\n{err:#}")
-            })?;
+            let opened = cx
+                .open_window(options, |window, cx| {
+                    cx.new(|cx| MiniView::new(shared_view, window, cx))
+                })
+                .map_err(|err| {
+                    diag::note(&format!("open_window failed (mini): {err:#}"));
+                    format!("The mini window could not be opened.\n\n{err:#}")
+                })?;
             diag::note("mini view open");
             Ok(*opened)
         }
-        AppMode::Tray | AppMode::Quit => Err(format!("no visible window to open for mode {mode:?}")),
+        AppMode::Tray | AppMode::Quit => {
+            Err(format!("no visible window to open for mode {mode:?}"))
+        }
     }
 }
 
@@ -1328,7 +1326,10 @@ mod tests {
         assert_eq!(retries, 1);
         let message = message.expect("both attempts failed");
         assert!(message.contains("first attempt: boom"), "{message}");
-        assert!(message.contains("without DirectComposition: boom"), "{message}");
+        assert!(
+            message.contains("without DirectComposition: boom"),
+            "{message}"
+        );
 
         let mut retries = 0;
         assert_eq!(open_window_with_fallback(|| retries += 1, || None), None);

@@ -1,8 +1,8 @@
 //! Bounded, traversal-safe archive extraction for `.zip` / `.tar.gz` / `.tar`.
 
 use std::fs::{self, File};
-use std::path::{Component, Path, PathBuf};
 use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use flate2::read::MultiGzDecoder;
@@ -408,12 +408,7 @@ pub(in crate::core) fn extract_archive_safely_cancellable(
     zone: Option<&ZoneMark>,
     cancelled: &AtomicBool,
 ) -> Result<ExtractOutcome, String> {
-    extract_archive_with_limits_cancellable(
-        archive_path,
-        DEFAULT_EXTRACT_LIMITS,
-        zone,
-        cancelled,
-    )
+    extract_archive_with_limits_cancellable(archive_path, DEFAULT_EXTRACT_LIMITS, zone, cancelled)
 }
 
 #[cfg(test)]
@@ -567,8 +562,7 @@ fn precheck_zip_eocd(file: &mut File, max_entries: usize, max_cd_bytes: u64) -> 
     ) else {
         return Ok(());
     };
-    let needs_zip64 =
-        entries_16 == u16::MAX || cd_size_32 == u32::MAX || cd_offset_32 == u32::MAX;
+    let needs_zip64 = entries_16 == u16::MAX || cd_size_32 == u32::MAX || cd_offset_32 == u32::MAX;
 
     if !needs_zip64 {
         if usize::from(entries_16) > max_entries {
@@ -613,9 +607,7 @@ fn precheck_zip_eocd(file: &mut File, max_entries: usize, max_cd_bytes: u64) -> 
         return Err("archive ZIP64 record offset overflows".to_string());
     };
     if record_end > file_len {
-        return Err(
-            "archive ZIP64 record extends past the end of the file".to_string(),
-        );
+        return Err("archive ZIP64 record extends past the end of the file".to_string());
     }
     let mut record = [0u8; 56];
     if zip64_offset >= tail_start {
@@ -725,12 +717,8 @@ fn extract_into(
             if let Some(parent) = out_path.parent() {
                 create_dir_all_checked(dest_root, parent)?;
             }
-            let target = unique_extracted_target(&out_path).ok_or_else(|| {
-                format!(
-                    "archive entry '{}' has no free target name",
-                    raw_name
-                )
-            })?;
+            let target = unique_extracted_target(&out_path)
+                .ok_or_else(|| format!("archive entry '{}' has no free target name", raw_name))?;
             let mut out_file = create_extracted_file(&target, zone)?;
             let mut out_buf = BufWriter::with_capacity(256 * 1024, &mut out_file);
             copy_entry_bounded(
@@ -794,7 +782,11 @@ mod tests {
             builder.finish().expect("finish");
         }
 
-        assert!(extract_archive_safely(&archive_path, None).expect("extract").extracted);
+        assert!(
+            extract_archive_safely(&archive_path, None)
+                .expect("extract")
+                .extracted
+        );
         assert_eq!(
             fs::read_to_string(dir.join("bundle").join("sub").join("hello.txt")).expect("read"),
             "hello tar"
@@ -843,19 +835,26 @@ mod tests {
         let zip_path = dir.join("bundle.zip");
         write_test_zip(
             &zip_path,
-            &[("a.txt", b"aaaa"), ("CON", b"device"), ("sub/NUL.txt", b"nul")],
+            &[
+                ("a.txt", b"aaaa"),
+                ("CON", b"device"),
+                ("sub/NUL.txt", b"nul"),
+            ],
             &[("link.txt", "a.txt")],
         );
 
-        assert!(extract_archive_with_limits(
-            &zip_path,
-            ExtractLimits {
-                max_entries: 10,
-                max_total_bytes: 1024,
-            },
-            None,
-        )
-        .expect("control extraction").extracted);
+        assert!(
+            extract_archive_with_limits(
+                &zip_path,
+                ExtractLimits {
+                    max_entries: 10,
+                    max_total_bytes: 1024,
+                },
+                None,
+            )
+            .expect("control extraction")
+            .extracted
+        );
         let root = dir.join("bundle");
         assert_eq!(fs::read(root.join("a.txt")).expect("a.txt"), b"aaaa");
         assert_eq!(
@@ -940,11 +939,7 @@ mod tests {
     fn zip64_with_ffff_sentinel_and_small_entry_count_extracts_cleanly() {
         let dir = fresh_dir("zip64_small");
         let plain_path = dir.join("plain.zip");
-        write_test_zip(
-            &plain_path,
-            &[("a.txt", b"aaaa"), ("b.txt", b"bbbb")],
-            &[],
-        );
+        write_test_zip(&plain_path, &[("a.txt", b"aaaa"), ("b.txt", b"bbbb")], &[]);
         let patched = zip64_patched(&fs::read(&plain_path).expect("read zip"), 2);
         let zip_path = dir.join("bundle64.zip");
         fs::write(&zip_path, &patched).expect("write patched zip");
@@ -954,15 +949,18 @@ mod tests {
             precheck_zip_eocd(&mut precheck_file, 10, MAX_LOCAL_ZIP_CD_BYTES).is_ok(),
             "0xFFFF sentinel with a valid ZIP64 locator/record and small real count must pass"
         );
-        assert!(extract_archive_with_limits(
-            &zip_path,
-            ExtractLimits {
-                max_entries: 10,
-                max_total_bytes: 1024,
-            },
-            None,
-        )
-        .expect("extract patched zip64").extracted);
+        assert!(
+            extract_archive_with_limits(
+                &zip_path,
+                ExtractLimits {
+                    max_entries: 10,
+                    max_total_bytes: 1024,
+                },
+                None,
+            )
+            .expect("extract patched zip64")
+            .extracted
+        );
         let root = dir.join("bundle64");
         assert_eq!(fs::read(root.join("a.txt")).expect("a.txt"), b"aaaa");
         assert_eq!(fs::read(root.join("b.txt")).expect("b.txt"), b"bbbb");
@@ -1005,10 +1003,7 @@ mod tests {
         let mut file = File::open(&oversized_cd).expect("open crafted");
         let err = precheck_zip_eocd(&mut file, 10, MAX_LOCAL_ZIP_CD_BYTES)
             .expect_err("cd_size above the cap must be rejected before ZipArchive::new");
-        assert!(
-            err.contains("central directory"),
-            "unexpected error: {err}"
-        );
+        assert!(err.contains("central directory"), "unexpected error: {err}");
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1084,7 +1079,9 @@ mod tests {
                 let mut header = tar::Header::new_gnu();
                 header.set_size(data.len() as u64);
                 header.set_cksum();
-                builder.append_data(&mut header, name, data).expect("append");
+                builder
+                    .append_data(&mut header, name, data)
+                    .expect("append");
             }
             builder.finish().expect("finish tar");
         }
@@ -1139,7 +1136,11 @@ mod tests {
         let leftovers: Vec<_> = fs::read_dir(&dir)
             .expect("read dir")
             .flatten()
-            .filter(|e| e.file_name().to_string_lossy().contains(".leanget-extracting"))
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .contains(".leanget-extracting")
+            })
             .collect();
         assert!(leftovers.is_empty(), "no staging leftovers: {leftovers:?}");
         let _ = fs::remove_dir_all(&dir);
@@ -1229,7 +1230,10 @@ mod tests {
         let err = extract_archive_safely_cancellable(&zip_path, None, &cancelled)
             .expect_err("preset cancel flag must abort extraction");
         assert!(err.contains("cancelled"), "{err}");
-        assert!(!dir.join("bundle").exists(), "no published folder may remain");
+        assert!(
+            !dir.join("bundle").exists(),
+            "no published folder may remain"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1246,25 +1250,40 @@ mod tests {
     fn extracted_files_inherit_mark_of_the_web() {
         let dir = fresh_dir("archive_motw");
         let zip_path = dir.join("tools.zip");
-        write_test_zip(&zip_path, &[("setup.exe", b"MZ"), ("doc/readme.txt", b"hi")], &[]);
+        write_test_zip(
+            &zip_path,
+            &[("setup.exe", b"MZ"), ("doc/readme.txt", b"hi")],
+            &[],
+        );
         let zone = ZoneMark {
             referrer: Some("https://example.com/page".to_string()),
             host_url: Some("https://example.com/tools.zip".to_string()),
         };
 
-        assert!(extract_archive_safely(&zip_path, Some(&zone)).expect("extract").extracted);
+        assert!(
+            extract_archive_safely(&zip_path, Some(&zone))
+                .expect("extract")
+                .extracted
+        );
         for rel in ["setup.exe", r"doc\readme.txt"] {
             let stream = zone_stream(&dir.join("tools").join(rel)).expect("zone stream written");
             assert!(stream.contains("ZoneId=3"), "{rel}: {stream}");
             // HostUrl is origin-only: URL paths can carry per-download tokens that
             // must not be persisted into the Mark-of-the-Web stream.
-            assert!(stream.contains("HostUrl=https://example.com\r\n"), "{rel}: {stream}");
+            assert!(
+                stream.contains("HostUrl=https://example.com\r\n"),
+                "{rel}: {stream}"
+            );
         }
 
         // Control: without a zone (MOTW disabled in settings) nothing is written.
         let plain = dir.join("plain.zip");
         write_test_zip(&plain, &[("a.txt", b"a")], &[]);
-        assert!(extract_archive_safely(&plain, None).expect("extract plain").extracted);
+        assert!(
+            extract_archive_safely(&plain, None)
+                .expect("extract plain")
+                .extracted
+        );
         assert_eq!(zone_stream(&dir.join("plain").join("a.txt")), None);
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1280,8 +1299,15 @@ mod tests {
         let zip_path = dir.join("photos.zip");
         write_test_zip(&zip_path, &[("a.txt", b"from archive")], &[]);
 
-        assert!(extract_archive_safely(&zip_path, None).expect("extract").extracted);
-        assert_eq!(fs::read(existing.join("a.txt")).expect("user file"), b"user data");
+        assert!(
+            extract_archive_safely(&zip_path, None)
+                .expect("extract")
+                .extracted
+        );
+        assert_eq!(
+            fs::read(existing.join("a.txt")).expect("user file"),
+            b"user data"
+        );
         assert_eq!(
             fs::read(dir.join("photos (1)").join("a.txt")).expect("extracted copy"),
             b"from archive"
@@ -1307,7 +1333,11 @@ mod tests {
             &[],
         );
 
-        assert!(extract_archive_safely(&zip_path, None).expect("extract").extracted);
+        assert!(
+            extract_archive_safely(&zip_path, None)
+                .expect("extract")
+                .extracted
+        );
         let root = dir.join("collide");
         assert_eq!(
             fs::read(root.join("_CON")).expect("CON target"),
@@ -1464,13 +1494,8 @@ mod tests {
             let tar_bytes = mutate(&mut rng, &tar_seed);
             let dest = work.join("tar_dest");
             fs::create_dir_all(&dest).expect("dest");
-            let _ = extract_tar_reader(
-                &tar_bytes[..],
-                &dest,
-                limits,
-                None,
-                &AtomicBool::new(false),
-            );
+            let _ =
+                extract_tar_reader(&tar_bytes[..], &dest, limits, None, &AtomicBool::new(false));
 
             let _ = fs::remove_dir_all(&work);
         }

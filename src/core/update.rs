@@ -59,18 +59,14 @@ pub(crate) async fn read_body_capped(
     }
     let mut response = response;
     let mut body = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|e| format!(
+    while let Some(chunk) = response.chunk().await.map_err(|e| {
+        format!(
             "Failed to read {context} response: {}",
             redact_log_text(&e.to_string())
-        ))?
-    {
+        )
+    })? {
         if body_over_cap(body.len() as u64, chunk.len() as u64, cap) {
-            return Err(format!(
-                "{context} response exceeds the {cap}-byte limit"
-            ));
+            return Err(format!("{context} response exceeds the {cap}-byte limit"));
         }
         body.extend_from_slice(&chunk);
     }
@@ -95,14 +91,23 @@ fn parse_semver_triplet(raw: &str) -> Option<(u64, u64, u64)> {
     let core = trimmed.split(['-', '+']).next()?.trim();
     let mut parts = core.split('.');
     let major = parts.next()?.parse::<u64>().ok()?;
-    let minor = parts.next().and_then(|p| p.parse::<u64>().ok()).unwrap_or(0);
-    let patch = parts.next().and_then(|p| p.parse::<u64>().ok()).unwrap_or(0);
+    let minor = parts
+        .next()
+        .and_then(|p| p.parse::<u64>().ok())
+        .unwrap_or(0);
+    let patch = parts
+        .next()
+        .and_then(|p| p.parse::<u64>().ok())
+        .unwrap_or(0);
     Some((major, minor, patch))
 }
 
 /// Returns true if `latest_tag` parses to a strictly higher `(major, minor, patch)` version than `current`.
 pub fn is_newer_version(current: &str, latest_tag: &str) -> bool {
-    match (parse_semver_triplet(current), parse_semver_triplet(latest_tag)) {
+    match (
+        parse_semver_triplet(current),
+        parse_semver_triplet(latest_tag),
+    ) {
         (Some(cur), Some(lat)) => lat > cur,
         _ => false,
     }
@@ -128,25 +133,22 @@ async fn check_latest_release_at(
     // The guarded-redirect loop does not carry the builder timeout onto
     // later hops, so send + body read share one explicit budget (LG-008):
     // prompt headers followed by a stalled body cannot hang unbounded.
-    let body = tokio::time::timeout(
-        std::time::Duration::from_secs(10),
-        async {
-            let resp = crate::core::http::send_with_origin_guarded_redirects(
-                client,
-                client.get(api_url).header(USER_AGENT, ua),
-            )
-            .await
-            .map_err(|e| format!("Update check failed: {}", redact_log_text(&e.to_string())))?;
-            if !resp.status().is_success() {
-                return Err(format!(
-                    "GitHub returned HTTP {}{}",
-                    resp.status(),
-                    status_hint(resp.status())
-                ));
-            }
-            read_body_capped(resp, MAX_FEED_JSON_BYTES, "release").await
-        },
-    )
+    let body = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        let resp = crate::core::http::send_with_origin_guarded_redirects(
+            client,
+            client.get(api_url).header(USER_AGENT, ua),
+        )
+        .await
+        .map_err(|e| format!("Update check failed: {}", redact_log_text(&e.to_string())))?;
+        if !resp.status().is_success() {
+            return Err(format!(
+                "GitHub returned HTTP {}{}",
+                resp.status(),
+                status_hint(resp.status())
+            ));
+        }
+        read_body_capped(resp, MAX_FEED_JSON_BYTES, "release").await
+    })
     .await
     .map_err(|_| "Update check failed: timed out after 10 seconds".to_string())??;
     let release: GitHubRelease =
@@ -168,8 +170,8 @@ mod tests {
     async fn update_check_rejects_unsupported_redirect_scheme_and_follows_https_redirects() {
         use crate::core::http::build_redirectless_http_client;
         use crate::core::test_support::{Handler, ParsedReq, Step, head_ok, spawn_script_server};
-        use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
 
         // Unsupported scheme on the redirect chain is rejected (LG-008).
         let (url, _log, server) = spawn_script_server(Arc::new(|_req: &ParsedReq| {
@@ -259,10 +261,7 @@ mod tests {
             status_hint(reqwest::StatusCode::NOT_FOUND),
             " (release assets must be public)"
         );
-        assert_eq!(
-            status_hint(reqwest::StatusCode::INTERNAL_SERVER_ERROR),
-            ""
-        );
+        assert_eq!(status_hint(reqwest::StatusCode::INTERNAL_SERVER_ERROR), "");
     }
 
     #[test]

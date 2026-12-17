@@ -78,8 +78,7 @@ impl DebouncedWriter {
         let started = Instant::now();
         let deadline = started + timeout;
         let (tx, rx) = mpsc::channel();
-        let acked = self.tx.send(Command::Shutdown(tx)).is_ok()
-            && rx.recv_timeout(timeout).is_ok();
+        let acked = self.tx.send(Command::Shutdown(tx)).is_ok() && rx.recv_timeout(timeout).is_ok();
         loop {
             let finished = {
                 let mut join = self
@@ -101,7 +100,11 @@ impl DebouncedWriter {
                 crate::io::diag::note(&format!(
                     "{}{} (waited {:.1} s)",
                     not_stopped_message,
-                    if acked { "" } else { "; the writer never acknowledged" },
+                    if acked {
+                        ""
+                    } else {
+                        "; the writer never acknowledged"
+                    },
                     started.elapsed().as_secs_f64()
                 ));
                 return false;
@@ -115,13 +118,9 @@ impl DebouncedWriter {
 impl Drop for DebouncedWriter {
     fn drop(&mut self) {
         let (tx, rx) = mpsc::channel();
-        let acknowledged = self.tx.send(Command::Shutdown(tx)).is_ok()
-            && rx.recv_timeout(FLUSH_TIMEOUT).is_ok();
-        let handle = self
-            .join
-            .lock()
-            .ok()
-            .and_then(|mut join| join.take());
+        let acknowledged =
+            self.tx.send(Command::Shutdown(tx)).is_ok() && rx.recv_timeout(FLUSH_TIMEOUT).is_ok();
+        let handle = self.join.lock().ok().and_then(|mut join| join.take());
         if let Some(handle) = handle {
             // WHY: A wedged fsync must not hang process exit for longer than FLUSH_TIMEOUT.
             if acknowledged || handle.is_finished() {
@@ -336,11 +335,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    fn start_counting_worker() -> (
-        Sender<Command>,
-        Arc<AtomicUsize>,
-        JoinHandle<()>,
-    ) {
+    fn start_counting_worker() -> (Sender<Command>, Arc<AtomicUsize>, JoinHandle<()>) {
         let (tx, rx) = mpsc::channel();
         let writes = Arc::new(AtomicUsize::new(0));
         let counter = Arc::clone(&writes);
@@ -401,7 +396,11 @@ mod tests {
         let (ack_tx, ack_rx) = mpsc::channel();
         tx.send(Command::Flush(ack_tx)).expect("flush");
         assert!(ack_rx.recv_timeout(FLUSH_TIMEOUT).expect("ack").is_ok());
-        assert_eq!(writes.load(Ordering::SeqCst), 1, "Flush during debounce wrote twice");
+        assert_eq!(
+            writes.load(Ordering::SeqCst),
+            1,
+            "Flush during debounce wrote twice"
+        );
 
         let (ack_tx, ack_rx) = mpsc::channel();
         tx.send(Command::Shutdown(ack_tx)).expect("shutdown");

@@ -3,8 +3,9 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS};
 use windows::Win32::System::Registry::{
-    HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ, RRF_RT_REG_SZ,
-    RegCloseKey, RegCreateKeyExW, RegDeleteKeyW, RegDeleteValueW, RegGetValueW, RegOpenKeyExW, RegSetValueExW,
+    HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ,
+    RRF_RT_REG_SZ, RegCloseKey, RegCreateKeyExW, RegDeleteKeyW, RegDeleteValueW, RegGetValueW,
+    RegOpenKeyExW, RegSetValueExW,
 };
 use windows::core::{HSTRING, PCWSTR};
 
@@ -135,10 +136,9 @@ fn is_under_any_root(path: &Path, roots: &[PathBuf]) -> bool {
     let Ok(path) = std::fs::canonicalize(path) else {
         return false;
     };
-    roots.iter().any(|root| {
-        std::fs::canonicalize(root)
-            .is_ok_and(|root| path.starts_with(&root))
-    })
+    roots
+        .iter()
+        .any(|root| std::fs::canonicalize(root).is_ok_and(|root| path.starts_with(&root)))
 }
 
 fn is_under_program_files(path: &Path) -> bool {
@@ -508,7 +508,11 @@ pub fn format_autostart_command(exe_path: &Path, start_minimized: bool) -> Strin
 
 /// Enables or disables Windows login autostart under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`
 /// without requiring admin/UAC.
-pub fn set_autostart(enabled: bool, exe_path: &Path, start_minimized: bool) -> Result<(), RegError> {
+pub fn set_autostart(
+    enabled: bool,
+    exe_path: &Path,
+    start_minimized: bool,
+) -> Result<(), RegError> {
     if enabled {
         let cmd = format_autostart_command(exe_path, start_minimized);
         write_hkcu_named_sz(RUN_SUBKEY, Some(RUN_VALUE_NAME), &cmd)
@@ -577,10 +581,7 @@ fn delete_hkcu_key(subkey: &str) -> Result<(), RegError> {
     let wide_subkey = HSTRING::from(subkey);
     // SAFETY: `wide_subkey` is a null-terminated UTF-16 key path; the key has no subkeys.
     let status = unsafe { RegDeleteKeyW(HKEY_CURRENT_USER, &wide_subkey) };
-    if status == ERROR_SUCCESS
-        || status == ERROR_FILE_NOT_FOUND
-        || status == ERROR_PATH_NOT_FOUND
-    {
+    if status == ERROR_SUCCESS || status == ERROR_FILE_NOT_FOUND || status == ERROR_PATH_NOT_FOUND {
         Ok(())
     } else {
         Err(RegError::Registry(status.0))
@@ -592,15 +593,8 @@ fn delete_hkcu_value(subkey: &str, value_name: &str) -> Result<(), RegError> {
     let mut hkey = Default::default();
 
     // SAFETY: Opens `HKCU\subkey` with write access if it exists.
-    let open_status = unsafe {
-        RegOpenKeyExW(
-            HKEY_CURRENT_USER,
-            &wide_subkey,
-            None,
-            KEY_WRITE,
-            &mut hkey,
-        )
-    };
+    let open_status =
+        unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, &wide_subkey, None, KEY_WRITE, &mut hkey) };
     if open_status == ERROR_FILE_NOT_FOUND {
         return Ok(());
     }
@@ -720,8 +714,7 @@ mod tests {
                     .insert(subkey.to_string(), manifest.to_string_lossy().into_owned());
             }
             *backend.manifest.borrow_mut() = Some(b"previous manifest".to_vec());
-            *backend.run_value.borrow_mut() =
-                Some(r#""C:\Apps\leanget.exe" --tray"#.to_string());
+            *backend.run_value.borrow_mut() = Some(r#""C:\Apps\leanget.exe" --tray"#.to_string());
             backend
         }
     }
@@ -880,10 +873,8 @@ mod tests {
 
     #[test]
     fn hkcu_browser_path_must_stay_inside_its_program_files_root() {
-        let base = std::env::temp_dir().join(format!(
-            "leanget_app_path_rule_{}",
-            std::process::id()
-        ));
+        let base =
+            std::env::temp_dir().join(format!("leanget_app_path_rule_{}", std::process::id()));
         let root = base.join("ProgramFiles");
         let inside = root.join("Chrome").join("chrome.exe");
         let outside = base.join("UserApp").join("chrome.exe");
@@ -921,8 +912,14 @@ mod tests {
                 assert!(!offer_extension(browser).expect("no store listing, nothing written"));
             }
         }
-        for id in [CHROME_STORE_EXTENSION_ID, EDGE_STORE_EXTENSION_ID].into_iter().flatten() {
-            assert!(validate_extension_id(id), "store ID {id} must be a valid extension ID");
+        for id in [CHROME_STORE_EXTENSION_ID, EDGE_STORE_EXTENSION_ID]
+            .into_iter()
+            .flatten()
+        {
+            assert!(
+                validate_extension_id(id),
+                "store ID {id} must be a valid extension ID"
+            );
         }
         assert_eq!(ChromiumBrowser::Brave.store_update_url(), CHROME_UPDATE_URL);
         assert_eq!(ChromiumBrowser::Edge.store_update_url(), EDGE_UPDATE_URL);
@@ -948,7 +945,10 @@ mod tests {
             .iter()
             .filter_map(serde_json::Value::as_str)
             .collect();
-        assert_eq!(origins[0], format!("chrome-extension://{DEFAULT_EXTENSION_ID}/"));
+        assert_eq!(
+            origins[0],
+            format!("chrome-extension://{DEFAULT_EXTENSION_ID}/")
+        );
         assert!(origins.contains(&"chrome-extension://abcdefghijklmnopabcdefghijklmnop/"));
     }
 
@@ -957,16 +957,25 @@ mod tests {
         let base = allowed_extension_ids(DEFAULT_EXTENSION_ID);
         assert_eq!(base[0], DEFAULT_EXTENSION_ID);
         assert_eq!(
-            base.iter().filter(|id| id.as_str() == DEFAULT_EXTENSION_ID).count(),
+            base.iter()
+                .filter(|id| id.as_str() == DEFAULT_EXTENSION_ID)
+                .count(),
             1,
             "the default ID must not be listed twice"
         );
 
         let custom = allowed_extension_ids(" abcdefghijklmnopabcdefghijklmnop ");
         assert_eq!(custom.len(), base.len() + 1);
-        assert_eq!(custom.last().map(String::as_str), Some("abcdefghijklmnopabcdefghijklmnop"));
+        assert_eq!(
+            custom.last().map(String::as_str),
+            Some("abcdefghijklmnopabcdefghijklmnop")
+        );
 
-        assert_eq!(allowed_extension_ids("not-an-id"), base, "an invalid ID is ignored");
+        assert_eq!(
+            allowed_extension_ids("not-an-id"),
+            base,
+            "an invalid ID is ignored"
+        );
         assert!(build_manifest_json("not-an-id", Path::new("x.exe")).is_err());
     }
 

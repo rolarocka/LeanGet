@@ -74,8 +74,19 @@ fn redact_pass(input: &str) -> String {
     let is_sensitive_param = |normalized: &str| {
         SENSITIVE_PARAMS.contains(&normalized)
             || [
-                "token", "secret", "session", "auth", "key", "sig", "passwd", "password",
-                "credential", "jwt", "bearer", "sid", "hmac",
+                "token",
+                "secret",
+                "session",
+                "auth",
+                "key",
+                "sig",
+                "passwd",
+                "password",
+                "credential",
+                "jwt",
+                "bearer",
+                "sid",
+                "hmac",
             ]
             .iter()
             .any(|marker| normalized.contains(marker))
@@ -84,7 +95,9 @@ fn redact_pass(input: &str) -> String {
     fn normalized_param_name(name: &str) -> String {
         // Cut at '=': an encoded separator inside the scanned name
         // (`token%3d…`) decodes to one, and the part before it is the name.
-        name.split('=').next().unwrap_or(name)
+        name.split('=')
+            .next()
+            .unwrap_or(name)
             .chars()
             .filter(|c| *c != '-' && *c != '_' && *c != '+' && *c != '[' && *c != ']')
             .map(|c| c.to_ascii_lowercase())
@@ -202,8 +215,7 @@ fn decode_percent_name(name: &str) -> String {
                     hex_val(bytes[i + 4]),
                     hex_val(bytes[i + 5]),
                 )
-                && let Some(ch) =
-                    char::from_u32((a << 12) | (b << 8) | (c << 4) | d)
+                && let Some(ch) = char::from_u32((a << 12) | (b << 8) | (c << 4) | d)
             {
                 out.push(ch);
                 i += 6;
@@ -232,8 +244,22 @@ fn decode_percent_name(name: &str) -> String {
 fn mask_bare_assignments(text: &str) -> String {
     fn name_is_sensitive(normalized: &str) -> bool {
         [
-            "token", "secret", "session", "auth", "key", "sig", "passwd", "password",
-            "credential", "jwt", "bearer", "sid", "apikey", "accesstoken", "cookie", "hmac",
+            "token",
+            "secret",
+            "session",
+            "auth",
+            "key",
+            "sig",
+            "passwd",
+            "password",
+            "credential",
+            "jwt",
+            "bearer",
+            "sid",
+            "apikey",
+            "accesstoken",
+            "cookie",
+            "hmac",
         ]
         .iter()
         .any(|marker| normalized.contains(marker))
@@ -292,10 +318,7 @@ fn mask_bare_assignments(text: &str) -> String {
                         // JSON-escaped quote inside the value (`"a\"b"`):
                         // skip the pair instead of ending the mask early
                         // and leaking the tail.
-                        if bytes[k] == b'\\'
-                            && k + 1 < bytes.len()
-                            && bytes[k + 1] == b'"'
-                        {
+                        if bytes[k] == b'\\' && k + 1 < bytes.len() && bytes[k + 1] == b'"' {
                             k += 2;
                             continue;
                         }
@@ -321,7 +344,15 @@ fn mask_bare_assignments(text: &str) -> String {
                         while m < bytes.len()
                             && !matches!(
                                 bytes[m],
-                                b' ' | b'\t' | b'"' | b'\'' | b',' | b'}' | b'&' | b';' | b'<' | b')'
+                                b' ' | b'\t'
+                                    | b'"'
+                                    | b'\''
+                                    | b','
+                                    | b'}'
+                                    | b'&'
+                                    | b';'
+                                    | b'<'
+                                    | b')'
                             )
                         {
                             m += 1;
@@ -354,7 +385,12 @@ fn mask_bare_assignments(text: &str) -> String {
 /// pass cannot see those shapes.
 fn mask_header_literals(text: &str) -> String {
     let mut out = text.to_string();
-    for header in ["authorization", "cookie", "proxy-authorization", "set-cookie"] {
+    for header in [
+        "authorization",
+        "cookie",
+        "proxy-authorization",
+        "set-cookie",
+    ] {
         let mut search_from = 0;
         loop {
             let lower = out.to_ascii_lowercase();
@@ -372,9 +408,7 @@ fn mask_header_literals(text: &str) -> String {
             }
             // Spaces/tabs may surround the colon (`Authorization = Bearer …`).
             let mut after_name = name_start + header.len();
-            while after_name < out.len()
-                && matches!(out.as_bytes()[after_name], b' ' | b'\t')
-            {
+            while after_name < out.len() && matches!(out.as_bytes()[after_name], b' ' | b'\t') {
                 after_name += 1;
             }
             if after_name >= out.len() || out.as_bytes()[after_name] != b':' {
@@ -382,9 +416,7 @@ fn mask_header_literals(text: &str) -> String {
                 continue;
             }
             let mut value_start = after_name + 1;
-            while value_start < out.len()
-                && matches!(out.as_bytes()[value_start], b' ' | b'\t')
-            {
+            while value_start < out.len() && matches!(out.as_bytes()[value_start], b' ' | b'\t') {
                 value_start += 1;
             }
             if value_start < out.len() && out.as_bytes()[value_start] == b'"' {
@@ -413,9 +445,7 @@ fn mask_header_literals(text: &str) -> String {
                 break;
             };
             let after = search_from + rel + scheme.len();
-            if after >= out.len()
-                || !matches!(out.as_bytes()[after], b' ' | b'\t' | b'_')
-            {
+            if after >= out.len() || !matches!(out.as_bytes()[after], b' ' | b'\t' | b'_') {
                 search_from = after;
                 continue;
             }
@@ -446,8 +476,7 @@ fn mask_header_literals(text: &str) -> String {
             let mut end = start;
             let mut dots = 0u32;
             while end < bytes.len()
-                && (bytes[end].is_ascii_alphanumeric()
-                    || matches!(bytes[end], b'-' | b'_' | b'.'))
+                && (bytes[end].is_ascii_alphanumeric() || matches!(bytes[end], b'-' | b'_' | b'.'))
             {
                 if bytes[end] == b'.' {
                     dots += 1;
@@ -494,9 +523,7 @@ fn redact_url_userinfo(input: &str) -> String {
         });
         let bare_at = rest.find('@').and_then(|at| {
             let start = rest[..at]
-                .rfind(|c: char| {
-                    c.is_whitespace() || c == '"' || c == '\'' || c == '(' || c == '='
-                })
+                .rfind(|c: char| c.is_whitespace() || c == '"' || c == '\'' || c == '(' || c == '=')
                 .map(|i| i + 1)
                 .unwrap_or(0);
             let segment = &rest[start..at];
@@ -566,7 +593,9 @@ mod tests {
     fn masks_token_name_variants_with_dash_underscore_and_case() {
         let raw = "https://cdn.example.com/f.zip?auth_token=SECRET-A&api_key=SECRET-B&session_id=SECRET-C&jwt=SECRET-D&access-token=SECRET-E&ApiKey=SECRET-F&sessionid=SECRET-G&x=keepme";
         let redacted = redact_log_text(raw);
-        for secret in ["SECRET-A", "SECRET-B", "SECRET-C", "SECRET-D", "SECRET-E", "SECRET-F", "SECRET-G"] {
+        for secret in [
+            "SECRET-A", "SECRET-B", "SECRET-C", "SECRET-D", "SECRET-E", "SECRET-F", "SECRET-G",
+        ] {
             assert!(!redacted.contains(secret), "{redacted}");
         }
         assert!(redacted.contains("auth_token=***"), "{redacted}");

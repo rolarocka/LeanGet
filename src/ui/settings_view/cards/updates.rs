@@ -9,8 +9,7 @@ const KOFI_URL: &str = "https://ko-fi.com/rraivibe";
 /// release; flip to `true` to restore the visible link.
 const KOFI_ENABLED: bool = false;
 /// Shown above the Ko-fi chip. Honest and optional: donating changes nothing about the app.
-const SUPPORT_NOTE: &str =
-    "LeanGet is free, has no ads and no telemetry. If it saves you time, you can support development on Ko-fi.";
+const SUPPORT_NOTE: &str = "LeanGet is free, has no ads and no telemetry. If it saves you time, you can support development on Ko-fi.";
 
 impl SettingsView {
     /// About card: identity, the GPL-3.0 section 5(d) notices, links to the embedded legal
@@ -85,9 +84,7 @@ impl SettingsView {
                                 window,
                                 cx,
                                 |_, _, _| {
-                                    shell::open_url(
-                                        legal::REPOSITORY_URL.to_string(),
-                                    );
+                                    shell::open_url(legal::REPOSITORY_URL.to_string());
                                 },
                             ))
                             .child(self.focusable_chip(
@@ -106,7 +103,12 @@ impl SettingsView {
                             ))
                             .child(self.focusable_chip(
                                 "about-third-party",
-                                action_chip(theme, "about-third-party", "Third-party licenses", false),
+                                action_chip(
+                                    theme,
+                                    "about-third-party",
+                                    "Third-party licenses",
+                                    false,
+                                ),
                                 false,
                                 theme,
                                 window,
@@ -126,7 +128,10 @@ impl SettingsView {
                                 window,
                                 cx,
                                 |_, _, _| {
-                                    legal::open_embedded_text_async("PRIVACY.md", legal::PRIVACY_TEXT);
+                                    legal::open_embedded_text_async(
+                                        "PRIVACY.md",
+                                        legal::PRIVACY_TEXT,
+                                    );
                                 },
                             )),
                     )
@@ -175,9 +180,17 @@ impl SettingsView {
                                     .items_center()
                                     .flex_wrap()
                                     .gap_2()
-                                    .when_some(update_status(&self.update_ui, theme), |el, (text, color)| {
-                                        el.child(div().text_size(px(13.0)).text_color(color).child(text))
-                                    })
+                                    .when_some(
+                                        update_status(&self.update_ui, theme),
+                                        |el, (text, color)| {
+                                            el.child(
+                                                div()
+                                                    .text_size(px(13.0))
+                                                    .text_color(color)
+                                                    .child(text),
+                                            )
+                                        },
+                                    )
                                     .child(self.update_action_chip(theme, window, cx)),
                             ),
                     ),
@@ -210,10 +223,14 @@ impl SettingsView {
             UpdateUi::Available { version, .. } => {
                 (format!("Download {version}"), true, UpdateAction::Download)
             }
-            UpdateUi::Downloading { percent, .. } => {
-                (format!("Downloading… {percent}%"), false, UpdateAction::Download)
+            UpdateUi::Downloading { percent, .. } => (
+                format!("Downloading… {percent}%"),
+                false,
+                UpdateAction::Download,
+            ),
+            UpdateUi::Ready { .. } => {
+                ("Restart to update".to_string(), true, UpdateAction::Restart)
             }
-            UpdateUi::Ready { .. } => ("Restart to update".to_string(), true, UpdateAction::Restart),
             UpdateUi::Restarting => ("Restarting…".to_string(), false, UpdateAction::Restart),
             UpdateUi::Release(info) => (
                 format!("New: {} (Open)", info.latest_tag),

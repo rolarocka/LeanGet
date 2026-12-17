@@ -11,14 +11,12 @@ use reqwest::StatusCode;
 use reqwest::header::{ACCEPT_ENCODING, CONTENT_DISPOSITION, CONTENT_TYPE};
 use tokio::sync::watch;
 
-use crate::core::archive::{
-    ZoneMark, extract_archive_safely_cancellable, is_supported_archive,
-};
+use crate::core::archive::{ZoneMark, extract_archive_safely_cancellable, is_supported_archive};
+use crate::core::engine::*;
 use crate::core::filename::{
     deduplicate_path_avoiding, meta_path_for, part_path_for, resolve_filename,
     sanitize_windows_filename,
 };
-use crate::core::engine::*;
 use crate::core::hash::compute_sha256_hex_cancellable;
 use crate::core::http::*;
 use crate::core::log_redact::redact_log_text;
@@ -73,8 +71,7 @@ impl Drop for TaskPanicGuard {
             };
             guard.active.remove(&self.id);
             guard.post_resumes.remove(&self.id);
-            if let Some(entry) = guard.item_mut(self.id)
-            {
+            if let Some(entry) = guard.item_mut(self.id) {
                 entry.status = DownloadStatus::Failed {
                     error: "internal error".to_string(),
                 };
@@ -182,8 +179,7 @@ impl DownloadEngine {
                 let items = Arc::make_mut(&mut guard.items);
                 items.retain(|i| i.id != item.id);
                 guard.ids_revision = guard.ids_revision.wrapping_add(1);
-            } else if let Some(entry) = guard.item_mut(item.id)
-            {
+            } else if let Some(entry) = guard.item_mut(item.id) {
                 // The 20 Hz ticker owns the live counters on the shared row; the
                 // task's clone never sees those writes. Preserve them across the
                 // whole-row replace instead of regressing progress on pause/fail
@@ -286,9 +282,7 @@ impl DownloadEngine {
         // Spawn-after-lock window: activation happened under the state lock
         // but this task starts polling here — a shutdown/power gate claimed
         // in between must stop the transfer before it begins.
-        if self.shutting_down.load(Ordering::SeqCst)
-            || self.power_firing.load(Ordering::SeqCst)
-        {
+        if self.shutting_down.load(Ordering::SeqCst) || self.power_firing.load(Ordering::SeqCst) {
             return Err(TaskAbort::Paused);
         }
         match *cancel_rx.borrow() {
@@ -301,11 +295,9 @@ impl DownloadEngine {
         // synchronous metadata call on the Tokio worker (LG-007).
         let part_len: Option<u64> = {
             let part_path = item.part_path.clone();
-            tokio::task::spawn_blocking(move || {
-                fs::metadata(&part_path).ok().map(|md| md.len())
-            })
-            .await
-            .unwrap_or(None)
+            tokio::task::spawn_blocking(move || fs::metadata(&part_path).ok().map(|md| md.len()))
+                .await
+                .unwrap_or(None)
         };
         let existing_meta = load_part_meta_async(item.meta_path.clone())
             .await
@@ -363,8 +355,7 @@ impl DownloadEngine {
                                 .file_name()
                                 .map(|n| n.to_string_lossy().into_owned())
                                 .unwrap_or_else(|| sanitized.clone());
-                            if let Some(entry) = guard.item_mut(item.id)
-                            {
+                            if let Some(entry) = guard.item_mut(item.id) {
                                 entry.filename = new_name;
                                 entry.part_path = part_path_for(&candidate);
                                 entry.meta_path = meta_path_for(&candidate);
@@ -415,11 +406,8 @@ impl DownloadEngine {
                 // Fresh start or server file changed before resume.
                 remove_file_async(item.part_path.clone()).await;
                 remove_file_async(item.meta_path.clone()).await;
-                let segments = build_segments(
-                    probe.total_bytes,
-                    probe.supports_ranges,
-                    max_segments,
-                );
+                let segments =
+                    build_segments(probe.total_bytes, probe.supports_ranges, max_segments);
                 PartMeta {
                     url: item.url.clone(),
                     etag: probe.etag.clone(),
@@ -597,19 +585,18 @@ impl DownloadEngine {
         let shutdown_flag = Arc::clone(&self.shutting_down);
         let power_flag = Arc::clone(&self.power_firing);
         let flush_flag = Arc::clone(&self.final_flush_done);
-        let (finalized, outcome) =
-            tokio::task::spawn_blocking(move || {
-                finalize_on_disk(
-                    &state,
-                    owned,
-                    write_motw,
-                    &shutdown_flag,
-                    &power_flag,
-                    &flush_flag,
-                )
-            })
-                .await
-                .map_err(|err| TaskAbort::Failed(err.to_string()))?;
+        let (finalized, outcome) = tokio::task::spawn_blocking(move || {
+            finalize_on_disk(
+                &state,
+                owned,
+                write_motw,
+                &shutdown_flag,
+                &power_flag,
+                &flush_flag,
+            )
+        })
+        .await
+        .map_err(|err| TaskAbort::Failed(err.to_string()))?;
         *item = finalized;
         outcome?;
 
@@ -760,11 +747,10 @@ impl DownloadEngine {
             let flag = Arc::new(AtomicBool::new(false));
             let watcher = spawn_cancel_watcher(cancel_rx, Arc::clone(&flag));
             let hash_flag = Arc::clone(&flag);
-            let hashed =
-                tokio::task::spawn_blocking(move || {
-                    compute_sha256_hex_cancellable(&verify_path, &hash_flag)
-                })
-                .await;
+            let hashed = tokio::task::spawn_blocking(move || {
+                compute_sha256_hex_cancellable(&verify_path, &hash_flag)
+            })
+            .await;
             watcher.abort();
             if is_cancelled() || flag.load(Ordering::SeqCst) {
                 return !gate_cancelled();
@@ -785,10 +771,7 @@ impl DownloadEngine {
             self.persist_state_off_runtime().await;
         }
 
-        if should_extract
-            && !item.post_extract_done
-            && is_supported_archive(&item.target_path)
-        {
+        if should_extract && !item.post_extract_done && is_supported_archive(&item.target_path) {
             if is_cancelled() {
                 return !gate_cancelled();
             }
@@ -891,10 +874,8 @@ impl DownloadEngine {
                 // SHFileOperationW is synchronous shell work; keep it off the
                 // 2-worker runtime like the hash/extract steps above.
                 let recycle_path = archive_path.clone();
-                match tokio::task::spawn_blocking(move || {
-                    win32_shell::recycle_file(&recycle_path)
-                })
-                .await
+                match tokio::task::spawn_blocking(move || win32_shell::recycle_file(&recycle_path))
+                    .await
                 {
                     Ok(Ok(())) => {}
                     Ok(Err(err)) => {
@@ -1092,15 +1073,15 @@ fn finalize_on_disk(
             || final_flush_done.load(Ordering::SeqCst)
     };
     if aborted() {
-        return (
-            item,
-            Err(TaskAbort::Paused),
-        );
+        return (item, Err(TaskAbort::Paused));
     }
     // A truncated/forged .part whose meta claims full segments must not be
     // published as complete (zero-filled gaps would pass silently).
     if let Some(total) = item.total_bytes
-        && std::fs::metadata(&item.part_path).map(|m| m.len()).unwrap_or(u64::MAX) != total
+        && std::fs::metadata(&item.part_path)
+            .map(|m| m.len())
+            .unwrap_or(u64::MAX)
+            != total
     {
         // Re-check gates right before deleting: on a slow FS the metadata
         // probe above can straddle a quit/power claim, and deleting the
@@ -1113,8 +1094,7 @@ fn finalize_on_disk(
         return (
             item,
             Err(TaskAbort::Failed(
-                "part file size does not match the download; discarding partial data"
-                    .to_string(),
+                "part file size does not match the download; discarding partial data".to_string(),
             )),
         );
     }
@@ -1160,10 +1140,7 @@ fn finalize_on_disk(
     if aborted() {
         let _ = fs::remove_file(&item.target_path);
         let _ = fs::remove_file(&marker);
-        return (
-            pre_claim_item,
-            Err(TaskAbort::Paused),
-        );
+        return (pre_claim_item, Err(TaskAbort::Paused));
     }
     if let Err(err) =
         atomic_fs::rename_with_retry_unless(&item.part_path, &item.target_path, aborted)
@@ -1279,13 +1256,13 @@ fn reserved_target_names_in(state: &Mutex<EngineState>, except: DownloadId) -> H
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::*;
+    use crate::core::model::*;
     use crate::core::test_support::*;
     use std::fs;
     use std::sync::atomic::AtomicUsize;
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
-    use crate::config::*;
-    use crate::core::model::*;
 
     fn item_for_hash(filename: &str) -> DownloadItem {
         DownloadItem {
@@ -1488,11 +1465,17 @@ mod tests {
         let stale_tmp = dir.join("c.bin.tmp.123.7");
         let stale_target = dir.join("a.bin");
         let ordinary = dir.join("f.bin");
-        fs::write(&stale_claim, format!("{CLAIM_MARKER_MAGIC}\nid=1\nname=a.bin\n"))
-            .expect("seed claim");
+        fs::write(
+            &stale_claim,
+            format!("{CLAIM_MARKER_MAGIC}\nid=1\nname=a.bin\n"),
+        )
+        .expect("seed claim");
         fs::write(&stale_target, b"").expect("seed crash placeholder");
-        fs::write(&fresh_claim, format!("{CLAIM_MARKER_MAGIC}\nid=2\nname=b.bin\n"))
-            .expect("seed fresh claim");
+        fs::write(
+            &fresh_claim,
+            format!("{CLAIM_MARKER_MAGIC}\nid=2\nname=b.bin\n"),
+        )
+        .expect("seed fresh claim");
         for path in [&foreign_claim, &stale_tmp, &ordinary] {
             fs::write(path, b"user data").expect("seed");
         }
@@ -1503,7 +1486,10 @@ mod tests {
 
         sweep_stale_download_artifacts(&dir);
 
-        assert!(!stale_claim.exists(), "stale magic claim marker must be swept");
+        assert!(
+            !stale_claim.exists(),
+            "stale magic claim marker must be swept"
+        );
         assert!(
             !stale_target.exists(),
             "the 0-byte placeholder of a swept magic claim must go with it"
@@ -1516,7 +1502,10 @@ mod tests {
             stale_tmp.exists(),
             "tmp-pattern files carry no owner marker and are not swept by name"
         );
-        assert!(fresh_claim.exists(), "a recent claim marker may belong to a live finalize");
+        assert!(
+            fresh_claim.exists(),
+            "a recent claim marker may belong to a live finalize"
+        );
         assert!(ordinary.exists(), "ordinary user files are never swept");
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1552,8 +1541,18 @@ mod tests {
             .expect("add 2");
 
         let snap = engine.snapshot();
-        let p1 = &snap.items.iter().find(|i| i.id == id1).expect("i1").target_path;
-        let p2 = &snap.items.iter().find(|i| i.id == id2).expect("i2").target_path;
+        let p1 = &snap
+            .items
+            .iter()
+            .find(|i| i.id == id1)
+            .expect("i1")
+            .target_path;
+        let p2 = &snap
+            .items
+            .iter()
+            .find(|i| i.id == id2)
+            .expect("i2")
+            .target_path;
         assert_ne!(p1, p2);
 
         engine.cancel_remove(id1, false);
@@ -1589,7 +1588,11 @@ mod tests {
         fs::write(&target, b"user file").expect("sentinel");
 
         let done = wait_within(&mut rx, id, is_final, 10).await.expect("final");
-        assert!(matches!(done.status, DownloadStatus::Completed), "{:?}", done.status);
+        assert!(
+            matches!(done.status, DownloadStatus::Completed),
+            "{:?}",
+            done.status
+        );
         assert_eq!(fs::read(&target).expect("sentinel intact"), b"user file");
         assert_ne!(done.target_path, target);
         assert_eq!(fs::read(&done.target_path).expect("download"), body);
@@ -1626,7 +1629,11 @@ mod tests {
         fs::write(&target, b"").expect("empty sentinel");
 
         let done = wait_within(&mut rx, id, is_final, 10).await.expect("final");
-        assert!(matches!(done.status, DownloadStatus::Completed), "{:?}", done.status);
+        assert!(
+            matches!(done.status, DownloadStatus::Completed),
+            "{:?}",
+            done.status
+        );
         assert_eq!(fs::metadata(&target).expect("sentinel exists").len(), 0);
         assert_ne!(done.target_path, target);
         assert_eq!(fs::read(&done.target_path).expect("download"), body);
@@ -1685,12 +1692,22 @@ mod tests {
             .collect();
         live.sort();
         live.dedup();
-        assert_eq!(live.len(), 6, "targets collided while downloading: {live:?}");
+        assert_eq!(
+            live.len(),
+            6,
+            "targets collided while downloading: {live:?}"
+        );
 
         let mut finals = Vec::new();
         for id in &ids {
-            let done = wait_within(&mut rx, *id, is_final, 10).await.expect("final");
-            assert!(matches!(done.status, DownloadStatus::Completed), "{:?}", done.status);
+            let done = wait_within(&mut rx, *id, is_final, 10)
+                .await
+                .expect("final");
+            assert!(
+                matches!(done.status, DownloadStatus::Completed),
+                "{:?}",
+                done.status
+            );
             assert!(done.target_path.exists());
             finals.push(done.target_path.to_string_lossy().to_lowercase());
         }
@@ -1757,7 +1774,10 @@ mod tests {
             "{:?}",
             done.status
         );
-        assert!(!done.target_path.exists(), "HTML must not be published as the file");
+        assert!(
+            !done.target_path.exists(),
+            "HTML must not be published as the file"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1803,7 +1823,11 @@ mod tests {
     async fn single_stream_html_is_accepted_for_pages_and_attachments() {
         const PAGE: &[u8] = b"<html>real content</html>";
         for (tag, filename, head) in [
-            ("single_page", "page.html", "200 OK\r\nContent-Type: text/html\r\n"),
+            (
+                "single_page",
+                "page.html",
+                "200 OK\r\nContent-Type: text/html\r\n",
+            ),
             (
                 "single_attach",
                 "export.dat",
@@ -1820,7 +1844,6 @@ mod tests {
             let _ = fs::remove_dir_all(&dir);
         }
     }
-
 
     // LG-007: a ranged restart (200 instead of 206) whose response is
     // text/html but carries an attachment disposition must complete via the
@@ -1866,10 +1889,7 @@ mod tests {
                     steps
                 }
                 None => vec![
-                    Step::Write(head_ok(
-                        handler_body.len(),
-                        "ETag: \"v1\"\r\n",
-                    )),
+                    Step::Write(head_ok(handler_body.len(), "ETag: \"v1\"\r\n")),
                     Step::Write(handler_body.clone()),
                 ],
             }
@@ -1878,10 +1898,8 @@ mod tests {
         let engine = engine_for(&dir, |_| {});
         let mut rx = engine.subscribe();
         let id = add_url(&engine, &url);
-        let running = wait_for_status(&mut rx, id, |s| {
-            matches!(s, DownloadStatus::Downloading)
-        })
-        .await;
+        let running =
+            wait_for_status(&mut rx, id, |s| matches!(s, DownloadStatus::Downloading)).await;
         engine.pause_all();
         {
             let engine = Arc::clone(&engine);
@@ -1897,14 +1915,9 @@ mod tests {
         );
         restart_mode.store(true, Ordering::SeqCst);
         engine.resume_all();
-        let done = wait_within(
-            &mut rx,
-            id,
-            |s| matches!(s, DownloadStatus::Completed),
-            15,
-        )
-        .await
-        .expect("ranged restart with attachment disposition must complete");
+        let done = wait_within(&mut rx, id, |s| matches!(s, DownloadStatus::Completed), 15)
+            .await
+            .expect("ranged restart with attachment disposition must complete");
         assert_eq!(fs::read(&done.target_path).expect("read target"), body);
         server.abort();
         let _ = fs::remove_dir_all(&dir);
@@ -2010,7 +2023,10 @@ mod tests {
         // Let the 20 Hz ticker run a few times while the task is held.
         tokio::time::sleep(Duration::from_millis(200)).await;
         let held = engine.snapshot();
-        assert_eq!(held.active_count, 1, "post-processing must keep the engine busy");
+        assert_eq!(
+            held.active_count, 1,
+            "post-processing must keep the engine busy"
+        );
         assert!(!held.has_completed, "nothing is clearable yet");
         assert_eq!(held.total_speed_bps, 0);
         assert_eq!(held.items[0].speed_bps, 0);
@@ -2025,7 +2041,11 @@ mod tests {
 
         engine.clear_completed();
         engine.pause(id);
-        assert_eq!(engine.snapshot().items.len(), 1, "the row stays until the task is done");
+        assert_eq!(
+            engine.snapshot().items.len(),
+            1,
+            "the row stays until the task is done"
+        );
 
         gate.release.notify_one();
         let done = wait_within(&mut rx, id, |s| matches!(s, DownloadStatus::Completed), 10)
@@ -2090,7 +2110,10 @@ mod tests {
         gate.release.notify_one();
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         while target.exists() || !engine.state.lock().expect("state").active.is_empty() {
-            assert!(std::time::Instant::now() < deadline, "removal did not finish");
+            assert!(
+                std::time::Instant::now() < deadline,
+                "removal did not finish"
+            );
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         assert_eq!(engine.snapshot().stats.total_completed_count, 0);
@@ -2098,7 +2121,6 @@ mod tests {
         server.abort();
         let _ = fs::remove_dir_all(&dir);
     }
-
 
     // AR-052: a planted symlink at the predictable .part name must not
     // redirect the ranged reserve/write into the victim file on resume.
@@ -2120,10 +2142,8 @@ mod tests {
         let engine = engine_for(&dir, |_| {});
         let mut rx = engine.subscribe();
         let id = add_url(&engine, &url);
-        let running = wait_for_status(&mut rx, id, |s| {
-            matches!(s, DownloadStatus::Downloading)
-        })
-        .await;
+        let running =
+            wait_for_status(&mut rx, id, |s| matches!(s, DownloadStatus::Downloading)).await;
         engine.pause_all();
         {
             let engine = Arc::clone(&engine);
@@ -2202,8 +2222,7 @@ mod tests {
     async fn entering_finalizing_fills_the_segment_bars() {
         let dir = fresh_dir("finalizing_bars");
         let engine = engine_for(&dir, |_| {});
-        let (url, _log, server) =
-            spawn_script_server(Arc::new(|_req| vec![Step::Hang])).await;
+        let (url, _log, server) = spawn_script_server(Arc::new(|_req| vec![Step::Hang])).await;
         add_url(&engine, &url);
         let item = {
             let mut guard = engine.state.lock().expect("state");
@@ -2234,8 +2253,8 @@ mod tests {
         let source = dir.join("source.bin");
         write_test_zip(&source, &[("inner.txt", b"inner payload")], &[]);
         let body = fs::read(&source).expect("zip bytes");
-        let digest = expected_sha
-            .then(|| crate::core::hash::compute_sha256_hex(&source).expect("digest"));
+        let digest =
+            expected_sha.then(|| crate::core::hash::compute_sha256_hex(&source).expect("digest"));
         let (url, _log, _server) = spawn_script_server(ranged_handler(body.clone(), "")).await;
         let engine = engine_for(&dir, |cfg| cfg.auto_extract_zip = true);
         let gate = Arc::new(PostProcessingGate::default());
@@ -2307,7 +2326,10 @@ mod tests {
             fs::read(dir.join("bundle").join("inner.txt")).expect("extracted"),
             b"inner payload"
         );
-        assert_eq!(fs::read(&done.target_path).expect("archive untouched"), body);
+        assert_eq!(
+            fs::read(&done.target_path).expect("archive untouched"),
+            body
+        );
         let stats = engine.snapshot().stats;
         assert_eq!(stats.total_completed_count, 1);
         assert_eq!(stats.total_bytes_downloaded, body.len() as u64);
@@ -2328,7 +2350,10 @@ mod tests {
         let snap = engine.snapshot();
         assert_eq!(snap.active_count, 0);
         assert_eq!(snap.items[0].status, DownloadStatus::Completed);
-        assert!(!dir.join("bundle").exists(), "nothing may be extracted any more");
+        assert!(
+            !dir.join("bundle").exists(),
+            "nothing may be extracted any more"
+        );
         drop(held);
         let _ = fs::remove_dir_all(&dir);
     }
@@ -2488,14 +2513,20 @@ mod tests {
         let state_file = dir.join("state-restarted.toml");
 
         engine.resume_interrupted_post_processing();
-        assert_eq!(PersistedState::load_from(&state_file).post_processing[0].resumes, 1);
+        assert_eq!(
+            PersistedState::load_from(&state_file).post_processing[0].resumes,
+            1
+        );
         tokio::time::timeout(Duration::from_secs(10), gate.reached.notified())
             .await
             .expect("resumed work reached");
 
         engine.forgive_interrupted_post_processing();
         engine.flush_state().expect("flush");
-        assert_eq!(PersistedState::load_from(&state_file).post_processing[0].resumes, 0);
+        assert_eq!(
+            PersistedState::load_from(&state_file).post_processing[0].resumes,
+            0
+        );
         drop(held);
         let _ = fs::remove_dir_all(&dir);
     }
@@ -2504,7 +2535,12 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_quit_waits_for_post_processing_that_is_about_to_end() {
         let (dir, engine, _body) = interrupted_in_post_processing("quit_grace", false).await;
-        let gate = engine.post_processing_gate.lock().expect("gate").clone().expect("held");
+        let gate = engine
+            .post_processing_gate
+            .lock()
+            .expect("gate")
+            .clone()
+            .expect("held");
         let waiter = {
             let engine = Arc::clone(&engine);
             tokio::task::spawn_blocking(move || {
@@ -2512,7 +2548,10 @@ mod tests {
             })
         };
         tokio::time::sleep(Duration::from_millis(100)).await;
-        assert!(!waiter.is_finished(), "the quit must wait while the work runs");
+        assert!(
+            !waiter.is_finished(),
+            "the quit must wait while the work runs"
+        );
 
         gate.release.notify_one();
         tokio::time::timeout(Duration::from_secs(10), waiter)
@@ -2521,7 +2560,10 @@ mod tests {
             .expect("waiter");
         engine.flush_state().expect("flush");
         let saved = PersistedState::load_from(&dir.join("state.toml"));
-        assert!(saved.post_processing.is_empty(), "nothing is left to repeat");
+        assert!(
+            saved.post_processing.is_empty(),
+            "nothing is left to repeat"
+        );
         assert_eq!(saved.items[0].status, DownloadStatus::Completed);
         let _ = fs::remove_dir_all(&dir);
     }
@@ -2531,8 +2573,14 @@ mod tests {
     // in the middle of the write.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_removed_finalizing_row_still_counts_as_running_work() {
-        let (dir, engine, _body) = interrupted_in_post_processing("finalizing_removed", false).await;
-        let gate = engine.post_processing_gate.lock().expect("gate").clone().expect("held");
+        let (dir, engine, _body) =
+            interrupted_in_post_processing("finalizing_removed", false).await;
+        let gate = engine
+            .post_processing_gate
+            .lock()
+            .expect("gate")
+            .clone()
+            .expect("held");
         let id = engine.snapshot().items[0].id;
 
         engine.cancel_remove(id, false);
@@ -2540,7 +2588,10 @@ mod tests {
         let snap = engine.snapshot();
         assert!(!snap.items.iter().any(|item| item.id == id), "row is gone");
         assert_eq!(snap.active_count, 0, "no row claims to be active");
-        assert_eq!(snap.running_tasks, 1, "the post-processing is still running");
+        assert_eq!(
+            snap.running_tasks, 1,
+            "the post-processing is still running"
+        );
 
         gate.release.notify_one();
         tokio::time::timeout(Duration::from_secs(10), async {
@@ -2558,8 +2609,7 @@ mod tests {
     async fn finalizing_row_counts_as_active_and_survives_clear_completed() {
         let dir = fresh_dir("finalizing_row");
         let engine = engine_for(&dir, |_| {});
-        let (url, _log, server) =
-            spawn_script_server(Arc::new(|_req| vec![Step::Hang])).await;
+        let (url, _log, server) = spawn_script_server(Arc::new(|_req| vec![Step::Hang])).await;
         let id = add_url(&engine, &url);
         if let Ok(mut guard) = engine.state.lock() {
             Arc::make_mut(&mut Arc::make_mut(&mut guard.items)[0]).status =
@@ -2595,10 +2645,8 @@ mod tests {
         let engine = engine_for(&dir, |_| {});
         let mut rx = engine.subscribe();
         let id = add_url(&engine, &url);
-        let running = wait_for_status(&mut rx, id, |s| {
-            matches!(s, DownloadStatus::Downloading)
-        })
-        .await;
+        let running =
+            wait_for_status(&mut rx, id, |s| matches!(s, DownloadStatus::Downloading)).await;
 
         engine.pause_all();
         {
@@ -2678,7 +2726,11 @@ mod tests {
             .find(|i| i.id == id2)
             .cloned()
             .expect("second row");
-        assert!(matches!(done.status, DownloadStatus::Completed), "{:?}", done.status);
+        assert!(
+            matches!(done.status, DownloadStatus::Completed),
+            "{:?}",
+            done.status
+        );
         assert_eq!(fs::read(&done.target_path).expect("target"), finished);
 
         fast_server.abort();
@@ -2691,7 +2743,8 @@ mod tests {
     // hash and without auto-extract, so it could not see the hash/extract steps being skipped.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn pause_all_does_not_abort_finalizing_hash_and_extract() {
-        let (dir, engine, body) = interrupted_in_post_processing("pause_finalizing_zip", true).await;
+        let (dir, engine, body) =
+            interrupted_in_post_processing("pause_finalizing_zip", true).await;
         let gate = engine
             .post_processing_gate
             .lock()
@@ -2699,7 +2752,10 @@ mod tests {
             .clone()
             .expect("held");
         let id = engine.snapshot().items[0].id;
-        assert_eq!(engine.snapshot().items[0].status, DownloadStatus::Finalizing);
+        assert_eq!(
+            engine.snapshot().items[0].status,
+            DownloadStatus::Finalizing
+        );
 
         engine.pause_all();
         let waiter = {

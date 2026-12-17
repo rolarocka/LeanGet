@@ -26,7 +26,9 @@ pub(crate) struct MockServerConfig {
     pub(crate) range_requests: Arc<AtomicUsize>,
 }
 
-pub(crate) async fn spawn_mock_server(cfg: MockServerConfig) -> (String, tokio::task::JoinHandle<()>) {
+pub(crate) async fn spawn_mock_server(
+    cfg: MockServerConfig,
+) -> (String, tokio::task::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("local_addr");
     let base_url = format!("http://{addr}/payload.bin");
@@ -142,7 +144,10 @@ pub(crate) async fn wait_for_status(
         {
             return item;
         }
-        assert!(Instant::now() < deadline, "timed out waiting for download status");
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for download status"
+        );
         let _ = tokio::time::timeout(Duration::from_millis(200), rx.changed()).await;
     }
 }
@@ -289,8 +294,7 @@ pub(crate) fn payload(len: usize) -> Vec<u8> {
 pub(crate) fn fresh_dir(tag: &str) -> PathBuf {
     static DIR_SEQ: AtomicUsize = AtomicUsize::new(0);
     let seq = DIR_SEQ.fetch_add(1, Ordering::Relaxed);
-    let dir =
-        std::env::temp_dir().join(format!("leanget_eng_{tag}_{}_{seq}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("leanget_eng_{tag}_{}_{seq}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).expect("mkdir");
     dir
@@ -377,7 +381,10 @@ pub(crate) fn engine_with_header_timeout(
     .expect("engine")
 }
 
-pub(crate) async fn if_range_values(etag: Option<&'static str>, last_modified: Option<&'static str>) -> Vec<Option<String>> {
+pub(crate) async fn if_range_values(
+    etag: Option<&'static str>,
+    last_modified: Option<&'static str>,
+) -> Vec<Option<String>> {
     let dir = fresh_dir("e6");
     let body = payload(100_000);
     let mut extra = String::new();
@@ -393,7 +400,11 @@ pub(crate) async fn if_range_values(etag: Option<&'static str>, last_modified: O
     let mut rx = engine.subscribe();
     let id = add_url(&engine, &url);
     let done = wait_within(&mut rx, id, is_final, 10).await.expect("final");
-    assert!(matches!(done.status, DownloadStatus::Completed), "{:?}", done.status);
+    assert!(
+        matches!(done.status, DownloadStatus::Completed),
+        "{:?}",
+        done.status
+    );
     assert_eq!(fs::read(&done.target_path).expect("read"), body);
     let values = log
         .lock()
@@ -413,8 +424,7 @@ pub(crate) fn chunked_get_handler(head_len: usize, body: Vec<u8>) -> Handler {
             return vec![Step::Write(head_ok(head_len, ""))];
         }
         let mut out =
-            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
-                .to_vec();
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n".to_vec();
         out.extend_from_slice(format!("{:x}\r\n", body.len()).as_bytes());
         out.extend_from_slice(&body);
         out.extend_from_slice(b"\r\n0\r\n\r\n");

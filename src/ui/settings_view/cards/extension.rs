@@ -18,9 +18,21 @@ impl SettingsView {
                 },
                 format!(
                     "Native Host: Chrome {} · Edge {} · Brave {}",
-                    if reg_status.chrome_registered { "✓" } else { "–" },
-                    if reg_status.edge_registered { "✓" } else { "–" },
-                    if reg_status.brave_registered { "✓" } else { "–" },
+                    if reg_status.chrome_registered {
+                        "✓"
+                    } else {
+                        "–"
+                    },
+                    if reg_status.edge_registered {
+                        "✓"
+                    } else {
+                        "–"
+                    },
+                    if reg_status.brave_registered {
+                        "✓"
+                    } else {
+                        "–"
+                    },
                 ),
             ),
             None => (theme.text_muted, "Native Host: Checking…".to_string()),

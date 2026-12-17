@@ -46,7 +46,10 @@ const RELEASE_BASE: &str = "https://github.com/rolarocka/LeanGet/releases/downlo
 /// project owner outside the repository ('%LOCALAPPDATA%\LeanGet\signing\' on the
 /// release machine) and as the 'LEANGET_FEED_SIGNING_KEY' CI secret; it is never
 /// committed. Rotating the key means shipping a build with a new pinned key here.
-const FEED_SIGNING_PUBLIC_KEY: [u8; 32] = [0x71, 0x34, 0x77, 0xb4, 0xd2, 0x51, 0x74, 0x4b, 0x9f, 0x37, 0x91, 0x0c, 0x9f, 0x0c, 0x83, 0x94, 0x90, 0x5a, 0xd5, 0x3c, 0xff, 0xf4, 0xe5, 0x45, 0xdc, 0x7b, 0x5e, 0x10, 0x4b, 0x29, 0xad, 0xcb];
+const FEED_SIGNING_PUBLIC_KEY: [u8; 32] = [
+    0x71, 0x34, 0x77, 0xb4, 0xd2, 0x51, 0x74, 0x4b, 0x9f, 0x37, 0x91, 0x0c, 0x9f, 0x0c, 0x83, 0x94,
+    0x90, 0x5a, 0xd5, 0x3c, 0xff, 0xf4, 0xe5, 0x45, 0xdc, 0x7b, 0x5e, 0x10, 0x4b, 0x29, 0xad, 0xcb,
+];
 /// An Ed25519 signature is 64 bytes; the '.sig' file carries it as 128 hex chars plus newline.
 const FEED_SIGNATURE_BYTES: usize = 64;
 const FEED_TIMEOUT: Duration = Duration::from_secs(15);
@@ -136,7 +139,11 @@ impl Drop for DownloadInFlight {
 }
 
 fn parse_version_tuple(raw: &str) -> Option<(u64, u64, u64)> {
-    let core = raw.trim().trim_start_matches('v').split(['-', '+']).next()?;
+    let core = raw
+        .trim()
+        .trim_start_matches('v')
+        .split(['-', '+'])
+        .next()?;
     let mut parts = core.split('.');
     let major = parts.next()?.parse().ok()?;
     let minor = parts.next().unwrap_or("0").parse().ok()?;
@@ -224,12 +231,9 @@ impl UpdateSource for ReqwestSource {
             // One timeout covers send + body: a prompt-headers-then-stall
             // body must not hang the update thread unbounded (review P2-1).
             let bytes = tokio::time::timeout(FEED_TIMEOUT, async {
-                let resp = crate::core::http::send_with_origin_guarded_redirects(
-                    &client,
-                    request,
-                )
-                .await
-                .map_err(redirect_network_error)?;
+                let resp = crate::core::http::send_with_origin_guarded_redirects(&client, request)
+                    .await
+                    .map_err(redirect_network_error)?;
                 if !resp.status().is_success() {
                     return Err(http_status_error("update feed", resp.status()));
                 }
@@ -259,13 +263,9 @@ impl UpdateSource for ReqwestSource {
                         sig_resp.status(),
                     ));
                 }
-                crate::core::update::read_body_capped(
-                    sig_resp,
-                    4096,
-                    "update feed signature",
-                )
-                .await
-                .map_err(velopack::Error::Other)
+                crate::core::update::read_body_capped(sig_resp, 4096, "update feed signature")
+                    .await
+                    .map_err(velopack::Error::Other)
             })
             .await
             .map_err(|_| {
@@ -274,8 +274,7 @@ impl UpdateSource for ReqwestSource {
             let sig_text = String::from_utf8(sig_bytes).map_err(|err| {
                 velopack::Error::Other(format!("update feed signature is not UTF-8: {err}"))
             })?;
-            let signature =
-                decode_hex_bytes(sig_text.trim()).map_err(velopack::Error::Other)?;
+            let signature = decode_hex_bytes(sig_text.trim()).map_err(velopack::Error::Other)?;
             verify_feed_signature(&bytes, &signature).map_err(velopack::Error::Other)?;
             String::from_utf8(bytes)
                 .map_err(|err| velopack::Error::Other(format!("update feed is not UTF-8: {err}")))
@@ -352,49 +351,47 @@ impl UpdateSource for ReqwestSource {
                 Err(err) => {
                     return Err(velopack::Error::Other(format!(
                         "could not create update temp file: {err}"
-                    )))
+                    )));
                 }
             };
             // Whole-body budget: a stalled CDN leg can never hang the
             // download (or quit's bounded wait for it) indefinitely.
-            let write_result: Result<(), velopack::Error> = match tokio::time::timeout(
-                PACKAGE_TIMEOUT,
-                async {
-                let mut done: u64 = 0;
-                let mut last_percent: i16 = -1;
-                let mut body = resp.bytes_stream();
-                while let Some(chunk) = body.next().await {
-                    let chunk = chunk.map_err(network_error)?;
-                    done = done.saturating_add(chunk.len() as u64);
-                    if done > MAX_PACKAGE_BYTES {
-                        return Err(velopack::Error::Other(format!(
-                            "update package exceeds the {MAX_PACKAGE_BYTES}-byte limit"
-                        )));
-                    }
-                    // WHY blocking write here: this future runs on the caller's background thread
-                    // via `block_on`, not on a runtime worker, so it cannot stall downloads.
-                    file.write_all(&chunk)?;
-                    if let (Some(total), Some(sender)) = (total, progress_sender.as_ref()) {
-                        let percent = progress_percent(done, total);
-                        if percent != last_percent {
-                            last_percent = percent;
-                            let _ = sender.send(percent);
+            let write_result: Result<(), velopack::Error> =
+                match tokio::time::timeout(PACKAGE_TIMEOUT, async {
+                    let mut done: u64 = 0;
+                    let mut last_percent: i16 = -1;
+                    let mut body = resp.bytes_stream();
+                    while let Some(chunk) = body.next().await {
+                        let chunk = chunk.map_err(network_error)?;
+                        done = done.saturating_add(chunk.len() as u64);
+                        if done > MAX_PACKAGE_BYTES {
+                            return Err(velopack::Error::Other(format!(
+                                "update package exceeds the {MAX_PACKAGE_BYTES}-byte limit"
+                            )));
+                        }
+                        // WHY blocking write here: this future runs on the caller's background thread
+                        // via `block_on`, not on a runtime worker, so it cannot stall downloads.
+                        file.write_all(&chunk)?;
+                        if let (Some(total), Some(sender)) = (total, progress_sender.as_ref()) {
+                            let percent = progress_percent(done, total);
+                            if percent != last_percent {
+                                last_percent = percent;
+                                let _ = sender.send(percent);
+                            }
                         }
                     }
-                }
-                file.flush()?;
-                file.sync_data()?;
-                Ok(())
-                },
-            )
-            .await
-            {
-                Ok(result) => result,
-                Err(_elapsed) => Err(velopack::Error::Other(format!(
-                    "update download timed out after {} seconds",
-                    PACKAGE_TIMEOUT.as_secs()
-                ))),
-            };
+                    file.flush()?;
+                    file.sync_data()?;
+                    Ok(())
+                })
+                .await
+                {
+                    Ok(result) => result,
+                    Err(_elapsed) => Err(velopack::Error::Other(format!(
+                        "update download timed out after {} seconds",
+                        PACKAGE_TIMEOUT.as_secs()
+                    ))),
+                };
             if write_result.is_err() {
                 drop(file);
                 let _ = std::fs::remove_file(&tmp_file);
@@ -448,7 +445,9 @@ fn feed_url(channel: &str) -> Result<String, velopack::Error> {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
     if !valid {
-        return Err(velopack::Error::Other(format!("invalid update channel {channel:?}")));
+        return Err(velopack::Error::Other(format!(
+            "invalid update channel {channel:?}"
+        )));
     }
     Ok(format!("{FEED_BASE}releases.{channel}.json"))
 }
@@ -568,10 +567,7 @@ fn progress_percent(done: u64, total: u64) -> i16 {
 ///
 /// A broken install must not look like a portable one: silently returning `None` would fall back
 /// to the release-page check and hide that the in-app updater cannot read its own metadata.
-pub fn installed_manager(
-    client: Client,
-    runtime: Handle,
-) -> Result<Option<UpdateManager>, String> {
+pub fn installed_manager(client: Client, runtime: Handle) -> Result<Option<UpdateManager>, String> {
     classify_manager(UpdateManager::new(
         ReqwestSource { client, runtime },
         None,
@@ -605,10 +601,17 @@ pub fn pending_restart() -> Option<(String, UpdateManager)> {
 
 /// Result of a check on an installed copy.
 pub enum InstalledCheck {
-    UpToDate { current: String },
+    UpToDate {
+        current: String,
+    },
     /// A package for this version is already downloaded and waits for a restart.
-    Ready { version: String },
-    Available { version: String, update: Box<PackageUpdate> },
+    Ready {
+        version: String,
+    },
+    Available {
+        version: String,
+        update: Box<PackageUpdate>,
+    },
 }
 
 /// Pure check behind [`pending_has_matching_record`] so callers and tests share one rule.
@@ -1039,8 +1042,7 @@ pub fn restart_to_apply(manager: &UpdateManager) -> Result<(), String> {
             // silent Ok(()) that strands RESTART_INTENT for the session.
             RESTART_INTENT.store(false, Ordering::SeqCst);
             return Err(
-                "another apply is already scheduled; restart-to-update did not run"
-                    .to_string(),
+                "another apply is already scheduled; restart-to-update did not run".to_string(),
             );
         }
         std::thread::sleep(std::time::Duration::from_millis(10));
@@ -1095,7 +1097,10 @@ pub fn apply_pending_on_exit() -> Option<String> {
         let pending = manager.get_update_pending_restart()?;
         match apply_pending(&manager, &pending, ApplyMode::OnExit) {
             Ok(()) => Some(format!("update {} applies after exit", pending.Version)),
-            Err(err) => Some(format!("update {} could not be scheduled: {err}", pending.Version)),
+            Err(err) => Some(format!(
+                "update {} could not be scheduled: {err}",
+                pending.Version
+            )),
         }
     })();
     drop(in_flight);
@@ -1132,13 +1137,22 @@ mod tests {
             asset_url(&asset("0.1.8", "LeanGet.App-0.1.8-delta.nupkg")).expect("delta"),
             "https://github.com/rolarocka/LeanGet/releases/download/v0.1.8/LeanGet.App-0.1.8-delta.nupkg"
         );
-        for bad in ["", "../x.nupkg", "a/b.nupkg", "https://evil.example/x", ".hidden", "a b"] {
+        for bad in [
+            "",
+            "../x.nupkg",
+            "a/b.nupkg",
+            "https://evil.example/x",
+            ".hidden",
+            "a b",
+        ] {
             assert!(
                 asset_url(&asset("0.1.8", bad)).is_err(),
                 "{bad:?} must be rejected as a file name"
             );
         }
-        for bad_version in ["", "0.1", "v0.1.8", "0.1.8.1", "../0.1.8", "0.1.8/x", "0.1.8-", "0.1.8-..", "a.b.c"] {
+        for bad_version in [
+            "", "0.1", "v0.1.8", "0.1.8.1", "../0.1.8", "0.1.8/x", "0.1.8-", "0.1.8-..", "a.b.c",
+        ] {
             assert!(
                 asset_url(&asset(bad_version, "LeanGet.App-0.1.8-delta.nupkg")).is_err(),
                 "{bad_version:?} must be rejected as a version"
@@ -1153,20 +1167,27 @@ mod tests {
     fn feed_signature_verification_accepts_only_valid_offline_signatures() {
         // Fixed Ed25519 test vector over the empty message, generated independently
         // with Node's crypto (not LeanGet's key and not this code path).
-        let public_key = decode_hex_bytes(
-            "7416456745381f5d49f1329d4c9eee67d4fdb6528a720c3642d074bbe360708a",
-        )
-        .expect("vector public key");
+        let public_key =
+            decode_hex_bytes("7416456745381f5d49f1329d4c9eee67d4fdb6528a720c3642d074bbe360708a")
+                .expect("vector public key");
         let signature = decode_hex_bytes(
             "ce44161f8129a40953a6624d335000f0ffbf73bc6aae33134dc5d5fe5b724477f4aa1935a512b6c80fa02db58f2198d48e0f332caf814dfc455b8a593461d809",
         )
         .expect("vector signature");
         assert!(verify_signature_with_key(b"", &signature, &public_key));
-        assert!(!verify_signature_with_key(b"tampered", &signature, &public_key));
+        assert!(!verify_signature_with_key(
+            b"tampered",
+            &signature,
+            &public_key
+        ));
         let mut forged = signature.clone();
         forged[0] ^= 1;
         assert!(!verify_signature_with_key(b"", &forged, &public_key));
-        assert!(!verify_signature_with_key(b"", &signature[..63], &public_key));
+        assert!(!verify_signature_with_key(
+            b"",
+            &signature[..63],
+            &public_key
+        ));
     }
 
     #[test]
@@ -1237,9 +1258,11 @@ mod tests {
         let missing = http_status_error("update feed", reqwest::StatusCode::NOT_FOUND).to_string();
         assert!(missing.contains("404"), "{missing}");
         assert!(missing.contains("must be public"), "{missing}");
-        let server =
-            http_status_error("update download", reqwest::StatusCode::INTERNAL_SERVER_ERROR)
-                .to_string();
+        let server = http_status_error(
+            "update download",
+            reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+        )
+        .to_string();
         assert_eq!(
             server,
             "update download returned HTTP 500 Internal Server Error"
@@ -1354,8 +1377,7 @@ mod tests {
         let dir = temp_dir("no_digest");
         let path = dir.join("pkg.nupkg");
         std::fs::write(&path, b"package bytes").expect("write package");
-        let err = verify_staged_package(&path, "pkg.nupkg", None)
-            .expect_err("no record, no apply");
+        let err = verify_staged_package(&path, "pkg.nupkg", None).expect_err("no record, no apply");
         assert!(err.contains("refusing to apply unverified"), "{err}");
     }
 
@@ -1518,7 +1540,13 @@ mod tests {
     #[test]
     fn full_download_records_the_feed_digest_of_the_staged_bytes() {
         let feed_sha = "A".repeat(64);
-        let update = staged_update("0.1.12", "LeanGet.App-0.1.12-full.nupkg", &feed_sha, 100, false);
+        let update = staged_update(
+            "0.1.12",
+            "LeanGet.App-0.1.12-full.nupkg",
+            &feed_sha,
+            100,
+            false,
+        );
         let record = staged_record_from_download(&update, &feed_sha.to_ascii_lowercase(), 100)
             .expect("full download matches the feed");
         assert_eq!(record.sha256, feed_sha.to_ascii_lowercase());

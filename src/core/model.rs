@@ -20,7 +20,9 @@ pub enum DownloadStatus {
     #[serde(rename(serialize = "Completed"))]
     Finalizing,
     Completed,
-    Failed { error: String },
+    Failed {
+        error: String,
+    },
 }
 
 impl DownloadStatus {
@@ -195,14 +197,16 @@ impl DownloadItem {
     pub fn progress_fraction(&self) -> Option<f32> {
         let total = self.total_bytes?;
         if total == 0 {
-            return Some(if matches!(
-                self.status,
-                DownloadStatus::Finalizing | DownloadStatus::Completed
-            ) {
-                1.0
-            } else {
-                0.0
-            });
+            return Some(
+                if matches!(
+                    self.status,
+                    DownloadStatus::Finalizing | DownloadStatus::Completed
+                ) {
+                    1.0
+                } else {
+                    0.0
+                },
+            );
         }
         Some((self.downloaded_bytes as f64 / total as f64).clamp(0.0, 1.0) as f32)
     }
@@ -345,12 +349,18 @@ mod tests {
         let valid = meta_with(vec![seg(0, 0, 49, 10), seg(1, 50, 99, 0)], Some(100));
         assert!(valid.segments_form_partition());
         // Gap, overlap, wrong total and over-claimed bytes all break the partition.
-        assert!(!meta_with(vec![seg(0, 0, 49, 0), seg(1, 60, 99, 0)], Some(100))
-            .segments_form_partition());
-        assert!(!meta_with(vec![seg(0, 0, 60, 0), seg(1, 50, 99, 0)], Some(100))
-            .segments_form_partition());
-        assert!(!meta_with(vec![seg(0, 0, 49, 0), seg(1, 50, 99, 0)], Some(90))
-            .segments_form_partition());
+        assert!(
+            !meta_with(vec![seg(0, 0, 49, 0), seg(1, 60, 99, 0)], Some(100))
+                .segments_form_partition()
+        );
+        assert!(
+            !meta_with(vec![seg(0, 0, 60, 0), seg(1, 50, 99, 0)], Some(100))
+                .segments_form_partition()
+        );
+        assert!(
+            !meta_with(vec![seg(0, 0, 49, 0), seg(1, 50, 99, 0)], Some(90))
+                .segments_form_partition()
+        );
         assert!(!meta_with(vec![seg(0, 0, 99, 101)], Some(100)).segments_form_partition());
         assert!(!meta_with(vec![], Some(100)).segments_form_partition());
         assert!(!meta_with(vec![seg(0, 0, 99, 0)], None).segments_form_partition());
@@ -359,11 +369,13 @@ mod tests {
     // E12: session cookies are credentials and must never be written to state.toml.
     #[test]
     fn cookies_are_not_serialized() {
-        let encoded = toml::to_string(&sample_item(Some("sid=SECRET-COOKIE-VALUE")))
-            .expect("serialize");
+        let encoded =
+            toml::to_string(&sample_item(Some("sid=SECRET-COOKIE-VALUE"))).expect("serialize");
         assert!(!encoded.contains("SECRET-COOKIE-VALUE"), "{encoded}");
         assert!(
-            !encoded.lines().any(|l| l.trim_start().starts_with("cookies =")),
+            !encoded
+                .lines()
+                .any(|l| l.trim_start().starts_with("cookies =")),
             "{encoded}"
         );
     }

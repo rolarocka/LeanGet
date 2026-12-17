@@ -211,8 +211,7 @@ fn decode_filename_star(charset: &str, encoded: &str) -> Option<String> {
         || charset.eq_ignore_ascii_case("latin1")
     {
         Some(bytes.iter().map(|b| *b as char).collect())
-    } else if charset.eq_ignore_ascii_case("windows-1252")
-        || charset.eq_ignore_ascii_case("cp1252")
+    } else if charset.eq_ignore_ascii_case("windows-1252") || charset.eq_ignore_ascii_case("cp1252")
     {
         Some(bytes.iter().map(|b| windows1252_char(*b)).collect())
     } else {
@@ -472,7 +471,8 @@ mod tests {
 
     #[test]
     fn rfc5987_priority_and_utf8() {
-        let cd = r#"attachment; filename="fallback.bin"; filename*=UTF-8''%C3%9Cber%20Datei%20v1.zip"#;
+        let cd =
+            r#"attachment; filename="fallback.bin"; filename*=UTF-8''%C3%9Cber%20Datei%20v1.zip"#;
         assert_eq!(
             resolve_filename(Some(cd), "https://example.com/a/b", None),
             "Über Datei v1.zip"
@@ -510,7 +510,11 @@ mod tests {
     #[test]
     fn url_path_and_default_fallbacks() {
         assert_eq!(
-            resolve_filename(None, "https://example.com/files/my%20archive.tar.gz?t=1", None),
+            resolve_filename(
+                None,
+                "https://example.com/files/my%20archive.tar.gz?t=1",
+                None
+            ),
             "my archive.tar.gz"
         );
         assert_eq!(
@@ -571,15 +575,24 @@ mod tests {
         assert_eq!(sanitize_windows_filename("COM\u{b2}"), "_COM\u{b2}");
         assert_eq!(sanitize_windows_filename("LPT\u{b3}.bin"), "_LPT\u{b3}.bin");
         // Valid use: other superscripts and ordinary names are untouched.
-        assert_eq!(sanitize_windows_filename("COM\u{2074}.txt"), "COM\u{2074}.txt");
+        assert_eq!(
+            sanitize_windows_filename("COM\u{2074}.txt"),
+            "COM\u{2074}.txt"
+        );
         assert_eq!(sanitize_windows_filename("CONIN.txt"), "CONIN.txt");
     }
 
     // Security regression: bidi controls must not let a server disguise the real extension.
     #[test]
     fn bidi_controls_cannot_spoof_the_extension() {
-        assert_eq!(sanitize_windows_filename("invoice\u{202E}fdp.exe"), "invoice_fdp.exe");
-        assert_eq!(sanitize_windows_filename("a\u{2066}b\u{2069}.txt"), "a_b_.txt");
+        assert_eq!(
+            sanitize_windows_filename("invoice\u{202E}fdp.exe"),
+            "invoice_fdp.exe"
+        );
+        assert_eq!(
+            sanitize_windows_filename("a\u{2066}b\u{2069}.txt"),
+            "a_b_.txt"
+        );
         assert_eq!(
             resolve_filename(
                 Some("attachment; filename*=UTF-8''report%E2%80%AEfdp.exe"),
@@ -589,7 +602,10 @@ mod tests {
             "report_fdp.exe"
         );
         // Valid use: right-to-left text itself (Arabic, Hebrew) is kept.
-        assert_eq!(sanitize_windows_filename("\u{05E9}\u{05DC}\u{05D5}\u{05DD}.pdf"), "\u{05E9}\u{05DC}\u{05D5}\u{05DD}.pdf");
+        assert_eq!(
+            sanitize_windows_filename("\u{05E9}\u{05DC}\u{05D5}\u{05DD}.pdf"),
+            "\u{05E9}\u{05DC}\u{05D5}\u{05DD}.pdf"
+        );
     }
 
     #[test]
@@ -597,10 +613,18 @@ mod tests {
         // 150 astral chars = 300 UTF-16 units; a char-count cap would let this through.
         let long = format!("{}.zip", "\u{1F600}".repeat(150));
         let out = sanitize_windows_filename(&long);
-        assert!(out.encode_utf16().count() <= 201, "units = {}", out.encode_utf16().count());
+        assert!(
+            out.encode_utf16().count() <= 201,
+            "units = {}",
+            out.encode_utf16().count()
+        );
         assert!(out.ends_with(".zip"));
         // The cut must not split a surrogate pair: the stem is whole emoji only.
-        assert!(out.trim_end_matches(".zip").chars().all(|c| c == '\u{1F600}'));
+        assert!(
+            out.trim_end_matches(".zip")
+                .chars()
+                .all(|c| c == '\u{1F600}')
+        );
 
         // No-extension branch.
         let long_noext = "\u{1F600}".repeat(200);
@@ -636,12 +660,10 @@ mod tests {
     #[test]
     fn in_memory_dedup_folds_non_ascii_case() {
         let dir = std::env::temp_dir().join(format!("leanget_fold_{}", std::process::id()));
-        let reserved: HashSet<String> = [dir
-            .join("\u{dc}ber.zip")
-            .to_string_lossy()
-            .to_lowercase()]
-        .into_iter()
-        .collect();
+        let reserved: HashSet<String> =
+            [dir.join("\u{dc}ber.zip").to_string_lossy().to_lowercase()]
+                .into_iter()
+                .collect();
         // Reserved set holds the lowercase key of "Über.zip"; "ÜBER.zip" must collide with it.
         assert_eq!(
             deduplicate_path_avoiding(&dir, "\u{dc}BER.zip", &reserved),

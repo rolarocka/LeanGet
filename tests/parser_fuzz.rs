@@ -122,7 +122,10 @@ fn filename_parsers_survive_mutated_disposition_and_url_corpus() {
             "resolve_filename returned an empty name for {text:?}"
         );
         let sanitized = sanitize_windows_filename(&text);
-        assert!(!sanitized.is_empty(), "sanitizer returned empty for {text:?}");
+        assert!(
+            !sanitized.is_empty(),
+            "sanitizer returned empty for {text:?}"
+        );
         assert!(
             !sanitized.contains(['/', '\\', ':']),
             "sanitizer kept a path/stream separator for {text:?}: {sanitized:?}"

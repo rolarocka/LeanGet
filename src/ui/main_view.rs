@@ -16,16 +16,15 @@ use crate::core::http::canonical_url;
 use crate::core::model::{
     AddDownloadRequest, DownloadId, DownloadItem, DownloadStatus, EngineSnapshot, PostPhase,
 };
-use crate::ui::shell;
-use crate::ui::zip_preview::ZipPreviewController;
 use crate::io::win32_window::{
     TaskbarProgress, TaskbarProgressState, apply_mini_backdrop, extend_frame_into_client_area,
-    flash_taskbar_icon,
-    is_window_minimized, set_immersive_dark_mode,
+    flash_taskbar_icon, is_window_minimized, set_immersive_dark_mode,
 };
 use crate::ui::settings_view::{SettingsBack, SettingsView};
+use crate::ui::shell;
 use crate::ui::text_input::TextInput;
 use crate::ui::theme::{ThemeCache, ThemeTokens, metrics};
+use crate::ui::zip_preview::ZipPreviewController;
 use crate::ui::{
     AppMode, FOCUS_MODE_BPS, SharedAppContext, SpeedDisplay, detect_direct_download_url,
     extract_http_urls, extract_urls_from_external_paths, finalizing_label, format_bytes,
@@ -33,7 +32,10 @@ use crate::ui::{
     push_format_speed, text_tooltip, tnum, unix_now_secs,
 };
 
-actions!(leanget_main, [MainPaste, FocusSearch, CloseOverlay, FocusNext, FocusPrev]);
+actions!(
+    leanget_main,
+    [MainPaste, FocusSearch, CloseOverlay, FocusNext, FocusPrev]
+);
 
 const SPARKLINE_SAMPLES: usize = 24;
 /// Clipboard is polled on a timer instead of on every render (~20 Hz).
@@ -54,7 +56,13 @@ const MIN_CUSTOM_LIMIT_BPS: u64 = 10 * 1024;
 const MAX_CUSTOM_LIMIT_MB_S: f64 = 1_000_000.0;
 
 /// Stable element/focus IDs reused every frame for the segmented filter row.
-const FILTER_CHIP_IDS: [&str; 5] = ["flt-All", "flt-Active", "flt-Paused", "flt-Done", "flt-Failed"];
+const FILTER_CHIP_IDS: [&str; 5] = [
+    "flt-All",
+    "flt-Active",
+    "flt-Paused",
+    "flt-Done",
+    "flt-Failed",
+];
 
 /// Cache for the clipboard duplicate-URL check: key `(clipboard fingerprint, ids_revision)`
 /// plus the cached "already listed" answer (P-10).
@@ -90,7 +98,10 @@ fn decide_hash_state(computed: Option<&str>, expected: Option<&str>) -> HashVeri
 /// Extracts the expected digest from clipboard text, ignoring a digest that LeanGet itself placed
 /// on the clipboard (explicit "Copy" action), which would otherwise compare a file against itself
 /// or against a previous file.
-fn usable_clipboard_hash(clipboard_text: Option<&str>, last_copied: Option<&str>) -> Option<String> {
+fn usable_clipboard_hash(
+    clipboard_text: Option<&str>,
+    last_copied: Option<&str>,
+) -> Option<String> {
     let found = extract_sha256_from_text(clipboard_text?)?;
     if last_copied.is_some_and(|own| own.eq_ignore_ascii_case(&found)) {
         None
@@ -148,10 +159,7 @@ fn clipboard_fingerprint(text: &str) -> (usize, u64) {
 /// fragment or default port does not make the same resource look new (AIO P3-7). The raw string
 /// comparison comes first: rows ingested after this change already store the canonical form, so
 /// the common case stays allocation-free on the render path; only legacy rows are re-canonicalized.
-fn clipboard_url_is_listed<'a>(
-    url: &str,
-    known_urls: impl Iterator<Item = &'a str>,
-) -> bool {
+fn clipboard_url_is_listed<'a>(url: &str, known_urls: impl Iterator<Item = &'a str>) -> bool {
     let Some(candidate) = canonical_url(url) else {
         return false;
     };
@@ -164,12 +172,18 @@ fn clipboard_url_is_listed<'a>(
 /// values are raised to [`MIN_CUSTOM_LIMIT_BPS`].
 fn parse_speed_limit_mb(raw: &str) -> Result<u64, String> {
     const HINT: &str = "Enter MB/s as a number >= 0 (0 = unlimited).";
-    let mb_s: f64 = raw.trim().replace(',', ".").parse().map_err(|_| HINT.to_string())?;
+    let mb_s: f64 = raw
+        .trim()
+        .replace(',', ".")
+        .parse()
+        .map_err(|_| HINT.to_string())?;
     if !mb_s.is_finite() || mb_s < 0.0 {
         return Err(HINT.to_string());
     }
     if mb_s > MAX_CUSTOM_LIMIT_MB_S {
-        return Err(format!("Limit too large (max {MAX_CUSTOM_LIMIT_MB_S:.0} MB/s)."));
+        return Err(format!(
+            "Limit too large (max {MAX_CUSTOM_LIMIT_MB_S:.0} MB/s)."
+        ));
     }
     if mb_s == 0.0 {
         return Ok(0);
@@ -524,7 +538,10 @@ fn row_control_id(key: &str) -> Option<DownloadId> {
 /// True when a URL path ends in `.zip` (query/fragment ignored).
 fn looks_like_zip_url(url: &str) -> bool {
     let without_fragment = url.split('#').next().unwrap_or(url);
-    let path = without_fragment.split('?').next().unwrap_or(without_fragment);
+    let path = without_fragment
+        .split('?')
+        .next()
+        .unwrap_or(without_fragment);
     path.to_ascii_lowercase().ends_with(".zip")
 }
 
@@ -798,9 +815,7 @@ impl RowStatusCache {
                     && *total == item.total_bytes
                     && extract_error.as_deref() == item.extract_error.as_deref()
             }
-            (Self::Failed { error }, DownloadStatus::Failed { error: current }) => {
-                error == current
-            }
+            (Self::Failed { error }, DownloadStatus::Failed { error: current }) => error == current,
             _ => false,
         }
     }
@@ -887,11 +902,7 @@ struct RowContextMenu {
 }
 
 impl MainView {
-    pub fn new(
-        shared: Arc<SharedAppContext>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
+    pub fn new(shared: Arc<SharedAppContext>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let cfg = shared.config_snapshot();
         let theme = ThemeTokens::from_config(&cfg);
         let snapshot = shared.engine.snapshot();
@@ -929,8 +940,10 @@ impl MainView {
         // P2 #4: Re-render MainView whenever SettingsView calls `cx.notify()` (even while idle).
         cx.observe(&settings_view, |_, _, cx| cx.notify()).detach();
 
-        cx.observe_window_bounds(window, |this, window, cx| this.remember_window_size(window, cx))
-            .detach();
+        cx.observe_window_bounds(window, |this, window, cx| {
+            this.remember_window_size(window, cx)
+        })
+        .detach();
         cx.observe_window_activation(window, |this, window, cx| {
             this.window_active = window.is_window_active();
             if this.window_active {
@@ -993,8 +1006,7 @@ impl MainView {
                     let newly_completed =
                         next_snap.stats.total_completed_count > this.last_completed_count;
                     if newly_completed {
-                        this.last_completed_count =
-                            next_snap.stats.total_completed_count;
+                        this.last_completed_count = next_snap.stats.total_completed_count;
                     }
                     if newly_completed && next_snap.running_tasks == 0 && !next_snap.has_queued {
                         let act = this.shared.after_completion_action();
@@ -1005,19 +1017,16 @@ impl MainView {
                             // Single-flight: the tray monitor may have armed it first.
                             this.shared.arm_power_countdown(act);
                         }
-                        if this.power_countdown.is_none()
-                            && this.shared.power_countdown().is_some()
+                        if this.power_countdown.is_none() && this.shared.power_countdown().is_some()
                         {
                             this.start_power_display(cx);
                         }
                     }
                     if let Some(countdown) = this.shared.power_countdown() {
-                        this.power_countdown =
-                            Some((countdown.action, countdown.remaining_secs()));
+                        this.power_countdown = Some((countdown.action, countdown.remaining_secs()));
                     }
-                    let structural = membership_changed
-                        || newly_completed
-                        || this.power_countdown.is_some();
+                    let structural =
+                        membership_changed || newly_completed || this.power_countdown.is_some();
                     let should_notify = main_snapshot_should_notify(
                         &this.snapshot,
                         &next_snap,
@@ -1162,12 +1171,12 @@ impl MainView {
             seen_completed,
             power_countdown: None,
             focus_handles: HashMap::new(),
-        zip_return_focus: None,
-        settings_return_focus: None,
-        pending_focus_restore: None,
+            zip_return_focus: None,
+            settings_return_focus: None,
+            pending_focus_restore: None,
             context_menu: None,
-        context_menu_was_open: false,
-        last_context_menu_id: None,
+            context_menu_was_open: false,
+            last_context_menu_id: None,
             zip_preview: ZipPreviewController::new(),
         };
         if this.shared.power_countdown().is_some() {
@@ -1191,8 +1200,8 @@ impl MainView {
                 cx.background_executor()
                     .timer(Duration::from_millis(500))
                     .await;
-                let still_armed = weak_self.update(cx, |this, cx| {
-                    match this.shared.power_countdown() {
+                let still_armed =
+                    weak_self.update(cx, |this, cx| match this.shared.power_countdown() {
                         Some(countdown) => {
                             this.power_countdown =
                                 Some((countdown.action, countdown.remaining_secs()));
@@ -1204,8 +1213,7 @@ impl MainView {
                             cx.notify();
                             false
                         }
-                    }
-                });
+                    });
                 if !matches!(still_armed, Ok(true)) {
                     break;
                 }
@@ -1433,13 +1441,9 @@ impl MainView {
         self.seen_completed.retain(|id| live.contains(id));
         self.hash_states.retain(|id, _| live.contains(id));
         self.row_caches.retain(|id, _| live.contains(id));
-        self.focus_handles.retain(|key, _| {
-            row_control_id(key).is_none_or(|id| live.contains(&id))
-        });
-        if self
-            .armed_delete
-            .is_some_and(|(id, _)| !live.contains(&id))
-        {
+        self.focus_handles
+            .retain(|key, _| row_control_id(key).is_none_or(|id| live.contains(&id)));
+        if self.armed_delete.is_some_and(|(id, _)| !live.contains(&id)) {
             self.armed_delete = None;
         }
         // With nothing completed left, a leftover armed state must not greet the next
@@ -1500,12 +1504,7 @@ impl MainView {
     /// the background executor (UI-A4 + LG-002); failures come back to the UI thread
     /// through the existing `status_error` / submit-outcome path. `update_input` is
     /// true only for the URL bar submit, which also applies the outcome to the field.
-    fn add_urls_from_text_async(
-        &mut self,
-        text: &str,
-        update_input: bool,
-        cx: &mut Context<Self>,
-    ) {
+    fn add_urls_from_text_async(&mut self, text: &str, update_input: bool, cx: &mut Context<Self>) {
         let text = text.to_string();
         if update_input {
             self.url_submit_epoch = self.url_submit_epoch.wrapping_add(1);
@@ -1798,9 +1797,7 @@ impl MainView {
                 .background_executor()
                 .spawn(async move {
                     rt.block_on(async move {
-                        engine
-                            .inspect_remote_zip(&url, &headers, &cancel_rx)
-                            .await
+                        engine.inspect_remote_zip(&url, &headers, &cancel_rx).await
                     })
                 })
                 .await;
@@ -1975,11 +1972,18 @@ impl MainView {
             return;
         }
         let logical = window.window_bounds().get_bounds().size;
-        let (w, h) = (f32::from(logical.width).round(), f32::from(logical.height).round());
+        let (w, h) = (
+            f32::from(logical.width).round(),
+            f32::from(logical.height).round(),
+        );
         if !w.is_finite() || !h.is_finite() || w < 1.0 || h < 1.0 {
             return;
         }
-        let wanted = MainWindowSize { width: w as u32, height: h as u32 }.clamped();
+        let wanted = MainWindowSize {
+            width: w as u32,
+            height: h as u32,
+        }
+        .clamped();
         if self.shared.config_snapshot().main_window_size == Some(wanted) {
             return;
         }
@@ -2003,9 +2007,8 @@ impl MainView {
     fn update_row_url(&mut self, id: DownloadId, cx: &mut Context<Self>) {
         let raw = self.url_input.read(cx).text().trim().to_string();
         if raw.is_empty() {
-            self.status_error = Some(
-                "Paste the new URL in the bar above, then click Update URL.".to_string(),
-            );
+            self.status_error =
+                Some("Paste the new URL in the bar above, then click Update URL.".to_string());
             cx.notify();
             return;
         }
@@ -2741,7 +2744,11 @@ impl Render for MainView {
             extend_frame_into_client_area(hwnd, cfg.main_backdrop == MiniBackdrop::Mica);
             apply_mini_backdrop(
                 hwnd,
-                if cfg.main_backdrop == MiniBackdrop::Mica { MiniBackdrop::Mica } else { MiniBackdrop::None },
+                if cfg.main_backdrop == MiniBackdrop::Mica {
+                    MiniBackdrop::Mica
+                } else {
+                    MiniBackdrop::None
+                },
             );
             self.applied_frame = Some(frame);
         }
@@ -2758,25 +2765,24 @@ impl Render for MainView {
             return self
                 .settings_view
                 .update(cx, |settings, cx| {
-                    settings.render_panel(
-                        theme,
-                        move |_, app| {
-                            let _ = weak_main.update(app, |main, cx| {
-                                main.show_settings = false;
-                                let handle = main
-                                    .settings_return_focus
-                                    .take()
-                                    .unwrap_or_else(|| {
-                                        main.url_input.read(cx).focus_handle(cx)
-                                    });
-                                main.pending_focus_restore = Some(handle);
-                                cx.notify();
-                            });
-                        },
-                        window,
-                        cx,
-                    )
-                    .into_any_element()
+                    settings
+                        .render_panel(
+                            theme,
+                            move |_, app| {
+                                let _ = weak_main.update(app, |main, cx| {
+                                    main.show_settings = false;
+                                    let handle =
+                                        main.settings_return_focus.take().unwrap_or_else(|| {
+                                            main.url_input.read(cx).focus_handle(cx)
+                                        });
+                                    main.pending_focus_restore = Some(handle);
+                                    cx.notify();
+                                });
+                            },
+                            window,
+                            cx,
+                        )
+                        .into_any_element()
                 })
                 .into_any_element();
         }
@@ -2829,42 +2835,40 @@ impl Render for MainView {
         let download_list = uniform_list(
             "download-rows",
             list_indices.len(),
-            cx.processor(
-                move |this, range: std::ops::Range<usize>, window, cx| {
-                    // Clone the snapshot Arc once per processor invocation and borrow
-                    // rows from it, instead of one Arc clone per visible row per frame.
-                    let items = Arc::clone(&this.snapshot.items);
-                    range
-                        .filter_map(|ix| {
-                            let row_ix = list_indices.get(ix)?;
-                            let item = items.get(row_ix)?;
-                            let id = item.id;
-                            let hash_state = this.hash_states.get(&id).cloned();
-                            let delete_armed = this
-                                .armed_delete
-                                .is_some_and(|(armed_id, _)| armed_id == id);
-                            Some(
-                                div()
-                                    .w_full()
-                                    .child(this.render_download_row(
-                                        item,
-                                        RowView {
-                                            shown_speed_bps: this.speed_display.row(id),
-                                            show_segments: show_segment_progress,
-                                            hash_state: hash_state.as_ref(),
-                                            delete_armed,
-                                            now_unix,
-                                        },
-                                        row_theme,
-                                        window,
-                                        cx,
-                                    ))
-                                    .into_any_element(),
-                            )
-                        })
-                        .collect::<Vec<_>>()
-                },
-            ),
+            cx.processor(move |this, range: std::ops::Range<usize>, window, cx| {
+                // Clone the snapshot Arc once per processor invocation and borrow
+                // rows from it, instead of one Arc clone per visible row per frame.
+                let items = Arc::clone(&this.snapshot.items);
+                range
+                    .filter_map(|ix| {
+                        let row_ix = list_indices.get(ix)?;
+                        let item = items.get(row_ix)?;
+                        let id = item.id;
+                        let hash_state = this.hash_states.get(&id).cloned();
+                        let delete_armed = this
+                            .armed_delete
+                            .is_some_and(|(armed_id, _)| armed_id == id);
+                        Some(
+                            div()
+                                .w_full()
+                                .child(this.render_download_row(
+                                    item,
+                                    RowView {
+                                        shown_speed_bps: this.speed_display.row(id),
+                                        show_segments: show_segment_progress,
+                                        hash_state: hash_state.as_ref(),
+                                        delete_armed,
+                                        now_unix,
+                                    },
+                                    row_theme,
+                                    window,
+                                    cx,
+                                ))
+                                .into_any_element(),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            }),
         )
         .size_full();
 
@@ -2918,15 +2922,11 @@ impl Render for MainView {
                 } else {
                     ((bps as f32 / max_speed as f32) * 14.0).clamp(2.0, 14.0)
                 };
-                div()
-                    .w(px(2.0))
-                    .h(px(h_px))
-                    .rounded_sm()
-                    .bg(if bps > 0 {
-                        theme.accent
-                    } else {
-                        theme.border
-                    })
+                div().w(px(2.0)).h(px(h_px)).rounded_sm().bg(if bps > 0 {
+                    theme.accent
+                } else {
+                    theme.border
+                })
             })
             .collect();
 
@@ -4285,8 +4285,7 @@ fn context_menu_item(
     cx: &Context<MainView>,
     on_activate: impl Fn(&mut MainView, &mut Window, &mut Context<MainView>) + 'static,
 ) -> gpui::Stateful<gpui::Div> {
-    let activate: std::rc::Rc<ContextMenuActivate> =
-        std::rc::Rc::new(on_activate);
+    let activate: std::rc::Rc<ContextMenuActivate> = std::rc::Rc::new(on_activate);
     let click_activate = activate.clone();
     div()
         .id(id)
@@ -4305,11 +4304,13 @@ fn context_menu_item(
         .on_click(cx.listener(move |this, _, window, cx| {
             click_activate(this, window, cx);
         }))
-        .on_key_down(cx.listener(move |this, ev: &gpui::KeyDownEvent, window, cx| {
-            if is_activation_key(ev) {
-                activate(this, window, cx);
-            }
-        }))
+        .on_key_down(
+            cx.listener(move |this, ev: &gpui::KeyDownEvent, window, cx| {
+                if is_activation_key(ev) {
+                    activate(this, window, cx);
+                }
+            }),
+        )
         .child(label.into())
 }
 
@@ -4724,10 +4725,7 @@ mod tests {
             "Hashing… · 3s"
         );
         finalizing.post_phase = Some(PostPhase::Extracting);
-        assert_eq!(
-            row_status_text(&finalizing, 0, false, 0, 90),
-            "Extracting…"
-        );
+        assert_eq!(row_status_text(&finalizing, 0, false, 0, 90), "Extracting…");
 
         let mut completed = status_item(DownloadStatus::Completed);
         completed.downloaded_bytes = 1024;
@@ -4899,13 +4897,22 @@ mod tests {
 
     #[test]
     fn hash_state_compares_against_expected_digest() {
-        assert_eq!(decide_hash_state(Some(HASH_A), Some(HASH_A)), HashVerifyState::Verified);
+        assert_eq!(
+            decide_hash_state(Some(HASH_A), Some(HASH_A)),
+            HashVerifyState::Verified
+        );
         assert_eq!(
             decide_hash_state(Some(HASH_A), Some(&HASH_A.to_ascii_uppercase())),
             HashVerifyState::Verified
         );
-        assert_eq!(decide_hash_state(Some(HASH_A), Some(HASH_B)), HashVerifyState::Mismatch);
-        assert_eq!(decide_hash_state(None, Some(HASH_A)), HashVerifyState::Error);
+        assert_eq!(
+            decide_hash_state(Some(HASH_A), Some(HASH_B)),
+            HashVerifyState::Mismatch
+        );
+        assert_eq!(
+            decide_hash_state(None, Some(HASH_A)),
+            HashVerifyState::Error
+        );
         assert_eq!(decide_hash_state(None, None), HashVerifyState::Error);
     }
 
@@ -4931,8 +4938,14 @@ mod tests {
     fn clipboard_hash_from_user_is_used_but_our_own_copy_is_ignored() {
         let text = format!("sha256: {}", HASH_A.to_ascii_uppercase());
         // A digest copied from a download page is the expected value (lower-cased by the extractor).
-        assert_eq!(usable_clipboard_hash(Some(&text), None), Some(HASH_A.to_string()));
-        assert_eq!(usable_clipboard_hash(Some(&text), Some(HASH_B)), Some(HASH_A.to_string()));
+        assert_eq!(
+            usable_clipboard_hash(Some(&text), None),
+            Some(HASH_A.to_string())
+        );
+        assert_eq!(
+            usable_clipboard_hash(Some(&text), Some(HASH_B)),
+            Some(HASH_A.to_string())
+        );
         // The digest we put there via "Copy hash" must not be taken as the next file's expectation.
         assert_eq!(usable_clipboard_hash(Some(HASH_A), Some(HASH_A)), None);
         assert_eq!(usable_clipboard_hash(None, None), None);
@@ -4981,7 +4994,10 @@ mod tests {
         // Tiny positive values would stall downloads: raised to the floor.
         assert_eq!(parse_speed_limit_mb("0.00001"), Ok(MIN_CUSTOM_LIMIT_BPS));
         for bad in ["", "abc", "-1", "-0.5", "NaN", "inf", "1e400", "2000000"] {
-            assert!(parse_speed_limit_mb(bad).is_err(), "{bad:?} must be rejected");
+            assert!(
+                parse_speed_limit_mb(bad).is_err(),
+                "{bad:?} must be rejected"
+            );
         }
     }
 
@@ -5033,16 +5049,52 @@ mod tests {
     fn snapshot_notify_gating_skips_unchanged_and_inactive_frames() {
         let prev = EngineSnapshot::default();
         // Unchanged + inactive: skip. Unchanged + active + no speed change: skip.
-        assert!(!main_snapshot_should_notify(&prev, &prev.clone(), false, false, false));
-        assert!(!main_snapshot_should_notify(&prev, &prev.clone(), false, false, true));
+        assert!(!main_snapshot_should_notify(
+            &prev,
+            &prev.clone(),
+            false,
+            false,
+            false
+        ));
+        assert!(!main_snapshot_should_notify(
+            &prev,
+            &prev.clone(),
+            false,
+            false,
+            true
+        ));
         // Any visible delta or speed change repaints while active.
-        assert!(main_snapshot_should_notify(&prev, &prev.clone(), true, false, true));
+        assert!(main_snapshot_should_notify(
+            &prev,
+            &prev.clone(),
+            true,
+            false,
+            true
+        ));
         let mut progressed = prev.clone();
         progressed.aggregate_progress = Some(0.5);
-        assert!(main_snapshot_should_notify(&prev, &progressed, false, false, true));
-        assert!(!main_snapshot_should_notify(&prev, &progressed, false, false, false));
+        assert!(main_snapshot_should_notify(
+            &prev,
+            &progressed,
+            false,
+            false,
+            true
+        ));
+        assert!(!main_snapshot_should_notify(
+            &prev,
+            &progressed,
+            false,
+            false,
+            false
+        ));
         // Structural changes repaint even while inactive.
-        assert!(main_snapshot_should_notify(&prev, &prev.clone(), false, true, false));
+        assert!(main_snapshot_should_notify(
+            &prev,
+            &prev.clone(),
+            false,
+            true,
+            false
+        ));
     }
 
     #[test]
@@ -5054,14 +5106,25 @@ mod tests {
 
     #[test]
     fn add_each_reports_only_failed_urls() {
-        let urls = vec!["http://a/".to_string(), "http://bad/".to_string(), "http://c/".to_string()];
+        let urls = vec![
+            "http://a/".to_string(),
+            "http://bad/".to_string(),
+            "http://c/".to_string(),
+        ];
         let mut seen = Vec::new();
         let failed = add_each(urls, |u| {
             seen.push(u.to_string());
-            if u.contains("bad") { Err("boom".to_string()) } else { Ok(()) }
+            if u.contains("bad") {
+                Err("boom".to_string())
+            } else {
+                Ok(())
+            }
         });
         assert_eq!(seen.len(), 3, "a failure must not stop later URLs");
-        assert_eq!(failed, vec![("http://bad/".to_string(), "boom".to_string())]);
+        assert_eq!(
+            failed,
+            vec![("http://bad/".to_string(), "boom".to_string())]
+        );
         assert!(add_each(vec!["http://a/".to_string()], |_| Ok(())).is_empty());
     }
 
@@ -5075,7 +5138,10 @@ mod tests {
             parse_internet_shortcut_text("\u{feff}URL= http://example.com/x \n"),
             Some("http://example.com/x".to_string())
         );
-        assert_eq!(parse_internet_shortcut_text("URL=file:///c:/secret\nURL=ftp://h/x"), None);
+        assert_eq!(
+            parse_internet_shortcut_text("URL=file:///c:/secret\nURL=ftp://h/x"),
+            None
+        );
         assert_eq!(parse_internet_shortcut_text("[InternetShortcut]"), None);
     }
 
@@ -5086,8 +5152,15 @@ mod tests {
         fs::create_dir_all(&dir).expect("mkdir");
 
         let small = dir.join("small.url");
-        fs::write(&small, "[InternetShortcut]\nURL=https://example.com/f.iso\n").expect("write");
-        assert_eq!(parse_internet_shortcut(&small), Some("https://example.com/f.iso".to_string()));
+        fs::write(
+            &small,
+            "[InternetShortcut]\nURL=https://example.com/f.iso\n",
+        )
+        .expect("write");
+        assert_eq!(
+            parse_internet_shortcut(&small),
+            Some("https://example.com/f.iso".to_string())
+        );
 
         // URL line only after the cap: must not be read (file would otherwise be slurped whole).
         let big = dir.join("big.url");

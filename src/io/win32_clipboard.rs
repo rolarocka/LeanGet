@@ -99,8 +99,7 @@ fn try_read_text() -> ReadAttempt {
                         if ptr.is_null() {
                             ReadAttempt::Busy
                         } else {
-                            let units =
-                                std::slice::from_raw_parts(ptr.cast::<u16>(), size / 2);
+                            let units = std::slice::from_raw_parts(ptr.cast::<u16>(), size / 2);
                             let text = decode_clipboard_utf16(units);
                             let _ = GlobalUnlock(global);
                             ReadAttempt::Text(text)
@@ -117,7 +116,10 @@ fn try_read_text() -> ReadAttempt {
 /// Decodes NUL-terminated UTF-16 clipboard units; unterminated buffers decode
 /// up to the available length instead of panicking.
 fn decode_clipboard_utf16(units: &[u16]) -> String {
-    let end = units.iter().position(|&unit| unit == 0).unwrap_or(units.len());
+    let end = units
+        .iter()
+        .position(|&unit| unit == 0)
+        .unwrap_or(units.len());
     String::from_utf16_lossy(&units[..end])
 }
 

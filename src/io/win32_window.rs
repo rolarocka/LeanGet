@@ -31,9 +31,9 @@ use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows::Win32::UI::Shell::{
-    ITaskbarList3, QUNS_BUSY, QUNS_NOT_PRESENT, QUNS_PRESENTATION_MODE,
-    QUNS_RUNNING_D3D_FULL_SCREEN, QUERY_USER_NOTIFICATION_STATE, SHQueryUserNotificationState,
-    TBPF_ERROR, TBPF_NOPROGRESS, TBPF_NORMAL, TBPF_PAUSED, TaskbarList,
+    ITaskbarList3, QUERY_USER_NOTIFICATION_STATE, QUNS_BUSY, QUNS_NOT_PRESENT,
+    QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState, TBPF_ERROR,
+    TBPF_NOPROGRESS, TBPF_NORMAL, TBPF_PAUSED, TaskbarList,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     FLASHW_TRAY, FLASHWINFO, FlashWindowEx, GWL_EXSTYLE, GetCursorPos, GetWindowLongW,
@@ -263,9 +263,7 @@ pub fn configure_mini_window(hwnd_raw: isize) -> Result<(), Win32WindowError> {
         }
         let next_style = (ex_style | WS_EX_TOOLWINDOW.0 as i32) & !(WS_EX_APPWINDOW.0 as i32);
         SetLastError(ERROR_SUCCESS);
-        if SetWindowLongW(hwnd, GWL_EXSTYLE, next_style) == 0
-            && GetLastError() != ERROR_SUCCESS
-        {
+        if SetWindowLongW(hwnd, GWL_EXSTYLE, next_style) == 0 && GetLastError() != ERROR_SUCCESS {
             return Err(Win32WindowError::Win32(windows::core::Error::from_win32()));
         }
         // Match Windows 11 rounded corners (`DWMWCP_ROUND`) with MiniView's `.rounded(px(8.0))`.
@@ -411,15 +409,8 @@ fn watch_registry_key(subkey: &'static str, revision: &'static AtomicU64) {
     let wide_subkey = windows::core::HSTRING::from(subkey);
     let mut hkey = Default::default();
     // SAFETY: `wide_subkey` is a NUL-terminated UTF-16 key path and `hkey` is a valid out pointer.
-    let status = unsafe {
-        RegOpenKeyExW(
-            HKEY_CURRENT_USER,
-            &wide_subkey,
-            None,
-            KEY_NOTIFY,
-            &mut hkey,
-        )
-    };
+    let status =
+        unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, &wide_subkey, None, KEY_NOTIFY, &mut hkey) };
     if status != ERROR_SUCCESS {
         return;
     }
@@ -891,7 +882,10 @@ mod tests {
         // LG-024: init failure (e.g. RPC_E_CHANGED_MODE) must surface as Err so callers
         // never proceed to CoCreateInstance on a thread without a COM apartment.
         let guard = ComStaGuard::init();
-        assert!(guard.is_ok(), "STA init on a fresh test thread must succeed");
+        assert!(
+            guard.is_ok(),
+            "STA init on a fresh test thread must succeed"
+        );
     }
 
     #[test]

@@ -321,8 +321,8 @@ fn escape_json_str(input: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use super::ipc_trust::{pipe_image_matches_expected, pipe_server_image_is_leanget};
+    use super::*;
     use std::io::Cursor;
     use std::path::Path;
 
@@ -354,7 +354,10 @@ mod tests {
             validate_pipe_response(&no_newline_at_cap).is_err(),
             "a capped read without its framing newline must be rejected"
         );
-        assert!(validate_pipe_response("\n").is_err(), "empty payload rejected");
+        assert!(
+            validate_pipe_response("\n").is_err(),
+            "empty payload rejected"
+        );
     }
 
     #[test]
@@ -378,19 +381,31 @@ mod tests {
         assert!(!valid_pipe_name(r"\\.\pipe\Evil"));
         assert!(!valid_pipe_name(r"\\.\pipe\LeanGet.IPC."));
         assert!(!valid_pipe_name(r"\\.\pipe\LeanGet.IPC.abc\n"));
-        assert!(pipe_server_image_is_leanget("leanget.exe", Path::new(r"C:\app\leanget.exe")));
-        assert!(!pipe_server_image_is_leanget("evil.exe", Path::new(r"C:\app\leanget.exe")));
+        assert!(pipe_server_image_is_leanget(
+            "leanget.exe",
+            Path::new(r"C:\app\leanget.exe")
+        ));
+        assert!(!pipe_server_image_is_leanget(
+            "evil.exe",
+            Path::new(r"C:\app\leanget.exe")
+        ));
         // LG-010 production path: exact sibling path only.
         assert!(pipe_image_matches_expected(
             r"C:\LeanGet\leanget.exe",
             Path::new(r"c:/leanget/leanget.exe")
         ));
-        assert!(pipe_image_matches_expected(
-            r"\\?\UNC\Server\Share\LeanGet\leanget.exe",
-            Path::new(r"\\Server\Share\LeanGet\leanget.exe")
-        ), "extended-length UNC prefix must normalize to the plain UNC path");
         assert!(
-            !pipe_image_matches_expected(r"C:\Temp\leanget.exe", Path::new(r"C:\LeanGet\leanget.exe")),
+            pipe_image_matches_expected(
+                r"\\?\UNC\Server\Share\LeanGet\leanget.exe",
+                Path::new(r"\\Server\Share\LeanGet\leanget.exe")
+            ),
+            "extended-length UNC prefix must normalize to the plain UNC path"
+        );
+        assert!(
+            !pipe_image_matches_expected(
+                r"C:\Temp\leanget.exe",
+                Path::new(r"C:\LeanGet\leanget.exe")
+            ),
             "same basename in another directory must not pass"
         );
         assert!(
@@ -460,7 +475,10 @@ mod tests {
         let not_running = classify_probe(Err(ForwardError::NotRunning(
             "pipe not published".to_string(),
         )));
-        assert!(matches!(not_running, ProbeOutcome::Retry), "{not_running:?}");
+        assert!(
+            matches!(not_running, ProbeOutcome::Retry),
+            "{not_running:?}"
+        );
         // A normal response ends the discovery loop.
         let done = classify_probe(Ok("{\"ok\":true}".to_string()));
         assert!(

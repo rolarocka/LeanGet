@@ -89,7 +89,10 @@ mod tests {
     fn hook_keeps_a_valid_configured_id_and_falls_back_otherwise() {
         let custom = "abcdefghijklmnopabcdefghijklmnop".to_string();
         assert_eq!(configured_extension_id(Some(custom.clone())), custom);
-        assert_eq!(configured_extension_id(Some("bogus".into())), DEFAULT_EXTENSION_ID);
+        assert_eq!(
+            configured_extension_id(Some("bogus".into())),
+            DEFAULT_EXTENSION_ID
+        );
         assert_eq!(configured_extension_id(None), DEFAULT_EXTENSION_ID);
     }
 

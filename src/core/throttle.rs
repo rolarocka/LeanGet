@@ -43,7 +43,9 @@ impl GlobalThrottle {
             if bytes_per_sec == 0 {
                 guard.tokens = 0.0;
             } else {
-                guard.tokens = guard.tokens.min((bytes_per_sec as f64 * 0.25).max(16_384.0));
+                guard.tokens = guard
+                    .tokens
+                    .min((bytes_per_sec as f64 * 0.25).max(16_384.0));
             }
         }
         self.notify.notify_waiters();
@@ -90,7 +92,9 @@ impl GlobalThrottle {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 let now = Instant::now();
-                let elapsed = now.saturating_duration_since(state.last_refill).as_secs_f64();
+                let elapsed = now
+                    .saturating_duration_since(state.last_refill)
+                    .as_secs_f64();
                 state.last_refill = now;
 
                 // WHY: Cap burst capacity to 250ms (min 16 KiB) so rate changes feel instant

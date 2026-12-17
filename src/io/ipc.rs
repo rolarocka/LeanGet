@@ -29,16 +29,16 @@ use windows::Win32::Foundation::{
     CloseHandle, ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_NO_DATA, ERROR_PIPE_CONNECTED,
     ERROR_SUCCESS, FALSE, GENERIC_WRITE, HANDLE, HLOCAL, INVALID_HANDLE_VALUE, LocalFree,
 };
-use windows::Win32::Security::{
-    OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY,
-};
 use windows::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
     GetNamedSecurityInfoW, SDDL_REVISION_1, SE_FILE_OBJECT,
 };
+use windows::Win32::Security::{
+    OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY,
+};
 use windows::Win32::Storage::FileSystem::{
-    CREATE_NEW, CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_FIRST_PIPE_INSTANCE,
-    FILE_SHARE_READ, PIPE_ACCESS_DUPLEX, ReadFile, WriteFile,
+    CREATE_NEW, CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_SHARE_READ,
+    PIPE_ACCESS_DUPLEX, ReadFile, WriteFile,
 };
 use windows::Win32::System::Com::CoCreateGuid;
 use windows::Win32::System::Pipes::{
@@ -155,7 +155,10 @@ impl IpcResponse {
 pub fn decode_request(line: &str) -> Result<IpcCommand, IpcResponse> {
     let value: serde_json::Value = serde_json::from_str(line.trim())
         .map_err(|e| IpcResponse::err(format!("invalid command JSON: {e}")))?;
-    let requested = value.get("v").and_then(serde_json::Value::as_u64).unwrap_or(1);
+    let requested = value
+        .get("v")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(1);
     if requested > u64::from(IPC_PROTOCOL_VERSION) {
         return Err(IpcResponse::err(format!(
             "The browser extension needs a newer LeanGet (protocol {requested}, this LeanGet {} speaks {IPC_PROTOCOL_VERSION}). Update LeanGet.",
@@ -428,9 +431,7 @@ pub fn discard_stale_discovery_file() -> bool {
 /// that is still starting; unpublishing it would let a second primary in (LG-001).
 pub fn valid_claim_is_stale(pipe_name: &str) -> bool {
     match pipe_name_file() {
-        Some(path) => {
-            valid_claim_is_stale_at(&path, pipe_name, std::time::SystemTime::now())
-        }
+        Some(path) => valid_claim_is_stale_at(&path, pipe_name, std::time::SystemTime::now()),
         None => false,
     }
 }
@@ -712,16 +713,14 @@ impl IpcServer {
 
     /// Binds the pipe immediately (single-instance gate) but installs the handler later via the
     /// returned [`HandlerSlot`], so the claim can happen before heavy application init.
-    pub fn start_early(
-        pipe_name: impl Into<String>,
-    ) -> Result<(Self, HandlerSlot), IpcError> {
+    pub fn start_early(pipe_name: impl Into<String>) -> Result<(Self, HandlerSlot), IpcError> {
         let slot = HandlerSlot::new();
         let waiting = slot.clone();
-        let dispatch: Arc<IpcDispatch> = Arc::new(move |cmd| match waiting.wait(HANDLER_READY_TIMEOUT)
-        {
-            Some(handler) => handler(cmd),
-            None => IpcResponse::err("LeanGet is still starting; try again"),
-        });
+        let dispatch: Arc<IpcDispatch> =
+            Arc::new(move |cmd| match waiting.wait(HANDLER_READY_TIMEOUT) {
+                Some(handler) => handler(cmd),
+                None => IpcResponse::err("LeanGet is still starting; try again"),
+            });
         let server = Self::start_dispatch(pipe_name.into(), dispatch)?;
         Ok((server, slot))
     }
@@ -865,7 +864,9 @@ fn accept_loop(
                 continue;
             }
             Err(code) => {
-                log_ipc(&format!("ConnectNamedPipe failed ({code:?}); recreating instance"));
+                log_ipc(&format!(
+                    "ConnectNamedPipe failed ({code:?}); recreating instance"
+                ));
                 drop(pipe);
                 sleep_unless_shutdown(backoff, &shutdown);
                 backoff = (backoff * 2).min(ACCEPT_BACKOFF_MAX);
@@ -1251,8 +1252,7 @@ pub fn send_ipc_command(pipe_name: &str, cmd: &IpcCommand) -> Result<IpcResponse
                 // Cap the response (and the internal buffer) so a compromised/hostile server
                 // cannot make the client read an unbounded line. Read one extra byte to detect
                 // an over-long response instead of accepting a truncated one.
-                let mut reader =
-                    BufReader::new(pipe).take(MAX_PIPE_REQUEST_BYTES as u64 + 1);
+                let mut reader = BufReader::new(pipe).take(MAX_PIPE_REQUEST_BYTES as u64 + 1);
                 let mut line = String::new();
                 reader.read_line(&mut line)?;
                 let trimmed = validate_response_line(&line)?;
@@ -1282,8 +1282,9 @@ mod tests {
         SE_KERNEL_OBJECT,
     };
     use windows::Win32::Security::{
-        ACCESS_ALLOWED_ACE, ACL, ACL_SIZE_INFORMATION, AclSizeInformation, DACL_SECURITY_INFORMATION,
-        EqualSid, GetAclInformation, GetAce, OWNER_SECURITY_INFORMATION, PSID,
+        ACCESS_ALLOWED_ACE, ACL, ACL_SIZE_INFORMATION, AclSizeInformation,
+        DACL_SECURITY_INFORMATION, EqualSid, GetAce, GetAclInformation, OWNER_SECURITY_INFORMATION,
+        PSID,
     };
     use windows::Win32::Storage::FileSystem::{
         CreateFileW, FILE_ALL_ACCESS, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE,
@@ -1327,10 +1328,8 @@ mod tests {
 
     #[test]
     fn valid_claim_is_stale_only_when_old_and_unchanged() {
-        let path = std::env::temp_dir().join(format!(
-            "leanget-ipc-valid-claim-{}",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("leanget-ipc-valid-claim-{}", std::process::id()));
         let name = format!("{PIPE_NAME_PREFIX}0123abcd");
         fs::write(&path, &name).expect("write claim");
         let modified = fs::metadata(&path)
@@ -1426,8 +1425,8 @@ mod tests {
         let current = current_user_sid_string().expect("current SID");
         let expected = [
             sid_from_string(&current),
-            sid_from_string("S-1-5-18"),       // NT AUTHORITY\SYSTEM
-            sid_from_string("S-1-5-32-544"),   // BUILTIN\Administrators
+            sid_from_string("S-1-5-18"),     // NT AUTHORITY\SYSTEM
+            sid_from_string("S-1-5-32-544"), // BUILTIN\Administrators
         ];
         let everyone = sid_from_string("S-1-1-0");
         let mut seen = [false; 3];
@@ -1526,7 +1525,10 @@ mod tests {
         assert_ne!(first, second);
         assert!(valid_pipe_name(&first), "{first}");
         assert!(valid_pipe_name(&second), "{second}");
-        assert!(!valid_pipe_name(r"\\.\pipe\evil"), "foreign namespace rejected");
+        assert!(
+            !valid_pipe_name(r"\\.\pipe\evil"),
+            "foreign namespace rejected"
+        );
         assert!(
             !valid_pipe_name(&format!("{PIPE_NAME_PREFIX}abc\n")),
             "control characters rejected"
@@ -1535,8 +1537,14 @@ mod tests {
             !valid_pipe_name(&format!("{PIPE_NAME_PREFIX}abc123")),
             "short (non-GUID) suffixes are not published names (LG-021)"
         );
-        assert!(pipe_server_image_is_leanget("leanget.exe", Path::new(r"C:\app\leanget.exe")));
-        assert!(pipe_server_image_is_leanget("LEANGET.EXE", Path::new(r"C:\app\leanget.exe")));
+        assert!(pipe_server_image_is_leanget(
+            "leanget.exe",
+            Path::new(r"C:\app\leanget.exe")
+        ));
+        assert!(pipe_server_image_is_leanget(
+            "LEANGET.EXE",
+            Path::new(r"C:\app\leanget.exe")
+        ));
         assert!(
             pipe_server_image_is_leanget(
                 "leanget-632d0eb5927754bc.exe",
@@ -1544,9 +1552,18 @@ mod tests {
             ),
             "cargo test harness binary"
         );
-        assert!(!pipe_server_image_is_leanget("evil.exe", Path::new(r"C:\app\leanget.exe")));
-        assert!(!pipe_server_image_is_leanget("notleanget.exe", Path::new(r"C:\app\leanget.exe")));
-        assert!(!pipe_server_image_is_leanget("leanget.exe.mui", Path::new(r"C:\app\leanget.exe")));
+        assert!(!pipe_server_image_is_leanget(
+            "evil.exe",
+            Path::new(r"C:\app\leanget.exe")
+        ));
+        assert!(!pipe_server_image_is_leanget(
+            "notleanget.exe",
+            Path::new(r"C:\app\leanget.exe")
+        ));
+        assert!(!pipe_server_image_is_leanget(
+            "leanget.exe.mui",
+            Path::new(r"C:\app\leanget.exe")
+        ));
         // LG-010 production path: exact expected path only (case/slashes normalized).
         assert!(pipe_image_matches_expected(
             r"C:\LeanGet\leanget.exe",
@@ -1557,7 +1574,10 @@ mod tests {
             Path::new(r"C:\LeanGet\leanget.exe")
         ));
         assert!(
-            !pipe_image_matches_expected(r"C:\Temp\leanget.exe", Path::new(r"C:\LeanGet\leanget.exe")),
+            !pipe_image_matches_expected(
+                r"C:\Temp\leanget.exe",
+                Path::new(r"C:\LeanGet\leanget.exe")
+            ),
             "same basename in another directory must not pass"
         );
         assert!(
@@ -1576,46 +1596,58 @@ mod tests {
             r"C:\Apps\LeanGet\leanget-host.exe",
             expected
         ));
-        assert!(pipe_client_is_sibling_host(
-            r"c:\apps\leanget\LEANGET-HOST.EXE",
-            expected
-        ), "mixed ASCII case must match");
-        assert!(pipe_client_is_sibling_host(
-            "C:/Apps/LeanGet/leanget-host.exe",
-            expected
-        ), "forward slashes must match");
-        assert!(pipe_client_is_sibling_host(
-            r"\\?\C:\Apps\LeanGet\leanget-host.exe",
-            expected
-        ), "extended-length prefix on the image must match");
-        assert!(pipe_client_is_sibling_host(
-            r"C:\Apps\LeanGet\leanget-host.exe",
-            Path::new(r"\\?\C:\Apps\LeanGet\leanget.exe")
-        ), "extended-length prefix on the expected path must match");
-        assert!(!pipe_client_is_sibling_host(
-            r"C:\Other\leanget-host.exe",
-            expected
-        ), "host in a different directory must not pass");
-        assert!(!pipe_client_is_sibling_host(
-            r"C:\Apps\LeanGet\leanget.exe",
-            expected
-        ), "the app exe itself is not the sibling host");
-        assert!(!pipe_client_is_sibling_host(
-            r"C:\Apps\LeanGet\evil.exe",
-            expected
-        ), "a foreign exe in the same directory must not pass");
-        assert!(!pipe_client_is_sibling_host(
-            r"C:\Apps\LeanGet\leanget-host.exe",
-            Path::new("leanget.exe")
-        ), "a bare expected name has no parent directory");
-        assert!(pipe_client_is_sibling_host(
-            r"\\?\UNC\Server\Share\LeanGet\leanget-host.exe",
-            Path::new(r"\\Server\Share\LeanGet\leanget.exe")
-        ), "extended-length UNC prefix must normalize to the plain UNC path");
-        assert!(pipe_client_is_sibling_host(
-            r"\\Server\Share\LeanGet\leanget-host.exe",
-            Path::new(r"\\?\UNC\Server\Share\LeanGet\leanget.exe")
-        ), "plain UNC image must match an extended-length UNC expected path");
+        assert!(
+            pipe_client_is_sibling_host(r"c:\apps\leanget\LEANGET-HOST.EXE", expected),
+            "mixed ASCII case must match"
+        );
+        assert!(
+            pipe_client_is_sibling_host("C:/Apps/LeanGet/leanget-host.exe", expected),
+            "forward slashes must match"
+        );
+        assert!(
+            pipe_client_is_sibling_host(r"\\?\C:\Apps\LeanGet\leanget-host.exe", expected),
+            "extended-length prefix on the image must match"
+        );
+        assert!(
+            pipe_client_is_sibling_host(
+                r"C:\Apps\LeanGet\leanget-host.exe",
+                Path::new(r"\\?\C:\Apps\LeanGet\leanget.exe")
+            ),
+            "extended-length prefix on the expected path must match"
+        );
+        assert!(
+            !pipe_client_is_sibling_host(r"C:\Other\leanget-host.exe", expected),
+            "host in a different directory must not pass"
+        );
+        assert!(
+            !pipe_client_is_sibling_host(r"C:\Apps\LeanGet\leanget.exe", expected),
+            "the app exe itself is not the sibling host"
+        );
+        assert!(
+            !pipe_client_is_sibling_host(r"C:\Apps\LeanGet\evil.exe", expected),
+            "a foreign exe in the same directory must not pass"
+        );
+        assert!(
+            !pipe_client_is_sibling_host(
+                r"C:\Apps\LeanGet\leanget-host.exe",
+                Path::new("leanget.exe")
+            ),
+            "a bare expected name has no parent directory"
+        );
+        assert!(
+            pipe_client_is_sibling_host(
+                r"\\?\UNC\Server\Share\LeanGet\leanget-host.exe",
+                Path::new(r"\\Server\Share\LeanGet\leanget.exe")
+            ),
+            "extended-length UNC prefix must normalize to the plain UNC path"
+        );
+        assert!(
+            pipe_client_is_sibling_host(
+                r"\\Server\Share\LeanGet\leanget-host.exe",
+                Path::new(r"\\?\UNC\Server\Share\LeanGet\leanget.exe")
+            ),
+            "plain UNC image must match an extended-length UNC expected path"
+        );
     }
 
     #[test]
@@ -1624,7 +1656,11 @@ mod tests {
         let admins = "S-1-5-32-544";
         assert!(owner_matches_current_token(user, Some(user), Some(admins)));
         // Elevated admin token: Windows stamps the Administrators group as file owner.
-        assert!(owner_matches_current_token(admins, Some(user), Some(admins)));
+        assert!(owner_matches_current_token(
+            admins,
+            Some(user),
+            Some(admins)
+        ));
         assert!(owner_matches_current_token(
             "s-1-5-32-544",
             Some(user),
@@ -1668,10 +1704,8 @@ mod tests {
     // inheriting the parent directory's ACL.
     #[test]
     fn discovery_claim_file_is_owned_by_current_user_with_a_private_dacl() {
-        let dir = std::env::temp_dir().join(format!(
-            "leanget_ipc_claim_acl_{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("leanget_ipc_claim_acl_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let path = dir.join("LeanGet").join("ipc-pipe");
         let name = r"\\.\pipe\LeanGet.IPC.0123456789abcdef0123456789abcdef";
@@ -1723,10 +1757,8 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         let path = dir.join("LeanGet").join("ipc-pipe");
 
-        let err = claim_pipe_name_with(&path, |_file| {
-            Err(std::io::Error::other("disk full"))
-        })
-        .expect_err("the failing writer must surface an error");
+        let err = claim_pipe_name_with(&path, |_file| Err(std::io::Error::other("disk full")))
+            .expect_err("the failing writer must surface an error");
         assert_eq!(err.kind(), std::io::ErrorKind::Other);
         assert!(
             !path.exists(),
@@ -1734,17 +1766,14 @@ mod tests {
         );
 
         // The next startup can claim the same path instead of seeing a stale `AlreadyExists`.
-        assert!(
-            claim_pipe_name_at(&path, r"\\.\pipe\LeanGet.IPC.cccc").expect("retry claim")
-        );
+        assert!(claim_pipe_name_at(&path, r"\\.\pipe\LeanGet.IPC.cccc").expect("retry claim"));
 
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn stale_invalid_discovery_file_is_discarded_but_valid_claims_survive() {
-        let dir =
-            std::env::temp_dir().join(format!("leanget_ipc_stale_{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("leanget_ipc_stale_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let path = dir.join("LeanGet").join("ipc-pipe");
         fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
@@ -1757,18 +1786,31 @@ mod tests {
         // A crash artifact: empty and old -> removed so the next start can claim.
         fs::write(&path, b"").expect("write empty");
         age(&path, 30);
-        assert!(discard_stale_discovery_file_at(&path, Duration::from_secs(2)));
+        assert!(discard_stale_discovery_file_at(
+            &path,
+            Duration::from_secs(2)
+        ));
         assert!(!path.exists());
 
         // A valid claim is never removed, no matter how old.
-        fs::write(&path, r"\\.\pipe\LeanGet.IPC.0123456789abcdef0123456789abcdef").expect("write valid");
+        fs::write(
+            &path,
+            r"\\.\pipe\LeanGet.IPC.0123456789abcdef0123456789abcdef",
+        )
+        .expect("write valid");
         age(&path, 3600);
-        assert!(!discard_stale_discovery_file_at(&path, Duration::from_secs(2)));
+        assert!(!discard_stale_discovery_file_at(
+            &path,
+            Duration::from_secs(2)
+        ));
         assert!(path.exists());
 
         // A fresh invalid file may still be a claim being written right now; keep it.
         fs::write(&path, b"").expect("write fresh empty");
-        assert!(!discard_stale_discovery_file_at(&path, Duration::from_secs(2)));
+        assert!(!discard_stale_discovery_file_at(
+            &path,
+            Duration::from_secs(2)
+        ));
         assert!(path.exists());
 
         let _ = fs::remove_dir_all(&dir);
@@ -1851,7 +1893,10 @@ mod tests {
         match &log[0] {
             IpcCommand::AddDownload(req) => {
                 assert_eq!(req.url, "https://example.com/a.bin");
-                assert!(req.target_dir.is_none(), "target_dir from the pipe must be dropped");
+                assert!(
+                    req.target_dir.is_none(),
+                    "target_dir from the pipe must be dropped"
+                );
                 assert!(
                     req.expected_sha256.is_none(),
                     "expected_sha256 from the pipe must be dropped"
@@ -1943,8 +1988,14 @@ mod tests {
 
     #[test]
     fn requests_accept_the_version_field_and_refuse_a_newer_protocol() {
-        assert!(matches!(decode_request(r#"{"cmd":"ping"}"#), Ok(IpcCommand::Ping)));
-        assert!(matches!(decode_request(r#"{"cmd":"ping","v":1}"#), Ok(IpcCommand::Ping)));
+        assert!(matches!(
+            decode_request(r#"{"cmd":"ping"}"#),
+            Ok(IpcCommand::Ping)
+        ));
+        assert!(matches!(
+            decode_request(r#"{"cmd":"ping","v":1}"#),
+            Ok(IpcCommand::Ping)
+        ));
         match decode_request(r#"{"cmd":"add_download","v":1,"url":"https://example.com/a.zip"}"#) {
             Ok(IpcCommand::AddDownload(req)) => assert_eq!(req.url, "https://example.com/a.zip"),
             other => panic!("unexpected {other:?}"),
@@ -1952,7 +2003,13 @@ mod tests {
 
         let refused = decode_request(r#"{"cmd":"ping","v":99}"#).expect_err("newer protocol");
         assert!(!refused.ok);
-        assert!(refused.error.as_deref().unwrap_or_default().contains("Update LeanGet"));
+        assert!(
+            refused
+                .error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("Update LeanGet")
+        );
         assert!(decode_request("not json").is_err());
     }
 
@@ -1963,7 +2020,8 @@ mod tests {
         assert_eq!(json["app_version"], env!("CARGO_PKG_VERSION"));
         assert_eq!(IpcResponse::err("x").protocol, Some(IPC_PROTOCOL_VERSION));
 
-        let old: IpcResponse = serde_json::from_str(r#"{"ok":true,"error":null}"#).expect("old reply");
+        let old: IpcResponse =
+            serde_json::from_str(r#"{"ok":true,"error":null}"#).expect("old reply");
         assert!(old.ok);
         assert_eq!(old.protocol, None);
     }
@@ -1971,8 +2029,10 @@ mod tests {
     #[test]
     fn request_lines_accept_max_plus_newline_and_reject_one_byte_more() {
         let mut exact = Vec::new();
-        assert!(!append_request_chunk(&mut exact, &vec![b'a'; MAX_PIPE_REQUEST_BYTES])
-            .expect("exactly at the cap is allowed"));
+        assert!(
+            !append_request_chunk(&mut exact, &vec![b'a'; MAX_PIPE_REQUEST_BYTES])
+                .expect("exactly at the cap is allowed")
+        );
         assert!(append_request_chunk(&mut exact, b"\n").expect("newline completes it"));
         assert_eq!(exact.len(), MAX_PIPE_REQUEST_BYTES);
 
@@ -1986,7 +2046,11 @@ mod tests {
         let mut acc = vec![b'x'; MAX_PIPE_REQUEST_BYTES];
         let err = append_request_chunk(&mut acc, b"y\n").expect_err("one payload byte over");
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
-        assert_eq!(acc.len(), MAX_PIPE_REQUEST_BYTES, "the oversized byte is not stored");
+        assert_eq!(
+            acc.len(),
+            MAX_PIPE_REQUEST_BYTES,
+            "the oversized byte is not stored"
+        );
     }
 
     #[test]
@@ -1994,7 +2058,9 @@ mod tests {
         // Exactly at the payload cap plus the framing newline is a valid response.
         let at_cap = format!("{}\n", "x".repeat(MAX_PIPE_REQUEST_BYTES));
         assert_eq!(
-            validate_response_line(&at_cap).expect("exactly at the cap").len(),
+            validate_response_line(&at_cap)
+                .expect("exactly at the cap")
+                .len(),
             MAX_PIPE_REQUEST_BYTES
         );
 

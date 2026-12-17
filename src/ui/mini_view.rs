@@ -3,8 +3,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    App, Context, CursorStyle, ExternalPaths, FocusHandle, KeyBinding, MouseButton, Pixels,
-    Point, ScrollDelta, SharedString, Window, canvas, div, prelude::*, px, size,
+    App, Context, CursorStyle, ExternalPaths, FocusHandle, KeyBinding, MouseButton, Pixels, Point,
+    ScrollDelta, SharedString, Window, canvas, div, prelude::*, px, size,
 };
 
 use crate::ui::main_view::{FocusNext, FocusPrev};
@@ -19,8 +19,8 @@ use crate::io::win32_window::{
     release_capture, set_capture, set_window_bounds, set_window_position,
     snap_to_nearest_monitor_edges,
 };
-use crate::ui::theme::{ThemeCache, ThemeTokens, metrics};
 use crate::ui::icon;
+use crate::ui::theme::{ThemeCache, ThemeTokens, metrics};
 use crate::ui::{
     AppMode, SharedAppContext, SpeedDisplay, extract_urls_from_external_paths, finalizing_label,
     format_eta, format_speed, hwnd_from_window, is_activation_key, push_format_bytes,
@@ -73,7 +73,9 @@ fn compute_resized_dimensions(
         start_w
     };
     let new_h = if edges.bottom {
-        (start_h + dy).clamp(MINI_MIN_HEIGHT, MINI_MAX_HEIGHT).round()
+        (start_h + dy)
+            .clamp(MINI_MIN_HEIGHT, MINI_MAX_HEIGHT)
+            .round()
     } else {
         start_h
     };
@@ -118,11 +120,7 @@ pub fn bind_mini_keys(cx: &mut App) {
 }
 
 impl MiniView {
-    pub fn new(
-        shared: Arc<SharedAppContext>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
+    pub fn new(shared: Arc<SharedAppContext>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let snapshot = shared.engine.snapshot();
         let mut speed_display = SpeedDisplay::default();
         speed_display.ingest(Instant::now(), &snapshot);
@@ -155,7 +153,8 @@ impl MiniView {
                     let speed_changed = this.speed_display.ingest(now, &next_snap);
                     let visible_changed = speed_changed
                         || mini_visible_changed(&this.snapshot, &next_snap)
-                        || (now.duration_since(this.last_detail_notify) >= DETAIL_NOTIFY_MIN_INTERVAL
+                        || (now.duration_since(this.last_detail_notify)
+                            >= DETAIL_NOTIFY_MIN_INTERVAL
                             && this.snapshot.active_count > 0);
                     this.snapshot = next_snap;
                     if this.snapshot.ids_revision != this.pruned_ids_revision {
@@ -230,12 +229,7 @@ impl MiniView {
         let mini_row_caches: HashMap<DownloadId, MiniRowCache> = snapshot
             .items
             .iter()
-            .map(|item| {
-                (
-                    item.id,
-                    MiniRowCache::new(item, speed_display.row(item.id)),
-                )
-            })
+            .map(|item| (item.id, MiniRowCache::new(item, speed_display.row(item.id))))
             .collect();
         let pruned_ids_revision = snapshot.ids_revision;
         Self {
@@ -503,9 +497,10 @@ impl Render for MiniView {
         // although its element is no longer rendered. Re-seed the visible shape's tab stop
         // explicitly so Tab/Escape/Enter work without a mouse click after every collapse.
         let pill_focused = self.mini_handle("mini-pill", cx).is_focused(window);
-        let bar_focused = self.focus_handles.iter().any(|(key, handle)| {
-            key.as_str() != "mini-pill" && handle.is_focused(window)
-        });
+        let bar_focused = self
+            .focus_handles
+            .iter()
+            .any(|(key, handle)| key.as_str() != "mini-pill" && handle.is_focused(window));
         if let Some(target) = focus_target_for_mode(self.pill_collapsed, pill_focused, bar_focused)
         {
             window.focus(&self.mini_handle(target, cx));
@@ -588,7 +583,11 @@ impl Render for MiniView {
 
         let subtitle = compact_subtitle(&self.snapshot, self.speed_display.total());
 
-        let progress = self.snapshot.aggregate_progress.unwrap_or(0.0).clamp(0.0, 1.0);
+        let progress = self
+            .snapshot
+            .aggregate_progress
+            .unwrap_or(0.0)
+            .clamp(0.0, 1.0);
         let opacity_handle = self.mini_handle("mini-opacity", cx);
         let opacity_focused = opacity_handle.is_focused(window);
         let pause_handle = self.mini_handle("mini-pause", cx);
@@ -605,8 +604,20 @@ impl Render for MiniView {
                 .flex()
                 .items_center()
                 .gap(px(2.5))
-                .child(div().w(px(2.0)).h(px(10.0)).rounded_sm().bg(theme.text_primary))
-                .child(div().w(px(2.0)).h(px(10.0)).rounded_sm().bg(theme.text_primary))
+                .child(
+                    div()
+                        .w(px(2.0))
+                        .h(px(10.0))
+                        .rounded_sm()
+                        .bg(theme.text_primary),
+                )
+                .child(
+                    div()
+                        .w(px(2.0))
+                        .h(px(10.0))
+                        .rounded_sm()
+                        .bg(theme.text_primary),
+                )
                 .into_any_element()
         };
 
@@ -646,8 +657,12 @@ impl Render for MiniView {
             .rounded(px(8.0))
             .overflow_hidden()
             .bg(theme.bg.opacity(bg_alpha))
-            .when(has_intake_pulse, |el| el.border_2().border_color(theme.accent))
-            .when(!has_intake_pulse, |el| el.border_1().border_color(theme.hairline))
+            .when(has_intake_pulse, |el| {
+                el.border_2().border_color(theme.accent)
+            })
+            .when(!has_intake_pulse, |el| {
+                el.border_1().border_color(theme.hairline)
+            })
             .when(root_focused && !has_intake_pulse, |el| {
                 el.border_color(theme.accent)
             })
@@ -724,8 +739,7 @@ impl Render for MiniView {
                                         // onto another monitor still takes the window with it.
                                         let desired =
                                             dragged_rect(start_cursor, start_win, cur, current);
-                                        let clamped =
-                                            clamp_rect_to_monitor_at_point(desired, cur);
+                                        let clamped = clamp_rect_to_monitor_at_point(desired, cur);
                                         set_window_position(
                                             hwnd,
                                             PhysicalPoint {
@@ -754,8 +768,10 @@ impl Render for MiniView {
                                         && let Some(hwnd) = hwnd_from_window(window)
                                         && let Some(rect) = get_window_rect(hwnd)
                                     {
-                                        let snapped =
-                                            snap_to_nearest_monitor_edges(rect, SNAP_EDGE_THRESHOLD_PX);
+                                        let snapped = snap_to_nearest_monitor_edges(
+                                            rect,
+                                            SNAP_EDGE_THRESHOLD_PX,
+                                        );
                                         if snapped != rect {
                                             set_window_position(
                                                 hwnd,
@@ -799,7 +815,8 @@ impl Render for MiniView {
                         return;
                     }
                     if let Some(hwnd) = hwnd_from_window(window)
-                        && let (Some(cursor), Some(rect)) = (get_cursor_pos(), get_window_rect(hwnd))
+                        && let (Some(cursor), Some(rect)) =
+                            (get_cursor_pos(), get_window_rect(hwnd))
                     {
                         set_capture(hwnd);
                         this.drag_origin = Some((
@@ -829,18 +846,22 @@ impl Render for MiniView {
                                     .text_size(px(13.0))
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(theme.text_primary)
-                                    .line_clamp(1).text_ellipsis()
-                                    .id("mini-pill-title").tooltip(text_tooltip(theme, title.clone()))
+                                    .line_clamp(1)
+                                    .text_ellipsis()
+                                    .id("mini-pill-title")
+                                    .tooltip(text_tooltip(theme, title.clone()))
                                     .child(title),
                             )
-                            .child(
-                                tnum(div()
+                            .child(tnum(
+                                div()
                                     .text_size(px(13.0))
                                     .text_color(theme.text_muted)
-                                    .line_clamp(1).text_ellipsis()
-                                    .id("mini-pill-subtitle").tooltip(text_tooltip(theme, subtitle.clone()))
-                                    .child(subtitle)),
-                            ),
+                                    .line_clamp(1)
+                                    .text_ellipsis()
+                                    .id("mini-pill-subtitle")
+                                    .tooltip(text_tooltip(theme, subtitle.clone()))
+                                    .child(subtitle),
+                            )),
                     )
                     .child(
                         div()
@@ -858,23 +879,24 @@ impl Render for MiniView {
                                         icon("icons/opacity.svg", theme.text_primary),
                                     )
                                 })
-                                    .when(cfg.mini_opacity_enabled, |el| {
-                                        el.border_color(theme.accent).text_color(theme.accent_text)
-                                    })
-                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                        cx.stop_propagation();
-                                    })
-                                    .tooltip(text_tooltip(
-                                        theme,
-                                        "Transparency on/off. Scroll over it to adjust",
-                                    ))
-                                    .track_focus(&opacity_handle)
-                                    .tab_stop(true)
-                                    .when(opacity_focused, |el| el.border_color(theme.accent))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.mini_toggle_opacity(cx);
-                                    }))
-                                    .on_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, window, cx| {
+                                .when(cfg.mini_opacity_enabled, |el| {
+                                    el.border_color(theme.accent).text_color(theme.accent_text)
+                                })
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation();
+                                })
+                                .tooltip(text_tooltip(
+                                    theme,
+                                    "Transparency on/off. Scroll over it to adjust",
+                                ))
+                                .track_focus(&opacity_handle)
+                                .tab_stop(true)
+                                .when(opacity_focused, |el| el.border_color(theme.accent))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.mini_toggle_opacity(cx);
+                                }))
+                                .on_key_down(cx.listener(
+                                    |this, ev: &gpui::KeyDownEvent, window, cx| {
                                         match ev.keystroke.key.as_str() {
                                             "escape" => this.mini_hide_to_tray(window),
                                             "up" | "+" => this.mini_adjust_opacity(5, cx),
@@ -884,26 +906,31 @@ impl Render for MiniView {
                                             }
                                             _ => {}
                                         }
-                                    }))
-                                    .on_scroll_wheel(cx.listener(
-                                        |this, ev: &gpui::ScrollWheelEvent, _, cx| {
-                                            let dy = match ev.delta {
-                                                ScrollDelta::Lines(pt) => pt.y,
-                                                ScrollDelta::Pixels(pt) => f32::from(pt.y) / 20.0,
-                                            };
-                                            if dy.abs() < 0.01 {
-                                                return;
-                                            }
-                                            let step: i32 = if dy > 0.0 { 5 } else { -5 };
-                                            this.mini_adjust_opacity(step, cx);
-                                        },
-                                    )),
+                                    },
+                                ))
+                                .on_scroll_wheel(cx.listener(
+                                    |this, ev: &gpui::ScrollWheelEvent, _, cx| {
+                                        let dy = match ev.delta {
+                                            ScrollDelta::Lines(pt) => pt.y,
+                                            ScrollDelta::Pixels(pt) => f32::from(pt.y) / 20.0,
+                                        };
+                                        if dy.abs() < 0.01 {
+                                            return;
+                                        }
+                                        let step: i32 = if dy > 0.0 { 5 } else { -5 };
+                                        this.mini_adjust_opacity(step, cx);
+                                    },
+                                )),
                             )
                             .child(
                                 mini_btn_el(theme, surface_alpha, "mini-pause", pause_icon)
                                     .tooltip(text_tooltip(
                                         theme,
-                                        if self.snapshot.all_paused { "Resume all" } else { "Pause all" },
+                                        if self.snapshot.all_paused {
+                                            "Resume all"
+                                        } else {
+                                            "Pause all"
+                                        },
                                     ))
                                     .track_focus(&pause_handle)
                                     .tab_stop(true)
@@ -914,13 +941,15 @@ impl Render for MiniView {
                                     .on_click(cx.listener(|this, _, _, _| {
                                         this.mini_toggle_pause_all();
                                     }))
-                                    .on_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, window, _cx| {
-                                        if ev.keystroke.key.as_str() == "escape" {
-                                            this.mini_hide_to_tray(window);
-                                        } else if is_activation_key(ev) {
-                                            this.mini_toggle_pause_all();
-                                        }
-                                    })),
+                                    .on_key_down(cx.listener(
+                                        |this, ev: &gpui::KeyDownEvent, window, _cx| {
+                                            if ev.keystroke.key.as_str() == "escape" {
+                                                this.mini_hide_to_tray(window);
+                                            } else if is_activation_key(ev) {
+                                                this.mini_toggle_pause_all();
+                                            }
+                                        },
+                                    )),
                             )
                             .child(
                                 mini_btn_el(
@@ -929,24 +958,26 @@ impl Render for MiniView {
                                     "mini-expand",
                                     icon("icons/expand.svg", theme.text_primary),
                                 )
-                                    .tooltip(text_tooltip(theme, "Open the full window"))
-                                    .track_focus(&expand_handle)
-                                    .tab_stop(true)
-                                    .when(expand_focused, |el| el.border_color(theme.accent))
-                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                        cx.stop_propagation();
-                                    })
-                                    .on_click(cx.listener(|this, _, window, _| {
-                                        this.mini_expand(window);
-                                    }))
-                                    .on_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, window, cx| {
+                                .tooltip(text_tooltip(theme, "Open the full window"))
+                                .track_focus(&expand_handle)
+                                .tab_stop(true)
+                                .when(expand_focused, |el| el.border_color(theme.accent))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation();
+                                })
+                                .on_click(cx.listener(|this, _, window, _| {
+                                    this.mini_expand(window);
+                                }))
+                                .on_key_down(cx.listener(
+                                    |this, ev: &gpui::KeyDownEvent, window, cx| {
                                         if ev.keystroke.key.as_str() == "escape" {
                                             this.mini_hide_to_tray(window);
                                         } else if is_activation_key(ev) {
                                             this.mini_expand(window);
                                             cx.notify();
                                         }
-                                    })),
+                                    },
+                                )),
                             )
                             .child(
                                 mini_btn_el(
@@ -955,23 +986,28 @@ impl Render for MiniView {
                                     "mini-hide",
                                     icon("icons/close.svg", theme.text_primary),
                                 )
-                                    .tooltip(text_tooltip(theme, "Hide to tray (downloads keep running)"))
-                                    .track_focus(&hide_handle)
-                                    .tab_stop(true)
-                                    .when(hide_focused, |el| el.border_color(theme.accent))
-                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                        cx.stop_propagation();
-                                    })
-                                    .on_click(cx.listener(|this, _, window, _| {
-                                        this.mini_hide_to_tray(window);
-                                    }))
-                                    .on_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, window, _cx| {
+                                .tooltip(text_tooltip(
+                                    theme,
+                                    "Hide to tray (downloads keep running)",
+                                ))
+                                .track_focus(&hide_handle)
+                                .tab_stop(true)
+                                .when(hide_focused, |el| el.border_color(theme.accent))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation();
+                                })
+                                .on_click(cx.listener(|this, _, window, _| {
+                                    this.mini_hide_to_tray(window);
+                                }))
+                                .on_key_down(cx.listener(
+                                    |this, ev: &gpui::KeyDownEvent, window, _cx| {
                                         if ev.keystroke.key.as_str() == "escape"
                                             || is_activation_key(ev)
                                         {
                                             this.mini_hide_to_tray(window);
                                         }
-                                    })),
+                                    },
+                                )),
                             ),
                     ),
             )
@@ -988,20 +1024,21 @@ impl Render for MiniView {
                         .overflow_y_scroll()
                         .gap_1()
                         .py_1()
-                        .when(detail_fallback && detail_snapshot_items.is_empty(), |list| {
-                            list.child(
-                                div()
-                                    .text_size(px(13.0))
-                                    .text_color(theme.text_muted)
-                                    .child("No active downloads"),
-                            )
-                        })
+                        .when(
+                            detail_fallback && detail_snapshot_items.is_empty(),
+                            |list| {
+                                list.child(
+                                    div()
+                                        .text_size(px(13.0))
+                                        .text_color(theme.text_muted)
+                                        .child("No active downloads"),
+                                )
+                            },
+                        )
                         .children(
                             detail_snapshot_items
                                 .iter()
-                                .filter(|item| {
-                                    detail_fallback || is_mini_detail_active(item)
-                                })
+                                .filter(|item| detail_fallback || is_mini_detail_active(item))
                                 .take(if detail_fallback { 5 } else { 64 })
                                 .map(|item| {
                                     let shown_speed = speed_display.row(item.id);
@@ -1023,9 +1060,7 @@ impl Render for MiniView {
                                 div()
                                     .text_size(px(12.0))
                                     .text_color(theme.text_muted)
-                                    .child(format!(
-                                        "+{detail_overflow} more — open the full view"
-                                    )),
+                                    .child(format!("+{detail_overflow} more — open the full view")),
                             )
                         }),
                 )
@@ -1042,12 +1077,7 @@ impl Render for MiniView {
                             .rounded_sm()
                             .bg(theme.progress_track)
                             .overflow_hidden()
-                            .child(
-                                div()
-                                    .h_full()
-                                    .w(gpui::relative(progress))
-                                    .bg(theme.accent),
-                            ),
+                            .child(div().h_full().w(gpui::relative(progress)).bg(theme.accent)),
                     )
                     .child(
                         div()
@@ -1243,17 +1273,13 @@ impl MiniRowStatusKey {
             (Self::Paused { downloaded, total }, DownloadStatus::Paused) => {
                 *downloaded == item.downloaded_bytes && *total == item.total_bytes
             }
-            (
-                Self::Finalizing { downloaded, total },
-                DownloadStatus::Finalizing,
-            ) => *downloaded == item.downloaded_bytes && *total == item.total_bytes,
-            (
-                Self::Completed { downloaded, total },
-                DownloadStatus::Completed,
-            ) => *downloaded == item.downloaded_bytes && *total == item.total_bytes,
-            (Self::Failed { error }, DownloadStatus::Failed { error: current }) => {
-                error == current
+            (Self::Finalizing { downloaded, total }, DownloadStatus::Finalizing) => {
+                *downloaded == item.downloaded_bytes && *total == item.total_bytes
             }
+            (Self::Completed { downloaded, total }, DownloadStatus::Completed) => {
+                *downloaded == item.downloaded_bytes && *total == item.total_bytes
+            }
+            (Self::Failed { error }, DownloadStatus::Failed { error: current }) => error == current,
             _ => false,
         }
     }
@@ -1424,25 +1450,29 @@ fn render_mini_detail_row(
                         .min_w_0()
                         .text_size(px(13.0))
                         .text_color(theme.text_primary)
-                        .line_clamp(1).text_ellipsis()
-                        .id(filename_id).tooltip(text_tooltip(theme, filename.clone()))
+                        .line_clamp(1)
+                        .text_ellipsis()
+                        .id(filename_id)
+                        .tooltip(text_tooltip(theme, filename.clone()))
                         .child(filename),
                 )
-                .child(
-                    tnum(div()
+                .child(tnum(
+                    div()
                         .text_size(px(13.0))
                         .text_color(theme.text_muted)
-                        .child(percent_text)),
-                ),
+                        .child(percent_text),
+                )),
         )
-        .child(
-            tnum(div()
+        .child(tnum(
+            div()
                 .text_size(px(13.0))
                 .text_color(theme.text_muted)
-                .line_clamp(1).text_ellipsis()
-                .id(status_id).tooltip(text_tooltip(theme, status_text.clone()))
-                .child(status_text)),
-        )
+                .line_clamp(1)
+                .text_ellipsis()
+                .id(status_id)
+                .tooltip(text_tooltip(theme, status_text.clone()))
+                .child(status_text),
+        ))
         .child(bar)
 }
 
@@ -1704,10 +1734,8 @@ mod tests {
         let active_items: Vec<&DownloadItem> =
             items.iter().filter(|i| i.status.is_active()).collect();
         let active_count = active_items.len();
-        let active_speeds: Vec<(crate::core::model::DownloadId, u64)> = active_items
-            .iter()
-            .map(|i| (i.id, i.speed_bps))
-            .collect();
+        let active_speeds: Vec<(crate::core::model::DownloadId, u64)> =
+            active_items.iter().map(|i| (i.id, i.speed_bps)).collect();
         let active_eta_max = active_items.iter().filter_map(|i| i.eta_secs).max();
         let all_paused = !items.is_empty()
             && items
@@ -1811,10 +1839,7 @@ mod tests {
         downloading.filename = "renamed.bin".to_string();
         cache.update(&downloading, 1_048_576);
         assert_eq!(cache.filename.as_str(), "renamed.bin");
-        assert_eq!(
-            cache.status_text.as_str(),
-            status_before_rename.as_str()
-        );
+        assert_eq!(cache.status_text.as_str(), status_before_rename.as_str());
 
         // Changing speed or ETA alone still refreshes the downloading status text.
         let status_before_speed = cache.status_text.clone();
@@ -1978,10 +2003,7 @@ mod tests {
     fn collapsed_pill_takes_focus_even_when_a_bar_handle_is_still_marked_focused() {
         // LG-006 live walk: after auto-collapse the bar root keeps its FocusHandle even
         // though the bar is no longer rendered, so the pill must claim focus itself.
-        assert_eq!(
-            focus_target_for_mode(true, false, true),
-            Some("mini-pill")
-        );
+        assert_eq!(focus_target_for_mode(true, false, true), Some("mini-pill"));
         assert_eq!(focus_target_for_mode(true, false, false), Some("mini-pill"));
         assert_eq!(focus_target_for_mode(true, true, false), None);
     }
@@ -1989,7 +2011,10 @@ mod tests {
     #[test]
     fn expanded_bar_reseeds_root_when_only_the_pill_is_focused() {
         assert_eq!(focus_target_for_mode(false, true, false), Some("mini-root"));
-        assert_eq!(focus_target_for_mode(false, false, false), Some("mini-root"));
+        assert_eq!(
+            focus_target_for_mode(false, false, false),
+            Some("mini-root")
+        );
         assert_eq!(focus_target_for_mode(false, false, true), None);
         assert_eq!(focus_target_for_mode(false, true, true), Some("mini-root"));
     }

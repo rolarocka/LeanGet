@@ -654,7 +654,9 @@ impl PersistedState {
                     item.meta_path = crate::core::filename::meta_path_for(&item.target_path);
                     if matches!(
                         item.status,
-                        DownloadStatus::Downloading | DownloadStatus::Probing | DownloadStatus::Queued
+                        DownloadStatus::Downloading
+                            | DownloadStatus::Probing
+                            | DownloadStatus::Queued
                     ) {
                         item.status = DownloadStatus::Paused;
                     }
@@ -932,7 +934,10 @@ fn backup_corrupt_file(path: &Path) {
     while candidate.exists() {
         n += 1;
         if n > 999 {
-            eprintln!("[leanget] too many backups next to {}; leaving it", path.display());
+            eprintln!(
+                "[leanget] too many backups next to {}; leaving it",
+                path.display()
+            );
             return;
         }
         let mut name = base.as_os_str().to_owned();
@@ -1116,21 +1121,39 @@ mod tests {
 
         let cfg = Config {
             download_dir: dir.clone(),
-            main_window_size: Some(MainWindowSize { width: 1100, height: 700 }),
+            main_window_size: Some(MainWindowSize {
+                width: 1100,
+                height: 700,
+            }),
             ..Config::default()
         };
         cfg.save_to(&path).expect("save config");
         let loaded = Config::load_from(&path);
-        assert_eq!(loaded.main_window_size, Some(MainWindowSize { width: 1100, height: 700 }));
+        assert_eq!(
+            loaded.main_window_size,
+            Some(MainWindowSize {
+                width: 1100,
+                height: 700
+            })
+        );
 
         let absurd = Config {
             download_dir: dir.clone(),
-            main_window_size: Some(MainWindowSize { width: 10, height: 99_999 }),
+            main_window_size: Some(MainWindowSize {
+                width: 10,
+                height: 99_999,
+            }),
             ..Config::default()
         };
         absurd.save_to(&path).expect("save config");
         let loaded = Config::load_from(&path);
-        assert_eq!(loaded.main_window_size, Some(MainWindowSize { width: 640, height: 4320 }));
+        assert_eq!(
+            loaded.main_window_size,
+            Some(MainWindowSize {
+                width: 640,
+                height: 4320
+            })
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1195,7 +1218,9 @@ mod tests {
         assert!(is_retryable_read_error(&Error::from_raw_os_error(32)));
         assert!(is_retryable_read_error(&Error::from_raw_os_error(33)));
         assert!(!is_retryable_read_error(&Error::from(ErrorKind::NotFound)));
-        assert!(!is_retryable_read_error(&Error::from(ErrorKind::InvalidData)));
+        assert!(!is_retryable_read_error(&Error::from(
+            ErrorKind::InvalidData
+        )));
     }
 
     // P3-9: a locked config must not stall startup for five seconds before the UI exists.
@@ -1408,10 +1433,8 @@ mod tests {
         // LG-010: stored filename/target are never trusted. Legitimate custom
         // folders load unchanged; traversal, device-name and ADS leaves are
         // rebuilt sanitized, and part/meta follow the sanitized target.
-        let dir = std::env::temp_dir().join(format!(
-            "leanget_state_sanitize_{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("leanget_state_sanitize_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("mkdir");
         let path = dir.join("state.toml");
@@ -1482,21 +1505,33 @@ mod tests {
         assert_eq!(legit.filename, "file.zip");
         assert_eq!(legit.target_path, PathBuf::from(r"C:\Custom\Sub\file.zip"));
         assert_eq!(
-            legit.part_path.file_name().map(|n| n.to_string_lossy().into_owned()),
+            legit
+                .part_path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned()),
             Some("file.zip.leanget.part".to_string())
         );
         assert_eq!(
-            legit.meta_path.file_name().map(|n| n.to_string_lossy().into_owned()),
+            legit
+                .meta_path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned()),
             Some("file.zip.leanget.meta".to_string())
         );
 
         let traversal = &loaded.items[1];
         assert_eq!(traversal.filename, "evil.exe");
         assert_eq!(
-            traversal.target_path.file_name().map(|n| n.to_string_lossy().into_owned()),
+            traversal
+                .target_path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned()),
             Some("evil.exe".to_string())
         );
-        assert_eq!(traversal.target_path.parent(), Some(default_download_dir().as_path()));
+        assert_eq!(
+            traversal.target_path.parent(),
+            Some(default_download_dir().as_path())
+        );
         assert!(
             !traversal
                 .target_path
@@ -1505,7 +1540,10 @@ mod tests {
             "no parent-dir component may survive load"
         );
         assert_eq!(
-            traversal.part_path.file_name().map(|n| n.to_string_lossy().into_owned()),
+            traversal
+                .part_path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned()),
             Some("evil.exe.leanget.part".to_string())
         );
 
@@ -1513,7 +1551,10 @@ mod tests {
         assert_eq!(device.filename, "_CON.txt");
         assert_eq!(device.target_path, dir.join("_CON.txt"));
         assert_eq!(
-            device.part_path.file_name().map(|n| n.to_string_lossy().into_owned()),
+            device
+                .part_path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned()),
             Some("_CON.txt.leanget.part".to_string())
         );
 
@@ -1521,7 +1562,9 @@ mod tests {
         assert_eq!(ads.filename, "a_stream.exe");
         assert_eq!(ads.target_path, dir.join("a_stream.exe"));
         assert_eq!(
-            ads.meta_path.file_name().map(|n| n.to_string_lossy().into_owned()),
+            ads.meta_path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned()),
             Some("a_stream.exe.leanget.meta".to_string())
         );
 
@@ -1536,7 +1579,11 @@ mod tests {
 
         // Pending entries: traversal target dropped, surviving entry synced
         // to its row's sanitized target.
-        assert_eq!(loaded.post_processing.len(), 1, "traversal pending entry must be dropped");
+        assert_eq!(
+            loaded.post_processing.len(),
+            1,
+            "traversal pending entry must be dropped"
+        );
         assert_eq!(loaded.post_processing[0].id, DownloadId(3));
         assert_eq!(loaded.post_processing[0].target_path, dir.join("_CON.txt"));
 
@@ -1545,10 +1592,8 @@ mod tests {
 
     #[test]
     fn persisted_state_discards_unc_and_device_target_parents() {
-        let dir = std::env::temp_dir().join(format!(
-            "leanget_state_unc_parent_{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("leanget_state_unc_parent_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("mkdir");
         let path = dir.join("state.toml");
@@ -1611,10 +1656,8 @@ mod tests {
 
     #[test]
     fn persisted_state_preserves_valid_custom_target_paths() {
-        let dir = std::env::temp_dir().join(format!(
-            "leanget_state_preserve_{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("leanget_state_preserve_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("mkdir");
         let path = dir.join("state.toml");
@@ -1657,9 +1700,15 @@ mod tests {
         let loaded = PersistedState::load_from(&path);
         assert_eq!(loaded.items.len(), 1);
         assert_eq!(loaded.items[0].filename, "archive (1).zip");
-        assert_eq!(loaded.items[0].target_path, target, "valid custom path must load unchanged");
         assert_eq!(
-            loaded.items[0].part_path.file_name().map(|n| n.to_string_lossy().into_owned()),
+            loaded.items[0].target_path, target,
+            "valid custom path must load unchanged"
+        );
+        assert_eq!(
+            loaded.items[0]
+                .part_path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned()),
             Some("archive (1).zip.leanget.part".to_string())
         );
         let _ = fs::remove_dir_all(&dir);
@@ -1713,8 +1762,14 @@ mod tests {
 
         state.save_to(&path).expect("save state");
         let saved = fs::read_to_string(&path).expect("saved text");
-        assert!(saved.contains("dpapi1:"), "referrer must be DPAPI-sealed: {saved}");
-        assert!(!saved.contains("SECRET123"), "plaintext token leaked to disk: {saved}");
+        assert!(
+            saved.contains("dpapi1:"),
+            "referrer must be DPAPI-sealed: {saved}"
+        );
+        assert!(
+            !saved.contains("SECRET123"),
+            "plaintext token leaked to disk: {saved}"
+        );
 
         let loaded = PersistedState::load_from(&path);
         assert_eq!(loaded.items[0].referrer.as_deref(), Some(referrer));
@@ -1724,7 +1779,8 @@ mod tests {
 
     #[test]
     fn plaintext_referrer_from_old_state_loads_and_resaves_sealed() {
-        let dir = std::env::temp_dir().join(format!("leanget_dpapi_migrate_{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("leanget_dpapi_migrate_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("mkdir");
         let path = dir.join("state.toml");
@@ -1739,8 +1795,14 @@ mod tests {
 
         loaded.save_to(&path).expect("save migrated");
         let saved = fs::read_to_string(&path).expect("saved text");
-        assert!(saved.contains("dpapi1:"), "migrated state must be sealed: {saved}");
-        assert!(!saved.contains("SECRET123"), "plaintext token leaked after migration: {saved}");
+        assert!(
+            saved.contains("dpapi1:"),
+            "migrated state must be sealed: {saved}"
+        );
+        assert!(
+            !saved.contains("SECRET123"),
+            "plaintext token leaked after migration: {saved}"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1827,7 +1889,11 @@ mod tests {
         state
             .save_to_with_sealer(&path, &mut cache, seal)
             .expect("save 1");
-        assert_eq!(calls.get(), 2, "first save seals each distinct referrer once");
+        assert_eq!(
+            calls.get(),
+            2,
+            "first save seals each distinct referrer once"
+        );
         assert_eq!(cache.len(), 2);
         let first = fs::read_to_string(&path).expect("read 1");
 
@@ -1855,7 +1921,8 @@ mod tests {
 
     #[test]
     fn corrupt_sealed_referrer_loads_as_none_without_losing_the_row() {
-        let dir = std::env::temp_dir().join(format!("leanget_dpapi_corrupt_{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("leanget_dpapi_corrupt_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("mkdir");
         let path = dir.join("state.toml");
@@ -1886,8 +1953,8 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("mkdir");
         let path = dir.join("state.toml");
-        let legacy = toml::to_string_pretty(&state_with_referrer(&dir, None))
-            .expect("serialize legacy");
+        let legacy =
+            toml::to_string_pretty(&state_with_referrer(&dir, None)).expect("serialize legacy");
         fs::write(&path, legacy).expect("write legacy");
 
         let loaded = PersistedState::load_from(&path);
@@ -1899,7 +1966,10 @@ mod tests {
             saved.contains("https://example.com/file.zip"),
             "row URL must stay plaintext (69.0b decision): {saved}"
         );
-        assert!(!saved.contains("dpapi1:"), "row URL must not be sealed: {saved}");
+        assert!(
+            !saved.contains("dpapi1:"),
+            "row URL must not be sealed: {saved}"
+        );
 
         let reloaded = PersistedState::load_from(&path);
         assert_eq!(reloaded.items[0].url, "https://example.com/file.zip");
@@ -1954,8 +2024,14 @@ mod tests {
         cfg.save_to(&path).expect("save config");
 
         let text = fs::read_to_string(&path).expect("read config");
-        assert!(text.contains("accent = \"violet\""), "snake_case accent: {text}");
-        assert!(text.contains("contrast = \"strong\""), "snake_case contrast: {text}");
+        assert!(
+            text.contains("accent = \"violet\""),
+            "snake_case accent: {text}"
+        );
+        assert!(
+            text.contains("contrast = \"strong\""),
+            "snake_case contrast: {text}"
+        );
 
         let loaded = Config::load_from(&path);
         assert_eq!(loaded.accent, AccentColor::Violet);
@@ -2019,19 +2095,11 @@ mod tests {
         let appdata = exe_dir.join("appdata");
         fs::create_dir_all(&appdata).expect("mkdir");
 
-        let standard = resolve_app_data_dir(
-            Some(&exe_dir),
-            Some(appdata.as_os_str()),
-            None,
-        );
+        let standard = resolve_app_data_dir(Some(&exe_dir), Some(appdata.as_os_str()), None);
         assert_eq!(standard, appdata.join("LeanGet"));
 
         fs::write(exe_dir.join("portable.flag"), b"").expect("flag");
-        let portable = resolve_app_data_dir(
-            Some(&exe_dir),
-            Some(appdata.as_os_str()),
-            None,
-        );
+        let portable = resolve_app_data_dir(Some(&exe_dir), Some(appdata.as_os_str()), None);
         assert_eq!(portable, exe_dir.join("data"));
 
         let _ = fs::remove_dir_all(&exe_dir);
@@ -2107,7 +2175,10 @@ mod tests {
             "localhost",
             "   ",
         ] {
-            assert!(normalize_site_domain(raw).is_err(), "{raw} must be rejected");
+            assert!(
+                normalize_site_domain(raw).is_err(),
+                "{raw} must be rejected"
+            );
         }
     }
 
@@ -2190,8 +2261,11 @@ mod tests {
 
         assert_eq!(peek_extension_id(&path), None, "missing file");
 
-        fs::write(&path, "theme = \"dark\"\nextension_id = \" abcdefghijklmnopabcdefghijklmnop \"\n")
-            .expect("write");
+        fs::write(
+            &path,
+            "theme = \"dark\"\nextension_id = \" abcdefghijklmnopabcdefghijklmnop \"\n",
+        )
+        .expect("write");
         assert_eq!(
             peek_extension_id(&path).as_deref(),
             Some("abcdefghijklmnopabcdefghijklmnop")

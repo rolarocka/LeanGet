@@ -43,8 +43,8 @@ impl Drop for BlobGuard {
 
 fn crypt_blob(data: &[u8]) -> Result<CRYPT_INTEGER_BLOB, String> {
     // LG-012: never truncate a huge input into the FFI length field.
-    let cb_data = u32::try_from(data.len())
-        .map_err(|_| "value is too large for DPAPI".to_string())?;
+    let cb_data =
+        u32::try_from(data.len()).map_err(|_| "value is too large for DPAPI".to_string())?;
     Ok(CRYPT_INTEGER_BLOB {
         cbData: cb_data,
         pbData: data.as_ptr().cast_mut(),
@@ -87,7 +87,8 @@ fn protect(data: &[u8]) -> Result<Vec<u8>, String> {
         return Err("CryptProtectData succeeded with an empty result".to_string());
     }
     // SAFETY: on success the output blob is a valid `cbData`-byte buffer owned by `guard`.
-    let sealed = unsafe { std::slice::from_raw_parts(output.pbData, output.cbData as usize) }.to_vec();
+    let sealed =
+        unsafe { std::slice::from_raw_parts(output.pbData, output.cbData as usize) }.to_vec();
     drop(guard);
     Ok(sealed)
 }
@@ -118,7 +119,8 @@ fn unprotect_raw(data: &[u8], entropy: Option<&CRYPT_INTEGER_BLOB>) -> Result<Ve
         return Err("CryptUnprotectData succeeded with an empty result".to_string());
     }
     // SAFETY: on success the output blob is a valid `cbData`-byte buffer owned by `guard`.
-    let plain = unsafe { std::slice::from_raw_parts(output.pbData, output.cbData as usize) }.to_vec();
+    let plain =
+        unsafe { std::slice::from_raw_parts(output.pbData, output.cbData as usize) }.to_vec();
     drop(guard);
     Ok(plain)
 }
@@ -144,7 +146,11 @@ fn base64_encode(data: &[u8]) -> String {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
     for chunk in data.chunks(3) {
-        let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
+        let b = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
         let n = u32::from(b[0]) << 16 | u32::from(b[1]) << 8 | u32::from(b[2]);
         out.push(ALPHABET[(n >> 18) as usize & 63] as char);
         out.push(ALPHABET[(n >> 12) as usize & 63] as char);
@@ -291,13 +297,17 @@ mod tests {
     fn legacy_no_entropy_blob_still_unseals() {
         let legacy = seal_legacy_without_entropy("https://example.com/legacy?token=OLD");
         assert_eq!(
-            unseal_from_storage(&legacy).expect("legacy unseal").as_deref(),
+            unseal_from_storage(&legacy)
+                .expect("legacy unseal")
+                .as_deref(),
             Some("https://example.com/legacy?token=OLD")
         );
         // New seals use the entropy path (and still round-trip).
         let fresh = seal_for_storage("https://example.com/new?token=NEW").expect("seal");
         assert_eq!(
-            unseal_from_storage(&fresh).expect("fresh unseal").as_deref(),
+            unseal_from_storage(&fresh)
+                .expect("fresh unseal")
+                .as_deref(),
             Some("https://example.com/new?token=NEW")
         );
     }
@@ -305,7 +315,10 @@ mod tests {
     #[test]
     fn corrupt_sealed_values_are_errors() {
         assert!(unseal_from_storage("dpapi1:!!!").is_err());
-        assert!(unseal_from_storage("dpapi1:aGVsbG8=").is_err(), "valid base64, not DPAPI");
+        assert!(
+            unseal_from_storage("dpapi1:aGVsbG8=").is_err(),
+            "valid base64, not DPAPI"
+        );
     }
 
     #[test]

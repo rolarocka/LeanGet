@@ -20,7 +20,10 @@ pub fn compute_sha256_hex_cancellable(
     compute_sha256_hex_inner(path, Some(cancelled))
 }
 
-fn compute_sha256_hex_inner(path: &Path, cancelled: Option<&AtomicBool>) -> std::io::Result<String> {
+fn compute_sha256_hex_inner(
+    path: &Path,
+    cancelled: Option<&AtomicBool>,
+) -> std::io::Result<String> {
     let mut file = File::open(path)?;
     let mut hasher = Sha256::new();
     // P-13: 256 KiB heap buffer (was 64 KiB on the stack) to cut read syscalls by 4x on large
