@@ -32,7 +32,7 @@ and a tray mode that closes its visible windows while downloads keep running. No
 
 ## Built for speed, all the way down
 
-The app and its browser bridge are written in **Rust** (2024 edition) on top of **Tokio** for networking and **GPUI** for the interface. Speed is not one trick, it is a series of decisions that keep the network busy and the rest of your PC quiet:
+The app and its browser bridge are written in **Rust** (2024 edition) on top of **Tokio** for networking and **GPUI** for the interface. That choice is the product: memory safety without a garbage collector, fearless concurrency for the parallel segments, and a small static binary instead of a bundled browser. Everything that touches your files or the network — engine, UI, TLS, browser bridge — is Rust; only the small browser extension is JavaScript, because browsers require it. Speed is not one trick, it is a series of decisions that keep the network busy and the rest of your PC quiet:
 
 - **Parallel segments with work-stealing.** A file is cut into 1 to 8 HTTP `Range` segments (4 by default). When a segment finishes early, its worker splits the largest remaining one and takes the back half, so all connections stay busy until the tail is too small to be worth splitting.
 - **Small, fixed engine.** The download engine runs on a dedicated two-thread Tokio runtime. Disk writes are buffered in 256 KiB chunks and run on Tokio's blocking pool, so a slow disk never stalls the network loop or the UI.
@@ -104,7 +104,22 @@ Everything is on the [Releases page](https://github.com/rolarocka/LeanGet/releas
 - **Installer** (`LeanGet.App-win-Setup.exe`, recommended): installs per user without administrator rights, sets up the browser bridge for you, **updates itself** when you ask (delta packages when the release feed provides them) and removes the program and bridge registration on uninstall. Your settings and queue stay in `%APPDATA%\LeanGet\` unless you delete them.
 - **Portable ZIP** (`LeanGet-v<version>-win64-portable.zip`): unpack anywhere and run `leanget.exe`. Nothing is installed; **Check for updates** links to the newest release.
 
-> **"Windows protected your PC"?** LeanGet is not code-signed (certificates cost money every year, and LeanGet is free). On the first start, Microsoft Defender SmartScreen may show this dialog for a new download. Click **More info → Run anyway**. If you want to be sure the file is the one that was published, compare its SHA-256 with `SHA256SUMS.txt` (`Get-FileHash .\LeanGet.App-win-Setup.exe`), or build LeanGet yourself from this source.
+#### "Windows protected your PC" — expected, here is why
+
+LeanGet is **not code-signed**. A signing certificate costs money every year, and LeanGet is free and open source, so there is no certificate and no SmartScreen reputation yet. On first start, Microsoft Defender SmartScreen will likely show **"Windows protected your PC"**. That dialog means "unknown publisher", not "malware found".
+
+To run it anyway:
+
+1. Click **More info**.
+2. Click **Run anyway**.
+
+Do not take that on faith — verify the download first. Every release ships a `SHA256SUMS.txt`; compare it with the file you downloaded:
+
+```powershell
+Get-FileHash .\LeanGet.App-win-Setup.exe
+```
+
+If the hash matches the one in `SHA256SUMS.txt`, the file is exactly the one that was published. The full source is in this repository under GPL-3.0, so you can also read it or [build LeanGet yourself](#building-from-source) instead of trusting a binary.
 
 **Portable mode:** put an empty file named `portable.flag` next to `leanget.exe` and everything (config, state, log) lives in `<exe_dir>\data\`.
 
