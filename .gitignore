@@ -3,3 +3,5 @@
 *.leanget.meta
 /site/assets/
 externalreview.md
+HANDOFF*.md
+docs/archive/

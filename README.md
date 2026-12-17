@@ -154,13 +154,13 @@ For a complete file and intent map, see [INDEX.md](INDEX.md). Contributors and c
 
 ## Building from source
 
-**You need:** Windows 11 (x64), a stable Rust toolchain (Edition 2024, MSVC target), and the Windows 10/11 SDK (`rc.exe` and `fxc.exe` for GPUI shader compilation).
+**You need:** Windows 11 (x64), PowerShell 7 (`pwsh`), Node.js (extension tests, no npm install needed), the MSVC build tools (linker) plus the Windows 10/11 SDK (`rc.exe` and `fxc.exe` for GPUI shader compilation), and a Rust toolchain with the Clippy component (Edition 2024, MSVC target; CI pins Rust 1.100.1). For the Velopack packaging step you also need the `vpk` CLI 1.2.161 and a .NET runtime/SDK.
 
 ```powershell
-cargo clippy --all-targets -- -D warnings   # lint, zero warnings allowed
-cargo test                                  # unit and integration tests
+cargo clippy --locked --all-targets -- -D warnings   # lint, zero warnings allowed
+cargo test --locked                         # unit and integration tests
 Get-ChildItem extension\*.test.js | % { node $_ }   # extension tests (no npm install needed)
-cargo build --release                       # leanget.exe + leanget-host.exe in target\release
+cargo build --release --locked                       # leanget.exe + leanget-host.exe in target\release
 $smoke = "$env:TEMP\leanget-smoke"; New-Item -ItemType Directory -Force $smoke | Out-Null
 Copy-Item target\release\leanget.exe $smoke -Force; Set-Content "$smoke\portable.flag" 'portable=1'
 (Start-Process "$smoke\leanget.exe" -ArgumentList '--smoke-exit-ms','1200' -Wait -PassThru).ExitCode   # smoke test; 0 = ok. Never run the target\ exe directly: it would rewrite your real profile.
