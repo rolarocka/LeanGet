@@ -264,6 +264,7 @@
         <tr><th data-i18n="sp3k">Resume</th><td data-i18n="sp3v"><code>.leanget.part</code> file with atomic sidecar; strict <code>If-Range</code> validation (RFC 9110) before any byte is reused.</td></tr>
         <tr><th data-i18n="sp4k">Browser</th><td data-i18n="sp4v">Chrome, Edge, Brave — Manifest V3 extension plus a <span class="mono">~370 KB</span> native-messaging bridge.</td></tr>
         <tr><th data-i18n="sp5k">Interface</th><td data-i18n="sp5v">Rust and GPUI (GPU-rendered, the framework behind the Zed editor). Mica/Acrylic, light and dark themes.</td></tr>
+        <tr><th data-i18n="sp9k">Installer &amp; updates</th><td data-i18n="sp9v"><span class="mono">Velopack</span> — fast per-user install, no administrator rights; delta updates download only what changed.</td></tr>
         <tr><th data-i18n="sp6k">Your data</th><td data-i18n="sp6v">Local only, under <code>%APPDATA%\LeanGet\</code>. Nothing is uploaded.</td></tr>
         <tr><th data-i18n="sp7k">Telemetry</th><td data-i18n="sp7v">None. No analytics, no crash uploads, no advertising IDs.</td></tr>
         <tr><th data-i18n="sp8k">License</th><td data-i18n="sp8v">GPL-3.0-only. Free, no paid tier, no ads.</td></tr>
@@ -330,7 +331,7 @@
       <dt data-i18n="f16Title">Duplicate guard</dt>
       <dd data-i18n="f16Text">If the same download is already in the list, the duplicate guard catches it before the file is fetched twice.</dd>
       <dt data-i18n="f17Title">Delta updates</dt>
-      <dd data-i18n="f17Text">Updates are checked only when you ask. When one is available, LeanGet downloads just the changed parts — a delta update from a signed feed, not the whole package again.</dd>
+      <dd data-i18n="f17Text">Updates are checked only when you ask. When one is available, LeanGet downloads just the changed parts — a delta update via Velopack from a signed feed, not the whole package again.</dd>
       <dt data-i18n="f18Title">HTTP proxy</dt>
       <dd data-i18n="f18Text">Downloads can go through an HTTP proxy if your network requires one. The credentials for it are stored DPAPI-sealed.</dd>
     </dl>
@@ -418,7 +419,7 @@
     </div>
     <ol class="steps">
       <li><div><h3 data-i18n="s1Title">Download</h3><p data-i18n="s1Text"><code>LeanGet.App-win-Setup.exe</code> from the latest release — or the portable ZIP if you prefer not to install anything.</p></div></li>
-      <li><div><h3 data-i18n="s2Title">Install</h3><p data-i18n="s2Text">Per user, no administrator rights. The installer also sets up the browser bridge.</p></div></li>
+      <li><div><h3 data-i18n="s2Title">Install</h3><p data-i18n="s2Text">Per user, no administrator rights. The Velopack installer is fast and also sets up the browser bridge.</p></div></li>
       <li><div><h3 data-i18n="s3Title">Connect the browser</h3><p data-i18n="s3Text"><em>Settings → Browser → Set up in Chrome</em> (or Edge/Brave). Without the extension, <code>Ctrl+V</code> in the main window adds a link from the clipboard.</p></div></li>
     </ol>
     <div class="smartscreen">
@@ -742,6 +743,7 @@
     sp6k:`Your data`, sp6v:`Local only, under <code>%APPDATA%\\LeanGet\\</code>. Nothing is uploaded.`,
     sp7k:`Telemetry`, sp7v:`None. No analytics, no crash uploads, no advertising IDs.`,
     sp8k:`License`, sp8v:`GPL-3.0-only. Free, no paid tier, no ads.`,
+    sp9k:`Installer & updates`, sp9v:`<span class="mono">Velopack</span> — fast per-user install, no administrator rights; delta updates download only what changed.`,
     featTitle:`What it does`,
     f1Title:`Parallel segments`,
     f1Text:`Up to 8 connections per file. When a segment finishes early, its worker splits the largest remaining one and takes the back half, so the last few percent do not crawl while one slow connection finishes alone.`,
@@ -777,7 +779,7 @@
     f16Title:`Duplicate guard`,
     f16Text:`If the same download is already in the list, the duplicate guard catches it before the file is fetched twice.`,
     f17Title:`Delta updates`,
-    f17Text:`Updates are checked only when you ask. When one is available, LeanGet downloads just the changed parts — a delta update from a signed feed, not the whole package again.`,
+    f17Text:`Updates are checked only when you ask. When one is available, LeanGet downloads just the changed parts — a delta update via Velopack from a signed feed, not the whole package again.`,
     f18Title:`HTTP proxy`,
     f18Text:`Downloads can go through an HTTP proxy if your network requires one. The credentials for it are stored DPAPI-sealed.`,
     labTitle:`How the segments work`,
@@ -812,7 +814,7 @@
     s1Title:`Download`,
     s1Text:`<code>LeanGet.App-win-Setup.exe</code> from the latest release — or the portable ZIP if you prefer not to install anything.`,
     s2Title:`Install`,
-    s2Text:`Per user, no administrator rights. The installer also sets up the browser bridge.`,
+    s2Text:`Per user, no administrator rights. The Velopack installer is fast and also sets up the browser bridge.`,
     s3Title:`Connect the browser`,
     s3Text:`<em>Settings → Browser → Set up in Chrome</em> (or Edge/Brave). Without the extension, <code>Ctrl+V</code> in the main window adds a link from the clipboard.`,
     ssTitle:`About the SmartScreen warning — please read before the first launch`,
@@ -881,6 +883,7 @@
     sp6k:`Deine Daten`, sp6v:`Nur lokal, unter <code>%APPDATA%\\LeanGet\\</code>. Nichts wird hochgeladen.`,
     sp7k:`Telemetrie`, sp7v:`Keine. Keine Analyse, keine Absturz-Uploads, keine Werbe-IDs.`,
     sp8k:`Lizenz`, sp8v:`GPL-3.0-only. Kostenlos, keine Bezahlstufe, keine Werbung.`,
+    sp9k:`Installer & Updates`, sp9v:`<span class="mono">Velopack</span> — schnelle Installation pro Benutzer, ohne Administratorrechte; Delta-Updates laden nur, was sich geändert hat.`,
     featTitle:`Was er kann`,
     f1Title:`Parallele Segmente`,
     f1Text:`Bis zu 8 Verbindungen pro Datei. Ist ein Segment früh fertig, teilt sein Worker das größte verbleibende und übernimmt die hintere Hälfte — so kriechen die letzten paar Prozent nicht, während eine langsame Verbindung allein zu Ende lädt.`,
@@ -916,7 +919,7 @@
     f16Title:`Duplikat-Schutz`,
     f16Text:`Ist derselbe Download schon in der Liste, fängt der Duplikat-Schutz ihn ab, bevor die Datei zweimal geladen wird.`,
     f17Title:`Delta-Updates`,
-    f17Text:`Nach Updates wird nur gesucht, wenn du es auslöst. Ist eines verfügbar, lädt LeanGet nur die geänderten Teile — ein Delta-Update über einen signierten Feed, nicht das ganze Paket noch einmal.`,
+    f17Text:`Nach Updates wird nur gesucht, wenn du es auslöst. Ist eines verfügbar, lädt LeanGet nur die geänderten Teile — ein Delta-Update per Velopack über einen signierten Feed, nicht das ganze Paket noch einmal.`,
     f18Title:`HTTP-Proxy`,
     f18Text:`Downloads können über einen HTTP-Proxy laufen, falls dein Netzwerk einen erfordert. Die Zugangsdaten dafür sind per DPAPI versiegelt gespeichert.`,
     labTitle:`So arbeiten die Segmente`,
@@ -951,7 +954,7 @@
     s1Title:`Herunterladen`,
     s1Text:`<code>LeanGet.App-win-Setup.exe</code> aus dem neuesten Release — oder die portable ZIP, wenn du lieber nichts installieren möchtest.`,
     s2Title:`Installieren`,
-    s2Text:`Pro Benutzer, ohne Administratorrechte. Der Installer richtet auch die Browser-Bridge ein.`,
+    s2Text:`Pro Benutzer, ohne Administratorrechte. Der Velopack-Installer ist schnell und richtet auch die Browser-Bridge ein.`,
     s3Title:`Browser verbinden`,
     s3Text:`<em>Settings → Browser → Set up in Chrome</em> (oder Edge/Brave). Ohne Erweiterung fügt <code>Strg+V</code> im Hauptfenster einen Link aus der Zwischenablage hinzu.`,
     ssTitle:`Zur SmartScreen-Warnung — bitte vor dem ersten Start lesen`,
