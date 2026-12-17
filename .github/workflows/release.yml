@@ -111,8 +111,7 @@ jobs:
             Write-Host "No published release for $tag yet."
           }
 
-      - name: Formatting (advisory until repo-wide cleanup)
-        continue-on-error: true
+      - name: Formatting
         shell: pwsh
         run: cargo fmt --check
 

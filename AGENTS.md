@@ -50,8 +50,9 @@ LeanGet is a minimalist, native Windows 11 HTTP/HTTPS download manager built wit
 ## 4. Build & Verification Commands (`pwsh`)
 Run all checks from the repository root:
 
-**Verify entry point:** `.\scripts\verify.ps1` runs the full list below as quiet-on-pass gates (clippy `--all-targets` `-D warnings`, `cargo test`, the six node extension suites plus the feed-signing suite, trailing-whitespace grep, release build, portable smoke). `cargo fmt --check` remains advisory and is not a verify gate.
+**Verify entry point:** `.\scripts\verify.ps1` runs the full list below as quiet-on-pass gates (`cargo fmt --check`, clippy `--all-targets` `-D warnings`, `cargo test`, the six node extension suites plus the feed-signing suite, trailing-whitespace grep, release build, portable smoke). `cargo fmt --check` is a gate in both `scripts/verify.ps1` and `.github/workflows/release.yml` (no longer advisory since the repo-wide formatting cleanup in `4e9dfa8`).
 ```pwsh
+cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test
 node extension\batch.test.js
@@ -69,7 +70,7 @@ Copy-Item target\release\leanget.exe $smoke -Force; Set-Content "$smoke\portable
 ```
 - The smoke run **must** use the portable copy: the exe in `target\` would load and rewrite the real profile in `%APPDATA%\LeanGet`. The exit code must be `0`.
 - `cargo clippy --all-targets -- -D warnings` must pass with **0 warnings**.
-- `git grep -nI -E '[[:blank:]]+$'` must return no matches. `cargo fmt --check` is advisory until the repo-wide formatting cleanup lands; keep that cleanup isolated from functional changes.
+- `git grep -nI -E '[[:blank:]]+$'` must return no matches. `cargo fmt --check` must pass (gate in `scripts/verify.ps1` and in `release.yml`); keep any repo-wide `cargo fmt` cleanup isolated from functional changes.
 - **Local release (while GitHub Actions is unavailable):** `pwsh -File packaging\release-local.ps1` builds with the home directory remapped out of the binaries, scans them for the user profile path and computer name, and writes the ZIP, exe and `SHA256SUMS.txt`. Publishing steps and approvals: `docs/RUNBOOK.md` section 4.
 - If `leanget.exe` is currently running in the system tray, `cargo build --release` will fail with `os error 5` when overwriting `target\release\leanget.exe`; ask the user to close the running instance before rebuilding release.
 

@@ -66,6 +66,7 @@ try {
             exit 1
         }
     }
+    Invoke-QuietGate 'fmt' { cargo fmt --check }
     Invoke-QuietGate 'clippy' { cargo clippy --all-targets --message-format=short -- -D warnings }
     Invoke-QuietGate 'test' { cargo test --quiet }
     Invoke-QuietGate 'node-batch' { node extension\batch.test.js }

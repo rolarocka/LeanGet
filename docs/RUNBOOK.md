@@ -100,6 +100,7 @@ LG-001–LG-015 and a local rebuild with an Ed25519-signed feed (sections 25, 24
 ## 3. Everyday checks (run from the repository root, PowerShell 7)
 
 ```powershell
+cargo fmt --check                            # must be clean (gate in verify.ps1 and release.yml)
 cargo clippy --all-targets -- -D warnings   # must be clean
 cargo test
 node extension\batch.test.js
@@ -122,8 +123,9 @@ Copy-Item target\release\leanget.exe $smoke -Force; Set-Content "$smoke\portable
 The tray smoke proves the headless tray lifecycle (start, wait, clean quit). Since section 59, Tray mode keeps the single GPUI `Application` and DirectX platform resident behind a hidden sentinel popup (no zero-VRAM claim). Update, tray and IPC/DACL behaviour that only a real Windows host can prove is itemised in
 [WINDOWS-VERIFICATION.md](./WINDOWS-VERIFICATION.md); anything not run there stays UNVERIFIED.
 
-`cargo fmt --check` is part of the release workflow but is currently advisory until the pending
-repo-wide formatting cleanup lands; do not mix that mechanical cleanup into functional fixes.
+`cargo fmt --check` is a gate in both `scripts/verify.ps1` and the release workflow since the
+repo-wide formatting cleanup landed in `4e9dfa8`; do not mix mechanical `cargo fmt` cleanups
+into functional fixes.
 
 If `leanget.exe` is running (tray), `cargo build --release` fails with `os error 5`: close it first.
 

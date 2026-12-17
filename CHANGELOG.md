@@ -5,6 +5,7 @@ All notable changes to **LeanGet** are documented in this file.
 ## [Unreleased]
 
 ### Changed
+- **`cargo fmt --check` sharpened to a gate:** the formatting check is now a hard gate in `scripts/verify.ps1` (local, fail-fast before clippy/test) and in `.github/workflows/release.yml` (`continue-on-error` removed), after the repo-wide formatting cleanup landed in `4e9dfa8`. No Rust source changes; `AGENTS.md` section 4 and RUNBOOK section 3 synced accordingly.
 - **Third-party notices and privacy policy synced with the lockfile and code (RUNBOOK §101):** `THIRD_PARTY_NOTICES.md` corrected (`r-efi` is not in the Windows build graph; `MIT-0` added to the license families; missing-license crates get the text of their declared license, Apache-2.0 for `stacksafe`/`stacksafe-macro`), and `PRIVACY.md` now lists `feed_highest_version.txt` and the `ipc-pipe` discovery file, describes the update-check request headers accurately and notes that update checks fail with 404 while the repository is private (the repo was set back to private on 2026-12-17; GO-LIVE, STORE-LISTING and RUNBOOK status updated accordingly). `THIRD_PARTY_LICENSES.txt` was regenerated from `Cargo.lock` and is unchanged.
 
 ## [0.1.13] - 2026-12-16
