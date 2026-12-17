@@ -4,8 +4,14 @@ All notable changes to **LeanGet** are documented in this file.
 
 ## [Unreleased]
 
+## [0.1.14] - 2026-12-18
+
+### Fixed
+- **Hardening pass (MOTW, updater restart digest, native-host discovery, archive extraction, Batch Grabber PNA):** the `:Zone.Identifier` stream is now written through a correctly NUL-terminated `UNICODE_STRING`; a pending Velopack restart update is offered only when LeanGet's own staged-digest record matches it exactly (missing/corrupt/empty digest record → refused, and `clear_restart_intent` also resets the running flag); the native host reads the `ipc-pipe` discovery file without following reparse points and verifies the owner SID of the open handle; archive extraction fails closed when every `<name> (n)` candidate folder is taken instead of falling back to a PID-suffixed name; and the Batch Link Grabber no longer routes loopback/private targets from a public referrer page through the native host (mirrors the single-download eligibility rule). Each fix ships with regression tests.
+
 ### Changed
-- **`cargo fmt --check` sharpened to a gate:** the formatting check is now a hard gate in `scripts/verify.ps1` (local, fail-fast before clippy/test) and in `.github/workflows/release.yml` (`continue-on-error` removed), after the repo-wide formatting cleanup landed in `4e9dfa8`. No Rust source changes; `AGENTS.md` section 4 and RUNBOOK section 3 synced accordingly.
+- **Repository public again (2026-12-18); current-status docs synced:** `docs/RUNBOOK.md` status snapshot and §4 release note no longer claim the private-repo 404 state (anonymous feed download 302, latest-release API 200, verified 2026-12-18). The historical §101 entry is unchanged; `PRIVACY.md` was reviewed and carries no private-repo/404 claim.
+- **Repo-wide `cargo fmt` cleanup, then `cargo fmt --check` sharpened to a gate:** all Rust sources formatted in one mechanical `style:` commit, and the check is now a hard gate in `scripts/verify.ps1` (local, fail-fast before clippy/test) and in `.github/workflows/release.yml` (`continue-on-error` removed). No functional change from the formatting itself.
 - **Third-party notices and privacy policy synced with the lockfile and code (RUNBOOK §101):** `THIRD_PARTY_NOTICES.md` corrected (`r-efi` is not in the Windows build graph; `MIT-0` added to the license families; missing-license crates get the text of their declared license, Apache-2.0 for `stacksafe`/`stacksafe-macro`), and `PRIVACY.md` now lists `feed_highest_version.txt` and the `ipc-pipe` discovery file, describes the update-check request headers accurately and notes that update checks fail with 404 while the repository is private (the repo was set back to private on 2026-12-17; GO-LIVE, STORE-LISTING and RUNBOOK status updated accordingly). `THIRD_PARTY_LICENSES.txt` was regenerated from `Cargo.lock` and is unchanged.
 
 ## [0.1.13] - 2026-12-16
