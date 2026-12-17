@@ -38,17 +38,17 @@ Note: `leanget-host` (`src/bin/leanget_host.rs`) uses only `std` plus the `windo
 All resolved crates in the dependency graph carry licenses that are compatible with `GPL-3.0-only` (permissive licenses, Apache-2.0 which is one-way compatible with GPLv3, and MPL-2.0). The license families present are:
 
 - `MIT`, `Apache-2.0`, and the dual form `MIT OR Apache-2.0` (the large majority; `gpui 0.2.2` is `Apache-2.0`)
-- `BSD-2-Clause`, `BSD-3-Clause`, `ISC`, `Zlib`, `0BSD`, `Unlicense`, `CC0-1.0`, `BSL-1.0`
+- `BSD-2-Clause`, `BSD-3-Clause`, `ISC`, `Zlib`, `0BSD`, `Unlicense`, `CC0-1.0`, `MIT-0`, `BSL-1.0`
 - `Unicode-3.0` (ICU4X crates) and `CDLA-Permissive-2.0` (`webpki-roots`, the Mozilla root certificate data used for TLS)
 - `Apache-2.0 WITH LLVM-exception`
 - `MPL-2.0` (file-level copyleft, see below)
-- Multi-licensed crates that offer a choice: for example `r-efi` (`MIT OR Apache-2.0 OR LGPL-2.1-or-later`) is used under `MIT`/`Apache-2.0`.
+- Multi-licensed crates that offer a choice: for example `ryu` (`Apache-2.0 OR BSL-1.0`), `memchr` (`Unlicense OR MIT`) or `constant_time_eq` / `dunce` (`CC0-1.0 OR MIT-0 OR Apache-2.0`), each used under a permissive option. (`r-efi`, the only `LGPL-2.1-or-later` entry in `Cargo.lock`, belongs to UEFI targets and is **not** in the Windows build graph.)
 
 Notice on file-level copyleft dependencies:
 - **Mozilla Public License 2.0 (`MPL-2.0`)**: `cbindgen 0.28.0`, `dwrote 0.11.5` and `option-ext 0.2.0` appear in `Cargo.lock`, but none of them is compiled into the Windows binaries (they belong to other target platforms of the GPUI dependency graph). Should one of them enter the Windows build, its source files stay under `MPL-2.0` while LeanGet as a larger work is distributed under `GPL-3.0-only` (compatible under MPL-2.0 Section 3.3).
 - **No GPL/LGPL-only or proprietary crate** is part of the Windows build (checked with `cargo metadata --filter-platform x86_64-pc-windows-msvc`, 2026-12-02).
 
-Crates without a license file in their package (for example `velopack`, `taffy`, `lyon`) are listed at the end of [THIRD_PARTY_LICENSES.txt](THIRD_PARTY_LICENSES.txt) with their declared license, their package authors as copyright holders, and the MIT license text.
+Crates without a license file in their package (for example `velopack`, `taffy`, `lyon`) are listed at the end of [THIRD_PARTY_LICENSES.txt](THIRD_PARTY_LICENSES.txt) with their declared license, their package authors as copyright holders, and the license text for that declared license (MIT, or Apache-2.0 for the Apache-only crates `stacksafe` / `stacksafe-macro`).
 
 To inspect the exact resolved list locally at any time, run:
 

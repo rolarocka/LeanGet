@@ -2,7 +2,10 @@
 
 _Status 2026-12-11: prepared, not submitted. The store package was rebuilt and verified on
 2026-12-11 (see GO-LIVE Gate 3); manifest-key custody is still unrecorded (section 3 below).
-Needs the repository to be public first (the stores require a reachable privacy policy URL)._
+Needs the repository to be public first (the stores require a reachable privacy policy URL).
+Blocked again since 2026-12-17: the repository is private, so the GitHub privacy-policy URL is
+unreachable for store review until the repo is public again or the policy is hosted at a public URL
+(for example the website)._
 
 Why: the unpacked extension needs Developer mode, never updates itself and breaks when the folder it
 was loaded from is deleted (an uninstall does exactly that). A store listing removes all three, and
@@ -85,7 +88,8 @@ Hands your downloads to LeanGet, a fast native Windows download manager. No tele
 **Category:** Productivity (Chrome) / Productivity (Edge)
 
 **Privacy policy URL:** `https://github.com/rolarocka/LeanGet/blob/main/PRIVACY.md` (or the website's
-privacy page once it is live).
+privacy page once it is live). Not reachable while the repository is private (since 2026-12-17); a
+store submission needs a public URL first.
 
 ## 5. Single purpose and permission justifications
 

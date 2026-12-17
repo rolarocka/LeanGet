@@ -40,6 +40,14 @@ kein neuer Tag, kein Publish. Details: `HANDOFF-2026-12-11.md`, RUNBOOK §29.
 > **Nachtrag 2026-12-15:** Der Public-Schalter wurde umgelegt (RUNBOOK §96): Sichtbarkeit
 > `PUBLIC`, Release `v0.1.10` ist *Latest*, anonyme Checks 200 (Releases-Seite, Feed, Signatur,
 > Setup, API latest). Gate 2 (In-App-Update in Windows Sandbox) bleibt offen.
+>
+> **Nachtrag 2026-12-17:** Das Repository wurde auf Owner-Wunsch wieder auf **PRIVATE** gestellt
+> (`gh repo edit rolarocka/LeanGet --visibility private --accept-visibility-change-consequences`,
+> RUNBOOK §101). Die anonymen Checks aus Schritt 3 sind damit nicht mehr erfüllbar,
+> Release-Assets und Update-Feed sind für Dritte nicht abrufbar (der Update-Check in installierten
+> Kopien endet mit 404, bis das Repo wieder öffentlich ist oder der Feed an einer öffentlichen
+> Quelle liegt), und Gate 3 ist blockiert, solange keine öffentlich erreichbare Privacy-URL
+> existiert (`STORE-LISTING.md`). Rollback: Sichtbarkeit wieder auf `public` stellen (Schritt 2).
 
 Stand 2026-12-11 (Handy-Host, Äquivalente zu `go-live-check.ps1` gelaufen):
 Branch `main`, Arbeitsbaum vor diesem Pass sauber, Versionen konsistent
@@ -117,7 +125,7 @@ Einreichung beider Stores.
 
 1. Konten: Chrome Web Store (einmalig 5 USD), Edge Partner Center (kostenlos) —
    siehe `STORE-LISTING.md` §1.
-2. Privacy-URL = öffentliche `PRIVACY.md` im Repo (wird erst mit Gate 1 erreichbar).
+2. Privacy-URL = öffentlich erreichbare `PRIVACY.md` (die GitHub-Seite ist nur bei öffentlichem Repo erreichbar; seit 2026-12-17 ist das Repo privat, siehe Nachtrag Gate 1 — Alternative: öffentliche Privacy-Seite auf der Website).
 3. Paket neu bauen (nicht das alte Zip wiederverwenden):
    `pwsh -File packaging\build-extension-store-package.ps1`, dasselbe Zip in beide
    Stores hochladen, Texte/Begründungen aus `STORE-LISTING.md` §4 übernehmen.
