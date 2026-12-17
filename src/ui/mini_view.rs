@@ -28,16 +28,18 @@ use crate::ui::{
 };
 
 pub const MINI_WIDTH_PX: f32 = 300.0;
-/// Height of the compact bar. Two 13 px text lines plus the aggregate progress bar and the
-/// resize grip need ~73 logical px; at the old 64 px the bottom row was clipped, so the compact
-/// bar showed neither its progress track nor the grip.
-pub const MINI_HEIGHT_PX: f32 = 76.0;
+/// Height of the compact bar. Two 13 px text lines with a 4 px gap, 8 px root padding,
+/// the aggregate progress bar and the resize grip need ~81 logical px; at the old 76 px
+/// (and the original 64 px) the bottom row was clipped, so the compact bar showed
+/// neither its progress track nor the grip.
+pub const MINI_HEIGHT_PX: f32 = 88.0;
 const MINI_MIN_WIDTH: f32 = 280.0;
 const MINI_MAX_WIDTH: f32 = 760.0;
-const MINI_MIN_HEIGHT: f32 = 76.0;
-// Two 13 px text lines plus the 4 px progress track and the grip need ~73 logical px; a lower
-// minimum clips the bottom row, which is how the compact bar lost its progress bar and grip.
-const _: () = assert!(MINI_MIN_HEIGHT >= 76.0);
+const MINI_MIN_HEIGHT: f32 = 88.0;
+// Two 13 px text lines plus gaps, the 4 px progress track and the grip need ~81 logical
+// px; a lower minimum clips the bottom row, which is how the compact bar lost its
+// progress bar and grip.
+const _: () = assert!(MINI_MIN_HEIGHT >= 84.0);
 const MINI_MAX_HEIGHT: f32 = 520.0;
 const MINI_PILL_WIDTH_PX: f32 = 168.0;
 const MINI_PILL_HEIGHT_PX: f32 = 34.0;
@@ -520,7 +522,7 @@ impl Render for MiniView {
                 .border_1()
                 .border_color(theme.hairline)
                 .px_3()
-                .text_size(px(13.0))
+                .text_size(metrics::TEXT_BODY)
                 .text_color(theme.text_primary)
                 .cursor(CursorStyle::PointingHand)
                 // LG-010: the pill is tabbable; Enter/Space expands, Escape hides to tray.
@@ -556,7 +558,7 @@ impl Render for MiniView {
                     div()
                         .flex()
                         .items_center()
-                        .gap_1p5()
+                        .gap_2()
                         .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(theme.accent))
                         .child("LeanGet"),
                 )
@@ -603,18 +605,18 @@ impl Render for MiniView {
             div()
                 .flex()
                 .items_center()
-                .gap(px(2.5))
+                .gap(px(3.0))
                 .child(
                     div()
                         .w(px(2.0))
-                        .h(px(10.0))
+                        .h(px(12.0))
                         .rounded_sm()
                         .bg(theme.text_primary),
                 )
                 .child(
                     div()
                         .w(px(2.0))
-                        .h(px(10.0))
+                        .h(px(12.0))
                         .rounded_sm()
                         .bg(theme.text_primary),
                 )
@@ -654,7 +656,7 @@ impl Render for MiniView {
             .flex_col()
             .justify_between()
             .size_full()
-            .rounded(px(8.0))
+            .rounded(metrics::RADIUS_LG)
             .overflow_hidden()
             .bg(theme.bg.opacity(bg_alpha))
             .when(has_intake_pulse, |el| {
@@ -677,9 +679,9 @@ impl Render for MiniView {
                     this.mini_hide_to_tray(window);
                 }
             }))
-            .px_2p5()
-            .py_1p5()
-            .gap_1()
+            .px_3()
+            .py_2()
+            .gap_2()
             .cursor(CursorStyle::OpenHand)
             .on_hover(cx.listener(|this, hovered: &bool, _, _| {
                 this.hovered = *hovered;
@@ -839,11 +841,12 @@ impl Render for MiniView {
                         div()
                             .flex()
                             .flex_col()
+                            .gap_1()
                             .flex_1()
                             .min_w_0()
                             .child(
                                 div()
-                                    .text_size(px(13.0))
+                                    .text_size(metrics::TEXT_BODY)
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(theme.text_primary)
                                     .line_clamp(1)
@@ -854,7 +857,7 @@ impl Render for MiniView {
                             )
                             .child(tnum(
                                 div()
-                                    .text_size(px(13.0))
+                                    .text_size(metrics::TEXT_BODY)
                                     .text_color(theme.text_muted)
                                     .line_clamp(1)
                                     .text_ellipsis()
@@ -1022,14 +1025,13 @@ impl Render for MiniView {
                         .flex_1()
                         .min_h_0()
                         .overflow_y_scroll()
-                        .gap_1()
-                        .py_1()
+                        .gap_2()
                         .when(
                             detail_fallback && detail_snapshot_items.is_empty(),
                             |list| {
                                 list.child(
                                     div()
-                                        .text_size(px(13.0))
+                                        .text_size(metrics::TEXT_BODY)
                                         .text_color(theme.text_muted)
                                         .child("No active downloads"),
                                 )
@@ -1058,7 +1060,7 @@ impl Render for MiniView {
                         .when(detail_overflow > 0, |d| {
                             d.child(
                                 div()
-                                    .text_size(px(12.0))
+                                    .text_size(metrics::TEXT_CAPTION)
                                     .text_color(theme.text_muted)
                                     .child(format!("+{detail_overflow} more — open the full view")),
                             )
@@ -1069,7 +1071,7 @@ impl Render for MiniView {
                 div()
                     .flex()
                     .items_center()
-                    .gap_1p5()
+                    .gap_2()
                     .child(
                         div()
                             .flex_1()
@@ -1082,8 +1084,8 @@ impl Render for MiniView {
                     .child(
                         div()
                             .id("mini-resize-grip")
-                            .px_0p5()
-                            .text_size(px(13.0))
+                            .px_1()
+                            .text_size(metrics::TEXT_BODY)
                             .text_color(theme.text_muted)
                             .cursor(CursorStyle::ResizeUpLeftDownRight)
                             .on_mouse_down(
@@ -1400,8 +1402,8 @@ fn render_mini_detail_row(
         div()
             .flex()
             .w_full()
-            .h(px(3.0))
-            .gap(px(1.5))
+            .h(px(4.0))
+            .gap(px(2.0))
             .children(item.segment_progress.iter().map(|&p| {
                 div()
                     .flex_1()
@@ -1420,7 +1422,7 @@ fn render_mini_detail_row(
     } else {
         div()
             .w_full()
-            .h(px(3.0))
+            .h(px(4.0))
             .rounded_sm()
             .bg(theme.progress_track)
             .overflow_hidden()
@@ -1431,8 +1433,8 @@ fn render_mini_detail_row(
     div()
         .flex()
         .flex_col()
-        .gap_0p5()
-        .px_1p5()
+        .gap_1()
+        .px_2()
         .py_1()
         .rounded(metrics::RADIUS_MD)
         .bg(theme.surface.opacity(surface_alpha))
@@ -1448,7 +1450,7 @@ fn render_mini_detail_row(
                     div()
                         .flex_1()
                         .min_w_0()
-                        .text_size(px(13.0))
+                        .text_size(metrics::TEXT_BODY)
                         .text_color(theme.text_primary)
                         .line_clamp(1)
                         .text_ellipsis()
@@ -1458,14 +1460,14 @@ fn render_mini_detail_row(
                 )
                 .child(tnum(
                     div()
-                        .text_size(px(13.0))
+                        .text_size(metrics::TEXT_BODY)
                         .text_color(theme.text_muted)
                         .child(percent_text),
                 )),
         )
         .child(tnum(
             div()
-                .text_size(px(13.0))
+                .text_size(metrics::TEXT_BODY)
                 .text_color(theme.text_muted)
                 .line_clamp(1)
                 .text_ellipsis()
@@ -1609,7 +1611,7 @@ fn mini_btn_el(
         .bg(theme.surface_alt.opacity(surface_alpha))
         .border_1()
         .border_color(theme.hairline)
-        .text_size(px(13.0))
+        .text_size(metrics::TEXT_BODY)
         .text_color(theme.text_primary)
         .cursor_pointer()
         .hover(|s| s.bg(theme.surface_hover))
