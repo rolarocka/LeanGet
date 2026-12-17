@@ -262,10 +262,11 @@ still present; owner decision from the 2026-12-01 audit still open). History was
   button.
 - The copyright line "Copyright © 2026 rolarocka" uses the GitHub handle because no real name is in
   the repository. The owner may want to change it (`src/ui/legal.rs`, `README.md`).
-- Icon provenance (LG-035): the SVGs in `resources/icons/` are simple hand-written paths made
-  for LeanGet. Provenance of `resources/leanget.ico` and `extension/icons/*` is **undocumented**
-  in the repo (open question since before 2026-12-01); `THIRD_PARTY_NOTICES.md` section 3 records
-  exactly that — redraw or establish provenance before a store submission relies on them.
+- Icon provenance (LG-035): the UI SVGs in `resources/icons/` and the app icon master
+  `resources/icons/app-icon.svg` are hand-written for LeanGet (2026-12-11). `resources/leanget.ico`
+  and `extension/icons/icon-{16,48,128}.png` are generated deterministically from `app-icon.svg` by
+  `packaging/gen_app_icons.py` (stdlib-only), replacing the earlier undocumented binaries; recorded
+  in `THIRD_PARTY_NOTICES.md` section 3.
 
 ## 7. Browser extension setup flow (Settings → Browser)
 
@@ -358,7 +359,7 @@ attempt's error is kept in the log only (`a_successful_window_retry_is_not_repor
   published release.
 - Possible next steps: re-run the release through Actions once the quota is back (the workflow
   packs the same files as `release-local.ps1`; the tag/version check is now in `release.yml`);
-  decide on provenance of icons; make the repository public when the owner says so (run section 5
+  make the repository public when the owner says so (run section 5
   again first); after that, verify the in-app update check finds the newest release.
 - **Resolved by the 0.1.5 hardening pass (section 21), not yet verified live:** the persister-hang
   item from section 13 (shutdown now detaches a wedged fsync after the flush timeout) and the
