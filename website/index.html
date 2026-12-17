@@ -94,6 +94,7 @@
   .defs dt{font-weight:600;padding:20px 0;border-top:1px solid var(--line)}
   .defs dd{margin:0;color:var(--muted);padding:20px 0;border-top:1px solid var(--line)}
   .defs dd em{color:var(--text);font-style:normal}
+  .feat-sub{font-size:19px;letter-spacing:-.01em;margin:56px 0 4px}
 
   /* segment illustration */
   .lab-grid{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.1fr);gap:48px;align-items:start}
@@ -269,17 +270,41 @@
       <dt data-i18n="f2Title">Resume after anything</dt>
       <dd data-i18n="f2Text">Pause, crash, reboot, come back days later. Progress is stored next to the partial file, and strict <code>If-Range</code> checks make sure the file on the server is still the same one before LeanGet reuses a single byte.</dd>
       <dt data-i18n="f3Title">Browser handoff</dt>
-      <dd data-i18n="f3Text">The extension passes large downloads to LeanGet together with cookies, referrer and user-agent, so downloads behind a login work. <code>Alt+Click</code> lets the browser keep a file instead. The Batch Link Grabber collects up to 200 links from a page, filtered by type. Cookies stay in memory and are never written to disk.</dd>
+      <dd data-i18n="f3Text">The extension passes downloads of 1&nbsp;MB and up to LeanGet together with cookies, referrer and user-agent, so downloads behind a login work; smaller files stay in the browser. A context-menu entry sends a link to LeanGet on demand, and <code>Alt+Click</code> lets the browser keep a file instead. The Batch Link Grabber collects up to 200 links from a page, filtered by type. Cookies stay in memory and are never written to disk.</dd>
       <dt data-i18n="f4Title">Mini View and tray</dt>
       <dd data-i18n="f4Text">A small always-on-top bar that snaps to screen edges and shrinks to a pill when idle. Or close the window to the tray: the windows go away, the downloads keep running.</dd>
       <dt data-i18n="f5Title">SHA-256 check</dt>
       <dd data-i18n="f5Text">Paste a hash along with the link and LeanGet shows <em>Verified</em> or <em>Mismatch</em> when the file lands. Every LeanGet release ships a <code>SHA256SUMS.txt</code> for the same reason.</dd>
       <dt data-i18n="f6Title">Look inside remote ZIPs</dt>
-      <dd data-i18n="f6Text">LeanGet can list the contents of a <code>.zip</code> on a server with a few small range requests and download only the entries you pick. Finished archives can be extracted automatically.</dd>
+      <dd data-i18n="f6Text">LeanGet can list the contents of a <code>.zip</code> on a server with a few small range requests and download only the entries you pick.</dd>
       <dt data-i18n="f7Title">Schedule and speed limit</dt>
       <dd data-i18n="f7Text">Queued downloads can wait for a time window — for example overnight, also across midnight. A global speed limiter and a one-click Focus mode keep the connection usable for everything else.</dd>
       <dt data-i18n="f8Title">Polite to servers</dt>
       <dd data-i18n="f8Text">Retries honor <code>Retry-After</code>, hosts that answer <code>429</code> or <code>503</code> get backed off, and an expired signed link falls back instead of failing outright.</dd>
+    </dl>
+
+    <h3 class="feat-sub" data-i18n="featMoreTitle">More details</h3>
+    <dl class="defs">
+      <dt data-i18n="f9Title">Site rules per domain</dt>
+      <dd data-i18n="f9Text">Set rules for individual domains, so downloads from a site are handled the way you configured for that site — not with one global setting for everything.</dd>
+      <dt data-i18n="f10Title">Auto-extract archives</dt>
+      <dd data-i18n="f10Text"><code>ZIP</code>, <code>TAR.GZ</code>, <code>TGZ</code> and <code>TAR</code> archives can be extracted automatically when they finish. Extraction is path-safe: entries cannot write outside the target folder. Optionally, the archive goes to the Recycle Bin afterwards.</dd>
+      <dt data-i18n="f11Title">Mark of the Web</dt>
+      <dd data-i18n="f11Text">Downloaded files carry the Mark of the Web, the same marker a browser sets — so Windows and Office apply their usual checks to files from the internet.</dd>
+      <dt data-i18n="f12Title">Taskbar progress and flash</dt>
+      <dd data-i18n="f12Text">The taskbar button shows overall progress while downloads run and flashes when one finishes. No need to keep the window in front.</dd>
+      <dt data-i18n="f13Title">Sleep inhibitor and Do Not Disturb</dt>
+      <dd data-i18n="f13Text">While downloads are running, LeanGet keeps the PC from going to sleep. And when a fullscreen app or game is in front, notifications stay quiet.</dd>
+      <dt data-i18n="f14Title">After-completion hooks</dt>
+      <dd data-i18n="f14Text">When everything is done, LeanGet can open the download folder, put the PC to sleep or shut it down — with a countdown first, so it never happens by surprise.</dd>
+      <dt data-i18n="f15Title">Clipboard sniffer</dt>
+      <dd data-i18n="f15Text">Copy a download link and LeanGet notices it in the clipboard, so it can be taken over directly instead of pasted by hand.</dd>
+      <dt data-i18n="f16Title">Duplicate guard</dt>
+      <dd data-i18n="f16Text">If the same download is already in the list, the duplicate guard catches it before the file is fetched twice.</dd>
+      <dt data-i18n="f17Title">Delta updates</dt>
+      <dd data-i18n="f17Text">Updates are checked only when you ask. When one is available, LeanGet downloads just the changed parts — a delta update from a signed feed, not the whole package again.</dd>
+      <dt data-i18n="f18Title">HTTP proxy</dt>
+      <dd data-i18n="f18Text">Downloads can go through an HTTP proxy if your network requires one. The credentials for it are stored DPAPI-sealed.</dd>
     </dl>
   </section>
 
@@ -663,17 +688,38 @@
     f2Title:`Resume after anything`,
     f2Text:`Pause, crash, reboot, come back days later. Progress is stored next to the partial file, and strict <code>If-Range</code> checks make sure the file on the server is still the same one before LeanGet reuses a single byte.`,
     f3Title:`Browser handoff`,
-    f3Text:`The extension passes large downloads to LeanGet together with cookies, referrer and user-agent, so downloads behind a login work. <code>Alt+Click</code> lets the browser keep a file instead. The Batch Link Grabber collects up to 200 links from a page, filtered by type. Cookies stay in memory and are never written to disk.`,
+    f3Text:`The extension passes downloads of 1&nbsp;MB and up to LeanGet together with cookies, referrer and user-agent, so downloads behind a login work; smaller files stay in the browser. A context-menu entry sends a link to LeanGet on demand, and <code>Alt+Click</code> lets the browser keep a file instead. The Batch Link Grabber collects up to 200 links from a page, filtered by type. Cookies stay in memory and are never written to disk.`,
     f4Title:`Mini View and tray`,
     f4Text:`A small always-on-top bar that snaps to screen edges and shrinks to a pill when idle. Or close the window to the tray: the windows go away, the downloads keep running.`,
     f5Title:`SHA-256 check`,
     f5Text:`Paste a hash along with the link and LeanGet shows <em>Verified</em> or <em>Mismatch</em> when the file lands. Every LeanGet release ships a <code>SHA256SUMS.txt</code> for the same reason.`,
     f6Title:`Look inside remote ZIPs`,
-    f6Text:`LeanGet can list the contents of a <code>.zip</code> on a server with a few small range requests and download only the entries you pick. Finished archives can be extracted automatically.`,
+    f6Text:`LeanGet can list the contents of a <code>.zip</code> on a server with a few small range requests and download only the entries you pick.`,
     f7Title:`Schedule and speed limit`,
     f7Text:`Queued downloads can wait for a time window — for example overnight, also across midnight. A global speed limiter and a one-click Focus mode keep the connection usable for everything else.`,
     f8Title:`Polite to servers`,
     f8Text:`Retries honor <code>Retry-After</code>, hosts that answer <code>429</code> or <code>503</code> get backed off, and an expired signed link falls back instead of failing outright.`,
+    featMoreTitle:`More details`,
+    f9Title:`Site rules per domain`,
+    f9Text:`Set rules for individual domains, so downloads from a site are handled the way you configured for that site — not with one global setting for everything.`,
+    f10Title:`Auto-extract archives`,
+    f10Text:`<code>ZIP</code>, <code>TAR.GZ</code>, <code>TGZ</code> and <code>TAR</code> archives can be extracted automatically when they finish. Extraction is path-safe: entries cannot write outside the target folder. Optionally, the archive goes to the Recycle Bin afterwards.`,
+    f11Title:`Mark of the Web`,
+    f11Text:`Downloaded files carry the Mark of the Web, the same marker a browser sets — so Windows and Office apply their usual checks to files from the internet.`,
+    f12Title:`Taskbar progress and flash`,
+    f12Text:`The taskbar button shows overall progress while downloads run and flashes when one finishes. No need to keep the window in front.`,
+    f13Title:`Sleep inhibitor and Do Not Disturb`,
+    f13Text:`While downloads are running, LeanGet keeps the PC from going to sleep. And when a fullscreen app or game is in front, notifications stay quiet.`,
+    f14Title:`After-completion hooks`,
+    f14Text:`When everything is done, LeanGet can open the download folder, put the PC to sleep or shut it down — with a countdown first, so it never happens by surprise.`,
+    f15Title:`Clipboard sniffer`,
+    f15Text:`Copy a download link and LeanGet notices it in the clipboard, so it can be taken over directly instead of pasted by hand.`,
+    f16Title:`Duplicate guard`,
+    f16Text:`If the same download is already in the list, the duplicate guard catches it before the file is fetched twice.`,
+    f17Title:`Delta updates`,
+    f17Text:`Updates are checked only when you ask. When one is available, LeanGet downloads just the changed parts — a delta update from a signed feed, not the whole package again.`,
+    f18Title:`HTTP proxy`,
+    f18Text:`Downloads can go through an HTTP proxy if your network requires one. The credentials for it are stored DPAPI-sealed.`,
     labTitle:`How the segments work`,
     labSub:`Not a benchmark — an illustration of the work-stealing described above. Pick a segment count and run it.`,
     p1:`<b>Work-stealing:</b> a finished worker splits the biggest remaining range and takes the back half.`,
@@ -759,17 +805,38 @@
     f2Title:`Fortsetzen nach allem`,
     f2Text:`Pause, Absturz, Neustart, Tage später weitermachen. Der Fortschritt liegt neben der Teildatei, und strikte <code>If-Range</code>-Prüfungen stellen sicher, dass die Datei auf dem Server noch dieselbe ist, bevor LeanGet ein einziges Byte wiederverwendet.`,
     f3Title:`Browser-Übergabe`,
-    f3Text:`Die Erweiterung übergibt große Downloads samt Cookies, Referrer und User-Agent an LeanGet, sodass auch Downloads hinter einem Login funktionieren. Mit <code>Alt+Klick</code> behält der Browser eine Datei stattdessen selbst. Der Batch Link Grabber sammelt bis zu 200 Links von einer Seite, gefiltert nach Typ. Cookies bleiben im Arbeitsspeicher und werden nie auf die Festplatte geschrieben.`,
+    f3Text:`Die Erweiterung übergibt Downloads ab 1&nbsp;MB samt Cookies, Referrer und User-Agent an LeanGet, sodass auch Downloads hinter einem Login funktionieren; kleinere Dateien bleiben im Browser. Über einen Eintrag im Kontextmenü geht ein Link auf Wunsch an LeanGet, und mit <code>Alt+Klick</code> behält der Browser eine Datei stattdessen selbst. Der Batch Link Grabber sammelt bis zu 200 Links von einer Seite, gefiltert nach Typ. Cookies bleiben im Arbeitsspeicher und werden nie auf die Festplatte geschrieben.`,
     f4Title:`Mini View und Tray`,
     f4Text:`Eine kleine, immer oben schwebende Leiste, die an Bildschirmrändern einrastet und im Leerlauf zur Pille schrumpft. Oder das Fenster in den Tray schließen: Die Fenster verschwinden, die Downloads laufen weiter.`,
     f5Title:`SHA-256-Prüfung`,
     f5Text:`Füge einen Hash zum Link hinzu, und LeanGet zeigt <em>Verified</em> oder <em>Mismatch</em>, sobald die Datei da ist. Jedes LeanGet-Release enthält aus demselben Grund eine <code>SHA256SUMS.txt</code>.`,
     f6Title:`In entfernte ZIPs schauen`,
-    f6Text:`LeanGet kann den Inhalt einer <code>.zip</code> auf einem Server mit ein paar kleinen Range-Requests auflisten und nur die Einträge herunterladen, die du auswählst. Fertige Archive können automatisch entpackt werden.`,
+    f6Text:`LeanGet kann den Inhalt einer <code>.zip</code> auf einem Server mit ein paar kleinen Range-Requests auflisten und nur die Einträge herunterladen, die du auswählst.`,
     f7Title:`Zeitplan und Geschwindigkeitslimit`,
     f7Text:`Downloads in der Warteschlange können auf ein Zeitfenster warten — zum Beispiel über Nacht, auch über Mitternacht hinweg. Ein globaler Geschwindigkeitsbegrenzer und ein Fokus-Modus per Klick halten die Verbindung für alles andere nutzbar.`,
     f8Title:`Höflich zu Servern`,
     f8Text:`Wiederholungen beachten <code>Retry-After</code>, Hosts mit <code>429</code> oder <code>503</code> werden gedrosselt, und ein abgelaufener signierter Link hat einen Fallback, statt gleich zu scheitern.`,
+    featMoreTitle:`Weitere Details`,
+    f9Title:`Regeln pro Domain`,
+    f9Text:`Lege Regeln für einzelne Domains fest, sodass Downloads von einer Seite so behandelt werden, wie du es für diese Seite eingestellt hast — nicht mit einer globalen Einstellung für alles.`,
+    f10Title:`Archive automatisch entpacken`,
+    f10Text:`<code>ZIP</code>-, <code>TAR.GZ</code>-, <code>TGZ</code>- und <code>TAR</code>-Archive können nach dem Download automatisch entpackt werden. Das Entpacken ist pfadsicher: Einträge können nicht außerhalb des Zielordners schreiben. Optional landet das Archiv danach im Papierkorb.`,
+    f11Title:`Mark of the Web`,
+    f11Text:`Heruntergeladene Dateien tragen die Mark of the Web, dieselbe Markierung, die auch ein Browser setzt — so wenden Windows und Office ihre üblichen Prüfungen für Dateien aus dem Internet an.`,
+    f12Title:`Fortschritt und Blinken in der Taskleiste`,
+    f12Text:`Der Taskleisten-Button zeigt den Gesamtfortschritt, während Downloads laufen, und blinkt, wenn einer fertig ist. Das Fenster muss dafür nicht im Vordergrund sein.`,
+    f13Title:`Sleep-Inhibitor und Nicht stören`,
+    f13Text:`Während Downloads laufen, verhindert LeanGet, dass der PC in den Ruhezustand geht. Und wenn eine Vollbild-App oder ein Spiel im Vordergrund ist, bleiben Benachrichtigungen still.`,
+    f14Title:`Aktionen nach Abschluss`,
+    f14Text:`Wenn alles fertig ist, kann LeanGet den Download-Ordner öffnen, den PC in den Ruhezustand versetzen oder herunterfahren — mit Countdown davor, damit es nie überraschend passiert.`,
+    f15Title:`Zwischenablage-Sniffer`,
+    f15Text:`Kopiere einen Download-Link, und LeanGet erkennt ihn in der Zwischenablage, sodass er direkt übernommen werden kann, ohne ihn manuell einzufügen.`,
+    f16Title:`Duplikat-Schutz`,
+    f16Text:`Ist derselbe Download schon in der Liste, fängt der Duplikat-Schutz ihn ab, bevor die Datei zweimal geladen wird.`,
+    f17Title:`Delta-Updates`,
+    f17Text:`Nach Updates wird nur gesucht, wenn du es auslöst. Ist eines verfügbar, lädt LeanGet nur die geänderten Teile — ein Delta-Update über einen signierten Feed, nicht das ganze Paket noch einmal.`,
+    f18Title:`HTTP-Proxy`,
+    f18Text:`Downloads können über einen HTTP-Proxy laufen, falls dein Netzwerk einen erfordert. Die Zugangsdaten dafür sind per DPAPI versiegelt gespeichert.`,
     labTitle:`So arbeiten die Segmente`,
     labSub:`Kein Benchmark — eine Illustration des oben beschriebenen Work-Stealings. Segmentanzahl wählen und starten.`,
     p1:`<b>Work-Stealing:</b> Ein fertiger Worker teilt den größten verbleibenden Bereich und übernimmt die hintere Hälfte.`,
