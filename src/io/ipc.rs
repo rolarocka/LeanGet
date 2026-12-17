@@ -1734,10 +1734,21 @@ mod tests {
         assert!(!dacl.is_null(), "the discovery file has no DACL");
 
         let current = sid_from_string(&current_user_sid_string().expect("current SID"));
-        // SAFETY: both SIDs are valid allocations owned by this test for the comparison.
+        let token_owner = current_token_owner_sid_string()
+            .ok()
+            .map(|s| sid_from_string(&s));
+        // SAFETY: all SIDs are valid allocations owned by this test for the comparisons.
+        // A file created without an explicit owner gets the token owner (the user for
+        // a normal token, BUILTIN\\Administrators for an elevated one, as on CI
+        // runners), so either identity of the current token proves ownership — the
+        // same rule `file_is_owned_by_current_user` applies in production (section 99).
+        let owned_by_user = unsafe { EqualSid(owner, current) }.is_ok();
+        let owned_by_token_owner = token_owner
+            .as_ref()
+            .is_some_and(|sid| unsafe { EqualSid(owner, *sid) }.is_ok());
         assert!(
-            unsafe { EqualSid(owner, current) }.is_ok(),
-            "the discovery file must be owned by the current user"
+            owned_by_user || owned_by_token_owner,
+            "the discovery file must be owned by the current user or token owner"
         );
         assert_pipe_dacl_aces(dacl);
 
@@ -1745,6 +1756,9 @@ mod tests {
         unsafe {
             let _ = LocalFree(Some(HLOCAL(descriptor.0)));
             let _ = LocalFree(Some(HLOCAL(current.0)));
+            if let Some(sid) = token_owner {
+                let _ = LocalFree(Some(HLOCAL(sid.0)));
+            }
         }
         assert!(!file_is_owned_by_current_user(&dir.join("missing")));
         let _ = fs::remove_dir_all(&dir);
