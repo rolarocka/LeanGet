@@ -175,3 +175,7 @@ Copyright © 2026 rolarocka. LeanGet is free software and comes with **absolutel
 - **Changelog:** [CHANGELOG.md](CHANGELOG.md)
 
 License, privacy policy and third-party licenses are also embedded in `leanget.exe`: open **Settings → About** to read them offline.
+
+## Support
+
+Questions or problems? Email [rr.ai.support@gmail.com](mailto:rr.ai.support@gmail.com) or open a GitHub issue. The project website is [leanget.pages.dev](https://leanget.pages.dev).
