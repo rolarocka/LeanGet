@@ -70,6 +70,11 @@ pub fn rename_with_retry_unless<F: Fn() -> bool>(
         });
     }
     for (attempt, delay_ms) in BACKOFF_MS.iter().enumerate() {
+        // Re-check before every attempt: a gate claimed during the previous
+        // backoff sleep must not let this attempt publish anyway.
+        if aborted() {
+            break;
+        }
         match fs::rename(from, to) {
             Ok(()) => return Ok(()),
             Err(err) if is_transient_windows_lock(&err) && attempt + 1 < BACKOFF_MS.len() => {

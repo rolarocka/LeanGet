@@ -1356,10 +1356,12 @@ mod tests {
         let power_firing = Arc::new(AtomicBool::new(false));
         let final_flush_done = Arc::new(AtomicBool::new(false));
         let ready = Arc::new(AtomicBool::new(false));
+        let release_holder = Arc::new(AtomicBool::new(false));
         let holder = {
             let lock_part = part_path.clone();
             let ready = Arc::clone(&ready);
             let abort_flag = Arc::clone(&shutting_down);
+            let release_holder = Arc::clone(&release_holder);
             std::thread::spawn(move || {
                 // No sharing at all: renaming this .part fails with a
                 // sharing violation for as long as the holder lives.
@@ -1371,6 +1373,12 @@ mod tests {
                 ready.store(true, Ordering::SeqCst);
                 std::thread::sleep(Duration::from_millis(200));
                 abort_flag.store(true, Ordering::SeqCst);
+                // Keep holding the lock until finalize has returned: dropping
+                // the file right after setting the flag races the next rename
+                // attempt, which may then legitimately succeed (CI flake).
+                while !release_holder.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
                 drop(file);
             })
         };
@@ -1385,6 +1393,7 @@ mod tests {
             &power_firing,
             &final_flush_done,
         );
+        release_holder.store(true, Ordering::SeqCst);
         holder.join().expect("holder thread");
         assert!(
             matches!(result, Err(TaskAbort::Paused)),
