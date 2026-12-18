@@ -110,6 +110,10 @@ jobs:
           } else {
             Write-Host "No published release for $tag yet."
           }
+          # The runner appends `exit $LASTEXITCODE` to every pwsh step; a 404 from
+          # `gh api` above (no release yet) would otherwise fail this step despite
+          # the handled branch (same trap as the whitespace step below).
+          $global:LASTEXITCODE = 0
 
       - name: Formatting
         shell: pwsh
