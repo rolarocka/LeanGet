@@ -5611,3 +5611,21 @@ re-hash of `releases.win.json` matches; anonymous feed 302 and latest-release AP
 signed-feed, digest-verified nupkgs, but the pin should be raised deliberately
 (velopack 1.3.x, three pin sites + nupkg hash). `grid 0.18.0` (via GPUI 0.2.2) medium
 alert is upstream-only (patched in grid 1.0.1). The `audit-dependencies` job passes.
+
+## 103. Winget package submitted for 0.1.14 - 2026-12-18
+
+**Winget submission:** package `rolarocka.LeanGet` version `0.1.14` submitted to
+`microsoft/winget-pkgs` as [PR #510225](https://github.com/microsoft/winget-pkgs/pull/510225)
+(four manifests under `manifests/r/rolarocka/LeanGet/0.1.14/`: version, installer,
+`en-US` defaultLocale, `de-DE` locale; ManifestVersion 1.10.0). The installer manifest
+points at the v0.1.14 Velopack `LeanGet.App-win-Setup.exe` release asset (x64, user scope,
+`--silent`, `elevationProhibited`, MinimumOSVersion 10.0.22000.0) with SHA-256
+`B2A858D962E7052443EB3EBEF764242637BA0777F1D790DB64C335A619D861A0` from the GitHub asset
+digest. Microsoft CLA agreement was given in the PR. Status at submission: **pending**
+Microsoft validation/moderation - LeanGet is not installable via Winget until the PR merges,
+so README/website must not claim `winget install` yet. Local `winget validate` is
+**UNVERIFIED**: the owner's Windows 11 IoT LTSC machine has no App Installer/`winget`
+binary, so validation is left to the winget-pkgs CI. The binaries are not code-signed, so
+SmartScreen/moderation friction on a new package is expected. For each new release, copy the
+manifest folder and update `PackageVersion`, `InstallerUrl`, `InstallerSha256` and
+`ReleaseDate`, then submit a new PR (or `wingetcreate update` once the package exists).

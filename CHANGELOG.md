@@ -4,6 +4,9 @@ All notable changes to **LeanGet** are documented in this file.
 
 ## [Unreleased]
 
+### Added
+- **Winget package submitted:** `rolarocka.LeanGet` 0.1.14 manifests submitted to `microsoft/winget-pkgs` ([PR #510225](https://github.com/microsoft/winget-pkgs/pull/510225)); pending Microsoft validation/moderation, not yet installable via Winget (RUNBOOK section 103).
+
 ## [0.1.14] - 2026-12-18
 
 ### Fixed
