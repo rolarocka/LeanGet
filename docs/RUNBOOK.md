@@ -16,7 +16,7 @@ LG-001–LG-015 and a local rebuild with an Ed25519-signed feed (sections 25, 24
 
 | Item | State |
 |---|---|
-| Version | `main` is at **0.1.13**; GitHub Release **v0.1.13** is published 2026-12-16 (tag `v0.1.13` -> `edf7181`, local build, section 100), marked *Latest*: Setup SHA-256 `26f45cfb…`, portable ZIP `97793198…`, full nupkg `40d5d722…`, delta 0.1.12->0.1.13 `ea630966…`, all digests verified against `SHA256SUMS.txt`, signed feed incl. `releases.win.json.sig`. Includes the delta-update digest fix (section 100) and 0.1.12's elevated-start owner-check fix (section 99). Earlier releases: **v0.1.12** (2026-12-16, tag `v0.1.12` -> `72bb0ff`, section 99), **v0.1.11** (2026-12-16, tag `v0.1.11` -> `9861c0b`, section 98), **v0.1.10** (2026-12-15, tag `v0.1.10` -> `a9a06ec`, section 96; contains 0.1.8 and 0.1.9), **v0.1.7** (2026-12-06, tag `v0.1.7` -> `a29451e`, section 23; contains 0.1.5 and 0.1.6), `v0.1.4` (2026-12-02, `45a6bb2`, Setup `959a4117.e11baf`) and `v0.1.0`-`v0.1.3` (0.1.0-0.1.2 need the VC++ runtime, section 10). Version sites: `Cargo.toml`, `Cargo.lock`, extension `manifest.json`, `website/index.html`. |
+| Version | `main` is at **0.1.14**; GitHub Release **v0.1.14** is published 2026-12-18 (annotated tag `v0.1.14` -> `c5bbb08`, GitHub Actions run `50190838425`, section 102), marked *Latest*: Setup SHA-256 `b2a858d9…`, portable ZIP `1f788385…`, full nupkg `964d57f4…`, delta 0.1.13->0.1.14 `894e351d…`, all digests verified against `SHA256SUMS.txt`, signed feed incl. `releases.win.json.sig`. Contains the hardening pass, the fresh-install close default, the MiniView spacing rhythm and the CI gate fixes (section 102). Earlier releases: **v0.1.13** (2026-12-16, tag `v0.1.13` -> `edf7181`, section 100), **v0.1.12** (2026-12-16, tag `v0.1.12` -> `72bb0ff`, section 99), **v0.1.11** (2026-12-16, tag `v0.1.11` -> `9861c0b`, section 98), **v0.1.10** (2026-12-15, tag `v0.1.10` -> `a9a06ec`, section 96; contains 0.1.8 and 0.1.9), **v0.1.7** (2026-12-06, tag `v0.1.7` -> `a29451e`, section 23; contains 0.1.5 and 0.1.6), `v0.1.4` (2026-12-02, `45a6bb2`, Setup `959a4117.e11baf`) and `v0.1.0`-`v0.1.3` (0.1.0-0.1.2 need the VC++ runtime, section 10). Version sites: `Cargo.toml`, `Cargo.lock`, extension `manifest.json`, `website/index.html`. |
 | Repository | GitHub `rolarocka/LeanGet`, public 2026-12-15..2026-12-17 (Gate 1, section 96), private 2026-12-17..2026-12-18 (section 101), **public again since 2026-12-18**: anonymous `releases/latest/download/…` answers 302 and `api.github.com/repos/rolarocka/LeanGet/releases/latest` 200 (verified 2026-12-18), so the in-app update check reaches the live feed and store submission is no longer blocked on a public privacy URL. Only `main` exists; work lands there directly (section 2). |
 | GitHub Actions | **Working again (2026-12-06).** The `v0.1.7` tag run `47649964205` executed the pipeline and failed only in *Tracked-file whitespace*, because the runner appends `exit $LASTEXITCODE` to every pwsh step and `git grep` exits 1 on a clean scan; fixed in `0266bff`. The billing block from November no longer applies. A tag push now starts a real build; since 2026-12-09 the job refuses to publish when the tag already has release assets (asset immutability, AIO P2-2), and `SHA256SUMS.txt` records the source commit (section 27). The 2026-12-14 branch dispatches and the `v0.1.10` tag run `49665400063` (2026-12-15) were not started because GitHub Actions was billing-blocked at that time (account payment/spending limit; check-run annotation). The `v0.1.11` tag run `49671465669` (2026-12-16) passed `audit-dependencies` and stopped in `build-windows` at *Refuse to replace an already published release* (the release already had its assets), publish skipped (section 98). The `v0.1.11` tag run `49671465669` (2026-12-16) passed `audit-dependencies` and stopped in `build-windows` at *Refuse to replace an already published release*, publish skipped (section 98); the `v0.1.12` tag run `49744327808` behaved the same way (section 99); the `v0.1.13` tag run `49749455082` passed both audit jobs (`audit-dependencies`, `Security audit`) and stopped in `build-windows` at *Refuse to replace an already published release* (section 100). |
 | Release assets | `LeanGet.App-win-Setup.exe`, `LeanGet.App-<version>-full.nupkg` (plus `-delta.nupkg` when the previous Velopack release could be downloaded), `releases.win.json`, `assets.win.json`, `RELEASES`, `LeanGet-v<version>-win64-portable.zip`, `SHA256SUMS.txt`, built by `packaging/release-local.ps1`. The standalone exe is no longer published (decided 2026-12-01). |
@@ -5563,3 +5563,51 @@ version high-water mark, `src/core/app_update.rs`) and the IPC discovery file
 notes the 404 update-check behaviour while the repo is private; the intro drops the "open-source"
 claim and names the `GPL-3.0-only` license; last-updated date 2026-12-17. Docs-only change: no
 code or test change; trailing-whitespace gate clean.
+
+## 102. cargo fmt gate sharpened, fresh-install close default, MiniView spacing rhythm, release 0.1.14 - 2026-12-18
+
+**`cargo fmt --check` is now a hard gate** locally (`scripts/verify.ps1`, first gate,
+fail-fast) and in `release.yml` (`continue-on-error` removed; `653e875`), enabled by the
+repo-wide formatting cleanup `4e9dfa8`. CI proof under the pinned 1.100.1 toolchain:
+Formatting step green in runs `50181893201`/`50187637628`/`50190838425`.
+
+**Three CI-only defects found and fixed by dry runs** (local gates passed throughout):
+the discovery-owner ACL test asserted the user SID only, but elevated tokens (GitHub
+runners) own new files as `BUILTIN\Administrators` — test now mirrors the section 99
+user-or-token-owner rule (`c1247e1`); the finalize-rename abort test raced the holder
+releasing the lock, and `rename_with_retry_unless` only checked the abort gate after
+failed attempts — now re-checked before every attempt and the test holds the lock until
+finalize returns (`0ca6a66`, 5/5 local repeats pass); the release immutability gate
+leaked `gh api`'s expected 404 exit code into the runner-appended step exit, failing
+every first-time tag run before building (dry runs skip the step) — now resets
+`$LASTEXITCODE` (`c5bbb08`). The first `v0.1.14` tag run (`50190118933`) hit exactly
+that; the tag was moved to `c5bbb08` before anything was published (no release or
+assets existed), then run `50190838425` published cleanly.
+
+**Fresh installs quit on close** (`c437503`): factory default `CloseBehavior::Quit`
+instead of silently minimizing to tray on the first X click; existing configs keep
+their saved choice, "Close → Tray" remains a Settings option, `.part` resume unchanged.
+
+**MiniView spacing rhythm rebuilt on the base-4 grid** (`80cdee8`): root insets/gaps
+12/8/8, header title gap, detail list/row spacing aligned, all progress bars 4px,
+radius/text sizes via `metrics` tokens, compact bar 76px -> 88px. Density remains
+MainView-only by design. Rendered appearance is **UNVERIFIED** (source audit + gates;
+no screenshot stage covers the MiniView).
+
+**Repository public again since 2026-12-18:** standard GitHub-hosted runners are free
+for public repositories (GitHub billing docs), so the December billing block (private
+repo) no longer applies — evidence: runs `50181893201` onwards execute immediately.
+Status snapshot/section 4 synced (`b0839f1`); historical section 101 unchanged.
+
+**Release 0.1.14** (tag `v0.1.14` -> `c5bbb08`, run `50190838425`): Setup `b2a858d9…`,
+portable ZIP `1f788385…`, full nupkg `964d57f4…`, delta 0.1.13->0.1.14 `894e351d…`,
+signed feed + `.sig`; `SHA256SUMS.txt` binds source commit and workflow run; spot
+re-hash of `releases.win.json` matches; anonymous feed 302 and latest-release API
+`v0.1.14` verified 2026-12-18. Local `verify.ps1` 13/13 PASS on the final trees.
+
+**Open follow-ups (Dependabot, generated when the repo went public):** `zip 8.6.0`
+(via pinned `velopack 1.2.161`) has open GHSA alerts (critical/high; patched in zip
+9.x) — LeanGet's own archive code uses `zip 9.9.0`, and Velopack only extracts
+signed-feed, digest-verified nupkgs, but the pin should be raised deliberately
+(velopack 1.3.x, three pin sites + nupkg hash). `grid 0.18.0` (via GPUI 0.2.2) medium
+alert is upstream-only (patched in grid 1.0.1). The `audit-dependencies` job passes.
