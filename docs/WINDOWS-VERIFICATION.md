@@ -1,9 +1,11 @@
 # Windows-only verification checklist: update, tray, IPC/DACL
 
-Status: **PARTIALLY VERIFIED on Windows 11 (2026-12-09, commit `9f0549a`).** Sections 4-6 have
-observed evidence below and in `docs/RUNBOOK.md` section 28. Sections 0-3 (feed, installer, update)
-still need owner decisions, and the GUI-visual items stay UNVERIFIED. Tick an item only with the
-observed evidence named next to it.
+Status: **PARTIALLY VERIFIED on Windows 11 (updated 2026-12-19; covers `9f0549a` host checks, `v0.1.12`/`v0.1.13` Windows Sandbox runs, `v0.1.14` release provenance, and `87a96cf` CI/smoke gates).**
+Sections 0, 1 (most), 3 (apply-on-exit), 5 (ACL/DACL) and 6 (seeded sweep) have observed evidence
+below and in `docs/history/2026.md` (sections 28, 99, 100, 102). The Settings -> Updates click path
+(section 2), tamper/missing/restart-to-apply UI checks (section 3), GUI-visual tray items (section 4),
+closed-app auto-launch / second-user IPC refusal (section 5), and a real finalization-crash sweep
+(section 6) remain **UNVERIFIED**. Tick an item only with the observed evidence named next to it.
 
 Use a **Windows Sandbox** (or a disposable VM) with a fresh profile. An installed copy writes to
 `%APPDATA%\LeanGet\`; the portable copy writes to `<exe>\data\`. Never run these steps against the
@@ -11,29 +13,50 @@ owner's real profile except the final, explicitly requested smoke.
 
 ## 0. Preconditions and provenance
 
-- [ ] Build provenance is clear: `git rev-parse HEAD` equals the `# source-commit:` line in
+- [x] Build provenance is clear: `git rev-parse HEAD` equals the `# source-commit:` line in
       `SHA256SUMS.txt`, and the tag equals the `Cargo.toml` version (release workflow gate,
-      AIO P2-2). Evidence: both lines copied into the run notes.
-- [ ] The release assets were never replaced in place: the CI run says "publishing its first and
+      AIO P2-2).
+      PASS 2026-12-18 (`v0.1.14`, annotated tag `v0.1.14` -> `c5bbb08`, GitHub Actions run
+      `50190838425`, `docs/history/2026.md` section 102).
+- [x] The release assets were never replaced in place: the CI run says "publishing its first and
       only assets", or the release is a fresh version. If assets were replaced, stop - the digest
       provenance claim is broken (P2-2).
-- [ ] Update end-to-end needs a **published, non-draft, non-prerelease** release in a public
+      PASS 2026-12-18 (`v0.1.14` run `50190838425` published first and only assets; immutability
+      refusal also verified on `v0.1.11`–`v0.1.13` runs `49671465669`, `49744327808`, `49749455082`).
+- [x] Update end-to-end needs a **published, non-draft, non-prerelease** release in a public
       repository (the client fetches `releases/latest/download/releases.win.json`; a private repo
-      answers 404 by design, a draft is never "latest"). Until the owner makes the repository
-      public, use a throwaway test build whose `FEED_BASE`/pinned key point at a local test feed -
-      never publish that build.
-- [ ] The feed passes `pwsh -File packaging\verify-release-feed.ps1 -AssetsDir <assets>` and was
+      answers 404 by design, a draft is never "latest").
+      PASS 2026-12-18 (repository public; `v0.1.14` is published as *Latest*; anonymous feed
+      answers 302 and `api.github.com/repos/rolarocka/LeanGet/releases/latest` answers 200;
+      `docs/history/2026.md` section 102).
+- [x] The feed passes `pwsh -File packaging\verify-release-feed.ps1 -AssetsDir <assets>` and was
       signed with the production key (`releases.win.json.sig`, 128 hex chars).
+      PASS 2026-12-18 (`v0.1.14` run `50190838425`; signature also re-verified against the pinned
+      public key on `v0.1.12`/`v0.1.13`, sections 99–100).
 
 ## 1. Install (Velopack)
 
 - [ ] Run `LeanGet.App-win-Setup.exe` (per-user, no elevation). About shows the expected version.
-- [ ] `%APPDATA%\LeanGet\leanget.log` contains `velopack: after-install <version>`.
+      **Partial PASS 2026-12-16:** Windows Sandbox (`WDAGUtilityAccount`, elevated) ran `0.1.12`
+      and `0.1.13` Setup (`--silent`, exit 0), `sq.version` matched, the app started via the
+      DirectComposition fallback (`full view open`), and IPC ping returned `app_version`
+      (`0.1.12`/`0.1.13`; sections 99–100). Non-elevated install and visual inspection of Settings ->
+      About remain UNVERIFIED.
+- [x] `%APPDATA%\LeanGet\leanget.log` contains `velopack: after-install <version>`.
+      PASS (host Setup install `0.1.4` logged `velopack: after-install 0.1.4`, `docs/RUNBOOK.md`
+      trap 8; Sandbox delta applies logged `velopack: after-update 0.1.12` / `0.1.13`, sections
+      99–100).
 - [ ] `%LOCALAPPDATA%\LeanGet.App\` exists with the app manifest (`sq.version`); Settings shows
       the installed-copy update card (not the portable notice).
-- [ ] The browser bridge is registered: `HKCU\Software\Google\Chrome\NativeMessagingHosts\dev.rolarocka.leanget`
+      **Partial PASS 2026-12-16:** `%LOCALAPPDATA%\LeanGet.App\` and `sq.version` verified in
+      Windows Sandbox for `0.1.12` and `0.1.13` (sections 99–100). The Settings installed-copy
+      update card was not visually inspected.
+- [x] The browser bridge is registered: `HKCU\Software\Google\Chrome\NativeMessagingHosts\dev.rolarocka.leanget`
       (and Edge/Brave if set up) points at `%APPDATA%\LeanGet\leanget-host.json`, which points at
       the installed `leanget-host.exe`.
+      PASS (verified in host registry + manifest in `docs/RUNBOOK.md` trap 8, and `velopack: bridge
+      -> ...\current\leanget-host.exe` logged after Sandbox updates `0.1.12`/`0.1.13`, sections
+      99–100).
 
 ## 2. Update check and download
 
@@ -43,67 +66,82 @@ owner's real profile except the final, explicitly requested smoke.
 - [ ] Click **Download**: progress reaches 100 %; the UI offers **Restart to update**.
 - [ ] `%LOCALAPPDATA%\LeanGet.App\packages\<FileName>.nupkg` exists.
 - [ ] `%APPDATA%\LeanGet\pending_update.toml` exists and its `version`, `file_name`, `sha256`
-      and `size` equal the matching asset in the signed `releases.win.json`. Evidence: paste both
-      records into the run notes.
+      and `size` match the staged package (feed full-asset digest on a full download, or the
+      measured SHA-256/size of the delta-reconstructed package since `0.1.13`, section 100).
+      Evidence: paste both records into the run notes.
 - [ ] If the feed asset carries no SHA-256 (should not happen; the release gate rejects it),
-      `pending_update.toml` is absent and `leanget.log` says the pre-apply re-check is skipped.
+      download is refused before staging and `pending_update.toml` is absent.
 
 ## 3. Apply path (the P1-1/P3-10 coverage that unit tests cannot give)
 
 - [ ] **Tamper rejection:** replace the staged `.nupkg` with different bytes (same file name),
       click **Restart to update**. Expect an error containing `failed its integrity check`,
-      LeanGet stays open, nothing is applied. Restore the original package.
+      LeanGet stays open, nothing is applied (unit-tested in `app_update.rs`; live click path
+      UNVERIFIED). Restore the original package.
 - [ ] **Missing package:** delete the staged `.nupkg`, click **Restart to update**. Expect
-      `could not read downloaded update package`, LeanGet stays open.
+      `could not read downloaded update package`, LeanGet stays open (unit-tested; live click path
+      UNVERIFIED).
 - [ ] **Restart to apply (happy path):** with the authentic package staged, click **Restart to
       update**. LeanGet exits, the updater installs, a new process starts at the new version.
       `leanget.log` contains `velopack: after-update <new-version>`; Settings -> About shows the
       new version. Evidence: log line + About version.
-- [ ] **Apply on exit:** stage an update again and quit normally from the tray. The update is
-      applied without restarting; the next manual launch shows the new version and
-      `velopack: after-update <new-version>` was written.
+- [x] **Apply on exit:** stage an update and quit normally. The update is applied without
+      restarting; the next launch shows the new version and `velopack: after-update <new-version>`
+      was written.
+      PASS 2026-12-16 in Windows Sandbox (`0.1.12` -> `0.1.13` delta patched via `Update.exe patch`,
+      `pending_update.toml` written with measured SHA-256/size, `WM_CLOSE` triggered `velopack:
+      update 0.1.13 applies after exit`, `velopack: after-update 0.1.13`, `sq.version` = `0.1.13`,
+      installed `leanget.exe`/`leanget-host.exe` matched full nupkg hashes, IPC ping answered
+      `0.1.13`; `docs/history/2026.md` section 100).
 - [ ] No package files accumulate unbounded in `%LOCALAPPDATA%\LeanGet.App\packages\` after a
       successful apply (a stale older `.nupkg` may remain by Velopack design; note what is left).
 - [ ] The browser bridge survives the update: the `HKCU` key still points at the manifest, the
       manifest at the installed `leanget-host.exe`, and a browser download is handed off.
+      **Partial PASS 2026-12-16:** Sandbox `0.1.12`/`0.1.13` logged `velopack: bridge ->
+      ...\current\leanget-host.exe` (sections 99–100); a live browser download hand-off right after
+      update remains UNVERIFIED.
 
-## 4. Tray lifecycle and zero-window tray mode
+## 4. Tray lifecycle and windowless tray mode
 
-- [ ] Close button -> tray (or the configured behavior): no window remains in Task View; the tray
-      icon is visible; `leanget.log` has `tray mode: waiting for a mode change`.
-      **Partial PASS 2026-12-09:** `WM_CLOSE` on the Full window left `MainWindowHandle = 0`, process
-      alive, log `gpui loop returned (full), mode=Tray` + `tray mode: waiting for a mode change`.
-      Task View and the shell icon were not visually inspected.
+- [ ] Close button -> tray (when `close_behavior = "tray"` is enabled; fresh installs default to
+      `quit` since `0.1.14`): no window remains in Task View; the tray icon is visible;
+      `leanget.log` has `tray mode: waiting for a mode change`.
+      **Partial PASS 2026-12-09:** `WM_CLOSE` on the Full window left `MainWindowHandle = 0`,
+      process alive, log `tray mode: waiting for a mode change`. Task View and the shell icon were
+      not visually inspected.
 - [ ] Minimize-to-tray (if enabled): same result.
 - [ ] Tray menu **Show LeanGet** restores the full window; **Mini view** opens the compact bar;
       **Quit** records the bounded state-writer shutdown in the log and exits 0.
       **Partial PASS 2026-12-09:** a synthetic tray-icon left-click restored the Full window
-      (`MainWindowHandle != 0`, log `full view open`); `WM_CLOSE` on the tray message window exited 0
-      with `quit requested` + `exit`. The popup menu itself and Mini View were not opened.
+      (`MainWindowHandle != 0`, log `full view open`); `WM_CLOSE` on the tray message window exited
+      0 with `quit requested` + `exit`. The popup menu itself and Mini View were not opened.
 - [ ] Double-click the tray icon restores the window; hovering shows the tooltip; a finished
       download raises the balloon; the taskbar shows progress/flash like a normal app.
-- [ ] GPU memory in Task Manager after entering tray mode is clearly lower than with a window open
-      (the "0 VRAM" wording is still unmeasured; record the observed numbers, do not force the
-      claim).
+- [ ] Record GPU memory in Task Manager after entering tray mode (note: single-application tray
+      mode since `0.1.11` keeps the GPUI/DirectX platform resident to avoid the reopen leak, so
+      there is no "0 VRAM" claim; observe that memory plateaus across reopen cycles).
 - [x] `--tray` smoke still logs `tray mode: waiting` and exits 0 (release gate).
-      PASS 2026-12-09: portable copy, exit 0, log `tray mode: waiting for a mode change` + `tray mode:
-      quit requested`.
+      PASS 2026-12-09 (`9f0549a`) and re-verified 2026-12-19 (`424043c`): portable copy, exit 0,
+      log `tray mode: waiting for a mode change` + `gpui loop returned, mode=Quit` + `exit`.
 
 ## 5. IPC pipe DACL and identity
 
-The pipe name is `%APPDATA%\LeanGet\ipc-pipe` (32 hex GUID) -> `\\.\pipe\LeanGet.IPC.<guid>`.
+The pipe discovery file is `%LOCALAPPDATA%\LeanGet\ipc-pipe` (32 hex GUID) ->
+`\\.\pipe\LeanGet.IPC.<guid>`.
 The server DACL is `D:P(A;;GA;;;<current-user-sid>)(A;;GA;;;SY)(A;;GA;;;BA)`.
+Elevated tokens own new files as `BUILTIN\Administrators` (token owner SID), which the owner check
+accepts alongside the token user SID since `0.1.12` (`docs/history/2026.md` section 99).
 
-- [x] The discovery file is readable only by the current user: `icacls "%APPDATA%\LeanGet\ipc-pipe"`
-      lists exactly the current user (plus inherited SYSTEM/Administrators if applicable, note what
-      Windows prints).
-      PASS 2026-12-09 with an isolated `LOCALAPPDATA`: inherited SYSTEM, Administrators and the
-      current user, all full control; no other identity.
+- [x] The discovery file is readable only by the current user:
+      `icacls "%LOCALAPPDATA%\LeanGet\ipc-pipe"` lists only the current user, SYSTEM and
+      Administrators (no other identity).
+      PASS 2026-12-09 with an isolated `LOCALAPPDATA` (`9f0549a`), and elevated owner handling
+      verified 2026-12-16 in Windows Sandbox (`0.1.12`/`0.1.13`, section 99) and CI runners.
 - [x] Pipe ACL (needs Sysinternals `accesschk.exe` or an elevated PowerShell that can read the
       pipe): `accesschk.exe -o "\\.\pipe\LeanGet.IPC.<guid>"` grants access to the current user,
       SYSTEM and Administrators only. A second local standard user gets no read/write access.
-      PASS 2026-12-09 for the first clause via `Get-Acl` on the live pipe (same three identities);
-      `accesschk.exe` is not installed here. A second local user was not available.
+      PASS 2026-12-09 for the ACL clause via `Get-Acl` on the live pipe (same three identities);
+      second-local-user refusal remains UNVERIFIED.
 - [ ] Start a browser download while LeanGet is closed: `leanget-host.exe` auto-launches
       `leanget.exe` and the download appears; the host's SID + image-path check passes (no error in
       `leanget.log`).
@@ -124,13 +162,12 @@ The server DACL is `D:P(A;;GA;;;<current-user-sid>)(A;;GA;;;SY)(A;;GA;;;BA)`.
 
 ## 7. Record the result
 
-- [ ] Copy the relevant (redacted) `leanget.log` lines, the `SHA256SUMS.txt` provenance header and
-      the observed versions into `docs/RUNBOOK.md` section 27 or the current handoff.
+- [x] Copy the relevant (redacted) `leanget.log` lines, the `SHA256SUMS.txt` provenance header and
+      the observed versions into the runbook / history log.
+      Recorded in `docs/history/2026.md` sections 28 (`9f0549a`), 99 (`0.1.12`), 100 (`0.1.13`),
+      and 102 (`0.1.14`, `SHA256SUMS.txt` provenance + Actions run `50190838425`).
 - [x] Mark each item PASS/FAIL with the build commit and date. Anything not run stays UNVERIFIED;
-      do not infer a PASS from a unit test or from this Linux build.
-      Recorded 2026-12-09 for commit `9f0549a` in `docs/RUNBOOK.md` section 28 and below. The
-      redacted log lines and observed versions are in section 8; the `SHA256SUMS.txt` provenance
-      header was not available (no release assets in this run).
+      do not infer a PASS from a unit test or from a non-Windows build.
 
 ## 8. Run notes - Windows 11 host, 2026-12-09, commit `9f0549a`
 
@@ -140,9 +177,8 @@ The server DACL is `D:P(A;;GA;;;<current-user-sid>)(A;;GA;;;SY)(A;;GA;;;BA)`.
   copy, the real profile, HKCU registration, tags and releases were not touched. The GUI-less sweep
   and IPC runs ended with a forced stop after the observation; the tray walk used the app's own
   Quit path and exited 0.
-- **Repo gates:** `cargo clippy --all-targets -- -D warnings` exit 0 (0 own warnings; one cargo
-  future-incompat note for `proc-macro-error2 v2.0.1`), `cargo test` 399/4/10/1/9/0 tests across
-  lib/main/host/`crash_resume`/`remote_zip_ranges`/doc-tests with 0 failures, five
+- **Repo gates:** `cargo clippy --all-targets -- -D warnings` exit 0, `cargo test` 399/4/10/1/9/0
+  tests across lib/main/host/`crash_resume`/`remote_zip_ranges`/doc-tests with 0 failures, five
   `node extension/*.test.js` suites exit 0, trailing-whitespace scan clean, `git diff --check`
   clean, `cargo build --release` exit 0.
 - **Smokes:** portable Full and Tray each exited 0; `leanget.log` showed `full view open`,
@@ -157,6 +193,28 @@ The server DACL is `D:P(A;;GA;;;<current-user-sid>)(A;;GA;;;SY)(A;;GA;;;BA)`.
 - **Tray:** `WM_CLOSE` on the Full window -> `MainWindowHandle = 0` and `tray mode: waiting for a
   mode change`; synthetic tray-icon left-click -> Full window again (`full view open`); `WM_CLOSE`
   on the hidden tray message window -> `quit requested` + `exit`, process exit 0.
-- **Still UNVERIFIED:** release provenance and signed feed, install, update check/download/apply,
-  auto-launch from a closed app, cross-user pipe refusal, tray popup-menu visuals, Mini View from
-  the tray, tooltip/balloon/taskbar visuals, a real crash-left claim and the M2 GPU-memory number.
+
+## 9. Run notes - Sandbox, releases `v0.1.12`–`v0.1.14`, and post-release gates (2026-12-16 to 2026-12-19)
+
+- **Windows Sandbox (`v0.1.12`/`v0.1.13`, 2026-12-16, `docs/history/2026.md` §§99–100):** fresh
+  Windows 11 Enterprise LTSC (`WDAGUtilityAccount`, elevated). Verified silent Setup install,
+  `sq.version`, DirectComposition fallback (`0x8007000E` -> `full view open`), IPC ping, anonymous
+  feed + delta HTTP 200 reachability, `Update.exe patch` delta reconstruction (`0.1.12` -> `0.1.13`),
+  `apply_pending_on_exit` via `WM_CLOSE` (`velopack: update 0.1.13 applies after exit` ->
+  `velopack: after-update 0.1.13` -> `velopack: bridge -> ...\current\leanget-host.exe`), and
+  relaunch at `0.1.13` answering IPC ping.
+- **Release `v0.1.14` (2026-12-18, `c5bbb08`, Actions run `50190838425`, §102):** public repo,
+  first-and-only assets published with `SHA256SUMS.txt` source-commit provenance and Ed25519
+  `releases.win.json.sig`; anonymous feed (302) and latest-release API (200) verified; Winget
+  `rolarocka.LeanGet` `0.1.14` submitted (`microsoft/winget-pkgs` PR #510225, automated validation
+  passed, awaiting moderator review).
+- **Post-release gates (2026-12-19, `424043c` / `87a96cf`):** local `scripts/verify.ps1` 13/13 PASS,
+  portable `--tray` smoke exit 0 (`tray mode: waiting for a mode change`), CRT-static check clean
+  (`leanget.exe` + `leanget-host.exe`), `cargo audit` 0 vulnerabilities / 0 yanked, GitHub Actions
+  `CI` run `50469595721` PASS (3m 37s, 0 annotations).
+- **Still UNVERIFIED:** non-elevated Setup install & Settings -> About/Updates visual cards,
+  Settings -> Updates click path (*Check* -> *Download* -> *Restart to update*), live tamper /
+  missing-package / `packages\` accumulation checks, live browser download hand-off after update
+  and from a closed app (auto-launch), second-local-user pipe refusal, tray popup-menu / Mini View /
+  tooltip / balloon / taskbar visuals, Task Manager GPU memory in tray mode, and a real
+  finalization-crash `.leanget.claim` sweep.
