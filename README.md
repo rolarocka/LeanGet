@@ -12,6 +12,7 @@ and a tray mode that closes its visible windows while downloads keep running. No
 ![Platform: Windows 11](https://img.shields.io/badge/platform-Windows%2011-0078D4)
 ![No Electron](https://img.shields.io/badge/Electron-none-lightgrey)
 ![Telemetry: none](https://img.shields.io/badge/telemetry-none-brightgreen)
+[![Listed on Rustyard](https://rustyard.store/badge.svg)](https://rustyard.store/apps/leanget/)
 
 <img src="docs/screenshots/main-dark.png" alt="LeanGet main window in the Carbon dark theme with active, completed and failed downloads" width="780">
 
