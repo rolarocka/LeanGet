@@ -494,6 +494,22 @@
       <dd data-i18n="cl0113"><ul><li>Fixed in-app delta updates being refused at apply time.</li></ul></dd>
       <dt>v0.1.12<span>2026-12-16</span></dt>
       <dd data-i18n="cl0112"><ul><li>Fixed elevated starts being blocked by the single-instance check.</li></ul></dd>
+      <dt>v0.1.11<span>2026-12-15</span></dt>
+      <dd data-i18n="cl0111"><ul><li>Fixed a tray reopen leak that kept window state alive.</li></ul></dd>
+      <dt>v0.1.10<span>2026-12-15</span></dt>
+      <dd data-i18n="cl0110"><ul><li>Large performance pass: lock-free ranged downloads, double-buffered writes, less UI work per tick. Includes internal milestones 0.1.8/0.1.9 (hardening, privacy sealing).</li></ul></dd>
+      <dt>v0.1.7<span>2026-12-06</span></dt>
+      <dd data-i18n="cl017"><ul><li>Mini View floating bar. Includes 0.1.5/0.1.6: appearance presets, hardening, update fixes.</li></ul></dd>
+      <dt>v0.1.4<span>2026-12-02</span></dt>
+      <dd data-i18n="cl014"><ul><li>In-app delta updates via Velopack installer, finalizing state, extension/app protocol version.</li></ul></dd>
+      <dt>v0.1.3<span>2026-11-29</span></dt>
+      <dd data-i18n="cl013"><ul><li>Fixed startup on clean Windows installations.</li></ul></dd>
+      <dt>v0.1.2<span>2026-11-28</span></dt>
+      <dd data-i18n="cl012"><ul><li>Fixed crash when choosing the download folder.</li></ul></dd>
+      <dt>v0.1.1<span>2026-11-28</span></dt>
+      <dd data-i18n="cl011"><ul><li>Security: Mark of the Web on extracted files, no extraction overwrites, filename and extension sender checks.</li></ul></dd>
+      <dt>v0.1.0<span>2026-11-28</span></dt>
+      <dd data-i18n="cl010"><ul><li>First release: multi-segment downloads, browser extension, remote ZIP inspector, tray mode.</li></ul></dd>
     </dl>
     <p class="note-line" data-i18n="clFull">Full history: <a href="https://github.com/rolarocka/LeanGet/blob/main/CHANGELOG.md" target="_blank" rel="noopener">CHANGELOG.md on GitHub</a></p>
   </section>
@@ -870,6 +886,14 @@
     cl0114:`<ul><li>Security hardening for Mark of the Web, updater restart, native host and archive extraction.</li><li>Fresh installs now quit on close instead of silently hiding in the tray.</li><li>Mini View spacing rebuilt on a consistent grid.</li></ul>`,
     cl0113:`<ul><li>Fixed in-app delta updates being refused at apply time.</li></ul>`,
     cl0112:`<ul><li>Fixed elevated starts being blocked by the single-instance check.</li></ul>`,
+    cl0111:`<ul><li>Fixed a tray reopen leak that kept window state alive.</li></ul>`,
+    cl0110:`<ul><li>Large performance pass: lock-free ranged downloads, double-buffered writes, less UI work per tick. Includes internal milestones 0.1.8/0.1.9 (hardening, privacy sealing).</li></ul>`,
+    cl017:`<ul><li>Mini View floating bar. Includes 0.1.5/0.1.6: appearance presets, hardening, update fixes.</li></ul>`,
+    cl014:`<ul><li>In-app delta updates via Velopack installer, finalizing state, extension/app protocol version.</li></ul>`,
+    cl013:`<ul><li>Fixed startup on clean Windows installations.</li></ul>`,
+    cl012:`<ul><li>Fixed crash when choosing the download folder.</li></ul>`,
+    cl011:`<ul><li>Security: Mark of the Web on extracted files, no extraction overwrites, filename and extension sender checks.</li></ul>`,
+    cl010:`<ul><li>First release: multi-segment downloads, browser extension, remote ZIP inspector, tray mode.</li></ul>`,
     clFull:`Full history: <a href="https://github.com/rolarocka/LeanGet/blob/main/CHANGELOG.md" target="_blank" rel="noopener">CHANGELOG.md on GitHub</a>`,
     aboutTitle:`Who makes this`,
     aboutText:`LeanGet is written by <b>one person</b> — rolarocka, in Osnabrück, Germany. No company, no investors, nothing to sell you. That is also why there is no account system and no telemetry: there is nobody who would look at the data. Bugs and ideas go to <a href="mailto:rr.ai.support@gmail.com">rr.ai.support@gmail.com</a> or the GitHub issues.`,
@@ -1018,6 +1042,14 @@
     cl0114:`<ul><li>Sicherheitshärtung für Mark of the Web, Updater-Neustart, Native Host und Archiv-Entpacken.</li><li>Frische Installationen beenden sich jetzt beim Schließen, statt sich still im Tray zu verstecken.</li><li>Abstände der Mini View auf einem einheitlichen Raster neu aufgebaut.</li></ul>`,
     cl0113:`<ul><li>Behoben: Delta-Updates in der App wurden beim Anwenden abgelehnt.</li></ul>`,
     cl0112:`<ul><li>Behoben: Starts mit Administratorrechten wurden von der Einzelinstanz-Prüfung blockiert.</li></ul>`,
+    cl0111:`<ul><li>Tray-Wiederöffnen-Leak behoben, der Fensterzustand am Leben hielt.</li></ul>`,
+    cl0110:`<ul><li>Großer Performance-Pass: lock-freie Segment-Downloads, doppelt gepufferte Schreibvorgänge, weniger UI-Arbeit pro Tick. Enthält interne Meilensteine 0.1.8/0.1.9 (Härtung, Privatsphäre-Versiegelung).</li></ul>`,
+    cl017:`<ul><li>Mini-View-Schwebebalken. Enthält 0.1.5/0.1.6: Design-Presets, Härtung, Update-Fixes.</li></ul>`,
+    cl014:`<ul><li>Delta-Updates in der App per Velopack-Installer, Finalizing-Status, Protokollversion Erweiterung/App.</li></ul>`,
+    cl013:`<ul><li>Start auf sauberen Windows-Installationen behoben.</li></ul>`,
+    cl012:`<ul><li>Absturz bei der Download-Ordnerwahl behoben.</li></ul>`,
+    cl011:`<ul><li>Sicherheit: Mark of the Web auf entpackten Dateien, kein Überschreiben beim Entpacken, Dateinamen- und Erweiterungs-Absenderprüfung.</li></ul>`,
+    cl010:`<ul><li>Erstes Release: Segment-Downloads, Browser-Erweiterung, Remote-ZIP-Inspektor, Tray-Modus.</li></ul>`,
     clFull:`Vollständige Historie: <a href="https://github.com/rolarocka/LeanGet/blob/main/CHANGELOG.md" target="_blank" rel="noopener">CHANGELOG.md auf GitHub</a>`,
     aboutTitle:`Wer dahintersteckt`,
     aboutText:`LeanGet wird von <b>einer Person</b> geschrieben — rolarocka, in Osnabrück. Keine Firma, keine Investoren, nichts zu verkaufen. Deshalb gibt es auch kein Kontosystem und keine Telemetrie: Es gäbe niemanden, der sich die Daten ansehen würde. Fehler und Ideen gehen an <a href="mailto:rr.ai.support@gmail.com">rr.ai.support@gmail.com</a> oder in die GitHub-Issues.`,

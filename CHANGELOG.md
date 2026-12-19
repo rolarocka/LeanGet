@@ -2,10 +2,41 @@
 
 All notable changes to **LeanGet** are documented in this file.
 
+Versions with a GitHub release are the published downloads. Versions without
+one (0.1.5, 0.1.6, 0.1.8 and 0.1.9) were internal milestones whose changes
+shipped in the next published release; they are kept here so the history has
+no gaps. Internal process references are intentionally omitted from new
+entries.
+
+## [Unreleased]
+
+### Fixed
+- **Mini View lifecycle and alignment:** fixed Mini View lifecycle bugs and
+  aligned its appearance and behavior with the main view (pause icon included).
+
+### Added
+- **Website changelog:** leanget.pages.dev now has its own changelog section
+  (German/English) summarizing every published release, linked from the
+  navigation and footer.
+- **Rustyard listing badge** in the README; the listing itself went live with
+  0.1.14. Note: Rustyard currently also shows a Windows-on-ARM download that
+  serves the same x64 file — LeanGet has no ARM build, correction requested.
+
+### Changed
+- **Release notes automation:** the release workflow now fills
+  `RELEASE-NOTES.md` from the matching section of this changelog, so GitHub
+  release notes and this file cannot drift apart.
+
 ## [0.5.0] - 2026-12-19
+
+Feature-complete milestone release: core architecture, UI, browser
+integration and hardening are in place; future updates focus on bugfixes
+and polish. The version jump from 0.1.14 marks that milestone, no versions
+were skipped in between.
 
 ### Added
 - **Winget package submitted:** `rolarocka.LeanGet` 0.1.14 manifests submitted to `microsoft/winget-pkgs` ([PR #510225](https://github.com/microsoft/winget-pkgs/pull/510225)); automated validation pipeline and CLA passed (`Azure-Pipeline-Passed`, `Validation-Completed`), awaiting community moderator approval before it becomes installable via Winget (`docs/history/2026.md` section 103).
+- **Public website and listings:** leanget.pages.dev (German/English, imprint/privacy, SmartScreen disclosure) is live, LeanGet is listed on Rustyard, and an AlternativeTo entry was submitted on 2026-12-18 (review pending at release time).
 - **Push/PR verification workflow (`.github/workflows/ci.yml`):** lightweight SHA-pinned CI workflow running `cargo fmt --check`, trailing-whitespace check, `cargo clippy --locked --all-targets -- -D warnings`, `cargo test --locked`, and all seven Node test suites on every push to `main` and pull request; `actions/checkout` bumped to `v7.0.1` (Node 24) in both `ci.yml` and `release.yml`.
 
 ### Fixed
@@ -30,15 +61,21 @@ All notable changes to **LeanGet** are documented in this file.
 
 ## [0.1.13] - 2026-12-16
 
+Includes everything from 0.1.12 and earlier.
+
 ### Fixed
 - **In-app delta updates were refused at apply time (RUNBOOK §100):** on an installed copy whose `packages\` folder holds the previous full package, Velopack's `download_updates` applies the signed delta with `Update.exe patch` and re-packs a full package whose bytes differ from the published full package (observed for 0.1.11 -> 0.1.12: 8,257,957 B / SHA-256 `6a4616f0…` against 8,056,778 B / `6d1c5052…`). LeanGet recorded the feed's full-package SHA-256 and size in `pending_update.toml`, so `verify_pending_package` rejected the reconstructed package right before apply, quarantined package and record, and the next download repeated the same delta. `download` now measures the package Velopack leaves in `packages\`: a full download must still match the signed feed's digest (a mismatch is refused and quarantined), while a delta-reconstructed package is recorded with its measured SHA-256 and size and re-verified against that record before apply. Found in the 0.1.12 Windows Sandbox Gate 2 run, where `Update.exe patch` produced exactly that size/hash difference and `Update.exe apply` of the reconstructed package then worked. The 0.1.13 sandbox run installs 0.1.12, patches the 0.1.13 delta into a re-packed full package, applies it through LeanGet's real exit path (`velopack: update 0.1.13 applies after exit`, `after-update 0.1.13`, bridge repaired) and starts 0.1.13 answering IPC.
 
 ## [0.1.12] - 2026-12-16
 
+Includes everything from 0.1.11 and earlier.
+
 ### Fixed
 - **Elevated start blocked by the discovery-file owner check (RUNBOOK §99):** a process started with an elevated admin token (Windows Sandbox, "Run as administrator") never got past the single-instance gate. Windows stamps a file created without an explicit owner with the token owner — the Administrators group for an elevated token — while `file_is_owned_by_current_user` only accepted the token user SID, so `published_pipe_name()` returned `None` right after the claim and the app logged `single-instance: discovery claim lost to a concurrent start; exiting` (exit code 1). The owner check now accepts both identities of the current token (user and token owner); the discovery file's DACL and the pipe trust checks are unchanged. Found by a fresh Windows Sandbox run of 0.1.10: setup exit 0, version 0.1.10, app exited 1; the sandbox re-run of 0.1.12 starts, serves IPC and stays up.
 
-## [0.1.11] - 2026-12-16
+## [0.1.11] - 2026-12-15
+
+Includes the 0.1.10 performance work and everything earlier.
 
 ### Fixed
 - **Tray reopen leak (RUNBOOK §97):** closing the full or mini window to the tray no longer leaks the window state. The `on_window_should_close` handlers in `MainView` and `MiniView` now return `false` after requesting the mode change, so the default `WM_CLOSE` destruction (which destroyed the HWND re-entrantly inside GPUI's window procedure, made the drop-path `RevokeDragDrop` fail, and left OLE's drop target holding the window's `Rc<WindowsWindowInner>` and its DirectX renderer alive) is blocked; the mode watcher removes the window through `Window::remove_window()` while the HWND is still valid. Measured over 20 close/reopen cycles: handles 533 -> 567 and Private Bytes 99 -> 130 MB (plateau from cycle 9) instead of 575 -> 728 handles and 116 -> 425 MB; the mini window stays at 508 -> 514 handles / 126 MB, and `close_behavior = "quit"` still exits with code 0.
@@ -49,7 +86,7 @@ All notable changes to **LeanGet** are documented in this file.
 - **Performance pass wave S6 (P-18..P-21, RUNBOOK §93):** ranged chunk capping is lock-free (atomics plus per-attempt accepted-byte counter instead of the segment bounds mutex and pending-byte double subtraction), removing the bounds-mutex wait from the async read loop and the pending-write double subtraction that could drop the sub-buffer tail and trigger an extra tail retry/1 s backoff per segment, with a lock-free work-steal victim scan and a new request-count regression test; `MiniView` caches per-row element IDs, filename/percent/status text and prunes on `ids_revision`, rendering the detail list from the shared snapshot iterator without the intermediate `refs` Vec/`Arc` clones; `EngineSnapshot::active_eta_max` feeds O(1) active-ETA checks in MiniView change detection and `compact_subtitle` (single-active rename and paused/finalizing lookups still scan), and the tray monitor checks its 1 s throttle before cloning the snapshot; `HashVerifyState::Computed` uses `SharedString`, `offers_reauth` is allocation-free and evaluated once via `row_controls`, new single-buffer `push_format_*` helpers back `format_*` and row text builders, and `MainView` caches per-row status text keyed by its inputs with one clock read per frame. Inert row text reuses cached `SharedString`s; dynamic downloading text still rebuilds when downloaded/speed/ETA change (no zero-allocation claim). New unit tests cover the tail-retry request count, mini row cache, active-ETA snapshot/MiniView change detection, row status text/cache, mixed-case reauth and push formatters; phone evidence only (Node 7/7, rustfmt parse, whitespace), Rust compile/tests and Windows runtime remain a PC gate.
 - **Performance pass wave S5 (P-14..P-17, RUNBOOK §92):** single-stream downloads now double-buffer their 512 KiB writes on the blocking pool like the ranged workers, with strict drain-before-swap ordering, commit-only `offset`/`live_bytes` accounting, and drain+flush on pause/cancel/timeout/error/EOF before `sync_data` or `.part` removal (protocol checks and error strings unchanged); `MainView` caches per-row element/control IDs, tooltip filename and lazy focus handles by `DownloadId` so those are no longer formatted or looked up on the 20 Hz repaint (pruned with removed rows; same IDs and tab order), while dynamic status/hash text still formats per visible row where it changes; optional render-path cleanup builds the Re-auth URL only for auth-failed rows and the SHA chip label only for completed rows. New Rust tests cover byte-exact double-buffered single-stream transfers and pause/resume/cancel cleanup plus the row ID cache; phone evidence only (Node 7/7, rustfmt parse, whitespace), Rust compile/tests and Windows runtime remain a PC gate. The PC gate found and fixed a progress-lag regression: a finished in-flight single-stream write is now committed as soon as it lands instead of only at the next 512 KiB hand-off, so progress, speed sampling and pause no longer lag a whole buffer (write ordering and the reported-progress-equals-bytes-on-disk invariant unchanged).
 
-## [0.1.9] - 2026-12-14
+## [0.1.9] - 2026-12-14 (internal milestone, not published)
 
 ### Fixed
 - **P3 rest findings (wave 7, RUNBOOK §84):** atomic discovery-file write with a current-user-only DACL and owner check (RB-06); `ReplaceFileW` overwrite preserving target ACL/attributes/streams (RB-08); handle-anchored Mark-of-the-Web via `NtCreateFile`/`RootDirectory`, refusing symlink/junction targets, applied to the open extraction handle (RB-11); shared IPC trust module for the app and the native host (RB-13); post-processing outcome persisted as `post_extract_done` before completion and skipped on restart (RB-15); off-UI clipboard reader (RB-25); dead Inno Setup script and its version gates removed (RB-28, RB-29); testable second-instance forwarding loop (RB-32); extension no longer auto-intercepts loopback/private targets from public/missing initiators (RB-35); dependency-free deterministic parser-mutation harness that also fixed a hang in `log_redact::redact_url_userinfo` (RB-38).
@@ -58,7 +95,7 @@ All notable changes to **LeanGet** are documented in this file.
 ### Changed
 - **Performance pass P-01..P-13 (RUNBOOK §§85-90):** unlimited-throttle fast path; HTTP/2 adaptive flow-control windows (reqwest `http2` feature, already-locked `h2`), Tokio runtime workers scaled `clamp(2, 4)` and the dead duplicate redirect client removed; post-redirect range probe targets the resolved final URL; ranged `set_len` preallocation uses best-effort `FSCTL_SET_SPARSE`; resume metadata flush raised to 10 s, dirty-gated and the URL is DPAPI-sealed once per session; double-buffered 512 KiB segment writes with reusable per-worker buffers and drain-before-exit (no orphan write after cancel/remove); identical sealed referrers unsealed once on load and a per-session seal cache avoids re-sealing every historical row on each state save; `app_data_dir`/`is_portable_mode` cached via `OnceLock`; 20 Hz tick skips CoW clones for Finalizing-only updates and feeds `SpeedDisplay` from active rows; per-frame theme, taskbar-COM and clipboard-listed work cached; shared `tnum` font features; clipboard polling skips unchanged sequence numbers and no longer retries non-text clipboards; event-driven tray wait (zero idle wakeups, 250 ms fallback); buffered zip/tar extraction and faster cancellable SHA-256. Release tick benchmark 100/1,000/5,000 rows: 9.512/59.353/228.789 us -> 2.2/11.757/55.736 us; state load 359.6 -> 134.5 ms, 10x persist 3.231 -> 0.573 s (debug harness).
 
-## [0.1.8] - 2026-12-13
+## [0.1.8] - 2026-12-13 (internal milestone, not published)
 
 ### Security
 - **Resume-metadata URLs DPAPI-sealed at rest (LG-SEC-01a, RUNBOOK §69):** the URL in `<target>.leanget.meta` is now sealed with Windows DPAPI (`dpapi1:` ciphertext) on save and unsealed at load; legacy plaintext meta files load and re-seal on the next save, a meta sealed for another user/machine is discarded (fresh start) instead of resuming, and a sealing failure skips that tick's snapshot rather than ever writing plaintext. The `state.toml` row URL stays plaintext by documented decision (§69.0b: the portable data directory must travel across machines, which DPAPI seals cannot). **Release workflow (LG-SEC-09):** the Velopack CLI `vpk` is now fetched as the exact pinned nupkg, verified against a pinned SHA-256 before installation, and installed from the verified local package only. **Diagnostics (LG-SEC-02 hardening):** console duplicates of error-bearing log lines (IPC, legal notices, config backup, native-host/tray failures) now run through the same redaction as the durable log. Windows compile/runtime validation is a PC gate (§69.1).
@@ -161,7 +198,7 @@ All notable changes to **LeanGet** are documented in this file.
   - Dragging the window can no longer leave it off-screen: each drag step clamps to the work area of the monitor under the cursor, so it stays reachable and still follows across monitors.
   - The Mini-View no longer has a native resize frame: dragging the window border could shrink it below the compact bar's 280x76 layout and clip the title, buttons and opacity label. The in-app grip still resizes (clamped), and the Dynamic Pill still collapses to its 168x34 form.
 
-## [0.1.6] - 2026-12-06
+## [0.1.6] - 2026-12-06 (internal milestone, not published)
 
 ### Added
 - **Appearance presets (`src/ui/settings_view/widgets.rs`):** *Tungsten* (warm dark, orange accent), *Blueprint* (cool light, indigo accent) and *Monochrome* (near-white, black accent, strong contrast) join the gallery, which now runs dark → light → high contrast. A new test checks every preset against the same WCAG AA contrast floors as the built-in palettes.
@@ -174,7 +211,7 @@ All notable changes to **LeanGet** are documented in this file.
 - **In-app update (`src/core/app_update.rs`, `src/core/engine.rs`, `src/ui/settings_view.rs`):** a package that was already downloaded is offered for restart even when the proxy settings are invalid or the machine is offline, an install whose update metadata cannot be read is reported instead of silently falling back to the release page, and a 401/403/404 from the release host now says that release assets must be public. The Velopack apply flags (silent/restart) go through one test-pinned mapping, so *Restart to update* and *apply on quit* cannot be transposed.
 - **Update feed (`docs/RUNBOOK.md`, `docs/INSTALLER-PLAN.md`):** documented that GitHub answers 404 anonymously while the repository is private, which blocks live in-app updates until it is public.
 
-## [0.1.5] - 2026-12-03
+## [0.1.5] - 2026-12-03 (internal milestone, not published)
 
 ### Changed
 - **Remote ZIP inspection (`src/core/remote_zip.rs`):** entry payloads are streamed through a bounded pipeline into a temporary file instead of being buffered whole, so a large entry no longer holds its full size in memory; `Content-Range` is validated, and cancellation removes the temporary file.
