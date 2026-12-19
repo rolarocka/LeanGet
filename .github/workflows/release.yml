@@ -339,7 +339,35 @@ jobs:
             }
           }
 
+          $version = $tag.TrimStart('v')
+          $escapedVersion = [regex]::Escape($version)
+          $changelogLines = Get-Content -Path "CHANGELOG.md"
+          $section = [System.Collections.Generic.List[string]]::new()
+          $inSection = $false
+          foreach ($line in $changelogLines) {
+            if (-not $inSection) {
+              if ($line -match "^## \[$escapedVersion\](?:\s|$)") {
+                $inSection = $true
+              }
+              continue
+            }
+            if ($line -match '^## \[') {
+              break
+            }
+            $section.Add($line)
+          }
+          $sectionText = ($section -join "`n").Trim()
+          if ([string]::IsNullOrWhiteSpace($sectionText)) {
+            throw "CHANGELOG.md section ## [$version] is missing or empty"
+          }
+
           @(
+            "# LeanGet $version",
+            "",
+            $sectionText,
+            "",
+            "---",
+            "",
             "Built from commit ``$commit`` (tag ``$tag``) by GitHub Actions run $env:GITHUB_RUN_ID.",
             "",
             "The installers are not code-signed. Verify the downloaded files against ``SHA256SUMS.txt``;",
