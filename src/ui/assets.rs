@@ -14,6 +14,7 @@ impl AssetSource for EmbeddedAssets {
         let bytes: Option<&'static [u8]> = match path {
             "icons/close.svg" => Some(include_bytes!("../../resources/icons/close.svg")),
             "icons/play.svg" => Some(include_bytes!("../../resources/icons/play.svg")),
+            "icons/pause.svg" => Some(include_bytes!("../../resources/icons/pause.svg")),
             "icons/opacity.svg" => Some(include_bytes!("../../resources/icons/opacity.svg")),
             "icons/expand.svg" => Some(include_bytes!("../../resources/icons/expand.svg")),
             "icons/power.svg" => Some(include_bytes!("../../resources/icons/power.svg")),

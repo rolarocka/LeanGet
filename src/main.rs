@@ -1289,7 +1289,7 @@ fn open_visible_window(
                 window_background: WindowBackgroundAppearance::Transparent,
                 is_movable: true,
                 // The native thick frame resizes without the Mini-View's own clamps: a window
-                // frame drag could shrink the compact bar below 280x76 and clip the header.
+                // frame drag could shrink the compact bar below 280x88 and clip the header.
                 // The in-app grip (and the Dynamic Pill's 168x34 resize) are programmatic, so
                 // they keep working without the native frame.
                 is_resizable: false,

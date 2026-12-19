@@ -15,9 +15,9 @@ use crate::core::model::{
 };
 use crate::io::win32_window::{
     PhysicalPoint, PhysicalRect, apply_mini_backdrop, clamp_rect_to_monitor_at_point,
-    clamp_to_nearest_monitor, configure_mini_window, get_cursor_pos, get_window_rect,
-    release_capture, set_capture, set_window_bounds, set_window_position,
-    snap_to_nearest_monitor_edges,
+    clamp_to_nearest_monitor, configure_mini_window, extend_frame_into_client_area, get_cursor_pos,
+    get_window_rect, release_capture, set_capture, set_immersive_dark_mode, set_window_bounds,
+    set_window_position, snap_to_nearest_monitor_edges,
 };
 use crate::ui::icon;
 use crate::ui::theme::{ThemeCache, ThemeTokens, metrics};
@@ -338,10 +338,13 @@ impl MiniView {
         let Some(hwnd) = hwnd_from_window(window) else {
             return;
         };
-        let cfg = self.shared.config_snapshot();
+        let cfg = self.shared.config_arc();
+        let theme = self.theme_cache.get(&cfg);
         if !self.configured {
             self.configured = true;
             let _ = configure_mini_window(hwnd);
+            set_immersive_dark_mode(hwnd, theme.is_dark);
+            extend_frame_into_client_area(hwnd, cfg.mini_backdrop == MiniBackdrop::Mica);
             apply_mini_backdrop(hwnd, cfg.mini_backdrop);
             self.last_backdrop = cfg.mini_backdrop;
         }
@@ -351,6 +354,14 @@ impl MiniView {
         // stale physical bounds from the previous monitor.
         self.applied_scale_bits = Some(scale.to_bits());
         if let Some(current_rect) = get_window_rect(hwnd) {
+            // Preserve the invisible DWM frame inset so restored bounds match the saved logical size.
+            let bounds_size = window.bounds().size;
+            let inset_w = (current_rect.width()
+                - (f32::from(bounds_size.width) * scale).round() as i32)
+                .max(0);
+            let inset_h = (current_rect.height()
+                - (f32::from(bounds_size.height) * scale).round() as i32)
+                .max(0);
             let desired_rect = match cfg.mini_window_pos {
                 Some(pos) => {
                     let w = pos
@@ -358,6 +369,7 @@ impl MiniView {
                         .map(|v| {
                             ((v as f32).clamp(MINI_MIN_WIDTH, MINI_MAX_WIDTH) * scale).round()
                                 as i32
+                                + inset_w
                         })
                         .unwrap_or_else(|| current_rect.width());
                     let h = pos
@@ -365,6 +377,7 @@ impl MiniView {
                         .map(|v| {
                             ((v as f32).clamp(MINI_MIN_HEIGHT, MINI_MAX_HEIGHT) * scale).round()
                                 as i32
+                                + inset_h
                         })
                         .unwrap_or_else(|| current_rect.height());
                     PhysicalRect {
@@ -398,7 +411,12 @@ impl MiniView {
 
     fn mini_toggle_opacity(&mut self, cx: &mut Context<Self>) {
         self.shared.update_config(|c| {
-            c.mini_opacity_enabled = !c.mini_opacity_enabled;
+            let next_enabled = !c.mini_opacity_enabled;
+            c.mini_opacity_enabled = next_enabled;
+            // Avoid an "active 100%" opaque state when toggling on from 100%.
+            if next_enabled && c.mini_opacity_pct >= 100 {
+                c.mini_opacity_pct = 90;
+            }
         });
         cx.notify();
     }
@@ -415,19 +433,23 @@ impl MiniView {
     fn mini_toggle_pause_all(&mut self) {
         if self.snapshot.all_paused {
             self.shared.engine.resume_all();
-        } else {
+        } else if self.snapshot.active_count > 0 || self.snapshot.has_queued {
             self.shared.engine.pause_all();
         }
     }
 
     fn mini_expand(&mut self, window: &mut Window) {
-        save_mini_position(&self.shared, window);
+        if !self.pill_collapsed {
+            save_mini_position(&self.shared, window);
+        }
         self.shared.request_mode(AppMode::Full);
     }
 
     /// Hide to tray (the compact bar's Escape key and hide button, LG-010).
     fn mini_hide_to_tray(&mut self, window: &mut Window) {
-        save_mini_position(&self.shared, window);
+        if !self.pill_collapsed {
+            save_mini_position(&self.shared, window);
+        }
         self.shared.request_mode(AppMode::Tray);
     }
 
@@ -452,13 +474,15 @@ impl Render for MiniView {
         let weak_up = cx.entity().downgrade();
 
         let cfg = self.shared.config_arc();
+        let theme = self.theme_cache.get(&cfg);
         if cfg.mini_backdrop != self.last_backdrop
             && let Some(hwnd) = hwnd_from_window(window)
         {
             self.last_backdrop = cfg.mini_backdrop;
+            set_immersive_dark_mode(hwnd, theme.is_dark);
+            extend_frame_into_client_area(hwnd, cfg.mini_backdrop == MiniBackdrop::Mica);
             apply_mini_backdrop(hwnd, cfg.mini_backdrop);
         }
-        let theme = self.theme_cache.get(&cfg);
         let bg_alpha = if cfg.mini_opacity_enabled {
             f32::from(cfg.mini_opacity_pct.clamp(35, 100)) / 100.0
         } else if cfg.mini_backdrop != MiniBackdrop::None {
@@ -469,7 +493,7 @@ impl Render for MiniView {
             1.0
         };
         let surface_alpha = if cfg.mini_opacity_enabled || cfg.mini_backdrop != MiniBackdrop::None {
-            (bg_alpha + 0.14).min(0.95)
+            (bg_alpha + 0.14).min(1.0)
         } else {
             1.0
         };
@@ -599,28 +623,26 @@ impl Render for MiniView {
         let hide_handle = self.mini_handle("mini-hide", cx);
         let hide_focused = hide_handle.is_focused(window);
 
+        let can_toggle_pause =
+            self.snapshot.all_paused || self.snapshot.active_count > 0 || self.snapshot.has_queued;
         let pause_icon = if self.snapshot.all_paused {
-            icon("icons/play.svg", theme.text_primary)
+            icon(
+                "icons/play.svg",
+                if can_toggle_pause {
+                    theme.text_primary
+                } else {
+                    theme.text_muted
+                },
+            )
         } else {
-            div()
-                .flex()
-                .items_center()
-                .gap(px(3.0))
-                .child(
-                    div()
-                        .w(px(2.0))
-                        .h(px(12.0))
-                        .rounded_sm()
-                        .bg(theme.text_primary),
-                )
-                .child(
-                    div()
-                        .w(px(2.0))
-                        .h(px(12.0))
-                        .rounded_sm()
-                        .bg(theme.text_primary),
-                )
-                .into_any_element()
+            icon(
+                "icons/pause.svg",
+                if can_toggle_pause {
+                    theme.text_primary
+                } else {
+                    theme.text_muted
+                },
+            )
         };
 
         let opacity_label = if cfg.mini_opacity_enabled {
@@ -666,7 +688,7 @@ impl Render for MiniView {
                 el.border_1().border_color(theme.hairline)
             })
             .when(root_focused && !has_intake_pulse, |el| {
-                el.border_color(theme.accent)
+                el.border_color(theme.text_primary)
             })
             // LG-010: Escape on the bar itself hides it to the tray.
             .track_focus(&root_handle)
@@ -890,11 +912,11 @@ impl Render for MiniView {
                                 })
                                 .tooltip(text_tooltip(
                                     theme,
-                                    "Transparency on/off. Scroll over it to adjust",
+                                    "Transparency on/off. Scroll or press ↑/↓ to adjust",
                                 ))
                                 .track_focus(&opacity_handle)
                                 .tab_stop(true)
-                                .when(opacity_focused, |el| el.border_color(theme.accent))
+                                .when(opacity_focused, |el| el.border_color(theme.text_primary))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.mini_toggle_opacity(cx);
                                 }))
@@ -931,13 +953,15 @@ impl Render for MiniView {
                                         theme,
                                         if self.snapshot.all_paused {
                                             "Resume all"
-                                        } else {
+                                        } else if can_toggle_pause {
                                             "Pause all"
+                                        } else {
+                                            "Nothing active to pause"
                                         },
                                     ))
                                     .track_focus(&pause_handle)
                                     .tab_stop(true)
-                                    .when(pause_focused, |el| el.border_color(theme.accent))
+                                    .when(pause_focused, |el| el.border_color(theme.text_primary))
                                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                         cx.stop_propagation();
                                     })
@@ -964,7 +988,7 @@ impl Render for MiniView {
                                 .tooltip(text_tooltip(theme, "Open the full window"))
                                 .track_focus(&expand_handle)
                                 .tab_stop(true)
-                                .when(expand_focused, |el| el.border_color(theme.accent))
+                                .when(expand_focused, |el| el.border_color(theme.text_primary))
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                     cx.stop_propagation();
                                 })
@@ -995,7 +1019,7 @@ impl Render for MiniView {
                                 ))
                                 .track_focus(&hide_handle)
                                 .tab_stop(true)
-                                .when(hide_focused, |el| el.border_color(theme.accent))
+                                .when(hide_focused, |el| el.border_color(theme.text_primary))
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                     cx.stop_propagation();
                                 })
@@ -1304,28 +1328,31 @@ fn mini_status_text(item: &DownloadItem, shown_speed_bps: u64) -> String {
     let mut out = String::new();
     match &item.status {
         DownloadStatus::Downloading => {
-            push_mini_size_text(&mut out, item);
-            out.push_str(" · ");
             push_format_speed(&mut out, shown_speed_bps);
             out.push_str(" · ");
+            push_mini_size_text(&mut out, item);
+            out.push_str(" · ETA ");
             push_format_eta(&mut out, item.eta_secs);
         }
-        DownloadStatus::Probing => out.push_str("Probing…"),
+        DownloadStatus::Probing => out.push_str("Connecting…"),
         DownloadStatus::Queued => out.push_str("Queued"),
         DownloadStatus::Paused => {
             out.push_str("Paused · ");
             push_mini_size_text(&mut out, item);
         }
         DownloadStatus::Finalizing => {
-            out.push_str("Finalizing… · ");
-            push_mini_size_text(&mut out, item);
+            out.push_str(&finalizing_label(item, unix_now_secs()));
         }
         DownloadStatus::Completed => {
-            out.push_str("Done · ");
+            out.push_str("Completed · ");
             push_mini_size_text(&mut out, item);
+            if let Some(error) = &item.extract_error {
+                out.push_str(" · Extract: ");
+                out.push_str(error);
+            }
         }
         DownloadStatus::Failed { error } => {
-            out.push_str("Failed: ");
+            out.push_str("Failed · ");
             out.push_str(error);
         }
     }
@@ -1365,7 +1392,14 @@ impl MiniRowCache {
         if self.filename.as_str() != item.filename.as_str() {
             self.filename = SharedString::new(item.filename.as_str());
         }
-        let frac = item.progress_fraction().unwrap_or(0.0).clamp(0.0, 1.0);
+        let frac = item
+            .progress_fraction()
+            .unwrap_or(if matches!(item.status, DownloadStatus::Completed) {
+                1.0
+            } else {
+                0.0
+            })
+            .clamp(0.0, 1.0);
         let frac_bits = frac.to_bits();
         if self.percent_key != Some(frac_bits) {
             self.percent_key = Some(frac_bits);
@@ -1391,14 +1425,41 @@ fn render_mini_detail_row(
     show_segments: bool,
 ) -> impl IntoElement + use<> {
     cache.update(item, shown_speed_bps);
-    let frac = item.progress_fraction().unwrap_or(0.0).clamp(0.0, 1.0);
+    let frac = item
+        .progress_fraction()
+        .unwrap_or(if matches!(item.status, DownloadStatus::Completed) {
+            1.0
+        } else {
+            0.0
+        })
+        .clamp(0.0, 1.0);
+    let accent_color = match &item.status {
+        DownloadStatus::Queued => theme.text_muted,
+        DownloadStatus::Probing | DownloadStatus::Downloading | DownloadStatus::Finalizing => {
+            theme.accent
+        }
+        DownloadStatus::Paused => theme.warning,
+        DownloadStatus::Completed => {
+            if item.extract_error.is_some() {
+                theme.warning
+            } else {
+                theme.success
+            }
+        }
+        DownloadStatus::Failed { .. } => theme.danger,
+    };
+    let status_color = match &item.status {
+        DownloadStatus::Failed { .. } => theme.danger,
+        DownloadStatus::Completed if item.extract_error.is_some() => theme.warning,
+        _ => theme.text_muted,
+    };
     let filename_id = cache.filename_id.clone();
     let status_id = cache.status_id.clone();
     let filename = cache.filename.clone();
     let percent_text = cache.percent_text.clone();
     let status_text = cache.status_text.clone();
 
-    let bar = if show_segments && !item.segment_progress.is_empty() {
+    let bar = if show_segments && item.segment_progress.len() > 1 {
         div()
             .flex()
             .w_full()
@@ -1415,7 +1476,7 @@ fn render_mini_detail_row(
                         div()
                             .h_full()
                             .w(gpui::relative(p.clamp(0.0, 1.0)))
-                            .bg(theme.accent),
+                            .bg(accent_color),
                     )
             }))
             .into_any_element()
@@ -1426,7 +1487,7 @@ fn render_mini_detail_row(
             .rounded_sm()
             .bg(theme.progress_track)
             .overflow_hidden()
-            .child(div().h_full().w(gpui::relative(frac)).bg(theme.accent))
+            .child(div().h_full().w(gpui::relative(frac)).bg(accent_color))
             .into_any_element()
     };
 
@@ -1468,7 +1529,7 @@ fn render_mini_detail_row(
         .child(tnum(
             div()
                 .text_size(metrics::TEXT_BODY)
-                .text_color(theme.text_muted)
+                .text_color(status_color)
                 .line_clamp(1)
                 .text_ellipsis()
                 .id(status_id)
@@ -1620,7 +1681,13 @@ fn mini_btn_el(
 }
 
 fn mini_visible_changed(prev: &EngineSnapshot, next: &EngineSnapshot) -> bool {
-    if prev.active_count != next.active_count || prev.all_paused != next.all_paused {
+    if prev.active_count != next.active_count
+        || prev.all_paused != next.all_paused
+        || prev.ids_revision != next.ids_revision
+        || prev.has_error != next.has_error
+        || prev.has_queued != next.has_queued
+        || prev.schedule_waiting != next.schedule_waiting
+    {
         return true;
     }
     let prev_p = prev.aggregate_progress.unwrap_or(0.0).clamp(0.0, 1.0);
@@ -1810,10 +1877,10 @@ mod tests {
         assert_eq!(
             cache.status_text.as_str(),
             format!(
-                "{} / {} · {} · {}",
+                "{} · {} / {} · ETA {}",
+                format_speed(0),
                 format_bytes(0),
                 format_bytes(1024),
-                format_speed(0),
                 format_eta(None)
             )
         );
@@ -1827,10 +1894,10 @@ mod tests {
         assert_eq!(
             cache.status_text.as_str(),
             format!(
-                "{} / {} · {} · {}",
+                "{} · {} / {} · ETA {}",
+                format_speed(1_048_576),
                 format_bytes(512),
                 format_bytes(1024),
-                format_speed(1_048_576),
                 format_eta(Some(65))
             )
         );
@@ -1853,7 +1920,7 @@ mod tests {
         assert_ne!(cache.status_text.as_str(), status_before_eta.as_str());
         assert!(cache.status_text.as_str().ends_with(&format_eta(Some(90))));
 
-        // Representative statuses match the exact old strings.
+        // Representative statuses match MainView strings.
         let paused = {
             let mut i = item(DownloadStatus::Paused);
             i.total_bytes = None;
@@ -1867,18 +1934,18 @@ mod tests {
         let queued = MiniRowCache::new(&item(DownloadStatus::Queued), 0);
         assert_eq!(queued.status_text.as_str(), "Queued");
         let probing = MiniRowCache::new(&item(DownloadStatus::Probing), 0);
-        assert_eq!(probing.status_text.as_str(), "Probing…");
+        assert_eq!(probing.status_text.as_str(), "Connecting…");
         let finalizing = MiniRowCache::new(&item(DownloadStatus::Finalizing), 0);
-        assert_eq!(finalizing.status_text.as_str(), "Finalizing… · 0 B / 1 KB");
+        assert_eq!(finalizing.status_text.as_str(), "Finalizing…");
         let completed = MiniRowCache::new(&item(DownloadStatus::Completed), 0);
-        assert_eq!(completed.status_text.as_str(), "Done · 0 B / 1 KB");
+        assert_eq!(completed.status_text.as_str(), "Completed · 0 B / 1 KB");
         let failed = MiniRowCache::new(
             &item(DownloadStatus::Failed {
                 error: "boom".to_string(),
             }),
             0,
         );
-        assert_eq!(failed.status_text.as_str(), "Failed: boom");
+        assert_eq!(failed.status_text.as_str(), "Failed · boom");
     }
 
     #[test]
