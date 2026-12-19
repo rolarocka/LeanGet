@@ -1931,11 +1931,20 @@ mod tests {
         };
         engine.cancel_remove(id2, false);
         let deadline = Instant::now() + Duration::from_secs(5);
-        while engine.snapshot().items.iter().any(|i| i.id == id2) {
-            assert!(Instant::now() < deadline, "cancelled row was not removed");
+        loop {
+            let snap = engine.snapshot();
+            let row_gone = !snap.items.iter().any(|i| i.id == id2);
+            let tasks_done = snap.running_tasks == 0;
+            let deletes_done = engine.deletion_jobs_in_flight.load(Ordering::SeqCst) == 0;
+            if row_gone && tasks_done && deletes_done {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "cancelled row or its cleanup did not finish in time (row_gone={row_gone}, tasks_done={tasks_done}, deletes_done={deletes_done})"
+            );
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
         assert!(
             !part_path2.exists(),
             "no .part may remain after cancel_remove (no orphaned write)"
@@ -2084,11 +2093,20 @@ mod tests {
         };
         engine.cancel_remove(id2, false);
         let deadline = Instant::now() + Duration::from_secs(5);
-        while engine.snapshot().items.iter().any(|i| i.id == id2) {
-            assert!(Instant::now() < deadline, "cancelled row was not removed");
+        loop {
+            let snap = engine.snapshot();
+            let row_gone = !snap.items.iter().any(|i| i.id == id2);
+            let tasks_done = snap.running_tasks == 0;
+            let deletes_done = engine.deletion_jobs_in_flight.load(Ordering::SeqCst) == 0;
+            if row_gone && tasks_done && deletes_done {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "cancelled row or its cleanup did not finish in time (row_gone={row_gone}, tasks_done={tasks_done}, deletes_done={deletes_done})"
+            );
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
         assert!(
             !part_path2.exists(),
             "no .part may remain after cancel_remove (no orphaned write)"
