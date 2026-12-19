@@ -160,6 +160,9 @@
   .faq details p{margin:0 0 20px;color:var(--muted);max-width:48em}
   .faq em{color:var(--text);font-style:normal}
 
+  .changelog .defs dt{font-family:var(--mono);font-size:15px}
+  .changelog .defs dt span{display:block;font-family:var(--font);font-size:13.5px;font-weight:400;color:var(--faint);margin-top:2px}
+  .changelog ul{margin:0;padding-left:20px;display:grid;gap:6px}
   .about p{color:var(--muted);max-width:46em;margin:0 0 28px}
   .about p b{color:var(--text);font-weight:600}
 
@@ -221,6 +224,7 @@
       <a href="#privacy" data-i18n="navPrivacy">Privacy</a>
       <a href="#install" data-i18n="navInstall">Install</a>
       <a href="#faq">FAQ</a>
+      <a href="#changelog" data-i18n="navChangelog">Changelog</a>
     </nav>
     <div class="nav-right">
       <div class="lang-toggle" role="group" data-i18n-attr="aria-label:langLabel" aria-label="Language">
@@ -476,6 +480,24 @@
     </div>
   </section>
 
+  <section id="changelog" class="changelog">
+    <div class="sec-head">
+      <h2 data-i18n="clTitle">Changelog</h2>
+      <p class="sub" data-i18n="clSub">The latest releases at a glance. The full, detailed history lives in the repository.</p>
+    </div>
+    <dl class="defs">
+      <dt>v0.5.0<span>2026-12-19</span></dt>
+      <dd data-i18n="cl050"><ul><li>Hardening: clipboard read cap, DPAPI buffers zeroed, bounded shutdown.</li><li>Browser extension: faster batch grabbing, media filter parity.</li><li>Winget package submitted (moderator approval pending), CI verification on every push.</li></ul></dd>
+      <dt>v0.1.14<span>2026-12-18</span></dt>
+      <dd data-i18n="cl0114"><ul><li>Security hardening for Mark of the Web, updater restart, native host and archive extraction.</li><li>Fresh installs now quit on close instead of silently hiding in the tray.</li><li>Mini View spacing rebuilt on a consistent grid.</li></ul></dd>
+      <dt>v0.1.13<span>2026-12-16</span></dt>
+      <dd data-i18n="cl0113"><ul><li>Fixed in-app delta updates being refused at apply time.</li></ul></dd>
+      <dt>v0.1.12<span>2026-12-16</span></dt>
+      <dd data-i18n="cl0112"><ul><li>Fixed elevated starts being blocked by the single-instance check.</li></ul></dd>
+    </dl>
+    <p class="note-line" data-i18n="clFull">Full history: <a href="https://github.com/rolarocka/LeanGet/blob/main/CHANGELOG.md" target="_blank" rel="noopener">CHANGELOG.md on GitHub</a></p>
+  </section>
+
   <section class="about">
     <div class="sec-head">
       <h2 data-i18n="aboutTitle">Who makes this</h2>
@@ -692,6 +714,7 @@
     </div>
     <nav data-i18n-attr="aria-label:footNav" aria-label="Footer">
       <a href="#features" data-i18n="navFeatures">What it does</a>
+      <a href="#changelog" data-i18n="navChangelog">Changelog</a>
       <a href="#datenschutz" data-i18n="footPrivacyPolicy">Privacy Policy</a>
       <a href="#impressum" data-i18n="footLegal">Legal Notice</a>
       <a href="mailto:rr.ai.support@gmail.com">Support</a>
@@ -840,6 +863,14 @@
     a7:`Because LeanGet is not code-signed yet, Windows SmartScreen flags the fresh download as coming from an unknown publisher: “Windows protected your PC”. Click <em>More info → Run anyway</em> to start it. If you want proof the file is the published one before you do, compare its SHA-256 with <code>SHA256SUMS.txt</code> from the same GitHub release — the <a href="#install">Install section</a> shows how.`,
     q8:`Why Rust?`,
     a8:`Because it compiles to small, fast native code, catches memory and concurrency bugs at compile time, and needs no garbage collector and no Electron runtime. That is how LeanGet stays around 10 MB while running up to 8 parallel segments per file.`,
+    navChangelog:`Changelog`,
+    clTitle:`Changelog`,
+    clSub:`The latest releases at a glance. The full, detailed history lives in the repository.`,
+    cl050:`<ul><li>Hardening: clipboard read cap, DPAPI buffers zeroed, bounded shutdown.</li><li>Browser extension: faster batch grabbing, media filter parity.</li><li>Winget package submitted (moderator approval pending), CI verification on every push.</li></ul>`,
+    cl0114:`<ul><li>Security hardening for Mark of the Web, updater restart, native host and archive extraction.</li><li>Fresh installs now quit on close instead of silently hiding in the tray.</li><li>Mini View spacing rebuilt on a consistent grid.</li></ul>`,
+    cl0113:`<ul><li>Fixed in-app delta updates being refused at apply time.</li></ul>`,
+    cl0112:`<ul><li>Fixed elevated starts being blocked by the single-instance check.</li></ul>`,
+    clFull:`Full history: <a href="https://github.com/rolarocka/LeanGet/blob/main/CHANGELOG.md" target="_blank" rel="noopener">CHANGELOG.md on GitHub</a>`,
     aboutTitle:`Who makes this`,
     aboutText:`LeanGet is written by <b>one person</b> — rolarocka, in Osnabrück, Germany. No company, no investors, nothing to sell you. That is also why there is no account system and no telemetry: there is nobody who would look at the data. Bugs and ideas go to <a href="mailto:rr.ai.support@gmail.com">rr.ai.support@gmail.com</a> or the GitHub issues.`,
     finalDownload:`Download LeanGet`,
@@ -980,6 +1011,14 @@
     a7:`Weil LeanGet noch nicht code-signiert ist, meldet Windows SmartScreen den frischen Download als von einem unbekannten Herausgeber: „Windows hat Ihren PC geschützt“. Über <em>Weitere Informationen → Trotzdem ausführen</em> startet es. Willst du vorher den Beweis, dass die Datei die veröffentlichte ist, vergleiche ihre SHA-256 mit der <code>SHA256SUMS.txt</code> aus demselben GitHub-Release — der <a href="#install">Installationsbereich</a> zeigt, wie.`,
     q8:`Warum Rust?`,
     a8:`Weil es zu kleinem, schnellem nativem Code kompiliert, Speicher- und Concurrency-Fehler zur Compile-Zeit abfängt und weder Garbage Collector noch Electron-Runtime braucht. So bleibt LeanGet bei etwa 10 MB und fährt trotzdem bis zu 8 parallele Segmente pro Datei.`,
+    navChangelog:`Changelog`,
+    clTitle:`Changelog`,
+    clSub:`Die neuesten Versionen auf einen Blick. Die vollständige, ausführliche Historie liegt im Repository.`,
+    cl050:`<ul><li>Härtung: Obergrenze beim Lesen der Zwischenablage, DPAPI-Puffer werden genullt, begrenztes Herunterfahren.</li><li>Browser-Erweiterung: schnelleres Batch-Grabbing, Medienfilter angeglichen.</li><li>Winget-Paket eingereicht (Moderator-Freigabe ausstehend), CI-Prüfung bei jedem Push.</li></ul>`,
+    cl0114:`<ul><li>Sicherheitshärtung für Mark of the Web, Updater-Neustart, Native Host und Archiv-Entpacken.</li><li>Frische Installationen beenden sich jetzt beim Schließen, statt sich still im Tray zu verstecken.</li><li>Abstände der Mini View auf einem einheitlichen Raster neu aufgebaut.</li></ul>`,
+    cl0113:`<ul><li>Behoben: Delta-Updates in der App wurden beim Anwenden abgelehnt.</li></ul>`,
+    cl0112:`<ul><li>Behoben: Starts mit Administratorrechten wurden von der Einzelinstanz-Prüfung blockiert.</li></ul>`,
+    clFull:`Vollständige Historie: <a href="https://github.com/rolarocka/LeanGet/blob/main/CHANGELOG.md" target="_blank" rel="noopener">CHANGELOG.md auf GitHub</a>`,
     aboutTitle:`Wer dahintersteckt`,
     aboutText:`LeanGet wird von <b>einer Person</b> geschrieben — rolarocka, in Osnabrück. Keine Firma, keine Investoren, nichts zu verkaufen. Deshalb gibt es auch kein Kontosystem und keine Telemetrie: Es gäbe niemanden, der sich die Daten ansehen würde. Fehler und Ideen gehen an <a href="mailto:rr.ai.support@gmail.com">rr.ai.support@gmail.com</a> oder in die GitHub-Issues.`,
     finalDownload:`LeanGet herunterladen`,
