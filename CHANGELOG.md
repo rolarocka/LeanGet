@@ -6,6 +6,14 @@ All notable changes to **LeanGet** are documented in this file.
 
 ### Added
 - **Winget package submitted:** `rolarocka.LeanGet` 0.1.14 manifests submitted to `microsoft/winget-pkgs` ([PR #510225](https://github.com/microsoft/winget-pkgs/pull/510225)); pending Microsoft validation/moderation, not yet installable via Winget (RUNBOOK section 103).
+- **Push/PR verification workflow (`.github/workflows/ci.yml`):** lightweight SHA-pinned CI workflow running `cargo fmt --check`, trailing-whitespace check, `cargo clippy --locked --all-targets -- -D warnings`, `cargo test --locked`, and all seven Node test suites on every push to `main` and pull request.
+
+### Fixed
+- **Clipboard read cap, DPAPI zeroing, and bounded shutdown (`src/io/win32_clipboard.rs`, `src/io/dpapi.rs`, `src/main.rs`):** `win32_clipboard` now caps `CF_UNICODETEXT` reads at `256 * 1024` UTF-16 code units (512 KiB) and trims a split trailing high surrogate so multi-megabyte clipboards are never copied whole; `dpapi` zeroes short-lived plaintext buffers (including `BlobGuard` output for `CryptUnprotectData`) via volatile writes and enforces strict RFC-4648 base64 padding; and `main.rs` bounds all sequential teardown waits under a shared 30 s `QUIT_TOTAL_BUDGET`.
+- **Browser extension batch cookies & Media filter parity (`extension/background.js`, `extension/router.js`, `extension/popup.js`, `extension/eligibility.js`):** Batch Link Grabber resolves `resolveCookieStoreId` once per batch instead of per item and fetches cookies with 8-way bounded concurrency; `EXT_CATS.media` now includes `jpeg`, `gif`, and `svg` to match `content.js`.
+
+### Changed
+- **Structural splits & docs housekeeping:** split `src/ui/main_view.rs` into `src/ui/main_view/{helpers,row,overlays,widgets,tests}.rs` and `src/core/engine.rs` into `src/core/engine/{lifecycle,post_process,queue,relink,snapshot,tests}.rs` (pure structural refactors, zero behavior change); extracted `docs/RUNBOOK.md` historical sections 11–103 verbatim into `docs/history/2026.md` (ignored by default agent searches via `.ignore`); replaced `cmd.exe /c` input redirection in `.github/workflows/release.yml` with `Start-Process -RedirectStandardInput`.
 
 ## [0.1.14] - 2026-12-18
 
