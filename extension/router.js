@@ -3,6 +3,8 @@
 (function (root) {
   "use strict";
 
+  const BATCH_COOKIE_CONCURRENCY = 8;
+
   function createRouter(deps) {
     const {
       runtimeId,
@@ -10,6 +12,7 @@
       isHttpUrl,
       isLocalOrPrivateHost,
       senderApi,
+      resolveCookieStoreId,
       gatherCookies,
       sendNative,
       flashBadge,
@@ -53,7 +56,7 @@
           const referrerIsLocal =
             typeof isLocalOrPrivateHost === "function" &&
             isLocalOrPrivateHost(message.referrer || "");
-          const payloadItems = [];
+          const filteredEntries = [];
           for (const entry of rawItems) {
             if (!entry || !isHttpUrl(entry.url)) continue;
             if (
@@ -63,21 +66,44 @@
             ) {
               continue;
             }
-            const cookies = await gatherCookies(entry.url, {
-              tabId: message.tabId,
-              incognito: message.incognito,
-            });
-            payloadItems.push({
-              url: entry.url,
-              filename: entry.filename || null,
-              referrer: message.referrer || null,
-              user_agent: userAgent || null,
-              cookies,
-            });
+            filteredEntries.push(entry);
           }
-          if (payloadItems.length === 0) {
+          if (filteredEntries.length === 0) {
             sendResponse({ ok: false, error: "No valid HTTP/HTTPS URLs selected" });
             return;
+          }
+          // Resolve the cookie store once per batch instead of repeating
+          // `getAllCookieStores()` / `tabs.get()` for up to 200 items.
+          const baseStoreCtx = {
+            tabId: message.tabId,
+            incognito: message.incognito,
+          };
+          const storeCtx =
+            typeof resolveCookieStoreId === "function"
+              ? {
+                  ...baseStoreCtx,
+                  hasResolvedStoreId: true,
+                  storeId: await resolveCookieStoreId(baseStoreCtx),
+                }
+              : baseStoreCtx;
+          const payloadItems = new Array(filteredEntries.length);
+          for (let i = 0; i < filteredEntries.length; i += BATCH_COOKIE_CONCURRENCY) {
+            const slice = filteredEntries.slice(i, i + BATCH_COOKIE_CONCURRENCY);
+            const resolved = await Promise.all(
+              slice.map(async (entry) => {
+                const cookies = await gatherCookies(entry.url, storeCtx);
+                return {
+                  url: entry.url,
+                  filename: entry.filename || null,
+                  referrer: message.referrer || null,
+                  user_agent: userAgent || null,
+                  cookies,
+                };
+              })
+            );
+            for (let j = 0; j < resolved.length; j += 1) {
+              payloadItems[i + j] = resolved[j];
+            }
           }
           const result = await batchApi.sendBatches(
             batchApi.splitBatchBySize(payloadItems, batchApi.BATCH_BUDGET_BYTES),

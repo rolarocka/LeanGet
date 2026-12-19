@@ -231,6 +231,37 @@ async function main() {
     assert.strictEqual(r.response.ok, true);
     assert.strictEqual(r.response.count, 1);
   }
+  // Cookie store resolution runs once per batch, not once per item.
+  {
+    let resolveCalls = 0;
+    const { router, calls } = buildRouter({
+      resolveCookieStoreId: async (ctx) => {
+        resolveCalls += 1;
+        assert.deepStrictEqual(ctx, { tabId: 12, incognito: false });
+        return "store-12";
+      },
+    });
+    const items = [
+      { url: "https://a.test/1.zip", filename: "1.zip" },
+      { url: "https://b.test/2.zip", filename: "2.zip" },
+      { url: "https://c.test/3.zip", filename: "3.zip" },
+    ];
+    const r = invoke(
+      router,
+      { type: "add_batch", items, tabId: 12, incognito: false, referrer: "https://ref.test/" },
+      popup
+    );
+    assert.strictEqual(r.returned, true);
+    await waitFor(() => r.called);
+    assert.strictEqual(resolveCalls, 1, "resolveCookieStoreId must be called once per batch");
+    assert.strictEqual(calls.gather.length, 3);
+    for (const g of calls.gather) {
+      assert.strictEqual(g.ctx.hasResolvedStoreId, true);
+      assert.strictEqual(g.ctx.storeId, "store-12");
+    }
+    assert.strictEqual(r.response.ok, true);
+    assert.strictEqual(r.response.count, 3);
+  }
 
   console.log("router.test.js: ok");
 }

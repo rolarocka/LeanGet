@@ -93,7 +93,7 @@ async function initPopup() {
 const EXT_CATS = {
   archives: new Set(["zip", "7z", "rar", "tar", "gz", "tgz", "xz", "bz2", "zst"]),
   installers: new Set(["exe", "msi", "msix", "iso", "img", "dmg", "deb", "rpm", "appimage"]),
-  media: new Set(["mp4", "mkv", "webm", "mov", "mp3", "flac", "wav", "ogg", "m4a", "png", "jpg", "webp"]),
+  media: new Set(["mp4", "mkv", "webm", "mov", "mp3", "flac", "wav", "ogg", "m4a", "png", "jpg", "jpeg", "webp", "gif", "svg"]),
   docs: new Set(["pdf", "epub", "docx", "xlsx", "pptx", "csv", "txt", "md"]),
 };
 

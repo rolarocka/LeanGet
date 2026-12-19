@@ -42,6 +42,14 @@ use leanget::ui::{
 
 /// How long a quit waits for running post-processing, and then for blocking work.
 const QUIT_GRACE: Duration = Duration::from_secs(2);
+/// Upper bound across all sequential teardown waits so worst-case stalls cannot stack to >100 s.
+const QUIT_TOTAL_BUDGET: Duration = Duration::from_secs(30);
+
+fn shutdown_stage_budget(deadline: Instant, stage_cap: Duration) -> Duration {
+    deadline
+        .saturating_duration_since(Instant::now())
+        .min(stage_cap)
+}
 
 struct CliArgs {
     smoke_exit_ms: Option<u64>,
@@ -851,6 +859,7 @@ fn main() -> ExitCode {
     if let Some(server) = &ipc_server {
         server.begin_shutdown();
     }
+    let shutdown_deadline = Instant::now() + QUIT_TOTAL_BUDGET;
     engine.pause_all();
     engine.wait_for_active_tasks(QUIT_GRACE);
     if engine.snapshot().running_tasks > 0 {
@@ -858,7 +867,8 @@ fn main() -> ExitCode {
     }
     engine.forgive_interrupted_post_processing();
     if let Some(handle) = &resume_handle {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline =
+            Instant::now() + shutdown_stage_budget(shutdown_deadline, Duration::from_secs(10));
         while !handle.is_finished() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(5));
         }
@@ -877,12 +887,18 @@ fn main() -> ExitCode {
     // Same bounded wait as the state writer below, while this process still
     // owns the IPC pipe: a detached config writer must not rename a stale
     // snapshot over a successor instance's newer config.toml.
-    if !shared.wait_for_config_writer(Duration::from_secs(30)) {
+    if !shared.wait_for_config_writer(shutdown_stage_budget(
+        shutdown_deadline,
+        Duration::from_secs(15),
+    )) {
         diag::note("quit: config writer still running after the bounded wait; detaching it");
     }
     // A relink caught mid-rewrite must finish before the final flush, or
     // the snapshot could persist a row/meta URL mismatch.
-    if !engine.wait_for_relink_idle(Duration::from_secs(5)) {
+    if !engine.wait_for_relink_idle(shutdown_stage_budget(
+        shutdown_deadline,
+        Duration::from_secs(5),
+    )) {
         diag::note("quit: relink still running after the bounded wait; flushing anyway");
     }
     if let Err(err) = engine.flush_state() {
@@ -894,13 +910,19 @@ fn main() -> ExitCode {
     // LG-025: bounded-wait for a wedged state writer *before* the IPC pipe is released
     // below. A detached worker renaming an older snapshot after a successor instance
     // started would silently resurrect stale queue state.
-    if !engine.wait_for_state_writer(Duration::from_secs(30)) {
+    if !engine.wait_for_state_writer(shutdown_stage_budget(
+        shutdown_deadline,
+        Duration::from_secs(15),
+    )) {
         diag::note("quit: state writer still running after the bounded wait; detaching it");
     }
     // Off-runtime persist jobs (spawn_blocking snapshots) are not the debounced
     // writer: wait them out too, or the pipe could be released while one still
     // renames a state snapshot over a successor instance's file.
-    if !engine.wait_for_persist_jobs(Duration::from_secs(10)) {
+    if !engine.wait_for_persist_jobs(shutdown_stage_budget(
+        shutdown_deadline,
+        Duration::from_secs(10),
+    )) {
         diag::note(
             "quit: off-runtime persist jobs still running after the bounded wait; detaching them",
         );
@@ -908,10 +930,16 @@ fn main() -> ExitCode {
     // Tracked deletion jobs (cancel-remove cleanup, sweep) must not outlive
     // the pipe release either: a late delete could hit a successor's file
     // when the same target path is re-added there.
-    if !engine.wait_for_deletion_jobs(Duration::from_secs(5)) {
+    if !engine.wait_for_deletion_jobs(shutdown_stage_budget(
+        shutdown_deadline,
+        Duration::from_secs(5),
+    )) {
         diag::note("quit: deletion jobs still running after the bounded wait; detaching them");
     }
-    if !engine.wait_for_zip_jobs(Duration::from_secs(5)) {
+    if !engine.wait_for_zip_jobs(shutdown_stage_budget(
+        shutdown_deadline,
+        Duration::from_secs(5),
+    )) {
         diag::note("quit: Remote-ZIP jobs still running after the bounded wait; detaching them");
     }
 
@@ -921,7 +949,8 @@ fn main() -> ExitCode {
     // download. Killing it mid-write would leave a partial staged package
     // (the .download sibling temp makes that obvious, but finishing is cleaner).
     {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline =
+            Instant::now() + shutdown_stage_budget(shutdown_deadline, Duration::from_secs(10));
         while leanget::core::app_update::download_in_flight() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(25));
         }
@@ -933,7 +962,8 @@ fn main() -> ExitCode {
     // intent suppresses the on-exit apply, so killing it mid-verify would
     // silently defer the update to the next start.
     {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline =
+            Instant::now() + shutdown_stage_budget(shutdown_deadline, Duration::from_secs(10));
         while leanget::core::app_update::restart_intent_pending() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(25));
         }

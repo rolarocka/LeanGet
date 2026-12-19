@@ -18,6 +18,10 @@ use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
 const CF_UNICODETEXT_FORMAT: u32 = 13;
 const OPEN_ATTEMPTS: u32 = 5;
 const OPEN_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(10);
+/// Hard cap on UTF-16 code units copied out of `CF_UNICODETEXT` (512 KiB). Prevents copying
+/// multi-megabyte clipboard payloads (e.g. large logs or base64 blobs) into a `String` on every
+/// background poll while still fitting large multi-URL pastes.
+const MAX_CLIPBOARD_UTF16_UNITS: usize = 256 * 1024;
 
 /// Outcome of one clipboard read (P-11): the poller must not retry a clipboard that simply
 /// holds no Unicode text, and must not mark a locked/unreadable clipboard as handled.
@@ -99,7 +103,9 @@ fn try_read_text() -> ReadAttempt {
                         if ptr.is_null() {
                             ReadAttempt::Busy
                         } else {
-                            let units = std::slice::from_raw_parts(ptr.cast::<u16>(), size / 2);
+                            let bounded_units = (size / 2).min(MAX_CLIPBOARD_UTF16_UNITS);
+                            let units =
+                                std::slice::from_raw_parts(ptr.cast::<u16>(), bounded_units);
                             let text = decode_clipboard_utf16(units);
                             let _ = GlobalUnlock(global);
                             ReadAttempt::Text(text)
@@ -113,13 +119,17 @@ fn try_read_text() -> ReadAttempt {
     }
 }
 
-/// Decodes NUL-terminated UTF-16 clipboard units; unterminated buffers decode
-/// up to the available length instead of panicking.
+/// Decodes NUL-terminated UTF-16 clipboard units; unterminated or truncated buffers decode
+/// up to the available length (backing off a trailing lone high surrogate) instead of panicking.
 fn decode_clipboard_utf16(units: &[u16]) -> String {
-    let end = units
+    let mut end = units
         .iter()
         .position(|&unit| unit == 0)
         .unwrap_or(units.len());
+    // Avoid emitting a replacement character if truncation split a UTF-16 surrogate pair.
+    if end > 0 && (0xD800..=0xDBFF).contains(&units[end - 1]) {
+        end -= 1;
+    }
     String::from_utf16_lossy(&units[..end])
 }
 
@@ -137,5 +147,12 @@ mod tests {
         let unterminated: Vec<u16> = "abc".encode_utf16().collect();
         assert_eq!(decode_clipboard_utf16(&unterminated), "abc");
         assert_eq!(decode_clipboard_utf16(&[]), "");
+    }
+
+    #[test]
+    fn truncated_utf16_drops_trailing_high_surrogate() {
+        // U+1F600 encodes as [0xD83D, 0xDE00]; truncating after the high surrogate must not emit U+FFFD.
+        let units = [b'a' as u16, 0xD83D];
+        assert_eq!(decode_clipboard_utf16(&units), "a");
     }
 }

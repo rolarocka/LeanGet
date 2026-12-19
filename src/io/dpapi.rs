@@ -27,15 +27,33 @@ fn entropy_blob() -> CRYPT_INTEGER_BLOB {
     }
 }
 
-/// RAII owner for a DPAPI output blob (`LocalFree` on drop).
-struct BlobGuard(*mut u8);
+/// Best-effort volatile zeroing for short-lived plaintext buffers (zero extra dependencies).
+fn zeroize_bytes(buf: &mut [u8]) {
+    for byte in buf.iter_mut() {
+        // SAFETY: `byte` is a valid, aligned mutable reference inside `buf`.
+        unsafe { std::ptr::write_volatile(byte, 0) };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
+/// RAII owner for a DPAPI output blob (`LocalFree` on drop, optional plaintext zeroing).
+struct BlobGuard {
+    ptr: *mut u8,
+    len: usize,
+    zeroize: bool,
+}
 
 impl Drop for BlobGuard {
     fn drop(&mut self) {
-        if !self.0.is_null() {
-            // SAFETY: `self.0` was allocated by CryptProtectData/CryptUnprotectData.
+        if !self.ptr.is_null() {
+            if self.zeroize && self.len > 0 {
+                // SAFETY: `self.ptr` is a valid `self.len`-byte buffer allocated by DPAPI.
+                let slice = unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) };
+                zeroize_bytes(slice);
+            }
+            // SAFETY: `self.ptr` was allocated by CryptProtectData/CryptUnprotectData.
             unsafe {
-                let _ = LocalFree(Some(HLOCAL(self.0.cast())));
+                let _ = LocalFree(Some(HLOCAL(self.ptr.cast())));
             }
         }
     }
@@ -65,7 +83,7 @@ fn protect(data: &[u8]) -> Result<Vec<u8>, String> {
     // call only; no prompt struct and no reserved parameter are used, and the UI-forbidden
     // flag keeps a headless GUI build from ever showing a DPAPI prompt. The output blob is
     // freed by `BlobGuard` after copying.
-    unsafe {
+    let call_result = unsafe {
         CryptProtectData(
             &input,
             PCWSTR::null(),
@@ -75,9 +93,15 @@ fn protect(data: &[u8]) -> Result<Vec<u8>, String> {
             CRYPTPROTECT_UI_FORBIDDEN,
             &mut output,
         )
-        .map_err(|e| format!("CryptProtectData failed: {e}"))?;
-    }
-    let guard = BlobGuard(output.pbData);
+        .map_err(|e| format!("CryptProtectData failed: {e}"))
+    };
+    zeroize_bytes(&mut marked);
+    call_result?;
+    let guard = BlobGuard {
+        ptr: output.pbData,
+        len: output.cbData as usize,
+        zeroize: false,
+    };
     // LG-012: a zero-length result may come back with a null data pointer;
     // 'from_raw_parts' would be undefined behaviour for that combination.
     if output.cbData == 0 || output.pbData.is_null() {
@@ -97,7 +121,8 @@ fn unprotect_raw(data: &[u8], entropy: Option<&CRYPT_INTEGER_BLOB>) -> Result<Ve
     let input = crypt_blob(data)?;
     let mut output = CRYPT_INTEGER_BLOB::default();
     // SAFETY: same call discipline as `protect`; `input` borrows `data` and `entropy`
-    // borrows its caller-owned blob for the call only. The output blob is freed after copying.
+    // borrows its caller-owned blob for the call only. The output blob is zeroed and freed
+    // after copying.
     unsafe {
         CryptUnprotectData(
             &input,
@@ -110,7 +135,11 @@ fn unprotect_raw(data: &[u8], entropy: Option<&CRYPT_INTEGER_BLOB>) -> Result<Ve
         )
         .map_err(|e| format!("CryptUnprotectData failed: {e}"))?;
     }
-    let guard = BlobGuard(output.pbData);
+    let guard = BlobGuard {
+        ptr: output.pbData,
+        len: output.cbData as usize,
+        zeroize: true,
+    };
     // LG-012: a zero-length result may come back with a null data pointer;
     // 'from_raw_parts' would be undefined behaviour for that combination.
     if output.cbData == 0 || output.pbData.is_null() {
@@ -133,10 +162,14 @@ fn unprotect(data: &[u8]) -> Result<Vec<u8>, String> {
     match unprotect_raw(data, Some(&entropy)) {
         // New seals carry the marker; keep the payload explicit so a future entropy version can
         // migrate cleanly instead of silently returning marked bytes.
-        Ok(plain) => match plain.strip_prefix(ENTROPY_MARKER) {
-            Some(stripped) => Ok(stripped.to_vec()),
-            None => Err("DPAPI value has an unexpected entropy payload marker".to_string()),
-        },
+        Ok(mut plain) => {
+            let result = match plain.strip_prefix(ENTROPY_MARKER) {
+                Some(stripped) => Ok(stripped.to_vec()),
+                None => Err("DPAPI value has an unexpected entropy payload marker".to_string()),
+            };
+            zeroize_bytes(&mut plain);
+            result
+        }
         // RB-09 migration: blobs sealed by older builds used no entropy.
         Err(_) => unprotect_raw(data, None),
     }
@@ -184,10 +217,24 @@ fn base64_decode(input: &str) -> Result<Vec<u8>, String> {
         return Err("base64 length is not a multiple of 4".to_string());
     }
     let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
-    for chunk in bytes.chunks(4) {
+    let total_chunks = bytes.len() / 4;
+    for (chunk_idx, chunk) in bytes.chunks(4).enumerate() {
         let padding = chunk.iter().filter(|&&b| b == b'=').count();
         if padding > 2 {
             return Err("invalid base64 padding".to_string());
+        }
+        if padding > 0 {
+            if chunk_idx + 1 != total_chunks {
+                return Err("base64 padding is only valid in the final block".to_string());
+            }
+            let valid_positions = match padding {
+                1 => chunk[3] == b'=',
+                2 => chunk[2] == b'=' && chunk[3] == b'=',
+                _ => false,
+            };
+            if !valid_positions {
+                return Err("misplaced base64 padding".to_string());
+            }
         }
         let mut n: u32 = 0;
         for (i, &byte) in chunk.iter().enumerate() {
@@ -286,7 +333,11 @@ mod tests {
             )
             .expect("legacy CryptProtectData");
         }
-        let guard = BlobGuard(output.pbData);
+        let guard = BlobGuard {
+            ptr: output.pbData,
+            len: output.cbData as usize,
+            zeroize: false,
+        };
         let sealed =
             unsafe { std::slice::from_raw_parts(output.pbData, output.cbData as usize) }.to_vec();
         drop(guard);
@@ -319,6 +370,15 @@ mod tests {
             unseal_from_storage("dpapi1:aGVsbG8=").is_err(),
             "valid base64, not DPAPI"
         );
+    }
+
+    #[test]
+    fn base64_decode_rejects_misplaced_or_non_final_padding() {
+        assert!(base64_decode("=AAA").is_err());
+        assert!(base64_decode("A=AA").is_err());
+        assert!(base64_decode("AA=A").is_err());
+        assert!(base64_decode("AA==AAAA").is_err());
+        assert_eq!(base64_decode("aGVsbG8=").expect("valid"), b"hello");
     }
 
     #[test]

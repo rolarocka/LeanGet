@@ -103,7 +103,9 @@ async function resolveCookieStoreId({ tabId, incognito }) {
 async function gatherCookies(url, storeContext = {}) {
   try {
     const query = { url };
-    const storeId = await resolveCookieStoreId(storeContext);
+    const storeId = storeContext.hasResolvedStoreId
+      ? storeContext.storeId
+      : await resolveCookieStoreId(storeContext);
     // Never fall back to the default (non-incognito) store for an incognito download.
     if (storeContext.incognito === true && storeId === undefined) {
       return null;
@@ -315,6 +317,7 @@ const messageRouter = LeanGetRouter.createRouter({
   isHttpUrl,
   isLocalOrPrivateHost: LeanGetEligibility.isLocalOrPrivateHost,
   senderApi: LeanGetSender,
+  resolveCookieStoreId,
   gatherCookies,
   sendNative,
   flashBadge,

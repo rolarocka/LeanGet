@@ -153,9 +153,10 @@ jobs:
           $metadataJson = Join-Path $env:RUNNER_TEMP 'cargo-metadata.json'
           cargo metadata --format-version 1 --locked --filter-platform x86_64-pc-windows-msvc > $metadataJson
           if ($LASTEXITCODE -ne 0) { throw 'cargo metadata failed' }
-          $genCmd = 'node packaging\gen-third-party-licenses.js "' + $fresh + '" < "' + $metadataJson + '"'
-          & cmd.exe /c $genCmd
-          if ($LASTEXITCODE -ne 0) { throw 'license generator failed' }
+          $genProc = Start-Process -FilePath 'node' `
+            -ArgumentList @('packaging\gen-third-party-licenses.js', $fresh) `
+            -RedirectStandardInput $metadataJson -NoNewWindow -Wait -PassThru
+          if ($genProc.ExitCode -ne 0) { throw 'license generator failed' }
           Remove-Item $metadataJson -ErrorAction SilentlyContinue
           $current = (Get-FileHash 'THIRD_PARTY_LICENSES.txt' -Algorithm SHA256).Hash
           $regen = (Get-FileHash $fresh -Algorithm SHA256).Hash

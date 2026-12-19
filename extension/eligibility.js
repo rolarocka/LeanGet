@@ -125,7 +125,7 @@
       return false;
     }
     const minBytes = Math.max(0, Number(settings.minSizeMB) || 0) * 1024 * 1024;
-    // Unknown size (0, e.g. chunked) is intercepted; only known-small downloads are skipped.
+    // Unknown size (-1 in Chromium, or 0 in tests/fallbacks) is intercepted; only known-small downloads are skipped.
     if (typeof totalBytes === "number" && totalBytes > 0 && totalBytes < minBytes) {
       return false;
     }

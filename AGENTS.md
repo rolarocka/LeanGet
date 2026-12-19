@@ -4,7 +4,7 @@
 - **Read [`./INDEX.md`](./INDEX.md) first** before running broad searches across the repository.
 - **Environment:** Windows 11 with PowerShell 7 (`pwsh`). Use native Windows paths and PowerShell-safe commands.
 - **Language Policy:** All code, identifiers, comments, and commit messages are in English.
-- **Read [`docs/RUNBOOK.md`](docs/RUNBOOK.md) before releasing, publishing, or running test copies of the app.** It holds the release process, the personal-data audit, current status, open items and the traps that already happened (for example a test copy repointing the browser bridge in `HKCU` through its **Set up in Chrome** button).
+- **Read [`docs/RUNBOOK.md`](docs/RUNBOOK.md) before releasing, publishing, or running test copies of the app.** It holds the release process, the personal-data audit, current status, open items and the traps that already happened (for example a test copy repointing the browser bridge in `HKCU` through its **Set up in Chrome** button). Historical audit/session logs (sections 11–103) live in `docs/history/2026.md` — only open that file when tracing a specific past regression.
 
 ## 2. Architecture Overview
 LeanGet is a minimalist, native Windows 11 HTTP/HTTPS download manager built with **Rust**, **GPUI `0.2.2`**, **Tokio**, and a **Manifest V3 Chromium extension**:
