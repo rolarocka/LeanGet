@@ -1,0 +1,760 @@
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use tokio::sync::watch;
+use url::Url;
+
+use crate::config::SiteRule;
+use crate::core::filename::{
+    category_subfolder_for, deduplicate_path_avoiding, meta_path_for, part_path_for,
+    resolve_filename, sanitize_windows_filename,
+};
+use crate::core::hash::extract_sha256_from_text;
+use crate::core::http::{header_value_is_valid, strip_url_userinfo, strip_url_userinfo_str};
+use crate::core::model::{AddDownloadRequest, DownloadId, DownloadItem, DownloadStatus};
+use crate::core::part_file::unix_now;
+use crate::io::win32_window;
+
+use super::{DownloadEngine, EngineError, EngineState, StopReason};
+
+impl DownloadEngine {
+    pub fn add_download(
+        self: &Arc<Self>,
+        req: AddDownloadRequest,
+    ) -> Result<DownloadId, EngineError> {
+        self.add_download_inner(req, None)
+    }
+
+    pub(super) fn add_download_inner(
+        self: &Arc<Self>,
+        req: AddDownloadRequest,
+        reserved_in: Option<&mut HashSet<String>>,
+    ) -> Result<DownloadId, EngineError> {
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return Err(EngineError::ShuttingDown);
+        }
+        if self.power_firing.load(Ordering::SeqCst) {
+            return Err(EngineError::PowerActionFiring);
+        }
+        if let Some(message) = self.proxy_config_error() {
+            return Err(EngineError::ProxyInvalid(message));
+        }
+        let mut parsed =
+            Url::parse(req.url.trim()).map_err(|e| EngineError::InvalidUrl(e.to_string()))?;
+        if !matches!(parsed.scheme(), "http" | "https") {
+            return Err(EngineError::UnsupportedScheme);
+        }
+        // LG-019: credentials in URL userinfo move to a memory-only Authorization header;
+        // the persisted URL never carries them.
+        let url_auth_header = strip_url_userinfo(&mut parsed);
+        let had_url_auth = url_auth_header.is_some();
+        // AIO P3-7: the fragment is never sent on the wire; dropping it at ingestion keeps the
+        // stored URL identical to the form `find_existing_completed` compares against.
+        parsed.set_fragment(None);
+
+        let initial_name = resolve_filename(None, parsed.as_str(), req.filename.as_deref());
+        let poisoned = || EngineError::Io(std::io::Error::other("engine state mutex poisoned"));
+        // Name deduplication probes the disk, so it runs outside the state lock: snapshot the
+        // reserved names, probe, then commit only if the name is still free.
+        // Batch callers pass their reserved set in (built once, maintained
+        // per successful insert below), so a 200-item batch does not rebuild
+        // it per item; the under-lock recheck against the real items stays
+        // authoritative either way.
+        let mut owned_reserved: HashSet<String> = HashSet::new();
+        let mut reserved_built = reserved_in.is_some();
+        let reserved: &mut HashSet<String> = match reserved_in {
+            Some(r) => r,
+            None => &mut owned_reserved,
+        };
+        let (mut guard, target_path) = loop {
+            let dir = {
+                let guard = self.state.lock().map_err(|_| poisoned())?;
+                if !reserved_built {
+                    *reserved = guard
+                        .items
+                        .iter()
+                        .map(|i| i.target_path.to_string_lossy().to_lowercase())
+                        .collect();
+                    reserved_built = true;
+                }
+                new_download_dir(&guard, req.target_dir.as_deref(), &parsed, &initial_name)
+            };
+            let candidate = deduplicate_path_avoiding(&dir, &initial_name, reserved);
+            let key = candidate.to_string_lossy().to_lowercase();
+            let guard = self.state.lock().map_err(|_| poisoned())?;
+            if !guard
+                .items
+                .iter()
+                .any(|i| i.target_path.to_string_lossy().to_lowercase() == key)
+            {
+                reserved.insert(key);
+                break (guard, candidate);
+            }
+            *reserved = guard
+                .items
+                .iter()
+                .map(|i| i.target_path.to_string_lossy().to_lowercase())
+                .collect();
+        };
+        if guard.next_id == u64::MAX && guard.items.iter().any(|i| i.id.0 == u64::MAX) {
+            return Err(EngineError::IdSpaceExhausted);
+        }
+        let id = DownloadId(guard.next_id);
+        guard.next_id = guard.next_id.saturating_add(1);
+        let filename = target_path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or(initial_name);
+        let part_path = part_path_for(&target_path);
+        let meta_path = meta_path_for(&target_path);
+
+        let cookies = req
+            .cookies
+            .filter(|s| !s.trim().is_empty() && header_value_is_valid(s));
+        let had_cookies = cookies.is_some();
+        let expected_sha256 = req
+            .expected_sha256
+            .as_deref()
+            .and_then(extract_sha256_from_text);
+
+        let item = DownloadItem {
+            id,
+            url: parsed.to_string(),
+            filename,
+            target_path,
+            part_path,
+            meta_path,
+            status: DownloadStatus::Queued,
+            total_bytes: None,
+            downloaded_bytes: 0,
+            speed_bps: 0,
+            eta_secs: None,
+            supports_ranges: false,
+            etag: None,
+            last_modified: None,
+            referrer: req
+                .referrer
+                .filter(|s| !s.trim().is_empty() && header_value_is_valid(s))
+                .map(|value| strip_url_userinfo_str(&value)),
+            user_agent: req
+                .user_agent
+                .filter(|s| !s.trim().is_empty() && header_value_is_valid(s)),
+            cookies,
+            had_cookies,
+            url_auth_header,
+            had_url_auth,
+            post_phase: None,
+            post_started_unix: None,
+            created_at_unix: unix_now(),
+            segment_progress: Vec::new(),
+            expected_sha256,
+            sha256_verified: None,
+            sha256_error: None,
+            extract_error: None,
+            post_extract_done: false,
+        };
+
+        // Commit-point recheck: the entry check raced disk probes (and a
+        // possible 15 s IPC gate timeout at quit) before this lock.
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return Err(EngineError::ShuttingDown);
+        }
+        if self.power_firing.load(Ordering::SeqCst) {
+            return Err(EngineError::PowerActionFiring);
+        }
+        let item_cap = guard.item_cap;
+        guard.prune_oldest_terminal_for_capacity(item_cap)?;
+        Arc::make_mut(&mut guard.items).push_front(Arc::new(item));
+        guard.ids_revision = guard.ids_revision.wrapping_add(1);
+        drop(guard);
+
+        self.request_persist_state();
+        self.publish_snapshot();
+        self.schedule_queue();
+        Ok(id)
+    }
+
+    pub fn pause(self: &Arc<Self>, id: DownloadId) {
+        let mut changed = false;
+        if let Ok(mut guard) = self.state.lock() {
+            if let Some(ctrl) = guard.active.get_mut(&id) {
+                ctrl.resume_after_stop = false;
+                let _ = ctrl.cancel_tx.send_replace(StopReason::Pause);
+            } else if let Some(item) = guard.item_mut(id)
+                && matches!(item.status, DownloadStatus::Queued)
+            {
+                item.status = DownloadStatus::Paused;
+                item.speed_bps = 0;
+                item.eta_secs = None;
+                changed = true;
+            }
+        }
+        if changed {
+            self.request_persist_state();
+            self.publish_snapshot();
+            self.schedule_queue();
+        }
+    }
+
+    /// Aborts the SHA-256 / auto-extract steps of a 'Finalizing' row; the finished file
+    /// stays and the row completes without them. A no-op for rows that are not finalizing,
+    /// so a transfer can never be stopped through this path (LG-001/LG-005).
+    pub fn cancel_post_processing(self: &Arc<Self>, id: DownloadId) {
+        if let Ok(mut guard) = self.state.lock() {
+            let is_finalizing = guard
+                .items
+                .iter()
+                .any(|i| i.id == id && matches!(i.status, DownloadStatus::Finalizing));
+            if is_finalizing && let Some(ctrl) = guard.active.get_mut(&id) {
+                ctrl.resume_after_stop = false;
+                let _ = ctrl
+                    .cancel_tx
+                    .send_replace(StopReason::CancelPostProcessing);
+            }
+        }
+    }
+
+    pub fn resume(self: &Arc<Self>, id: DownloadId) {
+        if self.shutting_down.load(Ordering::SeqCst) || self.power_firing.load(Ordering::SeqCst) {
+            return;
+        }
+        let mut changed = false;
+        if let Ok(mut guard) = self.state.lock() {
+            if self.shutting_down.load(Ordering::SeqCst) || self.power_firing.load(Ordering::SeqCst)
+            {
+                return;
+            }
+            if let Some(ctrl) = guard.active.get_mut(&id) {
+                if *ctrl.cancel_tx.borrow() == StopReason::Pause {
+                    ctrl.resume_after_stop = true;
+                }
+            } else if let Some(item) = guard.item_mut(id)
+                && matches!(
+                    item.status,
+                    DownloadStatus::Paused | DownloadStatus::Failed { .. }
+                )
+            {
+                item.status = DownloadStatus::Queued;
+                item.speed_bps = 0;
+                item.eta_secs = None;
+                changed = true;
+            }
+        }
+        if changed {
+            self.request_persist_state();
+            self.publish_snapshot();
+            self.schedule_queue();
+        }
+    }
+
+    /// Immediately starts a queued, paused, or failed download, bypassing `max_concurrent`.
+    pub fn start_now(self: &Arc<Self>, id: DownloadId) {
+        if self.shutting_down.load(Ordering::SeqCst) || self.power_firing.load(Ordering::SeqCst) {
+            return;
+        }
+        if self.proxy_config_error().is_some() {
+            return;
+        }
+        let mut spawned = None;
+        if let Ok(mut guard) = self.state.lock() {
+            if self.shutting_down.load(Ordering::SeqCst) || self.power_firing.load(Ordering::SeqCst)
+            {
+                return;
+            }
+            if let Some(ctrl) = guard.active.get_mut(&id) {
+                if *ctrl.cancel_tx.borrow() == StopReason::Pause {
+                    ctrl.resume_after_stop = true;
+                }
+            } else if !guard.relinking.contains(&id)
+                && let Some(idx) = guard.items.iter().position(|i| i.id == id)
+                && matches!(
+                    guard.items[idx].status,
+                    DownloadStatus::Queued | DownloadStatus::Paused | DownloadStatus::Failed { .. }
+                )
+            {
+                {
+                    let items = Arc::make_mut(&mut guard.items);
+                    let item = Arc::make_mut(&mut items[idx]);
+                    item.speed_bps = 0;
+                    item.eta_secs = None;
+                }
+                spawned = Some(Self::activate_item(&mut guard, &self.host_caps, idx));
+            }
+        }
+
+        if let Some((item, segments, cancel_rx, live_bytes)) = spawned {
+            self.request_persist_state();
+            self.publish_snapshot();
+            self.ensure_ticker();
+            let engine = Arc::clone(self);
+            self.runtime.spawn(async move {
+                engine
+                    .run_download_task(item, segments, cancel_rx, live_bytes)
+                    .await;
+            });
+        }
+    }
+
+    /// Moves a queued, paused, or failed download to the front of the queue without exceeding
+    /// `max_concurrent`.
+    pub fn download_next(self: &Arc<Self>, id: DownloadId) -> bool {
+        if self.shutting_down.load(Ordering::SeqCst) || self.power_firing.load(Ordering::SeqCst) {
+            return false;
+        }
+        let mut changed = false;
+        if let Ok(mut guard) = self.state.lock() {
+            if self.shutting_down.load(Ordering::SeqCst) || self.power_firing.load(Ordering::SeqCst)
+            {
+                return false;
+            }
+            if let Some(item) = guard.item_mut(id)
+                && matches!(
+                    item.status,
+                    DownloadStatus::Queued | DownloadStatus::Paused | DownloadStatus::Failed { .. }
+                )
+            {
+                item.status = DownloadStatus::Queued;
+                item.speed_bps = 0;
+                item.eta_secs = None;
+                guard.priority_ids.retain(|&p| p != id);
+                guard.priority_ids.insert(0, id);
+                changed = true;
+            }
+        }
+        if changed {
+            self.request_persist_state();
+            self.publish_snapshot();
+            self.schedule_queue();
+        }
+        changed
+    }
+
+    pub fn pause_all(self: &Arc<Self>) {
+        let mut changed = false;
+        if let Ok(mut guard) = self.state.lock() {
+            for ctrl in guard.active.values_mut() {
+                ctrl.resume_after_stop = false;
+                let _ = ctrl.cancel_tx.send_replace(StopReason::Pause);
+            }
+            for row in Arc::make_mut(&mut guard.items).iter_mut() {
+                if matches!(row.status, DownloadStatus::Queued) {
+                    let item = Arc::make_mut(row);
+                    item.status = DownloadStatus::Paused;
+                    item.speed_bps = 0;
+                    item.eta_secs = None;
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            self.request_persist_state();
+            self.publish_snapshot();
+        }
+    }
+
+    /// Re-queues every failed download so the user can retry them in one click.
+    pub fn retry_failed(self: &Arc<Self>) -> usize {
+        if self.shutting_down.load(Ordering::SeqCst) || self.power_firing.load(Ordering::SeqCst) {
+            return 0;
+        }
+        let mut count = 0usize;
+        if let Ok(mut guard) = self.state.lock() {
+            if self.shutting_down.load(Ordering::SeqCst) || self.power_firing.load(Ordering::SeqCst)
+            {
+                return 0;
+            }
+            for row in Arc::make_mut(&mut guard.items).iter_mut() {
+                if matches!(row.status, DownloadStatus::Failed { .. }) {
+                    let item = Arc::make_mut(row);
+                    item.status = DownloadStatus::Queued;
+                    item.speed_bps = 0;
+                    item.eta_secs = None;
+                    count += 1;
+                }
+            }
+        }
+        if count > 0 {
+            self.request_persist_state();
+            self.publish_snapshot();
+            self.schedule_queue();
+        }
+        count
+    }
+
+    pub fn resume_all(self: &Arc<Self>) {
+        if self.shutting_down.load(Ordering::SeqCst) || self.power_firing.load(Ordering::SeqCst) {
+            return;
+        }
+        let mut changed = false;
+        if let Ok(mut guard) = self.state.lock() {
+            if self.shutting_down.load(Ordering::SeqCst) || self.power_firing.load(Ordering::SeqCst)
+            {
+                return;
+            }
+            for ctrl in guard.active.values_mut() {
+                if *ctrl.cancel_tx.borrow() == StopReason::Pause {
+                    ctrl.resume_after_stop = true;
+                }
+            }
+            for row in Arc::make_mut(&mut guard.items).iter_mut() {
+                if matches!(
+                    row.status,
+                    DownloadStatus::Paused | DownloadStatus::Failed { .. }
+                ) {
+                    let item = Arc::make_mut(row);
+                    item.status = DownloadStatus::Queued;
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            self.request_persist_state();
+            self.publish_snapshot();
+            self.schedule_queue();
+        }
+    }
+
+    pub fn cancel_remove(self: &Arc<Self>, id: DownloadId, delete_completed_file: bool) {
+        // After the final flush a removal would be both unpersisted
+        // (the row resurrects next start) and file-deleting behind the
+        // successor's back — refuse during teardown/power firing.
+        if self.is_shutting_down() || self.power_firing.load(Ordering::SeqCst) {
+            return;
+        }
+        let (removed, was_active) = if let Ok(mut guard) = self.state.lock() {
+            // Under-lock recheck (blocked-on-lock across teardown): the
+            // entry gate alone misses a claim that landed while waiting.
+            if self.shutting_down.load(Ordering::SeqCst)
+                || self.power_firing.load(Ordering::SeqCst)
+                || self.final_flush_done.load(Ordering::SeqCst)
+            {
+                return;
+            }
+            let was_active = if let Some(ctrl) = guard.active.get_mut(&id) {
+                ctrl.resume_after_stop = false;
+                ctrl.delete_target_on_remove = delete_completed_file;
+                let _ = ctrl.cancel_tx.send_replace(StopReason::CancelRemove);
+                true
+            } else {
+                false
+            };
+            let removed = guard.items.iter().position(|i| i.id == id).and_then(|pos| {
+                guard.ids_revision = guard.ids_revision.wrapping_add(1);
+                Arc::make_mut(&mut guard.items).remove(pos)
+            });
+            (removed, was_active)
+        } else {
+            (None, false)
+        };
+
+        if let Some(item) = removed {
+            // Active tasks clean up `.part`/`.meta` after dropping `shared_file` to avoid sharing violations.
+            if !was_active {
+                let mut stale = vec![
+                    item.part_path.clone(),
+                    item.meta_path.clone(),
+                    DownloadEngine::claim_marker_for(&item.target_path),
+                ];
+                if delete_completed_file && item.status.is_terminal() {
+                    stale.push(item.target_path.clone());
+                }
+                // WHY: the callers are GPUI handlers; `remove_file` on a slow or network volume
+                // must not freeze the UI thread. Best-effort on the blocking pool, in the same
+                // order as the former synchronous cleanup (part, meta, target); tracked so
+                // quit waits boundedly instead of letting a late delete hit a successor's file.
+                self.spawn_tracked_deletions(stale);
+            }
+            self.request_persist_state();
+            self.publish_snapshot();
+            self.schedule_queue();
+        }
+    }
+
+    pub fn clear_completed(self: &Arc<Self>) {
+        if self.is_shutting_down() || self.power_firing.load(Ordering::SeqCst) {
+            return;
+        }
+        let mut changed = false;
+        if let Ok(mut guard) = self.state.lock() {
+            if self.shutting_down.load(Ordering::SeqCst)
+                || self.power_firing.load(Ordering::SeqCst)
+                || self.final_flush_done.load(Ordering::SeqCst)
+            {
+                return;
+            }
+            let state = &mut *guard;
+            let before = state.items.len();
+            let items = Arc::make_mut(&mut state.items);
+            // Defensive: a row whose task is still registered is never cleared.
+            items.retain(|item| !item.status.is_terminal() || state.active.contains_key(&item.id));
+            changed = items.len() != before;
+            if changed {
+                guard.ids_revision = guard.ids_revision.wrapping_add(1);
+            }
+        }
+        if changed {
+            self.request_persist_state();
+            self.publish_snapshot();
+        }
+    }
+
+    pub(super) fn activate_item(
+        guard: &mut EngineState,
+        host_caps: &Mutex<HashMap<String, (u8, Instant)>>,
+        idx: usize,
+    ) -> (
+        DownloadItem,
+        u8,
+        watch::Receiver<StopReason>,
+        Arc<AtomicU64>,
+    ) {
+        let mut segments = guard.segments_per_download;
+        if let Ok(parsed) = Url::parse(&guard.items[idx].url) {
+            if let Some(rule_cap) =
+                matching_site_rule(&guard.site_rules, &parsed).and_then(|r| r.max_connections)
+            {
+                segments = segments.min(rule_cap.clamp(1, 8));
+            }
+            if let Some(host) = normalized_host(&parsed)
+                && let Ok(caps) = host_caps.lock()
+                && let Some(&(host_cap, exp)) = caps.get(&host)
+                && exp > Instant::now()
+            {
+                segments = segments.min(host_cap.clamp(1, 8));
+            }
+        }
+        let items = Arc::make_mut(&mut guard.items);
+        let id = items[idx].id;
+        let initial_bytes = items[idx].downloaded_bytes;
+        let row = Arc::make_mut(&mut items[idx]);
+        row.status = DownloadStatus::Probing;
+        let item = row.clone();
+        let (cancel_rx, live_bytes) = Self::register_task(guard, id, initial_bytes);
+        (item, segments, cancel_rx, live_bytes)
+    }
+
+    /// Schedules queued downloads up to `max_concurrent` and ensures the 20 Hz snapshot ticker runs.
+    pub(in crate::core) fn schedule_queue(self: &Arc<Self>) {
+        // During batch intake the caller schedules once after releasing the
+        // publish hold; re-scanning the whole queue per batch item is O(n²).
+        if self.publish_hold.load(Ordering::SeqCst) > 0 {
+            return;
+        }
+        if self.shutting_down.load(Ordering::SeqCst) || self.power_firing.load(Ordering::SeqCst) {
+            return;
+        }
+        if self.proxy_config_error().is_some() {
+            return;
+        }
+        let to_start: Vec<(
+            DownloadItem,
+            u8,
+            watch::Receiver<StopReason>,
+            Arc<AtomicU64>,
+        )> = {
+            let Ok(mut guard) = self.state.lock() else {
+                return;
+            };
+            // Re-check under the lock: the entry check above races claims made
+            // while this thread waited for the lock (power gate / shutdown).
+            if self.shutting_down.load(Ordering::SeqCst) || self.power_firing.load(Ordering::SeqCst)
+            {
+                return;
+            }
+            if guard.schedule.enabled
+                && guard.schedule.queue_only_in_window
+                && !guard
+                    .schedule
+                    .is_active_at_hour(win32_window::current_local_hour())
+            {
+                return;
+            }
+            let max_concurrent = guard.max_concurrent;
+            let mut started = Vec::new();
+            let mut selected_indices: Vec<usize> = Vec::new();
+
+            // Priority items requested via `download_next` go first, then oldest queued FIFO.
+            let priority_snapshot = std::mem::take(&mut guard.priority_ids);
+            let mut remaining_priority = Vec::new();
+            for pid in priority_snapshot {
+                if let Some(idx) = guard.items.iter().position(|i| i.id == pid)
+                    && matches!(guard.items[idx].status, DownloadStatus::Queued)
+                    && !guard.relinking.contains(&pid)
+                {
+                    if guard.active.len() + selected_indices.len() < max_concurrent {
+                        selected_indices.push(idx);
+                    } else {
+                        remaining_priority.push(pid);
+                    }
+                }
+            }
+            guard.priority_ids = remaining_priority;
+
+            // Start oldest queued items next (items are inserted at index 0 for newest-first UI).
+            let queued_indices: Vec<usize> = guard
+                .items
+                .iter()
+                .enumerate()
+                .rev()
+                .filter_map(|(idx, item)| {
+                    (matches!(item.status, DownloadStatus::Queued)
+                        && !guard.relinking.contains(&item.id)
+                        && !selected_indices.contains(&idx))
+                    .then_some(idx)
+                })
+                .collect();
+
+            for idx in selected_indices.into_iter().chain(queued_indices) {
+                if guard.active.len() >= max_concurrent {
+                    break;
+                }
+                started.push(Self::activate_item(&mut guard, &self.host_caps, idx));
+            }
+            started
+        };
+
+        if !to_start.is_empty() {
+            self.publish_snapshot();
+            self.ensure_ticker();
+            for (item, segments, cancel_rx, live_bytes) in to_start {
+                let engine = Arc::clone(self);
+                self.runtime.spawn(async move {
+                    engine
+                        .run_download_task(item, segments, cancel_rx, live_bytes)
+                        .await;
+                });
+            }
+        }
+    }
+
+    /// Batch intake with coalesced publishing (see `publish_hold`).
+    pub fn add_downloads_batch(
+        self: &Arc<Self>,
+        requests: Vec<AddDownloadRequest>,
+    ) -> (usize, Option<String>, Option<String>) {
+        let results = self.add_downloads_batch_detailed(requests);
+        let mut added = 0usize;
+        let mut first_url = None;
+        let mut first_err = None;
+        for (url, result) in results {
+            match result {
+                Ok(()) => {
+                    if first_url.is_none() {
+                        first_url = Some(url);
+                    }
+                    added += 1;
+                }
+                Err(err) => {
+                    if first_err.is_none() {
+                        first_err = Some(err.to_string());
+                    }
+                }
+            }
+        }
+        (added, first_url, first_err)
+    }
+
+    /// Batch intake with per-URL results (UI paste path): one reserved-name
+    /// set and one publish for the whole batch, but every URL keeps its own
+    /// outcome so failures can be shown/retried individually.
+    pub fn add_downloads_batch_detailed(
+        self: &Arc<Self>,
+        requests: Vec<AddDownloadRequest>,
+    ) -> Vec<(String, Result<(), EngineError>)> {
+        self.publish_hold.fetch_add(1, Ordering::SeqCst);
+        let mut reserved: HashSet<String> = match self.state.lock() {
+            Ok(guard) => guard
+                .items
+                .iter()
+                .map(|i| i.target_path.to_string_lossy().to_lowercase())
+                .collect(),
+            Err(_) => HashSet::new(),
+        };
+        let mut results = Vec::with_capacity(requests.len());
+        for req in requests {
+            let url = req.url.clone();
+            let result = self
+                .add_download_inner(req, Some(&mut reserved))
+                .map(|_| ());
+            results.push((url, result));
+        }
+        self.publish_hold.fetch_sub(1, Ordering::SeqCst);
+        self.publish_snapshot();
+        self.schedule_queue();
+        results
+    }
+}
+
+/// Folder for a new download: the caller's, else a matching site rule's subfolder, else the
+/// file-type category, else the download folder.
+pub(super) fn new_download_dir(
+    state: &EngineState,
+    requested: Option<&Path>,
+    url: &Url,
+    name: &str,
+) -> PathBuf {
+    if let Some(dir) = requested {
+        return dir.to_path_buf();
+    }
+    let base = state.download_dir.clone();
+    if let Some(sub) = matching_site_rule(&state.site_rules, url)
+        .and_then(|r| r.subfolder.as_deref())
+        .and_then(site_rule_subfolder_path)
+    {
+        base.join(sub)
+    } else if state.organize_by_file_type
+        && let Some(sub) = category_subfolder_for(name)
+    {
+        base.join(sub)
+    } else {
+        base
+    }
+}
+
+/// RB-39: a configured site-rule subfolder may be nested (`Work/Invoices`). Split it into
+/// safe components instead of collapsing it to its last path segment. Absolute/drive
+/// components and `..` are rejected; every component goes through the Windows filename
+/// sanitizer; depth is capped so a hostile state file cannot build a deep tree.
+pub(super) fn site_rule_subfolder_path(sub: &str) -> Option<PathBuf> {
+    let mut path = PathBuf::new();
+    let mut depth = 0usize;
+    for part in sub.split(['/', '\\']) {
+        if part.is_empty() || part == "." {
+            continue;
+        }
+        if part == ".." || part.contains(':') {
+            return None;
+        }
+        let safe = sanitize_windows_filename(part);
+        if safe.is_empty() {
+            continue;
+        }
+        path.push(safe);
+        depth += 1;
+        if depth > 8 {
+            return None;
+        }
+    }
+    (depth > 0).then_some(path)
+}
+
+pub(super) fn normalized_host(url: &Url) -> Option<String> {
+    url.host_str()
+        .map(|h| h.trim().trim_start_matches("www.").to_ascii_lowercase())
+        .filter(|h| !h.is_empty())
+}
+
+pub(super) fn matching_site_rule<'a>(rules: &'a [SiteRule], url: &Url) -> Option<&'a SiteRule> {
+    let host = normalized_host(url)?;
+    rules.iter().find(|r| {
+        let pat = r.domain.trim().trim_start_matches("www.");
+        !pat.is_empty()
+            && (host.eq_ignore_ascii_case(pat)
+                || (host.len() > pat.len()
+                    && host.ends_with(pat)
+                    && host.as_bytes()[host.len() - pat.len() - 1] == b'.'))
+    })
+}
