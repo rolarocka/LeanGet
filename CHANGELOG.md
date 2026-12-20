@@ -8,24 +8,33 @@ shipped in the next published release; they are kept here so the history has
 no gaps. Internal process references are intentionally omitted from new
 entries.
 
-## [Unreleased]
+## [0.5.1] - 2026-12-20
 
 ### Fixed
-- **Mini View lifecycle and alignment:** fixed Mini View lifecycle bugs and
-  aligned its appearance and behavior with the main view (pause icon included).
+- **Extraction reparse-point safety:** archive and Remote-ZIP extraction guards now reject Windows NTFS directory junctions (`FILE_ATTRIBUTE_REPARSE_POINT`) in addition to symbolic links, preventing writes or staging cleanup from escaping the destination folder.
+- **Finalize data safety:** `finalize_on_disk` deletes `.part`/`.meta` files only on an actual size mismatch, never on transient `metadata()` I/O errors.
+- **Site rules case handling:** domain normalization and subdomain matching now lowercase before stripping `www.`, so uppercase rules (e.g. `WWW.Example.com`) match both exact hosts and subdomains.
+- **Remote-ZIP reliability:** ZIP64 End-of-Central-Directory records located before the initial 64 KiB tail window are now fetched over HTTP Range with the same `If-Range` validator checks, and deflated entry extraction drains the stream terminal status so `BodyLengthMismatch` is no longer discarded.
+- **Post-processing, ETA & queue hygiene:** completed extractions no longer receive a spurious `"Extraction abandoned"` error when only SHA-256 verification remained; stalled unfinished downloads clear a stuck `0s` ETA; and `cancel_remove` also prunes auxiliary priority/post-processing queues.
+- **IPC, single-instance & native-host hardening:**
+  - `AddBatch` now reports partial failures honestly via backwards-compatible optional `added`/`failed` fields instead of masking them as `ok: true` in the extension popup.
+  - `leanget-host.exe` classifies `ERROR_FILE_NOT_FOUND` / `ERROR_PATH_NOT_FOUND` separately from other pipe errors so `ERROR_ACCESS_DENIED` or `ERROR_PIPE_BUSY` no longer spawn a duplicate `leanget.exe`.
+  - Single-instance forwarding bounds `send_ipc_command_with_timeout` by the global 5 s startup deadline while preserving `"still starting"` errors on expiry.
+  - `read_discovery_capped` now uses handle-based reparse-safe owner verification (`ipc_trust::read_discovery_file_safe`), and stale discovery cleanup deletes the verified open handle via `FileDispositionInfo` (closing the TOCTOU/check-then-delete race).
+  - `WindowsBackend::read_manifest` enforces a 64 KiB read cap, `delete_hkcu_value` handles `ERROR_PATH_NOT_FOUND`, `LocalFree` runs after capturing `Error::from_win32()`, `ReplaceFileW` retries transient code `1175` and preserves `tmp_path` on `1176`/`1177`, the pipe accept loop retries listener re-arm briefly, and `ipc_server.begin_shutdown()` runs before `auto_clear_completed_on_exit`.
+- **Browser extension:** Batch Link Grabber respects the HTML `download` attribute (sanitized basename and extension), and `background.js` guards cold-start `cachedSettings` loads with a version counter so stale reads cannot overwrite `storage.onChanged` updates.
+- **Mini View lifecycle, DWM sync & alignment:** fixed Mini View lifecycle bugs and aligned its appearance and behavior with the main view (pause icon included); fixed DWM dark/light frame sync when backdrop is unchanged, preserved pill position and live monitor origin on DPI changes, measured real window frame insets via `GetWindowRect - GetClientRect`, and updated `MiniRowStatusKey` so `Finalizing` phase/elapsed time and `Completed.extract_error` refresh reliably.
+- **Main View, Settings & TextInput:** opening the ZIP preview modal no longer loses focus back to the background row (and terminal rows fall back to `open_handle`); right-clicking inside the row context menu no longer closes it; long ZIP preview titles and site-rule summaries now truncate cleanly with `.flex_1().min_w_0()`; armed delete confirmation buttons match the exact 28 px `uniform_list` row height; `TextInput` clears stale IME `marked_range` on caret/selection changes and resets `scroll_x` in `set_text`.
 
 ### Added
-- **Website changelog:** leanget.pages.dev now has its own changelog section
-  (German/English) summarizing every published release, linked from the
-  navigation and footer.
-- **Rustyard listing badge** in the README; the listing itself went live with
-  0.1.14. Note: Rustyard currently also shows a Windows-on-ARM download that
-  serves the same x64 file — LeanGet has no ARM build, correction requested.
+- **TextInput Windows shortcuts:** added UTF-8-safe `Ctrl+Left/Right`, `Ctrl+Shift+Left/Right`, `Shift+Home/End`, and `Ctrl+Backspace/Delete`.
+- **Accent swatch tooltips:** color swatches in Settings → Appearance now expose accessible tooltips with their names.
+- **Website changelog:** leanget.pages.dev now has its own changelog section (German/English) summarizing every published release, linked from the navigation and footer.
+- **Rustyard listing badge** in the README; the listing itself went live with 0.1.14. Note: Rustyard currently also shows a Windows-on-ARM download that serves the same x64 file — LeanGet has no ARM build, correction requested.
 
 ### Changed
-- **Release notes automation:** the release workflow now fills
-  `RELEASE-NOTES.md` from the matching section of this changelog, so GitHub
-  release notes and this file cannot drift apart.
+- **Internal cleanups & test layout:** extracted shared `apply_motw_with_retry` (with 100 ms AV-lock backoff), consolidated `host_caps` throttling with earliest-expiry eviction instead of clearing all hosts, deduplicated `lifecycle.rs` wait loops and `MiniView` DWM frame setup, renamed `apply_mini_backdrop` to `apply_window_backdrop`, removed unused `legal::open_embedded_text`, and moved large inline `#[cfg(test)] mod tests` blocks into sibling `tests.rs` files.
+- **Release notes automation:** the release workflow now fills `RELEASE-NOTES.md` from the matching section of this changelog, so GitHub release notes and this file cannot drift apart.
 
 ## [0.5.0] - 2026-12-19
 
