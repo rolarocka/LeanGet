@@ -44,17 +44,9 @@ fn create_notices_dir() -> Result<PathBuf, String> {
     Err("could not create a unique notices folder".to_string())
 }
 
-/// Writes `text` into a fresh temp notices folder and opens it with the shell.
-pub fn open_embedded_text(file_name: &str, text: &str) -> Result<(), String> {
-    let path = create_notices_dir()?.join(file_name);
-    write_atomic(&path, text.as_bytes())
-        .map_err(|err| format!("could not write {file_name}: {err}"))?;
-    shell::open_file(path);
-    Ok(())
-}
-
-/// Same as [`open_embedded_text`] but writes and opens on a dedicated thread, so a slow antivirus
-/// scan of the freshly written temp file cannot stall a GPUI click handler.
+/// Writes `text` into a fresh temp notices folder and opens it with the shell on a dedicated
+/// thread, so a slow antivirus scan of the freshly written temp file cannot stall a GPUI click
+/// handler.
 pub fn open_embedded_text_async(file_name: &'static str, text: &'static str) {
     let _ = std::thread::Builder::new()
         .name("leanget-legal-open".to_string())

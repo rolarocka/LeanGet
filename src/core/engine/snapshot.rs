@@ -63,6 +63,9 @@ pub(super) fn stable_eta_secs(
     }
     let estimate = (eta_speed_bps > 0).then(|| (total - downloaded) as f64 / eta_speed_bps as f64);
     ctrl.eta_shown = eta_countdown_step(ctrl.eta_shown, estimate, dt);
+    if estimate.is_none() && ctrl.eta_shown.is_some_and(|secs| secs <= 0.0) {
+        ctrl.eta_shown = None;
+    }
     ctrl.eta_shown.map(|secs| secs.round() as u64)
 }
 

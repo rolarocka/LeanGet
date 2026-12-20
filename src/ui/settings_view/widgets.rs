@@ -364,6 +364,7 @@ pub(crate) fn accent_swatch(
             gpui::transparent_black()
         })
         .cursor_pointer()
+        .tooltip(text_tooltip(theme, label))
         .hover(|s| {
             s.border_color(if selected {
                 theme.text_primary

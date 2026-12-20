@@ -16,13 +16,21 @@ actions!(
     [
         Backspace,
         Delete,
+        DeleteWordLeft,
+        DeleteWordRight,
         Left,
         Right,
+        WordLeft,
+        WordRight,
         SelectLeft,
         SelectRight,
+        SelectWordLeft,
+        SelectWordRight,
         SelectAll,
         Home,
         End,
+        SelectHome,
+        SelectEnd,
         Paste,
         Copy,
         Cut,
@@ -34,13 +42,21 @@ pub fn bind_text_input_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("backspace", Backspace, Some("LeanGetInput")),
         KeyBinding::new("delete", Delete, Some("LeanGetInput")),
+        KeyBinding::new("ctrl-backspace", DeleteWordLeft, Some("LeanGetInput")),
+        KeyBinding::new("ctrl-delete", DeleteWordRight, Some("LeanGetInput")),
         KeyBinding::new("left", Left, Some("LeanGetInput")),
         KeyBinding::new("right", Right, Some("LeanGetInput")),
+        KeyBinding::new("ctrl-left", WordLeft, Some("LeanGetInput")),
+        KeyBinding::new("ctrl-right", WordRight, Some("LeanGetInput")),
         KeyBinding::new("shift-left", SelectLeft, Some("LeanGetInput")),
         KeyBinding::new("shift-right", SelectRight, Some("LeanGetInput")),
+        KeyBinding::new("ctrl-shift-left", SelectWordLeft, Some("LeanGetInput")),
+        KeyBinding::new("ctrl-shift-right", SelectWordRight, Some("LeanGetInput")),
         KeyBinding::new("ctrl-a", SelectAll, Some("LeanGetInput")),
         KeyBinding::new("home", Home, Some("LeanGetInput")),
         KeyBinding::new("end", End, Some("LeanGetInput")),
+        KeyBinding::new("shift-home", SelectHome, Some("LeanGetInput")),
+        KeyBinding::new("shift-end", SelectEnd, Some("LeanGetInput")),
         KeyBinding::new("ctrl-v", Paste, Some("LeanGetInput")),
         KeyBinding::new("ctrl-c", Copy, Some("LeanGetInput")),
         KeyBinding::new("ctrl-x", Cut, Some("LeanGetInput")),
@@ -115,6 +131,7 @@ impl TextInput {
         self.selection_reversed = false;
         self.marked_range = None;
         self.last_layout = None;
+        self.scroll_x = px(0.);
         cx.notify();
     }
 
@@ -144,12 +161,41 @@ impl TextInput {
         }
     }
 
+    fn word_left(&mut self, _: &WordLeft, _: &mut Window, cx: &mut Context<Self>) {
+        let base = if self.selected_range.is_empty() {
+            self.cursor_offset()
+        } else {
+            self.selected_range.start
+        };
+        self.move_to(previous_word_boundary(&self.content, base), cx);
+    }
+
+    fn word_right(&mut self, _: &WordRight, _: &mut Window, cx: &mut Context<Self>) {
+        let base = if self.selected_range.is_empty() {
+            self.cursor_offset()
+        } else {
+            self.selected_range.end
+        };
+        self.move_to(next_word_boundary(&self.content, base), cx);
+    }
+
     fn select_left(&mut self, _: &SelectLeft, _: &mut Window, cx: &mut Context<Self>) {
         self.select_to(self.previous_boundary(self.cursor_offset()), cx);
     }
 
     fn select_right(&mut self, _: &SelectRight, _: &mut Window, cx: &mut Context<Self>) {
         self.select_to(self.next_boundary(self.cursor_offset()), cx);
+    }
+
+    fn select_word_left(&mut self, _: &SelectWordLeft, _: &mut Window, cx: &mut Context<Self>) {
+        self.select_to(
+            previous_word_boundary(&self.content, self.cursor_offset()),
+            cx,
+        );
+    }
+
+    fn select_word_right(&mut self, _: &SelectWordRight, _: &mut Window, cx: &mut Context<Self>) {
+        self.select_to(next_word_boundary(&self.content, self.cursor_offset()), cx);
     }
 
     fn select_all(&mut self, _: &SelectAll, _: &mut Window, cx: &mut Context<Self>) {
@@ -165,6 +211,14 @@ impl TextInput {
         self.move_to(self.content.len(), cx);
     }
 
+    fn select_home(&mut self, _: &SelectHome, _: &mut Window, cx: &mut Context<Self>) {
+        self.select_to(0, cx);
+    }
+
+    fn select_end(&mut self, _: &SelectEnd, _: &mut Window, cx: &mut Context<Self>) {
+        self.select_to(self.content.len(), cx);
+    }
+
     fn backspace(&mut self, _: &Backspace, window: &mut Window, cx: &mut Context<Self>) {
         if self.selected_range.is_empty() {
             self.select_to(self.previous_boundary(self.cursor_offset()), cx);
@@ -175,6 +229,33 @@ impl TextInput {
     fn delete(&mut self, _: &Delete, window: &mut Window, cx: &mut Context<Self>) {
         if self.selected_range.is_empty() {
             self.select_to(self.next_boundary(self.cursor_offset()), cx);
+        }
+        self.replace_text_in_range(None, "", window, cx);
+    }
+
+    fn delete_word_left(
+        &mut self,
+        _: &DeleteWordLeft,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.selected_range.is_empty() {
+            self.select_to(
+                previous_word_boundary(&self.content, self.cursor_offset()),
+                cx,
+            );
+        }
+        self.replace_text_in_range(None, "", window, cx);
+    }
+
+    fn delete_word_right(
+        &mut self,
+        _: &DeleteWordRight,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.selected_range.is_empty() {
+            self.select_to(next_word_boundary(&self.content, self.cursor_offset()), cx);
         }
         self.replace_text_in_range(None, "", window, cx);
     }
@@ -242,6 +323,7 @@ impl TextInput {
         let clamped = clamp_to_char_boundary(&self.content, offset);
         self.selected_range = clamped..clamped;
         self.selection_reversed = false;
+        self.marked_range = None;
         self.last_layout = None;
         cx.notify();
     }
@@ -282,6 +364,7 @@ impl TextInput {
             self.selection_reversed = !self.selection_reversed;
             self.selected_range = self.selected_range.end..self.selected_range.start;
         }
+        self.marked_range = None;
         self.last_layout = None;
         cx.notify();
     }
@@ -421,6 +504,70 @@ fn previous_cluster_boundary(s: &str, offset: usize) -> usize {
         start = cluster_end(s, start);
     }
     previous
+}
+
+fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+/// Largest word boundary strictly smaller than `offset` (or `0`), matching standard Windows
+/// `Ctrl+Left` / `Ctrl+Backspace` navigation without slicing inside a UTF-8 code point.
+fn previous_word_boundary(s: &str, offset: usize) -> usize {
+    let end = clamp_to_char_boundary(s, offset);
+    if end == 0 {
+        return 0;
+    }
+    let mut iter = s[..end].char_indices().rev().peekable();
+    while let Some(&(_, c)) = iter.peek() {
+        if c.is_whitespace() {
+            iter.next();
+        } else {
+            break;
+        }
+    }
+    let Some((start, first)) = iter.next() else {
+        return 0;
+    };
+    let word = is_word_char(first);
+    let mut boundary = start;
+    for (idx, c) in iter {
+        if c.is_whitespace() || is_word_char(c) != word {
+            break;
+        }
+        boundary = idx;
+    }
+    boundary
+}
+
+/// Smallest word boundary strictly greater than `offset` (or `s.len()`), matching standard Windows
+/// `Ctrl+Right` / `Ctrl+Delete` navigation without slicing inside a UTF-8 code point.
+fn next_word_boundary(s: &str, offset: usize) -> usize {
+    let start = clamp_to_char_boundary(s, offset);
+    if start >= s.len() {
+        return s.len();
+    }
+    let mut iter = s[start..].char_indices().peekable();
+    let Some(&(_, first)) = iter.peek() else {
+        return s.len();
+    };
+    if !first.is_whitespace() {
+        let word = is_word_char(first);
+        iter.next();
+        while let Some(&(_, c)) = iter.peek() {
+            if c.is_whitespace() || is_word_char(c) != word {
+                break;
+            }
+            iter.next();
+        }
+    }
+    while let Some(&(_, c)) = iter.peek() {
+        if c.is_whitespace() {
+            iter.next();
+        } else {
+            break;
+        }
+    }
+    iter.peek().map_or(s.len(), |&(rel, _)| start + rel)
 }
 
 impl EntityInputHandler for TextInput {
@@ -839,13 +986,21 @@ impl Render for TextInput {
             .cursor(CursorStyle::IBeam)
             .on_action(cx.listener(Self::backspace))
             .on_action(cx.listener(Self::delete))
+            .on_action(cx.listener(Self::delete_word_left))
+            .on_action(cx.listener(Self::delete_word_right))
             .on_action(cx.listener(Self::left))
             .on_action(cx.listener(Self::right))
+            .on_action(cx.listener(Self::word_left))
+            .on_action(cx.listener(Self::word_right))
             .on_action(cx.listener(Self::select_left))
             .on_action(cx.listener(Self::select_right))
+            .on_action(cx.listener(Self::select_word_left))
+            .on_action(cx.listener(Self::select_word_right))
             .on_action(cx.listener(Self::select_all))
             .on_action(cx.listener(Self::home))
             .on_action(cx.listener(Self::end))
+            .on_action(cx.listener(Self::select_home))
+            .on_action(cx.listener(Self::select_end))
             .on_action(cx.listener(Self::paste))
             .on_action(cx.listener(Self::copy))
             .on_action(cx.listener(Self::cut))
@@ -968,5 +1123,42 @@ mod tests {
         assert_eq!(normalized_utf16_range(&(2..5)), 2..5);
         assert_eq!(normalized_utf16_range(&(3..3)), 3..3);
         assert_eq!(normalized_utf16_range(&(0..4)), 0..4);
+    }
+
+    #[test]
+    fn word_boundaries_handle_spaces_punctuation_and_multibyte_utf8() {
+        assert_eq!(previous_word_boundary("", 0), 0);
+        assert_eq!(next_word_boundary("", 0), 0);
+        assert_eq!(previous_word_boundary("   ", 3), 0);
+        assert_eq!(next_word_boundary("   ", 0), 3);
+
+        let spaced = "foo  bar baz";
+        assert_eq!(next_word_boundary(spaced, 0), 5);
+        assert_eq!(next_word_boundary(spaced, 3), 5);
+        assert_eq!(next_word_boundary(spaced, 5), 9);
+        assert_eq!(next_word_boundary(spaced, 9), spaced.len());
+        assert_eq!(previous_word_boundary(spaced, spaced.len()), 9);
+        assert_eq!(previous_word_boundary(spaced, 9), 5);
+        assert_eq!(previous_word_boundary(spaced, 5), 0);
+        assert_eq!(previous_word_boundary(spaced, 0), 0);
+
+        let url = "https://a.b";
+        assert_eq!(next_word_boundary(url, 0), 5);
+        assert_eq!(next_word_boundary(url, 5), 8);
+        assert_eq!(previous_word_boundary(url, url.len()), 10);
+        assert_eq!(previous_word_boundary(url, 8), 5);
+
+        // Multibyte UTF-8 ('Ü' = 2 bytes, '€' = 3 bytes) and mid-char offsets never panic.
+        let unicode = "Übung €100";
+        assert_eq!(next_word_boundary(unicode, 1), 7);
+        assert_eq!(next_word_boundary(unicode, 7), 10);
+        assert_eq!(next_word_boundary(unicode, 10), unicode.len());
+        assert_eq!(previous_word_boundary(unicode, unicode.len()), 10);
+        assert_eq!(previous_word_boundary(unicode, 10), 7);
+        // Offset 8 is inside '€' (bytes 7..10), so clamping floors to 7 before walking back to 0.
+        assert_eq!(previous_word_boundary(unicode, 8), 0);
+        assert_eq!(previous_word_boundary(unicode, 7), 0);
+        assert_eq!(next_word_boundary(unicode, 999), unicode.len());
+        assert_eq!(previous_word_boundary(unicode, 999), 10);
     }
 }

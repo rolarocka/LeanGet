@@ -96,8 +96,11 @@ pub(super) fn row_button(
 ) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
+        .flex()
+        .items_center()
+        .justify_center()
+        .h(px(28.0))
         .px_2()
-        .py_1()
         .rounded(metrics::RADIUS_MD)
         // Ghost style: no resting fill or edge; the transparent border carries the focus ring.
         .border_1()
@@ -119,8 +122,11 @@ pub(super) fn row_icon_button(
 ) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
+        .flex()
+        .items_center()
+        .justify_center()
+        .h(px(28.0))
         .px_2()
-        .py_1()
         .rounded(metrics::RADIUS_MD)
         .border_1()
         .border_color(gpui::transparent_black())

@@ -27,15 +27,12 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_NO_DATA, ERROR_PIPE_CONNECTED,
-    ERROR_SUCCESS, FALSE, GENERIC_WRITE, HANDLE, HLOCAL, INVALID_HANDLE_VALUE, LocalFree,
+    FALSE, GENERIC_WRITE, HANDLE, HLOCAL, INVALID_HANDLE_VALUE, LocalFree,
 };
 use windows::Win32::Security::Authorization::{
-    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
-    GetNamedSecurityInfoW, SDDL_REVISION_1, SE_FILE_OBJECT,
+    ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
 };
-use windows::Win32::Security::{
-    OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY,
-};
+use windows::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY};
 use windows::Win32::Storage::FileSystem::{
     CREATE_NEW, CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_SHARE_READ,
     PIPE_ACCESS_DUPLEX, ReadFile, WriteFile,
@@ -46,7 +43,7 @@ use windows::Win32::System::Pipes::{
     PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT, PeekNamedPipe, WaitNamedPipeW,
 };
 use windows::Win32::System::Threading::OpenProcessToken;
-use windows::core::{HSTRING, PWSTR};
+use windows::core::HSTRING;
 
 use crate::core::log_redact::redact_log_text;
 use crate::core::model::AddDownloadRequest;
@@ -55,9 +52,11 @@ pub use crate::io::ipc_trust::PIPE_NAME_PREFIX;
 pub use crate::io::ipc_trust::valid_pipe_name;
 use crate::io::ipc_trust::{
     OwnedProcessHandle, OwnedTokenHandle, ResponseLineError, ServerTrustError,
-    current_token_owner_sid_string, current_user_sid_string, pipe_image_matches_expected,
-    pipe_server_image_is_leanget, process_image_path, token_user_sid_string,
+    current_user_sid_string, pipe_image_matches_expected, pipe_server_image_is_leanget,
+    process_image_path, token_user_sid_string,
 };
+#[cfg(test)]
+use crate::io::ipc_trust::{current_token_owner_sid_string, owner_matches_current_token};
 const MAX_PIPE_REQUEST_BYTES: usize = crate::io::ipc_trust::MAX_PIPE_RESPONSE_BYTES;
 
 /// Upper bound on simultaneously connected clients (one pipe instance + one worker thread each).
@@ -129,6 +128,12 @@ pub struct IpcResponse {
     /// Version of the answering app (`Cargo.toml`), shown by the extension popup.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub app_version: Option<String>,
+    /// Number of items queued by a batch command (`None` for non-batch commands).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub added: Option<usize>,
+    /// Number of items rejected by a batch command (`None` for non-batch commands).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed: Option<usize>,
 }
 
 impl IpcResponse {
@@ -138,6 +143,8 @@ impl IpcResponse {
             error: None,
             protocol: Some(IPC_PROTOCOL_VERSION),
             app_version: Some(env!("CARGO_PKG_VERSION").to_string()),
+            added: None,
+            failed: None,
         }
     }
 
@@ -145,6 +152,16 @@ impl IpcResponse {
         Self {
             error: Some(msg.into()),
             ok: false,
+            ..Self::ok()
+        }
+    }
+
+    pub fn batch_result(added: usize, failed: usize, error: Option<String>) -> Self {
+        Self {
+            ok: added > 0 && failed == 0,
+            error,
+            added: Some(added),
+            failed: Some(failed),
             ..Self::ok()
         }
     }
@@ -295,84 +312,11 @@ fn create_private_claim_file(path: &Path) -> std::io::Result<std::fs::File> {
     Ok(unsafe { std::fs::File::from_raw_handle(handle.0 as _) })
 }
 
-/// RB-06: true only when the file's owner SID is the current process user.
-fn file_is_owned_by_current_user(path: &Path) -> bool {
-    let wide = HSTRING::from(path.as_os_str());
-    let mut owner = windows::Win32::Security::PSID::default();
-    let mut descriptor = PSECURITY_DESCRIPTOR::default();
-    // SAFETY: `wide` is a valid UTF-16 path; the returned owner SID and security descriptor
-    // are backed by one LocalAlloc allocation freed below.
-    let code = unsafe {
-        GetNamedSecurityInfoW(
-            &wide,
-            SE_FILE_OBJECT,
-            OWNER_SECURITY_INFORMATION,
-            Some(&mut owner),
-            None,
-            None,
-            None,
-            &mut descriptor,
-        )
-    };
-    if code != ERROR_SUCCESS {
-        if !descriptor.is_invalid() {
-            // SAFETY: descriptor was allocated by GetNamedSecurityInfoW.
-            unsafe {
-                let _ = LocalFree(Some(HLOCAL(descriptor.0)));
-            }
-        }
-        return false;
-    }
-    let mut sid_string = PWSTR::null();
-    // SAFETY: `owner` points into the descriptor allocation, which is alive until freed below.
-    let converted = unsafe { ConvertSidToStringSidW(owner, &mut sid_string) }.is_ok();
-    let owner_string = if converted {
-        // SAFETY: ConvertSidToStringSidW initialized `sid_string`; copy before freeing.
-        let text = unsafe { sid_string.to_string() };
-        // SAFETY: sid_string was allocated by ConvertSidToStringSidW.
-        unsafe {
-            let _ = LocalFree(Some(HLOCAL(sid_string.0.cast())));
-        }
-        text.ok()
-    } else {
-        None
-    };
-    // SAFETY: descriptor was allocated by GetNamedSecurityInfoW; free it after all reads.
-    unsafe {
-        let _ = LocalFree(Some(HLOCAL(descriptor.0)));
-    }
-    let user_sid = current_user_sid_string().ok();
-    let token_owner_sid = current_token_owner_sid_string().ok();
-    owner_string.is_some_and(|owner| {
-        owner_matches_current_token(&owner, user_sid.as_deref(), token_owner_sid.as_deref())
-    })
-}
-
-/// True when `owner` names this process's identity. A file created without an explicit
-/// owner gets the token owner: the user for a normal token, the Administrators group for
-/// an elevated admin token (Windows Sandbox, "Run as administrator"). Both identities of
-/// the current token are accepted; any other owner is foreign.
-fn owner_matches_current_token(
-    owner: &str,
-    user_sid: Option<&str>,
-    token_owner_sid: Option<&str>,
-) -> bool {
-    [user_sid, token_owner_sid]
-        .into_iter()
-        .flatten()
-        .any(|sid| owner.eq_ignore_ascii_case(sid))
-}
-
-/// Length-capped discovery-file read: the file holds one short pipe name, so
-/// anything larger is tampered/corrupt and must not be loaded whole.
+/// Length-capped discovery-file read (LG-004): delegates to the shared handle-based
+/// reader so reparse points are refused and the owner SID is verified on the open handle
+/// with no path TOCTOU.
 fn read_discovery_capped(path: &Path) -> Option<String> {
-    let bytes = crate::io::atomic_fs::read_capped(path, 4096)?;
-    // RB-06: a tampered/replaced discovery file owned by another account must never
-    // redirect the client to a foreign pipe, even if it happens to be readable.
-    if !file_is_owned_by_current_user(path) {
-        return None;
-    }
-    String::from_utf8(bytes).ok()
+    crate::io::ipc_trust::read_discovery_file_safe(path, 4096)
 }
 
 /// Reads and validates the published pipe name. `None` means missing, stale or tampered.
@@ -468,18 +412,54 @@ fn valid_claim_is_stale_at(path: &Path, pipe_name: &str, now: std::time::SystemT
 }
 
 fn discard_stale_discovery_file_at(path: &Path, min_age: Duration) -> bool {
-    let Some(raw) = read_discovery_capped(path) else {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+
+    use windows::Win32::Storage::FileSystem::{
+        DELETE, FILE_DISPOSITION_INFO, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ,
+        FileDispositionInfo, SetFileInformationByHandle,
+    };
+
+    // Deny write/delete sharing while inspecting so another instance cannot populate
+    // this file between our validity check and deletion; delete via the verified handle
+    // so a concurrent path swap cannot delete a freshly created valid discovery file.
+    let mut file = match OpenOptions::new()
+        .access_mode(FILE_GENERIC_READ.0 | DELETE.0)
+        .share_mode(FILE_SHARE_READ.0)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(_) => return false,
+    };
+    let Some(raw) = crate::io::ipc_trust::read_discovery_handle_safe(&mut file, 4096) else {
         return false;
     };
     if valid_pipe_name(raw.trim()) {
         return false;
     }
-    let stale = fs::metadata(path)
+    let stale = file
+        .metadata()
         .and_then(|meta| meta.modified())
         .ok()
         .and_then(|modified| modified.elapsed().ok())
         .is_some_and(|age| age >= min_age);
-    stale && fs::remove_file(path).is_ok()
+    if !stale {
+        return false;
+    }
+    let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
+    let handle = HANDLE(file.as_raw_handle());
+    // SAFETY: `handle` is an open handle owned by `file` with `DELETE` access; `disposition`
+    // outlives the call and matches `FileDispositionInfo`'s expected layout.
+    unsafe {
+        SetFileInformationByHandle(
+            handle,
+            FileDispositionInfo,
+            (&raw const disposition).cast(),
+            std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32,
+        )
+    }
+    .is_ok()
 }
 
 /// Security descriptor that lets only the current user (plus SYSTEM and Administrators) open
@@ -881,13 +861,25 @@ fn accept_loop(
 
         // Re-arm a listening instance BEFORE serving, so there is never a zero-instance gap
         // (clients would see ERROR_FILE_NOT_FOUND and a second process could claim the name).
-        listener = match create_pipe_instance(&pipe_name, false, &security) {
-            Ok(next) => Some(next),
-            Err(err) => {
-                log_ipc(&format!("cannot re-arm pipe listener: {err}"));
-                None
+        // Retry briefly on transient failures before falling back to the outer backoff loop.
+        listener = None;
+        for attempt in 0..3 {
+            match create_pipe_instance(&pipe_name, false, &security) {
+                Ok(next) => {
+                    listener = Some(next);
+                    break;
+                }
+                Err(err) => {
+                    if attempt == 2 {
+                        log_ipc(&format!("cannot re-arm pipe listener: {err}"));
+                    } else if shutdown.load(Ordering::Acquire) {
+                        break;
+                    } else {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                }
             }
-        };
+        }
 
         let worker_dispatch = Arc::clone(&dispatch);
         let worker_shutdown = Arc::clone(&shutdown);
@@ -1218,17 +1210,27 @@ fn write_pipe_all(pipe: &OwnedPipeHandle, mut data: &[u8]) -> std::io::Result<()
 }
 
 pub fn send_ipc_command(pipe_name: &str, cmd: &IpcCommand) -> Result<IpcResponse, IpcError> {
-    let deadline = Instant::now() + Duration::from_secs(2);
+    send_ipc_command_with_timeout(pipe_name, cmd, CLIENT_RESPONSE_TIMEOUT)
+}
+
+pub fn send_ipc_command_with_timeout(
+    pipe_name: &str,
+    cmd: &IpcCommand,
+    timeout: Duration,
+) -> Result<IpcResponse, IpcError> {
+    let overall_deadline = Instant::now() + timeout;
+    let open_deadline = overall_deadline.min(Instant::now() + Duration::from_secs(2));
     let mut pipe = loop {
         match OpenOptions::new().read(true).write(true).open(pipe_name) {
             Ok(f) => break f,
             Err(err) => {
                 // Retry on ERROR_PIPE_BUSY (231) or brief startup race.
                 let is_busy = err.raw_os_error() == Some(231);
-                if !is_busy || Instant::now() >= deadline {
+                if !is_busy || Instant::now() >= open_deadline {
                     return Err(IpcError::Io(err));
                 }
-                thread::sleep(Duration::from_millis(25));
+                let remaining = open_deadline.saturating_duration_since(Instant::now());
+                thread::sleep(Duration::from_millis(25).min(remaining));
             }
         }
     };
@@ -1239,6 +1241,14 @@ pub fn send_ipc_command(pipe_name: &str, cmd: &IpcCommand) -> Result<IpcResponse
 
     let mut payload = serde_json::to_vec(cmd)?;
     payload.push(b'\n');
+
+    let remaining = overall_deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(IpcError::Io(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "timed out waiting for LeanGet to answer",
+        )));
+    }
 
     // Blocking pipe I/O has no timeout in std: run the exchange on a helper thread and bound the
     // wait. On timeout the helper stays parked until the server closes the pipe or the process exits.
@@ -1261,7 +1271,7 @@ pub fn send_ipc_command(pipe_name: &str, cmd: &IpcCommand) -> Result<IpcResponse
             let _ = tx.send(result);
         })?;
 
-    match rx.recv_timeout(CLIENT_RESPONSE_TIMEOUT) {
+    match rx.recv_timeout(remaining) {
         Ok(result) => result,
         Err(_) => Err(IpcError::Io(std::io::Error::new(
             std::io::ErrorKind::TimedOut,
@@ -1271,840 +1281,4 @@ pub fn send_ipc_command(pipe_name: &str, cmd: &IpcCommand) -> Result<IpcResponse
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::Mutex;
-    use std::sync::atomic::AtomicUsize;
-
-    use windows::Win32::Foundation::ERROR_SUCCESS;
-    use windows::Win32::Security::Authorization::{
-        ConvertStringSidToSidW, GetNamedSecurityInfoW, GetSecurityInfo, SE_FILE_OBJECT,
-        SE_KERNEL_OBJECT,
-    };
-    use windows::Win32::Security::{
-        ACCESS_ALLOWED_ACE, ACL, ACL_SIZE_INFORMATION, AclSizeInformation,
-        DACL_SECURITY_INFORMATION, EqualSid, GetAce, GetAclInformation, OWNER_SECURITY_INFORMATION,
-        PSID,
-    };
-    use windows::Win32::Storage::FileSystem::{
-        CreateFileW, FILE_ALL_ACCESS, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE,
-        OPEN_EXISTING, READ_CONTROL,
-    };
-
-    /// Unique per-test pipe name so tests never touch the real `LeanGet.IPC` pipe.
-    fn test_pipe_name(tag: &str) -> String {
-        static SEQ: AtomicUsize = AtomicUsize::new(0);
-        format!(
-            r"\\.\pipe\LeanGet.IPC.Test.{}.{}.{}",
-            std::process::id(),
-            tag,
-            SEQ.fetch_add(1, Ordering::Relaxed)
-        )
-    }
-
-    fn ok_handler(_cmd: IpcCommand) -> IpcResponse {
-        IpcResponse::ok()
-    }
-
-    #[test]
-    fn oversized_ipc_batch_is_rejected_not_truncated() {
-        let items: Vec<AddDownloadRequest> = (0..=MAX_BATCH_IPC_ITEMS)
-            .map(|i| AddDownloadRequest {
-                url: format!("https://example.com/{i}.zip"),
-                ..Default::default()
-            })
-            .collect();
-        let err = sanitize_remote_command(IpcCommand::AddBatch { items })
-            .expect_err("201 items must be refused whole, not cut to 200");
-        assert!(err.contains("limit is 200"), "{err}");
-        let at_cap: Vec<AddDownloadRequest> = (0..MAX_BATCH_IPC_ITEMS)
-            .map(|i| AddDownloadRequest {
-                url: format!("https://example.com/{i}.zip"),
-                ..Default::default()
-            })
-            .collect();
-        assert!(sanitize_remote_command(IpcCommand::AddBatch { items: at_cap }).is_ok());
-    }
-
-    #[test]
-    fn valid_claim_is_stale_only_when_old_and_unchanged() {
-        let path =
-            std::env::temp_dir().join(format!("leanget-ipc-valid-claim-{}", std::process::id()));
-        let name = format!("{PIPE_NAME_PREFIX}0123abcd");
-        fs::write(&path, &name).expect("write claim");
-        let modified = fs::metadata(&path)
-            .expect("metadata")
-            .modified()
-            .expect("mtime");
-
-        // A fresh claim may be a winner still binding its pipe: never stale.
-        assert!(!valid_claim_is_stale_at(&path, &name, modified));
-        assert!(!valid_claim_is_stale_at(
-            &path,
-            &name,
-            modified + Duration::from_secs(1)
-        ));
-        // Clearly old and unchanged: stale.
-        assert!(valid_claim_is_stale_at(
-            &path,
-            &name,
-            modified + Duration::from_secs(3)
-        ));
-        // A different name, or changed content, is never stale for this caller.
-        assert!(!valid_claim_is_stale_at(
-            &path,
-            "\\\\.\\pipe\\LeanGet.IPC.other",
-            modified + Duration::from_secs(30)
-        ));
-        fs::write(&path, "garbage").expect("rewrite claim");
-        assert!(!valid_claim_is_stale_at(
-            &path,
-            &name,
-            modified + Duration::from_secs(30)
-        ));
-        let _ = fs::remove_file(&path);
-    }
-
-    #[test]
-    fn worker_budget_bounds_active_workers_and_releases_on_drop() {
-        let budget = WorkerBudget::new();
-        let permits: Vec<WorkerPermit> = (0..MAX_ACTIVE_WORKERS)
-            .map(|_| budget.try_acquire().expect("slot within the bound"))
-            .collect();
-        assert!(
-            budget.try_acquire().is_none(),
-            "the bound must reject an extra worker"
-        );
-        drop(permits);
-        assert!(
-            budget.try_acquire().is_some(),
-            "dropping permits must free slots"
-        );
-    }
-
-    #[test]
-    fn current_user_sid_is_resolvable() {
-        let sid = current_user_sid_string().expect("current user SID");
-        assert!(sid.starts_with("S-1-"), "unexpected SID {sid}");
-    }
-
-    #[test]
-    fn pipe_security_descriptor_is_created() {
-        let security = PipeSecurity::current_user_only().expect("security descriptor");
-        assert!(
-            !security.descriptor.is_invalid(),
-            "the pipe DACL must be a valid security descriptor"
-        );
-    }
-
-    fn sid_from_string(text: &str) -> PSID {
-        let mut sid = PSID::default();
-        // SAFETY: the SID string is valid UTF-16; the allocation is freed by the caller.
-        unsafe {
-            ConvertStringSidToSidW(&HSTRING::from(text), &mut sid).expect("convert SID");
-        }
-        sid
-    }
-
-    /// Asserts the DACL grants GENERIC_ALL to exactly the current user, SYSTEM and
-    /// Administrators, and that Everyone has no ACE.
-    fn assert_pipe_dacl_aces(dacl: *mut ACL) {
-        let mut info = ACL_SIZE_INFORMATION::default();
-        // SAFETY: `dacl` comes from GetSecurityInfo and outlives this call.
-        unsafe {
-            GetAclInformation(
-                dacl,
-                (&raw mut info).cast(),
-                std::mem::size_of::<ACL_SIZE_INFORMATION>() as u32,
-                AclSizeInformation,
-            )
-            .expect("ACL size information");
-        }
-        assert_eq!(info.AceCount, 3, "expected exactly three ACEs");
-
-        let current = current_user_sid_string().expect("current SID");
-        let expected = [
-            sid_from_string(&current),
-            sid_from_string("S-1-5-18"),     // NT AUTHORITY\SYSTEM
-            sid_from_string("S-1-5-32-544"), // BUILTIN\Administrators
-        ];
-        let everyone = sid_from_string("S-1-1-0");
-        let mut seen = [false; 3];
-
-        for index in 0..info.AceCount {
-            let mut ace_ptr: *mut core::ffi::c_void = std::ptr::null_mut();
-            // SAFETY: the index is below the ACE count reported for this ACL.
-            unsafe {
-                GetAce(dacl, index, &mut ace_ptr).expect("ACE");
-            }
-            let ace = unsafe { &*(ace_ptr as *const ACCESS_ALLOWED_ACE) };
-            assert_eq!(ace.Header.AceType, 0, "only ACCESS_ALLOWED ACEs expected");
-            // The SDDL's GENERIC_ALL is mapped to the pipe's FILE_ALL_ACCESS when the
-            // descriptor is attached to the object (0x001F_01FF).
-            assert_eq!(
-                ace.Mask, FILE_ALL_ACCESS.0,
-                "each ACE must grant full pipe access"
-            );
-
-            let sid = PSID((&raw const ace.SidStart).cast_mut().cast());
-            assert!(
-                unsafe { EqualSid(sid, everyone) }.is_err(),
-                "Everyone must not have an ACE on the pipe"
-            );
-            let mut matched = false;
-            for (slot, wanted) in expected.iter().enumerate() {
-                if unsafe { EqualSid(sid, *wanted) }.is_ok() {
-                    seen[slot] = true;
-                    matched = true;
-                }
-            }
-            assert!(matched, "unexpected SID in the pipe DACL");
-        }
-        assert!(
-            seen.iter().all(|matched| *matched),
-            "missing current-user/SYSTEM/Administrators ACE"
-        );
-
-        for sid in expected.into_iter().chain([everyone]) {
-            // SAFETY: these SIDs were allocated by ConvertStringSidToSidW above.
-            unsafe {
-                let _ = LocalFree(Some(HLOCAL(sid.0)));
-            }
-        }
-    }
-
-    #[test]
-    fn live_pipe_dacl_is_current_user_system_administrators_only() {
-        let pipe = test_pipe_name("dacl");
-        let _server = IpcServer::start(pipe.clone(), ok_handler).expect("server");
-
-        // READ_CONTROL is part of the GENERIC_ALL the DACL grants the current user.
-        let handle = unsafe {
-            CreateFileW(
-                &HSTRING::from(pipe.as_str()),
-                READ_CONTROL.0,
-                FILE_SHARE_READ | FILE_SHARE_WRITE,
-                None,
-                OPEN_EXISTING,
-                FILE_ATTRIBUTE_NORMAL,
-                None,
-            )
-        }
-        .expect("open pipe for READ_CONTROL");
-
-        let mut dacl: *mut ACL = std::ptr::null_mut();
-        let mut descriptor = PSECURITY_DESCRIPTOR::default();
-        let code = unsafe {
-            GetSecurityInfo(
-                handle,
-                SE_KERNEL_OBJECT,
-                DACL_SECURITY_INFORMATION,
-                None,
-                None,
-                Some(&mut dacl),
-                None,
-                Some(&mut descriptor),
-            )
-        };
-        assert_eq!(code, ERROR_SUCCESS, "GetSecurityInfo failed");
-        assert!(!dacl.is_null(), "the live pipe has no DACL");
-
-        assert_pipe_dacl_aces(dacl);
-
-        // SAFETY: both handles/allocations are owned by this test.
-        unsafe {
-            let _ = LocalFree(Some(HLOCAL(descriptor.0)));
-            let _ = CloseHandle(handle);
-        }
-    }
-
-    #[test]
-    fn generated_pipe_names_are_unique_and_valid() {
-        let first = generate_pipe_name().expect("GUID pipe name");
-        let second = generate_pipe_name().expect("GUID pipe name");
-        assert_ne!(first, second);
-        assert!(valid_pipe_name(&first), "{first}");
-        assert!(valid_pipe_name(&second), "{second}");
-        assert!(
-            !valid_pipe_name(r"\\.\pipe\evil"),
-            "foreign namespace rejected"
-        );
-        assert!(
-            !valid_pipe_name(&format!("{PIPE_NAME_PREFIX}abc\n")),
-            "control characters rejected"
-        );
-        assert!(
-            !valid_pipe_name(&format!("{PIPE_NAME_PREFIX}abc123")),
-            "short (non-GUID) suffixes are not published names (LG-021)"
-        );
-        assert!(pipe_server_image_is_leanget(
-            "leanget.exe",
-            Path::new(r"C:\app\leanget.exe")
-        ));
-        assert!(pipe_server_image_is_leanget(
-            "LEANGET.EXE",
-            Path::new(r"C:\app\leanget.exe")
-        ));
-        assert!(
-            pipe_server_image_is_leanget(
-                "leanget-632d0eb5927754bc.exe",
-                Path::new(r"C:\app\leanget.exe")
-            ),
-            "cargo test harness binary"
-        );
-        assert!(!pipe_server_image_is_leanget(
-            "evil.exe",
-            Path::new(r"C:\app\leanget.exe")
-        ));
-        assert!(!pipe_server_image_is_leanget(
-            "notleanget.exe",
-            Path::new(r"C:\app\leanget.exe")
-        ));
-        assert!(!pipe_server_image_is_leanget(
-            "leanget.exe.mui",
-            Path::new(r"C:\app\leanget.exe")
-        ));
-        // LG-010 production path: exact expected path only (case/slashes normalized).
-        assert!(pipe_image_matches_expected(
-            r"C:\LeanGet\leanget.exe",
-            Path::new(r"c:/leanget/LEANGET.EXE")
-        ));
-        assert!(pipe_image_matches_expected(
-            r"\\?\C:\LeanGet\leanget.exe",
-            Path::new(r"C:\LeanGet\leanget.exe")
-        ));
-        assert!(
-            !pipe_image_matches_expected(
-                r"C:\Temp\leanget.exe",
-                Path::new(r"C:\LeanGet\leanget.exe")
-            ),
-            "same basename in another directory must not pass"
-        );
-        assert!(
-            !pipe_image_matches_expected(
-                r"C:\LeanGet\leanget-other.exe",
-                Path::new(r"C:\LeanGet\leanget.exe")
-            ),
-            "a leanget-*.exe lookalike beside the real exe must not pass"
-        );
-    }
-
-    #[test]
-    fn pipe_client_sibling_host_matching_normalizes_case_slashes_and_verbatim_prefix() {
-        let expected = Path::new(r"C:\Apps\LeanGet\leanget.exe");
-        assert!(pipe_client_is_sibling_host(
-            r"C:\Apps\LeanGet\leanget-host.exe",
-            expected
-        ));
-        assert!(
-            pipe_client_is_sibling_host(r"c:\apps\leanget\LEANGET-HOST.EXE", expected),
-            "mixed ASCII case must match"
-        );
-        assert!(
-            pipe_client_is_sibling_host("C:/Apps/LeanGet/leanget-host.exe", expected),
-            "forward slashes must match"
-        );
-        assert!(
-            pipe_client_is_sibling_host(r"\\?\C:\Apps\LeanGet\leanget-host.exe", expected),
-            "extended-length prefix on the image must match"
-        );
-        assert!(
-            pipe_client_is_sibling_host(
-                r"C:\Apps\LeanGet\leanget-host.exe",
-                Path::new(r"\\?\C:\Apps\LeanGet\leanget.exe")
-            ),
-            "extended-length prefix on the expected path must match"
-        );
-        assert!(
-            !pipe_client_is_sibling_host(r"C:\Other\leanget-host.exe", expected),
-            "host in a different directory must not pass"
-        );
-        assert!(
-            !pipe_client_is_sibling_host(r"C:\Apps\LeanGet\leanget.exe", expected),
-            "the app exe itself is not the sibling host"
-        );
-        assert!(
-            !pipe_client_is_sibling_host(r"C:\Apps\LeanGet\evil.exe", expected),
-            "a foreign exe in the same directory must not pass"
-        );
-        assert!(
-            !pipe_client_is_sibling_host(
-                r"C:\Apps\LeanGet\leanget-host.exe",
-                Path::new("leanget.exe")
-            ),
-            "a bare expected name has no parent directory"
-        );
-        assert!(
-            pipe_client_is_sibling_host(
-                r"\\?\UNC\Server\Share\LeanGet\leanget-host.exe",
-                Path::new(r"\\Server\Share\LeanGet\leanget.exe")
-            ),
-            "extended-length UNC prefix must normalize to the plain UNC path"
-        );
-        assert!(
-            pipe_client_is_sibling_host(
-                r"\\Server\Share\LeanGet\leanget-host.exe",
-                Path::new(r"\\?\UNC\Server\Share\LeanGet\leanget.exe")
-            ),
-            "plain UNC image must match an extended-length UNC expected path"
-        );
-    }
-
-    #[test]
-    fn owner_check_accepts_user_and_token_owner_but_not_foreign_sids() {
-        let user = "S-1-5-21-1-2-3-1001";
-        let admins = "S-1-5-32-544";
-        assert!(owner_matches_current_token(user, Some(user), Some(admins)));
-        // Elevated admin token: Windows stamps the Administrators group as file owner.
-        assert!(owner_matches_current_token(
-            admins,
-            Some(user),
-            Some(admins)
-        ));
-        assert!(owner_matches_current_token(
-            "s-1-5-32-544",
-            Some(user),
-            Some(admins)
-        ));
-        assert!(!owner_matches_current_token(
-            "S-1-5-21-9-9-9-1001",
-            Some(user),
-            Some(admins)
-        ));
-        assert!(!owner_matches_current_token(admins, None, None));
-    }
-
-    #[test]
-    fn token_owner_sid_is_available() {
-        let owner = current_token_owner_sid_string().expect("token owner SID");
-        assert!(owner.starts_with("S-1-"), "unexpected owner SID: {owner}");
-    }
-
-    #[test]
-    fn discovery_claim_is_atomic_and_only_removes_its_own_name() {
-        let dir = std::env::temp_dir().join(format!("leanget_ipc_claim_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        let path = dir.join("LeanGet").join("ipc-pipe");
-        let first = r"\\.\pipe\LeanGet.IPC.aaaa";
-        let second = r"\\.\pipe\LeanGet.IPC.bbbb";
-
-        assert!(claim_pipe_name_at(&path, first).expect("first claim"));
-        assert!(!claim_pipe_name_at(&path, second).expect("second claim"));
-        assert_eq!(fs::read_to_string(&path).expect("read"), first);
-
-        unpublish_pipe_name_at(&path, second);
-        assert!(path.exists(), "a mismatched name must not remove the claim");
-        unpublish_pipe_name_at(&path, first);
-        assert!(!path.exists());
-
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    // RB-06: the discovery file gets an explicit current-user-only DACL/owner instead of
-    // inheriting the parent directory's ACL.
-    #[test]
-    fn discovery_claim_file_is_owned_by_current_user_with_a_private_dacl() {
-        let dir =
-            std::env::temp_dir().join(format!("leanget_ipc_claim_acl_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        let path = dir.join("LeanGet").join("ipc-pipe");
-        let name = r"\\.\pipe\LeanGet.IPC.0123456789abcdef0123456789abcdef";
-        assert!(claim_pipe_name_at(&path, name).expect("claim"));
-        assert!(file_is_owned_by_current_user(&path));
-
-        let wide = HSTRING::from(path.as_os_str());
-        let mut owner = PSID::default();
-        let mut dacl: *mut ACL = std::ptr::null_mut();
-        let mut descriptor = PSECURITY_DESCRIPTOR::default();
-        // SAFETY: `wide` is a valid NUL-terminated path; the returned SID/DACL/descriptor
-        // are owned by the single allocation freed below.
-        let code = unsafe {
-            GetNamedSecurityInfoW(
-                &wide,
-                SE_FILE_OBJECT,
-                OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
-                Some(&mut owner),
-                None,
-                Some(&mut dacl),
-                None,
-                &mut descriptor,
-            )
-        };
-        assert_eq!(code, ERROR_SUCCESS, "GetNamedSecurityInfoW failed");
-        assert!(!dacl.is_null(), "the discovery file has no DACL");
-
-        let current = sid_from_string(&current_user_sid_string().expect("current SID"));
-        let token_owner = current_token_owner_sid_string()
-            .ok()
-            .map(|s| sid_from_string(&s));
-        // SAFETY: all SIDs are valid allocations owned by this test for the comparisons.
-        // A file created without an explicit owner gets the token owner (the user for
-        // a normal token, BUILTIN\\Administrators for an elevated one, as on CI
-        // runners), so either identity of the current token proves ownership — the
-        // same rule `file_is_owned_by_current_user` applies in production (section 99).
-        let owned_by_user = unsafe { EqualSid(owner, current) }.is_ok();
-        let owned_by_token_owner = token_owner
-            .as_ref()
-            .is_some_and(|sid| unsafe { EqualSid(owner, *sid) }.is_ok());
-        assert!(
-            owned_by_user || owned_by_token_owner,
-            "the discovery file must be owned by the current user or token owner"
-        );
-        assert_pipe_dacl_aces(dacl);
-
-        // SAFETY: allocations/handles are owned by this test.
-        unsafe {
-            let _ = LocalFree(Some(HLOCAL(descriptor.0)));
-            let _ = LocalFree(Some(HLOCAL(current.0)));
-            if let Some(sid) = token_owner {
-                let _ = LocalFree(Some(HLOCAL(sid.0)));
-            }
-        }
-        assert!(!file_is_owned_by_current_user(&dir.join("missing")));
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn failed_discovery_write_removes_the_partial_claim() {
-        let dir =
-            std::env::temp_dir().join(format!("leanget_ipc_claim_fail_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        let path = dir.join("LeanGet").join("ipc-pipe");
-
-        let err = claim_pipe_name_with(&path, |_file| Err(std::io::Error::other("disk full")))
-            .expect_err("the failing writer must surface an error");
-        assert_eq!(err.kind(), std::io::ErrorKind::Other);
-        assert!(
-            !path.exists(),
-            "a failed claim must not leave a partial discovery file behind"
-        );
-
-        // The next startup can claim the same path instead of seeing a stale `AlreadyExists`.
-        assert!(claim_pipe_name_at(&path, r"\\.\pipe\LeanGet.IPC.cccc").expect("retry claim"));
-
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn stale_invalid_discovery_file_is_discarded_but_valid_claims_survive() {
-        let dir = std::env::temp_dir().join(format!("leanget_ipc_stale_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        let path = dir.join("LeanGet").join("ipc-pipe");
-        fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
-        let age = |path: &Path, seconds: u64| {
-            let file = OpenOptions::new().write(true).open(path).expect("open");
-            file.set_modified(std::time::SystemTime::now() - Duration::from_secs(seconds))
-                .expect("set mtime");
-        };
-
-        // A crash artifact: empty and old -> removed so the next start can claim.
-        fs::write(&path, b"").expect("write empty");
-        age(&path, 30);
-        assert!(discard_stale_discovery_file_at(
-            &path,
-            Duration::from_secs(2)
-        ));
-        assert!(!path.exists());
-
-        // A valid claim is never removed, no matter how old.
-        fs::write(
-            &path,
-            r"\\.\pipe\LeanGet.IPC.0123456789abcdef0123456789abcdef",
-        )
-        .expect("write valid");
-        age(&path, 3600);
-        assert!(!discard_stale_discovery_file_at(
-            &path,
-            Duration::from_secs(2)
-        ));
-        assert!(path.exists());
-
-        // A fresh invalid file may still be a claim being written right now; keep it.
-        fs::write(&path, b"").expect("write fresh empty");
-        assert!(!discard_stale_discovery_file_at(
-            &path,
-            Duration::from_secs(2)
-        ));
-        assert!(path.exists());
-
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    fn connect_raw(pipe: &str) -> std::fs::File {
-        OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(pipe)
-            .expect("raw client connects")
-    }
-
-    #[test]
-    fn second_server_on_same_pipe_is_rejected() {
-        let pipe = test_pipe_name("single");
-        let _first = IpcServer::start(pipe.clone(), ok_handler).expect("first server");
-        assert!(
-            matches!(
-                IpcServer::start(pipe, ok_handler),
-                Err(IpcError::AlreadyRunning)
-            ),
-            "a second server must not be able to claim the same pipe name"
-        );
-    }
-
-    #[test]
-    fn early_server_holds_requests_until_handler_is_installed() {
-        let pipe = test_pipe_name("early");
-        let (_server, slot) = IpcServer::start_early(pipe.clone()).expect("early server");
-
-        let client_pipe = pipe.clone();
-        let client = thread::spawn(move || send_ipc_command(&client_pipe, &IpcCommand::ShowMain));
-        thread::sleep(Duration::from_millis(300));
-        assert!(
-            !client.is_finished(),
-            "a request arriving during startup must wait for the handler, not be rejected"
-        );
-
-        slot.install(ok_handler);
-        let resp = client.join().expect("client thread").expect("response");
-        assert_eq!(resp, IpcResponse::ok());
-    }
-
-    #[test]
-    fn early_server_also_claims_the_pipe_exclusively() {
-        let pipe = test_pipe_name("earlyexcl");
-        let (_server, _slot) = IpcServer::start_early(pipe.clone()).expect("early server");
-        assert!(matches!(
-            IpcServer::start_early(pipe),
-            Err(IpcError::AlreadyRunning)
-        ));
-    }
-
-    #[test]
-    fn pipe_clients_cannot_choose_internal_fields() {
-        let pipe = test_pipe_name("targetdir");
-        let received = Arc::new(Mutex::new(Vec::new()));
-        let rec = Arc::clone(&received);
-        let _server = IpcServer::start(pipe.clone(), move |cmd| {
-            rec.lock().expect("lock").push(cmd);
-            IpcResponse::ok()
-        })
-        .expect("server");
-
-        let resp = send_ipc_command(
-            &pipe,
-            &IpcCommand::AddDownload(AddDownloadRequest {
-                url: "https://example.com/a.bin".to_string(),
-                target_dir: Some(std::path::PathBuf::from(r"C:\Windows\System32")),
-                expected_sha256: Some("a".repeat(64)),
-                force_duplicate: true,
-                ..Default::default()
-            }),
-        )
-        .expect("add_download");
-        assert_eq!(resp, IpcResponse::ok());
-
-        let log = received.lock().expect("lock");
-        match &log[0] {
-            IpcCommand::AddDownload(req) => {
-                assert_eq!(req.url, "https://example.com/a.bin");
-                assert!(
-                    req.target_dir.is_none(),
-                    "target_dir from the pipe must be dropped"
-                );
-                assert!(
-                    req.expected_sha256.is_none(),
-                    "expected_sha256 from the pipe must be dropped"
-                );
-                assert!(
-                    !req.force_duplicate,
-                    "force_duplicate from the pipe must be cleared"
-                );
-            }
-            other => panic!("unexpected command {other:?}"),
-        }
-    }
-
-    #[test]
-    fn stalled_client_does_not_block_other_clients() {
-        let pipe = test_pipe_name("stall");
-        let _server = IpcServer::start(pipe.clone(), ok_handler).expect("server");
-
-        // Connects and never sends a byte.
-        let _stalled = connect_raw(&pipe);
-
-        let resp =
-            send_ipc_command(&pipe, &IpcCommand::Ping).expect("ping while another client stalls");
-        assert_eq!(resp, IpcResponse::ok());
-    }
-
-    #[test]
-    fn dropping_server_with_stalled_client_returns_promptly() {
-        let pipe = test_pipe_name("dropstall");
-        let server = IpcServer::start(pipe.clone(), ok_handler).expect("server");
-        let _stalled = connect_raw(&pipe);
-        // Let the server pick up the stalled connection.
-        thread::sleep(Duration::from_millis(100));
-
-        let (tx, rx) = std::sync::mpsc::channel();
-        thread::spawn(move || {
-            drop(server);
-            let _ = tx.send(());
-        });
-        assert!(
-            rx.recv_timeout(Duration::from_secs(5)).is_ok(),
-            "IpcServer::drop hung while a client was stalled"
-        );
-    }
-
-    #[test]
-    fn clients_that_connect_and_vanish_do_not_kill_the_server() {
-        let pipe = test_pipe_name("vanish");
-        let _server = IpcServer::start(pipe.clone(), ok_handler).expect("server");
-        for _ in 0..8 {
-            drop(OpenOptions::new().read(true).write(true).open(&pipe));
-        }
-        let resp =
-            send_ipc_command(&pipe, &IpcCommand::Ping).expect("ping after vanishing clients");
-        assert_eq!(resp, IpcResponse::ok());
-    }
-
-    #[test]
-    fn ipc_round_trip_ping_and_add_download() {
-        let pipe = format!(r"\\.\pipe\LeanGet.IPC.Test.{}", std::process::id());
-        let received = Arc::new(Mutex::new(Vec::new()));
-        let rec_clone = Arc::clone(&received);
-
-        let _server = IpcServer::start(pipe.clone(), move |cmd| {
-            rec_clone.lock().expect("lock").push(cmd);
-            IpcResponse::ok()
-        })
-        .expect("start server");
-
-        let ping_resp = send_ipc_command(&pipe, &IpcCommand::Ping).expect("ping");
-        assert_eq!(ping_resp, IpcResponse::ok());
-
-        let add_resp = send_ipc_command(
-            &pipe,
-            &IpcCommand::AddDownload(AddDownloadRequest {
-                url: "https://example.com/archive.zip".to_string(),
-                filename: Some("archive.zip".to_string()),
-                ..Default::default()
-            }),
-        )
-        .expect("add_download");
-        assert_eq!(add_resp, IpcResponse::ok());
-
-        let log = received.lock().expect("lock");
-        assert_eq!(log.len(), 2);
-        assert!(matches!(log[0], IpcCommand::Ping));
-        assert!(matches!(log[1], IpcCommand::AddDownload(_)));
-    }
-
-    #[test]
-    fn requests_accept_the_version_field_and_refuse_a_newer_protocol() {
-        assert!(matches!(
-            decode_request(r#"{"cmd":"ping"}"#),
-            Ok(IpcCommand::Ping)
-        ));
-        assert!(matches!(
-            decode_request(r#"{"cmd":"ping","v":1}"#),
-            Ok(IpcCommand::Ping)
-        ));
-        match decode_request(r#"{"cmd":"add_download","v":1,"url":"https://example.com/a.zip"}"#) {
-            Ok(IpcCommand::AddDownload(req)) => assert_eq!(req.url, "https://example.com/a.zip"),
-            other => panic!("unexpected {other:?}"),
-        }
-
-        let refused = decode_request(r#"{"cmd":"ping","v":99}"#).expect_err("newer protocol");
-        assert!(!refused.ok);
-        assert!(
-            refused
-                .error
-                .as_deref()
-                .unwrap_or_default()
-                .contains("Update LeanGet")
-        );
-        assert!(decode_request("not json").is_err());
-    }
-
-    #[test]
-    fn replies_carry_protocol_and_version_and_old_replies_still_parse() {
-        let json = serde_json::to_value(IpcResponse::ok()).expect("encode");
-        assert_eq!(json["protocol"], IPC_PROTOCOL_VERSION);
-        assert_eq!(json["app_version"], env!("CARGO_PKG_VERSION"));
-        assert_eq!(IpcResponse::err("x").protocol, Some(IPC_PROTOCOL_VERSION));
-
-        let old: IpcResponse =
-            serde_json::from_str(r#"{"ok":true,"error":null}"#).expect("old reply");
-        assert!(old.ok);
-        assert_eq!(old.protocol, None);
-    }
-
-    #[test]
-    fn request_lines_accept_max_plus_newline_and_reject_one_byte_more() {
-        let mut exact = Vec::new();
-        assert!(
-            !append_request_chunk(&mut exact, &vec![b'a'; MAX_PIPE_REQUEST_BYTES])
-                .expect("exactly at the cap is allowed")
-        );
-        assert!(append_request_chunk(&mut exact, b"\n").expect("newline completes it"));
-        assert_eq!(exact.len(), MAX_PIPE_REQUEST_BYTES);
-
-        let mut over = Vec::new();
-        let err = append_request_chunk(&mut over, &vec![b'a'; MAX_PIPE_REQUEST_BYTES + 1])
-            .expect_err("one byte over the cap");
-        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
-        assert!(over.is_empty(), "the oversized payload is not stored");
-
-        // The newline does not count against the payload cap.
-        let mut acc = vec![b'x'; MAX_PIPE_REQUEST_BYTES];
-        let err = append_request_chunk(&mut acc, b"y\n").expect_err("one payload byte over");
-        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
-        assert_eq!(
-            acc.len(),
-            MAX_PIPE_REQUEST_BYTES,
-            "the oversized byte is not stored"
-        );
-    }
-
-    #[test]
-    fn response_lines_accept_max_plus_newline_and_reject_one_byte_more() {
-        // Exactly at the payload cap plus the framing newline is a valid response.
-        let at_cap = format!("{}\n", "x".repeat(MAX_PIPE_REQUEST_BYTES));
-        assert_eq!(
-            validate_response_line(&at_cap)
-                .expect("exactly at the cap")
-                .len(),
-            MAX_PIPE_REQUEST_BYTES
-        );
-
-        // One payload byte over the cap is rejected, with or without the framing newline.
-        let over = format!("{}\n", "x".repeat(MAX_PIPE_REQUEST_BYTES + 1));
-        assert!(matches!(
-            validate_response_line(&over),
-            Err(IpcError::Io(err)) if err.kind() == std::io::ErrorKind::InvalidData
-        ));
-        assert!(matches!(
-            validate_response_line(&"x".repeat(MAX_PIPE_REQUEST_BYTES + 1)),
-            Err(IpcError::Io(err)) if err.kind() == std::io::ErrorKind::InvalidData
-        ));
-
-        // A payload at the cap without the framing newline is a truncated response.
-        assert!(matches!(
-            validate_response_line(&"x".repeat(MAX_PIPE_REQUEST_BYTES)),
-            Err(IpcError::Io(err)) if err.kind() == std::io::ErrorKind::InvalidData
-        ));
-        assert!(matches!(
-            validate_response_line("{\"ok\":true}"),
-            Err(IpcError::Io(err)) if err.kind() == std::io::ErrorKind::InvalidData
-        ));
-        assert!(matches!(
-            validate_response_line("\n"),
-            Err(IpcError::EmptyResponse)
-        ));
-        assert_eq!(
-            validate_response_line("{\"ok\":true}\n").expect("valid"),
-            "{\"ok\":true}"
-        );
-    }
-}
+mod tests;

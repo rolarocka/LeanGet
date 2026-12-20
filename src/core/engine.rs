@@ -139,6 +139,42 @@ pub(in crate::core) const HOST_BACKOFF_SECS: u64 = 120;
 pub(in crate::core) const MAX_POST_PROCESSING_RESUMES: u8 = 2;
 pub(in crate::core) const HOST_CAP_LIMIT: usize = 64;
 
+/// Records a temporary per-host segment cap after `429`/`503`. Expired entries
+/// are pruned first; when the table is still full for a new host, only the
+/// earliest-expiry entry is evicted so other throttled hosts keep their backoff.
+pub(in crate::core) fn record_host_cap(
+    host_caps: &Mutex<HashMap<String, (u8, Instant)>>,
+    url: &str,
+    cap_segments: u8,
+) {
+    let Ok(parsed) = Url::parse(url) else {
+        return;
+    };
+    let Some(host) = normalized_host(&parsed) else {
+        return;
+    };
+    if let Ok(mut caps) = host_caps.lock() {
+        let now = Instant::now();
+        caps.retain(|_, (_, exp)| *exp > now);
+        if caps.len() >= HOST_CAP_LIMIT
+            && !caps.contains_key(&host)
+            && let Some(earliest_key) = caps
+                .iter()
+                .min_by_key(|(_, (_, exp))| *exp)
+                .map(|(k, _)| k.clone())
+        {
+            caps.remove(&earliest_key);
+        }
+        caps.insert(
+            host,
+            (
+                cap_segments.clamp(1, 8),
+                now + Duration::from_secs(HOST_BACKOFF_SECS),
+            ),
+        );
+    }
+}
+
 pub(in crate::core) struct EngineState {
     /// Copy-on-write download rows, each row individually `Arc`-shared (LG-005).
     /// `Arc::make_mut` on the deque clones only the pointer spine when a published
@@ -770,26 +806,7 @@ impl DownloadEngine {
     }
 
     pub(in crate::core) fn record_host_throttle(&self, url: &str, cap_segments: u8) {
-        let Ok(parsed) = Url::parse(url) else {
-            return;
-        };
-        let Some(host) = normalized_host(&parsed) else {
-            return;
-        };
-        if let Ok(mut caps) = self.host_caps.lock() {
-            let now = Instant::now();
-            caps.retain(|_, (_, exp)| *exp > now);
-            if caps.len() >= HOST_CAP_LIMIT {
-                caps.clear();
-            }
-            caps.insert(
-                host,
-                (
-                    cap_segments.clamp(1, 8),
-                    now + Duration::from_secs(HOST_BACKOFF_SECS),
-                ),
-            );
-        }
+        record_host_cap(&self.host_caps, url, cap_segments);
     }
 
     pub fn subscribe(&self) -> watch::Receiver<EngineSnapshot> {

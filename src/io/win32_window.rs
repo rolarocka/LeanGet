@@ -36,9 +36,10 @@ use windows::Win32::UI::Shell::{
     TBPF_NOPROGRESS, TBPF_NORMAL, TBPF_PAUSED, TaskbarList,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    FLASHW_TRAY, FLASHWINFO, FlashWindowEx, GWL_EXSTYLE, GetCursorPos, GetWindowLongW,
-    GetWindowRect, HWND_TOPMOST, IsIconic, IsWindow, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SWP_NOZORDER, SetWindowLongW, SetWindowPos, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+    FLASHW_TRAY, FLASHWINFO, FlashWindowEx, GWL_EXSTYLE, GetClientRect, GetCursorPos,
+    GetWindowLongW, GetWindowRect, HWND_TOPMOST, IsIconic, IsWindow, SWP_FRAMECHANGED,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowLongW, SetWindowPos,
+    WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
 };
 
 use crate::config::MiniBackdrop;
@@ -288,7 +289,7 @@ pub fn configure_mini_window(hwnd_raw: isize) -> Result<(), Win32WindowError> {
 }
 
 /// Applies Windows 11 DWM backdrop material (`None`, `Acrylic`, `Mica`) on supported builds.
-pub fn apply_mini_backdrop(hwnd_raw: isize, backdrop: MiniBackdrop) {
+pub fn apply_window_backdrop(hwnd_raw: isize, backdrop: MiniBackdrop) {
     let Some(hwnd) = checked_hwnd(hwnd_raw) else {
         return;
     };
@@ -658,6 +659,42 @@ pub fn flash_taskbar_icon(hwnd_raw: isize) {
     }
 }
 
+/// Non-client (invisible DWM border + frame) size in physical pixels, computed from a
+/// `GetWindowRect` / `GetClientRect` pair measured at the same DPI.
+pub fn window_frame_inset(window_rect: PhysicalRect, client_rect: PhysicalRect) -> (i32, i32) {
+    (
+        (window_rect.width() - client_rect.width()).max(0),
+        (window_rect.height() - client_rect.height()).max(0),
+    )
+}
+
+/// Measures the physical non-client frame inset (`GetWindowRect` minus `GetClientRect`) for
+/// `hwnd_raw` so both rects share the window's current DPI instead of mixing scales.
+pub fn get_window_frame_inset(hwnd_raw: isize) -> Option<(i32, i32)> {
+    let hwnd = checked_hwnd(hwnd_raw)?;
+    let mut wr = RECT::default();
+    let mut cr = RECT::default();
+    // SAFETY: `hwnd` is validated above and `wr`/`cr` are valid stack `RECT` values.
+    let ok =
+        unsafe { GetWindowRect(hwnd, &mut wr).is_ok() && GetClientRect(hwnd, &mut cr).is_ok() };
+    ok.then(|| {
+        window_frame_inset(
+            PhysicalRect {
+                left: wr.left,
+                top: wr.top,
+                right: wr.right,
+                bottom: wr.bottom,
+            },
+            PhysicalRect {
+                left: cr.left,
+                top: cr.top,
+                right: cr.right,
+                bottom: cr.bottom,
+            },
+        )
+    })
+}
+
 pub fn get_window_rect(hwnd_raw: isize) -> Option<PhysicalRect> {
     let hwnd = checked_hwnd(hwnd_raw)?;
     let mut rect = RECT::default();
@@ -938,6 +975,31 @@ mod tests {
         assert!(!inhibitor.is_active());
         inhibitor.set_active(true);
         drop(inhibitor);
+    }
+
+    #[test]
+    fn window_frame_inset_subtracts_client_size_and_clamps_negative_deltas() {
+        let window_rect = PhysicalRect {
+            left: 100,
+            top: 200,
+            right: 416,
+            bottom: 300,
+        };
+        let client_rect = PhysicalRect {
+            left: 0,
+            top: 0,
+            right: 300,
+            bottom: 88,
+        };
+        assert_eq!(window_frame_inset(window_rect, client_rect), (16, 12));
+
+        let smaller_window = PhysicalRect {
+            left: 0,
+            top: 0,
+            right: 280,
+            bottom: 80,
+        };
+        assert_eq!(window_frame_inset(smaller_window, client_rect), (0, 0));
     }
 
     #[test]

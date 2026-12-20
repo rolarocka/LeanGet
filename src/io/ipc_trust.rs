@@ -206,9 +206,12 @@ fn sid_to_string(sid: PSID) -> Result<String, windows::core::Error> {
     unsafe {
         let mut sid_string = PWSTR::null();
         ConvertSidToStringSidW(sid, &mut sid_string)?;
-        let result = sid_string.to_string();
+        let result = match sid_string.to_string() {
+            Ok(text) => Ok(text),
+            Err(_) => Err(windows::core::Error::from_win32()),
+        };
         let _ = LocalFree(Some(HLOCAL(sid_string.0.cast())));
-        result.map_err(|_| windows::core::Error::from_win32())
+        result
     }
 }
 
@@ -350,15 +353,11 @@ pub fn owner_matches_current_token(
         .any(|sid| owner.eq_ignore_ascii_case(sid))
 }
 
-/// Reads a local IPC discovery file safely (LG-004): opens with
-/// `FILE_FLAG_OPEN_REPARSE_POINT`, refuses any reparse point (symlink/junction),
-/// verifies the open handle's owner SID against the current process token via
-/// `GetSecurityInfo` (no path TOCTOU), and enforces `cap` bytes before UTF-8 decode.
+/// Verifies an already-open discovery file handle (not a reparse point, owner SID matches
+/// the current process token) and reads at most `cap` bytes from it (LG-004).
 #[allow(dead_code)]
-pub fn read_discovery_file_safe(path: &Path, cap: usize) -> Option<String> {
-    use std::fs::OpenOptions;
+pub fn read_discovery_handle_safe(file: &mut std::fs::File, cap: usize) -> Option<String> {
     use std::io::Read as _;
-    use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::io::AsRawHandle;
 
     use windows::Win32::Foundation::ERROR_SUCCESS;
@@ -368,14 +367,8 @@ pub fn read_discovery_file_safe(path: &Path, cap: usize) -> Option<String> {
         BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
     };
 
-    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
 
-    let mut file = OpenOptions::new()
-        .read(true)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(path)
-        .ok()?;
     let handle = HANDLE(file.as_raw_handle());
 
     let mut info = BY_HANDLE_FILE_INFORMATION::default();
@@ -421,12 +414,30 @@ pub fn read_discovery_file_safe(path: &Path, cap: usize) -> Option<String> {
     }
 
     let mut buf = Vec::new();
-    (&mut file)
-        .take((cap as u64).saturating_add(1))
+    file.take((cap as u64).saturating_add(1))
         .read_to_end(&mut buf)
         .ok()?;
     if buf.len() > cap {
         return None;
     }
     String::from_utf8(buf).ok()
+}
+
+/// Reads a local IPC discovery file safely (LG-004): opens with
+/// `FILE_FLAG_OPEN_REPARSE_POINT`, refuses any reparse point (symlink/junction),
+/// verifies the open handle's owner SID against the current process token via
+/// `GetSecurityInfo` (no path TOCTOU), and enforces `cap` bytes before UTF-8 decode.
+#[allow(dead_code)]
+pub fn read_discovery_file_safe(path: &Path, cap: usize) -> Option<String> {
+    use std::fs::OpenOptions;
+    use std::os::windows::fs::OpenOptionsExt;
+
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .ok()?;
+    read_discovery_handle_safe(&mut file, cap)
 }

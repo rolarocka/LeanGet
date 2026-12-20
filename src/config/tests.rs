@@ -1,0 +1,1276 @@
+use super::*;
+use crate::core::model::DownloadId;
+
+#[test]
+fn config_round_trip_and_clamping() {
+    let dir = std::env::temp_dir().join(format!("leanget_cfg_test_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let path = dir.join("config.toml");
+
+    let cfg = Config {
+        download_dir: dir.clone(),
+        global_speed_limit_bps: 5_000_000,
+        max_concurrent_downloads: 99,
+        segments_per_download: 0,
+        theme: ThemeMode::OledDark,
+        close_behavior: CloseBehavior::Quit,
+        extension_id: "abcdefghijklmnop".to_string(),
+        mini_window_pos: Some(MiniWindowPos {
+            x: 100,
+            y: 200,
+            width: None,
+            height: None,
+        }),
+        last_visible_mode: LastVisibleMode::Mini,
+        ..Config::default()
+    };
+    cfg.save_to(&path).expect("save config");
+
+    let loaded = Config::load_from(&path);
+    assert_eq!(loaded.max_concurrent_downloads, 6);
+    assert_eq!(loaded.segments_per_download, 1);
+    assert_eq!(loaded.global_speed_limit_bps, 5_000_000);
+    assert_eq!(loaded.theme, ThemeMode::OledDark);
+    assert_eq!(
+        loaded.mini_window_pos,
+        Some(MiniWindowPos {
+            x: 100,
+            y: 200,
+            width: None,
+            height: None,
+        })
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn main_window_size_round_trips_and_is_clamped() {
+    let dir = std::env::temp_dir().join(format!("leanget_winsize_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let path = dir.join("config.toml");
+
+    let cfg = Config {
+        download_dir: dir.clone(),
+        main_window_size: Some(MainWindowSize {
+            width: 1100,
+            height: 700,
+        }),
+        ..Config::default()
+    };
+    cfg.save_to(&path).expect("save config");
+    let loaded = Config::load_from(&path);
+    assert_eq!(
+        loaded.main_window_size,
+        Some(MainWindowSize {
+            width: 1100,
+            height: 700
+        })
+    );
+
+    let absurd = Config {
+        download_dir: dir.clone(),
+        main_window_size: Some(MainWindowSize {
+            width: 10,
+            height: 99_999,
+        }),
+        ..Config::default()
+    };
+    absurd.save_to(&path).expect("save config");
+    let loaded = Config::load_from(&path);
+    assert_eq!(
+        loaded.main_window_size,
+        Some(MainWindowSize {
+            width: 640,
+            height: 4320
+        })
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+fn fresh_dir(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("leanget_{tag}_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("mkdir");
+    dir
+}
+
+fn count_backups(dir: &Path, prefix: &str) -> usize {
+    fs::read_dir(dir)
+        .expect("read_dir")
+        .filter_map(Result::ok)
+        .filter(|e| e.file_name().to_string_lossy().starts_with(prefix))
+        .count()
+}
+
+#[test]
+fn non_utf8_config_is_backed_up_not_silently_overwritten() {
+    let dir = fresh_dir("cfg_nonutf8");
+    let path = dir.join("config.toml");
+    let original: &[u8] = &[0xff, 0xfe, 0x00, 0x9f, b'x'];
+    fs::write(&path, original).expect("write non-utf8");
+
+    let loaded = Config::load_from(&path);
+    assert_eq!(loaded.max_concurrent_downloads, 3);
+    // The user's bytes must survive somewhere before any later save replaces config.toml.
+    loaded.save_to(&path).expect("save defaults");
+    let backup = dir.join("config.toml.corrupt");
+    assert_eq!(fs::read(&backup).expect("backup exists"), original);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn unreadable_config_that_is_not_missing_is_preserved() {
+    // A directory at the config path makes `read` fail with a non-NotFound error.
+    let dir = fresh_dir("cfg_unreadable");
+    let path = dir.join("config.toml");
+    fs::create_dir_all(&path).expect("dir as config");
+    fs::write(path.join("marker.txt"), b"keep me").expect("marker");
+
+    let loaded = Config::load_from(&path);
+    assert_eq!(loaded.max_concurrent_downloads, 3);
+    loaded.save_to(&path).expect("save defaults after recovery");
+    assert!(
+        dir.join("config.toml.corrupt").join("marker.txt").exists(),
+        "the unreadable original must be preserved, not overwritten"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn read_error_classification_retries_only_transient_errors() {
+    use std::io::{Error, ErrorKind};
+    assert!(is_retryable_read_error(&Error::from(
+        ErrorKind::PermissionDenied
+    )));
+    assert!(is_retryable_read_error(&Error::from_raw_os_error(32)));
+    assert!(is_retryable_read_error(&Error::from_raw_os_error(33)));
+    assert!(!is_retryable_read_error(&Error::from(ErrorKind::NotFound)));
+    assert!(!is_retryable_read_error(&Error::from(
+        ErrorKind::InvalidData
+    )));
+}
+
+// P3-9: a locked config must not stall startup for five seconds before the UI exists.
+#[test]
+fn startup_read_retry_budget_stays_under_one_second() {
+    assert_eq!(READ_ATTEMPTS, 2);
+    assert!(
+        READ_RETRY_DELAY * (READ_ATTEMPTS - 1) <= std::time::Duration::from_secs(1),
+        "the startup read retry must stay short"
+    );
+}
+
+#[test]
+fn missing_config_is_not_backed_up() {
+    let dir = fresh_dir("cfg_missing");
+    let path = dir.join("config.toml");
+    let loaded = Config::load_from(&path);
+    assert_eq!(loaded.max_concurrent_downloads, 3);
+    assert_eq!(count_backups(&dir, "config.toml"), 0);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn repeated_corruption_keeps_every_backup() {
+    let dir = fresh_dir("cfg_repeat");
+    let path = dir.join("config.toml");
+    fs::write(&path, "first = [bad").expect("write 1");
+    let _ = Config::load_from(&path);
+    fs::write(&path, "second = [bad").expect("write 2");
+    let _ = Config::load_from(&path);
+
+    assert_eq!(count_backups(&dir, "config.toml.corrupt"), 2);
+    let contents: Vec<String> = fs::read_dir(&dir)
+        .expect("read_dir")
+        .filter_map(Result::ok)
+        .map(|e| fs::read_to_string(e.path()).expect("read backup"))
+        .collect();
+    assert!(contents.iter().any(|c| c == "first = [bad"));
+    assert!(contents.iter().any(|c| c == "second = [bad"));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn corrupt_state_is_backed_up_too() {
+    let dir = fresh_dir("state_nonutf8");
+    let path = dir.join("state.toml");
+    fs::write(&path, [0xffu8, 0xfe, 0x00]).expect("write non-utf8");
+    let state = PersistedState::load_from(&path);
+    assert!(state.items.is_empty());
+    assert!(dir.join("state.toml.corrupt").exists());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn corrupt_config_recovers_with_backup() {
+    let dir = std::env::temp_dir().join(format!("leanget_corrupt_cfg_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("mkdir");
+    let path = dir.join("config.toml");
+    fs::write(&path, "not = [valid toml").expect("write corrupt");
+
+    let loaded = Config::load_from(&path);
+    assert_eq!(loaded.max_concurrent_downloads, 3);
+    assert!(dir.join("config.toml.corrupt").exists());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn credentialed_proxy_seal_failure_aborts_the_save() {
+    // AR-009: a seal failure must abort the save, never store plaintext.
+    let err = seal_proxy_for_save(
+        "http://user:secret@proxy.example:8080",
+        Path::new("config.toml"),
+        |_| Err("boom".to_string()),
+    )
+    .expect_err("seal failure must abort");
+    assert!(matches!(err, ConfigError::Fs(_)), "{err:?}");
+    let sealed = seal_proxy_for_save(
+        "http://user:secret@proxy.example:8080",
+        Path::new("config.toml"),
+        |plain| Ok(format!("sealed:{plain}")),
+    )
+    .expect("seal ok");
+    assert_eq!(sealed, "sealed:http://user:secret@proxy.example:8080");
+}
+
+#[test]
+fn referrer_seal_failure_drops_the_referrer() {
+    // AR-009: a seal failure drops the referrer for this save; the row and
+    // its other fields survive, and no plaintext token is persisted.
+    let mut items = vec![DownloadItem {
+        id: DownloadId(1),
+        url: "https://example.com/file.zip".into(),
+        filename: "file.zip".into(),
+        target_path: PathBuf::from("file.zip"),
+        part_path: PathBuf::from("file.zip.leanget.part"),
+        meta_path: PathBuf::from("file.zip.leanget.meta"),
+        status: DownloadStatus::Paused,
+        total_bytes: None,
+        downloaded_bytes: 0,
+        speed_bps: 0,
+        eta_secs: None,
+        supports_ranges: false,
+        etag: None,
+        last_modified: None,
+        referrer: Some("https://example.com/page?token=SECRET".into()),
+        user_agent: None,
+        cookies: None,
+        had_cookies: false,
+        url_auth_header: None,
+        had_url_auth: false,
+        post_phase: None,
+        post_started_unix: None,
+        created_at_unix: 1,
+        segment_progress: Vec::new(),
+        expected_sha256: None,
+        sha256_verified: None,
+        sha256_error: None,
+        extract_error: None,
+        post_extract_done: false,
+    }];
+    seal_referrers_with(&mut items, |_| Err("boom".to_string()));
+    assert_eq!(items[0].referrer, None);
+    assert_eq!(items[0].url, "https://example.com/file.zip");
+}
+
+#[test]
+fn state_load_normalizes_in_flight_to_paused() {
+    let dir = std::env::temp_dir().join(format!("leanget_state_test_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let path = dir.join("state.toml");
+
+    let state = PersistedState {
+        items: vec![DownloadItem {
+            id: DownloadId(1),
+            url: "https://example.com/file.zip".into(),
+            filename: "file.zip".into(),
+            target_path: dir.join("file.zip"),
+            part_path: dir.join("file.zip.leanget.part"),
+            meta_path: dir.join("file.zip.leanget.meta"),
+            status: DownloadStatus::Downloading,
+            total_bytes: Some(1000),
+            downloaded_bytes: 500,
+            speed_bps: 12345,
+            eta_secs: Some(10),
+            supports_ranges: true,
+            etag: None,
+            last_modified: None,
+            referrer: None,
+            user_agent: None,
+            cookies: None,
+            had_cookies: false,
+            url_auth_header: None,
+            had_url_auth: false,
+            post_phase: None,
+            post_started_unix: None,
+            created_at_unix: 1,
+            segment_progress: Vec::new(),
+            expected_sha256: None,
+            sha256_verified: None,
+            sha256_error: None,
+            extract_error: None,
+            post_extract_done: false,
+        }],
+        stats: PersistedStats::default(),
+        ..Default::default()
+    };
+    state.save_to(&path).expect("save state");
+
+    let loaded = PersistedState::load_from(&path);
+    assert_eq!(loaded.items.len(), 1);
+    assert_eq!(loaded.items[0].status, DownloadStatus::Paused);
+    assert_eq!(loaded.items[0].speed_bps, 0);
+    assert_eq!(loaded.items[0].eta_secs, None);
+
+    // A quit or crash during post-processing: the file is already in place, so the row must
+    // come back as finished instead of being downloaded again. On disk it reads as
+    // `Completed`, which older builds understand, plus the pending entry.
+    let mut finalizing = state.clone();
+    finalizing.items[0].status = DownloadStatus::Finalizing;
+    finalizing.post_processing = vec![PendingPostProcessing {
+        id: DownloadId(1),
+        resumes: 1,
+        target_path: finalizing.items[0].target_path.clone(),
+    }];
+    finalizing.save_to(&path).expect("save finalizing state");
+    let saved = fs::read_to_string(&path).expect("saved text");
+    assert!(!saved.contains("Finalizing"), "{saved}");
+    let loaded = PersistedState::load_from(&path);
+    assert_eq!(loaded.items.len(), 1);
+    assert_eq!(loaded.items[0].status, DownloadStatus::Completed);
+    assert_eq!(loaded.items[0].speed_bps, 0);
+    assert_eq!(loaded.post_processing, finalizing.post_processing);
+
+    // A file that carries the variant name itself is normalized the same way.
+    fs::write(&path, saved.replace("\"Completed\"", "\"Finalizing\"")).expect("rewrite");
+    let loaded = PersistedState::load_from(&path);
+    assert_eq!(loaded.items[0].status, DownloadStatus::Completed);
+    assert_eq!(loaded.items[0].speed_bps, 0);
+    assert_eq!(loaded.items[0].eta_secs, Some(0));
+    assert_eq!(loaded.post_processing.len(), 1);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn persisted_state_resanitizes_traversal_and_reserved_targets_on_load() {
+    // LG-010: stored filename/target are never trusted. Legitimate custom
+    // folders load unchanged; traversal, device-name and ADS leaves are
+    // rebuilt sanitized, and part/meta follow the sanitized target.
+    let dir = std::env::temp_dir().join(format!("leanget_state_sanitize_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("mkdir");
+    let path = dir.join("state.toml");
+    let row = |id: u64, filename: &str, target_path: PathBuf| DownloadItem {
+        id: DownloadId(id),
+        url: "https://example.com/file.zip".into(),
+        filename: filename.into(),
+        part_path: PathBuf::from("stored.part"),
+        meta_path: PathBuf::from("stored.meta"),
+        target_path,
+        status: DownloadStatus::Paused,
+        total_bytes: Some(1000),
+        downloaded_bytes: 0,
+        speed_bps: 0,
+        eta_secs: None,
+        supports_ranges: false,
+        etag: None,
+        last_modified: None,
+        referrer: None,
+        user_agent: None,
+        cookies: None,
+        had_cookies: false,
+        url_auth_header: None,
+        had_url_auth: false,
+        post_phase: None,
+        post_started_unix: None,
+        created_at_unix: 1,
+        segment_progress: Vec::new(),
+        expected_sha256: None,
+        sha256_verified: None,
+        sha256_error: None,
+        extract_error: None,
+        post_extract_done: false,
+    };
+    let state = PersistedState {
+        items: vec![
+            row(1, "file.zip", PathBuf::from(r"C:\Custom\Sub\file.zip")),
+            row(2, r"..\evil.exe", PathBuf::from(r"C:\Dl\..\evil.exe")),
+            row(3, "CON.txt", dir.join("CON.txt")),
+            // String-built, like a tampered state.toml row: `dir.join` would
+            // treat `a:` as a drive prefix and replace the whole path.
+            row(
+                4,
+                "a:stream.exe",
+                PathBuf::from(format!("{}\\a:stream.exe", dir.display())),
+            ),
+            row(5, "rel.zip", PathBuf::from(r"C:rel.zip")),
+        ],
+        post_processing: vec![
+            PendingPostProcessing {
+                id: DownloadId(2),
+                resumes: 0,
+                target_path: PathBuf::from(r"C:\Dl\..\evil.exe"),
+            },
+            PendingPostProcessing {
+                id: DownloadId(3),
+                resumes: 1,
+                target_path: PathBuf::from(r"C:\wrong\CON.txt"),
+            },
+        ],
+        ..Default::default()
+    };
+    state.save_to(&path).expect("save state");
+    let loaded = PersistedState::load_from(&path);
+    assert_eq!(loaded.items.len(), 5);
+
+    let legit = &loaded.items[0];
+    assert_eq!(legit.filename, "file.zip");
+    assert_eq!(legit.target_path, PathBuf::from(r"C:\Custom\Sub\file.zip"));
+    assert_eq!(
+        legit
+            .part_path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned()),
+        Some("file.zip.leanget.part".to_string())
+    );
+    assert_eq!(
+        legit
+            .meta_path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned()),
+        Some("file.zip.leanget.meta".to_string())
+    );
+
+    let traversal = &loaded.items[1];
+    assert_eq!(traversal.filename, "evil.exe");
+    assert_eq!(
+        traversal
+            .target_path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned()),
+        Some("evil.exe".to_string())
+    );
+    assert_eq!(
+        traversal.target_path.parent(),
+        Some(default_download_dir().as_path())
+    );
+    assert!(
+        !traversal
+            .target_path
+            .components()
+            .any(|c| matches!(c, Component::ParentDir)),
+        "no parent-dir component may survive load"
+    );
+    assert_eq!(
+        traversal
+            .part_path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned()),
+        Some("evil.exe.leanget.part".to_string())
+    );
+
+    let device = &loaded.items[2];
+    assert_eq!(device.filename, "_CON.txt");
+    assert_eq!(device.target_path, dir.join("_CON.txt"));
+    assert_eq!(
+        device
+            .part_path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned()),
+        Some("_CON.txt.leanget.part".to_string())
+    );
+
+    let ads = &loaded.items[3];
+    assert_eq!(ads.filename, "a_stream.exe");
+    assert_eq!(ads.target_path, dir.join("a_stream.exe"));
+    assert_eq!(
+        ads.meta_path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned()),
+        Some("a_stream.exe.leanget.meta".to_string())
+    );
+
+    // Drive-relative targets have no absolute parent and reset to the
+    // default download directory (review P3-2).
+    let drive_relative = &loaded.items[4];
+    assert_eq!(drive_relative.filename, "rel.zip");
+    assert_eq!(
+        drive_relative.target_path,
+        default_download_dir().join("rel.zip")
+    );
+
+    // Pending entries: traversal target dropped, surviving entry synced
+    // to its row's sanitized target.
+    assert_eq!(
+        loaded.post_processing.len(),
+        1,
+        "traversal pending entry must be dropped"
+    );
+    assert_eq!(loaded.post_processing[0].id, DownloadId(3));
+    assert_eq!(loaded.post_processing[0].target_path, dir.join("_CON.txt"));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn persisted_state_discards_unc_and_device_target_parents() {
+    let dir = std::env::temp_dir().join(format!("leanget_state_unc_parent_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("mkdir");
+    let path = dir.join("state.toml");
+    let row = |id: u64, filename: &str, target_path: PathBuf| DownloadItem {
+        id: DownloadId(id),
+        url: "https://example.com/file.zip".into(),
+        filename: filename.into(),
+        part_path: PathBuf::from("stored.part"),
+        meta_path: PathBuf::from("stored.meta"),
+        target_path,
+        status: DownloadStatus::Paused,
+        total_bytes: Some(1000),
+        downloaded_bytes: 0,
+        speed_bps: 0,
+        eta_secs: None,
+        supports_ranges: false,
+        etag: None,
+        last_modified: None,
+        referrer: None,
+        user_agent: None,
+        cookies: None,
+        had_cookies: false,
+        url_auth_header: None,
+        had_url_auth: false,
+        post_phase: None,
+        post_started_unix: None,
+        created_at_unix: 1,
+        segment_progress: Vec::new(),
+        expected_sha256: None,
+        sha256_verified: None,
+        sha256_error: None,
+        extract_error: None,
+        post_extract_done: false,
+    };
+    let state = PersistedState {
+        items: vec![
+            row(1, "unc.zip", PathBuf::from(r"\\server\share\unc.zip")),
+            row(2, "device.zip", PathBuf::from(r"\\?\C:\Windows\device.zip")),
+            row(3, "ok.zip", PathBuf::from(r"C:\Downloads\ok.zip")),
+        ],
+        ..Default::default()
+    };
+    state.save_to(&path).expect("save state");
+    let loaded = PersistedState::load_from(&path);
+    assert_eq!(loaded.items.len(), 3);
+    assert_eq!(
+        loaded.items[0].target_path,
+        default_download_dir().join("unc.zip")
+    );
+    assert_eq!(
+        loaded.items[1].target_path,
+        default_download_dir().join("device.zip")
+    );
+    assert_eq!(
+        loaded.items[2].target_path,
+        PathBuf::from(r"C:\Downloads\ok.zip")
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn persisted_state_preserves_valid_custom_target_paths() {
+    let dir = std::env::temp_dir().join(format!("leanget_state_preserve_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("mkdir");
+    let path = dir.join("state.toml");
+    let target = PathBuf::from(r"C:\Downloads\Sub\archive (1).zip");
+    let state = PersistedState {
+        items: vec![DownloadItem {
+            id: DownloadId(1),
+            url: "https://example.com/archive (1).zip".into(),
+            filename: "archive (1).zip".into(),
+            target_path: target.clone(),
+            part_path: PathBuf::from("stored.part"),
+            meta_path: PathBuf::from("stored.meta"),
+            status: DownloadStatus::Paused,
+            total_bytes: Some(1000),
+            downloaded_bytes: 0,
+            speed_bps: 0,
+            eta_secs: None,
+            supports_ranges: false,
+            etag: None,
+            last_modified: None,
+            referrer: None,
+            user_agent: None,
+            cookies: None,
+            had_url_auth: false,
+            had_cookies: false,
+            url_auth_header: None,
+            post_phase: None,
+            post_started_unix: None,
+            created_at_unix: 1,
+            segment_progress: Vec::new(),
+            expected_sha256: None,
+            sha256_verified: None,
+            sha256_error: None,
+            extract_error: None,
+            post_extract_done: false,
+        }],
+        ..Default::default()
+    };
+    state.save_to(&path).expect("save state");
+    let loaded = PersistedState::load_from(&path);
+    assert_eq!(loaded.items.len(), 1);
+    assert_eq!(loaded.items[0].filename, "archive (1).zip");
+    assert_eq!(
+        loaded.items[0].target_path, target,
+        "valid custom path must load unchanged"
+    );
+    assert_eq!(
+        loaded.items[0]
+            .part_path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned()),
+        Some("archive (1).zip.leanget.part".to_string())
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+fn state_with_referrer(dir: &Path, referrer: Option<&str>) -> PersistedState {
+    PersistedState {
+        items: vec![DownloadItem {
+            id: DownloadId(1),
+            url: "https://example.com/file.zip".into(),
+            filename: "file.zip".into(),
+            target_path: dir.join("file.zip"),
+            part_path: dir.join("file.zip.leanget.part"),
+            meta_path: dir.join("file.zip.leanget.meta"),
+            status: DownloadStatus::Paused,
+            total_bytes: Some(1000),
+            downloaded_bytes: 500,
+            speed_bps: 0,
+            eta_secs: None,
+            supports_ranges: true,
+            etag: None,
+            last_modified: None,
+            referrer: referrer.map(str::to_string),
+            user_agent: None,
+            cookies: None,
+            had_cookies: false,
+            url_auth_header: None,
+            had_url_auth: false,
+            post_phase: None,
+            post_started_unix: None,
+            created_at_unix: 1,
+            segment_progress: Vec::new(),
+            expected_sha256: None,
+            sha256_verified: None,
+            sha256_error: None,
+            extract_error: None,
+            post_extract_done: false,
+        }],
+        stats: PersistedStats::default(),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn referrer_is_dpapi_sealed_on_disk_and_roundtrips() {
+    let dir = std::env::temp_dir().join(format!("leanget_dpapi_test_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let path = dir.join("state.toml");
+    let referrer = "https://example.com/page?token=SECRET123";
+    let state = state_with_referrer(&dir, Some(referrer));
+
+    state.save_to(&path).expect("save state");
+    let saved = fs::read_to_string(&path).expect("saved text");
+    assert!(
+        saved.contains("dpapi1:"),
+        "referrer must be DPAPI-sealed: {saved}"
+    );
+    assert!(
+        !saved.contains("SECRET123"),
+        "plaintext token leaked to disk: {saved}"
+    );
+
+    let loaded = PersistedState::load_from(&path);
+    assert_eq!(loaded.items[0].referrer.as_deref(), Some(referrer));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn plaintext_referrer_from_old_state_loads_and_resaves_sealed() {
+    let dir = std::env::temp_dir().join(format!("leanget_dpapi_migrate_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("mkdir");
+    let path = dir.join("state.toml");
+    let referrer = "https://example.com/page?token=SECRET123";
+    // Pre-sealing format: write the TOML directly, bypassing save_to's sealing.
+    let legacy = toml::to_string_pretty(&state_with_referrer(&dir, Some(referrer)))
+        .expect("serialize legacy");
+    fs::write(&path, legacy).expect("write legacy");
+
+    let loaded = PersistedState::load_from(&path);
+    assert_eq!(loaded.items[0].referrer.as_deref(), Some(referrer));
+
+    loaded.save_to(&path).expect("save migrated");
+    let saved = fs::read_to_string(&path).expect("saved text");
+    assert!(
+        saved.contains("dpapi1:"),
+        "migrated state must be sealed: {saved}"
+    );
+    assert!(
+        !saved.contains("SECRET123"),
+        "plaintext token leaked after migration: {saved}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn load_unseals_identical_referrer_blobs_once() {
+    let dir = std::env::temp_dir().join(format!("leanget_dpapi_dedup_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("mkdir");
+    let path = dir.join("state.toml");
+    let base = state_with_referrer(&dir, Some("dpapi1:same-blob"));
+    let mut state = base.clone();
+    let mut row2 = state.items[0].clone();
+    row2.id = DownloadId(2);
+    row2.filename = "file2.zip".to_string();
+    row2.target_path = dir.join("file2.zip");
+    row2.part_path = dir.join("file2.zip.leanget.part");
+    row2.meta_path = dir.join("file2.zip.leanget.meta");
+    let mut row3 = row2.clone();
+    row3.id = DownloadId(3);
+    row3.filename = "file3.zip".to_string();
+    row3.target_path = dir.join("file3.zip");
+    row3.part_path = dir.join("file3.zip.leanget.part");
+    row3.meta_path = dir.join("file3.zip.leanget.meta");
+    row2.referrer = Some("dpapi1:same-blob".to_string());
+    row3.referrer = Some("dpapi1:other-blob".to_string());
+    state.items.push(row2);
+    state.items.push(row3);
+    fs::write(&path, toml::to_string_pretty(&state).expect("serialize")).expect("write");
+
+    let calls = std::cell::Cell::new(0usize);
+    let loaded = PersistedState::load_from_with_unsealer(&path, |blob| {
+        calls.set(calls.get() + 1);
+        Ok(Some(format!("plain:{blob}")))
+    });
+    assert_eq!(calls.get(), 2, "one unseal per distinct sealed blob");
+    assert_eq!(loaded.items.len(), 3);
+    assert!(loaded.items.iter().all(|item| {
+        item.referrer
+            .as_deref()
+            .is_some_and(|r| r.starts_with("plain:"))
+    }));
+    assert_eq!(
+        loaded.items[0].referrer.as_deref(),
+        Some("plain:dpapi1:same-blob")
+    );
+    assert_eq!(
+        loaded.items[1].referrer.as_deref(),
+        Some("plain:dpapi1:same-blob")
+    );
+    assert_eq!(
+        loaded.items[2].referrer.as_deref(),
+        Some("plain:dpapi1:other-blob")
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn seal_cache_reuses_ciphertext_and_refreshes_changed_referrers() {
+    let dir = std::env::temp_dir().join(format!("leanget_seal_cache_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let path = dir.join("state.toml");
+    let base = state_with_referrer(&dir, Some("https://example.com/page?token=A"));
+    let mut row2 = base.items[0].clone();
+    row2.id = DownloadId(2);
+    row2.filename = "file2.zip".to_string();
+    row2.target_path = dir.join("file2.zip");
+    row2.part_path = dir.join("file2.zip.leanget.part");
+    row2.meta_path = dir.join("file2.zip.leanget.meta");
+    row2.referrer = Some("https://example.com/page?token=B".to_string());
+    let state = PersistedState {
+        items: vec![base.items[0].clone(), row2],
+        stats: PersistedStats::default(),
+        ..Default::default()
+    };
+
+    let calls = std::cell::Cell::new(0usize);
+    let mut cache = HashMap::new();
+    let seal = |plain: &str| -> Result<String, String> {
+        calls.set(calls.get() + 1);
+        Ok(format!("dpapi1:sealed({plain})"))
+    };
+    state
+        .save_to_with_sealer(&path, &mut cache, seal)
+        .expect("save 1");
+    assert_eq!(
+        calls.get(),
+        2,
+        "first save seals each distinct referrer once"
+    );
+    assert_eq!(cache.len(), 2);
+    let first = fs::read_to_string(&path).expect("read 1");
+
+    state
+        .save_to_with_sealer(&path, &mut cache, seal)
+        .expect("save 2");
+    assert_eq!(calls.get(), 2, "second save reuses cached ciphertexts");
+    assert_eq!(fs::read_to_string(&path).expect("read 2"), first);
+
+    // A changed referrer is sealed once; entries for removed referrers are pruned.
+    let mut changed = state.clone();
+    changed.items[0].referrer = Some("https://example.com/page?token=C".to_string());
+    changed.items[1].referrer = None;
+    changed
+        .save_to_with_sealer(&path, &mut cache, seal)
+        .expect("save 3");
+    assert_eq!(calls.get(), 3, "only the newly added referrer is sealed");
+    assert_eq!(cache.len(), 1);
+    assert!(cache.contains_key("https://example.com/page?token=C"));
+    let saved = fs::read_to_string(&path).expect("read 3");
+    assert!(saved.contains("dpapi1:sealed(https://example.com/page?token=C)"));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn corrupt_sealed_referrer_loads_as_none_without_losing_the_row() {
+    let dir = std::env::temp_dir().join(format!("leanget_dpapi_corrupt_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("mkdir");
+    let path = dir.join("state.toml");
+    let corrupt = toml::to_string_pretty(&state_with_referrer(
+        &dir,
+        Some("dpapi1:!!!not-valid-base64!!!"),
+    ))
+    .expect("serialize corrupt");
+    fs::write(&path, corrupt).expect("write corrupt");
+
+    let loaded = PersistedState::load_from(&path);
+    assert_eq!(loaded.items.len(), 1);
+    assert_eq!(loaded.items[0].referrer, None);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn row_url_stays_plaintext_and_roundtrips_unchanged() {
+    // LG-SEC-01b decision (RUNBOOK section 69.0b): row URLs are NOT
+    // DPAPI-sealed - the documented portable data directory must travel
+    // across machines/users, which user/machine-bound seals would break
+    // (rows would be dropped at load elsewhere). Pin the current
+    // behavior so sealing the row URL later is a deliberate change:
+    // a legacy plaintext state loads, re-saves plaintext, and loads
+    // again with the identical URL (never a `dpapi1:` value).
+    let dir = std::env::temp_dir().join(format!("leanget_row_url_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("mkdir");
+    let path = dir.join("state.toml");
+    let legacy =
+        toml::to_string_pretty(&state_with_referrer(&dir, None)).expect("serialize legacy");
+    fs::write(&path, legacy).expect("write legacy");
+
+    let loaded = PersistedState::load_from(&path);
+    assert_eq!(loaded.items[0].url, "https://example.com/file.zip");
+
+    loaded.save_to(&path).expect("save state");
+    let saved = fs::read_to_string(&path).expect("saved text");
+    assert!(
+        saved.contains("https://example.com/file.zip"),
+        "row URL must stay plaintext (69.0b decision): {saved}"
+    );
+    assert!(
+        !saved.contains("dpapi1:"),
+        "row URL must not be sealed: {saved}"
+    );
+
+    let reloaded = PersistedState::load_from(&path);
+    assert_eq!(reloaded.items[0].url, "https://example.com/file.zip");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn window_style_fields_round_trip_and_default_when_missing() {
+    let dir = fresh_dir("cfg_window_style_rt");
+    let path = dir.join("config.toml");
+    let cfg = Config {
+        download_dir: dir.clone(),
+        theme: ThemeMode::Dark,
+        main_backdrop: MiniBackdrop::Mica,
+        use_windows_accent: true,
+        density: Density::Compact,
+        ..Config::default()
+    };
+    cfg.save_to(&path).expect("save config");
+    let text = fs::read_to_string(&path).expect("read config");
+    assert!(text.contains("theme = \"dark\""), "{text}");
+    assert!(text.contains("density = \"compact\""), "{text}");
+    let loaded = Config::load_from(&path);
+    assert_eq!(loaded.theme, ThemeMode::Dark);
+    assert_eq!(loaded.main_backdrop, MiniBackdrop::Mica);
+    assert!(loaded.use_windows_accent);
+    assert_eq!(loaded.density, Density::Compact);
+
+    // Configs written before these fields existed load with the defaults.
+    fs::write(&path, "theme = \"oled_dark\"\n").expect("write legacy config");
+    let legacy = Config::load_from(&path);
+    assert_eq!(legacy.theme, ThemeMode::OledDark);
+    assert_eq!(legacy.main_backdrop, MiniBackdrop::Mica);
+    assert!(!legacy.use_windows_accent);
+    assert_eq!(legacy.density, Density::Comfortable);
+}
+
+#[test]
+fn appearance_and_focus_fields_round_trip() {
+    let dir = fresh_dir("cfg_appearance_rt");
+    let path = dir.join("config.toml");
+
+    let cfg = Config {
+        download_dir: dir.clone(),
+        accent: AccentColor::Violet,
+        contrast: ContrastMode::Strong,
+        show_segment_progress: false,
+        pre_focus_limit_bps: Some(1_500_000),
+        ..Config::default()
+    };
+    cfg.save_to(&path).expect("save config");
+
+    let text = fs::read_to_string(&path).expect("read config");
+    assert!(
+        text.contains("accent = \"violet\""),
+        "snake_case accent: {text}"
+    );
+    assert!(
+        text.contains("contrast = \"strong\""),
+        "snake_case contrast: {text}"
+    );
+
+    let loaded = Config::load_from(&path);
+    assert_eq!(loaded.accent, AccentColor::Violet);
+    assert_eq!(loaded.contrast, ContrastMode::Strong);
+    assert!(!loaded.show_segment_progress);
+    assert_eq!(loaded.pre_focus_limit_bps, Some(1_500_000));
+
+    let none_cfg = Config {
+        download_dir: dir.clone(),
+        ..Config::default()
+    };
+    none_cfg.save_to(&path).expect("save config");
+    assert_eq!(Config::load_from(&path).pre_focus_limit_bps, None);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn old_config_without_new_fields_loads_defaults() {
+    let dir = fresh_dir("cfg_old_toml");
+    let path = dir.join("config.toml");
+    fs::write(
+        &path,
+        "global_speed_limit_bps = 2000000\ntheme = \"light\"\nsegments_per_download = 5\n",
+    )
+    .expect("write old config");
+
+    let loaded = Config::load_from(&path);
+    assert_eq!(loaded.global_speed_limit_bps, 2_000_000);
+    assert_eq!(loaded.theme, ThemeMode::Light);
+    assert_eq!(loaded.accent, AccentColor::Sky);
+    assert_eq!(loaded.contrast, ContrastMode::Default);
+    assert!(loaded.show_segment_progress);
+    assert_eq!(loaded.pre_focus_limit_bps, None);
+    assert!(loaded.write_zone_identifier);
+    assert_eq!(loaded.mini_backdrop, MiniBackdrop::Mica);
+    assert_eq!(count_backups(&dir, "config.toml.corrupt"), 0);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn factory_defaults_match_the_intended_first_run_setup() {
+    let d = Config::default();
+    assert_eq!(d.global_speed_limit_bps, 0, "unlimited speed by default");
+    assert_eq!(d.theme, ThemeMode::Dark, "Graphite is the first-run look");
+    assert_eq!(d.accent, AccentColor::Sky);
+    assert_eq!(d.contrast, ContrastMode::Default);
+    assert!(!d.use_windows_accent);
+    assert_eq!(d.main_backdrop, MiniBackdrop::Mica);
+    assert_eq!(d.density, Density::Comfortable);
+    assert_eq!(d.mini_backdrop, MiniBackdrop::Mica);
+    assert!(d.mini_auto_collapse);
+    assert_eq!(
+        d.close_behavior,
+        CloseBehavior::Quit,
+        "first close quits; tray residency is opt-in via Settings"
+    );
+    assert!(!d.start_with_windows);
+    assert!(!d.start_minimized_to_tray);
+    assert_eq!(d.custom_accent_hex, None);
+    assert_eq!(d.custom_bg_hex, None);
+}
+
+#[test]
+fn portable_mode_prefers_exe_data_directory() {
+    let exe_dir = fresh_dir("cfg_portable");
+    let appdata = exe_dir.join("appdata");
+    fs::create_dir_all(&appdata).expect("mkdir");
+
+    let standard = resolve_app_data_dir(Some(&exe_dir), Some(appdata.as_os_str()), None);
+    assert_eq!(standard, appdata.join("LeanGet"));
+
+    fs::write(exe_dir.join("portable.flag"), b"").expect("flag");
+    let portable = resolve_app_data_dir(Some(&exe_dir), Some(appdata.as_os_str()), None);
+    assert_eq!(portable, exe_dir.join("data"));
+
+    let _ = fs::remove_dir_all(&exe_dir);
+}
+
+#[test]
+fn schedule_and_site_rules_normalize_and_match_hours() {
+    let overnight = ScheduleConfig {
+        enabled: true,
+        start_hour: 23,
+        end_hour: 7,
+        queue_only_in_window: true,
+    };
+    assert!(overnight.is_active_at_hour(23));
+    assert!(overnight.is_active_at_hour(3));
+    assert!(!overnight.is_active_at_hour(7));
+    assert!(!overnight.is_active_at_hour(15));
+
+    let daytime = ScheduleConfig {
+        enabled: true,
+        start_hour: 9,
+        end_hour: 17,
+        queue_only_in_window: true,
+    };
+    assert!(daytime.is_active_at_hour(9));
+    assert!(daytime.is_active_at_hour(16));
+    assert!(!daytime.is_active_at_hour(17));
+    assert!(!daytime.is_active_at_hour(2));
+
+    let mut cfg = Config {
+        site_rules: vec![
+            SiteRule {
+                domain: "  www.GitHub.COM ".into(),
+                subfolder: Some(" Dev ".into()),
+                max_connections: Some(12),
+                show_mini: true,
+            },
+            SiteRule {
+                domain: "github.com".into(),
+                subfolder: Some("Dup".into()),
+                max_connections: Some(2),
+                show_mini: false,
+            },
+            SiteRule {
+                domain: "   ".into(),
+                subfolder: None,
+                max_connections: None,
+                show_mini: false,
+            },
+        ],
+        ..Config::default()
+    };
+    cfg.normalize();
+    assert_eq!(cfg.site_rules.len(), 1);
+    assert_eq!(cfg.site_rules[0].domain, "github.com");
+    assert_eq!(cfg.site_rules[0].subfolder.as_deref(), Some("Dev"));
+    assert_eq!(cfg.site_rules[0].max_connections, Some(8));
+}
+
+#[test]
+fn site_rule_domains_reject_scheme_port_path_and_empty_labels() {
+    assert_eq!(
+        normalize_site_domain("  www.Example.COM.  ").as_deref(),
+        Ok("example.com")
+    );
+    assert_eq!(
+        normalize_site_domain("  WWW.Example.COM.  ").as_deref(),
+        Ok("example.com")
+    );
+    assert_eq!(
+        normalize_site_domain("WWW.Sub.EXAMPLE.COM").as_deref(),
+        Ok("sub.example.com")
+    );
+    for raw in [
+        "https://example.com",
+        "example.com:8080",
+        "example.com/path",
+        ".example.com",
+        "example..com",
+        "example com",
+        "localhost",
+        "   ",
+    ] {
+        assert!(
+            normalize_site_domain(raw).is_err(),
+            "{raw} must be rejected"
+        );
+    }
+}
+
+#[test]
+fn proxy_url_is_normalized_on_load_and_invalid_values_are_kept() {
+    assert_eq!(
+        normalize_proxy_url(" 127.0.0.1:8080 ").expect("normalizable"),
+        Some("http://127.0.0.1:8080".to_string())
+    );
+    assert_eq!(
+        normalize_proxy_url("https://proxy.example:443").expect("scheme kept"),
+        Some("https://proxy.example:443".to_string())
+    );
+    assert_eq!(normalize_proxy_url("   ").expect("empty"), None);
+    assert!(normalize_proxy_url("http://").is_err());
+    assert!(normalize_proxy_url(":::").is_err());
+    // The reqwest build has no `socks` feature, so a SOCKS URL must be rejected instead of
+    // being accepted and then failing on every transfer.
+    assert!(normalize_proxy_url("socks5://127.0.0.1:1080").is_err());
+    assert!(normalize_proxy_url("socks5h://proxy.example:1080").is_err());
+
+    let mut cfg = Config {
+        proxy_url: Some(" 127.0.0.1:8080 ".to_string()),
+        ..Config::default()
+    };
+    cfg.normalize();
+    assert_eq!(cfg.proxy_url.as_deref(), Some("http://127.0.0.1:8080"));
+
+    // An invalid value is preserved verbatim so it stays visible and keeps blocking downloads.
+    let mut cfg = Config {
+        proxy_url: Some("http://".to_string()),
+        ..Config::default()
+    };
+    cfg.normalize();
+    assert_eq!(cfg.proxy_url.as_deref(), Some("http://"));
+}
+
+#[test]
+fn proxy_credentials_are_sealed_at_rest_and_restored_on_load() {
+    let dir = std::env::temp_dir().join(format!("leanget-proxy-seal-{}", std::process::id()));
+    fs::create_dir_all(&dir).expect("temp dir");
+    let path = dir.join("config.toml");
+
+    let cfg = Config {
+        proxy_url: Some("http://user:SECRET@127.0.0.1:8080".to_string()),
+        ..Config::default()
+    };
+    cfg.save_to(&path).expect("save config");
+    let stored = fs::read_to_string(&path).expect("stored config");
+    assert!(stored.contains("dpapi1:"), "{stored}");
+    assert!(
+        !stored.contains("SECRET"),
+        "proxy password must not be stored in plaintext"
+    );
+    assert_eq!(
+        Config::load_from(&path).proxy_url.as_deref(),
+        Some("http://user:SECRET@127.0.0.1:8080")
+    );
+
+    // A proxy without userinfo stays plaintext, so portable config copies keep working.
+    let plain = Config {
+        proxy_url: Some("http://127.0.0.1:8080".to_string()),
+        ..Config::default()
+    };
+    plain.save_to(&path).expect("save plain config");
+    let stored_plain = fs::read_to_string(&path).expect("stored plain config");
+    assert!(!stored_plain.contains("dpapi1:"), "{stored_plain}");
+    assert_eq!(
+        Config::load_from(&path).proxy_url.as_deref(),
+        Some("http://127.0.0.1:8080")
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn peek_extension_id_reads_only_that_field_and_never_writes() {
+    let dir = std::env::temp_dir().join(format!("leanget-peek-{}", std::process::id()));
+    fs::create_dir_all(&dir).expect("temp dir");
+    let path = dir.join("config.toml");
+
+    assert_eq!(peek_extension_id(&path), None, "missing file");
+
+    fs::write(
+        &path,
+        "theme = \"dark\"\nextension_id = \" abcdefghijklmnopabcdefghijklmnop \"\n",
+    )
+    .expect("write");
+    assert_eq!(
+        peek_extension_id(&path).as_deref(),
+        Some("abcdefghijklmnopabcdefghijklmnop")
+    );
+
+    fs::write(&path, "this is [not toml").expect("write corrupt");
+    assert_eq!(peek_extension_id(&path), None);
+    assert!(path.exists(), "a corrupt config must not be moved away");
+    assert!(!dir.join("config.toml.corrupt").exists());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn state_item_cap_truncation_keeps_newest_rows_and_caps_pending_entries() {
+    let row = |id: u64| DownloadItem {
+        id: DownloadId(id),
+        url: format!("https://example.com/file-{id}.zip"),
+        filename: format!("file-{id}.zip"),
+        target_path: PathBuf::from(format!("C:/Downloads/file-{id}.zip")),
+        part_path: PathBuf::from("stored.part"),
+        meta_path: PathBuf::from("stored.meta"),
+        status: DownloadStatus::Paused,
+        total_bytes: None,
+        downloaded_bytes: 0,
+        speed_bps: 0,
+        eta_secs: None,
+        supports_ranges: false,
+        etag: None,
+        last_modified: None,
+        referrer: None,
+        user_agent: None,
+        cookies: None,
+        had_cookies: false,
+        url_auth_header: None,
+        had_url_auth: false,
+        post_phase: None,
+        post_started_unix: None,
+        created_at_unix: 1,
+        segment_progress: Vec::new(),
+        expected_sha256: None,
+        sha256_verified: None,
+        sha256_error: None,
+        extract_error: None,
+        post_extract_done: false,
+    };
+    let mut state = PersistedState {
+        items: (1..=4).map(row).collect(),
+        post_processing: (1..=4)
+            .map(|id| PendingPostProcessing {
+                id: DownloadId(id),
+                resumes: 0,
+                target_path: PathBuf::from(format!("C:/Downloads/file-{id}.zip")),
+            })
+            .collect(),
+        ..Default::default()
+    };
+    let dropped = apply_state_item_cap(&mut state, 2);
+    assert_eq!(dropped, 2);
+    assert_eq!(
+        state.items.iter().map(|i| i.id.0).collect::<Vec<_>>(),
+        vec![1, 2],
+        "rows are newest-first, so the oldest tail is dropped"
+    );
+    assert_eq!(state.post_processing.len(), 2);
+    assert_eq!(state.post_processing[0].id, DownloadId(1));
+}

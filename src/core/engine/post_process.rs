@@ -166,12 +166,15 @@ impl DownloadEngine {
                     true
                 });
                 if guard.deferred_post_processing.len() != before {
-                    crate::io::diag::note(&format!(
-                        "post-processing kept for {} download(s) whose file is not available yet",
-                        kept.iter()
-                            .filter(|e| guard.items.iter().any(|i| i.id == e.id))
-                            .count()
-                    ));
+                    let kept_count = kept
+                        .iter()
+                        .filter(|e| guard.items.iter().any(|i| i.id == e.id))
+                        .count();
+                    if kept_count > 0 {
+                        crate::io::diag::note(&format!(
+                            "post-processing kept for {kept_count} download(s) whose file is not available yet"
+                        ));
+                    }
                 }
                 // RB-16: dropping the entry must not leave a `Completed` row looking as if the
                 // requested verification/extraction never existed. Record the abandoned steps
@@ -191,6 +194,7 @@ impl DownloadEngine {
                         );
                     }
                     if auto_extract_zip
+                        && !item.post_extract_done
                         && item.extract_error.is_none()
                         && crate::core::archive::is_supported_archive(&item.target_path)
                     {

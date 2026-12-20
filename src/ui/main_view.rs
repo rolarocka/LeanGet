@@ -16,7 +16,7 @@ use crate::core::model::{
     AddDownloadRequest, DownloadId, DownloadItem, DownloadStatus, EngineSnapshot,
 };
 use crate::io::win32_window::{
-    TaskbarProgress, TaskbarProgressState, apply_mini_backdrop, extend_frame_into_client_area,
+    TaskbarProgress, TaskbarProgressState, apply_window_backdrop, extend_frame_into_client_area,
     flash_taskbar_icon, is_window_minimized, set_immersive_dark_mode,
 };
 use crate::ui::settings_view::{SettingsBack, SettingsView};
@@ -988,11 +988,14 @@ impl MainView {
         if self.zip_preview.current().is_some() {
             self.close_zip_preview(cx);
         } else if let Some(menu) = self.context_menu.take() {
-            if let Some(handle) = self
-                .row_caches
-                .get(&menu.id)
-                .and_then(|cache| cache.toggle_handle.clone())
-            {
+            self.context_menu_was_open = false;
+            self.last_context_menu_id = None;
+            if let Some(handle) = self.row_caches.get(&menu.id).and_then(|cache| {
+                cache
+                    .open_handle
+                    .clone()
+                    .or_else(|| cache.toggle_handle.clone())
+            }) {
                 self.pending_focus_restore = Some(handle);
             }
         } else if self.show_speed_menu {
@@ -1092,6 +1095,9 @@ impl MainView {
             self.zip_preview
                 .open(url.clone(), display_name, headers.clone());
         self.context_menu = None;
+        self.context_menu_was_open = false;
+        self.last_context_menu_id = None;
+        self.pending_focus_restore = None;
         self.zip_return_focus = self.row_caches.get(&item.id).and_then(|cache| {
             cache
                 .open_handle
@@ -1395,11 +1401,13 @@ impl Render for MainView {
         if self.context_menu_was_open && self.context_menu.is_none() {
             self.context_menu_was_open = false;
             if self.pending_focus_restore.is_none()
-                && let Some(id) = self.last_context_menu_id
-                && let Some(handle) = self
-                    .row_caches
-                    .get(&id)
-                    .and_then(|cache| cache.toggle_handle.clone())
+                && let Some(id) = self.last_context_menu_id.take()
+                && let Some(handle) = self.row_caches.get(&id).and_then(|cache| {
+                    cache
+                        .open_handle
+                        .clone()
+                        .or_else(|| cache.toggle_handle.clone())
+                })
             {
                 self.pending_focus_restore = Some(handle);
             }
@@ -1430,7 +1438,7 @@ impl Render for MainView {
                 MiniBackdrop::Acrylic => Bg::Blurred,
             });
             extend_frame_into_client_area(hwnd, cfg.main_backdrop == MiniBackdrop::Mica);
-            apply_mini_backdrop(
+            apply_window_backdrop(
                 hwnd,
                 if cfg.main_backdrop == MiniBackdrop::Mica {
                     MiniBackdrop::Mica

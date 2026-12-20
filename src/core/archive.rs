@@ -48,6 +48,53 @@ pub(in crate::core) struct ExtractOutcome {
     pub(in crate::core) skipped_entries: usize,
 }
 
+/// Applies Mark-of-the-Web once, retrying once after 100 ms for transient
+/// AV/indexer locks. Executable extensions (checked against `ext_path`) fail
+/// closed; other files log via `diag` and succeed so non-NTFS targets keep
+/// working. Call only from a blocking thread.
+pub(in crate::core) fn apply_motw_with_retry<F>(
+    ext_path: &Path,
+    log_label: &str,
+    mut apply: F,
+) -> Result<(), String>
+where
+    F: FnMut() -> Result<(), String>,
+{
+    if apply().is_ok() {
+        return Ok(());
+    }
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    if let Err(err) = apply() {
+        if crate::io::atomic_fs::is_executable_extension(ext_path) {
+            return Err(format!("Mark-of-the-Web could not be applied: {err}"));
+        }
+        crate::io::diag::note(&format!(
+            "Mark-of-the-Web skipped for {log_label} after retry: {err}"
+        ));
+    }
+    Ok(())
+}
+
+/// Returns `true` when `path` is a symbolic link or (on Windows) any NTFS
+/// reparse point such as a directory junction.
+pub(in crate::core) fn is_reparse_or_symlink(path: &Path) -> bool {
+    let Ok(meta) = path.symlink_metadata() else {
+        return false;
+    };
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return true;
+        }
+    }
+    false
+}
+
 /// Creates `path` for an extracted entry and marks it before any byte is written, so a file
 /// left behind by a failed extraction is still marked. The file is created exclusively
 /// (`create_new`, LG-027): a pre-existing target — planted file or symlink — fails closed
@@ -68,27 +115,10 @@ fn create_extracted_file(path: &Path, zone: Option<&ZoneMark>) -> Result<File, S
                 err.to_string()
             }
         })?;
-    if let Some(zone) = zone
-        && let Err(_err) = zone.apply_to_file(&file, path)
-    {
-        // One retry: a transient AV/indexer lock on the fresh file is the
-        // usual cause. Executable-looking entries fail closed instead of
-        // landing unmarked; other files keep the logged best-effort path
-        // (non-NTFS targets can never carry the stream).
-        std::thread::sleep(std::time::Duration::from_millis(100));
-        if let Err(err) = zone.apply_to_file(&file, path) {
-            let executable = crate::io::atomic_fs::is_executable_extension(path);
-            if executable {
-                return Err(format!(
-                    "Mark-of-the-Web could not be applied to {}: {err}",
-                    path.display()
-                ));
-            }
-            crate::io::diag::note(&format!(
-                "Mark-of-the-Web skipped for extracted file {}: {err}",
-                path.display()
-            ));
-        }
+    if let Some(zone) = zone {
+        apply_motw_with_retry(path, &path.display().to_string(), || {
+            zone.apply_to_file(&file, path)
+        })?;
     }
     Ok(file)
 }
@@ -421,19 +451,15 @@ pub(in crate::core) fn extract_archive_with_limits(
 }
 
 /// Creates `path` (at-or-below the staging `root`) only if no existing
-/// component between them is a symbolic link: a junction swapped in during
-/// extraction must not redirect the writes that follow.
+/// component between them is a symbolic link or reparse point: a junction
+/// swapped in during extraction must not redirect the writes that follow.
 pub(crate) fn create_dir_all_checked(root: &Path, path: &Path) -> Result<(), String> {
     let mut current = path.to_path_buf();
     loop {
         if current == *root {
             break;
         }
-        if current
-            .symlink_metadata()
-            .map(|m| m.file_type().is_symlink())
-            .unwrap_or(false)
-        {
+        if is_reparse_or_symlink(&current) {
             return Err(
                 "extraction path contains a symbolic link; refusing to write through it"
                     .to_string(),
@@ -448,14 +474,12 @@ pub(crate) fn create_dir_all_checked(root: &Path, path: &Path) -> Result<(), Str
 }
 
 /// Removes the extraction staging directory without ever following a
-/// swapped-in junction: a link at the staging name is unlinked itself.
+/// swapped-in junction or symlink: a link at the staging name is unlinked itself.
 fn remove_staging_dir(staging: &Path) {
-    let is_link = staging
-        .symlink_metadata()
-        .map(|m| m.file_type().is_symlink())
-        .unwrap_or(false);
-    if is_link {
-        let _ = fs::remove_file(staging);
+    if is_reparse_or_symlink(staging) {
+        if fs::remove_dir(staging).is_err() {
+            let _ = fs::remove_file(staging);
+        }
     } else {
         let _ = fs::remove_dir_all(staging);
     }
@@ -652,11 +676,7 @@ fn extract_into(
 ) -> Result<usize, String> {
     // Re-checked at entry (the caller checked before creating it): if the
     // staging path was swapped for a junction since, refuse to write through it.
-    if dest_root
-        .symlink_metadata()
-        .map(|m| m.file_type().is_symlink())
-        .unwrap_or(false)
-    {
+    if is_reparse_or_symlink(dest_root) {
         return Err(
             "extraction staging path is a symbolic link; refusing to extract through it"
                 .to_string(),
@@ -1500,5 +1520,37 @@ mod tests {
             let _ = fs::remove_dir_all(&work);
         }
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn apply_motw_with_retry_retries_once_and_fails_closed_on_executables() {
+        let mut attempts = 0usize;
+        let res = apply_motw_with_retry(Path::new("notes.txt"), "notes.txt", || {
+            attempts += 1;
+            if attempts == 1 {
+                Err("transient lock".to_string())
+            } else {
+                Ok(())
+            }
+        });
+        assert_eq!(res, Ok(()));
+        assert_eq!(attempts, 2);
+
+        let mut exe_attempts = 0usize;
+        let err = apply_motw_with_retry(Path::new("setup.exe"), "setup.exe", || {
+            exe_attempts += 1;
+            Err("ads unsupported".to_string())
+        })
+        .expect_err("executable must fail closed when MOTW fails");
+        assert_eq!(exe_attempts, 2);
+        assert!(err.contains("Mark-of-the-Web"), "unexpected error: {err}");
+
+        let mut txt_attempts = 0usize;
+        let res = apply_motw_with_retry(Path::new("readme.txt"), "readme.txt", || {
+            txt_attempts += 1;
+            Err("ads unsupported".to_string())
+        });
+        assert_eq!(res, Ok(()));
+        assert_eq!(txt_attempts, 2);
     }
 }

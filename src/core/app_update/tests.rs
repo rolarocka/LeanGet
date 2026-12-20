@@ -1,0 +1,557 @@
+use super::*;
+
+fn asset(version: &str, file_name: &str) -> VelopackAsset {
+    VelopackAsset {
+        Version: version.to_string(),
+        FileName: file_name.to_string(),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn feed_stays_on_latest_but_asset_urls_are_version_specific() {
+    assert_eq!(
+        feed_url("win").expect("win channel"),
+        "https://github.com/rolarocka/LeanGet/releases/latest/download/releases.win.json"
+    );
+    assert_eq!(
+        asset_url(&asset("0.1.5", "LeanGet.App-0.1.5-full.nupkg")).expect("package"),
+        "https://github.com/rolarocka/LeanGet/releases/download/v0.1.5/LeanGet.App-0.1.5-full.nupkg"
+    );
+    // LG-007: an older delta lives in its own release, not under 'latest'.
+    assert_eq!(
+        asset_url(&asset("0.1.8", "LeanGet.App-0.1.8-delta.nupkg")).expect("delta"),
+        "https://github.com/rolarocka/LeanGet/releases/download/v0.1.8/LeanGet.App-0.1.8-delta.nupkg"
+    );
+    for bad in [
+        "",
+        "../x.nupkg",
+        "a/b.nupkg",
+        "https://evil.example/x",
+        ".hidden",
+        "a b",
+    ] {
+        assert!(
+            asset_url(&asset("0.1.8", bad)).is_err(),
+            "{bad:?} must be rejected as a file name"
+        );
+    }
+    for bad_version in [
+        "", "0.1", "v0.1.8", "0.1.8.1", "../0.1.8", "0.1.8/x", "0.1.8-", "0.1.8-..", "a.b.c",
+    ] {
+        assert!(
+            asset_url(&asset(bad_version, "LeanGet.App-0.1.8-delta.nupkg")).is_err(),
+            "{bad_version:?} must be rejected as a version"
+        );
+    }
+    assert!(valid_release_version("0.1.8-beta.1+build5"));
+    assert!(feed_url("win/../x").is_err());
+    assert!(feed_url("").is_err());
+}
+
+#[test]
+fn feed_signature_verification_accepts_only_valid_offline_signatures() {
+    // Fixed Ed25519 test vector over the empty message, generated independently
+    // with Node's crypto (not LeanGet's key and not this code path).
+    let public_key =
+        decode_hex_bytes("7416456745381f5d49f1329d4c9eee67d4fdb6528a720c3642d074bbe360708a")
+            .expect("vector public key");
+    let signature = decode_hex_bytes(
+        "ce44161f8129a40953a6624d335000f0ffbf73bc6aae33134dc5d5fe5b724477f4aa1935a512b6c80fa02db58f2198d48e0f332caf814dfc455b8a593461d809",
+    )
+    .expect("vector signature");
+    assert!(verify_signature_with_key(b"", &signature, &public_key));
+    assert!(!verify_signature_with_key(
+        b"tampered",
+        &signature,
+        &public_key
+    ));
+    let mut forged = signature.clone();
+    forged[0] ^= 1;
+    assert!(!verify_signature_with_key(b"", &forged, &public_key));
+    assert!(!verify_signature_with_key(
+        b"",
+        &signature[..63],
+        &public_key
+    ));
+}
+
+#[test]
+fn pinned_feed_key_rejects_unsigned_or_forged_feeds() {
+    // No valid signature for the pinned production key exists in a test: every
+    // presented value must fail closed, even with a matching package SHA-256.
+    assert!(verify_feed_signature(b"{\"Assets\":[]}", &[0u8; 64]).is_err());
+    assert!(verify_feed_signature(b"{}", &[]).is_err());
+    assert!(verify_feed_signature(b"{}", &[7u8; 63]).is_err());
+}
+
+#[test]
+fn hex_signature_decoding_is_strict() {
+    assert_eq!(
+        decode_hex_bytes("00ff10").expect("lowercase hex"),
+        vec![0, 255, 16]
+    );
+    assert_eq!(
+        decode_hex_bytes("  00FF10\n").expect("trimmed uppercase hex"),
+        vec![0, 255, 16]
+    );
+    assert!(decode_hex_bytes("abc").is_err(), "odd length");
+    assert!(decode_hex_bytes("zz").is_err(), "non-hex");
+}
+
+#[test]
+fn progress_is_clamped_to_whole_percent() {
+    assert_eq!(progress_percent(0, 100), 0);
+    assert_eq!(progress_percent(50, 200), 25);
+    assert_eq!(progress_percent(300, 200), 100);
+    assert_eq!(progress_percent(5, 0), 0);
+    assert_eq!(progress_percent(u64::MAX, u64::MAX), 100);
+}
+
+#[test]
+fn package_download_cap_rejects_oversized_streams() {
+    assert_eq!(MAX_PACKAGE_BYTES, 128 * 1024 * 1024);
+    assert!(!crate::core::update::body_over_cap(
+        MAX_PACKAGE_BYTES,
+        0,
+        MAX_PACKAGE_BYTES
+    ));
+    assert!(crate::core::update::body_over_cap(
+        MAX_PACKAGE_BYTES - 1,
+        2,
+        MAX_PACKAGE_BYTES
+    ));
+}
+
+#[test]
+fn package_hash_matching_is_case_insensitive_and_never_matches_empty() {
+    assert!(package_hash_matches("AB12", "ab12"));
+    assert!(package_hash_matches("ab12", "ab12"));
+    assert!(!package_hash_matches("", ""));
+    assert!(!package_hash_matches("   ", "   "));
+    assert!(!package_hash_matches("ab12", "ab13"));
+}
+
+#[test]
+fn apply_mode_matches_velopack_flag_order() {
+    // Velopack: wait_exit_then_apply_updates(package, silent, restart, args).
+    assert_eq!(ApplyMode::RestartNow.velopack_flags(), (false, true));
+    assert_eq!(ApplyMode::OnExit.velopack_flags(), (true, false));
+}
+
+#[test]
+fn http_errors_name_private_or_missing_release_assets() {
+    let missing = http_status_error("update feed", reqwest::StatusCode::NOT_FOUND).to_string();
+    assert!(missing.contains("404"), "{missing}");
+    assert!(missing.contains("must be public"), "{missing}");
+    let server = http_status_error(
+        "update download",
+        reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+    )
+    .to_string();
+    assert_eq!(
+        server,
+        "update download returned HTTP 500 Internal Server Error"
+    );
+}
+
+#[test]
+fn manager_classification_reports_a_broken_install() {
+    let portable = classify_manager(Err(velopack::Error::NotInstalled("not installed".into())));
+    assert!(matches!(portable, Ok(None)));
+    let broken = match classify_manager(Err(velopack::Error::Other("sq.version is corrupt".into())))
+    {
+        Err(err) => err,
+        Ok(_) => panic!("a broken install must surface"),
+    };
+    assert!(broken.contains("unreadable"), "{broken}");
+    assert!(broken.contains("sq.version is corrupt"), "{broken}");
+}
+
+#[test]
+fn feed_replay_below_the_highest_seen_version_is_refused() {
+    assert_eq!(parse_version_tuple("v0.1.8"), Some((0, 1, 8)));
+    assert_eq!(parse_version_tuple("1.2"), Some((1, 2, 0)));
+    assert_eq!(parse_version_tuple("junk"), None);
+    assert!(check_feed_monotonic(Some((0, 1, 7)), Some((0, 1, 8))).is_err());
+    assert!(check_feed_monotonic(Some((0, 1, 8)), Some((0, 1, 8))).is_ok());
+    assert!(check_feed_monotonic(Some((0, 2, 0)), Some((0, 1, 8))).is_ok());
+    assert!(check_feed_monotonic(Some((0, 1, 7)), None).is_ok());
+    assert!(check_feed_monotonic(None, Some((0, 1, 8))).is_ok());
+}
+
+#[test]
+fn development_builds_are_not_installed() {
+    // Test binaries never live in a Velopack install folder.
+    assert!(UpdateManager::new(NoneSource {}, None, None).is_err());
+}
+
+fn temp_dir(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("leanget_app_update_{tag}_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    dir
+}
+
+fn staged(version: &str, file_name: &str, sha256: &str, size: u64) -> StagedPackage {
+    StagedPackage {
+        version: version.to_string(),
+        file_name: file_name.to_string(),
+        sha256: sha256.to_string(),
+        size,
+    }
+}
+
+#[test]
+fn pending_asset_rebuilt_by_velopack_has_no_digest() {
+    // `local_path_to_asset` in velopack 1.2.161 always builds the pending asset this way.
+    let pending = asset("0.1.8", "LeanGet.App-0.1.8-full.nupkg");
+    assert_eq!(pending.SHA256, "");
+    assert_eq!(expected_staged_digest(&pending, None), None);
+}
+
+#[test]
+fn staged_digest_prefers_the_recorded_feed_digest() {
+    let pending = asset("0.1.8", "LeanGet.App-0.1.8-full.nupkg");
+    let record = staged("0.1.8", "LeanGet.App-0.1.8-full.nupkg", "AABB", 42);
+    assert_eq!(
+        expected_staged_digest(&pending, Some(&record)),
+        Some(record)
+    );
+}
+
+#[test]
+fn staged_digest_ignores_records_for_other_packages() {
+    let pending = asset("0.1.8", "LeanGet.App-0.1.8-full.nupkg");
+    let wrong_name = staged("0.1.8", "LeanGet.App-0.1.7-full.nupkg", "aabb", 42);
+    let wrong_version = staged("0.1.7", "LeanGet.App-0.1.8-full.nupkg", "aabb", 42);
+    assert_eq!(expected_staged_digest(&pending, Some(&wrong_name)), None);
+    assert_eq!(expected_staged_digest(&pending, Some(&wrong_version)), None);
+}
+
+#[test]
+fn staged_digest_never_trusts_the_pending_assets_own_digest() {
+    // The pending asset is rebuilt from the local package; its SHA256
+    // field is not signed-feed data and must not authorise an apply.
+    let mut pending = asset("0.1.8", "LeanGet.App-0.1.8-full.nupkg");
+    pending.SHA256 = "a".repeat(64);
+    pending.Size = 42;
+    assert_eq!(expected_staged_digest(&pending, None), None);
+}
+
+#[test]
+fn staged_package_record_round_trips_through_toml() {
+    let record = staged("0.1.8", "LeanGet.App-0.1.8-full.nupkg", "aabb", 42);
+    let text = toml::to_string(&record).expect("serialise");
+    assert_eq!(
+        toml::from_str::<StagedPackage>(&text).expect("parse"),
+        record
+    );
+}
+
+#[test]
+fn missing_package_is_reported_even_without_a_digest() {
+    let dir = temp_dir("missing");
+    let path = dir.join("missing.nupkg");
+    let err = verify_staged_package(&path, "missing.nupkg", None).expect_err("missing package");
+    assert!(err.contains("could not read"), "{err}");
+}
+
+#[test]
+fn package_without_a_recorded_digest_is_refused() {
+    let dir = temp_dir("no_digest");
+    let path = dir.join("pkg.nupkg");
+    std::fs::write(&path, b"package bytes").expect("write package");
+    let err = verify_staged_package(&path, "pkg.nupkg", None).expect_err("no record, no apply");
+    assert!(err.contains("refusing to apply unverified"), "{err}");
+}
+
+#[test]
+fn matching_package_matches_a_case_insensitive_feed_digest() {
+    let dir = temp_dir("match");
+    let path = dir.join("pkg.nupkg");
+    std::fs::write(&path, b"package bytes").expect("write package");
+    let digest = crate::core::hash::compute_sha256_hex(&path).expect("hash");
+    let size = std::fs::metadata(&path).expect("metadata").len();
+    let expected = staged("0.1.8", "pkg.nupkg", &digest.to_ascii_uppercase(), size);
+    assert!(verify_staged_package(&path, "pkg.nupkg", Some(&expected)).is_ok());
+}
+
+#[test]
+fn tampered_package_fails_its_integrity_check() {
+    let dir = temp_dir("tamper");
+    let path = dir.join("pkg.nupkg");
+    std::fs::write(&path, b"tampered bytes").expect("write package");
+    let size = std::fs::metadata(&path).expect("metadata").len();
+    let zero_digest = "0".repeat(64);
+    let expected = staged("0.1.8", "pkg.nupkg", &zero_digest, size);
+    let err = verify_staged_package(&path, "pkg.nupkg", Some(&expected)).expect_err("tampered");
+    assert!(err.contains("integrity check"), "{err}");
+}
+
+#[test]
+fn size_mismatch_is_rejected_even_when_the_digest_matches() {
+    let dir = temp_dir("size");
+    let path = dir.join("pkg.nupkg");
+    std::fs::write(&path, b"package bytes").expect("write package");
+    let digest = crate::core::hash::compute_sha256_hex(&path).expect("hash");
+    let size = std::fs::metadata(&path).expect("metadata").len();
+    let expected = staged("0.1.8", "pkg.nupkg", &digest, size + 1);
+    let err = verify_staged_package(&path, "pkg.nupkg", Some(&expected)).expect_err("size");
+    assert!(
+        err.contains("bytes, but the signed feed announced"),
+        "{err}"
+    );
+}
+
+/// AIO P3-10: the apply-path harness around the exact rule production
+/// uses. A pending asset rebuilt by Velopack carries an empty `SHA256`;
+/// with no LeanGet record the package is refused, never auto-applied.
+#[test]
+fn apply_path_refuses_a_digestless_pending_asset_without_a_record() {
+    let dir = temp_dir("harness_empty");
+    let path = dir.join("LeanGet.App-0.1.8-full.nupkg");
+    std::fs::write(&path, b"package bytes").expect("write package");
+    let pending = asset("0.1.8", "LeanGet.App-0.1.8-full.nupkg");
+
+    let err = verify_staged_package_with_record(&pending, &path, None)
+        .expect_err("a planted/legacy package must not be applied");
+    assert!(err.contains("refusing to apply unverified"), "{err}");
+}
+
+#[test]
+fn apply_path_reports_a_missing_package_even_for_a_digestless_asset() {
+    let dir = temp_dir("harness_missing");
+    let path = dir.join("missing.nupkg");
+    let pending = asset("0.1.8", "missing.nupkg");
+
+    let err = verify_staged_package_with_record(&pending, &path, None)
+        .expect_err("a missing package must not be applied");
+    assert!(err.contains("could not read"), "{err}");
+}
+
+#[test]
+fn apply_path_accepts_a_package_matching_the_recorded_feed_digest() {
+    let dir = temp_dir("harness_match");
+    let path = dir.join("pkg.nupkg");
+    std::fs::write(&path, b"package bytes").expect("write package");
+    let digest = crate::core::hash::compute_sha256_hex(&path).expect("hash");
+    let size = std::fs::metadata(&path).expect("metadata").len();
+    let pending = asset("0.1.8", "pkg.nupkg");
+    let record = staged("0.1.8", "pkg.nupkg", &digest.to_ascii_uppercase(), size);
+
+    assert_eq!(
+        verify_staged_package_with_record(&pending, &path, Some(&record)),
+        Ok(())
+    );
+}
+
+#[test]
+fn apply_path_rejects_a_package_that_no_longer_matches_the_recorded_digest() {
+    let dir = temp_dir("harness_swap");
+    let path = dir.join("pkg.nupkg");
+    std::fs::write(&path, b"package bytes").expect("write package");
+    let size = std::fs::metadata(&path).expect("metadata").len();
+    let pending = asset("0.1.8", "pkg.nupkg");
+    // The signed feed announced a different package than the one now on disk.
+    let record = staged("0.1.8", "pkg.nupkg", &"0".repeat(64), size);
+
+    let err = verify_staged_package_with_record(&pending, &path, Some(&record))
+        .expect_err("a swapped package must be refused");
+    assert!(err.contains("integrity check"), "{err}");
+}
+
+#[test]
+fn apply_path_refuses_a_record_for_another_version_or_an_empty_digest() {
+    let dir = temp_dir("harness_stale_record");
+    let path = dir.join("pkg.nupkg");
+    std::fs::write(&path, b"package bytes").expect("write package");
+    let size = std::fs::metadata(&path).expect("metadata").len();
+    let pending = asset("0.1.8", "pkg.nupkg");
+
+    // A stale record (another version) and an empty digest are both
+    // "no authenticated digest for this package": refuse the apply.
+    let stale = staged("0.1.7", "pkg.nupkg", &"0".repeat(64), size);
+    assert!(verify_staged_package_with_record(&pending, &path, Some(&stale)).is_err());
+    let empty = staged("0.1.8", "pkg.nupkg", "", size);
+    assert!(verify_staged_package_with_record(&pending, &path, Some(&empty)).is_err());
+}
+
+fn staged_update(
+    version: &str,
+    file_name: &str,
+    sha256: &str,
+    size: u64,
+    delta: bool,
+) -> PackageUpdate {
+    let target = VelopackAsset {
+        PackageId: "LeanGet.App".to_string(),
+        Version: version.to_string(),
+        Type: "Full".to_string(),
+        FileName: file_name.to_string(),
+        SHA256: sha256.to_string(),
+        Size: size,
+        ..Default::default()
+    };
+    if delta {
+        PackageUpdate {
+            TargetFullRelease: target,
+            BaseRelease: Some(VelopackAsset {
+                PackageId: "LeanGet.App".to_string(),
+                Version: "0.1.11".to_string(),
+                Type: "Full".to_string(),
+                FileName: "LeanGet.App-0.1.11-full.nupkg".to_string(),
+                ..Default::default()
+            }),
+            DeltasToTarget: vec![VelopackAsset {
+                PackageId: "LeanGet.App".to_string(),
+                Version: version.to_string(),
+                Type: "Delta".to_string(),
+                FileName: format!("LeanGet.App-{version}-delta.nupkg"),
+                ..Default::default()
+            }],
+            IsDowngrade: false,
+        }
+    } else {
+        PackageUpdate {
+            TargetFullRelease: target,
+            BaseRelease: None,
+            DeltasToTarget: Vec::new(),
+            IsDowngrade: false,
+        }
+    }
+}
+
+#[test]
+fn full_download_records_the_feed_digest_of_the_staged_bytes() {
+    let feed_sha = "A".repeat(64);
+    let update = staged_update(
+        "0.1.12",
+        "LeanGet.App-0.1.12-full.nupkg",
+        &feed_sha,
+        100,
+        false,
+    );
+    let record = staged_record_from_download(&update, &feed_sha.to_ascii_lowercase(), 100)
+        .expect("full download matches the feed");
+    assert_eq!(record.sha256, feed_sha.to_ascii_lowercase());
+    assert_eq!(record.size, 100);
+    assert_eq!(record.file_name, "LeanGet.App-0.1.12-full.nupkg");
+    assert_eq!(record.version, "0.1.12");
+}
+
+#[test]
+fn full_download_that_differs_from_the_feed_digest_is_refused() {
+    let update = staged_update(
+        "0.1.12",
+        "LeanGet.App-0.1.12-full.nupkg",
+        &"a".repeat(64),
+        100,
+        false,
+    );
+    let err = staged_record_from_download(&update, &"b".repeat(64), 100)
+        .expect_err("a full download must match the signed feed");
+    assert!(err.contains("refusing to stage"), "{err}");
+    let size_err = staged_record_from_download(&update, &"a".repeat(64), 101)
+        .expect_err("a full download's size must match the signed feed");
+    assert!(size_err.contains("refusing to stage"), "{size_err}");
+}
+
+#[test]
+fn delta_download_records_the_reconstructed_package_digest() {
+    // 0.1.12 observed: the delta-reconstructed full package is 8,257,957 B with SHA-256
+    // 6a4616f0..., while the feed's full asset is 8,056,778 B with SHA-256 6d1c5052....
+    let feed_sha = "6d1c5052".repeat(8);
+    let reconstructed_sha = "6a4616f0".repeat(8);
+    let update = staged_update(
+        "0.1.12",
+        "LeanGet.App-0.1.12-full.nupkg",
+        &feed_sha,
+        8_056_778,
+        true,
+    );
+    let record = staged_record_from_download(&update, &reconstructed_sha, 8_257_957)
+        .expect("a delta-reconstructed package is recorded by its measured bytes");
+    assert_eq!(record.sha256, reconstructed_sha);
+    assert_eq!(record.size, 8_257_957);
+    assert_eq!(record.file_name, "LeanGet.App-0.1.12-full.nupkg");
+    assert_eq!(record.version, "0.1.12");
+}
+
+#[test]
+fn delta_fallback_full_download_keeps_the_feed_digest() {
+    // Velopack falls back to downloading the full package when the delta fails; those
+    // bytes match the feed digest even though the update carries a delta list.
+    let feed_sha = "c".repeat(64);
+    let update = staged_update(
+        "0.1.12",
+        "LeanGet.App-0.1.12-full.nupkg",
+        &feed_sha,
+        100,
+        true,
+    );
+    let record = staged_record_from_download(&update, &feed_sha, 100)
+        .expect("fallback full download matches the feed");
+    assert_eq!(record.sha256, feed_sha);
+    assert_eq!(record.size, 100);
+}
+
+#[test]
+fn staged_record_requires_a_valid_feed_digest_and_measured_digest() {
+    let update = staged_update("0.1.12", "LeanGet.App-0.1.12-full.nupkg", "", 100, true);
+    let err = staged_record_from_download(&update, &"d".repeat(64), 100)
+        .expect_err("a feed without a digest must not stage");
+    assert!(err.contains("no valid SHA-256"), "{err}");
+
+    let valid = staged_update(
+        "0.1.12",
+        "LeanGet.App-0.1.12-full.nupkg",
+        &"e".repeat(64),
+        100,
+        true,
+    );
+    assert!(staged_record_from_download(&valid, "not-a-digest", 100).is_err());
+}
+
+#[test]
+fn pending_asset_requires_matching_non_empty_digest_record() {
+    let pending = asset("0.1.13", "LeanGet.App-0.1.13-full.nupkg");
+    let good = Ok(Some(staged(
+        "0.1.13",
+        "LeanGet.App-0.1.13-full.nupkg",
+        &"a".repeat(64),
+        100,
+    )));
+    assert!(pending_asset_matches_record(&pending, &good));
+    assert!(!pending_asset_matches_record(&pending, &Ok(None)));
+    assert!(!pending_asset_matches_record(
+        &pending,
+        &Err("corrupt".to_string())
+    ));
+    let wrong_version = Ok(Some(staged(
+        "0.1.12",
+        "LeanGet.App-0.1.13-full.nupkg",
+        &"a".repeat(64),
+        100,
+    )));
+    assert!(!pending_asset_matches_record(&pending, &wrong_version));
+    let empty_digest = Ok(Some(staged(
+        "0.1.13",
+        "LeanGet.App-0.1.13-full.nupkg",
+        "   ",
+        100,
+    )));
+    assert!(!pending_asset_matches_record(&pending, &empty_digest));
+}
+
+#[test]
+fn clear_restart_intent_resets_both_intent_and_running_flags() {
+    note_restart_intent();
+    assert!(restart_intent_pending());
+    assert!(RESTART_APPLY_RUNNING.load(Ordering::SeqCst));
+
+    clear_restart_intent();
+    assert!(!restart_intent_pending());
+    assert!(!RESTART_INTENT.load(Ordering::SeqCst));
+    assert!(!RESTART_APPLY_RUNNING.load(Ordering::SeqCst));
+}

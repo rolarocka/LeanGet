@@ -445,6 +445,11 @@ impl DownloadEngine {
                 guard.ids_revision = guard.ids_revision.wrapping_add(1);
                 Arc::make_mut(&mut guard.items).remove(pos)
             });
+            guard.priority_ids.retain(|&pid| pid != id);
+            guard
+                .deferred_post_processing
+                .retain(|entry| entry.id != id);
+            guard.post_resumes.remove(&id);
             (removed, was_active)
         } else {
             (None, false)
@@ -743,16 +748,22 @@ pub(super) fn site_rule_subfolder_path(sub: &str) -> Option<PathBuf> {
 
 pub(super) fn normalized_host(url: &Url) -> Option<String> {
     url.host_str()
-        .map(|h| h.trim().trim_start_matches("www.").to_ascii_lowercase())
+        .map(|h| {
+            h.trim()
+                .to_ascii_lowercase()
+                .trim_start_matches("www.")
+                .to_string()
+        })
         .filter(|h| !h.is_empty())
 }
 
 pub(super) fn matching_site_rule<'a>(rules: &'a [SiteRule], url: &Url) -> Option<&'a SiteRule> {
     let host = normalized_host(url)?;
     rules.iter().find(|r| {
-        let pat = r.domain.trim().trim_start_matches("www.");
+        let lower = r.domain.trim().to_ascii_lowercase();
+        let pat = lower.trim_start_matches("www.");
         !pat.is_empty()
-            && (host.eq_ignore_ascii_case(pat)
+            && (host == pat
                 || (host.len() > pat.len()
                     && host.ends_with(pat)
                     && host.as_bytes()[host.len() - pat.len() - 1] == b'.'))

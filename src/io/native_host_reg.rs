@@ -334,7 +334,7 @@ impl RegistrationBackend for WindowsBackend {
     }
 
     fn read_manifest(&self, path: &Path) -> Option<Vec<u8>> {
-        std::fs::read(path).ok()
+        atomic_fs::read_capped(path, 64 * 1024)
     }
 
     fn write_manifest(&self, path: &Path, bytes: &[u8]) -> Result<(), RegError> {
@@ -595,7 +595,7 @@ fn delete_hkcu_value(subkey: &str, value_name: &str) -> Result<(), RegError> {
     // SAFETY: Opens `HKCU\subkey` with write access if it exists.
     let open_status =
         unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, &wide_subkey, None, KEY_WRITE, &mut hkey) };
-    if open_status == ERROR_FILE_NOT_FOUND {
+    if open_status == ERROR_FILE_NOT_FOUND || open_status == ERROR_PATH_NOT_FOUND {
         return Ok(());
     }
     if open_status != ERROR_SUCCESS {
@@ -610,7 +610,10 @@ fn delete_hkcu_value(subkey: &str, value_name: &str) -> Result<(), RegError> {
         let _ = RegCloseKey(hkey);
     }
 
-    if del_status == ERROR_SUCCESS || del_status == ERROR_FILE_NOT_FOUND {
+    if del_status == ERROR_SUCCESS
+        || del_status == ERROR_FILE_NOT_FOUND
+        || del_status == ERROR_PATH_NOT_FOUND
+    {
         Ok(())
     } else {
         Err(RegError::Registry(del_status.0))
@@ -1108,6 +1111,33 @@ mod tests {
 
         assert!(manifest_targets_host(&manifest, verbatim_host));
         assert!(!manifest_targets_host(&manifest, stale_host));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn windows_backend_read_manifest_enforces_size_cap() {
+        let dir = std::env::temp_dir().join(format!(
+            "leanget_manifest_cap_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("leanget-host.json");
+        let backend = WindowsBackend;
+
+        std::fs::write(&path, b"{}").expect("write small");
+        assert_eq!(backend.read_manifest(&path).as_deref(), Some(&b"{}"[..]));
+
+        std::fs::write(&path, vec![b'x'; 64 * 1024 + 1]).expect("write oversized");
+        assert_eq!(
+            backend.read_manifest(&path),
+            None,
+            "oversized manifest must be refused"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

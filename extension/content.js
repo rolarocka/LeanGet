@@ -62,13 +62,25 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     seen.add(normalized);
 
     const lastSeg = parsed.pathname.split("/").filter(Boolean).pop() || "";
-    const extMatch = lastSeg.match(/\.([a-z0-9]{1,8})$/i);
+    const rawDownload = el.getAttribute ? el.getAttribute("download") || "" : "";
+    const downloadName = rawDownload
+      .split(/[/\\]/)
+      .pop()
+      .replace(/[\u0000-\u001f\u007f]/g, "")
+      .trim();
+    const effectiveName =
+      downloadName && downloadName !== "." && downloadName !== ".."
+        ? downloadName
+        : lastSeg;
+    const downloadExtMatch = downloadName.match(/\.([a-z0-9]{1,8})$/i);
+    const pathExtMatch = lastSeg.match(/\.([a-z0-9]{1,8})$/i);
+    const extMatch = downloadExtMatch || pathExtMatch;
     const ext = extMatch ? extMatch[1].toLowerCase() : "";
-    const label = (el.getAttribute("download") || el.textContent || lastSeg || parsed.hostname)
+    const label = (downloadName || el.textContent || lastSeg || parsed.hostname)
       .replace(/\s+/g, " ")
       .trim()
       .slice(0, 72);
-    const entry = { url: normalized, label, ext, name: lastSeg };
+    const entry = { url: normalized, label, ext, name: effectiveName };
     if (isDownloadLink(el, ext)) {
       priority.push(entry);
     } else {

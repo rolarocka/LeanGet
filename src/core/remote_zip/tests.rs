@@ -1,0 +1,827 @@
+use std::io::{Cursor, Write};
+
+use zip::ZipWriter;
+use zip::write::SimpleFileOptions;
+
+use super::*;
+
+fn build_sample_zip() -> Vec<u8> {
+    let mut buf = Cursor::new(Vec::new());
+    {
+        let mut writer = ZipWriter::new(&mut buf);
+        let stored =
+            SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+        let deflated =
+            SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+        writer.add_directory("docs/", stored).unwrap();
+        writer.start_file("docs/readme.txt", deflated).unwrap();
+        writer.write_all(b"Hello LeanGet Remote ZIP!").unwrap();
+        writer.start_file("bin/tool.bin", stored).unwrap();
+        writer.write_all(&vec![0xAB; 4096]).unwrap();
+        writer.finish().unwrap();
+    }
+    buf.into_inner()
+}
+
+fn sample_entries(archive: &[u8]) -> Vec<RemoteZipEntry> {
+    let total = archive.len() as u64;
+    let tail_start = total.saturating_sub(256);
+    let tail = &archive[tail_start as usize..];
+    let (cd_offset, cd_size) = parse_central_dir_bounds(tail, tail_start).unwrap();
+    let cd_end = (cd_offset + cd_size) as usize;
+    parse_entries_from_central_dir(&archive[cd_offset as usize..cd_end]).unwrap()
+}
+
+/// Serves the byte range that `fetch_entry_compressed` would request over HTTP.
+fn slice(archive: &[u8], start: u64, end_inclusive: u64) -> Vec<u8> {
+    archive[start as usize..=end_inclusive as usize].to_vec()
+}
+
+#[test]
+fn parses_entries_from_tail_and_central_dir_without_payload() {
+    let archive = build_sample_zip();
+    let entries = sample_entries(&archive);
+
+    assert_eq!(entries.len(), 3);
+    assert_eq!(entries[0].name, "docs/");
+    assert!(entries[0].is_dir);
+    assert_eq!(entries[1].name, "docs/readme.txt");
+    assert_eq!(entries[1].uncompressed_size, 25);
+    assert_eq!(entries[1].method, 8);
+    assert!(entries[1].local_header_offset < archive.len() as u64);
+    assert_eq!(entries[2].name, "bin/tool.bin");
+    assert_eq!(entries[2].uncompressed_size, 4096);
+    assert_eq!(entries[2].method, 0);
+    assert!(entries[2].is_selectable());
+}
+
+#[test]
+fn legacy_names_decode_as_cp437_and_utf8_flag_wins() {
+    // 0x84 is 'ä' in CP437; without the UTF-8 flag the name is legacy.
+    assert_eq!(decode_zip_name(b"M\x84dchen.txt", 0), "Mädchen.txt");
+    assert_eq!(
+        decode_zip_name("Mädchen.txt".as_bytes(), FLAG_UTF8_NAME),
+        "Mädchen.txt"
+    );
+    // Valid UTF-8 without the flag (writers that omit it) stays UTF-8.
+    assert_eq!(decode_zip_name("Mädchen.txt".as_bytes(), 0), "Mädchen.txt");
+    assert_eq!(decode_zip_name(b"plain.txt", 0), "plain.txt");
+}
+
+#[test]
+fn local_header_must_match_the_central_directory_entry() {
+    let archive = build_sample_zip();
+    let entries = sample_entries(&archive);
+    let entry = &entries[1];
+    let header = slice(
+        &archive,
+        entry.local_header_offset,
+        entry.local_header_offset + LOCAL_HEADER_LEN as u64 - 1,
+    );
+    let name_start = entry.local_header_offset + LOCAL_HEADER_LEN as u64;
+    let local_name = slice(
+        &archive,
+        name_start,
+        name_start + entry.name.len() as u64 - 1,
+    );
+    assert!(validate_local_header(entry, &header, &local_name).is_ok());
+
+    // Wrong name, wrong method and wrong flags are each refused.
+    assert!(validate_local_header(entry, &header, b"docs/other.txt").is_err());
+    let mut bad_method = header.clone();
+    bad_method[8] ^= 0xFF;
+    assert!(validate_local_header(entry, &bad_method, &local_name).is_err());
+    let mut bad_flags = header;
+    bad_flags[6] ^= 0x01;
+    assert!(validate_local_header(entry, &bad_flags, &local_name).is_err());
+}
+
+#[test]
+fn selective_range_extraction_round_trips_deflated_and_stored_entries() {
+    let archive = build_sample_zip();
+    let entries = sample_entries(&archive);
+
+    let decode = |entry: &RemoteZipEntry| {
+        let header = slice(
+            &archive,
+            entry.local_header_offset,
+            entry.local_header_offset + LOCAL_HEADER_LEN as u64 - 1,
+        );
+        let payload_offset = local_payload_offset(&header, &entry.name).unwrap();
+        let start = entry.local_header_offset + payload_offset;
+        let compressed = slice(
+            &archive,
+            start,
+            start + entry.compressed_size.saturating_sub(1),
+        );
+        decompress_entry(entry, &compressed).unwrap()
+    };
+
+    assert_eq!(decode(&entries[1]), b"Hello LeanGet Remote ZIP!");
+    assert_eq!(decode(&entries[2]), vec![0xABu8; 4096]);
+}
+
+#[test]
+fn rejects_encrypted_unsupported_and_oversized_entries() {
+    let mut entry = sample_entries(&build_sample_zip()).remove(2);
+    entry.flags |= FLAG_ENCRYPTED;
+    assert!(matches!(
+        decompress_entry(&entry, &[]),
+        Err(RemoteZipError::EncryptedEntry(_))
+    ));
+    assert!(!entry.is_selectable());
+
+    entry.flags = 0;
+    entry.method = 12;
+    assert!(matches!(
+        decompress_entry(&entry, &[]),
+        Err(RemoteZipError::UnsupportedCompression(12))
+    ));
+    assert!(!entry.is_selectable());
+
+    entry.method = METHOD_STORED;
+    entry.uncompressed_size = MAX_SELECTIVE_ENTRY_BYTES + 1;
+    assert!(!entry.is_selectable());
+    assert!(matches!(
+        decompress_entry(&entry, &[]),
+        Err(RemoteZipError::EntryTooLarge(_, _))
+    ));
+}
+
+#[test]
+fn size_mismatch_and_bad_local_header_are_rejected() {
+    let entries = sample_entries(&build_sample_zip());
+    let stored = &entries[2];
+
+    let mut lying = stored.clone();
+    lying.uncompressed_size = 1;
+    assert!(matches!(
+        decompress_entry(&lying, &vec![0u8; stored.compressed_size as usize]),
+        Err(RemoteZipError::EntrySizeMismatch(_, _, _))
+    ));
+
+    assert!(matches!(
+        local_payload_offset(b"not a local header", "x"),
+        Err(RemoteZipError::MalformedLocalHeader(_))
+    ));
+}
+
+#[test]
+fn a_flipped_byte_fails_the_crc_check_for_stored_and_deflated_entries() {
+    let stored = sample_entries(&build_sample_zip()).remove(2);
+    let mut payload = vec![0xABu8; 4096];
+    assert_eq!(decompress_entry(&stored, &payload).unwrap(), payload);
+    payload[100] ^= 0x01;
+    assert!(matches!(
+        decompress_entry(&stored, &payload),
+        Err(RemoteZipError::CrcMismatch { .. })
+    ));
+
+    // Level 0 emits a literal deflate block, so a flipped payload byte still inflates.
+    let plain = b"literal deflate block payload";
+    let mut encoder = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::none());
+    encoder.write_all(plain).unwrap();
+    let mut compressed = encoder.finish().unwrap();
+    let mut crc = flate2::Crc::new();
+    crc.update(plain);
+    let deflated = RemoteZipEntry {
+        method: METHOD_DEFLATE,
+        compressed_size: compressed.len() as u64,
+        uncompressed_size: plain.len() as u64,
+        crc32: crc.sum(),
+        ..stored
+    };
+    assert_eq!(decompress_entry(&deflated, &compressed).unwrap(), plain);
+    let at = compressed
+        .windows(7)
+        .position(|window| window == b"literal")
+        .expect("literal bytes");
+    compressed[at] ^= 0x01;
+    assert!(matches!(
+        decompress_entry(&deflated, &compressed),
+        Err(RemoteZipError::CrcMismatch { .. })
+    ));
+}
+
+#[test]
+fn eocd_with_signature_inside_comment_is_found_at_exact_end() {
+    let mut tail = vec![0u8; 22];
+    tail[0..4].copy_from_slice(b"PK\x05\x06");
+    tail[12..16].copy_from_slice(&5u32.to_le_bytes());
+    tail[16..20].copy_from_slice(&3u32.to_le_bytes());
+    let comment = b"note PK\x05\x06 inside comment";
+    tail[20..22].copy_from_slice(&(comment.len() as u16).to_le_bytes());
+    tail.extend_from_slice(comment);
+    assert_eq!(parse_central_dir_bounds(&tail, 0).unwrap(), (3, 5));
+}
+
+#[test]
+fn content_range_bounds_accept_case_insensitive_unit_and_star_total() {
+    assert_eq!(
+        parse_content_range_bounds("Bytes 10-19/*"),
+        Some((10, 19, None))
+    );
+    assert_eq!(
+        parse_content_range_bounds("bytes 10-19/100"),
+        Some((10, 19, Some(100)))
+    );
+    assert_eq!(parse_content_range_bounds("bytes 10-9/100"), None);
+    assert_eq!(parse_content_range_bounds("items 10-19/100"), None);
+}
+
+#[test]
+fn rejects_missing_eocd() {
+    let err = parse_central_dir_bounds(b"not a zip file", 0).unwrap_err();
+    assert!(matches!(err, RemoteZipError::EocdNotFound));
+}
+
+#[test]
+fn zip64_sentinel_without_in_window_zip64_eocd_is_malformed() {
+    // Minimal 22-byte EOCD with a `u32::MAX` central-directory offset and no ZIP64 locator.
+    let mut eocd = vec![0u8; 22];
+    eocd[0..4].copy_from_slice(b"PK\x05\x06");
+    eocd[12..16].copy_from_slice(&1u32.to_le_bytes());
+    eocd[16..20].copy_from_slice(&u32::MAX.to_le_bytes());
+
+    assert!(matches!(
+        parse_central_dir_bounds(&eocd, 0).unwrap_err(),
+        RemoteZipError::MalformedCentralDirectory
+    ));
+}
+
+#[test]
+fn truncated_and_malformed_zip_metadata_is_rejected_without_panicking() {
+    // Signature present, but fewer than the 22 fixed EOCD bytes follow it.
+    let mut short_eocd = b"PK\x05\x06".to_vec();
+    short_eocd.extend_from_slice(&[0u8; 10]);
+    assert!(matches!(
+        parse_central_dir_bounds(&short_eocd, 0).unwrap_err(),
+        RemoteZipError::EocdNotFound
+    ));
+
+    // Central-directory signature with a truncated fixed header.
+    let mut short_cd = CD_HEADER_SIG.to_vec();
+    short_cd.extend_from_slice(&[0u8; 10]);
+    assert!(matches!(
+        parse_entries_from_central_dir(&short_cd).unwrap_err(),
+        RemoteZipError::MalformedCentralDirectory
+    ));
+
+    // A declared name length that runs past the central-directory buffer.
+    let mut overlong_name = vec![0u8; CD_FIXED_LEN];
+    overlong_name[0..4].copy_from_slice(CD_HEADER_SIG);
+    overlong_name[28..30].copy_from_slice(&10u16.to_le_bytes());
+    overlong_name.extend_from_slice(b"ab");
+    assert!(matches!(
+        parse_entries_from_central_dir(&overlong_name).unwrap_err(),
+        RemoteZipError::MalformedCentralDirectory
+    ));
+
+    // ZIP64 sentinel sizes with a too-short ZIP64 extra field.
+    let mut short_zip64 = vec![0u8; CD_FIXED_LEN];
+    short_zip64[0..4].copy_from_slice(CD_HEADER_SIG);
+    short_zip64[20..24].copy_from_slice(&1u32.to_le_bytes());
+    short_zip64[24..28].copy_from_slice(&u32::MAX.to_le_bytes());
+    short_zip64[30..32].copy_from_slice(&8u16.to_le_bytes());
+    short_zip64[42..46].copy_from_slice(&1u32.to_le_bytes());
+    short_zip64.extend_from_slice(&[0x01, 0x00, 0x04, 0x00, 0, 0, 0, 0]);
+    assert!(matches!(
+        parse_entries_from_central_dir(&short_zip64).unwrap_err(),
+        RemoteZipError::MalformedCentralDirectory
+    ));
+
+    // A ZIP64 sentinel without any ZIP64 extra field is malformed, not a literal 4 GiB.
+    let mut missing_zip64 = vec![0u8; CD_FIXED_LEN];
+    missing_zip64[0..4].copy_from_slice(CD_HEADER_SIG);
+    missing_zip64[24..28].copy_from_slice(&u32::MAX.to_le_bytes());
+    missing_zip64[30..32].copy_from_slice(&0u16.to_le_bytes());
+    assert!(matches!(
+        parse_entries_from_central_dir(&missing_zip64).unwrap_err(),
+        RemoteZipError::MalformedCentralDirectory
+    ));
+}
+
+#[test]
+fn total_extraction_budget_is_enforced_across_selected_entries() {
+    let mut first = sample_entries(&build_sample_zip()).remove(2);
+    first.uncompressed_size = 100;
+    let mut second = first.clone();
+    second.uncompressed_size = 100;
+
+    assert!(matches!(
+        check_extraction_budget(&[first.clone(), second.clone()], 150).unwrap_err(),
+        RemoteZipError::ExtractionBudgetExceeded(150)
+    ));
+    assert!(check_extraction_budget(&[first, second], 200).is_ok());
+}
+
+#[test]
+fn central_directory_entry_cap_is_enforced() {
+    let archive = build_sample_zip();
+    let total = archive.len() as u64;
+    let tail_start = total.saturating_sub(256);
+    let (cd_offset, cd_size) =
+        parse_central_dir_bounds(&archive[tail_start as usize..], tail_start).unwrap();
+    let cd = &archive[cd_offset as usize..(cd_offset + cd_size) as usize];
+
+    assert_eq!(
+        parse_entries_from_central_dir_with_limit(cd, 2)
+            .unwrap_err()
+            .to_string(),
+        "ZIP central directory has too many entries (limit 2)"
+    );
+    assert_eq!(
+        parse_entries_from_central_dir_with_limit(cd, 3)
+            .unwrap()
+            .len(),
+        3
+    );
+}
+
+#[test]
+fn content_range_must_match_the_requested_slice() {
+    assert!(validate_content_range("bytes 10-19/100", 10, 19).is_ok());
+    assert!(matches!(
+        validate_content_range("bytes 0-19/100", 10, 19),
+        Err(RemoteZipError::ContentRangeMismatch { .. })
+    ));
+    assert!(matches!(
+        validate_content_range("bytes 10-18/100", 10, 19),
+        Err(RemoteZipError::ContentRangeMismatch { .. })
+    ));
+    assert!(matches!(
+        validate_content_range("nonsense", 10, 19),
+        Err(RemoteZipError::InvalidContentRange)
+    ));
+}
+
+#[tokio::test]
+async fn cancellation_wins_over_a_pending_request() {
+    let (cancel_tx, cancel) = watch::channel(());
+    cancel_tx.send_replace(());
+    let err = with_cancel(
+        &cancel,
+        std::future::pending::<Result<(), RemoteZipError>>(),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, RemoteZipError::Cancelled));
+}
+
+#[tokio::test]
+async fn stalled_header_wait_is_bounded() {
+    use tokio::io::AsyncReadExt;
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut request = [0u8; 1024];
+        let _ = stream.read(&mut request).await;
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    });
+
+    let (_cancel_tx, cancel) = watch::channel(());
+    let err = send_range_request(
+        &Client::new(),
+        &format!("http://{addr}/stall.zip"),
+        &HeaderMap::new(),
+        "bytes=0-9".to_string(),
+        None,
+        Duration::from_millis(200),
+        &cancel,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(
+        err,
+        RemoteZipError::Timeout("HTTP response headers")
+    ));
+    server.abort();
+}
+
+#[tokio::test]
+async fn stalled_body_read_is_bounded() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut request = [0u8; 1024];
+        let _ = stream.read(&mut request).await;
+        let _ = stream
+            .write_all(
+                b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-9/10\r\nContent-Length: 10\r\nConnection: close\r\n\r\nabc",
+            )
+            .await;
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    });
+
+    let client = Client::new();
+    let url = format!("http://{addr}/stall.zip");
+    let (_cancel_tx, cancel) = watch::channel(());
+    let response = send_range_request(
+        &client,
+        &url,
+        &HeaderMap::new(),
+        "bytes=0-9".to_string(),
+        None,
+        Duration::from_millis(500),
+        &cancel,
+    )
+    .await
+    .expect("headers arrive");
+    let err = read_response_body(response, 10, Duration::from_millis(200), &cancel)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, RemoteZipError::Timeout("HTTP response body")));
+    server.abort();
+}
+
+#[tokio::test]
+async fn slow_but_progressing_body_survives_past_the_total_budget() {
+    // LG-003: the body timeout is an idle timeout per chunk, not a total budget. Ten
+    // one-byte chunks arrive every 60 ms (600 ms total) against a 200 ms budget; only
+    // per-chunk resets let this healthy-but-slow body through.
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut request = [0u8; 1024];
+        let _ = stream.read(&mut request).await;
+        let _ = stream
+            .write_all(
+                b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-9/10\r\nContent-Length: 10\r\nConnection: close\r\n\r\n0",
+            )
+            .await;
+        for byte in b"123456789" {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            if stream.write_all(&[*byte]).await.is_err() {
+                break;
+            }
+            let _ = stream.flush().await;
+        }
+    });
+
+    let client = Client::new();
+    let url = format!("http://{addr}/drip.zip");
+    let (_cancel_tx, cancel) = watch::channel(());
+    let response = send_range_request(
+        &client,
+        &url,
+        &HeaderMap::new(),
+        "bytes=0-9".to_string(),
+        None,
+        Duration::from_secs(2),
+        &cancel,
+    )
+    .await
+    .expect("headers arrive");
+    let body = read_response_body(response, 10, Duration::from_millis(200), &cancel)
+        .await
+        .expect("progressing body must not hit a total timeout");
+    assert_eq!(body, b"0123456789");
+    server.abort();
+}
+
+/// Spawns a one-shot server that answers the first request with `response_bytes` and then
+/// holds the connection open, returning its `127.0.0.1` address.
+async fn spawn_one_shot_server(
+    response_bytes: Vec<u8>,
+) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut request = [0u8; 1024];
+        let _ = stream.read(&mut request).await;
+        let _ = stream.write_all(&response_bytes).await;
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    });
+    (addr, handle)
+}
+
+#[tokio::test]
+async fn content_length_over_expected_is_rejected_before_buffering_the_body() {
+    // 32 MiB payload advertised with a 100-byte Content-Range span. The early Content-Length
+    // check must reject it without reading (and buffering) the whole body.
+    let mut response = format!(
+        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-99/1000000\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        32 * 1024 * 1024
+    )
+    .into_bytes();
+    response.extend(std::iter::repeat_n(0u8, 32 * 1024 * 1024));
+    let (addr, server) = spawn_one_shot_server(response).await;
+
+    let client = Client::new();
+    let (_cancel_tx, cancel) = watch::channel(());
+    let resp = send_range_request(
+        &client,
+        &format!("http://{addr}/big.zip"),
+        &HeaderMap::new(),
+        "bytes=0-99".to_string(),
+        None,
+        Duration::from_secs(2),
+        &cancel,
+    )
+    .await
+    .expect("headers arrive");
+    let err = read_response_body(resp, 100, Duration::from_secs(2), &cancel)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, RemoteZipError::BodyLengthMismatch { expected: 100, actual } if actual > 100),
+        "{err}"
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn streamed_body_without_content_length_is_hard_capped() {
+    // No Content-Length: only the streaming cap can stop an over-long body. 200 bytes are
+    // sent for a 100-byte span, so the first excess byte must abort the read.
+    let mut response = b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-99/1000000\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+        .to_vec();
+    response.extend_from_slice(b"C8\r\n");
+    response.extend(std::iter::repeat_n(b'x', 200));
+    response.extend_from_slice(b"\r\n0\r\n\r\n");
+    let (addr, server) = spawn_one_shot_server(response).await;
+
+    let client = Client::new();
+    let (_cancel_tx, cancel) = watch::channel(());
+    let resp = send_range_request(
+        &client,
+        &format!("http://{addr}/big.zip"),
+        &HeaderMap::new(),
+        "bytes=0-99".to_string(),
+        None,
+        Duration::from_secs(2),
+        &cancel,
+    )
+    .await
+    .expect("headers arrive");
+    let err = read_response_body(resp, 100, Duration::from_secs(2), &cancel)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, RemoteZipError::BodyLengthMismatch { expected: 100, actual } if actual > 100),
+        "{err}"
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn valid_206_body_of_expected_length_is_accepted() {
+    let (addr, server) = spawn_one_shot_server(
+        b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-9/10\r\nContent-Length: 10\r\nConnection: close\r\n\r\n0123456789"
+            .to_vec(),
+    )
+    .await;
+
+    let client = Client::new();
+    let (_cancel_tx, cancel) = watch::channel(());
+    let resp = send_range_request(
+        &client,
+        &format!("http://{addr}/ok.zip"),
+        &HeaderMap::new(),
+        "bytes=0-9".to_string(),
+        None,
+        Duration::from_secs(2),
+        &cancel,
+    )
+    .await
+    .expect("headers arrive");
+    let body = read_response_body(resp, 10, Duration::from_secs(2), &cancel)
+        .await
+        .expect("valid body");
+    assert_eq!(body, b"0123456789");
+    server.abort();
+}
+
+fn temp_zip_dir(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "leanget_remote_zip_{tag}_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    dir
+}
+
+fn stored_entry(name: &str, crc32: u32) -> RemoteZipEntry {
+    RemoteZipEntry {
+        name: name.to_string(),
+        compressed_size: 4,
+        uncompressed_size: 4,
+        is_dir: false,
+        is_symlink: false,
+        method: METHOD_STORED,
+        local_header_offset: 0,
+        flags: 0,
+        crc32,
+    }
+}
+
+#[test]
+fn a_streamed_crc_failure_removes_the_tmp_file_and_target() {
+    let dir = temp_zip_dir("crc_cleanup");
+    let entry = stored_entry("bad.txt", 0xDEAD_BEEF);
+    let (tx, rx) = mpsc::channel(2);
+    tx.try_send(Ok(b"abcd".to_vec())).expect("send");
+    drop(tx);
+
+    let result = write_entry_from_stream(&entry, &dir, dir.join("bad.txt"), None, rx);
+    assert!(matches!(result, Err(RemoteZipError::CrcMismatch { .. })));
+    assert!(!dir.join("bad.txt").exists());
+    let leftovers: Vec<_> = std::fs::read_dir(&dir)
+        .expect("read dir")
+        .filter_map(Result::ok)
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "temporary file left behind: {leftovers:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_cancelled_stream_removes_the_tmp_file_and_target() {
+    let dir = temp_zip_dir("cancel_cleanup");
+    let entry = stored_entry("cancelled.txt", 0);
+    let (tx, rx) = mpsc::channel(2);
+    tx.try_send(Err(RemoteZipError::Cancelled)).expect("send");
+    drop(tx);
+
+    let result = write_entry_from_stream(&entry, &dir, dir.join("cancelled.txt"), None, rx);
+    assert!(matches!(result, Err(RemoteZipError::Cancelled)));
+    assert!(!dir.join("cancelled.txt").exists());
+    let leftovers: Vec<_> = std::fs::read_dir(&dir)
+        .expect("read dir")
+        .filter_map(Result::ok)
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "temporary file left behind: {leftovers:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_file_created_during_the_stream_is_never_overwritten() {
+    let dir = temp_zip_dir("toctou_claim");
+    let mut crc = flate2::Crc::new();
+    crc.update(b"abcd");
+    let entry = stored_entry("entry.txt", crc.sum());
+    let (tx, rx) = mpsc::channel(2);
+    let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+    let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+    let writer = std::thread::spawn(move || {
+        tx.try_send(Ok(b"ab".to_vec())).expect("first chunk");
+        let _ = started_tx.send(());
+        let _ = go_rx.recv();
+        tx.try_send(Ok(b"cd".to_vec())).expect("second chunk");
+    });
+    let target = dir.join("entry.txt");
+    let root = dir.clone();
+    let consumer =
+        std::thread::spawn(move || write_entry_from_stream(&entry, &root, target, None, rx));
+    started_rx.recv().expect("stream started");
+    // The file appears at the originally requested target while the entry is
+    // still streaming in (the LG-008 race).
+    std::fs::write(dir.join("entry.txt"), b"user file").expect("plant user file");
+    go_tx.send(()).expect("release stream");
+    writer.join().expect("writer");
+    let published = consumer
+        .join()
+        .expect("consumer")
+        .expect("extraction succeeds");
+    assert_eq!(
+        std::fs::read(dir.join("entry.txt")).expect("user file"),
+        b"user file",
+        "a file created during the stream must never be overwritten"
+    );
+    assert_ne!(published, dir.join("entry.txt"));
+    assert_eq!(std::fs::read(&published).expect("extracted"), b"abcd");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn short_206_body_is_rejected_by_the_length_check() {
+    let (addr, server) = spawn_one_shot_server(
+        b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-9/10\r\nContent-Length: 5\r\nConnection: close\r\n\r\n01234"
+            .to_vec(),
+    )
+    .await;
+
+    let client = Client::new();
+    let (_cancel_tx, cancel) = watch::channel(());
+    let resp = send_range_request(
+        &client,
+        &format!("http://{addr}/short.zip"),
+        &HeaderMap::new(),
+        "bytes=0-9".to_string(),
+        None,
+        Duration::from_secs(2),
+        &cancel,
+    )
+    .await
+    .expect("headers arrive");
+    let body = read_response_body(resp, 10, Duration::from_secs(2), &cancel)
+        .await
+        .expect("short body is read");
+    assert!(matches!(
+        ensure_body_len(10, body.len()),
+        Err(RemoteZipError::BodyLengthMismatch {
+            expected: 10,
+            actual: 5
+        })
+    ));
+    server.abort();
+}
+
+#[test]
+fn locate_central_dir_reports_zip64_eocd_before_tail_window_and_parses_record() {
+    // 20-byte ZIP64 EOCD Locator immediately before a 22-byte EOCD with u32::MAX sentinels.
+    let mut tail = vec![0u8; 42];
+    tail[0..4].copy_from_slice(b"PK\x06\x07");
+    tail[8..16].copy_from_slice(&128u64.to_le_bytes());
+    tail[20..24].copy_from_slice(b"PK\x05\x06");
+    tail[32..36].copy_from_slice(&u32::MAX.to_le_bytes());
+    tail[36..40].copy_from_slice(&u32::MAX.to_le_bytes());
+
+    assert_eq!(
+        locate_central_dir(&tail, 1024).unwrap(),
+        CentralDirLookup::Zip64EocdAt(128)
+    );
+    assert!(matches!(
+        parse_central_dir_bounds(&tail, 1024),
+        Err(RemoteZipError::MalformedCentralDirectory)
+    ));
+
+    let mut record = vec![0u8; 56];
+    record[0..4].copy_from_slice(b"PK\x06\x06");
+    record[40..48].copy_from_slice(&512u64.to_le_bytes());
+    record[48..56].copy_from_slice(&4096u64.to_le_bytes());
+    assert_eq!(parse_zip64_eocd_record(&record).unwrap(), (4096, 512));
+
+    record[0..4].copy_from_slice(b"BAD!");
+    assert!(matches!(
+        parse_zip64_eocd_record(&record),
+        Err(RemoteZipError::MalformedCentralDirectory)
+    ));
+}
+
+#[test]
+fn deflated_entry_surfaces_trailing_body_length_mismatch() {
+    let dir = crate::core::test_support::fresh_dir("rz_deflate_trailing_err");
+    let plain = b"hello deflated payload";
+    let mut enc = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+    enc.write_all(plain).unwrap();
+    let compressed = enc.finish().unwrap();
+    let mut crc = flate2::Crc::new();
+    crc.update(plain);
+    let entry = RemoteZipEntry {
+        name: "out.txt".to_string(),
+        compressed_size: compressed.len() as u64,
+        uncompressed_size: plain.len() as u64,
+        is_dir: false,
+        is_symlink: false,
+        method: METHOD_DEFLATE,
+        local_header_offset: 0,
+        flags: 0,
+        crc32: crc.sum(),
+    };
+    let (tx, rx) = mpsc::channel(4);
+    tx.try_send(Ok(compressed)).unwrap();
+    tx.try_send(Err(RemoteZipError::BodyLengthMismatch {
+        expected: 10,
+        actual: 11,
+    }))
+    .unwrap();
+    drop(tx);
+
+    let err = write_entry_from_stream(&entry, &dir, dir.join("out.txt"), None, rx).unwrap_err();
+    assert!(matches!(
+        err,
+        RemoteZipError::BodyLengthMismatch {
+            expected: 10,
+            actual: 11
+        }
+    ));
+    assert!(!dir.join("out.txt").exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}

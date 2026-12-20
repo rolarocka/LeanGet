@@ -38,19 +38,43 @@
   // does not queue them a second time.
   async function sendBatches(batches, send) {
     const queuedUrls = [];
+    let accepted = 0;
     let error = null;
     for (const items of batches) {
       const resp = await send(items);
-      if (resp && resp.ok === true) {
+      const hasCounts =
+        resp && typeof resp.added === "number" && Number.isFinite(resp.added);
+      const failedCount =
+        resp && typeof resp.failed === "number" && Number.isFinite(resp.failed)
+          ? resp.failed
+          : 0;
+      if (
+        resp &&
+        resp.ok === true &&
+        failedCount === 0 &&
+        (!hasCounts || resp.added >= items.length)
+      ) {
         for (const item of items) queuedUrls.push(item.url);
-      } else if (error === null) {
-        error = (resp && resp.error) || "LeanGet rejected the batch";
+        accepted += items.length;
+      } else {
+        const addedInBatch = hasCounts
+          ? Math.max(0, Math.min(items.length, resp.added))
+          : 0;
+        accepted += addedInBatch;
+        if (error === null) {
+          const missing = Math.max(failedCount, items.length - addedInBatch);
+          error =
+            (resp && resp.error) ||
+            (addedInBatch > 0 && missing > 0
+              ? `${missing} item(s) could not be queued`
+              : "LeanGet rejected the batch");
+        }
       }
     }
     if (error === null && batches.skippedUrls && batches.skippedUrls.length > 0) {
       error = `${batches.skippedUrls.length} item(s) exceed LeanGet's message size limit and were skipped`;
     }
-    return { ok: error === null, error, accepted: queuedUrls.length, queuedUrls };
+    return { ok: error === null, error, accepted, queuedUrls };
   }
 
   const api = { MAX_BATCH_ITEMS, BATCH_BUDGET_BYTES, splitBatchBySize, sendBatches };

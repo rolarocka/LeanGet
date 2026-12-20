@@ -11,13 +11,13 @@ use crate::ui::main_view::{FocusNext, FocusPrev};
 
 use crate::config::{Config, MiniBackdrop, MiniWindowPos};
 use crate::core::model::{
-    AddDownloadRequest, DownloadId, DownloadItem, DownloadStatus, EngineSnapshot,
+    AddDownloadRequest, DownloadId, DownloadItem, DownloadStatus, EngineSnapshot, PostPhase,
 };
 use crate::io::win32_window::{
-    PhysicalPoint, PhysicalRect, apply_mini_backdrop, clamp_rect_to_monitor_at_point,
+    PhysicalPoint, PhysicalRect, apply_window_backdrop, clamp_rect_to_monitor_at_point,
     clamp_to_nearest_monitor, configure_mini_window, extend_frame_into_client_area, get_cursor_pos,
-    get_window_rect, release_capture, set_capture, set_immersive_dark_mode, set_window_bounds,
-    set_window_position, snap_to_nearest_monitor_edges,
+    get_window_frame_inset, get_window_rect, release_capture, set_capture, set_immersive_dark_mode,
+    set_window_bounds, set_window_position, snap_to_nearest_monitor_edges,
 };
 use crate::ui::icon;
 use crate::ui::theme::{ThemeCache, ThemeTokens, metrics};
@@ -92,7 +92,9 @@ pub struct MiniView {
     configured: bool,
     /// Last window scale factor bits whose native clamp was applied (RB-37: re-clamp on DPI change).
     applied_scale_bits: Option<u32>,
-    last_backdrop: MiniBackdrop,
+    /// Last DWM frame style applied `(backdrop, is_dark)` so theme toggles re-sync dark mode
+    /// even when the backdrop material is unchanged.
+    applied_frame: Option<(MiniBackdrop, bool)>,
     /// Cached resolved theme (P-10): recomputed only when config, dark mode or accent change.
     theme_cache: ThemeCache,
     last_detail_notify: Instant,
@@ -221,7 +223,6 @@ impl MiniView {
         })
         .detach();
 
-        let initial_backdrop = shared.config_snapshot().mini_backdrop;
         // LG-006: seed keyboard focus on the bar root so Tab/Escape work without a prior
         // mouse click. The pill branch re-seeds its own handle when it takes over.
         let root_handle = cx.focus_handle().tab_stop(true);
@@ -240,7 +241,7 @@ impl MiniView {
             speed_display,
             configured: false,
             applied_scale_bits: None,
-            last_backdrop: initial_backdrop,
+            applied_frame: None,
             theme_cache: ThemeCache::default(),
             last_detail_notify: Instant::now(),
             last_active_at: Instant::now(),
@@ -327,6 +328,17 @@ impl MiniView {
         }
     }
 
+    fn apply_frame_style(&mut self, hwnd: isize, backdrop: MiniBackdrop, is_dark: bool) {
+        let frame = (backdrop, is_dark);
+        if self.applied_frame == Some(frame) {
+            return;
+        }
+        set_immersive_dark_mode(hwnd, is_dark);
+        extend_frame_into_client_area(hwnd, backdrop == MiniBackdrop::Mica);
+        apply_window_backdrop(hwnd, backdrop);
+        self.applied_frame = Some(frame);
+    }
+
     fn ensure_native_topmost_and_clamped(&mut self, window: &mut Window) {
         let scale = window.scale_factor();
         if !scale.is_finite() || scale <= 0.0 {
@@ -340,13 +352,11 @@ impl MiniView {
         };
         let cfg = self.shared.config_arc();
         let theme = self.theme_cache.get(&cfg);
-        if !self.configured {
+        let initial_restore = !self.configured;
+        if initial_restore {
             self.configured = true;
             let _ = configure_mini_window(hwnd);
-            set_immersive_dark_mode(hwnd, theme.is_dark);
-            extend_frame_into_client_area(hwnd, cfg.mini_backdrop == MiniBackdrop::Mica);
-            apply_mini_backdrop(hwnd, cfg.mini_backdrop);
-            self.last_backdrop = cfg.mini_backdrop;
+            self.apply_frame_style(hwnd, cfg.mini_backdrop, theme.is_dark);
         }
         // RB-37: use the real per-monitor scale factor (do not clamp sub-100 % displays up to
         // 1.0) and re-clamp whenever the scale changes, so a monitor switch with another DPI
@@ -354,41 +364,18 @@ impl MiniView {
         // stale physical bounds from the previous monitor.
         self.applied_scale_bits = Some(scale.to_bits());
         if let Some(current_rect) = get_window_rect(hwnd) {
-            // Preserve the invisible DWM frame inset so restored bounds match the saved logical size.
-            let bounds_size = window.bounds().size;
-            let inset_w = (current_rect.width()
-                - (f32::from(bounds_size.width) * scale).round() as i32)
-                .max(0);
-            let inset_h = (current_rect.height()
-                - (f32::from(bounds_size.height) * scale).round() as i32)
-                .max(0);
-            let desired_rect = match cfg.mini_window_pos {
-                Some(pos) => {
-                    let w = pos
-                        .width
-                        .map(|v| {
-                            ((v as f32).clamp(MINI_MIN_WIDTH, MINI_MAX_WIDTH) * scale).round()
-                                as i32
-                                + inset_w
-                        })
-                        .unwrap_or_else(|| current_rect.width());
-                    let h = pos
-                        .height
-                        .map(|v| {
-                            ((v as f32).clamp(MINI_MIN_HEIGHT, MINI_MAX_HEIGHT) * scale).round()
-                                as i32
-                                + inset_h
-                        })
-                        .unwrap_or_else(|| current_rect.height());
-                    PhysicalRect {
-                        left: pos.x,
-                        top: pos.y,
-                        right: pos.x + w,
-                        bottom: pos.y + h,
-                    }
-                }
-                None => current_rect,
-            };
+            // Measure the invisible DWM frame inset in physical pixels at the window's current
+            // DPI so a mid-flight monitor switch never mixes old and new scale factors.
+            let (inset_w, inset_h) = get_window_frame_inset(hwnd).unwrap_or((0, 0));
+            let desired_rect = desired_rect_for_clamp(
+                current_rect,
+                cfg.mini_window_pos,
+                initial_restore,
+                self.pill_collapsed,
+                scale,
+                inset_w,
+                inset_h,
+            );
             let clamped = clamp_to_nearest_monitor(desired_rect);
             set_window_bounds(hwnd, clamped);
         }
@@ -475,13 +462,10 @@ impl Render for MiniView {
 
         let cfg = self.shared.config_arc();
         let theme = self.theme_cache.get(&cfg);
-        if cfg.mini_backdrop != self.last_backdrop
+        if self.applied_frame != Some((cfg.mini_backdrop, theme.is_dark))
             && let Some(hwnd) = hwnd_from_window(window)
         {
-            self.last_backdrop = cfg.mini_backdrop;
-            set_immersive_dark_mode(hwnd, theme.is_dark);
-            extend_frame_into_client_area(hwnd, cfg.mini_backdrop == MiniBackdrop::Mica);
-            apply_mini_backdrop(hwnd, cfg.mini_backdrop);
+            self.apply_frame_style(hwnd, cfg.mini_backdrop, theme.is_dark);
         }
         let bg_alpha = if cfg.mini_opacity_enabled {
             f32::from(cfg.mini_opacity_pct.clamp(35, 100)) / 100.0
@@ -1236,12 +1220,14 @@ enum MiniRowStatusKey {
         total: Option<u64>,
     },
     Finalizing {
-        downloaded: u64,
-        total: Option<u64>,
+        post_phase: Option<PostPhase>,
+        post_started_unix: Option<u64>,
+        now_unix: u64,
     },
     Completed {
         downloaded: u64,
         total: Option<u64>,
+        extract_error: Option<String>,
     },
     Failed {
         error: String,
@@ -1249,7 +1235,7 @@ enum MiniRowStatusKey {
 }
 
 impl MiniRowStatusKey {
-    fn capture(item: &DownloadItem, shown_speed_bps: u64) -> Self {
+    fn capture(item: &DownloadItem, shown_speed_bps: u64, now_unix: u64) -> Self {
         match &item.status {
             DownloadStatus::Downloading => Self::Downloading {
                 downloaded: item.downloaded_bytes,
@@ -1264,12 +1250,14 @@ impl MiniRowStatusKey {
                 total: item.total_bytes,
             },
             DownloadStatus::Finalizing => Self::Finalizing {
-                downloaded: item.downloaded_bytes,
-                total: item.total_bytes,
+                post_phase: item.post_phase,
+                post_started_unix: item.post_started_unix,
+                now_unix,
             },
             DownloadStatus::Completed => Self::Completed {
                 downloaded: item.downloaded_bytes,
                 total: item.total_bytes,
+                extract_error: item.extract_error.clone(),
             },
             DownloadStatus::Failed { error } => Self::Failed {
                 error: error.clone(),
@@ -1278,7 +1266,7 @@ impl MiniRowStatusKey {
     }
 
     /// Compares the cached inputs against the current row without allocating.
-    fn matches_item(&self, item: &DownloadItem, shown_speed_bps: u64) -> bool {
+    fn matches_item(&self, item: &DownloadItem, shown_speed_bps: u64, now_unix: u64) -> bool {
         match (self, &item.status) {
             (
                 Self::Downloading {
@@ -1299,11 +1287,29 @@ impl MiniRowStatusKey {
             (Self::Paused { downloaded, total }, DownloadStatus::Paused) => {
                 *downloaded == item.downloaded_bytes && *total == item.total_bytes
             }
-            (Self::Finalizing { downloaded, total }, DownloadStatus::Finalizing) => {
-                *downloaded == item.downloaded_bytes && *total == item.total_bytes
+            (
+                Self::Finalizing {
+                    post_phase,
+                    post_started_unix,
+                    now_unix: cached_now,
+                },
+                DownloadStatus::Finalizing,
+            ) => {
+                *post_phase == item.post_phase
+                    && *post_started_unix == item.post_started_unix
+                    && *cached_now == now_unix
             }
-            (Self::Completed { downloaded, total }, DownloadStatus::Completed) => {
-                *downloaded == item.downloaded_bytes && *total == item.total_bytes
+            (
+                Self::Completed {
+                    downloaded,
+                    total,
+                    extract_error,
+                },
+                DownloadStatus::Completed,
+            ) => {
+                *downloaded == item.downloaded_bytes
+                    && *total == item.total_bytes
+                    && extract_error.as_deref() == item.extract_error.as_deref()
             }
             (Self::Failed { error }, DownloadStatus::Failed { error: current }) => error == current,
             _ => false,
@@ -1324,7 +1330,7 @@ fn push_mini_size_text(out: &mut String, item: &DownloadItem) {
 
 /// Exact status string for one detail row (kept free of GPUI types so it is unit-testable).
 /// Uses the single-buffer formatters (P-21) to avoid intermediate string allocations.
-fn mini_status_text(item: &DownloadItem, shown_speed_bps: u64) -> String {
+fn mini_status_text(item: &DownloadItem, shown_speed_bps: u64, now_unix: u64) -> String {
     let mut out = String::new();
     match &item.status {
         DownloadStatus::Downloading => {
@@ -1341,7 +1347,7 @@ fn mini_status_text(item: &DownloadItem, shown_speed_bps: u64) -> String {
             push_mini_size_text(&mut out, item);
         }
         DownloadStatus::Finalizing => {
-            out.push_str(&finalizing_label(item, unix_now_secs()));
+            out.push_str(&finalizing_label(item, now_unix));
         }
         DownloadStatus::Completed => {
             out.push_str("Completed · ");
@@ -1389,6 +1395,15 @@ impl MiniRowCache {
     }
 
     fn update(&mut self, item: &DownloadItem, shown_speed_bps: u64) {
+        let now_unix = if matches!(item.status, DownloadStatus::Finalizing) {
+            unix_now_secs()
+        } else {
+            0
+        };
+        self.update_at(item, shown_speed_bps, now_unix);
+    }
+
+    fn update_at(&mut self, item: &DownloadItem, shown_speed_bps: u64, now_unix: u64) {
         if self.filename.as_str() != item.filename.as_str() {
             self.filename = SharedString::new(item.filename.as_str());
         }
@@ -1408,10 +1423,11 @@ impl MiniRowCache {
         let status_matches = self
             .status_key
             .as_ref()
-            .is_some_and(|key| key.matches_item(item, shown_speed_bps));
+            .is_some_and(|key| key.matches_item(item, shown_speed_bps, now_unix));
         if !status_matches {
-            self.status_text = SharedString::from(mini_status_text(item, shown_speed_bps));
-            self.status_key = Some(MiniRowStatusKey::capture(item, shown_speed_bps));
+            self.status_text =
+                SharedString::from(mini_status_text(item, shown_speed_bps, now_unix));
+            self.status_key = Some(MiniRowStatusKey::capture(item, shown_speed_bps, now_unix));
         }
     }
 }
@@ -1554,10 +1570,9 @@ fn keep_expansion_on_screen(window: &Window, width: f32, height: f32) {
         return;
     }
     // `GetWindowRect` includes the invisible DWM border, so clamping the content size as if it
-    // were the window rect left the right/bottom border hanging over the taskbar. The collapsed
-    // pill's known content size gives the inset without a second window measurement.
-    let inset_w = (rect.width() - (MINI_PILL_WIDTH_PX * scale).round() as i32).max(0);
-    let inset_h = (rect.height() - (MINI_PILL_HEIGHT_PX * scale).round() as i32).max(0);
+    // were the window rect left the right/bottom border hanging over the taskbar. Measure the
+    // non-client inset in physical pixels at the window's current DPI.
+    let (inset_w, inset_h) = get_window_frame_inset(hwnd).unwrap_or((0, 0));
     let desired = expansion_rect(rect, width, height, scale, inset_w, inset_h);
     let clamped = clamp_to_nearest_monitor(desired);
     if (clamped.left, clamped.top) != (desired.left, desired.top) {
@@ -1568,6 +1583,72 @@ fn keep_expansion_on_screen(window: &Window, width: f32, height: f32) {
                 y: clamped.top,
             },
         );
+    }
+}
+
+/// Computes the unclamped target window rectangle for initial restore or a DPI change.
+///
+/// - When `pill_collapsed` is true, keeps the current origin and sizes to the pill's logical
+///   dimensions at `scale` plus the physical non-client inset so a DPI change never teleports
+///   or expands the pill back to the saved full-bar bounds.
+/// - When expanded and `initial_restore` is true, restores both origin and logical size from
+///   `saved_pos` (falling back to `current_rect` when absent).
+/// - When expanded and `initial_restore` is false (live DPI change), keeps `current_rect`'s
+///   origin so dragging across a monitor boundary does not snap back to a stale saved position,
+///   while rescaling the saved logical size to the new DPI.
+fn desired_rect_for_clamp(
+    current_rect: PhysicalRect,
+    saved_pos: Option<MiniWindowPos>,
+    initial_restore: bool,
+    pill_collapsed: bool,
+    scale: f32,
+    inset_w: i32,
+    inset_h: i32,
+) -> PhysicalRect {
+    if pill_collapsed {
+        let w = (MINI_PILL_WIDTH_PX * scale).round() as i32 + inset_w;
+        let h = (MINI_PILL_HEIGHT_PX * scale).round() as i32 + inset_h;
+        return PhysicalRect {
+            left: current_rect.left,
+            top: current_rect.top,
+            right: current_rect.left + w,
+            bottom: current_rect.top + h,
+        };
+    }
+    match saved_pos {
+        Some(pos) => {
+            let left = if initial_restore {
+                pos.x
+            } else {
+                current_rect.left
+            };
+            let top = if initial_restore {
+                pos.y
+            } else {
+                current_rect.top
+            };
+            let w = pos
+                .width
+                .map(|v| {
+                    ((v as f32).clamp(MINI_MIN_WIDTH, MINI_MAX_WIDTH) * scale).round() as i32
+                        + inset_w
+                })
+                .unwrap_or_else(|| current_rect.width());
+            let h = pos
+                .height
+                .map(|v| {
+                    ((v as f32).clamp(MINI_MIN_HEIGHT, MINI_MAX_HEIGHT) * scale).round() as i32
+                        + inset_h
+                })
+                .unwrap_or_else(|| current_rect.height());
+            PhysicalRect {
+                left,
+                top,
+                right: left + w,
+                bottom: top + h,
+            }
+        }
+        None => current_rect,
     }
 }
 
@@ -1761,330 +1842,4 @@ fn focus_target_for_mode(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::ui::format_bytes;
-
-    fn item(status: DownloadStatus) -> DownloadItem {
-        DownloadItem {
-            id: crate::core::model::DownloadId(1),
-            url: "https://example.com/a.bin".to_string(),
-            filename: "a.bin".to_string(),
-            target_path: std::path::PathBuf::from("C:/dl/a.bin"),
-            part_path: std::path::PathBuf::from("C:/dl/a.bin.leanget.part"),
-            meta_path: std::path::PathBuf::from("C:/dl/a.bin.leanget.meta"),
-            status,
-            total_bytes: Some(1024),
-            downloaded_bytes: 0,
-            speed_bps: 0,
-            eta_secs: None,
-            supports_ranges: true,
-            etag: None,
-            last_modified: None,
-            referrer: None,
-            user_agent: None,
-            cookies: None,
-            had_cookies: false,
-            url_auth_header: None,
-            had_url_auth: false,
-            post_phase: None,
-            post_started_unix: None,
-            created_at_unix: 0,
-            segment_progress: Vec::new(),
-            expected_sha256: None,
-            sha256_verified: None,
-            sha256_error: None,
-            extract_error: None,
-            post_extract_done: false,
-        }
-    }
-
-    fn snapshot(items: Vec<DownloadItem>) -> EngineSnapshot {
-        let active_items: Vec<&DownloadItem> =
-            items.iter().filter(|i| i.status.is_active()).collect();
-        let active_count = active_items.len();
-        let active_speeds: Vec<(crate::core::model::DownloadId, u64)> =
-            active_items.iter().map(|i| (i.id, i.speed_bps)).collect();
-        let active_eta_max = active_items.iter().filter_map(|i| i.eta_secs).max();
-        let all_paused = !items.is_empty()
-            && items
-                .iter()
-                .filter(|i| i.status != DownloadStatus::Completed)
-                .all(|i| matches!(i.status, DownloadStatus::Paused));
-        EngineSnapshot {
-            active_count,
-            active_speeds,
-            active_eta_max,
-            all_paused,
-            items: Arc::new(
-                items
-                    .into_iter()
-                    .map(Arc::new)
-                    .collect::<std::collections::VecDeque<_>>(),
-            ),
-            ..EngineSnapshot::default()
-        }
-    }
-
-    #[test]
-    fn dragged_rect_keeps_the_grab_offset_and_window_size() {
-        let current = PhysicalRect {
-            left: 200,
-            top: 150,
-            right: 675,
-            bottom: 550,
-        };
-        let rect = dragged_rect(
-            PhysicalPoint { x: 500, y: 400 },
-            PhysicalPoint { x: 200, y: 150 },
-            PhysicalPoint { x: 800, y: 500 },
-            current,
-        );
-        assert_eq!(rect.left, 500);
-        assert_eq!(rect.top, 250);
-        assert_eq!(rect.width(), current.width());
-        assert_eq!(rect.height(), current.height());
-    }
-
-    #[test]
-    fn expansion_rect_adds_the_dwm_border_inset() {
-        let pill = PhysicalRect {
-            left: 1692,
-            top: 977,
-            right: 1920,
-            bottom: 1030,
-        };
-        // 300x76 logical at 125% is 375x95 content; the pill's 228x53 rect has an 18x10 inset,
-        // so the expanded window rect must be 375+18 by 95+10, not just the content size.
-        let rect = expansion_rect(pill, 300.0, 76.0, 1.25, 18, 10);
-        assert_eq!(rect.left, 1692);
-        assert_eq!(rect.top, 977);
-        assert_eq!(rect.width(), 375 + 18);
-        assert_eq!(rect.height(), 95 + 10);
-    }
-
-    #[test]
-    fn mini_row_cache_builds_exact_ids_and_refreshes_changed_text() {
-        let mut downloading = item(DownloadStatus::Downloading);
-        downloading.total_bytes = Some(1024);
-        downloading.downloaded_bytes = 0;
-        downloading.eta_secs = None;
-        let mut cache = MiniRowCache::new(&downloading, 0);
-        assert_eq!(cache.filename_id.as_str(), "mini-filename-1");
-        assert_eq!(cache.status_id.as_str(), "mini-status-1");
-        assert_eq!(cache.filename.as_str(), "a.bin");
-        assert_eq!(cache.percent_text.as_str(), "0%");
-        assert_eq!(
-            cache.status_text.as_str(),
-            format!(
-                "{} · {} / {} · ETA {}",
-                format_speed(0),
-                format_bytes(0),
-                format_bytes(1024),
-                format_eta(None)
-            )
-        );
-
-        // Changed download values refresh the status and percent text.
-        downloading.downloaded_bytes = 512;
-        downloading.eta_secs = Some(65);
-        let before_status = cache.status_text.clone();
-        cache.update(&downloading, 1_048_576);
-        assert_eq!(cache.percent_text.as_str(), "50%");
-        assert_eq!(
-            cache.status_text.as_str(),
-            format!(
-                "{} · {} / {} · ETA {}",
-                format_speed(1_048_576),
-                format_bytes(512),
-                format_bytes(1024),
-                format_eta(Some(65))
-            )
-        );
-        assert_ne!(cache.status_text.as_str(), before_status.as_str());
-
-        // Changing only the filename refreshes the filename and leaves the cached status as-is.
-        let status_before_rename = cache.status_text.clone();
-        downloading.filename = "renamed.bin".to_string();
-        cache.update(&downloading, 1_048_576);
-        assert_eq!(cache.filename.as_str(), "renamed.bin");
-        assert_eq!(cache.status_text.as_str(), status_before_rename.as_str());
-
-        // Changing speed or ETA alone still refreshes the downloading status text.
-        let status_before_speed = cache.status_text.clone();
-        cache.update(&downloading, 2 * 1_048_576);
-        assert_ne!(cache.status_text.as_str(), status_before_speed.as_str());
-        let status_before_eta = cache.status_text.clone();
-        downloading.eta_secs = Some(90);
-        cache.update(&downloading, 2 * 1_048_576);
-        assert_ne!(cache.status_text.as_str(), status_before_eta.as_str());
-        assert!(cache.status_text.as_str().ends_with(&format_eta(Some(90))));
-
-        // Representative statuses match MainView strings.
-        let paused = {
-            let mut i = item(DownloadStatus::Paused);
-            i.total_bytes = None;
-            i.downloaded_bytes = 2048;
-            i
-        };
-        let cached = MiniRowCache::new(&paused, 0);
-        assert_eq!(cached.status_text.as_str(), "Paused · 2 KB");
-        assert_eq!(cached.percent_text.as_str(), "0%");
-
-        let queued = MiniRowCache::new(&item(DownloadStatus::Queued), 0);
-        assert_eq!(queued.status_text.as_str(), "Queued");
-        let probing = MiniRowCache::new(&item(DownloadStatus::Probing), 0);
-        assert_eq!(probing.status_text.as_str(), "Connecting…");
-        let finalizing = MiniRowCache::new(&item(DownloadStatus::Finalizing), 0);
-        assert_eq!(finalizing.status_text.as_str(), "Finalizing…");
-        let completed = MiniRowCache::new(&item(DownloadStatus::Completed), 0);
-        assert_eq!(completed.status_text.as_str(), "Completed · 0 B / 1 KB");
-        let failed = MiniRowCache::new(
-            &item(DownloadStatus::Failed {
-                error: "boom".to_string(),
-            }),
-            0,
-        );
-        assert_eq!(failed.status_text.as_str(), "Failed · boom");
-    }
-
-    #[test]
-    fn mini_visible_changed_detects_active_eta_and_progress_changes() {
-        let mut first = item(DownloadStatus::Downloading);
-        first.eta_secs = Some(30);
-        let snap_30 = snapshot(vec![first.clone()]);
-        let mut second = first.clone();
-        second.eta_secs = Some(90);
-        let snap_90 = snapshot(vec![second]);
-        assert!(mini_visible_changed(&snap_30, &snap_90));
-        assert!(!mini_visible_changed(&snap_30, &snap_30));
-
-        // A progress change below 1 px of the 300 px bar does not notify.
-        let mut a = snapshot(vec![first.clone()]);
-        a.aggregate_progress = Some(0.500);
-        let mut b = snapshot(vec![first.clone()]);
-        b.aggregate_progress = Some(0.5001);
-        assert!(!mini_visible_changed(&a, &b));
-        b.aggregate_progress = Some(0.51);
-        assert!(mini_visible_changed(&a, &b));
-
-        // A single active row keeps rename detection through the filename check.
-        let mut renamed = first.clone();
-        renamed.filename = "renamed.bin".to_string();
-        let snap_renamed = snapshot(vec![renamed]);
-        assert!(mini_visible_changed(&snap_30, &snap_renamed));
-    }
-
-    #[test]
-    fn compact_subtitle_reports_paused_count_instead_of_ready() {
-        let paused = snapshot(vec![
-            item(DownloadStatus::Paused),
-            item(DownloadStatus::Paused),
-        ]);
-        assert_eq!(compact_subtitle(&paused, 0), "2 paused");
-    }
-
-    #[test]
-    fn compact_subtitle_shows_speed_and_eta_for_active_downloads() {
-        let active = snapshot(vec![item(DownloadStatus::Downloading)]);
-        assert_eq!(
-            compact_subtitle(&active, 1_048_576),
-            format!("{} · ETA {}", format_speed(1_048_576), format_eta(None))
-        );
-    }
-
-    #[test]
-    fn compact_subtitle_prefers_finalizing_over_idle() {
-        let finalizing = snapshot(vec![item(DownloadStatus::Finalizing)]);
-        assert_eq!(compact_subtitle(&finalizing, 0), "Finalizing…");
-    }
-
-    #[test]
-    fn adjusted_opacity_clamps_and_disables_at_full() {
-        assert_eq!(adjusted_opacity(98, 5), (100, false));
-        assert_eq!(adjusted_opacity(100, -5), (95, true));
-        assert_eq!(adjusted_opacity(36, -5), (35, true));
-        assert_eq!(adjusted_opacity(50, 0), (50, true));
-    }
-
-    #[test]
-    fn compact_subtitle_is_ready_when_nothing_is_queued() {
-        assert_eq!(compact_subtitle(&EngineSnapshot::default(), 0), "Ready");
-    }
-
-    #[test]
-    fn compute_resized_dimensions_respects_active_edges_and_bounds() {
-        assert_eq!(
-            compute_resized_dimensions(
-                300.0,
-                64.0,
-                140.4,
-                95.6,
-                ResizeEdges {
-                    right: true,
-                    bottom: false,
-                },
-            ),
-            (440.0, 64.0)
-        );
-        assert_eq!(
-            compute_resized_dimensions(
-                300.0,
-                64.0,
-                140.4,
-                95.6,
-                ResizeEdges {
-                    right: false,
-                    bottom: true,
-                },
-            ),
-            (300.0, 160.0)
-        );
-        assert_eq!(
-            compute_resized_dimensions(
-                300.0,
-                64.0,
-                900.0,
-                900.0,
-                ResizeEdges {
-                    right: true,
-                    bottom: true,
-                },
-            ),
-            (MINI_MAX_WIDTH, MINI_MAX_HEIGHT)
-        );
-        assert_eq!(
-            compute_resized_dimensions(
-                300.0,
-                64.0,
-                -500.0,
-                -200.0,
-                ResizeEdges {
-                    right: true,
-                    bottom: true,
-                },
-            ),
-            (MINI_MIN_WIDTH, MINI_MIN_HEIGHT)
-        );
-    }
-
-    #[test]
-    fn collapsed_pill_takes_focus_even_when_a_bar_handle_is_still_marked_focused() {
-        // LG-006 live walk: after auto-collapse the bar root keeps its FocusHandle even
-        // though the bar is no longer rendered, so the pill must claim focus itself.
-        assert_eq!(focus_target_for_mode(true, false, true), Some("mini-pill"));
-        assert_eq!(focus_target_for_mode(true, false, false), Some("mini-pill"));
-        assert_eq!(focus_target_for_mode(true, true, false), None);
-    }
-
-    #[test]
-    fn expanded_bar_reseeds_root_when_only_the_pill_is_focused() {
-        assert_eq!(focus_target_for_mode(false, true, false), Some("mini-root"));
-        assert_eq!(
-            focus_target_for_mode(false, false, false),
-            Some("mini-root")
-        );
-        assert_eq!(focus_target_for_mode(false, false, true), None);
-        assert_eq!(focus_target_for_mode(false, true, true), Some("mini-root"));
-    }
-}
+mod tests;

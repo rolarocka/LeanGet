@@ -69,7 +69,12 @@ pub fn rename_with_retry_unless<F: Fn() -> bool>(
             ),
         });
     }
-    for (attempt, delay_ms) in BACKOFF_MS.iter().enumerate() {
+    for wait_ms in BACKOFF_MS
+        .iter()
+        .copied()
+        .map(Some)
+        .chain(std::iter::once(None))
+    {
         // Re-check before every attempt: a gate claimed during the previous
         // backoff sleep must not let this attempt publish anyway.
         if aborted() {
@@ -77,14 +82,22 @@ pub fn rename_with_retry_unless<F: Fn() -> bool>(
         }
         match fs::rename(from, to) {
             Ok(()) => return Ok(()),
-            Err(err) if is_transient_windows_lock(&err) && attempt + 1 < BACKOFF_MS.len() => {
-                last_err = Some(err);
-                if aborted() {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(*delay_ms));
-                if aborted() {
-                    break;
+            Err(err) if is_transient_windows_lock(&err) => {
+                if let Some(delay) = wait_ms {
+                    last_err = Some(err);
+                    if aborted() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(delay));
+                    if aborted() {
+                        break;
+                    }
+                } else {
+                    return Err(FsError::RenameFailed {
+                        from: from.to_path_buf(),
+                        to: to.to_path_buf(),
+                        source: err,
+                    });
                 }
             }
             Err(err) => {
@@ -109,13 +122,24 @@ pub fn rename_with_retry_unless<F: Fn() -> bool>(
     })
 }
 
+enum ReplaceOutcome {
+    Replaced,
+    /// Target is unchanged (or absent); caller falls back to `rename_with_retry` and removes
+    /// `from` if that fails.
+    NotReplaced,
+    /// `ReplaceFileW` reported 1176/1177: the original target may already be gone or moved, so
+    /// caller falls back to `rename_with_retry` and must NOT delete `from` if that fails.
+    TargetDisplaced,
+}
+
 /// Replaces an existing file at `to` with `from`, preserving the target's ACL, file
-/// attributes and alternate data streams. Returns `Ok(true)` when `ReplaceFileW` replaced
-/// the target and `Ok(false)` when the target does not exist or the API failed (the caller
-/// falls back to `rename_with_retry`, matching the old move semantics on exotic filesystems).
+/// attributes and alternate data streams. Returns [`ReplaceOutcome::Replaced`] when
+/// `ReplaceFileW` succeeded, [`ReplaceOutcome::NotReplaced`] when the target does not exist or
+/// remains intact, and [`ReplaceOutcome::TargetDisplaced`] on `1176`/`1177` (MSDN warns the
+/// target may already have been removed or renamed when `lpBackupFileName` is NULL).
 /// RB-08: a plain `MoveFileEx` replacement installs the temp file's inherited ACL/attributes
 /// and drops the target's streams.
-fn replace_file_preserving_target(from: &Path, to: &Path) -> bool {
+fn replace_file_preserving_target(from: &Path, to: &Path) -> ReplaceOutcome {
     use std::os::windows::ffi::OsStrExt;
 
     use windows::Win32::Storage::FileSystem::{REPLACE_FILE_FLAGS, ReplaceFileW};
@@ -124,7 +148,12 @@ fn replace_file_preserving_target(from: &Path, to: &Path) -> bool {
     const BACKOFF_MS: [u64; 8] = [25, 50, 75, 100, 150, 200, 300, 400];
     let from_w: Vec<u16> = from.as_os_str().encode_wide().chain(Some(0)).collect();
     let to_w: Vec<u16> = to.as_os_str().encode_wide().chain(Some(0)).collect();
-    for (attempt, delay_ms) in BACKOFF_MS.iter().enumerate() {
+    for wait_ms in BACKOFF_MS
+        .iter()
+        .copied()
+        .map(Some)
+        .chain(std::iter::once(None))
+    {
         // SAFETY: both path buffers are NUL-terminated UTF-16 and stay alive for the call;
         // no backup file and no merge exclusion/reserved pointers are passed.
         match unsafe {
@@ -137,7 +166,7 @@ fn replace_file_preserving_target(from: &Path, to: &Path) -> bool {
                 None,
             )
         } {
-            Ok(()) => return true,
+            Ok(()) => return ReplaceOutcome::Replaced,
             Err(err) => {
                 // windows-core turns Win32 failures into HRESULT_FROM_WIN32 codes, so unwrap
                 // them before classifying the failure (RB-08 retry/fallback behavior).
@@ -149,18 +178,27 @@ fn replace_file_preserving_target(from: &Path, to: &Path) -> bool {
                 };
                 // Target vanished (or never existed): the caller renames into a new path.
                 if matches!(code, 2 | 3) {
-                    return false;
+                    return ReplaceOutcome::NotReplaced;
                 }
-                // ERROR_ACCESS_DENIED (5) / ERROR_SHARING_VIOLATION (32): transient AV/indexer lock.
-                if matches!(code, 5 | 32) && attempt + 1 < BACKOFF_MS.len() {
-                    std::thread::sleep(Duration::from_millis(*delay_ms));
+                // ERROR_UNABLE_TO_MOVE_REPLACEMENT (1176) / _2 (1177) with NULL backup: do not
+                // retry ReplaceFileW — the target may already be gone/moved, and `from` must be
+                // preserved if the fallback rename fails too.
+                if matches!(code, 1176 | 1177) {
+                    return ReplaceOutcome::TargetDisplaced;
+                }
+                // ERROR_ACCESS_DENIED (5), ERROR_SHARING_VIOLATION (32), or
+                // ERROR_UNABLE_TO_REMOVE_REPLACED (1175): both files keep their original names.
+                if matches!(code, 5 | 32 | 1175)
+                    && let Some(delay) = wait_ms
+                {
+                    std::thread::sleep(Duration::from_millis(delay));
                     continue;
                 }
-                return false;
+                return ReplaceOutcome::NotReplaced;
             }
         }
     }
-    false
+    ReplaceOutcome::NotReplaced
 }
 
 /// Temp files older than this are leftovers of a crashed write, never of a live writer.
@@ -576,11 +614,18 @@ where
         let _ = fs::remove_file(&tmp_path);
         return Err(err);
     }
-    if !replace_file_preserving_target(&tmp_path, path)
-        && let Err(err) = rename_with_retry(&tmp_path, path)
-    {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err);
+    match replace_file_preserving_target(&tmp_path, path) {
+        ReplaceOutcome::Replaced => {}
+        ReplaceOutcome::NotReplaced => {
+            if let Err(err) = rename_with_retry(&tmp_path, path) {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(err);
+            }
+        }
+        ReplaceOutcome::TargetDisplaced => {
+            // Keep the only surviving copy of the new content on disk if rename fails.
+            rename_with_retry(&tmp_path, path)?;
+        }
     }
 
     Ok(())

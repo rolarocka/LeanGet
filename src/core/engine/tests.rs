@@ -1,4 +1,4 @@
-use super::queue::site_rule_subfolder_path;
+use super::queue::{matching_site_rule, site_rule_subfolder_path};
 use super::snapshot::{ETA_SPEED_TAU_SECS, ema_step, eta_countdown_step, stable_eta_secs};
 use super::*;
 use crate::core::filename::{meta_path_for, part_path_for};
@@ -1844,5 +1844,138 @@ async fn batch_intake_reports_queue_full_per_url_at_the_cap() {
     assert_eq!(snap.items.len(), 2);
     let names: Vec<&str> = snap.items.iter().map(|i| i.filename.as_str()).collect();
     assert_eq!(names, vec!["batch-1.bin", "batch-0.bin"]);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn matching_site_rule_handles_uppercase_www_and_subdomains() {
+    let rules = vec![SiteRule {
+        domain: "WWW.Example.COM".to_string(),
+        subfolder: None,
+        max_connections: Some(2),
+        show_mini: false,
+    }];
+    let exact = Url::parse("https://example.com/file.bin").expect("url");
+    let www = Url::parse("https://WWW.EXAMPLE.COM/file.bin").expect("url");
+    let sub = Url::parse("https://cdn.example.com/file.bin").expect("url");
+    let other = Url::parse("https://notexample.com/file.bin").expect("url");
+
+    assert!(matching_site_rule(&rules, &exact).is_some());
+    assert!(matching_site_rule(&rules, &www).is_some());
+    assert!(matching_site_rule(&rules, &sub).is_some());
+    assert!(matching_site_rule(&rules, &other).is_none());
+}
+
+#[test]
+fn stalled_unfinished_eta_clears_zero_instead_of_sticking() {
+    let now = Instant::now();
+    let mut ctrl = test_control();
+    ctrl.eta_warm_secs = 5.0;
+    assert_eq!(stable_eta_secs(&mut ctrl, 1000, 100, 100, now), Some(9));
+    // Speed drops to zero while still incomplete: after counting past zero, ETA clears to None.
+    assert_eq!(
+        stable_eta_secs(&mut ctrl, 1000, 100, 0, now + Duration::from_secs(10)),
+        None
+    );
+    assert_eq!(ctrl.eta_shown, None);
+}
+
+#[test]
+fn record_host_cap_evicts_earliest_expiry_instead_of_clearing() {
+    let caps: Mutex<HashMap<String, (u8, Instant)>> = Mutex::new(HashMap::new());
+    let now = Instant::now();
+    {
+        let mut g = caps.lock().expect("lock");
+        for i in 0..HOST_CAP_LIMIT {
+            g.insert(
+                format!("h{i}.example.com"),
+                (2, now + Duration::from_secs(10 + i as u64)),
+            );
+        }
+    }
+    record_host_cap(&caps, "https://new.example.com/a.bin", 1);
+    let g = caps.lock().expect("lock");
+    assert_eq!(g.len(), HOST_CAP_LIMIT);
+    assert!(
+        !g.contains_key("h0.example.com"),
+        "earliest-expiry entry must be evicted"
+    );
+    assert!(g.contains_key("h1.example.com"));
+    assert!(g.contains_key("new.example.com"));
+}
+
+#[tokio::test]
+async fn cancel_remove_prunes_auxiliary_queues() {
+    let dir = fresh_dir("cancel_remove_aux");
+    let row = capped_row(&dir, 1, DownloadStatus::Paused);
+    let id = row.id;
+    let persisted = PersistedState {
+        items: vec![row],
+        ..Default::default()
+    };
+    let engine = DownloadEngine::new(
+        tokio::runtime::Handle::current(),
+        &test_config(&dir),
+        persisted,
+        dir.join("state.toml"),
+    )
+    .expect("engine");
+    {
+        let mut guard = engine.state.lock().expect("state lock");
+        guard.priority_ids.push(id);
+        guard.deferred_post_processing.push(PendingPostProcessing {
+            id,
+            resumes: 1,
+            target_path: dir.join("file-1.bin"),
+        });
+        guard.post_resumes.insert(id, 1);
+    }
+    engine.cancel_remove(id, false);
+    let guard = engine.state.lock().expect("state lock");
+    assert!(!guard.priority_ids.contains(&id));
+    assert!(guard.deferred_post_processing.iter().all(|e| e.id != id));
+    assert!(!guard.post_resumes.contains_key(&id));
+    drop(guard);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn resume_post_processing_does_not_stamp_extraction_abandoned_when_done() {
+    let dir = fresh_dir("pp_no_spurious_extract_err");
+    let archive_path = dir.join("bundle.zip");
+    fs::write(&archive_path, b"not-a-real-zip").expect("write file");
+    let mut row = capped_row(&dir, 1, DownloadStatus::Completed);
+    row.filename = "bundle.zip".to_string();
+    row.target_path = archive_path.clone();
+    row.post_extract_done = true;
+    row.expected_sha256 = Some("0".repeat(64));
+    let id = row.id;
+    let persisted = PersistedState {
+        items: vec![row],
+        post_processing: vec![PendingPostProcessing {
+            id,
+            resumes: MAX_POST_PROCESSING_RESUMES,
+            target_path: archive_path,
+        }],
+        ..Default::default()
+    };
+    let mut cfg = test_config(&dir);
+    cfg.auto_extract_zip = true;
+    let engine = DownloadEngine::new(
+        tokio::runtime::Handle::current(),
+        &cfg,
+        persisted,
+        dir.join("state.toml"),
+    )
+    .expect("engine");
+    let given_up = engine.resume_interrupted_post_processing();
+    assert_eq!(given_up, 1);
+    let snap = engine.snapshot();
+    let item = snap.items.iter().find(|i| i.id == id).expect("item");
+    assert!(item.sha256_error.is_some());
+    assert_eq!(
+        item.extract_error, None,
+        "completed extraction must not be stamped as abandoned"
+    );
     let _ = fs::remove_dir_all(&dir);
 }

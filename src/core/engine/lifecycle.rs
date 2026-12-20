@@ -9,6 +9,25 @@ use crate::core::model::{DownloadId, DownloadStatus};
 
 use super::{ActiveControl, DownloadEngine, EngineState, StopReason};
 
+struct Decrement(Arc<AtomicUsize>);
+
+impl Drop for Decrement {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+fn wait_for_counter_zero(counter: &AtomicUsize, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    while counter.load(Ordering::SeqCst) > 0 {
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    true
+}
+
 impl DownloadEngine {
     /// Blocks until no active work (transfers or their post-processing) is running, at most for
     /// `limit`. Called on quit after `pause_all` while the runtime is still alive: a transfer that
@@ -86,22 +105,12 @@ impl DownloadEngine {
         let job = self.state_persister.persist_job();
         let counter = Arc::clone(&self.persist_jobs_in_flight);
         let _ = tokio::task::spawn_blocking(move || {
-            struct Decrement(Arc<AtomicUsize>);
-            impl Drop for Decrement {
-                fn drop(&mut self) {
-                    self.0.fetch_sub(1, Ordering::SeqCst);
-                }
-            }
             let _guard = Decrement(counter);
             let _ = job();
         })
         .await;
     }
 
-    /// Bounded quit wait for off-runtime persist jobs, called while this
-    /// process still owns the IPC pipe (same successor protection as
-    /// `wait_for_state_writer`): a job still writing must not rename its
-    /// snapshot over a successor instance's newer state file.
     /// Marks quit intake closed (see `shutting_down`); called before the
     /// pause/flush sequence so every activation path observes it.
     pub fn begin_shutdown(&self) {
@@ -138,12 +147,6 @@ impl DownloadEngine {
         }
         let counter = Arc::clone(&self.deletion_jobs_in_flight);
         self.runtime.spawn_blocking(move || {
-            struct Decrement(Arc<AtomicUsize>);
-            impl Drop for Decrement {
-                fn drop(&mut self) {
-                    self.0.fetch_sub(1, Ordering::SeqCst);
-                }
-            }
             let _dec = Decrement(counter);
             for path in paths {
                 let _ = fs::remove_file(path);
@@ -151,39 +154,22 @@ impl DownloadEngine {
         });
     }
 
-    /// Bounded wait for tracked deletion jobs (quit path, before pipe release).
     /// Bounded wait for in-flight Remote-ZIP inspect/extract jobs (quit path).
     pub fn wait_for_zip_jobs(&self, timeout: Duration) -> bool {
-        let deadline = Instant::now() + timeout;
-        while self.zip_jobs_in_flight.load(Ordering::SeqCst) > 0 {
-            if Instant::now() >= deadline {
-                return false;
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        true
+        wait_for_counter_zero(&self.zip_jobs_in_flight, timeout)
     }
 
+    /// Bounded wait for tracked deletion jobs (quit path, before pipe release).
     pub fn wait_for_deletion_jobs(&self, timeout: Duration) -> bool {
-        let deadline = Instant::now() + timeout;
-        while self.deletion_jobs_in_flight.load(Ordering::SeqCst) > 0 {
-            if Instant::now() >= deadline {
-                return false;
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        true
+        wait_for_counter_zero(&self.deletion_jobs_in_flight, timeout)
     }
 
+    /// Bounded quit wait for off-runtime persist jobs, called while this
+    /// process still owns the IPC pipe (same successor protection as
+    /// `wait_for_state_writer`): a job still writing must not rename its
+    /// snapshot over a successor instance's newer state file.
     pub fn wait_for_persist_jobs(&self, timeout: Duration) -> bool {
-        let deadline = Instant::now() + timeout;
-        while self.persist_jobs_in_flight.load(Ordering::SeqCst) > 0 {
-            if Instant::now() >= deadline {
-                return false;
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        true
+        wait_for_counter_zero(&self.persist_jobs_in_flight, timeout)
     }
 
     /// UI-triggered mutations mark the state dirty; the worker debounces and coalesces writes.
@@ -225,12 +211,6 @@ impl DownloadEngine {
         }
         let counter = Arc::clone(&self.deletion_jobs_in_flight);
         self.runtime.spawn_blocking(move || {
-            struct Decrement(Arc<AtomicUsize>);
-            impl Drop for Decrement {
-                fn drop(&mut self) {
-                    self.0.fetch_sub(1, Ordering::SeqCst);
-                }
-            }
             let _dec = Decrement(counter);
             crate::core::task::sweep_stale_download_artifacts(&dir);
         });

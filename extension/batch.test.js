@@ -71,6 +71,33 @@ assert.deepStrictEqual(withHuge.skippedUrls, ["https://example.com/huge.bin"]);
   assert.strictEqual(skippedResult.ok, false);
   assert.ok(skippedResult.error.includes("were skipped"), skippedResult.error);
   assert.strictEqual(skippedResult.accepted, 1);
+  // Partial acceptance inside a single batch must not claim all URLs were queued.
+  const serverPartial = await sendBatches(
+    [[{ url: "https://a/1" }, { url: "https://a/2" }, { url: "https://a/3" }]],
+    async () => ({
+      ok: false,
+      added: 2,
+      failed: 1,
+      error: "queued 2 of 3 downloads (1 failed: bad url)",
+    })
+  );
+  assert.deepStrictEqual(serverPartial, {
+    ok: false,
+    error: "queued 2 of 3 downloads (1 failed: bad url)",
+    accepted: 2,
+    queuedUrls: [],
+  });
+  // Even if an older/misbehaving reply sets ok:true with failed>0, treat it as a failure.
+  const okWithFailed = await sendBatches(
+    [[{ url: "https://a/1" }, { url: "https://a/2" }]],
+    async () => ({ ok: true, added: 1, failed: 1 })
+  );
+  assert.deepStrictEqual(okWithFailed, {
+    ok: false,
+    error: "1 item(s) could not be queued",
+    accepted: 1,
+    queuedUrls: [],
+  });
   console.log("batch send test PASS");
 })().catch((err) => {
   console.error(err);

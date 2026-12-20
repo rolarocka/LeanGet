@@ -77,6 +77,8 @@ impl SettingsView {
                             .text_size(px(13.0))
                             .child(
                                 div()
+                                    .flex_1()
+                                    .min_w_0()
                                     .line_clamp(1)
                                     .text_ellipsis()
                                     .id(("rule-summary", idx))
@@ -85,6 +87,7 @@ impl SettingsView {
                             )
                             .child(
                                 div()
+                                    .flex_none()
                                     .flex()
                                     .items_center()
                                     .gap_1()

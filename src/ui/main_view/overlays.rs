@@ -142,6 +142,7 @@ impl MainView {
                     .border_1()
                     .border_color(theme.hairline)
                     .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(gpui::MouseButton::Right, |_, _, cx| cx.stop_propagation())
                     .when(is_completed, |m| {
                         let open_row = Arc::clone(&item);
                         let rev_row = Arc::clone(&item);
@@ -509,12 +510,15 @@ impl MainView {
                                 .flex()
                                 .items_center()
                                 .justify_between()
+                                .gap_2()
                                 .px_3()
                                 .py_2()
                                 .border_b_1()
                                 .border_color(theme.hairline)
                                 .child(
                                     div()
+                                        .flex_1()
+                                        .min_w_0()
                                         .flex()
                                         .flex_col()
                                         .gap_0p5()
@@ -536,18 +540,21 @@ impl MainView {
                                                 )),
                                         ),
                                 )
-                                .child(focus_button(
-                                    row_button(theme, "zip-close", "Close").on_click(cx.listener(
-                                        |this, _, _, cx| {
-                                            this.close_zip_preview(cx);
-                                        },
-                                    )),
-                                    &zip_close_handle,
-                                    zip_close_handle.is_focused(window),
-                                    theme,
-                                    cx,
-                                    |this, cx| this.close_zip_preview(cx),
-                                )),
+                                .child(
+                                    focus_button(
+                                        row_button(theme, "zip-close", "Close").on_click(
+                                            cx.listener(|this, _, _, cx| {
+                                                this.close_zip_preview(cx);
+                                            }),
+                                        ),
+                                        &zip_close_handle,
+                                        zip_close_handle.is_focused(window),
+                                        theme,
+                                        cx,
+                                        |this, cx| this.close_zip_preview(cx),
+                                    )
+                                    .flex_none(),
+                                ),
                         )
                         .child(if entry_count == 0 {
                             div()

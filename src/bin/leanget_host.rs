@@ -38,6 +38,9 @@ const PIPE_EXCHANGE_TIMEOUT: Duration = Duration::from_secs(PIPE_EXCHANGE_TIMEOU
 enum ForwardError {
     /// No server is listening yet (or the pipe name is not published): safe to launch/retry.
     NotRunning(String),
+    /// The pipe exists or opening it failed with a non-not-found OS error (e.g. access denied
+    /// or persistently busy): do not spawn a duplicate LeanGet instance.
+    ConnectFailed(String),
     /// We connected, but the server is not trustworthy or the exchange failed: retrying is futile.
     Fatal(String),
 }
@@ -45,7 +48,9 @@ enum ForwardError {
 impl ForwardError {
     fn into_message(self) -> String {
         match self {
-            ForwardError::NotRunning(message) | ForwardError::Fatal(message) => message,
+            ForwardError::NotRunning(message)
+            | ForwardError::ConnectFailed(message)
+            | ForwardError::Fatal(message) => message,
         }
     }
 }
@@ -62,7 +67,22 @@ fn classify_probe(result: Result<String, ForwardError>) -> ProbeOutcome {
     match result {
         Ok(response) => ProbeOutcome::Done(response),
         Err(ForwardError::NotRunning(_)) => ProbeOutcome::Retry,
-        Err(ForwardError::Fatal(message)) => ProbeOutcome::Abort(message),
+        Err(ForwardError::ConnectFailed(message) | ForwardError::Fatal(message)) => {
+            ProbeOutcome::Abort(message)
+        }
+    }
+}
+
+fn is_pipe_not_found(err: &std::io::Error) -> bool {
+    matches!(err.raw_os_error(), Some(2) | Some(3))
+}
+
+fn classify_open_error(pipe_name: &str, err: &std::io::Error) -> ForwardError {
+    let message = format!("could not connect to {pipe_name}: {err}");
+    if is_pipe_not_found(err) {
+        ForwardError::NotRunning(message)
+    } else {
+        ForwardError::ConnectFailed(message)
     }
 }
 
@@ -157,20 +177,22 @@ fn forward_with_discovery(payload: &[u8]) -> Result<String, ForwardError> {
 
     launch_leanget_if_needed().map_err(ForwardError::Fatal)?;
     let deadline = Instant::now() + Duration::from_secs(DISCOVERY_TIMEOUT_SECS);
+    let mut last_connect_err = None;
     loop {
         if let Some(name) = published_pipe_name() {
-            match classify_probe(forward_to_pipe(
-                &name,
-                payload,
-                Duration::from_millis(300),
-                true,
-            )) {
-                ProbeOutcome::Done(response) => return Ok(response),
-                ProbeOutcome::Abort(message) => return Err(ForwardError::Fatal(message)),
-                ProbeOutcome::Retry => {}
+            match forward_to_pipe(&name, payload, Duration::from_millis(300), true) {
+                Ok(response) => return Ok(response),
+                Err(ForwardError::Fatal(message)) => return Err(ForwardError::Fatal(message)),
+                Err(ForwardError::ConnectFailed(message)) => {
+                    last_connect_err = Some(message);
+                }
+                Err(ForwardError::NotRunning(_)) => {}
             }
         }
         if Instant::now() >= deadline {
+            if let Some(message) = last_connect_err {
+                return Err(ForwardError::ConnectFailed(message));
+            }
             return Err(ForwardError::NotRunning(
                 "LeanGet did not publish an IPC pipe".to_string(),
             ));
@@ -265,16 +287,11 @@ fn open_pipe_with_retry(
         match OpenOptions::new().read(true).write(true).open(pipe_name) {
             Ok(file) => return Ok(file),
             Err(err) => {
-                let not_found = err.raw_os_error() == Some(2);
-                if !retry_not_found && not_found {
-                    return Err(ForwardError::NotRunning(format!(
-                        "could not connect to {pipe_name}: {err}"
-                    )));
+                if !retry_not_found && is_pipe_not_found(&err) {
+                    return Err(classify_open_error(pipe_name, &err));
                 }
                 if Instant::now() >= deadline {
-                    return Err(ForwardError::NotRunning(format!(
-                        "could not connect to {pipe_name}: {err}"
-                    )));
+                    return Err(classify_open_error(pipe_name, &err));
                 }
                 std::thread::sleep(Duration::from_millis(50));
             }
@@ -471,6 +488,14 @@ mod tests {
             matches!(fatal, ProbeOutcome::Abort(ref message) if message == "bad pipe owner"),
             "{fatal:?}"
         );
+        // A non-not-found connect error must not trigger launching a duplicate LeanGet.
+        let connect_failed = classify_probe(Err(ForwardError::ConnectFailed(
+            "access denied".to_string(),
+        )));
+        assert!(
+            matches!(connect_failed, ProbeOutcome::Abort(ref message) if message == "access denied"),
+            "{connect_failed:?}"
+        );
         // A missing pipe is the only case that may launch/retry LeanGet.
         let not_running = classify_probe(Err(ForwardError::NotRunning(
             "pipe not published".to_string(),
@@ -494,9 +519,37 @@ mod tests {
             "missing"
         );
         assert_eq!(
+            ForwardError::ConnectFailed("busy".to_string()).into_message(),
+            "busy"
+        );
+        assert_eq!(
             ForwardError::Fatal("malformed".to_string()).into_message(),
             "malformed"
         );
+    }
+
+    #[test]
+    fn open_errors_classify_not_found_separately_from_other_os_errors() {
+        for code in [2, 3] {
+            let err = std::io::Error::from_raw_os_error(code);
+            assert!(
+                matches!(
+                    classify_open_error(r"\\.\pipe\test", &err),
+                    ForwardError::NotRunning(_)
+                ),
+                "OS error {code} must classify as NotRunning"
+            );
+        }
+        for code in [5, 231] {
+            let err = std::io::Error::from_raw_os_error(code);
+            assert!(
+                matches!(
+                    classify_open_error(r"\\.\pipe\test", &err),
+                    ForwardError::ConnectFailed(_)
+                ),
+                "OS error {code} must classify as ConnectFailed"
+            );
+        }
     }
 
     #[test]

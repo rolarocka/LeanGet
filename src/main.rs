@@ -23,7 +23,7 @@ use leanget::core::model::{AddDownloadRequest, DownloadId, DownloadStatus};
 use leanget::io::diag;
 use leanget::io::ipc::{
     HandlerSlot, IpcCommand, IpcError, IpcResponse, IpcServer, discard_stale_discovery_file,
-    generate_pipe_name, published_pipe_name, send_ipc_command, try_claim_pipe_name,
+    generate_pipe_name, published_pipe_name, send_ipc_command_with_timeout, try_claim_pipe_name,
     unpublish_pipe_name, valid_claim_is_stale,
 };
 use leanget::io::persist::ConfigPersister;
@@ -148,16 +148,29 @@ fn forward_to_running_with<S: Fn(&str) -> bool>(
     claim_is_stale: S,
 ) -> ForwardOutcome {
     let stale_after = Instant::now() + stale_wait;
+    let mut last_still_starting: Option<String> = None;
     loop {
-        match send_ipc_command(pipe_name, cmd) {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero()
+            && let Some(msg) = last_still_starting
+        {
+            return ForwardOutcome::Rejected(msg);
+        }
+        match send_ipc_command_with_timeout(pipe_name, cmd, remaining) {
             Ok(resp) if resp.ok => return ForwardOutcome::Delivered,
             Ok(resp) => {
                 let msg = resp
                     .error
                     .unwrap_or_else(|| "running instance rejected command".to_string());
-                if msg.contains("still starting") && Instant::now() < deadline {
-                    std::thread::sleep(Duration::from_millis(100));
-                    continue;
+                if msg.contains("still starting") {
+                    last_still_starting = Some(msg.clone());
+                    if Instant::now() < deadline {
+                        std::thread::sleep(
+                            Duration::from_millis(100)
+                                .min(deadline.saturating_duration_since(Instant::now())),
+                        );
+                        continue;
+                    }
                 }
                 return ForwardOutcome::Rejected(msg);
             }
@@ -168,27 +181,37 @@ fn forward_to_running_with<S: Fn(&str) -> bool>(
                 // only once it is clearly old and unchanged; until the deadline, keep waiting
                 // for the pipe to appear and then fail closed instead of taking over.
                 if Instant::now() < stale_after {
-                    std::thread::sleep(Duration::from_millis(100));
+                    std::thread::sleep(
+                        Duration::from_millis(100)
+                            .min(deadline.saturating_duration_since(Instant::now())),
+                    );
                     continue;
                 }
                 if claim_is_stale(pipe_name) {
                     return ForwardOutcome::Stale;
                 }
                 if Instant::now() < deadline {
-                    std::thread::sleep(Duration::from_millis(100));
+                    std::thread::sleep(
+                        Duration::from_millis(100)
+                            .min(deadline.saturating_duration_since(Instant::now())),
+                    );
                     continue;
                 }
-                return ForwardOutcome::Rejected(
-                    "the running instance is still starting (its pipe is not bound yet)"
-                        .to_string(),
-                );
+                return ForwardOutcome::Rejected(last_still_starting.unwrap_or_else(|| {
+                    "the running instance is still starting (its pipe is not bound yet)".to_string()
+                }));
             }
             Err(err) => {
                 if Instant::now() < deadline {
-                    std::thread::sleep(Duration::from_millis(100));
+                    std::thread::sleep(
+                        Duration::from_millis(100)
+                            .min(deadline.saturating_duration_since(Instant::now())),
+                    );
                     continue;
                 }
-                return ForwardOutcome::Rejected(err.to_string());
+                return ForwardOutcome::Rejected(
+                    last_still_starting.unwrap_or_else(|| err.to_string()),
+                );
             }
         }
     }
@@ -559,15 +582,32 @@ fn main() -> ExitCode {
                 }
             }
             IpcCommand::AddBatch { items } => {
-                let (added, first_url, last_err) = shared_ipc.engine.add_downloads_batch(items);
+                let total = items.len();
+                let (added, first_url, first_err) = shared_ipc.engine.add_downloads_batch(items);
                 let first_url = first_url.unwrap_or_default();
+                let failed = total.saturating_sub(added);
                 if added > 0 {
-                    let label = format!("{added} downloads queued");
+                    let label = if failed > 0 {
+                        format!("{added} of {total} downloads queued")
+                    } else {
+                        format!("{added} downloads queued")
+                    };
                     notify_intake_mode(&shared_ipc, &tray_ipc, &first_url, &label);
-                    IpcResponse::ok()
+                }
+                if added > 0 && failed == 0 {
+                    IpcResponse::batch_result(added, 0, None)
+                } else if added > 0 {
+                    let reason = first_err.map(|e| format!(": {e}")).unwrap_or_default();
+                    IpcResponse::batch_result(
+                        added,
+                        failed,
+                        Some(format!(
+                            "queued {added} of {total} downloads ({failed} failed{reason})"
+                        )),
+                    )
                 } else {
                     IpcResponse::err(
-                        last_err.unwrap_or_else(|| "no valid URLs in batch".to_string()),
+                        first_err.unwrap_or_else(|| "no valid URLs in batch".to_string()),
                     )
                 }
             }
@@ -850,15 +890,18 @@ fn main() -> ExitCode {
     // or mutate state after the final flushes. The engine gate goes with it:
     // tray callbacks, the resume thread and the schedule tick check it in
     // schedule_queue/add_download and stay inert from here on.
-    // Auto-clear must run before the shutdown gate: clear_completed
-    // (rightly) refuses mutations during teardown.
+    // Refuse new IPC commands first (and wait out any in-flight dispatch) before
+    // auto-clearing completed rows, so nothing new arrives over IPC between the
+    // clear and the engine shutdown gate. `clear_completed` still runs before
+    // `engine.begin_shutdown()` because `src/core/engine/queue.rs` refuses
+    // mutations once `shutting_down` is set.
+    if let Some(server) = &ipc_server {
+        server.begin_shutdown();
+    }
     if shared.config_snapshot().auto_clear_completed_on_exit {
         engine.clear_completed();
     }
     engine.begin_shutdown();
-    if let Some(server) = &ipc_server {
-        server.begin_shutdown();
-    }
     let shutdown_deadline = Instant::now() + QUIT_TOTAL_BUDGET;
     engine.pause_all();
     engine.wait_for_active_tasks(QUIT_GRACE);

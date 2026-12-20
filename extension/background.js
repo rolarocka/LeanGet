@@ -20,6 +20,9 @@ const DEFAULT_SETTINGS = {
 let altBypass = null; // { tabId, url, until } from the Alt+Clicked link
 // Last loaded settings; `null` until the first async load completes (cold worker wake).
 let cachedSettings = null;
+// Monotonic counter so an older async `getSettings()` resolution never clobbers a newer
+// refresh or `storage.onChanged` update.
+let settingsVersion = 0;
 
 async function getSettings() {
   const stored = await chrome.storage.local.get(DEFAULT_SETTINGS);
@@ -34,8 +37,12 @@ async function getSettings() {
 }
 
 async function refreshCachedSettings() {
+  const version = ++settingsVersion;
   try {
-    cachedSettings = await getSettings();
+    const loaded = await getSettings();
+    if (version === settingsVersion) {
+      cachedSettings = loaded;
+    }
   } catch {
     // Keep the previous cache (or null) so the next download retries the load.
   }
@@ -52,6 +59,7 @@ chrome.storage.onChanged.addListener((changes, area) => {
     void refreshCachedSettings();
     return;
   }
+  settingsVersion += 1;
   const next = { ...cachedSettings };
   if ("enabled" in changes) next.enabled = Boolean(changes.enabled.newValue);
   if ("minSizeMB" in changes) {
@@ -237,8 +245,17 @@ chrome.downloads.onCreated.addListener(async (item) => {
 
   let handedOff = false;
   try {
-    const settings = cachedSettings || (await getSettings());
-    cachedSettings = settings;
+    let settings = cachedSettings;
+    if (!settings) {
+      const version = ++settingsVersion;
+      const loaded = await getSettings();
+      if (version === settingsVersion) {
+        cachedSettings = loaded;
+        settings = loaded;
+      } else {
+        settings = cachedSettings || loaded;
+      }
+    }
     const eligible = LeanGetEligibility.shouldIntercept({
       settings,
       targetUrl,

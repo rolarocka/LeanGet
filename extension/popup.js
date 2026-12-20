@@ -228,8 +228,16 @@ async function initBatchGrabber(activeTab) {
         referrer: activeTab?.url || null,
       });
       if (resp && resp.ok === true) {
-        statusEl.className = "status ok";
-        statusEl.textContent = `Queued ${resp.count ?? chosen.length} downloads in LeanGet.`;
+        const total = resp.count ?? chosen.length;
+        const accepted = typeof resp.accepted === "number" ? resp.accepted : total;
+        if (accepted < total) {
+          statusEl.className = "status err";
+          statusEl.textContent =
+            resp.error || `Queued ${accepted} of ${total} downloads in LeanGet.`;
+        } else {
+          statusEl.className = "status ok";
+          statusEl.textContent = `Queued ${accepted} downloads in LeanGet.`;
+        }
       } else {
         statusEl.className = "status err";
         const queued = Array.isArray(resp?.queuedUrls) ? resp.queuedUrls : [];
@@ -237,7 +245,9 @@ async function initBatchGrabber(activeTab) {
           // Leave only the missing links selected, so "Send" again completes the batch.
           for (const url of queued) selected.delete(url);
           renderLinks();
-          statusEl.textContent = `Queued ${queued.length} of ${resp.count}. ${resp.error} The rest stays selected.`;
+          const reported =
+            typeof resp.accepted === "number" ? resp.accepted : queued.length;
+          statusEl.textContent = `Queued ${reported} of ${resp.count}. ${resp.error} The rest stays selected.`;
         } else {
           statusEl.textContent = resp?.error || "Batch send failed.";
         }
