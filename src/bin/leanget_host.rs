@@ -712,6 +712,75 @@ mod tests {
         );
     }
 
+    /// Creates a discovery fixture with the production claim DACL (protected:
+    /// current user + SYSTEM + Administrators) instead of inheriting the temp
+    /// directory DACL via `fs::write`. Under a full administrator token (GitHub
+    /// Windows runners) plain files are owned by BUILTIN\Administrators, and
+    /// `read_discovery_handle_safe` rightly refuses BA-owned files whose DACL
+    /// is not exactly this template.
+    fn write_discovery_fixture(path: &Path, content: &[u8]) {
+        use std::io::Write as _;
+        use std::os::windows::ffi::OsStrExt;
+        use std::os::windows::io::FromRawHandle;
+        use windows::Win32::Foundation::{FALSE, GENERIC_WRITE, HLOCAL, LocalFree};
+        use windows::Win32::Security::Authorization::{
+            ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+        };
+        use windows::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
+        use windows::Win32::Storage::FileSystem::{
+            CREATE_NEW, CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ,
+        };
+        use windows::core::{HSTRING, PCWSTR};
+
+        let _ = std::fs::remove_file(path);
+        let sid = ipc_trust::current_user_sid_string().expect("current user SID");
+        let sddl = HSTRING::from(format!("D:P(A;;GA;;;{sid})(A;;GA;;;SY)(A;;GA;;;BA)"));
+        let mut descriptor = PSECURITY_DESCRIPTOR::default();
+        // SAFETY: `sddl` is a valid NUL-terminated SDDL string; `descriptor` receives
+        // a LocalAlloc allocation freed below once CreateFileW has copied the DACL.
+        unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                &sddl,
+                SDDL_REVISION_1,
+                &mut descriptor,
+                None,
+            )
+            .expect("template DACL descriptor");
+        }
+        let attrs = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: descriptor.0,
+            bInheritHandle: FALSE,
+        };
+        let wide: Vec<u16> = path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        // SAFETY: `wide` is NUL-terminated; `attrs` points at the live descriptor
+        // for the duration of the call, which copies the DACL into the new file.
+        let handle = unsafe {
+            CreateFileW(
+                PCWSTR(wide.as_ptr()),
+                GENERIC_WRITE.0,
+                FILE_SHARE_READ,
+                Some(&attrs),
+                CREATE_NEW,
+                FILE_ATTRIBUTE_NORMAL,
+                None,
+            )
+        }
+        .expect("create discovery fixture");
+        // SAFETY: `descriptor` was allocated by the conversion above and ownership
+        // stays with this scope; CreateFileW has copied the DACL by now.
+        unsafe {
+            let _ = LocalFree(Some(HLOCAL(descriptor.0)));
+        }
+        // SAFETY: `handle` is a valid owned file handle returned by CreateFileW.
+        let mut file = unsafe { std::fs::File::from_raw_handle(handle.0 as _) };
+        file.write_all(content).expect("write discovery fixture");
+    }
+
     #[test]
     fn discovery_file_reader_reads_owned_regular_file_and_enforces_cap() {
         let dir = std::env::temp_dir().join(format!("leanget_host_disc_{}", std::process::id()));
@@ -719,7 +788,7 @@ mod tests {
         std::fs::create_dir_all(&dir).expect("mkdir");
         let path = dir.join("ipc-pipe");
         let pipe_name = r"\\.\pipe\LeanGet.IPC.0123456789abcdef0123456789abcdef";
-        std::fs::write(&path, pipe_name).expect("write");
+        write_discovery_fixture(&path, pipe_name.as_bytes());
 
         assert_eq!(
             ipc_trust::read_discovery_file_safe(&path, 4096).as_deref(),
