@@ -1415,10 +1415,12 @@ impl MiniRowCache {
                 0.0
             })
             .clamp(0.0, 1.0);
-        let frac_bits = frac.to_bits();
-        if self.percent_key != Some(frac_bits) {
-            self.percent_key = Some(frac_bits);
-            self.percent_text = SharedString::from(format!("{:.0}%", frac * 100.0));
+        // Key at the displayed precision (`{:.0}%` of `frac * 100`): the raw `frac` bit
+        // pattern would rebuild the percent text on every sub-percent progress tick.
+        let percent = (frac * 100.0).round() as u32;
+        if self.percent_key != Some(percent) {
+            self.percent_key = Some(percent);
+            self.percent_text = SharedString::from(format!("{percent}%"));
         }
         let status_matches = self
             .status_key
