@@ -459,6 +459,25 @@ async fn drain_pending_single_stream(
     }
 }
 
+/// Drains the in-flight single-stream write; on error truncates `.part` back to the
+/// committed offset (P3-1, see [`truncate_part_to_committed_offset`]) and returns the
+/// error. The front buffer is not flushed on that path (partial-write gap risk).
+async fn drain_pending_single_stream_or_truncate(
+    file: &Arc<File>,
+    pending: &mut Option<PendingSingleStreamWrite>,
+    spare_buf: &mut Vec<u8>,
+    offset: &mut u64,
+    live_bytes: &Arc<AtomicU64>,
+) -> Result<(), TaskAbort> {
+    match drain_pending_single_stream(pending, spare_buf, offset, live_bytes).await {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            truncate_part_to_committed_offset(file, *offset).await;
+            Err(err)
+        }
+    }
+}
+
 /// Flushes the single-stream write buffer through the blocking pool and advances the offset.
 async fn flush_single_stream(
     file: &Arc<File>,
@@ -478,9 +497,40 @@ async fn flush_single_stream(
     Ok(())
 }
 
-/// Drains the in-flight write first, then flushes the front buffer so single-stream writes stay
-/// strictly ordered and every byte received before an exit lands before `offset` is published
-/// (P-14). Used on pause, cancel/remove, timeout, stream error and EOF/completion.
+/// Best-effort truncate of `.part` to the committed offset after a failed single-stream
+/// drain/flush (P3-1). A failed pending write may have landed partial bytes beyond the
+/// committed `offset` while the front buffer is dropped unflushed, so without this the
+/// file stays longer than the offset the row reports. The front buffer is deliberately
+/// not flushed on that path: the partial pending write makes the bytes after it
+/// unaligned (flushing would risk a gap/hole), and a retry truncates anyway.
+async fn truncate_part_to_committed_offset(file: &Arc<File>, committed_offset: u64) {
+    let file = Arc::clone(file);
+    let result = tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+        // Only shrink: `set_len` to a larger size would zero-extend past valid data.
+        if file.metadata()?.len() > committed_offset {
+            file.set_len(committed_offset)
+        } else {
+            Ok(())
+        }
+    })
+    .await;
+    match result {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => crate::io::diag::note(&format!(
+            "failed to truncate .part to committed offset {committed_offset} after a \
+             single-stream write error: {err}"
+        )),
+        Err(join_err) => crate::io::diag::note(&format!(
+            "truncate task for .part at committed offset {committed_offset} failed: {join_err}"
+        )),
+    }
+}
+
+/// Drains the in-flight write (truncating `.part` to the committed offset on error,
+/// P3-1), then flushes the front buffer so single-stream writes stay strictly ordered
+/// and every byte received before an exit lands before `offset` is published (P-14).
+/// Used on pause, cancel/remove, timeout, stream error and EOF/completion; the
+/// pause/cancel-remove exits only follow a successful drain+flush here.
 async fn drain_and_flush_single_stream(
     file: &Arc<File>,
     pending: &mut Option<PendingSingleStreamWrite>,
@@ -489,8 +539,12 @@ async fn drain_and_flush_single_stream(
     offset: &mut u64,
     live_bytes: &Arc<AtomicU64>,
 ) -> Result<(), TaskAbort> {
-    drain_pending_single_stream(pending, spare_buf, offset, live_bytes).await?;
-    flush_single_stream(file, write_buf, offset, live_bytes).await
+    drain_pending_single_stream_or_truncate(file, pending, spare_buf, offset, live_bytes).await?;
+    if let Err(err) = flush_single_stream(file, write_buf, offset, live_bytes).await {
+        truncate_part_to_committed_offset(file, *offset).await;
+        return Err(err);
+    }
+    Ok(())
 }
 
 /// How often running segments force their bytes and resume metadata to disk. Each round flushes
@@ -1107,7 +1161,7 @@ impl DownloadEngine {
                                         // `bytes_this_attempt` (which includes buffered and
                                         // in-flight bytes), so an in-flight blocking write
                                         // never blocks the async read loop on the bounds lock.
-                                        let accepted_limit = seg
+                                        let mut accepted_limit = seg
                                             .len
                                             .load(Ordering::Acquire)
                                             .saturating_sub(downloaded_before)
@@ -1136,6 +1190,16 @@ impl DownloadEngine {
                                                     drain_pending_write(&mut pending, &mut spare_buf)
                                                         .await
                                                         .map_err(AttemptFailure::Fatal)?;
+                                                // P3-2: the drain await can interleave with
+                                                // `claim_or_steal_segment` shrinking this
+                                                // segment (`seg.len`/bounds end), leaving the
+                                                // cap computed for this chunk stale; recompute
+                                                // it (same formula) before copying more bytes.
+                                                accepted_limit = seg
+                                                    .len
+                                                    .load(Ordering::Acquire)
+                                                    .saturating_sub(downloaded_before)
+                                                    .min(segment_len);
                                                 if prev_done {
                                                     // The previous write reached the segment
                                                     // end; the bytes buffered now lie beyond it.
@@ -1463,8 +1527,14 @@ impl DownloadEngine {
             // publish its first progress only at EOF. `is_finished` keeps this a cheap poll: a
             // still-running write is left alone and drained by the next hand-off or exit.
             if pending.as_ref().is_some_and(|p| p.handle.is_finished()) {
-                drain_pending_single_stream(&mut pending, &mut spare_buf, &mut offset, live_bytes)
-                    .await?;
+                drain_pending_single_stream_or_truncate(
+                    &file,
+                    &mut pending,
+                    &mut spare_buf,
+                    &mut offset,
+                    live_bytes,
+                )
+                .await?;
             }
             tokio::select! {
                 biased;
@@ -1586,7 +1656,8 @@ impl DownloadEngine {
                             // Drain the previous in-flight write first: writes stay strictly
                             // ordered and the hand-off uses the committed offset. Then swap to
                             // the spare buffer so the next read overlaps this disk write.
-                            drain_pending_single_stream(
+                            drain_pending_single_stream_or_truncate(
+                                &file,
                                 &mut pending,
                                 &mut spare_buf,
                                 &mut offset,

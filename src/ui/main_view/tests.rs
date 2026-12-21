@@ -232,6 +232,7 @@ fn reauth_is_not_offered_for_rate_limits_or_server_errors() {
     assert!(!offers_reauth("HTTP 503 Service Unavailable", true));
     assert!(!offers_reauth("request header timeout after 30s", true));
     assert!(!offers_reauth("HTTP 429 Too Many Requests", false));
+    assert!(!offers_reauth("http 503 service unavailable", true));
 }
 
 #[test]
@@ -242,6 +243,9 @@ fn reauth_is_offered_for_auth_failures_and_cookie_rows() {
     assert!(offers_reauth("server returned a web page", false));
     assert!(offers_reauth("HTTP 404 Not Found", true));
     assert!(!offers_reauth("HTTP 404 Not Found", false));
+    assert!(offers_reauth("HTTP 407 Proxy Authentication Required", false));
+    assert!(offers_reauth("Access Denied", false));
+    assert!(offers_reauth("Proxy Authentication Required", false));
 }
 
 #[test]
@@ -252,6 +256,25 @@ fn reauth_checks_mixed_case_errors_without_lowercasing() {
     assert!(offers_reauth("COOKIE expired", false));
     assert!(offers_reauth("HTTP 403", true));
     assert!(offers_reauth("Web Page returned", false));
+}
+
+#[test]
+fn row_status_cache_finalizing_without_start_ignores_clock_ticks() {
+    let mut finalizing = status_item(DownloadStatus::Finalizing);
+    finalizing.post_phase = Some(PostPhase::Hashing);
+    // Without `post_started_unix` the label is constant, so clock ticks keep the cache valid.
+    let key = RowStatusCache::capture(&finalizing, 0, false, 0, 100);
+    assert!(
+        key.matches(&finalizing, 0, false, 0, 200),
+        "no post start: clock tick must not invalidate finalizing text"
+    );
+    finalizing.post_started_unix = Some(95);
+    let started_key = RowStatusCache::capture(&finalizing, 0, false, 0, 100);
+    assert!(started_key.matches(&finalizing, 0, false, 0, 100));
+    assert!(
+        !started_key.matches(&finalizing, 0, false, 0, 101),
+        "with post start: elapsed tick invalidates finalizing text"
+    );
 }
 
 fn status_item(status: DownloadStatus) -> DownloadItem {
