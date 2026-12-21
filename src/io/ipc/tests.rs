@@ -27,6 +27,21 @@ fn test_pipe_name(tag: &str) -> String {
     )
 }
 
+/// Writes a discovery-file fixture the way production claims do: exclusively
+/// created with the protected current-user template DACL
+/// (`create_private_claim_file`). Plain `fs::write` inherits the temp
+/// directory's DACL, which the BA-owned branch of `read_discovery_handle_safe`
+/// rightly refuses when the test process runs with a full administrator token
+/// (its files are owned by BUILTIN\Administrators) - as on GitHub's Windows
+/// runners, unlike a filtered-token developer shell. Rewrites of an existing
+/// fixture keep its DACL and can use plain `fs::write`.
+fn write_discovery_fixture(path: &Path, content: &[u8]) {
+    use std::io::Write as _;
+    let _ = fs::remove_file(path);
+    let mut file = create_private_claim_file(path).expect("create discovery fixture");
+    file.write_all(content).expect("write discovery fixture");
+}
+
 fn ok_handler(_cmd: IpcCommand) -> IpcResponse {
     IpcResponse::ok()
 }
@@ -55,7 +70,7 @@ fn oversized_ipc_batch_is_rejected_not_truncated() {
 fn valid_claim_is_stale_only_when_old_and_unchanged() {
     let path = std::env::temp_dir().join(format!("leanget-ipc-valid-claim-{}", std::process::id()));
     let name = format!("{PIPE_NAME_PREFIX}0123abcd");
-    fs::write(&path, &name).expect("write claim");
+    write_discovery_fixture(&path, name.as_bytes());
     let modified = fs::metadata(&path)
         .expect("metadata")
         .modified()
@@ -98,7 +113,7 @@ fn stale_valid_claim_removal_rechecks_pipe_liveness_immediately_before_removing(
     let path =
         std::env::temp_dir().join(format!("leanget-ipc-stale-recheck-{}", std::process::id()));
     let name = format!("{PIPE_NAME_PREFIX}4567abcd");
-    fs::write(&path, &name).expect("write claim");
+    write_discovery_fixture(&path, name.as_bytes());
     OpenOptions::new()
         .write(true)
         .open(&path)
@@ -551,7 +566,7 @@ fn stale_invalid_discovery_file_is_discarded_but_valid_claims_survive() {
     };
 
     // A crash artifact: empty and old -> removed so the next start can claim.
-    fs::write(&path, b"").expect("write empty");
+    write_discovery_fixture(&path, b"");
     age(&path, 30);
     assert!(discard_stale_discovery_file_at(
         &path,
@@ -560,11 +575,10 @@ fn stale_invalid_discovery_file_is_discarded_but_valid_claims_survive() {
     assert!(!path.exists());
 
     // A valid claim is never removed, no matter how old.
-    fs::write(
+    write_discovery_fixture(
         &path,
-        r"\\.\pipe\LeanGet.IPC.0123456789abcdef0123456789abcdef",
-    )
-    .expect("write valid");
+        br"\\.\pipe\LeanGet.IPC.0123456789abcdef0123456789abcdef",
+    );
     age(&path, 3600);
     assert!(!discard_stale_discovery_file_at(
         &path,
