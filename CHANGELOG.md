@@ -8,6 +8,24 @@ shipped in the next published release; they are kept here so the history has
 no gaps. Internal process references are intentionally omitted from new
 entries.
 
+## [0.5.2] - 2026-12-21
+
+### Fixed
+- **Batch partial success:** a partially successful Batch Grabber handoff now reports the exact URLs that were queued, so retrying from the popup never re-sends the already accepted links.
+- **Update and discovery trust:** staged update packages are measured and verified through a single write/delete-denying handle; a discovery file owned by `BUILTIN\Administrators` is accepted only with the exact protected template DACL, keeping per-user separation while allowing an elevated app to serve a non-elevated native host.
+- **Extraction hash gate:** an expected-hash mismatch or hash error now blocks auto-extraction and recycling of the finished file (the download itself still completes); junction swaps during extraction are caught by final-path verification before any byte is written, tar cancellation is checked per entry, and bounded copies reject over-budget chunks before writing them.
+- **IPC single-instance race:** pipe liveness is re-checked immediately before removing a stale discovery claim and again after claiming, closing the dual-primary window when a stalled primary resumes; request deadlines hold under trickle input, protocol versions must be strict integers in range, invalid UTF-8 requests are refused, the native host probe retries within one shrinking budget, and only JSON-object payloads are forwarded.
+- **Ranged downloads:** a single-stream write error truncates the `.part` file back to the committed offset instead of leaving unreported bytes beyond the reported progress, and the chunk cap is recomputed after hand-off; re-authentication offers also trigger on `407` responses and spelled-out authentication failures.
+- **Window close during shutdown:** tray and Mini View close requests now fall back to removing the window instead of stranding a zombie window, and legacy configs without a `close_behavior` keep the minimize-to-tray default.
+
+### Added
+- **Extension session badge:** the toolbar badge counts downloads handed off in the current browser session (green, capped at `99+`), resets when the popup opens, flashes on handoff errors and then restores the count, and can be switched off in the popup.
+- **Redirect-to-private block:** a public URL that redirects to a private or link-local IP-literal host is refused; direct downloads from private hosts (a LAN or loopback URL entered by the user) keep working.
+
+### Changed
+- **Release pipeline immutability:** published release assets can no longer be overwritten, same-tag runs queue instead of racing at publish time, the feed-signing secret is scoped to the signing step only, the publish job re-verifies `SHA256SUMS.txt` after the artifact transfer, and every job has a timeout.
+- **Packaging provenance:** `release-local.ps1` refuses dirty trees and tag/HEAD mismatches and wipes its output folder only through the guarded containment check (reparse points refused); license generation is strict about non-MIT texts without a bundled license file, and `scripts/verify.ps1` enumerates its Node suites dynamically.
+
 ## [0.5.1] - 2026-12-20
 
 ### Fixed
