@@ -134,6 +134,17 @@ pub struct IpcResponse {
     /// Number of items rejected by a batch command (`None` for non-batch commands).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failed: Option<usize>,
+    /// URLs actually queued by a batch command, in batch order (`None` for
+    /// non-batch commands and replies from older apps). Lets the extension
+    /// drop exactly those URLs from a partial-batch retry instead of
+    /// re-sending them. Additive: older clients ignore the unknown field.
+    #[serde(
+        rename = "queuedUrls",
+        alias = "queued_urls",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub queued_urls: Option<Vec<String>>,
 }
 
 impl IpcResponse {
@@ -145,6 +156,7 @@ impl IpcResponse {
             app_version: Some(env!("CARGO_PKG_VERSION").to_string()),
             added: None,
             failed: None,
+            queued_urls: None,
         }
     }
 
@@ -163,6 +175,20 @@ impl IpcResponse {
             added: Some(added),
             failed: Some(failed),
             ..Self::ok()
+        }
+    }
+
+    /// Like [`Self::batch_result`], plus the URLs that were actually queued
+    /// (in batch order) so a partial-batch retry never re-sends them.
+    pub fn batch_result_with_queued_urls(
+        added: usize,
+        failed: usize,
+        error: Option<String>,
+        queued_urls: Vec<String>,
+    ) -> Self {
+        Self {
+            queued_urls: Some(queued_urls),
+            ..Self::batch_result(added, failed, error)
         }
     }
 }
