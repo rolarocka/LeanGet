@@ -528,9 +528,7 @@ pub fn read_discovery_handle_safe(file: &mut std::fs::File, cap: usize) -> Optio
     }
     let user_sid = current_user_sid_string().ok();
     let token_owner_sid = current_token_owner_sid_string().ok();
-    let Some(owner_sid) = owner_sid else {
-        return None;
-    };
+    let owner_sid = owner_sid?;
     if owner_sid.eq_ignore_ascii_case(BUILTIN_ADMINISTRATORS_SID) {
         // BA-owned (P2-2/P3-1): `BUILTIN\Administrators` is shared by every elevated
         // account on the machine, so as an owner it identifies no user — another elevated

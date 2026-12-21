@@ -554,9 +554,7 @@ fn redact_url_userinfo_fallback(raw: &str) -> String {
         0
     };
     let authority = &without_fragment[authority_start..];
-    let segment_end = authority
-        .find(['/', '?'])
-        .map_or(authority.len(), |rel| rel);
+    let segment_end = authority.find(['/', '?']).unwrap_or(authority.len());
     let segment = &authority[..segment_end];
     if let Some(at_rel) = segment.rfind('@') {
         let at = authority_start + at_rel;
