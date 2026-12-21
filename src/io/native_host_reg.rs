@@ -165,6 +165,21 @@ pub fn offer_extension(browser: ChromiumBrowser) -> Result<bool, RegError> {
     Ok(true)
 }
 
+/// External-extension subkeys `offer_extension` may have created `update_url` values under,
+/// per browser whose store ID is actually configured (empty while no listing is live, like
+/// `offer_extension` itself). Chrome and Brave share a store ID but keep separate subkeys.
+fn offered_extension_subkeys() -> Vec<String> {
+    ChromiumBrowser::ALL
+        .iter()
+        .filter_map(|browser| {
+            browser
+                .store_extension_id()
+                .filter(|store_id| validate_extension_id(store_id))
+                .map(|store_id| browser.external_extension_subkey(store_id))
+        })
+        .collect()
+}
+
 /// Every extension ID the native host must accept: the pinned unpacked ID, the store IDs that are
 /// live, and the user's configured ID (Settings → Browser) when it is valid. Order is stable and
 /// duplicates are dropped, so the manifest only changes when the set changes.
@@ -302,6 +317,16 @@ pub fn build_manifest_json(extension_id: &str, host_exe_path: &Path) -> Result<V
     Ok(serde_json::to_vec_pretty(&manifest)?)
 }
 
+/// Prior-manifest snapshot for registration rollback (B-P3): `Absent` and `Unreadable`
+/// must not be conflated, or a failed registration would delete a prior oversize/unreadable
+/// manifest on rollback instead of leaving it alone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ManifestSnapshot {
+    Absent,
+    Present(Vec<u8>),
+    Unreadable,
+}
+
 /// HKCU and manifest-file operations behind the native-host registration, so install and
 /// uninstall cleanup can be unit-tested without writing the real registry or `%APPDATA%`.
 trait RegistrationBackend {
@@ -309,7 +334,7 @@ trait RegistrationBackend {
     fn write_default(&self, subkey: &str, value: &str) -> Result<(), RegError>;
     fn delete_key(&self, subkey: &str) -> Result<(), RegError>;
     fn delete_value(&self, subkey: &str, value_name: &str) -> Result<(), RegError>;
-    fn read_manifest(&self, path: &Path) -> Option<Vec<u8>>;
+    fn read_manifest(&self, path: &Path) -> ManifestSnapshot;
     fn write_manifest(&self, path: &Path, bytes: &[u8]) -> Result<(), RegError>;
     fn remove_manifest(&self, path: &Path) -> Result<(), RegError>;
 }
@@ -333,8 +358,16 @@ impl RegistrationBackend for WindowsBackend {
         delete_hkcu_value(subkey, value_name)
     }
 
-    fn read_manifest(&self, path: &Path) -> Option<Vec<u8>> {
-        atomic_fs::read_capped(path, 64 * 1024)
+    fn read_manifest(&self, path: &Path) -> ManifestSnapshot {
+        if let Some(bytes) = atomic_fs::read_capped(path, 64 * 1024) {
+            return ManifestSnapshot::Present(bytes);
+        }
+        // `read_capped` also returns `None` for an unreadable/oversize/reparse file; only a
+        // genuinely missing path is `Absent`, everything else must survive a rollback.
+        match std::fs::symlink_metadata(path) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => ManifestSnapshot::Absent,
+            _ => ManifestSnapshot::Unreadable,
+        }
     }
 
     fn write_manifest(&self, path: &Path, bytes: &[u8]) -> Result<(), RegError> {
@@ -397,13 +430,18 @@ fn register_native_host_with(
     );
 
     if let Err(err) = registered {
+        // Best-effort rollback: restore errors are deliberately swallowed here (as with the
+        // registry-key rollback above) so the caller sees the original registration error.
         match previous_manifest {
-            Some(bytes) => {
+            ManifestSnapshot::Present(bytes) => {
                 let _ = backend.write_manifest(manifest_path, &bytes);
             }
-            None => {
+            ManifestSnapshot::Absent => {
                 let _ = backend.remove_manifest(manifest_path);
             }
+            // B-P3: the prior manifest could not be snapshotted (unreadable/oversize), so
+            // deleting it would destroy content we never captured; leave the file alone.
+            ManifestSnapshot::Unreadable => {}
         }
         return Err(err);
     }
@@ -412,9 +450,9 @@ fn register_native_host_with(
 }
 
 /// Removes the browser-bridge registration and the login autostart value for the Velopack
-/// uninstall hook: the three native-messaging keys, `%APPDATA%\LeanGet\leanget-host.json` and the
-/// `Run` value that `set_autostart(false, ..)` deletes. User data (`config.toml`, `state.toml`,
-/// downloads) is kept.
+/// uninstall hook: the three native-messaging keys, `%APPDATA%\LeanGet\leanget-host.json`, the
+/// `Run` value that `set_autostart(false, ..)` deletes, and any store-extension `update_url`
+/// values `offer_extension` wrote. User data (`config.toml`, `state.toml`, downloads) is kept.
 ///
 /// Best-effort: every step runs even when an earlier one fails, and the first error is returned.
 pub fn unregister_native_host() -> Result<(), RegError> {
@@ -434,7 +472,20 @@ fn unregister_native_host_with(
         &mut first_err,
         backend.delete_value(RUN_SUBKEY, RUN_VALUE_NAME),
     );
+    // B-P3: also remove the `update_url` values `offer_extension` may have written (only the
+    // values, not the Extensions keys themselves, and only for configured store IDs).
+    delete_update_url_values(backend, &mut first_err, &offered_extension_subkeys());
     first_err.map_or(Ok(()), Err)
+}
+
+fn delete_update_url_values(
+    backend: &impl RegistrationBackend,
+    first_err: &mut Option<RegError>,
+    subkeys: &[String],
+) {
+    for subkey in subkeys {
+        keep_first_error(first_err, backend.delete_value(subkey, "update_url"));
+    }
 }
 
 fn keep_first_error(first: &mut Option<RegError>, result: Result<(), RegError>) {
@@ -703,6 +754,8 @@ mod tests {
         run_value: RefCell<Option<String>>,
         fail_write_subkey: RefCell<Option<String>>,
         fail_remove_manifest: Cell<bool>,
+        manifest_unreadable: Cell<bool>,
+        deleted_values: RefCell<Vec<(String, String)>>,
     }
 
     impl FakeBackend {
@@ -746,13 +799,23 @@ mod tests {
         }
 
         fn delete_value(&self, subkey: &str, value_name: &str) -> Result<(), RegError> {
-            assert_eq!((subkey, value_name), (RUN_SUBKEY, RUN_VALUE_NAME));
-            *self.run_value.borrow_mut() = None;
+            self.deleted_values
+                .borrow_mut()
+                .push((subkey.to_string(), value_name.to_string()));
+            if (subkey, value_name) == (RUN_SUBKEY, RUN_VALUE_NAME) {
+                *self.run_value.borrow_mut() = None;
+            }
             Ok(())
         }
 
-        fn read_manifest(&self, _path: &Path) -> Option<Vec<u8>> {
-            self.manifest.borrow().clone()
+        fn read_manifest(&self, _path: &Path) -> ManifestSnapshot {
+            if self.manifest_unreadable.get() {
+                return ManifestSnapshot::Unreadable;
+            }
+            match self.manifest.borrow().clone() {
+                Some(bytes) => ManifestSnapshot::Present(bytes),
+                None => ManifestSnapshot::Absent,
+            }
         }
 
         fn write_manifest(&self, _path: &Path, bytes: &[u8]) -> Result<(), RegError> {
@@ -863,6 +926,70 @@ mod tests {
             backend.manifest.borrow().as_deref(),
             Some(b"previous manifest".as_slice())
         );
+    }
+
+    #[test]
+    fn failed_registration_leaves_an_unreadable_prior_manifest_alone() {
+        // B-P3: an unreadable/oversize prior manifest is neither deleted nor "restored"
+        // on rollback; the file the failed attempt already wrote stays in place.
+        let backend = FakeBackend::with_registration(Path::new(MANIFEST));
+        backend.manifest_unreadable.set(true);
+        *backend.fail_write_subkey.borrow_mut() = Some(BROWSER_KEY_PATHS[2].to_string());
+
+        let result = register_native_host_with(
+            &backend,
+            DEFAULT_EXTENSION_ID,
+            &std::env::current_exe().expect("current exe"),
+            Path::new(MANIFEST),
+        );
+
+        assert!(matches!(result, Err(RegError::Registry(5))));
+        let manifest = backend.manifest.borrow();
+        assert!(
+            manifest.is_some(),
+            "rollback must not delete an unreadable prior manifest"
+        );
+        assert_ne!(
+            manifest.as_deref(),
+            Some(b"previous manifest".as_slice()),
+            "rollback must not pretend it could restore bytes it never snapshot"
+        );
+    }
+
+    #[test]
+    fn unregister_deletes_update_url_values_for_offered_external_extensions() {
+        // B-P3: only the update_url values offer_extension wrote are deleted.
+        let backend = FakeBackend::default();
+        let subkeys = vec![
+            ChromiumBrowser::Chrome.external_extension_subkey(DEFAULT_EXTENSION_ID),
+            ChromiumBrowser::Edge.external_extension_subkey(DEFAULT_EXTENSION_ID),
+        ];
+        let mut first_err = None;
+        delete_update_url_values(&backend, &mut first_err, &subkeys);
+        assert!(first_err.is_none());
+        assert_eq!(
+            *backend.deleted_values.borrow(),
+            vec![
+                (subkeys[0].clone(), "update_url".to_string()),
+                (subkeys[1].clone(), "update_url".to_string()),
+            ]
+        );
+
+        // The production list stays conditional on a configured store ID per browser.
+        let offered = offered_extension_subkeys();
+        for browser in ChromiumBrowser::ALL {
+            let expected = browser
+                .store_extension_id()
+                .filter(|store_id| validate_extension_id(store_id))
+                .map(|store_id| browser.external_extension_subkey(store_id));
+            match expected {
+                Some(subkey) => assert!(offered.contains(&subkey), "{subkey} must be offered"),
+                None => assert!(
+                    !offered.contains(&browser.external_extension_subkey(DEFAULT_EXTENSION_ID)),
+                    "{browser:?} has no store listing, so no subkey may be deleted"
+                ),
+            }
+        }
     }
 
     #[test]
@@ -1130,13 +1257,18 @@ mod tests {
         let backend = WindowsBackend;
 
         std::fs::write(&path, b"{}").expect("write small");
-        assert_eq!(backend.read_manifest(&path).as_deref(), Some(&b"{}"[..]));
+        assert_eq!(backend.read_manifest(&path), ManifestSnapshot::Present(b"{}".to_vec()));
+        assert_eq!(
+            backend.read_manifest(&dir.join("missing")),
+            ManifestSnapshot::Absent,
+            "a missing manifest is Absent, not Unreadable"
+        );
 
         std::fs::write(&path, vec![b'x'; 64 * 1024 + 1]).expect("write oversized");
         assert_eq!(
             backend.read_manifest(&path),
-            None,
-            "oversized manifest must be refused"
+            ManifestSnapshot::Unreadable,
+            "oversized manifest must be Unreadable so rollback leaves it alone"
         );
 
         let _ = std::fs::remove_dir_all(&dir);
