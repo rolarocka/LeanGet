@@ -283,8 +283,9 @@ Verified on current Chrome and Edge: **a `chrome://` or `edge://` URL on the com
 ignored** (new-tab page opens, also in a clean profile, with `--new-window`, `--app=` and `--`
 variants), and the default-browser shell verb only accepts http(s). Hence the paste step.
 `CHROME_STORE_EXTENSION_ID` / `EDGE_STORE_EXTENSION_ID` in `native_host_reg.rs` are `None`; the
-registry-offer branch stays off until the listings are live ([STORE-LISTING.md](STORE-LISTING.md)
-says how to switch over). The extension folder is searched next to the exe and in two parent
+registry-offer branch stays off until the listings are live (STORE-LISTING.md was removed;
+its content, preserved in git history, says how to switch over). The extension folder is
+searched next to the exe and in two parent
 folders (repository checkout layout); it is absent in the standalone exe.
 
 ## 8. UI verification and screenshots

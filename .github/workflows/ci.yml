@@ -61,3 +61,5 @@ jobs:
           }
           node packaging\sign-release-feed.test.js
           if ($LASTEXITCODE) { throw "sign-release-feed.test.js failed" }
+          node packaging\gen-third-party-licenses.test.js
+          if ($LASTEXITCODE) { throw "gen-third-party-licenses.test.js failed" }

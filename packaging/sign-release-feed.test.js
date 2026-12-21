@@ -80,6 +80,8 @@ assert.match(verifyFeedFile(feedPath, sigPath, fixturePinPath), /does not match/
 // 4. The CLI exit code is what the PowerShell gate keys on.
 const baseEnv = { ...process.env };
 delete baseEnv.LEANGET_FEED_PIN_PATH;
+delete baseEnv.LEANGET_FEED_SIGNING_KEY;
+delete baseEnv.LEANGET_FEED_SIGNING_KEY_PATH;
 fs.writeFileSync(sigPath, `${pinnedSig.toString("hex")}\n`);
 const ok = runVerify({ ...baseEnv, LEANGET_FEED_PIN_PATH: fixturePinPath });
 assert.strictEqual(ok.status, 0, `pinned fixture must pass: ${ok.stderr}`);
@@ -97,6 +99,44 @@ assert.match(realPinReject.stderr, /does not match the pinned FEED_SIGNING_PUBLI
 // A malformed signature is rejected before the key even matters.
 fs.writeFileSync(sigPath, "not-a-signature\n");
 assert.notStrictEqual(runVerify(baseEnv).status, 0);
+
+// 5. CLI sign mode -> CLI verify roundtrip with an env-held key in the tmp dir:
+// the real script signs, and the real pinned-key verify accepts its output.
+const cliKeyPair = crypto.generateKeyPairSync("ed25519");
+const cliPem = cliKeyPair.privateKey.export({ type: "pkcs8", format: "pem" });
+const cliFeedPath = path.join(tmp, "cli-releases.win.json");
+const cliSigPath = path.join(tmp, "cli-releases.win.json.sig");
+const cliPinPath = path.join(tmp, "cli-fixture-app-update.rs");
+fs.writeFileSync(cliFeedPath, feed);
+fs.writeFileSync(cliPinPath, pinSourceFor(rawPublicKey(cliKeyPair.privateKey)));
+const signEnv = { ...baseEnv, LEANGET_FEED_SIGNING_KEY: cliPem };
+delete signEnv.LEANGET_FEED_SIGNING_KEY_PATH;
+const signed = spawnSync(process.execPath, [script, cliFeedPath, cliSigPath], {
+  encoding: "utf8",
+  env: signEnv,
+});
+assert.strictEqual(signed.status, 0, `CLI sign must succeed: ${signed.stderr}`);
+assert.match(
+  fs.readFileSync(cliSigPath, "utf8").trim(),
+  /^[0-9a-f]{128}$/,
+  "CLI sign must write a 128-hex signature file"
+);
+const cliVerified = spawnSync(process.execPath, [script, "--verify", cliFeedPath, cliSigPath], {
+  encoding: "utf8",
+  env: { ...baseEnv, LEANGET_FEED_PIN_PATH: cliPinPath },
+});
+assert.strictEqual(cliVerified.status, 0, `CLI verify of the signed feed must pass: ${cliVerified.stderr}`);
+
+// 6. A non-Ed25519 env key is refused at load time with a generic message.
+const rsaPem = crypto
+  .generateKeyPairSync("rsa", { modulusLength: 2048 })
+  .privateKey.export({ type: "pkcs8", format: "pem" });
+const rsaRejected = spawnSync(process.execPath, [script, cliFeedPath, cliSigPath], {
+  encoding: "utf8",
+  env: { ...signEnv, LEANGET_FEED_SIGNING_KEY: rsaPem },
+});
+assert.notStrictEqual(rsaRejected.status, 0, "an RSA signing key must be rejected");
+assert.match(rsaRejected.stderr, /not an Ed25519 private key/);
 
 fs.rmSync(tmp, { recursive: true, force: true });
 console.log("sign-release-feed.test.js: ok");
