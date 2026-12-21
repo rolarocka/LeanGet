@@ -90,6 +90,40 @@ fn valid_claim_is_stale_only_when_old_and_unchanged() {
 }
 
 #[test]
+fn stale_valid_claim_removal_rechecks_pipe_liveness_immediately_before_removing() {
+    // P2-1: the claim looks stale at the first liveness probe, but the owner resumes and
+    // binds its pipe before the removal step; the immediate re-check must refuse removal.
+    use std::cell::Cell;
+
+    let path =
+        std::env::temp_dir().join(format!("leanget-ipc-stale-recheck-{}", std::process::id()));
+    let name = format!("{PIPE_NAME_PREFIX}4567abcd");
+    fs::write(&path, &name).expect("write claim");
+    OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .expect("open claim")
+        .set_modified(std::time::SystemTime::now() - Duration::from_secs(30))
+        .expect("backdate claim");
+
+    let probes = Cell::new(0u32);
+    let became_live = |_: &str| {
+        probes.set(probes.get() + 1);
+        probes.get() > 1
+    };
+    assert!(
+        !remove_stale_valid_claim_checked(&path, &name, &became_live),
+        "a pipe that is live at removal time must not lose its discovery claim"
+    );
+    assert!(path.exists(), "the live owner's claim file must survive");
+
+    // Still dead at both probes: the stale claim is removed as before.
+    let never_live = |_: &str| false;
+    assert!(remove_stale_valid_claim_checked(&path, &name, &never_live));
+    assert!(!path.exists());
+}
+
+#[test]
 fn worker_budget_bounds_active_workers_and_releases_on_drop() {
     let budget = WorkerBudget::new();
     let permits: Vec<WorkerPermit> = (0..MAX_ACTIVE_WORKERS)
@@ -743,6 +777,26 @@ fn requests_accept_the_version_field_and_refuse_a_newer_protocol() {
             .contains("Update LeanGet")
     );
     assert!(decode_request("not json").is_err());
+
+    // F2: a present "v" that is not an unsigned integer >= 1 must be refused, not treated as v1.
+    for line in [
+        r#"{"cmd":"ping","v":"99"}"#,
+        r#"{"cmd":"ping","v":1.5}"#,
+        r#"{"cmd":"ping","v":-1}"#,
+        r#"{"cmd":"ping","v":0}"#,
+        r#"{"cmd":"ping","v":99999999999999999999999999}"#,
+    ] {
+        let refused = decode_request(line).expect_err("invalid protocol version must be refused");
+        assert!(!refused.ok, "{line}");
+        assert!(
+            refused
+                .error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("protocol"),
+            "{line}: {refused:?}"
+        );
+    }
 }
 
 #[test]
@@ -755,6 +809,12 @@ fn replies_carry_protocol_and_version_and_old_replies_still_parse() {
     let old: IpcResponse = serde_json::from_str(r#"{"ok":true,"error":null}"#).expect("old reply");
     assert!(old.ok);
     assert_eq!(old.protocol, None);
+
+    // F10: a reply omitting ok/error still parses (false / None).
+    let sparse: IpcResponse =
+        serde_json::from_str(r#"{"protocol":1}"#).expect("reply without ok/error");
+    assert!(!sparse.ok);
+    assert_eq!(sparse.error, None);
     assert_eq!(old.added, None);
     assert_eq!(old.failed, None);
 
@@ -785,6 +845,36 @@ fn send_ipc_command_with_timeout_bounds_slow_handler() {
         .expect_err("must time out before slow handler replies");
     assert!(matches!(err, IpcError::Io(ref e) if e.kind() == std::io::ErrorKind::TimedOut));
     assert!(started.elapsed() < Duration::from_millis(400));
+}
+
+#[test]
+fn client_refuses_a_reply_spoken_in_a_newer_protocol() {
+    // F10: a reply whose protocol exceeds ours must surface as an error, not be consumed as v1.
+    let pipe = test_pipe_name("newerproto");
+    let _server = IpcServer::start(pipe.clone(), |_| IpcResponse {
+        protocol: Some(IPC_PROTOCOL_VERSION + 1),
+        ..IpcResponse::ok()
+    })
+    .expect("server");
+
+    let err = send_ipc_command(&pipe, &IpcCommand::Ping)
+        .expect_err("a newer-protocol reply must be refused");
+    assert!(
+        matches!(err, IpcError::Io(ref e) if e.kind() == std::io::ErrorKind::InvalidData),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn invalid_utf8_request_line_is_refused_not_lossy_parsed() {
+    // F6: invalid UTF-8 is a hard InvalidData refusal, never a lossy replacement parse.
+    let err = request_line_from_bytes(vec![b'{', 0xFF, 0xFE, b'}'])
+        .expect_err("invalid UTF-8 must be refused");
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    assert_eq!(
+        request_line_from_bytes(br#"{"cmd":"ping"}"#.to_vec()).expect("valid UTF-8"),
+        r#"{"cmd":"ping"}"#
+    );
 }
 
 #[test]

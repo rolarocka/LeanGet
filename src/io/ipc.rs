@@ -120,7 +120,9 @@ pub enum IpcCommand {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct IpcResponse {
+    #[serde(default)]
     pub ok: bool,
+    #[serde(default)]
     pub error: Option<String>,
     /// Protocol spoken by the answering app; `None` when an app older than 0.1.5 answered.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -198,10 +200,21 @@ impl IpcResponse {
 pub fn decode_request(line: &str) -> Result<IpcCommand, IpcResponse> {
     let value: serde_json::Value = serde_json::from_str(line.trim())
         .map_err(|e| IpcResponse::err(format!("invalid command JSON: {e}")))?;
-    let requested = value
-        .get("v")
-        .and_then(serde_json::Value::as_u64)
-        .unwrap_or(1);
+    // F2: a present `"v"` must be an unsigned integer in range; a string, float, negative,
+    // zero or out-of-u64 value must not silently collapse to version 1. A missing key stays v1.
+    // Duplicate keys keep serde_json's last-wins behaviour (no fragile raw-text scan).
+    let requested = match value.get("v") {
+        None => 1,
+        Some(version) => match version.as_u64() {
+            Some(version) if version >= 1 => version,
+            _ => {
+                return Err(IpcResponse::err(format!(
+                    "unsupported protocol version in request (this LeanGet {} speaks {IPC_PROTOCOL_VERSION}). Update LeanGet.",
+                    env!("CARGO_PKG_VERSION")
+                )));
+            }
+        },
+    };
     if requested > u64::from(IPC_PROTOCOL_VERSION) {
         return Err(IpcResponse::err(format!(
             "The browser extension needs a newer LeanGet (protocol {requested}, this LeanGet {} speaks {IPC_PROTOCOL_VERSION}). Update LeanGet.",
@@ -409,7 +422,7 @@ pub fn valid_claim_is_stale(pipe_name: &str) -> bool {
 /// True when a pipe server is listening on `pipe_name` (or the name exists but is busy).
 /// Any error other than "file not found" still means the name exists, matching the
 /// `FILE_FLAG_FIRST_PIPE_INSTANCE` probe.
-fn pipe_name_is_live(pipe_name: &str) -> bool {
+pub fn pipe_name_is_live(pipe_name: &str) -> bool {
     let wide = HSTRING::from(pipe_name);
     // SAFETY: `wide` is a valid NUL-terminated UTF-16 pipe name.
     let waiting = unsafe { WaitNamedPipeW(&wide, 0).as_bool() };
@@ -419,6 +432,15 @@ fn pipe_name_is_live(pipe_name: &str) -> bool {
 }
 
 fn valid_claim_is_stale_at(path: &Path, pipe_name: &str, now: std::time::SystemTime) -> bool {
+    valid_claim_is_stale_checked(path, pipe_name, now, &pipe_name_is_live)
+}
+
+fn valid_claim_is_stale_checked<F: Fn(&str) -> bool>(
+    path: &Path,
+    pipe_name: &str,
+    now: std::time::SystemTime,
+    pipe_is_live: &F,
+) -> bool {
     let Some(first) = read_discovery_capped(path) else {
         return false;
     };
@@ -434,7 +456,53 @@ fn valid_claim_is_stale_at(path: &Path, pipe_name: &str, now: std::time::SystemT
         && read_discovery_capped(path).is_some_and(|second| second.trim() == pipe_name && second == first)
         // RB-12: a valid claim whose pipe is actually listening is never stale, whatever the
         // file's mtime granularity says (FAT/exFAT/SMB can round mtime down by up to 2 s).
-        && !pipe_name_is_live(pipe_name)
+        && !pipe_is_live(pipe_name)
+}
+
+/// Removes the discovery file for a stale *valid* claim, returning `true` only when this call
+/// removed it. P2-1: a primary stalled >=2 s before binding can resume between the caller's
+/// stale check and the removal, so pipe liveness is re-checked immediately before the removal
+/// below and a now-live claim is left in place for the normal forward/retry path.
+///
+/// `discard_stale_discovery_file_at` cannot be reused here: it deliberately refuses every
+/// valid pipe name (it only clears empty/garbage crash artifacts). The removal stays
+/// path-based, so a residual window between the liveness probe and `remove_file` remains;
+/// it is bounded by the caller's post-claim liveness re-check and the published-name
+/// re-verification in `main` after binding.
+pub fn remove_stale_valid_claim(pipe_name: &str) -> bool {
+    match pipe_name_file() {
+        Some(path) => remove_stale_valid_claim_at(&path, pipe_name),
+        None => false,
+    }
+}
+
+fn remove_stale_valid_claim_at(path: &Path, pipe_name: &str) -> bool {
+    remove_stale_valid_claim_checked(path, pipe_name, &pipe_name_is_live)
+}
+
+fn remove_stale_valid_claim_checked<F: Fn(&str) -> bool>(
+    path: &Path,
+    pipe_name: &str,
+    pipe_is_live: &F,
+) -> bool {
+    if !valid_claim_is_stale_checked(
+        path,
+        pipe_name,
+        std::time::SystemTime::now(),
+        pipe_is_live,
+    ) {
+        return false;
+    }
+    // Re-check directly attached to the removal: the stale verdict above may already be
+    // stale itself if the owner resumed and bound its pipe in the meantime (P2-1).
+    if pipe_is_live(pipe_name) {
+        return false;
+    }
+    if read_discovery_capped(path).is_some_and(|raw| raw.trim() == pipe_name) {
+        fs::remove_file(path).is_ok()
+    } else {
+        false
+    }
 }
 
 fn discard_stale_discovery_file_at(path: &Path, min_age: Duration) -> bool {
@@ -1138,6 +1206,14 @@ fn read_pipe_line(
         if shutdown.load(Ordering::Acquire) {
             return Err(std::io::Error::from(std::io::ErrorKind::Interrupted));
         }
+        // F1: enforce the deadline even while the client keeps the pipe non-empty (trickle);
+        // the available==0 branch below alone would let such a client run to the size cap.
+        if Instant::now() >= deadline {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "timed out waiting for the request line",
+            ));
+        }
 
         let available = match peek_available(pipe) {
             Ok(n) => n,
@@ -1198,7 +1274,15 @@ fn read_pipe_line(
             "unterminated request line",
         ));
     }
-    Ok(String::from_utf8_lossy(&acc).into_owned())
+    request_line_from_bytes(acc)
+}
+
+/// F6: shipped clients always send valid UTF-8 serde_json, so invalid bytes are a hard
+/// refusal (same malformed-request outcome as the other framing errors), never lossy-parsed.
+fn request_line_from_bytes(acc: Vec<u8>) -> std::io::Result<String> {
+    String::from_utf8(acc).map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::InvalidData, "IPC request is not valid UTF-8")
+    })
 }
 
 fn wait_for_client_close(pipe: &OwnedPipeHandle, deadline: Instant, shutdown: &AtomicBool) {
@@ -1292,7 +1376,19 @@ pub fn send_ipc_command_with_timeout(
                 let mut line = String::new();
                 reader.read_line(&mut line)?;
                 let trimmed = validate_response_line(&line)?;
-                Ok(serde_json::from_str(trimmed)?)
+                let response: IpcResponse = serde_json::from_str(trimmed)?;
+                // F10/F2 mirror: a reply from a newer protocol must not be consumed as v1.
+                if let Some(protocol) = response.protocol
+                    && protocol > IPC_PROTOCOL_VERSION
+                {
+                    return Err(IpcError::Io(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!(
+                            "LeanGet answered with protocol {protocol}, this LeanGet speaks {IPC_PROTOCOL_VERSION}; update LeanGet"
+                        ),
+                    )));
+                }
+                Ok(response)
             })();
             let _ = tx.send(result);
         })?;
