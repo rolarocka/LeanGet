@@ -804,7 +804,9 @@ impl SettingsView {
         if let Err(err) = std::thread::Builder::new()
             .name("leanget-update-apply".to_string())
             .spawn(move || match app_update::restart_to_apply(&manager) {
-                Ok(()) => shared.request_mode(AppMode::Quit),
+                Ok(()) => {
+                    shared.request_mode(AppMode::Quit);
+                }
                 Err(err) => {
                     let _ = tx.send(err);
                 }
