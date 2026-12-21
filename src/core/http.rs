@@ -96,6 +96,9 @@ pub(in crate::core) enum RedirectError {
 /// and an https -> http hop is a downgrade (the signed query token would
 /// leak and the response could be tampered with in transit). Returns the
 /// `UnsupportedScheme` payload, or `None` when the hop may proceed (LG-008).
+/// Redirects to private/link-local hosts are accepted by design: the threat
+/// model is a user-pasted URL (GET/HEAD only), and the downgrade above is the
+/// privacy boundary that matters.
 fn redirect_scheme_rejection(from: &reqwest::Url, to: &reqwest::Url) -> Option<String> {
     if !matches!(to.scheme(), "http" | "https") {
         return Some(to.scheme().to_string());
@@ -449,22 +452,33 @@ pub(crate) fn sanitize_stored_url(raw: &str) -> (String, Option<String>) {
 }
 
 /// Fallback for URLs the parser rejects: still mask any `user[:pass]@` authority
-/// so credentials cannot reach persisted state through the raw passthrough.
+/// so credentials cannot reach persisted state through the raw passthrough, and drop
+/// the `#fragment` like the parsed path does. Handles scheme-relative (`//user@host`)
+/// and scheme-less (`user@host/path`) forms as well: the leading segment (up to the
+/// first `/` or `?` after the scheme/`//` prefix, or the string start) is treated as
+/// the authority, and everything before its LAST `@` is masked — a password containing
+/// a literal `@` must not leak its remainder.
 fn redact_url_userinfo_fallback(raw: &str) -> String {
-    if let Some(scheme_end) = raw.find("://") {
-        let authority_start = scheme_end + 3;
-        if let Some(at_rel) = raw[authority_start..].find('@') {
-            let at = authority_start + at_rel;
-            if !raw[authority_start..at].contains('/') {
-                let mut out = String::with_capacity(raw.len());
-                out.push_str(&raw[..authority_start]);
-                out.push_str("***");
-                out.push_str(&raw[at..]);
-                return out;
-            }
-        }
+    let without_fragment = raw.split('#').next().unwrap_or(raw);
+    let authority_start = if let Some(scheme_end) = without_fragment.find("://") {
+        scheme_end + 3
+    } else if without_fragment.starts_with("//") {
+        2
+    } else {
+        0
+    };
+    let authority = &without_fragment[authority_start..];
+    let segment_end = authority.find(['/', '?']).map_or(authority.len(), |rel| rel);
+    let segment = &authority[..segment_end];
+    if let Some(at_rel) = segment.rfind('@') {
+        let at = authority_start + at_rel;
+        let mut out = String::with_capacity(without_fragment.len());
+        out.push_str(&without_fragment[..authority_start]);
+        out.push_str("***");
+        out.push_str(&without_fragment[at..]);
+        return out;
     }
-    raw.to_string()
+    without_fragment.to_string()
 }
 
 /// Canonical comparable form of a download URL, or `None` when it does not parse. Shares the

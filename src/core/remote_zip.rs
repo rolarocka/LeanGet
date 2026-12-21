@@ -13,7 +13,10 @@ use reqwest::{Client, Response};
 use tokio::sync::{mpsc, watch};
 
 pub use crate::core::archive::ZoneMark;
-use crate::core::archive::{apply_motw_with_retry, safe_archive_target};
+use crate::core::archive::{
+    apply_motw_with_retry, create_new_delete_capable, delete_file_via_handle, safe_archive_target,
+    verify_handle_inside_root,
+};
 use crate::core::filename::deduplicate_path;
 use crate::core::http::{
     RedirectError, header_str, header_value_is_valid, parse_content_range,
@@ -1270,8 +1273,20 @@ fn write_entry_from_stream(
         // following/truncating the planted target.
         let mut file = None;
         for _ in 0..100 {
-            match OpenOptions::new().write(true).create_new(true).open(&tmp) {
+            match create_new_delete_capable(&tmp) {
                 Ok(created) => {
+                    // A junction swapped in after `create_dir_all_checked` must not
+                    // redirect the stream outside the destination root: verify the
+                    // created handle's final path before writing a single byte, and
+                    // delete through the handle itself on mismatch.
+                    if !verify_handle_inside_root(&created, dest_root) {
+                        let _ = delete_file_via_handle(&created);
+                        return Err(RemoteZipError::Write(
+                            tmp.clone(),
+                            "entry temp file resolves outside the destination folder; refusing to write through it"
+                                .to_string(),
+                        ));
+                    }
                     file = Some(created);
                     break;
                 }
