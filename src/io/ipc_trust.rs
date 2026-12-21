@@ -503,11 +503,7 @@ pub fn read_discovery_handle_safe(file: &mut std::fs::File, cap: usize) -> Optio
             let mut control_raw: u16 = 0;
             let mut revision = 0u32;
             // The control-word query takes plain out-parameters on the live descriptor.
-            let queried = GetSecurityDescriptorControl(
-                descriptor,
-                &mut control_raw,
-                &mut revision,
-            );
+            let queried = GetSecurityDescriptorControl(descriptor, &mut control_raw, &mut revision);
             dacl_protected = queried.is_ok() && control_raw & SE_DACL_PROTECTED.0 != 0;
             allow_sids = if dacl.is_null() {
                 None
@@ -618,7 +614,11 @@ mod tests {
         let user_only = sids(&[USER]);
         assert!(!ba_owned_dacl_is_expected(&user_only, true, Some(USER)));
         let user_and_system = sids(&[USER, SYSTEM_SID]);
-        assert!(!ba_owned_dacl_is_expected(&user_and_system, true, Some(USER)));
+        assert!(!ba_owned_dacl_is_expected(
+            &user_and_system,
+            true,
+            Some(USER)
+        ));
     }
 
     #[test]
@@ -634,7 +634,11 @@ mod tests {
         assert!(!ba_owned_dacl_is_expected(&dup_admins, true, Some(USER)));
         // Length three with a duplicate still misses a template SID.
         let dup_user_short = sids(&[USER, USER, SYSTEM_SID]);
-        assert!(!ba_owned_dacl_is_expected(&dup_user_short, true, Some(USER)));
+        assert!(!ba_owned_dacl_is_expected(
+            &dup_user_short,
+            true,
+            Some(USER)
+        ));
     }
 
     #[test]
