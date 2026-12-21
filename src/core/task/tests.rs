@@ -86,7 +86,11 @@ fn auto_extract_gate_blocks_only_a_settled_failed_verdict() {
     // Mismatch blocks.
     assert!(!allow_auto_extract(Some("abcd"), Some(false), None));
     // Hash step errored blocks.
-    assert!(!allow_auto_extract(Some("abcd"), None, Some("access denied")));
+    assert!(!allow_auto_extract(
+        Some("abcd"),
+        None,
+        Some("access denied")
+    ));
     // Still pending (the hash step settles the verdict before the extract step in the
     // pipeline) is not treated as blocked by the gate itself.
     assert!(allow_auto_extract(Some("abcd"), None, None));
