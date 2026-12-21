@@ -13,6 +13,7 @@ const PING_TIMEOUT_MS = 10000;
 
 const DEFAULT_SETTINGS = {
   enabled: true,
+  badgeFeedback: true,
   minSizeMB: 1,
   disabledSites: [],
 };
@@ -31,6 +32,10 @@ async function getSettings() {
     : [];
   return {
     enabled: Boolean(stored.enabled),
+    badgeFeedback:
+      stored.badgeFeedback === undefined
+        ? DEFAULT_SETTINGS.badgeFeedback
+        : Boolean(stored.badgeFeedback),
     minSizeMB: Number.isFinite(Number(stored.minSizeMB)) ? Math.max(0, Number(stored.minSizeMB)) : 1,
     disabledSites,
   };
@@ -52,7 +57,12 @@ void refreshCachedSettings();
 
 chrome.storage.onChanged.addListener((changes, area) => {
   if (area !== "local") return;
-  if (!("enabled" in changes) && !("minSizeMB" in changes) && !("disabledSites" in changes)) {
+  if (
+    !("enabled" in changes) &&
+    !("badgeFeedback" in changes) &&
+    !("minSizeMB" in changes) &&
+    !("disabledSites" in changes)
+  ) {
     return;
   }
   if (cachedSettings === null) {
@@ -61,7 +71,20 @@ chrome.storage.onChanged.addListener((changes, area) => {
   }
   settingsVersion += 1;
   const next = { ...cachedSettings };
-  if ("enabled" in changes) next.enabled = Boolean(changes.enabled.newValue);
+  // A removed key (`newValue === undefined`) falls back to the same default
+  // `getSettings()` would merge in, instead of reading as false/0.
+  if ("enabled" in changes) {
+    next.enabled =
+      changes.enabled.newValue === undefined
+        ? DEFAULT_SETTINGS.enabled
+        : Boolean(changes.enabled.newValue);
+  }
+  if ("badgeFeedback" in changes) {
+    next.badgeFeedback =
+      changes.badgeFeedback.newValue === undefined
+        ? DEFAULT_SETTINGS.badgeFeedback
+        : Boolean(changes.badgeFeedback.newValue);
+  }
   if ("minSizeMB" in changes) {
     const value = Number(changes.minSizeMB.newValue);
     next.minSizeMB = Number.isFinite(value) ? Math.max(0, value) : 1;
@@ -73,6 +96,10 @@ chrome.storage.onChanged.addListener((changes, area) => {
       : [];
   }
   cachedSettings = next;
+  if (next.badgeFeedback === false) {
+    // Toggling badge feedback off clears any live counter display immediately.
+    void withBadgeOperation(clearBadgeUnlocked);
+  }
 });
 
 function isHttpUrl(rawUrl) {
@@ -158,11 +185,126 @@ async function sendNative(payload, timeoutMs = NATIVE_TIMEOUT_MS) {
   }
 }
 
-async function flashBadge(text, color) {
+// Session badge counter (item 106): the count lives in `chrome.storage.session`, so it
+// survives service-worker restarts but dies with the browser session (never local storage).
+// The popup resets it on open; every counter mutation is serialized through
+// `badgeOperationChain` and reads storage fresh, so a popup reset is picked up by the next
+// flash instead of a stale in-memory value resurrecting it.
+const BADGE_COUNT_KEY = "badgeCount";
+const BADGE_SUCCESS_COLOR = "#16a34a";
+const BADGE_ERROR_COLOR = "#dc2626";
+const BADGE_DEFAULT_TITLE = "LeanGet";
+let badgeOperationChain = Promise.resolve();
+
+function withBadgeOperation(operation) {
+  const run = badgeOperationChain.then(operation, operation);
+  badgeOperationChain = run.then(
+    () => undefined,
+    () => undefined
+  );
+  return run;
+}
+
+function formatBadgeCount(count) {
+  if (!Number.isFinite(count) || count <= 0) return "";
+  const n = Math.floor(count);
+  return n > 99 ? "99+" : String(n);
+}
+
+function badgeTitleForCount(count) {
+  return count > 0 ? `LeanGet – ${count} download(s) queued` : BADGE_DEFAULT_TITLE;
+}
+
+async function readBadgeCount() {
   try {
-    await chrome.action.setBadgeBackgroundColor({ color });
-    await chrome.action.setBadgeText({ text });
+    const stored = await chrome.storage.session.get({ [BADGE_COUNT_KEY]: 0 });
+    const n = Number(stored[BADGE_COUNT_KEY]);
+    return Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
+  } catch {
+    return 0;
+  }
+}
+
+async function storeBadgeCount(count) {
+  try {
+    await chrome.storage.session.set({ [BADGE_COUNT_KEY]: count });
+  } catch {
+    // Session storage unavailable: the flash still shows the computed count once.
+  }
+}
+
+// Only call from inside `withBadgeOperation` (the read-modify-write must not interleave).
+async function addToBadgeCount(delta) {
+  const next = (await readBadgeCount()) + delta;
+  await storeBadgeCount(next);
+  return next;
+}
+
+async function clearBadgeUnlocked() {
+  await storeBadgeCount(0);
+  try {
+    await chrome.action.setBadgeText({ text: "" });
+  } catch {
+    // Ignore badge errors if action is unavailable.
+  }
+  try {
+    await chrome.action.setTitle({ title: BADGE_DEFAULT_TITLE });
+  } catch {
+    // Ignore title errors if action is unavailable.
+  }
+}
+
+async function isBadgeFeedbackEnabled() {
+  if (cachedSettings) return cachedSettings.badgeFeedback !== false;
+  await refreshCachedSettings();
+  return cachedSettings ? cachedSettings.badgeFeedback !== false : true;
+}
+
+async function flashBadgeUnlocked(text, color, acceptedCount) {
+  if (!(await isBadgeFeedbackEnabled())) {
+    await clearBadgeUnlocked();
+    return;
+  }
+  const delta =
+    Number.isFinite(acceptedCount) && acceptedCount > 0 ? Math.floor(acceptedCount) : 0;
+  const count = delta > 0 ? await addToBadgeCount(delta) : await readBadgeCount();
+  const isError = text === "ERR";
+  try {
+    await chrome.action.setBadgeBackgroundColor({
+      color: isError ? BADGE_ERROR_COLOR : color,
+    });
+    await chrome.action.setBadgeText({
+      text: isError ? text : formatBadgeCount(count) || text,
+    });
+    if (delta > 0) {
+      await chrome.action.setTitle({ title: badgeTitleForCount(count) });
+    }
     await chrome.alarms.create(CLEAR_BADGE_ALARM, { delayInMinutes: CLEAR_BADGE_DELAY_MINUTES });
+  } catch {
+    // Ignore badge errors if action is unavailable.
+  }
+}
+
+// `acceptedCount` is how many downloads this flash hands to LeanGet (0 for a pure error):
+// a partial batch increments by the accepted part but still shows the error flash.
+async function flashBadge(text, color, acceptedCount = 0) {
+  return withBadgeOperation(() => flashBadgeUnlocked(text, color, acceptedCount));
+}
+
+async function restoreBadgeUnlocked() {
+  try {
+    if (!(await isBadgeFeedbackEnabled())) {
+      await clearBadgeUnlocked();
+      return;
+    }
+    const count = await readBadgeCount();
+    if (count > 0) {
+      await chrome.action.setBadgeBackgroundColor({ color: BADGE_SUCCESS_COLOR });
+      await chrome.action.setBadgeText({ text: formatBadgeCount(count) });
+      await chrome.action.setTitle({ title: badgeTitleForCount(count) });
+    } else {
+      await chrome.action.setBadgeText({ text: "" });
+    }
   } catch {
     // Ignore badge errors if action is unavailable.
   }
@@ -170,15 +312,24 @@ async function flashBadge(text, color) {
 
 chrome.alarms.onAlarm.addListener(async (alarm) => {
   if (alarm.name === CLEAR_BADGE_ALARM) {
-    await chrome.action.setBadgeText({ text: "" });
+    // After an error flash this restores the counter badge; with no count it clears.
+    await withBadgeOperation(restoreBadgeUnlocked);
   }
 });
 
 chrome.runtime.onInstalled.addListener(async () => {
   const current = await chrome.storage.local.get(null);
-  if (typeof current.enabled !== "boolean" || typeof current.minSizeMB !== "number") {
+  if (
+    typeof current.enabled !== "boolean" ||
+    typeof current.badgeFeedback !== "boolean" ||
+    typeof current.minSizeMB !== "number"
+  ) {
     await chrome.storage.local.set({
       enabled: typeof current.enabled === "boolean" ? current.enabled : DEFAULT_SETTINGS.enabled,
+      badgeFeedback:
+        typeof current.badgeFeedback === "boolean"
+          ? current.badgeFeedback
+          : DEFAULT_SETTINGS.badgeFeedback,
       minSizeMB: typeof current.minSizeMB === "number" ? current.minSizeMB : DEFAULT_SETTINGS.minSizeMB,
     });
   }
@@ -239,7 +390,20 @@ chrome.downloads.onCreated.addListener(async (item) => {
       await chrome.downloads.pause(item.id);
       pausedByUs = true;
     } catch {
-      // Download may have already completed or is non-pausable.
+      // The download may already have completed (pausing lost the race) or be
+      // non-pausable. Re-query it: only a still in-progress/paused item may be handed
+      // off; a completed/interrupted/vanished one is left alone so LeanGet never queues
+      // a duplicate of a file Chrome already finished.
+      let currentState = null;
+      try {
+        const found = await chrome.downloads.search({ id: item.id });
+        currentState = found && found[0] ? found[0].state : null;
+      } catch {
+        currentState = null;
+      }
+      if (currentState !== "in_progress" && currentState !== "paused") {
+        return;
+      }
     }
   }
 
@@ -252,8 +416,13 @@ chrome.downloads.onCreated.addListener(async (item) => {
       if (version === settingsVersion) {
         cachedSettings = loaded;
         settings = loaded;
+      } else if (cachedSettings) {
+        settings = cachedSettings;
       } else {
-        settings = cachedSettings || loaded;
+        // The version raced (a newer refresh/`onChanged` won) but the cache is still
+        // null, so `loaded` is a pre-change snapshot: re-read once, fresh, instead of
+        // deciding eligibility from the stale load.
+        settings = await getSettings();
       }
     }
     const eligible = LeanGetEligibility.shouldIntercept({
@@ -291,7 +460,9 @@ chrome.downloads.onCreated.addListener(async (item) => {
     if (resp && resp.ok === true) {
       handedOff = true;
       await dropBrowserDownload(item.id);
-      await flashBadge("↓", "#0284c7");
+      await flashBadge("↓", "#16a34a", 1);
+    } else {
+      await flashBadge("ERR", "#dc2626");
     }
   } finally {
     if (pausedByUs && !handedOff) {
@@ -310,7 +481,9 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
 
   const cookies = await gatherCookies(info.linkUrl, {
     tabId: tab && tab.id,
-    incognito: tab && tab.incognito,
+    // Fail closed: without a tab the click cannot be proven non-incognito, so treat it
+    // as incognito (cookies for an unresolved store are then dropped, not inherited).
+    incognito: tab ? Boolean(tab.incognito) : true,
   });
   const resp = await sendNative({
     cmd: "add_download",
@@ -322,7 +495,7 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
   });
 
   if (resp && resp.ok === true) {
-    await flashBadge("↓", "#0284c7");
+    await flashBadge("↓", "#16a34a", 1);
   } else {
     await flashBadge("ERR", "#dc2626");
   }

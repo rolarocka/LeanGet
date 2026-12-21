@@ -31,6 +31,32 @@ function isDownloadLink(el, ext) {
   return (el.hasAttribute && el.hasAttribute("download")) || DOWNLOAD_EXTS.has(ext);
 }
 
+// Extension-side hygiene for the `download` attribute only (the app-side sanitizer in
+// `src/core/filename.rs` remains the authority): strip bidi/zero-width controls, map
+// Windows-illegal filename characters to `_`, trim trailing dots/spaces and leading dots,
+// and prefix reserved device names so a hinted filename can never be a device name.
+function cleanDownloadName(rawDownload) {
+  let name = (rawDownload || "")
+    .split(/[/\\]/)
+    .pop()
+    .replace(/[\u0000-\u001f\u007f\u061c\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g, "")
+    .replace(/[<>:"|?*]/g, "_")
+    .trim()
+    .replace(/[. ]+$/, "")
+    .replace(/^\.+/, "");
+  // Superscript digits (¹²³) are treated as their ASCII equivalents by Windows for
+  // device names; folding them here keeps `COM¹` from slipping past the check.
+  // Windows ignores trailing spaces/dots on the stem, so `CON .txt` still hits the
+  // device (mirrors `trim_name_end` on the app side): compare after trimming them.
+  const stem = (name.split(".")[0] || "")
+    .replace(/[¹²³]/g, (digit) => (digit === "¹" ? "1" : digit === "²" ? "2" : "3"))
+    .replace(/[. ]+$/, "");
+  if (/^(con|prn|aux|nul|conin[$]|conout[$]|com[1-9]|lpt[1-9])$/i.test(stem)) {
+    name = `_${name}`;
+  }
+  return name;
+}
+
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (!message || message.type !== "collect_links") {
     return false;
@@ -63,31 +89,39 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
     const lastSeg = parsed.pathname.split("/").filter(Boolean).pop() || "";
     const rawDownload = el.getAttribute ? el.getAttribute("download") || "" : "";
-    const downloadName = rawDownload
-      .split(/[/\\]/)
-      .pop()
-      .replace(/[\u0000-\u001f\u007f]/g, "")
-      .trim();
-    const effectiveName =
-      downloadName && downloadName !== "." && downloadName !== ".."
-        ? downloadName
-        : lastSeg;
+    const downloadName = cleanDownloadName(rawDownload);
+    const effectiveName = downloadName ? downloadName : lastSeg;
     const downloadExtMatch = downloadName.match(/\.([a-z0-9]{1,8})$/i);
     const pathExtMatch = lastSeg.match(/\.([a-z0-9]{1,8})$/i);
     const extMatch = downloadExtMatch || pathExtMatch;
     const ext = extMatch ? extMatch[1].toLowerCase() : "";
-    const label = (downloadName || el.textContent || lastSeg || parsed.hostname)
-      .replace(/\s+/g, " ")
-      .trim()
-      .slice(0, 72);
-    const entry = { url: normalized, label, ext, name: effectiveName };
+    // First pass only: `textContent` is deferred to the kept entries below, so a page with
+    // hundreds of links never pays for (or triggers getters/layout of) dropped labels.
+    const entry = {
+      url: normalized,
+      ext,
+      name: effectiveName,
+      downloadName,
+      lastSeg,
+      hostname: parsed.hostname,
+      el,
+    };
     if (isDownloadLink(el, ext)) {
       priority.push(entry);
     } else {
       plain.push(entry);
     }
   }
-  const links = priority.concat(plain).slice(0, MAX_RESULT_LINKS);
+  const links = priority
+    .concat(plain)
+    .slice(0, MAX_RESULT_LINKS)
+    .map((entry) => {
+      const label = (entry.downloadName || entry.el.textContent || entry.lastSeg || entry.hostname)
+        .replace(/\s+/g, " ")
+        .trim()
+        .slice(0, 72);
+      return { url: entry.url, label, ext: entry.ext, name: entry.name };
+    });
   sendResponse({ links });
   return false;
 });

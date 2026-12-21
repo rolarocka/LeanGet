@@ -1,5 +1,6 @@
 const DEFAULT_SETTINGS = {
   enabled: true,
+  badgeFeedback: true,
   minSizeMB: 1,
   disabledSites: [],
 };
@@ -8,7 +9,7 @@ function normalizeHost(rawUrl) {
   try {
     const u = new URL(rawUrl);
     if (u.protocol !== "http:" && u.protocol !== "https:") return "";
-    return u.hostname.replace(/^www\./i, "").toLowerCase();
+    return u.hostname.replace(/\.+$/, "").replace(/^www\./i, "").toLowerCase();
   } catch {
     return "";
   }
@@ -16,6 +17,7 @@ function normalizeHost(rawUrl) {
 
 async function initPopup() {
   const enabledEl = document.getElementById("enabled");
+  const badgeFeedbackEl = document.getElementById("badge-feedback");
   const minSizeEl = document.getElementById("min-size");
   const siteRowEl = document.getElementById("site-row");
   const siteLabelEl = document.getElementById("site-label");
@@ -24,6 +26,19 @@ async function initPopup() {
   const extIdEl = document.getElementById("ext-id");
   const copyIdBtn = document.getElementById("copy-id");
 
+  // Opening the popup acknowledges the queued downloads: reset the session counter.
+  // Bounded race: a background flash already in flight when the popup resets can
+  // rewrite the old count+delta once; every later flash reads fresh storage.
+  try {
+    await chrome.storage.session.set({ badgeCount: 0 });
+  } catch {
+    // Ignore session reset errors.
+  }
+  try {
+    await chrome.action.setTitle({ title: "LeanGet" });
+  } catch {
+    // Ignore badge title reset errors.
+  }
   try {
     await chrome.action.setBadgeText({ text: "" });
   } catch {
@@ -34,10 +49,33 @@ async function initPopup() {
 
   const settings = await chrome.storage.local.get(DEFAULT_SETTINGS);
   enabledEl.checked = Boolean(settings.enabled);
+  badgeFeedbackEl.checked = settings.badgeFeedback !== false;
   minSizeEl.value = String(settings.minSizeMB ?? 1);
 
   enabledEl.addEventListener("change", async () => {
     await chrome.storage.local.set({ enabled: enabledEl.checked });
+  });
+
+  badgeFeedbackEl.addEventListener("change", async () => {
+    await chrome.storage.local.set({ badgeFeedback: badgeFeedbackEl.checked });
+    if (!badgeFeedbackEl.checked) {
+      // Off means no counter and no flashes: clear any live badge right away.
+      try {
+        await chrome.storage.session.set({ badgeCount: 0 });
+      } catch {
+        // Ignore session reset errors.
+      }
+      try {
+        await chrome.action.setBadgeText({ text: "" });
+      } catch {
+        // Ignore badge clear errors.
+      }
+      try {
+        await chrome.action.setTitle({ title: "LeanGet" });
+      } catch {
+        // Ignore badge title reset errors.
+      }
+    }
   });
 
   minSizeEl.addEventListener("change", async () => {

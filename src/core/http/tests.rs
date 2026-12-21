@@ -1356,3 +1356,124 @@ async fn a_redirect_loop_is_rejected_after_the_limit() {
     );
     server.abort();
 }
+
+#[test]
+fn private_or_linklocal_host_classifier_covers_the_documented_ranges() {
+    for host in [
+        // Loopback 127.0.0.0/8 and the unspecified 0.0.0.0/8 form.
+        "127.0.0.1",
+        "127.255.255.255",
+        "0.0.0.0",
+        "0.1.2.3",
+        // RFC 1918 boundaries.
+        "10.0.0.0",
+        "10.255.255.255",
+        "172.16.0.1",
+        "172.31.255.255",
+        "192.168.0.1",
+        // Link-local and CGNAT (100.64.0.0/10) boundaries.
+        "169.254.0.1",
+        "169.254.255.255",
+        "100.64.0.0",
+        "100.127.255.255",
+        // IPv6 loopback/unspecified, fe80::/10, fc00::/7, bracketed forms.
+        "::1",
+        "::",
+        "fe80::1",
+        "febf:ffff::1",
+        "fc00::1",
+        "fd00::1",
+        "fdff:ffff::1",
+        "[::1]",
+        "[fe80::1]",
+        // IPv4-mapped forms inherit the embedded IPv4 verdict.
+        "::ffff:127.0.0.1",
+        "::ffff:10.0.0.1",
+    ] {
+        assert!(is_private_or_linklocal_host(host), "{host}");
+    }
+    for host in [
+        "126.255.255.255",
+        "128.0.0.0",
+        "11.0.0.0",
+        "172.15.255.255",
+        "172.32.0.0",
+        "192.167.255.255",
+        "192.169.0.0",
+        "169.253.0.1",
+        "169.255.0.1",
+        "100.63.255.255",
+        "100.128.0.0",
+        "8.8.8.8",
+        "1.1.1.1",
+        "fec0::1",
+        "fe00::1",
+        "fbff::1",
+        "2001:4860:4860::8888",
+        "2606:4700:4700::1111",
+        "::ffff:8.8.8.8",
+        // Hostnames pass through unresolved (no DNS), even suspicious ones.
+        "example.com",
+        "cdn.example.com",
+        "localhost",
+        "nas.local",
+        "127.0.0.1.nip.io",
+        "",
+        "999.1.1.1",
+    ] {
+        assert!(!is_private_or_linklocal_host(host), "{host}");
+    }
+}
+
+#[test]
+fn redirect_to_private_host_is_rejected_only_from_a_public_original() {
+    let public = Url::parse("https://example.com/start").expect("public url");
+    let public_ip = Url::parse("http://8.8.8.8/start").expect("public ip url");
+    for (from, to, host) in [
+        (
+            public.clone(),
+            Url::parse("http://127.0.0.1:8080/file.bin").expect("loopback url"),
+            "127.0.0.1",
+        ),
+        (
+            public.clone(),
+            Url::parse("http://192.168.1.10/file.bin").expect("lan url"),
+            "192.168.1.10",
+        ),
+        (
+            public.clone(),
+            Url::parse("http://[::1]/file.bin").expect("v6 loopback url"),
+            "::1",
+        ),
+        (
+            public_ip.clone(),
+            Url::parse("http://169.254.1.1/file.bin").expect("link-local url"),
+            "169.254.1.1",
+        ),
+    ] {
+        assert_eq!(
+            redirect_private_host_rejection(&from, &to).as_deref(),
+            Some(host),
+            "{} -> {}",
+            from.as_str(),
+            to.as_str()
+        );
+    }
+    // Public-to-public and hostname hops are untouched (no DNS resolution).
+    let cdn = Url::parse("https://cdn.example.com/file.bin").expect("cdn url");
+    assert_eq!(redirect_private_host_rejection(&public, &cdn), None);
+    // An originally private host keeps today's behaviour: private hops proceed.
+    for (from_raw, to_raw) in [
+        ("http://192.168.1.5/start", "http://127.0.0.1:8080/file.bin"),
+        ("http://127.0.0.1:9/start", "http://10.0.0.1/file.bin"),
+        ("http://[fd00::1]/start", "http://[fe80::1]/file.bin"),
+    ] {
+        let from = Url::parse(from_raw).expect("private original");
+        let to = Url::parse(to_raw).expect("private target");
+        assert_eq!(
+            redirect_private_host_rejection(&from, &to),
+            None,
+            "{from_raw} -> {to_raw}"
+        );
+    }
+}

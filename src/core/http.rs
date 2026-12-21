@@ -84,6 +84,8 @@ pub(in crate::core) enum RedirectError {
     Http(#[from] reqwest::Error),
     #[error("redirect to unsupported URL scheme '{0}'")]
     UnsupportedScheme(String),
+    #[error("redirect from a public host to a private or link-local host '{0}'")]
+    RedirectToPrivateHost(String),
     #[error("too many redirects (limit {0})")]
     TooManyRedirects(usize),
 }
@@ -106,12 +108,86 @@ fn redirect_scheme_rejection(from: &reqwest::Url, to: &reqwest::Url) -> Option<S
     None
 }
 
+/// True when `host` is an IP literal in a non-public range: loopback
+/// (127.0.0.0/8, `::1`), RFC 1918 (10/8, 172.16/12, 192.168/16), link-local
+/// (169.254/16, fe80::/10), unique-local (fc00::/7), CGNAT (100.64/10), plus the
+/// unspecified/`this network` 0.0.0.0/8 and `::` forms. Hostnames (including
+/// `localhost` and `.local` names) return `false`: no DNS resolution is done
+/// here, so a public hostname that resolves (or rebinds) to a private address at
+/// fetch time is a documented accepted residual — reqwest resolves the name
+/// internally and there is no race-free way to pin that resolution here.
+pub(in crate::core) fn is_private_or_linklocal_host(host: &str) -> bool {
+    let host = host.trim();
+    let inner = if host.len() >= 2 && host.starts_with('[') && host.ends_with(']') {
+        &host[1..host.len() - 1]
+    } else {
+        host
+    };
+    match inner.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(ipv4)) => {
+            let o = ipv4.octets();
+            o[0] == 0
+                || o[0] == 10
+                || o[0] == 127
+                || (o[0] == 100 && (64..=127).contains(&o[1]))
+                || (o[0] == 169 && o[1] == 254)
+                || (o[0] == 172 && (16..=31).contains(&o[1]))
+                || (o[0] == 192 && o[1] == 168)
+        }
+        Ok(std::net::IpAddr::V6(ipv6)) => {
+            if ipv6.is_loopback() || ipv6.is_unspecified() {
+                return true;
+            }
+            let seg = ipv6.segments();
+            // IPv4-mapped `::ffff:a.b.c.d` inherits the embedded IPv4 verdict.
+            if seg[0] == 0
+                && seg[1] == 0
+                && seg[2] == 0
+                && seg[3] == 0
+                && seg[4] == 0
+                && seg[5] == 0xffff
+            {
+                return is_private_or_linklocal_host(&format!(
+                    "{}.{}.{}.{}",
+                    seg[6] >> 8,
+                    seg[6] & 0xff,
+                    seg[7] >> 8,
+                    seg[7] & 0xff
+                ));
+            }
+            // fe80::/10 link-local, fc00::/7 unique-local.
+            (seg[0] & 0xffc0) == 0xfe80 || (seg[0] & 0xfe00) == 0xfc00
+        }
+        Err(_) => false,
+    }
+}
+
+/// Rejection for one redirect hop to a private/link-local IP-literal host when the
+/// ORIGINAL request host was public. The extension-side RB-35 check runs once on the
+/// initial URL, so without this a public URL could redirect LeanGet's native fetcher
+/// onto the LAN/loopback. An originally private host keeps today's behaviour (direct
+/// LAN downloads, and hops between private targets, stay possible). Returns the target
+/// host, or `None` when the hop may proceed.
+fn redirect_private_host_rejection(original: &Url, to: &Url) -> Option<String> {
+    if original
+        .host_str()
+        .is_some_and(is_private_or_linklocal_host)
+    {
+        return None;
+    }
+    let host = to.host_str()?;
+    is_private_or_linklocal_host(host).then(|| host.to_string())
+}
+
 pub(in crate::core) async fn send_with_origin_guarded_redirects(
     client: &Client,
     request: reqwest::RequestBuilder,
 ) -> Result<Response, RedirectError> {
     const MAX_REDIRECTS: usize = 10;
     let mut current = request.build()?;
+    // The private-target check below is anchored at the ORIGINAL host for the whole
+    // chain, not at each hop's predecessor.
+    let original_url = current.url().clone();
     let mut hops = 0usize;
     loop {
         let url = current.url().clone();
@@ -147,6 +223,9 @@ pub(in crate::core) async fn send_with_origin_guarded_redirects(
         let _ = strip_url_userinfo(&mut next_url);
         if let Some(rejected) = redirect_scheme_rejection(&url, &next_url) {
             return Err(RedirectError::UnsupportedScheme(rejected));
+        }
+        if let Some(host) = redirect_private_host_rejection(&original_url, &next_url) {
+            return Err(RedirectError::RedirectToPrivateHost(host));
         }
         if hops >= MAX_REDIRECTS {
             return Err(RedirectError::TooManyRedirects(MAX_REDIRECTS));
