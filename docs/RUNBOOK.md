@@ -367,10 +367,10 @@ attempt's error is kept in the log only (`a_successful_window_retry_is_not_repor
 - Installer with browser integration and auto-update (Velopack; the Inno Setup fallback script was removed in RB-28):
   packaging is wired in `release-local.ps1` and `release.yml` (step 7, 2026-11-30), and the owner
   verified install, run and uninstall of the real package in Windows Sandbox on 2026-12-01 (see
-  [INSTALLER-PLAN.md](INSTALLER-PLAN.md)). Still open: the update hook (needs a second build) and the
-  in-app update flow, step 5. Releases ship the Setup and the portable ZIP; the standalone exe was
-  dropped on 2026-12-01. Velopack
-  spike passed in Windows Sandbox on 2026-11-29 (results in INSTALLER-PLAN.md).
+  `INSTALLER-PLAN.md`, removed in the Dec 2026 cleanup and still in git history). Still open: the
+  update hook (needs a second build) and the in-app update flow, step 5. Releases ship the Setup
+  and the portable ZIP; the standalone exe was dropped on 2026-12-01. Velopack spike passed in
+  Windows Sandbox on 2026-11-29 (results were in `INSTALLER-PLAN.md`).
 - **Fixed in 0.1.3: exes needed the VC++ runtime.** `leanget.exe` and
   `leanget-host.exe` (0.1.0 to 0.1.2) imported `VCRUNTIME140.dll`; on a clean Windows without the
   Visual C++ Redistributable they failed with "VCRUNTIME140.dll not found" (seen in Windows
@@ -381,17 +381,17 @@ attempt's error is kept in the log only (`a_successful_window_retry_is_not_repor
   fresh Sandbox without `vcruntime140.dll`): old 0.1.2 build shows the loader error dialog, the
   static build passes `--smoke-exit-ms 1200` with exit 0; the DLL planting check (fake `dwmapi.dll`
   and `dxgi.dll` next to the static build) still exits 0.
-- Latest session handoff: [HANDOFF-2026-12-06.md](../HANDOFF-2026-12-06.md) (go-live prep
-  state, gates and open owner items, plus the 2026-12-06 external-review fixes); the previous
-  ones are in
-  [archive/2026-12/](archive/2026-12/), older ones in [archive/2026-11/](archive/2026-11/)
-  (`HANDOFF-2026-11-30.md` release/hook state, `HANDOFF-2026-11-28*` R2-R4 audit state). The
-  2026-11-30 audit fixes are in section 14, the 2026-12-01 R5 fixes in section 15 and the
-  2026-12-02 review fixes in section 18.
-- Doc archive (2026-11-28): the four historical snapshots from the repository root (`HANDOFF.md`,
-  `HANDOFF-2026-11-27-EVENING.md`, `BUGFIX-HANDOFF.md`, `PLAN.md`) moved with `git mv` to
-  [archive/2026-11/](archive/2026-11/); `.ignore` keeps `docs/archive/` out of agent searches. When a
-  new handoff replaces the latest one, move the previous one there. No personal path is tracked
+- Session handoffs and the doc archive were removed in the Dec 2026 cleanup: the latest handoff
+  was `HANDOFF-2026-12-06.md` (go-live prep state, gates and open owner items, plus the
+  2026-12-06 external-review fixes); the previous ones were in `archive/2026-12/`, older ones in
+  `archive/2026-11/` (`HANDOFF-2026-11-30.md` release/hook state, `HANDOFF-2026-11-28*` R2-R4
+  audit state). The 2026-11-30 audit fixes are in section 14, the 2026-12-01 R5 fixes in
+  section 15 and the 2026-12-02 review fixes in section 18.
+- Doc archive (created 2026-11-28): the four historical snapshots from the repository root
+  (`HANDOFF.md`, `HANDOFF-2026-11-27-EVENING.md`, `BUGFIX-HANDOFF.md`, `PLAN.md`) had moved with
+  `git mv` to `archive/2026-11/` and were removed in the Dec 2026 cleanup. The historical
+  session and audit log now lives in `docs/history/2026.md` (section 11); the deleted
+  handoff/archive files remain in git history. No personal path is tracked
   (`git grep -n -i -F "\Users\$env:USERNAME"` returns nothing).
 
 ## 11. Historical Session & Audit Log (2026)
