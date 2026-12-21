@@ -176,7 +176,14 @@ fn redirect_private_host_rejection(original: &Url, to: &Url) -> Option<String> {
         return None;
     }
     let host = to.host_str()?;
-    is_private_or_linklocal_host(host).then(|| host.to_string())
+    // host_str keeps the brackets of an IPv6 literal; report the bare host so
+    // IPv4 and IPv6 targets read the same in the error payload.
+    is_private_or_linklocal_host(host).then(|| {
+        host.strip_prefix('[')
+            .and_then(|h| h.strip_suffix(']'))
+            .unwrap_or(host)
+            .to_string()
+    })
 }
 
 pub(in crate::core) async fn send_with_origin_guarded_redirects(
