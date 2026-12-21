@@ -485,12 +485,7 @@ fn remove_stale_valid_claim_checked<F: Fn(&str) -> bool>(
     pipe_name: &str,
     pipe_is_live: &F,
 ) -> bool {
-    if !valid_claim_is_stale_checked(
-        path,
-        pipe_name,
-        std::time::SystemTime::now(),
-        pipe_is_live,
-    ) {
+    if !valid_claim_is_stale_checked(path, pipe_name, std::time::SystemTime::now(), pipe_is_live) {
         return false;
     }
     // Re-check directly attached to the removal: the stale verdict above may already be
@@ -1281,7 +1276,10 @@ fn read_pipe_line(
 /// refusal (same malformed-request outcome as the other framing errors), never lossy-parsed.
 fn request_line_from_bytes(acc: Vec<u8>) -> std::io::Result<String> {
     String::from_utf8(acc).map_err(|_| {
-        std::io::Error::new(std::io::ErrorKind::InvalidData, "IPC request is not valid UTF-8")
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "IPC request is not valid UTF-8",
+        )
     })
 }
 

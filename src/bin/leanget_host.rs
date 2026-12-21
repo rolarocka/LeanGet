@@ -123,7 +123,10 @@ fn payload_has_line_break(payload: &[u8]) -> bool {
 /// F3: the trimmed payload must parse as a JSON object before it is forwarded.
 fn payload_is_json_object(payload: &[u8]) -> bool {
     let is_space = |byte: &u8| matches!(byte, b' ' | b'\t' | b'\r' | b'\n');
-    let start = payload.iter().position(|b| !is_space(b)).unwrap_or(payload.len());
+    let start = payload
+        .iter()
+        .position(|b| !is_space(b))
+        .unwrap_or(payload.len());
     let end = payload
         .iter()
         .rposition(|b| !is_space(b))

@@ -1257,7 +1257,10 @@ mod tests {
         let backend = WindowsBackend;
 
         std::fs::write(&path, b"{}").expect("write small");
-        assert_eq!(backend.read_manifest(&path), ManifestSnapshot::Present(b"{}".to_vec()));
+        assert_eq!(
+            backend.read_manifest(&path),
+            ManifestSnapshot::Present(b"{}".to_vec())
+        );
         assert_eq!(
             backend.read_manifest(&dir.join("missing")),
             ManifestSnapshot::Absent,
