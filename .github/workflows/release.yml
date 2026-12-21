@@ -9,15 +9,22 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   audit-dependencies:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: read
       checks: write
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       # RustSec advisory check for Cargo.lock (Wave 3). Fails the run on known-vulnerable
       # dependencies; the advisory DB is fetched by the action.
@@ -30,6 +37,7 @@ jobs:
     # LG-004: a red dependency audit must block the build (and thus the tag publish inside it).
     needs: audit-dependencies
     runs-on: windows-latest
+    timeout-minutes: 90
     # Read-only (LG-003): build, test, sign and package only. Publishing is isolated in
     # `publish-windows`, which runs no Cargo/package scripts and is the only write-scoped job.
     permissions:
@@ -150,7 +158,9 @@ jobs:
           if ($LASTEXITCODE) { throw "cargo clippy failed with exit code $LASTEXITCODE" }
           cargo test --locked
           if ($LASTEXITCODE) { throw "cargo test failed with exit code $LASTEXITCODE" }
-          Get-ChildItem extension\*.test.js | ForEach-Object {
+          $extensionTests = @(Get-ChildItem extension\*.test.js -ErrorAction SilentlyContinue)
+          if ($extensionTests.Count -eq 0) { throw "no extension test files found (extension\*.test.js)" }
+          $extensionTests | ForEach-Object {
             node $_.FullName
             if ($LASTEXITCODE) { throw "$($_.Name) failed" }
           }
@@ -248,6 +258,14 @@ jobs:
           New-Item -ItemType Directory -Force -Path "dist\Releases" | Out-Null
           & $vpk download github --repoUrl "https://github.com/$env:GITHUB_REPOSITORY" --token $env:GITHUB_TOKEN -o "dist\Releases"
           if ($LASTEXITCODE) {
+            # A failed download that left files behind is partial/corrupt: it must not
+            # silently become the delta base for `vpk pack` in the package step. Only a
+            # completely empty download falls back to "no delta" (settled decision).
+            $downloaded = @(Get-ChildItem "dist\Releases" -File -ErrorAction SilentlyContinue)
+            if ($downloaded.Count -gt 0) {
+              $names = ($downloaded.Name -join ', ')
+              throw "vpk download failed with exit code $LASTEXITCODE but dist\Releases contains $($downloaded.Count) file(s) ($names); refusing to use a partial previous release as the delta base"
+            }
             Write-Warning "No previous Velopack release; no delta package."
             exit 0
           }
@@ -259,6 +277,11 @@ jobs:
           # dispatch is a dry run and must not receive it. No GITHUB_TOKEN here.
           LEANGET_FEED_SIGNING_KEY: ${{ startsWith(github.ref, 'refs/tags/v') && secrets.LEANGET_FEED_SIGNING_KEY || '' }}
         run: |
+          # Least-privilege scoping: capture the signing secret into a pwsh variable and
+          # remove it from the environment, so `vpk pack`, Compress-Archive and the verify
+          # script below inherit no secret. It is restored only around the sign invocation.
+          $signingKey = $env:LEANGET_FEED_SIGNING_KEY
+          Remove-Item Env:LEANGET_FEED_SIGNING_KEY -ErrorAction SilentlyContinue
           $version = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' |
             Select-Object -First 1).Matches[0].Groups[1].Value
           # Tag pushes name assets by the real tag; manual dispatches derive
@@ -318,9 +341,15 @@ jobs:
           if ($env:GITHUB_REF_TYPE -eq 'tag') {
             # LG-002: sign the feed (Ed25519); clients refuse unsigned feeds, so fail loudly
             # here when the secret is missing instead of publishing an untrusted feed.
-            if ([string]::IsNullOrWhiteSpace($env:LEANGET_FEED_SIGNING_KEY)) { throw "LEANGET_FEED_SIGNING_KEY secret is not set; refusing to publish an unsigned update feed" }
+            if ([string]::IsNullOrWhiteSpace($signingKey)) { throw "LEANGET_FEED_SIGNING_KEY secret is not set; refusing to publish an unsigned update feed" }
+            # The key is present in the environment only for this invocation; it must
+            # never reach vpk pack, Compress-Archive, verification or checksum children.
+            $env:LEANGET_FEED_SIGNING_KEY = $signingKey
             node packaging\sign-release-feed.js release-assets\releases.win.json release-assets\releases.win.json.sig
-            if ($LASTEXITCODE) { throw "update feed signing failed" }
+            $signingExitCode = $LASTEXITCODE
+            Remove-Item Env:LEANGET_FEED_SIGNING_KEY -ErrorAction SilentlyContinue
+            $signingKey = $null
+            if ($signingExitCode) { throw "update feed signing failed" }
             # LG-034: feed/files integrity must hold before checksums and upload.
             & .\packaging\verify-release-feed.ps1 -AssetsDir release-assets
           } else {
@@ -423,6 +452,13 @@ jobs:
               $problems.Add("$name hashes to $actual but SHA256SUMS.txt says $($listed[$name])")
             }
           }
+          # Reverse check: every manifest entry must name a file that is actually present
+          # (a phantom entry would pass the per-file loop above unchecked).
+          foreach ($name in $listed.Keys) {
+            if ($name -ne "SHA256SUMS.txt" -and -not (Test-Path (Join-Path "release-assets" $name))) {
+              $problems.Add("$name is listed in SHA256SUMS.txt but the file is missing from release-assets")
+            }
+          }
           if ($problems.Count -gt 0) {
             throw "digest manifest problems:`n$($problems -join "`n")"
           }
@@ -456,6 +492,7 @@ jobs:
     needs: build-windows
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: write
     steps:
@@ -465,9 +502,17 @@ jobs:
           name: release-assets
           path: release-assets
 
+      # P3-3: re-verify the artifact after transfer and fail closed on any mismatch
+      # before uploading. SHA256SUMS.txt sits in the artifact and self-excludes; its
+      # leading `#` provenance lines are skipped by `sha256sum -c`.
+      - name: Re-verify release asset checksums
+        run: cd release-assets && sha256sum -c SHA256SUMS.txt
+
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           body_path: release-assets/RELEASE-NOTES.md
           files: |
             release-assets/*
+          overwrite_files: false
+          fail_on_unmatched_files: true
