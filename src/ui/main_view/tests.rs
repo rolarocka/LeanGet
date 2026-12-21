@@ -243,7 +243,10 @@ fn reauth_is_offered_for_auth_failures_and_cookie_rows() {
     assert!(offers_reauth("server returned a web page", false));
     assert!(offers_reauth("HTTP 404 Not Found", true));
     assert!(!offers_reauth("HTTP 404 Not Found", false));
-    assert!(offers_reauth("HTTP 407 Proxy Authentication Required", false));
+    assert!(offers_reauth(
+        "HTTP 407 Proxy Authentication Required",
+        false
+    ));
     assert!(offers_reauth("Access Denied", false));
     assert!(offers_reauth("Proxy Authentication Required", false));
 }
