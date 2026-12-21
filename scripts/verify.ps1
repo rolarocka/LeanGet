@@ -35,6 +35,8 @@ function Invoke-QuietGate {
     $lines = @($raw | ForEach-Object { $_.ToString() })
 
     if ($code -ne 0) {
+        # Print the captured output BEFORE the fail-fast exit so the failure reason
+        # is never discarded (previously lost on the exit-9 whitespace/smoke paths).
         Write-Output "[FAIL] $Name (exit $code)"
         $nonEmpty = @($lines | Where-Object { $_.Trim().Length -gt 0 })
         if ($nonEmpty.Count -gt $MaxErrorLines) {
@@ -67,45 +69,70 @@ try {
         }
     }
     Invoke-QuietGate 'fmt' { cargo fmt --check }
-    Invoke-QuietGate 'clippy' { cargo clippy --all-targets --message-format=short -- -D warnings }
-    Invoke-QuietGate 'test' { cargo test --quiet }
-    Invoke-QuietGate 'node-batch' { node extension\batch.test.js }
-    Invoke-QuietGate 'node-sender' { node extension\sender.test.js }
-    Invoke-QuietGate 'node-protocol' { node extension\protocol.test.js }
-    Invoke-QuietGate 'node-eligibility' { node extension\eligibility.test.js }
-    Invoke-QuietGate 'node-timeout' { node extension\timeout.test.js }
-    Invoke-QuietGate 'node-router' { node extension\router.test.js }
+    Invoke-QuietGate 'clippy' { cargo clippy --locked --all-targets --message-format=short -- -D warnings }
+    Invoke-QuietGate 'test' { cargo test --locked --quiet }
+    # Dynamic enumeration (same pattern as ci.yml / release.yml): a newly added
+    # extension test must become a gate automatically, and an empty enumeration
+    # must fail loudly instead of silently skipping every node gate.
+    $extTests = @(Get-ChildItem 'extension\*.test.js')
+    if ($extTests.Count -eq 0) {
+        throw 'no extension tests found under extension\*.test.js (enumeration is empty)'
+    }
+    foreach ($extTest in $extTests) {
+        $gateName = 'node-' + ($extTest.Name -replace '\.test\.js$', '')
+        Invoke-QuietGate $gateName { node $extTest.FullName }
+    }
     Invoke-QuietGate 'node-sign-release-feed' { node packaging\sign-release-feed.test.js }
+    Invoke-QuietGate 'node-gen-third-party-licenses' { node packaging\gen-third-party-licenses.test.js }
+    # NOTE: gate actions must signal failure via $global:LASTEXITCODE, never via
+    # `exit` — an `exit` inside the action would terminate this script before
+    # Invoke-QuietGate can print the captured $raw output (diag-loss, exit-9 paths).
     Invoke-QuietGate 'whitespace' {
         $wsMatches = git grep -nI -E '[[:blank:]]+$'
         $wsCode = $LASTEXITCODE
         if ($wsCode -eq 0) {
             $wsMatches | ForEach-Object { Write-Output "$_" }
             Write-Output 'whitespace: trailing whitespace found (above)'
-            exit 9
+            $global:LASTEXITCODE = 9
         } elseif ($wsCode -ne 1) {
-            exit $wsCode
+            $global:LASTEXITCODE = $wsCode
+        } else {
+            $global:LASTEXITCODE = 0
         }
-        $global:LASTEXITCODE = 0
     }
-    Invoke-QuietGate 'release' { cargo build --release --message-format=short }
+    Invoke-QuietGate 'release' { cargo build --locked --release --message-format=short }
     Invoke-QuietGate 'smoke' {
-        $smoke = Join-Path $env:TEMP 'leanget-smoke-verify'
+        $smoke = Join-Path $env:TEMP "leanget-smoke-verify-$([guid]::NewGuid().ToString('N'))"
         try {
             New-Item -ItemType Directory -Force $smoke | Out-Null
             Copy-Item target\release\leanget.exe $smoke -Force
             if (-not (Test-Path -LiteralPath "$smoke\leanget.exe")) {
                 Write-Output 'smoke: release exe missing after copy'
-                exit 9
+                $global:LASTEXITCODE = 9
+            } else {
+                Set-Content "$smoke\portable.flag" 'portable=1'
+                $proc = Start-Process "$smoke\leanget.exe" -ArgumentList '--smoke-exit-ms', '1200' -Wait -PassThru
+                if ($null -eq $proc.ExitCode -or $proc.ExitCode -ne 0) {
+                    Write-Output "smoke: portable leanget.exe exit $($proc.ExitCode), expected 0"
+                    $global:LASTEXITCODE = $(if ($null -eq $proc.ExitCode) { 9 } else { $proc.ExitCode })
+                } else {
+                    $global:LASTEXITCODE = 0
+                }
             }
-            Set-Content "$smoke\portable.flag" 'portable=1'
-            $proc = Start-Process "$smoke\leanget.exe" -ArgumentList '--smoke-exit-ms', '1200' -Wait -PassThru
-            if ($null -eq $proc.ExitCode -or $proc.ExitCode -ne 0) {
-                Write-Output "smoke: portable leanget.exe exit $($proc.ExitCode), expected 0"
-                exit $(if ($null -eq $proc.ExitCode) { 9 } else { $proc.ExitCode })
-            }
-            $global:LASTEXITCODE = 0
         } finally {
+            # Recursive-delete containment: only ever wipe the unique smoke folder
+            # created above, directly under %TEMP% with the expected leaf pattern.
+            $smokeResolved = [IO.Path]::GetFullPath($smoke).TrimEnd('\')
+            $smokeParent = (Split-Path $smokeResolved -Parent).TrimEnd('\')
+            $tempResolved = [IO.Path]::GetFullPath($env:TEMP).TrimEnd('\')
+            if ($smokeParent -ne $tempResolved -or (Split-Path $smokeResolved -Leaf) -notlike 'leanget-smoke-verify-*') {
+                throw "smoke: refusing recursive delete of '$smokeResolved' (parent must be %TEMP% and leaf must match 'leanget-smoke-verify-*')"
+            }
+            # Defense in depth (same-user %TEMP% threat model; the unpredictable GUID
+            # leaf is the primary barrier): refuse to delete through a reparse point.
+            if ((Test-Path -LiteralPath $smokeResolved) -and ((Get-Item -LiteralPath $smokeResolved -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                throw "smoke: refusing recursive delete of '$smokeResolved': leaf is a reparse point (junction/symlink)"
+            }
             Remove-Item -LiteralPath $smoke -Recurse -Force -ErrorAction SilentlyContinue
         }
     }

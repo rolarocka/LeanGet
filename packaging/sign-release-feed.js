@@ -41,10 +41,30 @@ function defaultKeyPath() {
   return path.join(base, 'LeanGet', 'signing', 'releases-win-ed25519.pem');
 }
 
+// Only Ed25519 keys may sign the feed: an RSA/EC key loaded by mistake must
+// fail here with a generic message, not later as a mismatched signature.
+function assertEd25519PrivateKey(keyObject) {
+  if (!keyObject || keyObject.asymmetricKeyType !== 'ed25519') {
+    fail('signing key is not an Ed25519 private key; generate one with: node packaging/sign-release-feed.js --generate <path> and pin the printed public key.');
+  }
+  return keyObject;
+}
+
 function publicKeyHex(privateKey) {
-  const der = crypto.createPublicKey(privateKey).export({ type: 'spki', format: 'der' });
-  // The raw 32-byte Ed25519 public key is the last 32 bytes of the SPKI DER form.
-  return Buffer.from(der).subarray(der.length - 32).toString('hex');
+  assertEd25519PrivateKey(privateKey);
+  const der = Buffer.from(
+    crypto.createPublicKey(privateKey).export({ type: 'spki', format: 'der' })
+  );
+  // Validate the SPKI prefix and total length before taking the last 32 bytes:
+  // the raw 32-byte Ed25519 public key follows ED25519_SPKI_PREFIX (the same
+  // prefix publicKeyFromRaw constructs), so anything else is not Ed25519 SPKI.
+  if (
+    der.length !== ED25519_SPKI_PREFIX.length + 32 ||
+    !der.subarray(0, ED25519_SPKI_PREFIX.length).equals(ED25519_SPKI_PREFIX)
+  ) {
+    fail('derived public key is not an Ed25519 SPKI key; refusing to derive the pinned public key.');
+  }
+  return der.subarray(der.length - 32).toString('hex');
 }
 
 function defaultPinPath() {
@@ -141,17 +161,27 @@ function verify(feedPath, sigPath) {
 function loadPrivateKey() {
   const fromEnv = process.env.LEANGET_FEED_SIGNING_KEY;
   if (fromEnv && fromEnv.trim()) {
+    let key;
     try {
-      return crypto.createPrivateKey(fromEnv);
-    } catch (err) {
-      fail(`LEANGET_FEED_SIGNING_KEY is not a valid PEM private key: ${err.message}`);
+      key = crypto.createPrivateKey(fromEnv);
+    } catch {
+      // Generic message on purpose: raw OpenSSL errors leak parser internals
+      // and never tell the operator anything actionable beyond "fix the key".
+      fail('LEANGET_FEED_SIGNING_KEY is not a valid PEM private key; replace the secret with an Ed25519 PEM key (node packaging/sign-release-feed.js --generate <path>).');
     }
+    return assertEd25519PrivateKey(key);
   }
   const keyPath = process.env.LEANGET_FEED_SIGNING_KEY_PATH || defaultKeyPath();
   if (!fs.existsSync(keyPath)) {
     fail(`signing key not found at ${keyPath}. Generate one with: node packaging/sign-release-feed.js --generate "${keyPath}" and pin the printed public key in src/core/app_update.rs.`);
   }
-  return crypto.createPrivateKey(fs.readFileSync(keyPath));
+  let key;
+  try {
+    key = crypto.createPrivateKey(fs.readFileSync(keyPath));
+  } catch {
+    fail(`signing key at ${keyPath} is not a valid PEM private key; regenerate it with: node packaging/sign-release-feed.js --generate "${keyPath}" and pin the printed public key in src/core/app_update.rs.`);
+  }
+  return assertEd25519PrivateKey(key);
 }
 
 function generate(outPath) {

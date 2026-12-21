@@ -28,6 +28,29 @@ $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent $PSScriptRoot
 Set-Location $repo
 
+# Provenance gate (CI parity): a local release must be built from a clean tree at a
+# known commit, and a given -Tag must peel to exactly HEAD — otherwise the shipped
+# digests would claim a source they were not built from. Untracked files (e.g.
+# .agents/ in agent worktrees) intentionally trip the dirty-tree throw below.
+$tagWasGiven = -not [string]::IsNullOrWhiteSpace($Tag)
+$sourceCommitRaw = git rev-parse HEAD 2>$null
+$sourceCommit = if ($null -eq $sourceCommitRaw) { '' } else { ([string]$sourceCommitRaw).Trim() }
+if ($LASTEXITCODE -ne 0 -or $sourceCommit -notmatch '^[0-9a-f]{40}$') {
+    throw 'could not resolve the source commit (git rev-parse HEAD)'
+}
+$dirtyTree = @(git status --porcelain)
+if ($LASTEXITCODE -ne 0) { throw "git status failed with exit code $LASTEXITCODE" }
+if ($dirtyTree.Count -gt 0) {
+    throw "dirty tree: uncommitted changes present, refusing a provenance-less local release:`n$($dirtyTree -join "`n")"
+}
+if ($tagWasGiven) {
+    $tagCommitRaw = git rev-list -n 1 $Tag 2>$null
+    $tagCommit = if ($null -eq $tagCommitRaw) { '' } else { ([string]$tagCommitRaw).Trim() }
+    if ($LASTEXITCODE -ne 0 -or $tagCommit -ne $sourceCommit) {
+        throw "tag $Tag peels to $tagCommit, but HEAD is $sourceCommit; refusing to label this build with tag $Tag"
+    }
+}
+
 if (-not $Tag) {
     $version = (Select-String -Path 'Cargo.toml' -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
     $Tag = "v$version"
@@ -120,6 +143,26 @@ Write-Host 'Runtime scan clean (static C runtime).'
 
 # Package exactly like release.yml.
 $assets = Join-Path $OutDir 'assets'
+# Recursive-delete containment (P2-2): $OutDir is wiped below, so it must resolve to
+# exactly the dedicated release-assets folder strictly under %TEMP% — never the repo,
+# the home directory, or %TEMP% itself, even if -OutDir was passed a hostile value.
+$resolvedOutDir = [IO.Path]::GetFullPath($OutDir).TrimEnd('\')
+$resolvedTemp = [IO.Path]::GetFullPath($env:TEMP).TrimEnd('\')
+$outLeaf = Split-Path $resolvedOutDir -Leaf
+if ($outLeaf -ne 'leanget-release-assets' -or -not $resolvedOutDir.StartsWith($resolvedTemp + '\', [StringComparison]::OrdinalIgnoreCase)) {
+    throw "refusing recursive delete of '$resolvedOutDir': -OutDir must be the 'leanget-release-assets' folder under %TEMP%"
+}
+foreach ($protectedRoot in @($resolvedTemp, [IO.Path]::GetFullPath($repo).TrimEnd('\'), [IO.Path]::GetFullPath($HOME).TrimEnd('\'))) {
+    if ($resolvedOutDir -eq $protectedRoot -or $protectedRoot.StartsWith($resolvedOutDir + '\', [StringComparison]::OrdinalIgnoreCase)) {
+        throw "refusing recursive delete of '$resolvedOutDir': it equals or contains the protected path '$protectedRoot'"
+    }
+}
+# Defense in depth (same-user %TEMP% threat model; the exact leaf under %TEMP% is
+# the containment): a planted junction at that leaf would pass the logical
+# GetFullPath checks above — refuse to delete through a reparse point.
+if ((Test-Path -LiteralPath $resolvedOutDir) -and ((Get-Item -LiteralPath $resolvedOutDir -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+    throw "refusing recursive delete of '$resolvedOutDir': it is a reparse point (junction/symlink)"
+}
 Remove-Item $OutDir -Recurse -Force -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force -Path $assets | Out-Null
 
@@ -200,10 +243,6 @@ if ($LASTEXITCODE -ne 0) { throw "update feed signing failed with exit code $LAS
 # anything is checksummed or published; a corrupt feed fails here, not on user machines.
 & (Join-Path $PSScriptRoot 'verify-release-feed.ps1') -AssetsDir $assets
 
-Get-FileHash "$assets\*" -Algorithm SHA256 | ForEach-Object {
-    "$($_.Hash.ToLowerInvariant())  $(Split-Path $_.Path -Leaf)"
-} | Set-Content (Join-Path $assets 'SHA256SUMS.txt') -Encoding utf8
-
 # Smoke test (the GUI exe returns its exit code only when awaited). Run a copy from a scratch
 # folder with portable.flag: without it the app writes config, state and the diagnostic log into
 # the build machine's real %APPDATA%\LeanGet\, and a release script must not touch that.
@@ -228,6 +267,58 @@ if ($traySmoke.ExitCode -ne 0) { throw "tray smoke test exit code $($traySmoke.E
 if (-not (Select-String -Path $smokeLog -Pattern 'tray mode: waiting' -Quiet)) {
     throw "tray smoke test did not enter tray mode:`n$(Get-Content $smokeLog -Raw)"
 }
+
+# Digest manifest with source provenance, mirroring release.yml exactly (sorted leaf
+# names, the manifest excludes itself, lowercase hex + two-space separator, header lines
+# binding the digests to tag, source commit and workflow run). Generated AFTER the smoke
+# tests so a failed smoke run never leaves a finished-looking manifest behind.
+$manifestPath = Join-Path $assets 'SHA256SUMS.txt'
+Remove-Item $manifestPath -ErrorAction SilentlyContinue
+$workflowRun = if ($env:GITHUB_RUN_ID) { $env:GITHUB_RUN_ID } else { 'local' }
+$sumLines = @(
+    "# LeanGet $Tag",
+    "# source-commit: $sourceCommit",
+    "# workflow-run: $workflowRun"
+)
+Get-ChildItem $assets -File |
+    Where-Object { $_.Name -ne 'SHA256SUMS.txt' } |
+    Sort-Object Name |
+    ForEach-Object {
+        $hash = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+        $sumLines += "$hash  $($_.Name)"
+    }
+Set-Content -Path $manifestPath -Value $sumLines -Encoding utf8
+
+# Self-verify (CI parity): every shipped file is listed and every listed digest
+# recomputes to the file on disk (the hashtable would collapse a duplicate listing;
+# the generated manifest above contains none).
+$listed = @{}
+foreach ($line in Get-Content $manifestPath) {
+    if ($line -match '^([0-9a-f]{64})  (.+)$') {
+        $listed[$Matches[2]] = $Matches[1]
+    }
+}
+$sumProblems = [System.Collections.Generic.List[string]]::new()
+Get-ChildItem $assets -File | Where-Object { $_.Name -ne 'SHA256SUMS.txt' } | ForEach-Object {
+    $name = $_.Name
+    if (-not $listed.ContainsKey($name)) {
+        $sumProblems.Add("$name is not listed in SHA256SUMS.txt")
+        return
+    }
+    $actual = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($actual -ne $listed[$name]) {
+        $sumProblems.Add("$name hashes to $actual but SHA256SUMS.txt says $($listed[$name])")
+    }
+}
+foreach ($listedName in $listed.Keys) {
+    if (-not (Test-Path (Join-Path $assets $listedName))) {
+        $sumProblems.Add("$listedName is listed in SHA256SUMS.txt but missing from the asset folder")
+    }
+}
+if ($sumProblems.Count -gt 0) {
+    throw "digest manifest problems:`n$($sumProblems -join "`n")"
+}
+Write-Host "SHA256SUMS.txt lists $($listed.Count) asset(s) for $Tag at $sourceCommit."
 
 Get-ChildItem $assets | Select-Object Name, Length | Format-Table -AutoSize
 Write-Host "Assets in: $assets"

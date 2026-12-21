@@ -12,6 +12,7 @@
 #>
 $ErrorActionPreference = 'Continue'
 $repo = Split-Path -Parent $PSScriptRoot
+$savedLocation = (Get-Location).Path
 Set-Location $repo
 
 $results = [System.Collections.Generic.List[string]]::new()
@@ -108,11 +109,18 @@ if ($manifest.PSObject.Properties.Name -contains 'key') {
 } else {
     Add-Result 'WARN' 'manifest.json has no key — pinned ID cannot be kept at Chrome Web Store'
 }
-$storeListing = Get-Content 'docs\STORE-LISTING.md' -Raw
-if ($storeListing -match 'not yet recorded') {
-    Add-Result 'WARN' 'manifest-key custody location not recorded yet (STORE-LISTING section 3, owner action before submission)'
+$storeListingPath = 'docs\STORE-LISTING.md'
+if (-not (Test-Path $storeListingPath)) {
+    # A missing listing must never fall through to the PASS branch below: custody of
+    # the manifest key is then simply unverifiable, which is a hard pre-Go failure.
+    Add-Result 'FAIL' 'docs/STORE-LISTING.md missing — custody unverifiable'
 } else {
-    Add-Result 'PASS' 'manifest-key custody recorded in STORE-LISTING.md'
+    $storeListing = Get-Content $storeListingPath -Raw
+    if ($storeListing -match 'not yet recorded') {
+        Add-Result 'WARN' 'manifest-key custody location not recorded yet (STORE-LISTING section 3, owner action before submission)'
+    } else {
+        Add-Result 'PASS' 'manifest-key custody recorded in STORE-LISTING.md'
+    }
 }
 
 # --- setup artifact in Downloads --------------------------------------------------
@@ -136,6 +144,7 @@ if (Test-Path $setupPath) {
 
 # --- third-party license texts freshness ---------------------------------------------
 $freshLicenses = Join-Path $env:TEMP 'leanget-THIRD_PARTY_LICENSES.fresh.txt'
+$prevLicensesStrict = $env:LEANGET_LICENSES_STRICT
 try {
     $meta = cargo metadata --format-version 1 --locked --filter-platform x86_64-pc-windows-msvc 2>$null
     if ($LASTEXITCODE -eq 0 -and $meta) {
@@ -159,6 +168,14 @@ try {
     Add-Result 'FAIL' "license freshness check could not run ($($_.Exception.Message))"
 }
 Remove-Item $freshLicenses -ErrorAction SilentlyContinue
+# Restore the caller's environment and location: this check must not leak its
+# strict-mode switch (or a changed directory) into the invoking shell/session.
+if ($null -eq $prevLicensesStrict) {
+    Remove-Item Env:LEANGET_LICENSES_STRICT -ErrorAction SilentlyContinue
+} else {
+    $env:LEANGET_LICENSES_STRICT = $prevLicensesStrict
+}
+Set-Location $savedLocation
 
 Write-Host ''
 Write-Host "--- summary: $($results | Where-Object { $_ -like 'PASS*' } | Measure-Object | Select-Object -ExpandProperty Count) PASS, $($results | Where-Object { $_ -like 'WARN*' } | Measure-Object | Select-Object -ExpandProperty Count) WARN, $script:failures FAIL ---"

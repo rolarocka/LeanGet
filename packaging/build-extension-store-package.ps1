@@ -25,6 +25,12 @@ Set-Location $repo
 $manifestPath = 'extension\manifest.json'
 $manifest = Get-Content $manifestPath -Raw | ConvertFrom-Json
 $version = $manifest.version
+# The version becomes part of the stage directory and zip file names below; refuse
+# anything that is not a plain X.Y.Z so a crafted manifest cannot traverse out of
+# -OutputDir (e.g. via '..' or path separators).
+if ($version -notmatch '^\d+\.\d+\.\d+$') {
+    throw "extension/manifest.json version '$version' is not in X.Y.Z form; refusing to build the store package"
+}
 Write-Host "Extension version: $version"
 
 $stage = Join-Path $OutputDir "stage-$version"
