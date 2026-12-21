@@ -133,7 +133,8 @@ pub(in crate::core) fn create_new_delete_capable(path: &Path) -> std::io::Result
         use windows::Win32::Storage::FileSystem::{DELETE, FILE_GENERIC_WRITE};
         opts.access_mode(FILE_GENERIC_WRITE.0 | DELETE.0);
     }
-    #[cfg(not(windows))]
+    // std rejects create_new without write/append access even when access_mode
+    // already carries FILE_GENERIC_WRITE, so set the write flag unconditionally.
     opts.write(true);
     opts.open(path)
 }
