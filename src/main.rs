@@ -582,8 +582,28 @@ fn main() -> ExitCode {
                 }
             }
             IpcCommand::AddBatch { items } => {
-                let total = items.len();
-                let (added, first_url, first_err) = shared_ipc.engine.add_downloads_batch(items);
+                let results = shared_ipc.engine.add_downloads_batch_detailed(items);
+                let total = results.len();
+                let mut added = 0usize;
+                let mut queued_urls: Vec<String> = Vec::new();
+                let mut first_url: Option<String> = None;
+                let mut first_err: Option<String> = None;
+                for (url, result) in results {
+                    match result {
+                        Ok(()) => {
+                            if first_url.is_none() {
+                                first_url = Some(url.clone());
+                            }
+                            queued_urls.push(url);
+                            added += 1;
+                        }
+                        Err(err) => {
+                            if first_err.is_none() {
+                                first_err = Some(err.to_string());
+                            }
+                        }
+                    }
+                }
                 let first_url = first_url.unwrap_or_default();
                 let failed = total.saturating_sub(added);
                 if added > 0 {
@@ -595,15 +615,16 @@ fn main() -> ExitCode {
                     notify_intake_mode(&shared_ipc, &tray_ipc, &first_url, &label);
                 }
                 if added > 0 && failed == 0 {
-                    IpcResponse::batch_result(added, 0, None)
+                    IpcResponse::batch_result_with_queued_urls(added, 0, None, queued_urls)
                 } else if added > 0 {
                     let reason = first_err.map(|e| format!(": {e}")).unwrap_or_default();
-                    IpcResponse::batch_result(
+                    IpcResponse::batch_result_with_queued_urls(
                         added,
                         failed,
                         Some(format!(
                             "queued {added} of {total} downloads ({failed} failed{reason})"
                         )),
+                        queued_urls,
                     )
                 } else {
                     IpcResponse::err(
