@@ -268,7 +268,7 @@ impl MainView {
         .detach();
 
         let shared_close = Arc::clone(&shared);
-        window.on_window_should_close(cx, move |_window, _cx| {
+        window.on_window_should_close(cx, move |window, _cx| {
             // Block the default WM_CLOSE destruction (return false): DefWindowProc would
             // destroy the HWND re-entrantly inside GPUI's window procedure, after which the
             // drop-path RevokeDragDrop(hwnd) fails and the OLE drop target keeps the
@@ -282,7 +282,14 @@ impl MainView {
                     CloseBehavior::MinimizeToTray => AppMode::Tray,
                     CloseBehavior::Quit => AppMode::Quit,
                 };
-                shared_close.request_mode(next);
+                if !shared_close.request_mode(next) {
+                    // The mode request was dropped (Quit already absorbing or
+                    // the engine is shutting down): remove the window directly
+                    // instead of stranding it as a no-op zombie. This trades the
+                    // mode-watcher path above for the same remove_window() call,
+                    // accepting the already-mitigated leak path over a dead X.
+                    window.remove_window();
+                }
             }
             false
         });

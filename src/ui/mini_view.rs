@@ -139,7 +139,14 @@ impl MiniView {
                 save_mini_position(&shared_close, window);
             }
             if shared_close.current_mode() == AppMode::Mini {
-                shared_close.request_mode(AppMode::Tray);
+                // Same fallback as the main window: if the mode request was
+                // dropped (Quit already absorbing or the engine is shutting
+                // down), remove the window directly instead of stranding it
+                // as a no-op zombie (see MainView's handler for the leak this
+                // trades against the mode-watcher path).
+                if !shared_close.request_mode(AppMode::Tray) {
+                    window.remove_window();
+                }
             }
             // Let the mode watcher close the window via remove_window() instead of the
             // default WM_CLOSE destruction; see MainView's handler for the leak this avoids

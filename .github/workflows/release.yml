@@ -77,6 +77,9 @@ jobs:
           if (-not (Select-String -Path CHANGELOG.md -Pattern "^## \[${version}\]")) {
             throw "CHANGELOG.md has no ## [$version] section"
           }
+          if (-not (Select-String -Path 'website\index.html' -SimpleMatch -Pattern "v$version")) {
+            throw "website/index.html does not contain the current version v$version"
+          }
           $cargoMatch = Select-String -Path 'Cargo.toml' -Pattern 'velopack\s*=\s*(?:\{[^}]*version\s*=\s*)?"=([0-9.]+)"' | Select-Object -First 1
           if (-not $cargoMatch) { throw 'Velopack pin not found in Cargo.toml (expected velopack version = "=<x.y.z>")' }
           $cargoPin = $cargoMatch.Matches[0].Groups[1].Value
@@ -99,21 +102,32 @@ jobs:
         run: |
           $tag = $env:GITHUB_REF_NAME
           $repo = $env:GITHUB_REPOSITORY
-          $existing = gh api "repos/$repo/releases/tags/$tag" 2>$null
-          if ($LASTEXITCODE -eq 0 -and $existing) {
-            $release = $existing | ConvertFrom-Json
-            $assetCount = @($release.assets | Where-Object { $_ }).Count
-            if ($assetCount -gt 0) {
-              throw "Release $tag already has $assetCount published asset(s). Published assets are immutable (AIO P2-2): ship the change as a new patch version instead of rebuilding or replacing them."
+          # Merge stderr so a confirmed 404 ("Not Found" / HTTP 404) can be told
+          # apart from a transient gh failure (401/5xx/network): only the 404 may
+          # pass this gate, every other non-zero exit throws below.
+          $existing = gh api "repos/$repo/releases/tags/$tag" 2>&1
+          $ghExitCode = $LASTEXITCODE
+          $ghOutput = $existing | Out-String
+          if ($ghExitCode -eq 0) {
+            if ($existing) {
+              $release = $existing | ConvertFrom-Json
+              $assetCount = @($release.assets | Where-Object { $_ }).Count
+              if ($assetCount -gt 0) {
+                throw "Release $tag already has $assetCount published asset(s). Published assets are immutable (AIO P2-2): ship the change as a new patch version instead of rebuilding or replacing them."
+              }
             }
             Write-Host "Release $tag exists without assets; publishing its first and only assets."
-          } else {
+          } elseif ($ghOutput -match 'Not Found' -or $ghOutput -match 'HTTP 404') {
             Write-Host "No published release for $tag yet."
+            # The runner appends `exit $LASTEXITCODE` to every pwsh step; a confirmed
+            # 404 from `gh api` above (no release yet) would otherwise fail this step
+            # despite the handled branch (same trap as the whitespace step below).
+            # Only this confirmed-404 path may reset the code: a transient failure
+            # must reach the throw below instead of passing silently.
+            $global:LASTEXITCODE = 0
+          } else {
+            throw "gh api could not check whether release $tag exists (exit code $ghExitCode):`n$ghOutput"
           }
-          # The runner appends `exit $LASTEXITCODE` to every pwsh step; a 404 from
-          # `gh api` above (no release yet) would otherwise fail this step despite
-          # the handled branch (same trap as the whitespace step below).
-          $global:LASTEXITCODE = 0
 
       - name: Formatting
         shell: pwsh

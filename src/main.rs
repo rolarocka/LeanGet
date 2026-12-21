@@ -645,8 +645,12 @@ fn main() -> ExitCode {
             };
             shared_tray.request_mode(mode);
         }
-        TrayEvent::OpenMain => shared_tray.request_mode(AppMode::Full),
-        TrayEvent::OpenMini => shared_tray.request_mode(AppMode::Mini),
+        TrayEvent::OpenMain => {
+            shared_tray.request_mode(AppMode::Full);
+        }
+        TrayEvent::OpenMini => {
+            shared_tray.request_mode(AppMode::Mini);
+        }
         TrayEvent::TogglePauseAll => {
             if shared_tray.engine.snapshot().all_paused {
                 shared_tray.engine.resume_all();
@@ -657,7 +661,9 @@ fn main() -> ExitCode {
         TrayEvent::ToggleFocusMode => {
             shared_tray.toggle_focus_mode();
         }
-        TrayEvent::Quit => shared_tray.request_mode(AppMode::Quit),
+        TrayEvent::Quit => {
+            shared_tray.request_mode(AppMode::Quit);
+        }
     });
     let tray = match tray_result {
         Ok(tray) => Some(Arc::new(tray)),
