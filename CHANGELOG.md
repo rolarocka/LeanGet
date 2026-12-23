@@ -8,7 +8,7 @@ shipped in the next published release; they are kept here so the history has
 no gaps. Internal process references are intentionally omitted from new
 entries.
 
-## [Unreleased]
+## [0.5.3] - 2026-12-23
 
 ### Fixed
 - **Blind-review remediation (2026-12-23):** a pause or cancel racing a server 200 OK restart no longer wipes resumable partial data or downloads the whole file against the stop signal; the cloud-placeholder reopen no longer truncates before verifying file identity; periodic resume-meta saves skip non-partitioning snapshots; validator-less multi-segment downloads fall back to a single stream on fresh starts (resumed downloads keep the strict validator/total checks); removing a Finalizing row with delete-file also deletes the finished target when a shutdown/power gate interrupted post-processing; credentialed proxy URLs can no longer leak through client-init errors, the Settings proxy error, encoded userinfo, unicode-escaped JSON keys, quoted Digest/Cookie headers, or Zone.Identifier origins; Remote ZIP entries are marked through their open handle and the claimed placeholder is verified inside the destination root; semver parsing rejects malformed components and ranks prereleases below their release; the staged-update verifier quarantines packages it cannot delete (AV lock) instead of leaving them Ready.
