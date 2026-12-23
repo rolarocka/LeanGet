@@ -3,4 +3,9 @@
 *.leanget.meta
 externalreview.md
 HANDOFF*.md
+STATE.md
+TODO.md
+docs/TODO.md
+docs/PC_TODO*.md
+*.local.md
 docs/archive/

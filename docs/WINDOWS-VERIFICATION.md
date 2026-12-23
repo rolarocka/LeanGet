@@ -172,7 +172,7 @@ accepts alongside the token user SID since `0.1.12` (`docs/history/2026.md` sect
 ## 8. Run notes - Windows 11 host, 2026-12-09, commit `9f0549a`
 
 - **Isolation:** all non-smoke runs used a portable copy with `portable.flag` and `LOCALAPPDATA`,
-  `APPDATA` and `USERPROFILE` redirected to a throwaway folder under `%TEMP%\opencode\`; the
+  `APPDATA` and `USERPROFILE` redirected to a throwaway folder under `%TEMP%`; the
   `download_dir` in that copy's `config.toml` pointed at a second throwaway folder. The installed
   copy, the real profile, HKCU registration, tags and releases were not touched. The GUI-less sweep
   and IPC runs ended with a forced stop after the observation; the tray walk used the app's own
