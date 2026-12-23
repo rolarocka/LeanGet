@@ -68,3 +68,22 @@ jobs:
           if ($LASTEXITCODE) { throw "sign-release-feed.test.js failed" }
           node packaging\gen-third-party-licenses.test.js
           if ($LASTEXITCODE) { throw "gen-third-party-licenses.test.js failed" }
+
+      - name: Third-party license texts are fresh
+        shell: pwsh
+        run: |
+          $fresh = Join-Path $env:RUNNER_TEMP 'THIRD_PARTY_LICENSES.fresh.txt'
+          $env:LEANGET_LICENSES_STRICT = '1'
+          # Feed via a temp file instead of a pwsh native pipeline: piping the
+          # multi-MB cargo metadata output through pwsh can break the pipe.
+          $metadataJson = Join-Path $env:RUNNER_TEMP 'cargo-metadata.json'
+          cargo metadata --format-version 1 --locked --filter-platform x86_64-pc-windows-msvc > $metadataJson
+          if ($LASTEXITCODE -ne 0) { throw 'cargo metadata failed' }
+          $genProc = Start-Process -FilePath 'node' `
+            -ArgumentList @('packaging\gen-third-party-licenses.js', $fresh) `
+            -RedirectStandardInput $metadataJson -NoNewWindow -Wait -PassThru
+          if ($genProc.ExitCode -ne 0) { throw 'license generator failed' }
+          Remove-Item $metadataJson -ErrorAction SilentlyContinue
+          $current = (Get-FileHash 'THIRD_PARTY_LICENSES.txt' -Algorithm SHA256).Hash
+          $regen = (Get-FileHash $fresh -Algorithm SHA256).Hash
+          if ($current -ne $regen) { throw "THIRD_PARTY_LICENSES.txt is stale; regenerate and commit" }
