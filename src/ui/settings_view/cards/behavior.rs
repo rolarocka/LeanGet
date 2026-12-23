@@ -111,6 +111,24 @@ impl SettingsView {
                                 },
                             ))
                             .child(self.focusable_chip(
+                                "toggle-clipboard-monitor",
+                                action_chip(
+                                    theme,
+                                    "toggle-clipboard-monitor",
+                                    "Watch clipboard for links",
+                                    cfg.clipboard_monitor,
+                                ),
+                                cfg.clipboard_monitor,
+                                theme,
+                                window,
+                                cx,
+                                |this, _, cx| {
+                                    let next = !this.shared.config_snapshot().clipboard_monitor;
+                                    this.shared.update_config(|c| c.clipboard_monitor = next);
+                                    cx.notify();
+                                },
+                            ))
+                            .child(self.focusable_chip(
                                 "toggle-autoclear",
                                 action_chip(
                                     theme,

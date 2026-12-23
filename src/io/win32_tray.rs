@@ -294,7 +294,6 @@ impl Drop for TrayController {
         // FC2: ask the loop to stop via the shared flag and event first, so even a failed
         // PostMessageW below cannot leave a ghost tray (with its sleep inhibitor) running
         // until process exit.
-        self.shared.request_stop();
         let raw = self.hwnd_raw.swap(0, Ordering::AcqRel);
         if raw != 0 {
             let hwnd = HWND(raw as *mut _);
@@ -304,10 +303,14 @@ impl Drop for TrayController {
             unsafe {
                 if IsWindow(Some(hwnd)).as_bool() {
                     let _ = PostMessageW(Some(hwnd), WM_CANCELMODE, WPARAM(0), LPARAM(0));
+                    // LG-044: stop requested only after the cancel-mode post
+                    // on the still-validated HWND.
+                    self.shared.request_stop();
                     let _ = PostMessageW(Some(hwnd), WM_TRAY_SHUTDOWN, WPARAM(0), LPARAM(0));
                 }
             }
         }
+        self.shared.request_stop();
         if let Some(handle) = self.thread.take() {
             join_thread_bounded(handle, TRAY_SHUTDOWN_TIMEOUT);
         }

@@ -14,7 +14,7 @@ Previous: 2026-12-20 (v0.5.1 published on GitHub Actions run `50671916247` from 
 |---|---|
 | Version | `main` is at **0.5.2**; GitHub Release **v0.5.2** is published 2026-12-21 (annotated tag `v0.5.2` -> `c35f4d2`, GitHub Actions run `50820649819`), marked *Latest*: Setup SHA-256 `327d1a11…`, portable ZIP `23ff5dce…`, full nupkg `71a75783…`, delta 0.5.1->0.5.2 `80caa148…`, all 9 digests verified against `SHA256SUMS.txt` (0 mismatches), signed feed incl. `releases.win.json.sig`. Earlier releases: **v0.5.1** (2026-12-20, tag `v0.5.1` -> `ce542a6`, run `50671916247`, Setup `bd3e3feb…`, portable ZIP `7fc9a743…`, full nupkg `36276d1c…`, delta 0.5.0->0.5.1 `cbe775ac…`), **v0.5.0** (2026-12-19, tag `v0.5.0` -> `af40f3c`, run `50471774156`, Setup `cfbe87e0…`, portable ZIP `54497c7f…`, full nupkg `b1a58f16…`, delta 0.1.14->0.5.0 `86672083…`), **v0.1.14** (2026-12-18, tag `v0.1.14` -> `c5bbb08`, run `50190838425`, Setup `b2a858d9…`, section 102; Winget PR #510225 points here), **v0.1.13** (2026-12-16, tag `v0.1.13` -> `edf7181`, section 100), **v0.1.12** (2026-12-16, tag `v0.1.12` -> `72bb0ff`, section 99), **v0.1.11** (2026-12-16, tag `v0.1.11` -> `9861c0b`, section 98), **v0.1.10** (2026-12-15, tag `v0.1.10` -> `a9a06ec`, section 96; contains 0.1.8 and 0.1.9), **v0.1.7** (2026-12-06, tag `v0.1.7` -> `a29451e`, section 23; contains 0.1.5 and 0.1.6), `v0.1.4` (2026-12-02, `45a6bb2`, Setup `959a4117.e11baf`) and `v0.1.0`-`v0.1.3` (0.1.0-0.1.2 need the VC++ runtime, section 10). Version sites: `Cargo.toml`, `Cargo.lock`, extension `manifest.json`, `website/index.html`. |
 | Repository | GitHub `rolarocka/LeanGet`, public 2026-12-15..2026-12-17 (Gate 1, section 96), private 2026-12-17..2026-12-18 (section 101), **public again since 2026-12-18**: anonymous `releases/latest/download/…` answers 302 and `api.github.com/repos/rolarocka/LeanGet/releases/latest` 200 (verified 2026-12-18), so the in-app update check reaches the live feed and store submission is no longer blocked on a public privacy URL. Only `main` exists; work lands there directly (section 2). |
-| GitHub Actions | **Working (CI + Release).** `.github/workflows/ci.yml` runs lightweight verification (`fmt`, whitespace, `clippy`, `cargo test`, 7 Node suites) on every push to `main` and PR (`actions/checkout@v7.0.1` on Node 24, verified green with 0 annotations in run `50470679619`). `.github/workflows/release.yml` runs on `v*` tags (plus dry-run `workflow_dispatch`): refuses to replace already-published release assets (AIO P2-2), records the source commit in `SHA256SUMS.txt`, signs the Velopack feed with `LEANGET_FEED_SIGNING_KEY`, and isolates `contents: write` in `publish-windows` (verified on `v0.1.14`, run `50190838425`, `docs/history/2026.md` section 102). |
+| GitHub Actions | **Working (CI + Release).** `.github/workflows/ci.yml` runs lightweight verification (`fmt`, whitespace, `clippy`, `cargo test`, 10 Node suites) on every push to `main` and PR (`actions/checkout@v7.0.1` on Node 24, verified green with 0 annotations in run `50470679619`). `.github/workflows/release.yml` runs on `v*` tags (plus dry-run `workflow_dispatch`): refuses to replace already-published release assets (AIO P2-2), records the source commit in `SHA256SUMS.txt`, signs the Velopack feed with `LEANGET_FEED_SIGNING_KEY`, and isolates `contents: write` in `publish-windows` (verified on `v0.1.14`, run `50190838425`, `docs/history/2026.md` section 102). |
 | Release assets | `LeanGet.App-win-Setup.exe`, `LeanGet.App-<version>-full.nupkg` (plus `-delta.nupkg` when the previous Velopack release could be downloaded), `releases.win.json`, `assets.win.json`, `RELEASES`, `LeanGet-v<version>-win64-portable.zip`, `SHA256SUMS.txt`, built by `packaging/release-local.ps1`. The standalone exe is no longer published (decided 2026-12-01). |
 | In-app update | Installed copies: Velopack via `github.com/rolarocka/LeanGet/releases/latest/download/releases.win.json` (`src/core/app_update.rs`); portable/dev: `api.github.com/.../releases/latest`. Repository public since 2026-12-15: the anonymous feed answers 200 and its signature verifies against the pinned key. Windows Sandbox 2026-12-16: fresh installs of 0.1.12 and 0.1.13 start elevated (section 99), feed and delta URLs answer 200 from inside the sandbox, and the 0.1.12 -> 0.1.13 delta-reconstructed package was applied through LeanGet's real exit path (`apply_pending_on_exit`, section 100). The Settings -> Updates click path (Check / Download / Restart to update) is still UNVERIFIED. The repository is public again since 2026-12-18 (anonymous feed download 302, latest-release API 200, verified 2026-12-18), so the update check reaches the live feed. **Every release must carry the Velopack feed files**, or installed copies stop seeing updates. |
 | Code signing | **Decided 2026-12-01: no signing.** The README explains the SmartScreen dialog and the `SHA256SUMS.txt` check. A later Microsoft Store listing would be signed by the Store. **Update integrity (LG-002 / LG-004):** `releases.win.json` is authenticated by an offline Ed25519 signature (`releases.win.json.sig`) verified against the pinned public key in `src/core/app_update.rs`, Velopack verifies the package download against the feed size/SHA-256, and LeanGet re-checks the staged package against `%APPDATA%\LeanGet\pending_update.toml` before apply (a package staged without a matching record is refused and deleted; `PRIVACY.md` section 2). Authenticode signing (Azure Trusted Signing / OV certificate / SignPath) remains blocked on an owner-provided certificate; no code change until one exists. |
@@ -100,12 +100,15 @@ cargo fmt --check                            # must be clean (gate in verify.ps1
 cargo clippy --all-targets -- -D warnings   # must be clean
 cargo test
 node extension\batch.test.js
+node extension\badge.test.js
+node extension\content.test.js
 node extension\sender.test.js
 node extension\protocol.test.js
 node extension\eligibility.test.js
 node extension\timeout.test.js
 node extension\router.test.js
 node packaging\sign-release-feed.test.js
+node packaging\gen-third-party-licenses.test.js
 cargo audit                                    # RustSec advisories; CI job audit-dependencies (local: cargo install cargo-audit first)
 git grep -nI -E '[[:blank:]]+$'              # must return no matches
 cargo build --release
@@ -168,8 +171,9 @@ or running `cargo clean`, is safe; the next build compiles everything again.
    ```
    With the owner's OK to use Actions, this push alone builds and publishes the release
    (`.github/workflows/release.yml`); skip step 4 then. Its upload step (`softprops/action-gh-release`)
-   replaces assets with the same names, so never push a tag for a release that was already published
-   from a local build: either let CI publish, or publish locally first and cancel the CI run before
+   uses `overwrite_files: false`, so it refuses to replace assets with the same names (published
+   assets are immutable, step 5): never push a tag for a release that was already published
+   from a local build — either let CI publish, or publish locally first and cancel the CI run before
    its upload step (section 23). If Actions is blocked again, the run fails at once ("recent account
    payments have failed or your spending limit needs to be increased").
 4. **Publish the release** (needs the owner's explicit OK; assets path from step 2):
@@ -366,11 +370,13 @@ attempt's error is kept in the log only (`a_successful_window_retry_is_not_repor
   per-entry size cap unchanged).
 - Installer with browser integration and auto-update (Velopack; the Inno Setup fallback script was removed in RB-28):
   packaging is wired in `release-local.ps1` and `release.yml` (step 7, 2026-11-30), and the owner
-  verified install, run and uninstall of the real package in Windows Sandbox on 2026-12-01 (see
-  `INSTALLER-PLAN.md`, removed in the Dec 2026 cleanup and still in git history). Still open: the
-  update hook (needs a second build) and the in-app update flow, step 5. Releases ship the Setup
+  verified install, run and uninstall of the real package in Windows Sandbox on 2026-12-01 (the
+  former `INSTALLER-PLAN.md` was removed in the Dec 2026 cleanup and survives in git history). The
+  0.1.12 -> 0.1.13 delta package was applied through LeanGet's real exit path in Windows Sandbox
+  on 2026-12-16 (section 1); the Settings -> Updates click path (Check / Download / Restart to
+  update) is still UNVERIFIED. Releases ship the Setup
   and the portable ZIP; the standalone exe was dropped on 2026-12-01. Velopack spike passed in
-  Windows Sandbox on 2026-11-29 (results were in `INSTALLER-PLAN.md`).
+  Windows Sandbox on 2026-11-29.
 - **Fixed in 0.1.3: exes needed the VC++ runtime.** `leanget.exe` and
   `leanget-host.exe` (0.1.0 to 0.1.2) imported `VCRUNTIME140.dll`; on a clean Windows without the
   Visual C++ Redistributable they failed with "VCRUNTIME140.dll not found" (seen in Windows

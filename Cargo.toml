@@ -64,7 +64,7 @@ zip = { version = "9", default-features = false, features = ["deflate"] }
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 tar = { version = "0.4", default-features = false }
 # WHY pinned: the installer/update integration is verified against exactly this version
-# (docs/INSTALLER-PLAN.md); a different minor may change hook or locator behaviour.
+# (see docs/RUNBOOK.md section 4); a different minor may change hook or locator behaviour.
 # `public-utils` only makes velopack's modules public (no extra dependency); LeanGet needs
 # `bundle::Manifest` to implement its own proxy-aware update source (src/core/app_update.rs).
 velopack = { version = "=1.2.161", features = ["public-utils"] }

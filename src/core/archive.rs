@@ -9,7 +9,7 @@ use flate2::read::MultiGzDecoder;
 use tar::Archive;
 
 use crate::core::filename::sanitize_windows_filename;
-use crate::io::atomic_fs::{write_zone_identifier, write_zone_identifier_for_file};
+use crate::io::atomic_fs::write_zone_identifier_for_file;
 
 /// Mark-of-the-Web origin copied onto every extracted file. Without it, an `.exe`, script or
 /// Office file inside a downloaded archive would lose the SmartScreen / Protected View warning
@@ -21,13 +21,9 @@ pub struct ZoneMark {
 }
 
 impl ZoneMark {
-    pub(in crate::core) fn apply(&self, path: &Path) -> Result<(), String> {
-        write_zone_identifier(path, self.referrer.as_deref(), self.host_url.as_deref())
-    }
-
     /// RB-11: marks the file via an already open handle, so a path swap after the
     /// exclusive create cannot redirect the stream to another file object.
-    fn apply_to_file(&self, file: &File, path: &Path) -> Result<(), String> {
+    pub(in crate::core) fn apply_to_file(&self, file: &File, path: &Path) -> Result<(), String> {
         write_zone_identifier_for_file(
             file,
             path,
@@ -144,36 +140,7 @@ pub(in crate::core) fn create_new_delete_capable(path: &Path) -> std::io::Result
 /// outside the destination root never follows a swapped path. Best effort: a failure
 /// leaves the still-empty file to the staging cleanup.
 pub(in crate::core) fn delete_file_via_handle(file: &File) -> bool {
-    #[cfg(windows)]
-    let deleted = delete_file_via_handle_windows(file);
-    #[cfg(not(windows))]
-    let deleted = {
-        let _ = file;
-        false
-    };
-    deleted
-}
-
-#[cfg(windows)]
-fn delete_file_via_handle_windows(file: &File) -> bool {
-    use std::os::windows::io::AsRawHandle;
-    use windows::Win32::Foundation::HANDLE;
-    use windows::Win32::Storage::FileSystem::{
-        FILE_DISPOSITION_INFO, FileDispositionInfo, SetFileInformationByHandle,
-    };
-    let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
-    let handle = HANDLE(file.as_raw_handle());
-    // SAFETY: `handle` is an open handle owned by `file` with `DELETE` access;
-    // `disposition` outlives the call and matches `FileDispositionInfo`'s layout.
-    unsafe {
-        SetFileInformationByHandle(
-            handle,
-            FileDispositionInfo,
-            (&raw const disposition).cast(),
-            std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32,
-        )
-    }
-    .is_ok()
+    crate::io::atomic_fs::delete_file_via_handle(file)
 }
 
 /// Verifies that the file behind `file` really lives below `root`: compares the handle's
@@ -185,54 +152,13 @@ fn delete_file_via_handle_windows(file: &File) -> bool {
 /// handle-relative opens).
 pub(in crate::core) fn verify_handle_inside_root(file: &File, root: &Path) -> bool {
     #[cfg(windows)]
-    let inside = verify_handle_inside_root_windows(file, root);
+    let inside = crate::io::atomic_fs::final_path_inside_root(file, root);
     #[cfg(not(windows))]
     let inside = {
         let _ = (file, root);
         true
     };
     inside
-}
-
-#[cfg(windows)]
-fn verify_handle_inside_root_windows(file: &File, root: &Path) -> bool {
-    use std::os::windows::io::AsRawHandle;
-    use windows::Win32::Foundation::HANDLE;
-    use windows::Win32::Storage::FileSystem::FILE_NAME_NORMALIZED;
-    // FILE_NAME_NORMALIZED: the returned path resolves junctions and symlinks.
-    let mut buf = vec![0u16; 1024];
-    let handle = HANDLE(file.as_raw_handle());
-    let len = loop {
-        // SAFETY: `handle` is a valid open file handle owned by `file` for the call;
-        // `buf` is a writable UTF-16 buffer of `buf.len()` elements.
-        let written = unsafe {
-            windows::Win32::Storage::FileSystem::GetFinalPathNameByHandleW(
-                handle,
-                &mut buf,
-                FILE_NAME_NORMALIZED,
-            )
-        };
-        if written == 0 {
-            return false;
-        }
-        if (written as usize) < buf.len() {
-            break written as usize;
-        }
-        if buf.len() >= 32768 {
-            return false;
-        }
-        buf.resize((written as usize + 1).max(buf.len() * 2), 0);
-    };
-    let final_file = String::from_utf16_lossy(&buf[..len]);
-    let Ok(final_root) = fs::canonicalize(root) else {
-        return false;
-    };
-    let root_text = final_root
-        .to_string_lossy()
-        .trim_end_matches('\\')
-        .to_lowercase();
-    let file_text = final_file.to_lowercase();
-    file_text.starts_with(&root_text) && file_text[root_text.len()..].starts_with('\\')
 }
 
 /// Creates `path` for an extracted entry and marks it before any byte is written, so a file
@@ -286,7 +212,7 @@ pub(in crate::core) fn unique_dir(parent: &Path, name: &str) -> Result<PathBuf, 
 
 fn unique_dir_with_limit(parent: &Path, name: &str, max_suffix: u32) -> Result<PathBuf, String> {
     let first = parent.join(name);
-    if !first.exists() {
+    if std::fs::symlink_metadata(&first).is_err() {
         return Ok(first);
     }
     for idx in 1..max_suffix {

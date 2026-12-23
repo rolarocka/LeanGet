@@ -249,9 +249,16 @@ fn sweep_stale_tmp_files(path: &Path, file_name: &str) {
         if parts.next().is_some() || pid.parse::<u32>().is_err() || seq.parse::<u64>().is_err() {
             continue;
         }
-        let is_stale = entry
-            .metadata()
-            .and_then(|m| m.modified())
+        // LG-040: judge staleness by the link itself, never its target, and
+        // leave link candidates alone entirely.
+        let Ok(link_meta) = fs::symlink_metadata(entry.path()) else {
+            continue;
+        };
+        if link_meta.file_type().is_symlink() {
+            continue;
+        }
+        let is_stale = link_meta
+            .modified()
             .ok()
             .and_then(|modified| now.duration_since(modified).ok())
             .is_some_and(|age| age >= STALE_TMP_AGE);
@@ -443,7 +450,7 @@ fn open_verified_no_reparse(
             "part path is a symbolic link; refusing to follow it",
         )
     };
-    let build_opts = |open_reparse: bool| {
+    let build_opts = |open_reparse: bool, truncate: bool| {
         let mut opts = OpenOptions::new();
         opts.write(true).create(create).truncate(truncate);
         if read {
@@ -455,7 +462,7 @@ fn open_verified_no_reparse(
         opts
     };
 
-    let file = build_opts(true).open(path)?;
+    let file = build_opts(true, truncate).open(path)?;
     let mut info = BY_HANDLE_FILE_INFORMATION::default();
     // SAFETY: `file` is a valid open handle owned by this scope for the
     // call; `info` is a valid out-parameter.
@@ -488,7 +495,11 @@ fn open_verified_no_reparse(
         info.nFileIndexLow,
     );
     drop(file);
-    let reopened = build_opts(false).open(path)?;
+    // LG-002: never truncate on the reopen. A same-user symlink swap between
+    // the drop above and this open must not zero a victim file before the
+    // identity check below rejects it; truncation happens only after both
+    // the file-identity and reparse-tag checks pass.
+    let reopened = build_opts(false, false).open(path)?;
     let reopened_handle = windows::Win32::Foundation::HANDLE(reopened.as_raw_handle());
     if file_id_of(reopened_handle)? != first_id {
         return Err(std::io::Error::new(
@@ -499,6 +510,9 @@ fn open_verified_no_reparse(
     let reopened_tag = reparse_tag_of(reopened_handle)?;
     if reopened_tag == IO_REPARSE_TAG_SYMLINK || reopened_tag == IO_REPARSE_TAG_MOUNT_POINT {
         return Err(refuse_link());
+    }
+    if truncate {
+        reopened.set_len(0)?;
     }
     Ok(reopened)
 }
@@ -638,12 +652,30 @@ where
 /// Whether `path` looks like an executable/script type for which a missing
 /// Mark-of-the-Web must fail closed (SmartScreen is the user's last line).
 pub fn is_executable_extension(path: &Path) -> bool {
-    path.extension()
+    // LG-036: a dot-only name (`.exe`) has no `extension()` in Rust, so fall
+    // back to the file name's suffix after the leading dot.
+    let ext = match path
+        .extension()
         .map(|e| e.to_string_lossy().to_ascii_lowercase())
-        .is_some_and(|e| {
-            matches!(
-                e.as_str(),
-                "exe"
+    {
+        Some(ext) => ext,
+        None => {
+            let Some(name) = path.file_name().map(|n| n.to_string_lossy()) else {
+                return false;
+            };
+            let Some(suffix) = name.strip_prefix('.') else {
+                return false;
+            };
+            if suffix.contains('.') {
+                return false;
+            }
+            suffix.to_ascii_lowercase()
+        }
+    };
+    {
+        matches!(
+            ext.as_str(),
+            "exe"
                     | "msi"
                     | "msix"
                     | "appx"
@@ -698,8 +730,23 @@ pub fn is_executable_extension(path: &Path) -> bool {
                     | "mde"
                     | "ade"
                     | "xll"
-            )
-        })
+                    // LG-036 additions (2026-12-23 review): update/search
+                    // helpers, macro template/add-in formats, Python.
+                    | "msu"
+                    | "msp"
+                    | "rdp"
+                    | "jnlp"
+                    | "search-ms"
+                    | "searchconnector-ms"
+                    | "settingcontent-ms"
+                    | "library-ms"
+                    | "xlam"
+                    | "ppam"
+                    | "ppsm"
+                    | "py"
+                    | "pyw"
+        )
+    }
 }
 
 fn zone_identifier_content(referrer: Option<&str>, host_url: Option<&str>) -> String {
@@ -819,20 +866,24 @@ fn write_zone_stream_via_handle(base: &File, content: &str, path: &Path) -> Resu
 
 /// Keeps only `scheme://authority`: URL paths can carry opaque per-download
 /// tokens (`/dl/<token>/file`) that redaction (query-focused) would leave in
-/// the Mark-of-the-Web. Scheme-less values pass through unchanged.
-fn origin_only(value: &str) -> &str {
-    if let Some(scheme_end) = value.find("://") {
-        let after = &value[scheme_end + 3..];
-        match after.find('/') {
-            Some(i) => &value[..scheme_end + 3 + i],
-            None => value,
-        }
-    } else {
-        // Scheme-less: keep only the authority segment before the first '/'.
-        match value.find('/') {
-            Some(i) => &value[..i],
-            None => value,
-        }
+/// the Mark-of-the-Web. Any userinfo in the authority is replaced by `***`
+/// (LG-007/LG-040, defense in depth behind `redact_log_text`), and the
+/// authority ends at the first `/` or `\`. Scheme-less values keep only the
+/// authority segment.
+fn origin_only(value: &str) -> String {
+    let (prefix, rest) = match value.find("://") {
+        Some(scheme_end) => (Some(&value[..scheme_end + 3]), &value[scheme_end + 3..]),
+        None => (None, value),
+    };
+    let authority_end = rest.find(['/', '\\']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    let authority = match authority.rfind('@') {
+        Some(at) => format!("***{}", &authority[at..]),
+        None => authority.to_string(),
+    };
+    match prefix {
+        Some(prefix) => format!("{prefix}{authority}"),
+        None => authority,
     }
 }
 
@@ -842,6 +893,91 @@ fn strip_zone_control_chars(value: &str) -> String {
         .chars()
         .filter(|c| !matches!(c, '\r' | '\n' | '\0'))
         .collect()
+}
+
+/// LG-015: handle helpers relocated from src/core so production unsafe
+/// Win32 code lives under src/io (AGENTS.md section 6).
+#[cfg(windows)]
+pub(crate) fn delete_file_via_handle(file: &File) -> bool {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Storage::FileSystem::{
+        FILE_DISPOSITION_INFO, FileDispositionInfo, SetFileInformationByHandle,
+    };
+    let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
+    let handle = HANDLE(file.as_raw_handle());
+    // SAFETY: handle is an open handle owned by file with DELETE access;
+    // disposition outlives the call and matches FileDispositionInfo layout.
+    unsafe {
+        SetFileInformationByHandle(
+            handle,
+            FileDispositionInfo,
+            (&raw const disposition).cast(),
+            std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32,
+        )
+    }
+    .is_ok()
+}
+
+#[cfg(not(windows))]
+pub(crate) fn delete_file_via_handle(file: &File) -> bool {
+    let _ = file;
+    false
+}
+
+#[cfg(windows)]
+pub(crate) fn final_path_inside_root(file: &File, root: &Path) -> bool {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Storage::FileSystem::FILE_NAME_NORMALIZED;
+    let mut buf = vec![0u16; 1024];
+    let handle = HANDLE(file.as_raw_handle());
+    let len = loop {
+        // SAFETY: handle is a valid open handle owned by file for the call;
+        // buf is a writable UTF-16 buffer of buf.len() elements.
+        let written = unsafe {
+            windows::Win32::Storage::FileSystem::GetFinalPathNameByHandleW(
+                handle,
+                &mut buf,
+                FILE_NAME_NORMALIZED,
+            )
+        };
+        if written == 0 {
+            return false;
+        }
+        if (written as usize) < buf.len() {
+            break written as usize;
+        }
+        if buf.len() >= 32768 {
+            return false;
+        }
+        buf.resize((written as usize + 1).max(buf.len() * 2), 0);
+    };
+    let final_file = String::from_utf16_lossy(&buf[..len]);
+    let Ok(final_root) = std::fs::canonicalize(root) else {
+        return false;
+    };
+    let root_text = final_root
+        .to_string_lossy()
+        .trim_end_matches('\\')
+        .to_lowercase();
+    let file_text = final_file.to_lowercase();
+    file_text.starts_with(&root_text) && file_text[root_text.len()..].starts_with('\\')
+}
+
+#[cfg(windows)]
+pub(crate) fn handle_file_attributes(file: &File) -> std::io::Result<u32> {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+    };
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: file is a valid open handle owned by the caller for the call;
+    // info is a valid out-parameter.
+    unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info) }
+        .map_err(std::io::Error::from)?;
+    Ok(info.dwFileAttributes)
 }
 
 #[cfg(test)]
@@ -928,6 +1064,54 @@ mod tests {
                 "{benign} must not fail closed"
             );
         }
+    }
+
+    // LG-036 (2026-12-23 review): active-content extensions added by the
+    // review, plus dot-only names (`.exe`), must fail closed too.
+    #[test]
+    fn executable_extension_list_covers_review_active_content_types() {
+        for ext in [
+            "msu",
+            "msp",
+            "rdp",
+            "jnlp",
+            "search-ms",
+            "searchconnector-ms",
+            "settingcontent-ms",
+            "library-ms",
+            "xlam",
+            "ppam",
+            "ppsm",
+            "py",
+            "pyw",
+        ] {
+            assert!(
+                is_executable_extension(Path::new(&format!("file.{ext}"))),
+                ".{ext} must fail closed without Mark-of-the-Web"
+            );
+        }
+        assert!(is_executable_extension(Path::new(".exe")));
+        assert!(is_executable_extension(Path::new("dir/.msi")));
+        assert!(!is_executable_extension(Path::new(".hidden")));
+        assert!(!is_executable_extension(Path::new("notes.py.txt")));
+    }
+
+    // LG-007/LG-040: userinfo (also %-encoded at the redact layer) and
+    // backslash separators must not survive into the Zone.Identifier origin.
+    #[test]
+    fn zone_origin_strips_userinfo_and_splits_on_backslash() {
+        let content = zone_identifier_content(
+            Some("https://alice:s3cret@example.com/a/b?token=x"),
+            Some("https://example.com\\tokenpath\\file.zip"),
+        );
+        assert!(!content.contains("alice"), "{content}");
+        assert!(!content.contains("s3cret"), "{content}");
+        assert!(
+            content.contains("HostUrl=https://example.com\r\n"),
+            "{content}"
+        );
+        let content = zone_identifier_content(Some("user:pass@host.example/path"), None);
+        assert!(!content.contains("pass"), "{content}");
     }
 
     #[test]

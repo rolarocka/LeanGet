@@ -2,7 +2,13 @@
 
 // Node test for the pause-before-eligibility decision. Run: node extension/eligibility.test.js
 const assert = require("node:assert");
-const { normalizeHost, isLocalOrPrivateHost, shouldIntercept } = require("./eligibility.js");
+const {
+  normalizeHost,
+  isLocalOrPrivateHost,
+  shouldIntercept,
+  isSameSite,
+  filterSendableCookies,
+} = require("./eligibility.js");
 
 const settings = { enabled: true, minSizeMB: 1, disabledSites: [] };
 
@@ -202,5 +208,76 @@ assert.strictEqual(
   false
 );
 assert.strictEqual(isLocalOrPrivateHost("not a url"), false);
+
+// LG-048: fc00::/7 and fe80::/10 are range checks on the first hextet, not nibble
+// patterns — abbreviated groups outside the ranges (fc0:: = 0x0fc0, fe8:: = 0x0fe8)
+// are NOT private, while the exact range edges are.
+for (const [url, expected] of [
+  ["http://[fc0::]/a.bin", false],
+  ["http://[fc00::]/a.bin", true],
+  ["http://[fdff::1]/a.bin", true],
+  ["http://[fd00::1]/a.bin", true],
+  ["http://[fe7f::1]/a.bin", false],
+  ["http://[fe80::1]/a.bin", true],
+  ["http://[febf::1]/a.bin", true],
+  ["http://[fec0::1]/a.bin", false],
+  ["http://[fe8::1]/a.bin", false],
+]) {
+  assert.strictEqual(isLocalOrPrivateHost(url), expected, url);
+}
+
+// LG-011: same-site is host equality or a subdomain relation between referrer and
+// target (no PSL in the extension; sibling subdomains fail closed as cross-site).
+assert.strictEqual(isSameSite("https://example.com/page", "https://example.com/f.zip"), true);
+assert.strictEqual(isSameSite("https://www.example.com/page", "https://example.com/f.zip"), true);
+assert.strictEqual(isSameSite("https://example.com/page", "https://cdn.example.com/f.zip"), true);
+assert.strictEqual(isSameSite("https://www.example.com/page", "https://cdn.example.com/f.zip"), false);
+assert.strictEqual(isSameSite("https://example.com/page", "https://evil-example.com/f.zip"), false);
+assert.strictEqual(isSameSite("https://example.com/page", "https://example.org/f.zip"), false);
+assert.strictEqual(isSameSite("https://example.com./page", "https://example.com/f.zip"), true);
+assert.strictEqual(isSameSite("", "https://example.com/f.zip"), false);
+assert.strictEqual(isSameSite("not a url", "https://example.com/f.zip"), false);
+assert.strictEqual(isSameSite("https://example.com/page", "not a url"), false);
+
+const sendNames = (cookies, url, referrer) =>
+  filterSendableCookies(cookies, url, referrer).map((c) => c.name);
+const mixedCookies = [
+  { name: "strict", value: "1", sameSite: "strict", secure: true },
+  { name: "lax", value: "2", sameSite: "lax", secure: false },
+  { name: "unspecified", value: "3", sameSite: "unspecified", secure: false },
+  { name: "missing", value: "4", secure: false },
+  { name: "none", value: "5", sameSite: "no_restriction", secure: true },
+  { name: "none-insecure", value: "6", sameSite: "none", secure: false },
+];
+// Same-site initiator: everything goes (over https).
+assert.deepStrictEqual(
+  sendNames(mixedCookies, "https://example.com/f.zip", "https://example.com/page"),
+  ["strict", "lax", "unspecified", "missing", "none", "none-insecure"]
+);
+// Cross-site initiator: Strict/Lax/unspecified/missing are dropped; only a Secure
+// SameSite=None cookie may cross.
+assert.deepStrictEqual(
+  sendNames(mixedCookies, "https://example.com/f.zip", "https://evil.test/page"),
+  ["none"]
+);
+// Unknown initiator fails closed the same way.
+assert.deepStrictEqual(sendNames(mixedCookies, "https://example.com/f.zip", ""), ["none"]);
+assert.deepStrictEqual(sendNames(mixedCookies, "https://example.com/f.zip", null), ["none"]);
+// Plain http drops Secure cookies even same-site (none of really is Secure here).
+assert.deepStrictEqual(
+  sendNames(mixedCookies, "http://example.com/f.zip", "https://example.com/page"),
+  ["lax", "unspecified", "missing", "none-insecure"]
+);
+// Capitalised scheme + capitalised SameSite values behave identically (LG-046/LG-011).
+assert.deepStrictEqual(
+  sendNames(
+    [{ name: "s", value: "1", sameSite: "Strict", secure: true }],
+    "HTTPS://example.com/f.zip",
+    "https://other.test/"
+  ),
+  []
+);
+assert.deepStrictEqual(filterSendableCookies(null, "https://example.com/f.zip", "https://example.com/"), []);
+assert.deepStrictEqual(filterSendableCookies(mixedCookies, "not a url", "https://example.com/"), []);
 
 console.log("eligibility.test.js: ok");

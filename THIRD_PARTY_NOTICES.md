@@ -50,6 +50,8 @@ Notice on file-level copyleft dependencies:
 
 Crates without a license file in their package (for example `velopack`, `taffy`, `lyon`) are listed at the end of [THIRD_PARTY_LICENSES.txt](THIRD_PARTY_LICENSES.txt) with their declared license, their package authors as copyright holders, and the license text for that declared license (MIT, or Apache-2.0 for the Apache-only crates `stacksafe` / `stacksafe-macro`).
 
+Note on `zune-inflate 0.2.54` (`MIT OR Apache-2.0 OR Zlib`, via `zune-jpeg`): its crate package ships no license file and no authors field, so `THIRD_PARTY_LICENSES.txt` lists it without a copyright holder (the generator prints holders only from a bundled license/copyright file or declared authors). Upstream is the zune-image project (github.com/etemesi254/zune-image); its sibling crates `zune-core` / `zune-jpeg` carry "Copyright (c) zune-image developers" in their bundled license files, which is the holder name for the zune-image project.
+
 To inspect the exact resolved list locally at any time, run:
 
 ```powershell

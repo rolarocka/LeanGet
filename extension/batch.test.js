@@ -47,6 +47,25 @@ assert.strictEqual(
 );
 assert.deepStrictEqual(withHuge.skippedUrls, ["https://example.com/huge.bin"]);
 
+// Multi-byte UTF-8 (LG-049): sizes are UTF-8 bytes, not JS string length. This item
+// is ~90k code units (under the budget as characters) but ~180k UTF-8 bytes (over
+// it), so byte-accurate splitting must skip it where char-counting would keep it.
+const unicodeOversize = {
+  url: "https://example.com/unicode.bin",
+  cookies: "s=" + "é".repeat(90000),
+};
+assert.ok(
+  JSON.stringify(unicodeOversize).length < BATCH_BUDGET_BYTES,
+  "fixture must be under budget counted in code units"
+);
+assert.ok(
+  Buffer.byteLength(JSON.stringify(unicodeOversize), "utf8") > BATCH_BUDGET_BYTES,
+  "fixture must be over budget counted in UTF-8 bytes"
+);
+const unicodeSplit = splitBatchBySize([unicodeOversize], BATCH_BUDGET_BYTES);
+assert.strictEqual(unicodeSplit.length, 0, "oversize-by-bytes item must not be sent");
+assert.deepStrictEqual(unicodeSplit.skippedUrls, ["https://example.com/unicode.bin"]);
+
 // A failing middle batch: the others are still sent and exactly their URLs count as queued.
 (async () => {
   const parts = [[{ url: "https://a/1" }, { url: "https://a/2" }], [{ url: "https://a/3" }], [{ url: "https://a/4" }]];

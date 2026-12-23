@@ -184,6 +184,7 @@ impl DownloadEngine {
                     let Some(item) = guard.item_mut(entry.id) else {
                         continue;
                     };
+                    let downloaded_bytes = item.downloaded_bytes;
                     if item.expected_sha256.is_some()
                         && item.sha256_verified.is_none()
                         && item.sha256_error.is_none()
@@ -203,6 +204,15 @@ impl DownloadEngine {
                                 .to_string(),
                         );
                     }
+                    // LG-032: this download was never counted (its task ended
+                    // Paused at the gate); count the given-up completion now
+                    // or lifetime stats undercount it forever.
+                    guard.stats.total_completed_count =
+                        guard.stats.total_completed_count.saturating_add(1);
+                    guard.stats.total_bytes_downloaded = guard
+                        .stats
+                        .total_bytes_downloaded
+                        .saturating_add(downloaded_bytes);
                 }
             }
         }

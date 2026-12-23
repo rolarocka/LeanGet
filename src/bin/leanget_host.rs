@@ -340,21 +340,43 @@ fn run_with_timeout<T: Send + 'static>(
 /// pipe also keeps retrying until the deadline (both the initial-probe budget loop in
 /// `forward_with_discovery` and the post-launch discovery loop rely on that); without it, a
 /// missing pipe is reported immediately as `NotRunning`.
+fn refreshed_pipe_name(current: &str, published: Option<&str>) -> String {
+    match published {
+        Some(fresh) if fresh != current => fresh.to_string(),
+        _ => current.to_string(),
+    }
+}
+
 fn open_pipe_with_retry(
     pipe_name: &str,
     timeout: Duration,
     retry_not_found: bool,
 ) -> Result<std::fs::File, ForwardError> {
     let deadline = Instant::now() + timeout;
+    // LG-013: take up a freshly published pipe name instead of burning the
+    // whole retry budget on a stale GUID after a crash/restart.
+    let mut current_name = pipe_name.to_string();
     loop {
-        match OpenOptions::new().read(true).write(true).open(pipe_name) {
+        match OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&current_name)
+        {
             Ok(file) => return Ok(file),
             Err(err) => {
                 if !retry_not_found && is_pipe_not_found(&err) {
-                    return Err(classify_open_error(pipe_name, &err));
+                    return Err(classify_open_error(&current_name, &err));
+                }
+                if is_pipe_not_found(&err) {
+                    let refreshed =
+                        refreshed_pipe_name(&current_name, published_pipe_name().as_deref());
+                    if refreshed != current_name {
+                        current_name = refreshed;
+                        continue;
+                    }
                 }
                 if Instant::now() >= deadline {
-                    return Err(classify_open_error(pipe_name, &err));
+                    return Err(classify_open_error(&current_name, &err));
                 }
                 std::thread::sleep(Duration::from_millis(50));
             }
@@ -805,5 +827,16 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod lg013_tests {
+    use super::refreshed_pipe_name;
+    #[test]
+    fn refreshed_pipe_name_takes_up_fresh() {
+        assert_eq!(refreshed_pipe_name("old", Some("new")), "new");
+        assert_eq!(refreshed_pipe_name("old", Some("old")), "old");
+        assert_eq!(refreshed_pipe_name("old", None), "old");
     }
 }

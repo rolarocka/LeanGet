@@ -162,7 +162,7 @@ For a complete file and intent map, see [INDEX.md](INDEX.md). Contributors and c
 ```powershell
 cargo clippy --locked --all-targets -- -D warnings   # lint, zero warnings allowed
 cargo test --locked                         # unit and integration tests
-Get-ChildItem extension\*.test.js | % { node $_ }   # extension tests (no npm install needed)
+Get-ChildItem extension\*.test.js | % { node $_ }   # 8 extension suites (+ packaging\sign-release-feed.test.js and packaging\gen-third-party-licenses.test.js = 10 Node suites; no npm install needed)
 cargo build --release --locked                       # leanget.exe + leanget-host.exe in target\release
 $smoke = "$env:TEMP\leanget-smoke"; New-Item -ItemType Directory -Force $smoke | Out-Null
 Copy-Item target\release\leanget.exe $smoke -Force; Set-Content "$smoke\portable.flag" 'portable=1'

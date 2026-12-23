@@ -105,8 +105,9 @@ fn parse_content_disposition(header: &str) -> Option<String> {
             }
         } else if key_lower == "filename" {
             let unquoted = strip_matching_quotes(val_trimmed);
-            if !unquoted.trim().is_empty() {
-                filename_plain = Some(unquoted.to_string());
+            let unescaped = unescape_quoted_pair(unquoted);
+            if !unescaped.trim().is_empty() {
+                filename_plain = Some(unescaped);
             }
         }
     }
@@ -171,6 +172,29 @@ fn strip_matching_quotes(s: &str) -> &str {
     } else {
         s
     }
+}
+
+/// LG-038: resolves the quoted-pair escapes `\"` and `\\` inside a quoted
+/// filename parameter in a single pass; any other backslash is kept literal
+/// (so a Windows-ish path value is not mangled beyond the quoted string).
+fn unescape_quoted_pair(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.next() {
+                Some(next @ ('"' | '\\')) => out.push(next),
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
 }
 
 fn percent_decode_utf8(input: &str) -> String {
@@ -446,7 +470,10 @@ pub fn meta_path_for(target: &Path) -> PathBuf {
 }
 
 fn path_or_part_exists(target: &Path) -> bool {
-    target.exists() || part_path_for(target).exists()
+    // LG-039: symlink_metadata also sees broken symlinks, which exists()
+    // reports as absent and would then be handed out as a free name.
+    std::fs::symlink_metadata(target).is_ok()
+        || std::fs::symlink_metadata(part_path_for(target)).is_ok()
 }
 
 /// Maps common file extensions to clean category subfolders for optional auto-sorting.
@@ -505,6 +532,19 @@ mod tests {
             resolve_filename(Some(cd), "https://example.com/dl?id=1", None),
             "installer-setup.exe"
         );
+    }
+
+    // LG-038: quoted-pair escapes inside a quoted filename are unescaped
+    // instead of truncating the value at the backslash.
+    #[test]
+    fn content_disposition_unescapes_quoted_pairs() {
+        let cd = r#"attachment; filename="report \"2026\".pdf""#;
+        assert_eq!(
+            parse_content_disposition(cd),
+            Some(r#"report "2026".pdf"#.to_string())
+        );
+        let cd = r#"attachment; filename="a\\b.zip""#;
+        assert_eq!(parse_content_disposition(cd), Some(r"a\b.zip".to_string()));
     }
 
     #[test]

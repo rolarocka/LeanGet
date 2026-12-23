@@ -75,13 +75,15 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     if (scanned >= MAX_SCAN_ELEMENTS) break;
     scanned += 1;
     const rawUrl = el.href || el.src || "";
-    if (!rawUrl.startsWith("http://") && !rawUrl.startsWith("https://")) continue;
+    // Parse first and check the (normalised) scheme: URL schemes are case-insensitive,
+    // so "HTTP://…" must not be skipped by a case-sensitive prefix check (LG-046).
     let parsed;
     try {
       parsed = new URL(rawUrl);
     } catch {
       continue;
     }
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") continue;
     parsed.hash = "";
     const normalized = parsed.toString();
     if (seen.has(normalized)) continue;

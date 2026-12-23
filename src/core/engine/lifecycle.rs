@@ -92,7 +92,7 @@ impl DownloadEngine {
     }
 
     /// Critical transitions (completion/finalization) still write immediately, on the blocking
-    /// pool so the 2-worker network runtime keeps servicing other bodies.
+    /// pool so the clamped-worker network runtime keeps servicing other bodies.
     pub(in crate::core) async fn persist_state_off_runtime(&self) {
         // Increment first, then re-check the latch: a job that increments
         // before the latch check is either waited out by quit or skips
@@ -115,10 +115,19 @@ impl DownloadEngine {
     /// pause/flush sequence so every activation path observes it.
     pub fn begin_shutdown(&self) {
         self.shutting_down.store(true, Ordering::SeqCst);
+        // LG-021: wake monitors parked on snapshot changes (send_replace
+        // because a receiver-less send would store nothing for later subs).
+        let _ = self.shutdown_tx.send_replace(true);
     }
 
     pub fn is_shutting_down(&self) -> bool {
         self.shutting_down.load(Ordering::SeqCst)
+    }
+
+    /// LG-021: subscribe to the shutdown watch so long-parked loops can
+    /// exit promptly at quit instead of relying on runtime teardown.
+    pub fn shutdown_watch(&self) -> watch::Receiver<bool> {
+        self.shutdown_tx.subscribe()
     }
 
     /// Claim the power-action intake gate (see `power_firing`).

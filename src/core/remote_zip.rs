@@ -1,4 +1,4 @@
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::future::Future;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -84,6 +84,13 @@ impl RemoteZipEntry {
         !self.is_dir
             && !self.is_symlink
             && !self.name.is_empty()
+            && !self.name.contains('\\')
+            && !self.name.starts_with(['/', '\\'])
+            && !self
+                .name
+                .split(['/', '\\'])
+                .any(|segment| segment == ".." || segment.is_empty())
+            && !self.name.chars().any(|c| c.is_control())
             && self.flags & FLAG_ENCRYPTED == 0
             && matches!(self.method, METHOD_STORED | METHOD_DEFLATE)
             && self.compressed_size <= MAX_SELECTIVE_ENTRY_BYTES
@@ -364,13 +371,13 @@ fn parse_entries_from_central_dir_with_limit(
             local_offset_32,
             &cd_bytes[extra_start..extra_start + extra_len],
         )?;
-        let is_dir = name.ends_with('/');
+        let is_dir = name.ends_with('/') || name.ends_with('\\');
         let version_made_by =
             read_u16_le(cd_bytes, pos + 4).ok_or(RemoteZipError::MalformedCentralDirectory)?;
         let external_attrs =
             read_u32_le(cd_bytes, pos + 38).ok_or(RemoteZipError::MalformedCentralDirectory)?;
         let is_symlink =
-            (version_made_by >> 8) == 3 && (external_attrs >> 16) & 0o170000 == 0o120000;
+            matches!(version_made_by >> 8, 3 | 19) && (external_attrs >> 16) & 0o170000 == 0o120000;
 
         entries.push(RemoteZipEntry {
             name,
@@ -1213,15 +1220,28 @@ fn entry_temp_path(target: &Path) -> PathBuf {
 /// 'create_new' (LG-008, same pattern as the final-target claim in 'task.rs').
 /// 'AlreadyExists' — including a file created while the entry was streaming in —
 /// deduplicates to the next free name instead of overwriting anything.
-fn claim_write_target(parent: &Path, target: &Path) -> Result<PathBuf, RemoteZipError> {
+fn claim_write_target(
+    parent: &Path,
+    target: &Path,
+    dest_root: &Path,
+) -> Result<PathBuf, RemoteZipError> {
     let mut candidate = target.to_path_buf();
     for _ in 0..1000 {
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&candidate)
-        {
-            Ok(_) => return Ok(candidate),
+        match create_new_delete_capable(&candidate) {
+            Ok(file) => {
+                // LG-009: the claimed placeholder handle must resolve inside
+                // the destination root; delete through the handle and fail
+                // closed otherwise.
+                if !verify_handle_inside_root(&file, dest_root) {
+                    let _ = delete_file_via_handle(&file);
+                    return Err(RemoteZipError::Write(
+                        candidate,
+                        "claimed target resolves outside the destination folder".to_string(),
+                    ));
+                }
+                drop(file);
+                return Ok(candidate);
+            }
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
                 candidate = match candidate.file_name() {
                     Some(name) => deduplicate_path(parent, &name.to_string_lossy()),
@@ -1332,18 +1352,22 @@ fn write_entry_from_stream(
         }
         file.flush()?;
         file.sync_data()?;
-        drop(file);
+        // LG-009: mark through the still-open handle before dropping it; a
+        // path reopen here would let a swapped tmp path redirect the MOTW.
         // Mark before the rename, so a crash cannot publish an unmarked file. A failure is
         // logged (LG-022), not fatal for non-executables; executables fail closed.
         if let Some(zone) = zone {
-            apply_motw_with_retry(&target, &tmp.display().to_string(), || zone.apply(&tmp))
-                .map_err(|msg| RemoteZipError::Write(target.clone(), msg))?;
+            apply_motw_with_retry(&target, &tmp.display().to_string(), || {
+                zone.apply_to_file(&file, &tmp)
+            })
+            .map_err(|msg| RemoteZipError::Write(target.clone(), msg))?;
         }
+        drop(file);
         // LG-008: claim the final name atomically ('create_new' placeholder) at publish
         // time. A file created at the target while streaming exists by now, so the
         // claim deduplicates around it; the rename only ever replaces our own
         // placeholder, never a foreign file.
-        let claimed_path = claim_write_target(parent, &target)?;
+        let claimed_path = claim_write_target(parent, &target, dest_root)?;
         claimed = Some(claimed_path.clone());
         rename_with_retry(&tmp, &claimed_path)
             .map_err(|err| RemoteZipError::Write(claimed_path.clone(), err.to_string()))?;

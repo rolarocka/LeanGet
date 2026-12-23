@@ -50,9 +50,15 @@
       }
     }
     const first = h.split(":")[0];
-    // Unique-local fc00::/7 and link-local fe80::/10.
-    if (/^f[cd][0-9a-f]{0,2}$/.test(first)) return true;
-    if (/^fe[89ab][0-9a-f]?$/.test(first)) return true;
+    // Unique-local fc00::/7 (first hextet fc00-fdff) and link-local fe80::/10
+    // (fe80-febf). Compare the parsed hextet value, not a nibble pattern: a regex
+    // accepting 1-3 nibbles over-matched abbreviated groups such as `fc0::`/`fe8::`,
+    // whose values (0x0fc0/0x0fe8) lie outside both ranges (LG-048).
+    if (/^[0-9a-f]{1,4}$/.test(first)) {
+      const value = parseInt(first, 16);
+      if (value >= 0xfc00 && value <= 0xfdff) return true;
+      if (value >= 0xfe80 && value <= 0xfebf) return true;
+    }
     return false;
   }
 
@@ -135,7 +141,68 @@
     return true;
   }
 
-  const api = { normalizeHost, isLocalOrPrivateHost, shouldIntercept, altBypassApplies };
+  // Same-site relation between the initiating page (referrer) and the download target
+  // (LG-011). No public-suffix list is available to the extension, so this is a simple
+  // approximation: same host, or one host a subdomain of the other. Limitation: sibling
+  // subdomains (cdn.example.com vs www.example.com) read as cross-site here even though
+  // they share a registrable domain — that fails closed (Strict/Lax cookies are dropped)
+  // rather than leaking a cookie cross-site. IP literals match only on exact equality.
+  // Scheme and port are ignored (host relation only).
+  function isSameSite(referrerUrl, targetUrl) {
+    const siteHost = (rawUrl) => {
+      try {
+        return new URL(rawUrl)
+          .hostname.replace(/\.+$/, "")
+          .replace(/^\[/, "")
+          .replace(/\]$/, "")
+          .toLowerCase();
+      } catch {
+        return "";
+      }
+    };
+    const left = siteHost(referrerUrl);
+    const right = siteHost(targetUrl);
+    if (!left || !right) return false;
+    if (left === right) return true;
+    if (/^[\d.]+$/.test(left) || /^[\d.]+$/.test(right) || left.includes(":") || right.includes(":")) {
+      return false;
+    }
+    return left.endsWith(`.${right}`) || right.endsWith(`.${left}`);
+  }
+
+  // Cookies Chrome would send for a download of `targetUrl` initiated from `referrerUrl`
+  // (LG-011): Secure cookies never go over plaintext http, and cross-site drops
+  // SameSite=Strict/Lax — including `unspecified`/missing, which Chrome treats as
+  // Lax-by-default. SameSite=None (`no_restriction` in the cookies API) is the cross-site
+  // mode, but only with Secure, as Chrome requires. Same-site keeps every cookie
+  // (subject to the http/Secure rule). An unknown referrer counts as cross-site.
+  function filterSendableCookies(cookies, targetUrl, referrerUrl) {
+    if (!Array.isArray(cookies)) return [];
+    let protocol;
+    try {
+      protocol = new URL(targetUrl).protocol;
+    } catch {
+      return [];
+    }
+    const sameSite = isSameSite(referrerUrl, targetUrl);
+    return cookies.filter((cookie) => {
+      if (!cookie) return false;
+      if (protocol === "http:" && cookie.secure) return false;
+      if (sameSite) return true;
+      const mode = typeof cookie.sameSite === "string" ? cookie.sameSite.toLowerCase() : "";
+      if (mode === "no_restriction" || mode === "none") return cookie.secure === true;
+      return false;
+    });
+  }
+
+  const api = {
+    normalizeHost,
+    isLocalOrPrivateHost,
+    shouldIntercept,
+    altBypassApplies,
+    isSameSite,
+    filterSendableCookies,
+  };
   root.LeanGetEligibility = api;
   if (typeof module !== "undefined" && module.exports) {
     module.exports = api;

@@ -12,7 +12,16 @@ const batchApi = require("./batch.js");
 
 const ID = "abcdefghijklmnopabcdefghijklmnop";
 const BASE = `chrome-extension://${ID}/`;
-const isHttpUrl = (u) => typeof u === "string" && (u.startsWith("http://") || u.startsWith("https://"));
+// Mirrors background.js `isHttpUrl` (LG-046): parse the URL so scheme case is irrelevant.
+const isHttpUrl = (u) => {
+  if (typeof u !== "string") return false;
+  try {
+    const p = new URL(u).protocol;
+    return p === "http:" || p === "https:";
+  } catch {
+    return false;
+  }
+};
 
 function buildRouter(overrides = {}) {
   const calls = { gather: [], native: [], badges: [], alt: [] };
@@ -94,6 +103,14 @@ async function main() {
     const { router, calls } = buildRouter();
     invoke(router, { type: "alt_bypass", url: "ftp://example.com/f.zip" }, contentScript);
     assert.strictEqual(calls.alt.length, 0, "non-http(s) bypass targets must be ignored");
+  }
+  {
+    // LG-046: scheme case must not matter for the bypass gate either.
+    const { router, calls } = buildRouter();
+    invoke(router, { type: "alt_bypass", url: "HTTPS://example.com/f.zip" }, contentScript);
+    assert.deepStrictEqual(calls.alt, [
+      { tabId: 7, url: "HTTPS://example.com/f.zip", until: 4000 },
+    ]);
   }
 
   // --- ping ---

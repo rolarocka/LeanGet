@@ -170,7 +170,10 @@ impl DownloadEngine {
             let stop_reason = *cancel_rx.borrow();
             let is_removed = matches!(outcome, Err(TaskAbort::Removed))
                 || stop_reason == StopReason::CancelRemove;
-            let finished_ok = outcome.is_ok();
+            // LG-005: a Finalizing row whose post-processing was interrupted
+            // by a shutdown/power gate still has its finished target on
+            // disk, so an explicit remove-with-file must delete it too.
+            let finished_ok = outcome.is_ok() || matches!(item.status, DownloadStatus::Finalizing);
             let removed_ctrl = guard.active.remove(&item.id);
             guard.post_resumes.remove(&item.id);
             let resume_after_stop = removed_ctrl.as_ref().is_some_and(|c| c.resume_after_stop);
@@ -490,6 +493,21 @@ impl DownloadEngine {
             match result {
                 Ok(()) => {}
                 Err(RangedOutcome::ServerRestarted(resp)) => {
+                    // LG-001: a stop that raced the 200 OK wins before any
+                    // .part/.meta unlink; on Pause the resumable partial
+                    // data (and its meta snapshot) is kept.
+                    let stop_reason = *cancel_rx.borrow();
+                    match stop_reason {
+                        StopReason::Pause => {
+                            let _ = save_part_meta_async(item.meta_path.clone(), &meta).await;
+                            item.downloaded_bytes =
+                                meta.segments.iter().map(|s| s.downloaded).sum();
+                            self.sync_item_metadata(item);
+                            return Err(TaskAbort::Paused);
+                        }
+                        StopReason::CancelRemove => return Err(TaskAbort::Removed),
+                        StopReason::Running | StopReason::CancelPostProcessing => {}
+                    }
                     // Mirror the single-stream gate: an explicit attachment
                     // disposition wins over a text/html content type (LG-007).
                     let has_attachment = header_str(resp.headers(), CONTENT_DISPOSITION)
@@ -512,6 +530,16 @@ impl DownloadEngine {
                     item.downloaded_bytes = 0;
                     // The file changed on the server: the old total no longer applies.
                     item.total_bytes = None;
+                    // LG-028: clear the ranged flag unconditionally; a chunked
+                    // 200 OK has no content-length to clear it in the
+                    // single-stream path below.
+                    item.supports_ranges = false;
+                    self.sync_item_metadata(item);
+                    // LG-028: the restart is a plain single stream even when
+                    // the 200 OK response is chunked (no content-length to
+                    // clear the ranged flag in the single-stream path).
+                    item.supports_ranges = false;
+                    self.sync_item_metadata(item);
                     live_bytes.store(0, Ordering::Relaxed);
                     self.run_single_stream_from_response(item, *resp, cancel_rx, live_bytes)
                         .await?;
@@ -886,7 +914,7 @@ impl DownloadEngine {
             }
             if recycle_after_extract {
                 // SHFileOperationW is synchronous shell work; keep it off the
-                // 2-worker runtime like the hash/extract steps above.
+                // clamped-worker runtime like the hash/extract steps above.
                 let recycle_path = archive_path.clone();
                 match tokio::task::spawn_blocking(move || win32_shell::recycle_file(&recycle_path))
                     .await
@@ -1190,7 +1218,7 @@ fn finalize_on_disk(
 
 /// Blocking half of finalization: atomically claim a free final path by creating an empty
 /// placeholder with `create_new`, write the claim marker, and deduplicate when needed. Runs on
-/// the blocking pool so the 2-worker network runtime keeps servicing other bodies.
+/// the blocking pool so the clamped-worker network runtime keeps servicing other bodies.
 fn claim_final_target_on_disk(
     state: &Mutex<EngineState>,
     mut item: DownloadItem,

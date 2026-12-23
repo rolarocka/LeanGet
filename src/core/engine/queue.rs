@@ -496,6 +496,14 @@ impl DownloadEngine {
             // Defensive: a row whose task is still registered is never cleared.
             items.retain(|item| !item.status.is_terminal() || state.active.contains_key(&item.id));
             changed = items.len() != before;
+            // LG-031: pruning the rows must also prune their in-memory
+            // post-processing bookkeeping, not just the persisted view.
+            let live_ids: std::collections::HashSet<DownloadId> =
+                items.iter().map(|item| item.id).collect();
+            state
+                .deferred_post_processing
+                .retain(|entry| live_ids.contains(&entry.id));
+            state.post_resumes.retain(|id, _| live_ids.contains(id));
             if changed {
                 guard.ids_revision = guard.ids_revision.wrapping_add(1);
             }

@@ -15,12 +15,18 @@ const CANONICAL_RELEASES_URL: &str = "https://github.com/rolarocka/LeanGet/relea
 /// so a forged feed cannot send the user to a phishing "release" page.
 fn pinned_release_url(raw: &str) -> String {
     let trimmed = raw.trim();
+    // LG-010: require the default HTTPS port and no userinfo, and return the
+    // parser's canonical form (the raw input can carry characters the URL
+    // parser strips, e.g. tab/CR/LF, which must not ride along).
     if let Ok(parsed) = url::Url::parse(trimmed)
         && parsed.scheme() == "https"
         && parsed.host_str() == Some("github.com")
+        && parsed.port().is_none()
+        && parsed.username().is_empty()
+        && parsed.password().is_none()
         && parsed.path().starts_with("/rolarocka/LeanGet/releases/")
     {
-        return trimmed.to_string();
+        return parsed.as_str().to_string();
     }
     CANONICAL_RELEASES_URL.to_string()
 }
@@ -86,29 +92,88 @@ struct GitHubRelease {
     html_url: String,
 }
 
-fn parse_semver_triplet(raw: &str) -> Option<(u64, u64, u64)> {
-    let trimmed = raw.trim().trim_start_matches(['v', 'V']);
-    let core = trimmed.split(['-', '+']).next()?.trim();
+/// A parsed version: `(major, minor, patch, prerelease)`. Missing minor or
+/// patch components default to `0`, but a present-but-malformed component
+/// (or a fourth component) fails the whole parse (LG-035) instead of
+/// silently mapping to `0`, which could invent a newer version.
+fn parse_semver_triplet(raw: &str) -> Option<(u64, u64, u64, Option<String>)> {
+    let trimmed = raw.trim();
+    let trimmed = trimmed.strip_prefix(['v', 'V']).unwrap_or(trimmed).trim();
+    let without_build = trimmed.split('+').next()?;
+    let (core, prerelease) = match without_build.split_once('-') {
+        Some((core, pre)) => {
+            if pre.is_empty() {
+                return None;
+            }
+            (core, Some(pre.to_string()))
+        }
+        None => (without_build, None),
+    };
     let mut parts = core.split('.');
     let major = parts.next()?.parse::<u64>().ok()?;
-    let minor = parts
-        .next()
-        .and_then(|p| p.parse::<u64>().ok())
-        .unwrap_or(0);
-    let patch = parts
-        .next()
-        .and_then(|p| p.parse::<u64>().ok())
-        .unwrap_or(0);
-    Some((major, minor, patch))
+    let minor = match parts.next() {
+        Some(part) => part.parse::<u64>().ok()?,
+        None => 0,
+    };
+    let patch = match parts.next() {
+        Some(part) => part.parse::<u64>().ok()?,
+        None => 0,
+    };
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((major, minor, patch, prerelease))
 }
 
-/// Returns true if `latest_tag` parses to a strictly higher `(major, minor, patch)` version than `current`.
+/// Semver precedence: core first; a release outranks each of its
+/// prereleases; prerelease identifiers compare numerically when both are
+/// numeric, numeric identifiers rank below alphanumeric ones, and a longer
+/// identifier list outranks a shorter prefix-equal one (semver §11).
+fn compare_semver(
+    a: &(u64, u64, u64, Option<String>),
+    b: &(u64, u64, u64, Option<String>),
+) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let core = (a.0, a.1, a.2).cmp(&(b.0, b.1, b.2));
+    if core != Ordering::Equal {
+        return core;
+    }
+    match (&a.3, &b.3) {
+        (None, None) => Ordering::Equal,
+        (None, Some(_)) => Ordering::Greater,
+        (Some(_), None) => Ordering::Less,
+        (Some(left), Some(right)) => {
+            let mut left_parts = left.split('.');
+            let mut right_parts = right.split('.');
+            loop {
+                match (left_parts.next(), right_parts.next()) {
+                    (None, None) => return Ordering::Equal,
+                    (None, Some(_)) => return Ordering::Less,
+                    (Some(_), None) => return Ordering::Greater,
+                    (Some(l), Some(r)) => {
+                        let ordering = match (l.parse::<u64>(), r.parse::<u64>()) {
+                            (Ok(l_num), Ok(r_num)) => l_num.cmp(&r_num),
+                            (Ok(_), Err(_)) => Ordering::Less,
+                            (Err(_), Ok(_)) => Ordering::Greater,
+                            _ => l.cmp(r),
+                        };
+                        if ordering != Ordering::Equal {
+                            return ordering;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Returns true if `latest_tag` parses to a strictly higher version than `current`.
 pub fn is_newer_version(current: &str, latest_tag: &str) -> bool {
     match (
         parse_semver_triplet(current),
         parse_semver_triplet(latest_tag),
     ) {
-        (Some(cur), Some(lat)) => lat > cur,
+        (Some(cur), Some(lat)) => compare_semver(&lat, &cur) == std::cmp::Ordering::Greater,
         _ => false,
     }
 }
@@ -224,6 +289,14 @@ mod tests {
         assert!(!is_newer_version("0.2.0", "v0.2.0"));
         assert!(!is_newer_version("0.2.0", "v0.1.9"));
         assert!(!is_newer_version("0.2.0", "invalid"));
+        // LG-035: a malformed minor/patch must fail the parse instead of
+        // silently mapping to 0 (which could invent a newer version), and a
+        // prerelease of the same core version is not newer than the release.
+        assert!(!is_newer_version("0.5.2", "v1.abc.9"));
+        assert!(!is_newer_version("0.5.2", "v1.2.x"));
+        assert!(!is_newer_version("1.0.0", "v1.0.0-beta"));
+        assert!(is_newer_version("1.0.0-beta", "v1.0.0"));
+        assert!(is_newer_version("1.0.0-alpha", "v1.0.0-beta"));
     }
 
     #[test]
@@ -237,6 +310,12 @@ mod tests {
             pinned_release_url("https://github.com/rolarocka/LeanGet/releases/tag/v0.2.0#assets"),
             "https://github.com/rolarocka/LeanGet/releases/tag/v0.2.0#assets"
         );
+        // The parsed (canonicalized) form is returned, so characters the URL
+        // parser strips (tab CR LF) cannot ride along in the offered URL.
+        assert_eq!(
+            pinned_release_url("https://github.com/rolarocka/LeanGet/releases/tag/v0.2.0\t"),
+            "https://github.com/rolarocka/LeanGet/releases/tag/v0.2.0"
+        );
         // Everything else falls back to the canonical page.
         for foreign in [
             "https://evil.example/rolarocka/LeanGet/releases/tag/v9.9.9",
@@ -244,6 +323,10 @@ mod tests {
             "https://github.com/someoneelse/LeanGet/releases/tag/v0.2.0",
             "https://github.com/rolarocka/other/releases/tag/v0.2.0",
             "https://github.com@evil.example/rolarocka/LeanGet/releases/tag/v0.2.0",
+            // LG-010: userinfo and non-default ports are not the pinned page.
+            "https://user:pass@github.com/rolarocka/LeanGet/releases/tag/v0.2.0",
+            "https://user@github.com/rolarocka/LeanGet/releases/tag/v0.2.0",
+            "https://github.com:4443/rolarocka/LeanGet/releases/tag/v0.2.0",
             "not a url",
             "",
         ] {

@@ -509,11 +509,16 @@ fn main() -> ExitCode {
         engine.sweep_stale_download_artifacts();
     }
 
-    if let Some(url) = cli.initial_url {
-        let _ = engine.add_download(AddDownloadRequest {
+    if let Some(url) = cli.initial_url
+        && let Err(err) = engine.add_download(AddDownloadRequest {
             url,
             ..Default::default()
-        });
+        })
+    {
+        diag::note(&format!(
+            "cli initial_url rejected: {}",
+            leanget::core::log_redact::redact_log_text(&err.to_string())
+        ));
     }
 
     // `--tray` also applies to smoke runs (LG-009 tray smoke): a smoke run must be able to
@@ -719,6 +724,8 @@ fn main() -> ExitCode {
         let mut rx = engine.subscribe();
         let tray_monitor = tray.clone();
         let shared_monitor = Arc::clone(&shared);
+        // LG-021: wake this monitor promptly at quit (see begin_shutdown).
+        let mut shutdown_rx = shared_monitor.engine.shutdown_watch();
         runtime.spawn(async move {
             let mut last_tip_update = std::time::Instant::now() - Duration::from_secs(2);
             let mut last_body = std::time::Instant::now() - Duration::from_secs(2);
@@ -752,7 +759,10 @@ fn main() -> ExitCode {
                     && last_body.elapsed() < Duration::from_secs(1)
                 {
                     let remaining = Duration::from_secs(1) - last_body.elapsed();
-                    let _ = tokio::time::timeout(remaining, rx.changed()).await;
+                    tokio::select! {
+                        _ = shutdown_rx.changed() => break,
+                        _ = tokio::time::timeout(remaining, rx.changed()) => {}
+                    }
                     continue;
                 }
                 let snap = rx.borrow().clone();
@@ -890,7 +900,10 @@ fn main() -> ExitCode {
                 } else {
                     Duration::from_secs(30)
                 };
-                let _ = tokio::time::timeout(wait, rx.changed()).await;
+                tokio::select! {
+                    _ = shutdown_rx.changed() => break,
+                    _ = tokio::time::timeout(wait, rx.changed()) => {}
+                }
             }
         });
     }
@@ -1060,8 +1073,9 @@ fn main() -> ExitCode {
     // intent suppresses the on-exit apply, so killing it mid-verify would
     // silently defer the update to the next start.
     {
+        // LG-037: match the 30 s claim budget in restart_to_apply.
         let deadline =
-            Instant::now() + shutdown_stage_budget(shutdown_deadline, Duration::from_secs(10));
+            Instant::now() + shutdown_stage_budget(shutdown_deadline, Duration::from_secs(30));
         while leanget::core::app_update::restart_intent_pending() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(25));
         }
@@ -1497,12 +1511,19 @@ mod tests {
     fn forward_test_pipe(tag: &str) -> String {
         use std::sync::atomic::{AtomicUsize, Ordering};
         static SEQ: AtomicUsize = AtomicUsize::new(0);
-        format!(
-            r"\\.\pipe\LeanGet.IPC.Test.forward.{}.{}.{}",
-            std::process::id(),
-            tag,
-            SEQ.fetch_add(1, Ordering::Relaxed)
-        )
+        // 32-hex GUID-format suffix (pid + tag hash + sequence) so the name
+        // passes the LG-042 valid_pipe_name precheck in
+        // send_ipc_command_with_timeout, mirroring ipc/tests.rs test_pipe_name.
+        let pid = u64::from(std::process::id());
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for byte in tag.bytes().chain(pid.to_le_bytes()) {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed) as u64;
+        let mix =
+            seq.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ hash.rotate_left(23) ^ pid.rotate_left(41);
+        format!(r"\\.\pipe\LeanGet.IPC.{hash:016x}{mix:016x}")
     }
 
     // RB-32: the second-instance forwarding path had no tests; it talks to the real IPC

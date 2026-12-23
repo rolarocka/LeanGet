@@ -8,7 +8,7 @@
   changes repository visibility. Run it from anywhere:
     pwsh -File packaging\go-live-check.ps1
   WARN is expected pre-Go for: uncommitted prep changes, store IDs not set yet, manifest-key
-  custody not yet recorded. Those become hard gates only at submission time (docs/GO-LIVE.md).
+  custody not yet recorded. Those become hard gates only at submission time (docs/RUNBOOK.md).
 #>
 $ErrorActionPreference = 'Continue'
 $repo = Split-Path -Parent $PSScriptRoot
@@ -45,8 +45,11 @@ Add-Result 'INFO' "HEAD $head"
 $cargoVersion = (Select-String -Path 'Cargo.toml' -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
 $manifest = Get-Content 'extension\manifest.json' -Raw | ConvertFrom-Json
 $changelog = Get-Content 'CHANGELOG.md' -Raw
-$versionOk = ($manifest.version -eq $cargoVersion) -and ($changelog -match [regex]::Escape("## [$cargoVersion]"))
-Check 'version consistency' $versionOk "cargo=$cargoVersion manifest=$($manifest.version) changelogSection=$($changelog -match [regex]::Escape("## [$cargoVersion]"))"
+# LG-026: website/index.html is a version site too (release.yml checks it), so scan it here.
+$website = Get-Content 'website\index.html' -Raw
+$websiteOk = $website.Contains("v$cargoVersion")
+$versionOk = ($manifest.version -eq $cargoVersion) -and ($changelog -match [regex]::Escape("## [$cargoVersion]")) -and $websiteOk
+Check 'version consistency' $versionOk "cargo=$cargoVersion manifest=$($manifest.version) changelogSection=$($changelog -match [regex]::Escape("## [$cargoVersion]")) websiteV$cargoVersion=$websiteOk"
 
 # --- velopack pin consistency (Cargo.toml = CI tool version = release-local) ------------
 $cargoMatch = Select-String -Path 'Cargo.toml' -Pattern 'velopack[^\n]*?version\s*=\s*"=([0-9.]+)"' | Select-Object -First 1
@@ -70,7 +73,12 @@ if ($LASTEXITCODE -eq 1) {
 # LG-003: no exclusion for current docs — RUNBOOK/HANDOFF user paths are anonymized, so the
 # scan covers every tracked file except the historical archive. Unit-test fixtures use a
 # synthetic test-user path that never matches the current-user pattern below.
-$leakPattern = 'BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY|ghp_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|C:\\Users\\' + $env:USERNAME + '\\'
+# LG-026: cover backslash and forward-slash profile paths plus the computer
+# name (UNC/share and /host/ forms). The pattern is built from the escaped
+# current values, so this script does not match itself.
+$userEsc = [regex]::Escape($env:USERNAME)
+$hostEsc = [regex]::Escape($env:COMPUTERNAME)
+$leakPattern = 'BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY|ghp_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|C:\\Users\\' + $userEsc + '\\|C:/Users/' + $userEsc + '/|/Users/' + $userEsc + '/|\\\\' + $hostEsc + '\\|/' + $hostEsc + '/'
 $leaks = git grep -nI -E $leakPattern -- . ':(exclude)docs/archive/**' 2>$null
 if ($LASTEXITCODE -eq 1) {
     Add-Result 'PASS' 'no secrets or current-user paths in tracked files (archive excluded)'
@@ -109,19 +117,10 @@ if ($manifest.PSObject.Properties.Name -contains 'key') {
 } else {
     Add-Result 'WARN' 'manifest.json has no key — pinned ID cannot be kept at Chrome Web Store'
 }
-$storeListingPath = 'docs\STORE-LISTING.md'
-if (-not (Test-Path $storeListingPath)) {
-    # A missing listing must never fall through to the PASS branch below: custody of
-    # the manifest key is then simply unverifiable, which is a hard pre-Go failure.
-    Add-Result 'FAIL' 'docs/STORE-LISTING.md missing — custody unverifiable'
-} else {
-    $storeListing = Get-Content $storeListingPath -Raw
-    if ($storeListing -match 'not yet recorded') {
-        Add-Result 'WARN' 'manifest-key custody location not recorded yet (STORE-LISTING section 3, owner action before submission)'
-    } else {
-        Add-Result 'PASS' 'manifest-key custody recorded in STORE-LISTING.md'
-    }
-}
+# LG-026: docs/STORE-LISTING.md was intentionally removed (see docs/RUNBOOK.md);
+# its content survives in git history. Custody of the manifest key is an owner
+# action before submission, not a file-presence gate here.
+Add-Result 'INFO' 'docs/STORE-LISTING.md intentionally removed (content in git history; see docs/RUNBOOK.md) — manifest-key custody is an owner action before submission'
 
 # --- setup artifact in Downloads --------------------------------------------------
 $downloads = [Environment]::GetFolderPath('UserProfile') + '\Downloads'

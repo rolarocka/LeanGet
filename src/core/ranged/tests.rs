@@ -609,14 +609,15 @@ async fn range_get_confirms_ranges_when_head_omits_accept_ranges() {
     let body = payload(100_000);
     let handler_body = body.clone();
     let handler: Handler = Arc::new(move |req: &ParsedReq| {
+        // ETag keeps this on the ranged path (LG-004: validatorless -> single-stream).
         if req.method.eq_ignore_ascii_case("HEAD") {
-            return vec![Step::Write(head_ok(handler_body.len(), ""))];
+            return vec![Step::Write(head_ok(handler_body.len(), "ETag: \"v1\"\r\n"))];
         }
         match req.range() {
             Some((s, e)) => {
                 let e = e.min(handler_body.len() - 1);
                 vec![
-                    Step::Write(partial_head(s, e, handler_body.len(), "")),
+                    Step::Write(partial_head(s, e, handler_body.len(), "ETag: \"v1\"\r\n")),
                     Step::Write(handler_body[s..=e].to_vec()),
                 ]
             }
@@ -1244,16 +1245,27 @@ fn claim_or_steal_segment_claims_unclaimed_segments_in_order() {
         next_unclaimed: 0,
     });
 
-    let first = claim_or_steal_segment(&table, None).expect("first claim");
+    let first = claim_or_steal_segment(&table, None)
+        .ok()
+        .expect("first claim result")
+        .expect("first claim");
     assert!(Arc::ptr_eq(&first.0, &seg0));
     assert_eq!((first.1, first.2), (100, 255));
 
-    let second = claim_or_steal_segment(&table, None).expect("second claim");
+    let second = claim_or_steal_segment(&table, None)
+        .ok()
+        .expect("second claim result")
+        .expect("second claim");
     assert!(Arc::ptr_eq(&second.0, &seg1));
     assert_eq!((second.1, second.2), (256, 511));
 
     // Both remainders are below the split floor, so nothing is stolen.
-    assert!(claim_or_steal_segment(&table, None).is_none());
+    assert!(
+        claim_or_steal_segment(&table, None)
+            .ok()
+            .expect("third claim result")
+            .is_none()
+    );
     assert_eq!(table.lock().expect("table").next_unclaimed, 2);
 }
 
@@ -1277,7 +1289,10 @@ fn claim_or_steal_segment_splits_tail_without_overlap() {
         Arc::clone(&seg0.len),
     )]));
 
-    let stolen = claim_or_steal_segment(&table, Some(&counters)).expect("steal");
+    let stolen = claim_or_steal_segment(&table, Some(&counters))
+        .ok()
+        .expect("steal result")
+        .expect("steal");
     let b0 = seg0.bounds.lock().expect("b0");
     assert_eq!(b0.end + 1, stolen.1, "disjoint boundary");
     assert_eq!(stolen.2, (4 * 1024 * 1024) - 1);
@@ -1293,4 +1308,50 @@ fn claim_or_steal_segment_splits_tail_without_overlap() {
         assert!(Arc::ptr_eq(&counters_guard[1].0, &stored.downloaded));
         assert!(Arc::ptr_eq(&counters_guard[1].1, &stored.len));
     }
+}
+
+#[test]
+fn validatorless_multisegment_falls_back_but_single_segment_does_not() {
+    assert!(validatorless_multisegment_fallback(None, 2, false));
+    assert!(validatorless_multisegment_fallback(Some("  "), 4, false));
+    assert!(!validatorless_multisegment_fallback(
+        Some("\"v1\""),
+        4,
+        false
+    ));
+    assert!(!validatorless_multisegment_fallback(None, 1, false));
+    assert!(!validatorless_multisegment_fallback(None, 0, false));
+    // LG-004: resumed downloads keep the ranged path even without a
+    // validator, so the strict total-conflict failure still fires.
+    assert!(!validatorless_multisegment_fallback(None, 4, true));
+    assert!(!validatorless_multisegment_fallback(Some("  "), 4, true));
+}
+
+#[test]
+fn poisoned_segment_bounds_fail_instead_of_silently_skipping() {
+    let seg = Arc::new(ActiveSegment {
+        bounds: Mutex::new(SegmentBounds {
+            start: 0,
+            pos: 0,
+            end: 255,
+        }),
+        downloaded: Arc::new(AtomicU64::new(0)),
+        len: Arc::new(AtomicU64::new(256)),
+    });
+    let seg2 = Arc::clone(&seg);
+    let joined = std::thread::spawn(move || {
+        let _guard = seg2.bounds.lock().expect("lock bounds");
+        panic!("poison the bounds lock");
+    })
+    .join();
+    assert!(joined.is_err());
+    assert!(matches!(seg.current_range(), Err(SegmentErr::Failed(_))));
+    let table = Mutex::new(WorkTable {
+        segments: vec![seg],
+        next_unclaimed: 0,
+    });
+    assert!(matches!(
+        claim_or_steal_segment(&table, None),
+        Err(SegmentErr::Failed(_))
+    ));
 }

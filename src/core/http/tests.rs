@@ -720,14 +720,18 @@ async fn content_range_start_mismatch_fails() {
     let dir = fresh_dir("e9a");
     let body = payload(100_000);
     let handler: Handler = Arc::new(move |req: &ParsedReq| {
+        // ETag keeps this on the ranged path (LG-004: validatorless -> single-stream).
         if req.method.eq_ignore_ascii_case("HEAD") {
-            return vec![Step::Write(head_ok(body.len(), "Accept-Ranges: bytes\r\n"))];
+            return vec![Step::Write(head_ok(
+                body.len(),
+                "Accept-Ranges: bytes\r\nETag: \"v1\"\r\n",
+            ))];
         }
         let (s, e) = req.range().unwrap_or((0, body.len() - 1));
         let len = e - s + 1;
         // Lies about the offset: always answers with the first `len` bytes.
         vec![
-            Step::Write(partial_head(0, len - 1, body.len(), "")),
+            Step::Write(partial_head(0, len - 1, body.len(), "ETag: \"v1\"\r\n")),
             Step::Write(body[..len].to_vec()),
         ]
     });
@@ -886,15 +890,19 @@ async fn content_range_star_total_completes() {
     let body = payload(100_000);
     let expected_body = body.clone();
     let handler: Handler = Arc::new(move |req: &ParsedReq| {
+        // ETag keeps this on the ranged path (LG-004: validatorless -> single-stream).
         if req.method.eq_ignore_ascii_case("HEAD") {
-            return vec![Step::Write(head_ok(body.len(), "Accept-Ranges: bytes\r\n"))];
+            return vec![Step::Write(head_ok(
+                body.len(),
+                "Accept-Ranges: bytes\r\nETag: \"v1\"\r\n",
+            ))];
         }
         let (s, e) = req.range().unwrap_or((0, body.len() - 1));
         let payload = body[s..=e].to_vec();
         vec![
             Step::Write(
                 format!(
-                    "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {s}-{e}/*\r\nConnection: close\r\n\r\n",
+                    "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {s}-{e}/*\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n",
                     payload.len()
                 )
                 .into_bytes(),
@@ -1068,15 +1076,19 @@ async fn partial_content_with_unknown_total_is_accepted_when_start_matches() {
     let dir = fresh_dir("e11_star_total");
     let body_len = 100_000usize;
     let handler: Handler = Arc::new(move |req: &ParsedReq| {
+        // ETag keeps this on the ranged path (LG-004: validatorless -> single-stream).
         if req.method.eq_ignore_ascii_case("HEAD") {
-            return vec![Step::Write(head_ok(body_len, "Accept-Ranges: bytes\r\n"))];
+            return vec![Step::Write(head_ok(
+                body_len,
+                "Accept-Ranges: bytes\r\nETag: \"v1\"\r\n",
+            ))];
         }
         let (s, e) = req.range().unwrap_or((0, body_len - 1));
         let payload = vec![7u8; e - s + 1];
         vec![
             Step::Write(
                 format!(
-                    "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {s}-{e}/*\r\nConnection: close\r\n\r\n",
+                    "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {s}-{e}/*\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n",
                     payload.len()
                 )
                 .into_bytes(),

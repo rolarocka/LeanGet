@@ -104,7 +104,14 @@ chrome.storage.onChanged.addListener((changes, area) => {
 
 function isHttpUrl(rawUrl) {
   if (!rawUrl || typeof rawUrl !== "string") return false;
-  return rawUrl.startsWith("http://") || rawUrl.startsWith("https://");
+  // Parse instead of a case-sensitive prefix check: URL schemes are case-insensitive,
+  // so "HTTP://…" must count as http too (LG-046).
+  try {
+    const protocol = new URL(rawUrl).protocol;
+    return protocol === "http:" || protocol === "https:";
+  } catch {
+    return false;
+  }
 }
 
 // Finds the cookie store a download/click belongs to (incognito and container windows have
@@ -150,10 +157,29 @@ async function gatherCookies(url, storeContext = {}) {
     if (!Array.isArray(cookies) || cookies.length === 0) {
       return null;
     }
-    // Chromium never sends Secure cookies over plaintext http itself; forwarding them would
-    // downgrade them, so drop them for http URLs.
-    const isPlainHttp = typeof url === "string" && url.startsWith("http://");
-    const sendable = isPlainHttp ? cookies.filter((c) => !c.secure) : cookies;
+    // SameSite-aware forwarding (LG-011): Strict/Lax (and unspecified, which Chrome
+    // treats as Lax-by-default) cookies go only to same-site initiators, and Secure
+    // cookies never go over plaintext http. The initiating page is the caller's
+    // referrer; when a caller cannot supply one (e.g. the batch router's store
+    // context), fall back to the tab's current URL — an unknown referrer otherwise
+    // counts as cross-site and fails closed.
+    let referrer = typeof storeContext.referrer === "string" ? storeContext.referrer : "";
+    if (
+      !referrer &&
+      typeof storeContext.tabId === "number" &&
+      storeContext.tabId >= 0 &&
+      typeof chrome !== "undefined" &&
+      chrome.tabs &&
+      typeof chrome.tabs.get === "function"
+    ) {
+      try {
+        const tab = await chrome.tabs.get(storeContext.tabId);
+        referrer = tab && typeof tab.url === "string" ? tab.url : "";
+      } catch {
+        // Tab closed meanwhile: leave the referrer unknown (cross-site).
+      }
+    }
+    const sendable = LeanGetEligibility.filterSendableCookies(cookies, url, referrer);
     if (sendable.length === 0) {
       return null;
     }
@@ -174,6 +200,16 @@ async function sendNative(payload, timeoutMs = NATIVE_TIMEOUT_MS) {
       chrome.runtime.sendNativeMessage(NATIVE_HOST_NAME, LeanGetProtocol.withVersion(payload)),
       timeout,
     ]);
+    // A newer app protocol must not be acted on as v1 (LG-012): report it as a
+    // failure (callers resume Chrome / flash ERR) but keep the protocol field so
+    // `describeHost` can show the "update the extension" warning for pings.
+    if (LeanGetProtocol.protocolTooNew(response)) {
+      return {
+        ok: false,
+        protocol: response.protocol,
+        error: `LeanGet answered with protocol ${response.protocol}, this extension speaks ${LeanGetProtocol.PROTOCOL_VERSION}; update the browser extension`,
+      };
+    }
     return response ?? { ok: false, error: "Empty response from native host" };
   } catch (err) {
     return {
@@ -442,6 +478,7 @@ chrome.downloads.onCreated.addListener(async (item) => {
     const cookies = await gatherCookies(targetUrl, {
       tabId: item.tabId,
       incognito: item.incognito,
+      referrer: item.referrer || null,
     });
     const filename = item.filename
       ? item.filename.split(/[/\\]/).pop() || null
@@ -484,6 +521,7 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
     // Fail closed: without a tab the click cannot be proven non-incognito, so treat it
     // as incognito (cookies for an unresolved store are then dropped, not inherited).
     incognito: tab ? Boolean(tab.incognito) : true,
+    referrer: info.pageUrl || null,
   });
   const resp = await sendNative({
     cmd: "add_download",

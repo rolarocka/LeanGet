@@ -99,6 +99,12 @@ fn legacy_default_close_behavior() -> CloseBehavior {
     CloseBehavior::MinimizeToTray
 }
 
+/// Deserialization default for boolean settings that must stay on for configs
+/// written before the field existed (LG-023 clipboard monitor).
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum LastVisibleMode {
@@ -316,6 +322,10 @@ pub struct Config {
     pub recycle_archive_after_extract: bool,
     /// Write Windows Mark-of-the-Web (`:Zone.Identifier`) NTFS stream on downloaded files.
     pub write_zone_identifier: bool,
+    /// Watch the clipboard for download links/digests (main-window sniffer, LG-023).
+    /// Defaults to on for old configs without the field, preserving prior behaviour.
+    #[serde(default = "default_true")]
+    pub clipboard_monitor: bool,
     /// Windows 11 backdrop material for Mini-View (`none`, `acrylic`, `mica`).
     pub mini_backdrop: MiniBackdrop,
     /// Windows 11 backdrop material for the main window (`none`, `acrylic`, `mica`).
@@ -367,6 +377,7 @@ impl Default for Config {
             auto_extract_zip: false,
             recycle_archive_after_extract: false,
             write_zone_identifier: true,
+            clipboard_monitor: true,
             mini_backdrop: MiniBackdrop::Mica,
             main_backdrop: MiniBackdrop::Mica,
             use_windows_accent: false,
@@ -405,7 +416,9 @@ pub(crate) fn normalize_proxy_url(raw: &str) -> Result<Option<String>, String> {
     if parsed.host_str().is_none() {
         return Err("proxy URL has no host".to_string());
     }
-    Ok(Some(candidate))
+    // LG-029: return the parser's canonical form. The raw candidate keeps
+    // characters the URL parser strips (tab/CR/LF inside the authority).
+    Ok(Some(parsed.to_string()))
 }
 
 /// True when a normalized proxy URL carries userinfo ('user[:pass]@host'), i.e. credentials

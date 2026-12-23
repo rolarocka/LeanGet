@@ -99,7 +99,27 @@ fn append_line(path: &Path, message: &str) -> std::io::Result<()> {
     {
         let _ = fs::remove_file(path);
     }
-    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+    // LG-043: bind the open to the path itself and verify the handle, so a
+    // junction swapped in after the check above is refused, not followed.
+    let mut opts = OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_FLAG_OPEN_REPARSE_POINT
+        opts.custom_flags(0x0020_0000);
+    }
+    let mut file = opts.open(path)?;
+    if file
+        .metadata()
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "diag log path is a reparse point; refusing to append",
+        ));
+    }
     writeln!(file, "{} {}", timestamp(), redact_log_text(message))
 }
 

@@ -386,7 +386,9 @@ impl MainView {
         })
         .detach();
 
-        // Watch for native titlebar Minimize (`_`) -> Zero-VRAM Tray.
+        // Watch for native titlebar Minimize (`_`) -> Tray, but only when
+        // `close_behavior` is MinimizeToTray (LG-052); with Quit it stays a
+        // normal taskbar minimize. (Tray keeps the single Application resident.)
         let shared_min = Arc::clone(&shared);
         cx.spawn_in(window, async move |_, window_cx| {
             let mut wait = MINIMIZE_POLL_INTERVAL;
@@ -402,8 +404,15 @@ impl MainView {
                 });
                 match minimized {
                     Ok(true) => {
-                        shared_min.request_mode(AppMode::Tray);
-                        break;
+                        // LG-052: `_` follows the close setting instead of always
+                        // hiding to the Tray; with Quit the window simply stays
+                        // minimized on the taskbar and polling continues.
+                        if shared_min.config_snapshot().close_behavior
+                            == CloseBehavior::MinimizeToTray
+                        {
+                            shared_min.request_mode(AppMode::Tray);
+                            break;
+                        }
                     }
                     Ok(false) => {}
                     Err(_) => break,
@@ -589,6 +598,14 @@ impl MainView {
 
     /// Starts one background clipboard read if none is in flight (RB-25).
     fn poll_clipboard(&mut self, cx: &mut Context<Self>) {
+        // LG-023: the sniffer is opt-out via `clipboard_monitor` (default on).
+        // Explicit paste (Ctrl+V / paste button) is unaffected. When disabled,
+        // drop any pending suggestion so its chip disappears too.
+        if !self.shared.config_arc().clipboard_monitor {
+            self.clipboard_candidate = None;
+            self.last_clipboard_hash = None;
+            return;
+        }
         if self.clipboard_busy {
             return;
         }
@@ -629,6 +646,13 @@ impl MainView {
     }
 
     fn apply_clipboard_text(&mut self, text: Option<String>, cx: &mut Context<Self>) {
+        // LG-023: a read that was in flight when the toggle turned off must not
+        // resurrect a suggestion.
+        if !self.shared.config_arc().clipboard_monitor {
+            self.clipboard_candidate = None;
+            self.last_clipboard_hash = None;
+            return;
+        }
         let fingerprint = text.as_deref().map(clipboard_fingerprint);
         if fingerprint == self.last_clipboard_fingerprint {
             return;
@@ -2079,7 +2103,10 @@ impl Render for MainView {
                                         .line_clamp(1).text_ellipsis()
                                         .text_color(theme.accent_text)
                                         .cursor_pointer()
-                                        .tooltip(text_tooltip(theme, clip_url.clone()))
+                                        .tooltip(text_tooltip(
+                                            theme,
+                                            crate::core::log_redact::redact_log_text(&clip_url),
+                                        ))
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.pending_focus_restore =
                                                 Some(this.url_input.read(cx).focus_handle(cx));

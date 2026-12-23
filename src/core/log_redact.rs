@@ -23,7 +23,10 @@ pub fn redact_log_text(input: &str) -> String {
             .replace("%3f", "?")
             .replace("%23", "#")
             .replace("%3A", ":")
-            .replace("%3a", ":");
+            .replace("%3a", ":")
+            // LG-007: %40 (@) must decode too, or encoded userinfo
+            // (`alice%3As3cret%40host`) survives the second pass.
+            .replace("%40", "@");
         if next == decoded {
             break;
         }
@@ -38,7 +41,7 @@ fn redact_pass(input: &str) -> String {
     // Normalized parameter names: lowercase, with '-' and '_' removed, so access_token,
     // access-token and AccessToken spellings all match one entry. The extra names beyond the
     // original list (authtoken, apikey, sessionid, jwt) cover common CDN signed-URL variants.
-    const SENSITIVE_PARAMS: [&str; 28] = [
+    const SENSITIVE_PARAMS: [&str; 30] = [
         "token",
         "accesstoken",
         "refreshtoken",
@@ -52,6 +55,9 @@ fn redact_pass(input: &str) -> String {
         "xgoogcredential",
         "clientsecret",
         "password",
+        // LG-008: short spellings seen in the wild (`?pwd=`, `?pass=`).
+        "pwd",
+        "pass",
         "code",
         "sv",
         "se",
@@ -139,6 +145,18 @@ fn redact_pass(input: &str) -> String {
                         && name_bytes[i + 2].is_ascii_hexdigit()
                     {
                         i += 3;
+                    } else if b == b'\\'
+                        // LG-008: JSON `\uXXXX` escapes in names are decoded by
+                        // `decode_percent_name`; the scan must consume them or
+                        // the name stops at the backslash (`tok\u0065n`).
+                        && i + 5 < name_bytes.len()
+                        && name_bytes[i + 1] == b'u'
+                        && name_bytes[i + 2].is_ascii_hexdigit()
+                        && name_bytes[i + 3].is_ascii_hexdigit()
+                        && name_bytes[i + 4].is_ascii_hexdigit()
+                        && name_bytes[i + 5].is_ascii_hexdigit()
+                    {
+                        i += 6;
                     } else {
                         break;
                     }
@@ -252,6 +270,9 @@ fn mask_bare_assignments(text: &str) -> String {
             "sig",
             "passwd",
             "password",
+            // LG-008: `pwd`/`pass` assignments (`pwd=…`, `"pass":"…"`).
+            "pwd",
+            "pass",
             "credential",
             "jwt",
             "bearer",
@@ -290,6 +311,17 @@ fn mask_bare_assignments(text: &str) -> String {
                     && bytes[j + 2].is_ascii_hexdigit()
                 {
                     j += 3;
+                } else if b == b'\\'
+                    // LG-008: consume JSON `\uXXXX` escapes so the decoded
+                    // name (`tok\u0065n` -> `token`) reaches the check.
+                    && j + 5 < bytes.len()
+                    && bytes[j + 1] == b'u'
+                    && bytes[j + 2].is_ascii_hexdigit()
+                    && bytes[j + 3].is_ascii_hexdigit()
+                    && bytes[j + 4].is_ascii_hexdigit()
+                    && bytes[j + 5].is_ascii_hexdigit()
+                {
+                    j += 6;
                 } else {
                     break;
                 }
@@ -419,13 +451,60 @@ fn mask_header_literals(text: &str) -> String {
             while value_start < out.len() && matches!(out.as_bytes()[value_start], b' ' | b'\t') {
                 value_start += 1;
             }
+            let mut quote: Option<u8> = None;
             if value_start < out.len() && out.as_bytes()[value_start] == b'"' {
                 value_start += 1;
+                quote = Some(b'"');
             }
-            let value_end = out[value_start..]
-                .find(['\n', '\r', '"', '\''])
-                .map(|i| value_start + i)
-                .unwrap_or(out.len());
+            // LG-008: mask past quoted segments (`Digest response="…"`,
+            // quoted multi-cookie values) instead of stopping at the first
+            // quote and leaking the tail. The value runs to the next header
+            // literal on the same line (masked on the next iteration), an
+            // unquoted newline, or the end of the text.
+            let value_end = {
+                let bytes = out.as_bytes();
+                let mut idx = value_start;
+                let mut found = out.len();
+                while idx < bytes.len() {
+                    let b = bytes[idx];
+                    if let Some(q) = quote {
+                        if b == b'\\' && idx + 1 < bytes.len() {
+                            idx += 2;
+                            continue;
+                        }
+                        if b == q {
+                            quote = None;
+                        }
+                    } else if b == b'"' || b == b'\'' {
+                        quote = Some(b);
+                    } else if b == b'\n' || b == b'\r' {
+                        found = idx;
+                        break;
+                    } else if idx > value_start && (b == b' ' || b == b'\t') {
+                        let rest = &out[idx + 1..];
+                        let following_is_header = [
+                            "authorization",
+                            "cookie",
+                            "proxy-authorization",
+                            "set-cookie",
+                        ]
+                        .iter()
+                        .any(|next| {
+                            let lower = rest.to_ascii_lowercase();
+                            lower.starts_with(next)
+                                && lower[next.len()..]
+                                    .trim_start_matches([' ', '\t'])
+                                    .starts_with(':')
+                        });
+                        if following_is_header {
+                            found = idx;
+                            break;
+                        }
+                    }
+                    idx += 1;
+                }
+                found
+            };
             let value = &out[value_start..value_end];
             let leading = value.len() - value.trim_start().len();
             let masked = format!("{}***", &value[..leading]);
@@ -731,6 +810,41 @@ mod tests {
                     "input {input:?} missing {needle:?}: {out}"
                 );
             }
+        }
+    }
+
+    // LG-007/LG-008 (2026-12-23 review): %40-encoded userinfo, \uXXXX JSON
+    // keys, quoted Digest/Cookie header tails, and pwd/pass spellings must
+    // not leak secrets.
+    #[test]
+    fn masks_encoded_userinfo_unicode_keys_quoted_headers_and_pwd_pass() {
+        let redacted = redact_log_text("https://alice%3As3cret%40example.com/f.zip?x=1");
+        assert!(!redacted.contains("alice"), "{redacted}");
+        assert!(!redacted.contains("s3cret"), "{redacted}");
+
+        let redacted = redact_log_text(r#"{"tok\u0065n":"SECRET1","ok":1}"#);
+        assert!(!redacted.contains("SECRET1"), "{redacted}");
+
+        let redacted = redact_log_text("https://example.com/a?tok\\u0065n=SECRET2&ok=1");
+        assert!(!redacted.contains("SECRET2"), "{redacted}");
+        assert!(redacted.contains("ok=1"), "{redacted}");
+
+        let redacted =
+            redact_log_text(r#"Authorization: Digest username="u", response="SECRET3", nonce="n""#);
+        assert!(!redacted.contains("SECRET3"), "{redacted}");
+        assert!(!redacted.contains("response="), "{redacted}");
+
+        let redacted = redact_log_text(r#"Cookie: "a=1; session=SECRET4; b=2" trailing"#);
+        assert!(!redacted.contains("SECRET4"), "{redacted}");
+
+        for raw in [
+            "https://example.com/a?pwd=SECRET5&x=1",
+            "https://example.com/a?pass=SECRET6&x=1",
+            "error pwd=SECRET7 done",
+            "error pass=SECRET8 done",
+        ] {
+            let redacted = redact_log_text(raw);
+            assert!(!redacted.contains("SECRET"), "{raw} -> {redacted}");
         }
     }
 }

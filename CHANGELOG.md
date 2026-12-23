@@ -8,6 +8,14 @@ shipped in the next published release; they are kept here so the history has
 no gaps. Internal process references are intentionally omitted from new
 entries.
 
+## [Unreleased]
+
+### Fixed
+- **Blind-review remediation (2026-12-23):** a pause or cancel racing a server 200 OK restart no longer wipes resumable partial data or downloads the whole file against the stop signal; the cloud-placeholder reopen no longer truncates before verifying file identity; periodic resume-meta saves skip non-partitioning snapshots; validator-less multi-segment downloads fall back to a single stream on fresh starts (resumed downloads keep the strict validator/total checks); removing a Finalizing row with delete-file also deletes the finished target when a shutdown/power gate interrupted post-processing; credentialed proxy URLs can no longer leak through client-init errors, the Settings proxy error, encoded userinfo, unicode-escaped JSON keys, quoted Digest/Cookie headers, or Zone.Identifier origins; Remote ZIP entries are marked through their open handle and the claimed placeholder is verified inside the destination root; semver parsing rejects malformed components and ranks prereleases below their release; the staged-update verifier quarantines packages it cannot delete (AV lock) instead of leaving them Ready.
+- **Hardening:** unsafe Win32 handle helpers moved from src/core to src/io (atomic_fs); broken symlinks count as taken names when deduplicating; Remote ZIP treats macOS (os 19) symlink entries and backslash directories correctly and rejects unsafe entry names at selection; Explorer folder opening refuses non-directories; IPC client rejects non-GUID pipe names before opening and deletes stale discovery files through the verified handle; the diag log opens reparse points handle-first and refuses them; tray shutdown posts WM_CANCELMODE before requesting stop; the native host re-reads the published pipe name on NotFound instead of burning its probe budget on a stale GUID; the speed menu wraps at narrow widths and the mini bar reports failed/queued counts instead of Ready; a rejected startup URL is now logged.
+- **Clipboard monitor toggle:** Settings gained a "Watch clipboard for links" switch (default on, preserving previous behavior); when off, clipboard polling stops and any pending clipboard candidate is cleared, while explicit Ctrl+V paste is unaffected. The clipboard chip tooltip now shows the redacted URL.
+- **Minimize follows close behavior:** the titlebar minimize button now hides to the tray only when the close behavior is set to minimize-to-tray; with quit-on-close it minimizes to the taskbar like a normal Windows window.
+
 ## [0.5.2] - 2026-12-21
 
 ### Fixed

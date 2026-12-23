@@ -13,12 +13,16 @@ const source = fs.readFileSync(path.join(__dirname, "content.js"), "utf8");
 const RUNTIME_ID = "test-extension-id";
 let currentElements = [];
 let messageListener = null;
+let clickListener = null;
+let sentMessages = [];
 
 const sandbox = {
   console,
   URL,
   document: {
-    addEventListener() {},
+    addEventListener(type, fn) {
+      if (type === "click") clickListener = fn;
+    },
     querySelectorAll() {
       return currentElements;
     },
@@ -31,13 +35,18 @@ const sandbox = {
           messageListener = fn;
         },
       },
-      sendMessage() {},
+      sendMessage(msg) {
+        // Rebuild in the host realm: vm-created objects fail deepStrictEqual's
+        // prototype check (same reason `collect` rebuilds link objects below).
+        sentMessages.push({ type: msg && msg.type, url: msg && msg.url });
+      },
     },
   },
 };
 vm.createContext(sandbox);
 vm.runInContext(source, sandbox, { filename: "content.js" });
 assert.ok(messageListener, "content.js must register a runtime message listener");
+assert.ok(clickListener, "content.js must register the Alt+Click document listener (LG-049)");
 
 function makeEl({ href = "", src = "", download = null, text = "file" } = {}) {
   const el = {
@@ -192,6 +201,49 @@ const ownSender = { id: RUNTIME_ID };
   const { links } = collect([el], ownSender);
   assert.strictEqual(links[0].name, "download");
   assert.strictEqual(links[0].label, "Text label");
+}
+
+// --- Alt+Click bypass handler (LG-049): only a trusted Alt+click on a link reports ---
+{
+  const link = { href: "https://ex.test/file.zip" };
+  const clickOn = (event) => clickListener(event);
+  const reset = () => {
+    sentMessages = [];
+  };
+
+  reset();
+  clickOn({
+    isTrusted: true,
+    altKey: true,
+    target: { closest: (sel) => (sel === "a[href], area[href]" ? link : null) },
+  });
+  assert.deepStrictEqual(sentMessages, [{ type: "alt_bypass", url: "https://ex.test/file.zip" }]);
+
+  // A page script's synthetic (untrusted) click must not open the bypass.
+  reset();
+  clickOn({ isTrusted: false, altKey: true, target: { closest: () => link } });
+  assert.deepStrictEqual(sentMessages, []);
+
+  // No Alt key: ordinary clicks are untouched.
+  reset();
+  clickOn({ isTrusted: true, altKey: false, target: { closest: () => link } });
+  assert.deepStrictEqual(sentMessages, []);
+
+  // Clicks off a link (or without a usable target) report nothing.
+  reset();
+  clickOn({ isTrusted: true, altKey: true, target: { closest: () => null } });
+  clickOn({ isTrusted: true, altKey: true, target: {} });
+  clickOn({ isTrusted: true, altKey: true, target: null });
+  assert.deepStrictEqual(sentMessages, []);
+}
+
+// --- Case-insensitive scheme (LG-046): an uppercase-scheme href is still collected ---
+{
+  const el = makeEl({ href: "HTTP://EX.TEST/UPPER.ZIP", text: "Upper" });
+  const { links } = collect([el], ownSender);
+  assert.deepStrictEqual(links, [
+    { url: "http://ex.test/UPPER.ZIP", label: "Upper", ext: "zip", name: "UPPER.ZIP" },
+  ]);
 }
 
 console.log("content.test.js: ok");

@@ -124,7 +124,11 @@ impl TextInput {
 
     pub fn set_text(&mut self, text: impl Into<SharedString>, cx: &mut Context<Self>) {
         let text: SharedString = text.into();
-        let s: SharedString = single_line(&text).into();
+        // LG-022: programmatic insertion obeys the same per-field cap as paste.
+        let owned = single_line(&text);
+        let s: SharedString = capped_paste(0, 0, &owned, MAX_PASTE_BYTES)
+            .to_string()
+            .into();
         let len = s.len();
         self.content = s;
         self.selected_range = len..len;
@@ -263,7 +267,14 @@ impl TextInput {
     fn paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
             let text = single_line(&text);
-            self.replace_text_in_range(None, &text, window, cx);
+            // LG-022: cap the field at 64 KiB so a multi-MB clipboard paste cannot
+            // stall the UI thread in the O(n) UTF-16/cluster/shape walks.
+            let removed = self
+                .selected_range
+                .end
+                .saturating_sub(self.selected_range.start);
+            let text = capped_paste(self.content.len(), removed, &text, MAX_PASTE_BYTES);
+            self.replace_text_in_range(None, text, window, cx);
         }
     }
 
@@ -620,11 +631,13 @@ impl EntityInputHandler for TextInput {
 
         let start = clamp_to_char_boundary(&self.content, range.start);
         let end = clamp_to_char_boundary(&self.content, range.end.max(start));
-        let new_text = single_line(new_text);
+        // LG-022: IME/programmatic inserts obey the same per-field cap as paste.
+        let owned = single_line(new_text);
+        let new_text = capped_paste(self.content.len(), end - start, &owned, MAX_PASTE_BYTES);
 
         let mut next = String::with_capacity(self.content.len() + new_text.len());
         next.push_str(&self.content[..start]);
-        next.push_str(&new_text);
+        next.push_str(new_text);
         next.push_str(&self.content[end..]);
 
         self.content = next.into();
@@ -652,11 +665,13 @@ impl EntityInputHandler for TextInput {
 
         let start = clamp_to_char_boundary(&self.content, range.start);
         let end = clamp_to_char_boundary(&self.content, range.end.max(start));
-        let new_text = single_line(new_text);
+        // LG-022: IME composition inserts obey the same per-field cap as paste.
+        let owned = single_line(new_text);
+        let new_text = capped_paste(self.content.len(), end - start, &owned, MAX_PASTE_BYTES);
 
         let mut next = String::with_capacity(self.content.len() + new_text.len());
         next.push_str(&self.content[..start]);
-        next.push_str(&new_text);
+        next.push_str(new_text);
         next.push_str(&self.content[end..]);
 
         self.content = next.into();
@@ -668,8 +683,8 @@ impl EntityInputHandler for TextInput {
         self.selected_range = new_selected_range_utf16
             .as_ref()
             .map(|r| {
-                let s = utf16_offset_to_utf8_in_str(&new_text, r.start.min(r.end));
-                let e = utf16_offset_to_utf8_in_str(&new_text, r.start.max(r.end));
+                let s = utf16_offset_to_utf8_in_str(new_text, r.start.min(r.end));
+                let e = utf16_offset_to_utf8_in_str(new_text, r.start.max(r.end));
                 let (s, e) = (s.min(e), s.max(e));
                 (start + s).min(self.content.len())..(start + e).min(self.content.len())
             })
@@ -727,6 +742,19 @@ fn utf16_offset_to_utf8_in_str(s: &str, utf16_offset: usize) -> usize {
         utf8_count += ch.len_utf8();
     }
     utf8_count
+}
+
+/// Per-field content cap enforced on paste (LG-022): every TextInput here holds a URL,
+/// search term, hex colour or short setting, so 64 KiB is far above any legitimate value.
+const MAX_PASTE_BYTES: usize = 64 * 1024;
+
+/// The part of `text` that fits the paste cap given the current field length and the
+/// selection about to be replaced, truncated down to a char boundary.
+fn capped_paste(field_len: usize, selected_len: usize, text: &str, cap: usize) -> &str {
+    let kept = field_len.saturating_sub(selected_len);
+    let room = cap.saturating_sub(kept);
+    let end = clamp_to_char_boundary(text, room);
+    &text[..end]
 }
 
 /// Collapses every line break and tab to a space so a single-line input never accepts them.
@@ -1100,6 +1128,20 @@ mod tests {
         assert_eq!(single_line("\r\n\t"), "   ");
         // Non-ASCII characters are preserved unchanged.
         assert_eq!(single_line("Grüße\n€"), "Grüße €");
+    }
+
+    #[test]
+    fn capped_paste_truncates_to_cap_on_char_boundary() {
+        // Under the cap: unchanged.
+        assert_eq!(capped_paste(0, 0, "abc", 64), "abc");
+        // Existing content consumes the budget.
+        assert_eq!(capped_paste(60, 0, "abcdefgh", 64), "abcd");
+        // The replaced selection frees its bytes again.
+        assert_eq!(capped_paste(60, 10, "abcdefgh", 64), "abcdefgh");
+        // Truncation snaps down to a char boundary ('Ü' is 2 bytes; cap 3 keeps one).
+        assert_eq!(capped_paste(0, 0, "ÜÜÜ", 3), "Ü");
+        // A field already at the cap accepts nothing more.
+        assert_eq!(capped_paste(64, 0, "abc", 64), "");
     }
 
     #[test]

@@ -39,19 +39,17 @@ pub(in crate::core) fn sync_meta_from_work(table: &Mutex<WorkTable>, meta: &mut 
         };
         wt.segments.clone()
     };
-    // Reuse `meta.segments`' buffer instead of building a fresh Vec per sync
-    // and assigning it (which dropped the old buffer): clear lazily on the
-    // first successfully locked segment, so the zero-success case keeps the
-    // previous counters exactly as the old empty-segments guard did. All
-    // fields of a segment still come from one bounds-lock hold.
-    let mut cleared = false;
+    // LG-003: a concurrent work-steal can shrink the victim after the clone
+    // above but before its bounds are read, while the stolen segment is not
+    // in the cloned list yet. Such a snapshot does not partition
+    // `0..total_bytes`; adopting it would leave a `.leanget.meta` the resume
+    // gate rejects, losing all progress on the next start. Build the
+    // candidate first and keep the previous (valid) layout when it does not
+    // partition; the next tick retries with a settled table.
+    let mut candidate: Vec<SegmentState> = Vec::with_capacity(work_segments.len());
     for (idx, seg) in work_segments.iter().enumerate() {
         if let Ok(b) = seg.bounds.lock() {
-            if !cleared {
-                meta.segments.clear();
-                cleared = true;
-            }
-            meta.segments.push(SegmentState {
+            candidate.push(SegmentState {
                 index: idx as u8,
                 start: b.start,
                 end: b.end,
@@ -59,13 +57,54 @@ pub(in crate::core) fn sync_meta_from_work(table: &Mutex<WorkTable>, meta: &mut 
             });
         }
     }
+    if candidate.is_empty() {
+        return;
+    }
+    if meta.supports_ranges
+        && let Some(total) = meta.total_bytes
+        && !candidate_forms_partition(&candidate, total)
+    {
+        return;
+    }
+    // Reuse `meta.segments`' buffer instead of assigning the candidate Vec
+    // (which dropped the old buffer): clear + extend keeps the allocation.
+    meta.segments.clear();
+    meta.segments.extend(candidate);
+}
+
+/// True when `segments` tile `0..total` without gaps or overlaps and no
+/// segment claims more downloaded bytes than its length (the same rule as
+/// [`PartMeta::segments_form_partition`], over a candidate snapshot).
+fn candidate_forms_partition(segments: &[SegmentState], total: u64) -> bool {
+    if total == 0 {
+        return segments.is_empty();
+    }
+    if segments.is_empty() {
+        return false;
+    }
+    let mut spans: Vec<(u64, u64)> = segments.iter().map(|s| (s.start, s.end)).collect();
+    spans.sort_unstable();
+    let mut next_start = 0u64;
+    for &(start, end) in &spans {
+        if end < start || start != next_start {
+            return false;
+        }
+        let Some(next) = end.checked_add(1) else {
+            return false;
+        };
+        next_start = next;
+    }
+    next_start == total
+        && segments
+            .iter()
+            .all(|segment| segment.downloaded <= segment.total_len())
 }
 
 /// Snapshots the live segment counters onto the blocking pool (AIO P2-1).
 ///
 /// [`sync_meta_from_work`] waits for each segment's `bounds` mutex, which
 /// [`flush_segment_buf`](crate::core::ranged::flush_segment_buf) holds across a positional write
-/// on a potentially slow/network volume for seconds. Running that wait on one of the two Tokio
+/// on a potentially slow/network volume for seconds. Running that wait on one of the clamped Tokio workers
 /// worker threads would stall body processing of the other download and the 5 s snapshot ticker,
 /// so the wait belongs to the blocking pool. The returned meta keeps the previous counters when
 /// the snapshot task cannot run; a later tick retries.
@@ -143,7 +182,7 @@ pub(in crate::core) fn load_part_meta(path: &Path) -> Option<PartMeta> {
     Some(meta)
 }
 
-/// Reads resume metadata on the blocking pool so the 2-worker network runtime keeps servicing
+/// Reads resume metadata on the blocking pool so the clamped (2-4) worker network runtime keeps servicing
 /// in-flight bodies while the file is opened.
 pub(in crate::core) async fn load_part_meta_async(path: PathBuf) -> Option<PartMeta> {
     tokio::task::spawn_blocking(move || load_part_meta(&path))
@@ -402,7 +441,7 @@ mod tests {
             url: "https://example.com/file.bin".to_string(),
             etag: Some("\"v1\"".to_string()),
             last_modified: None,
-            total_bytes: Some(1024),
+            total_bytes: Some(512),
             supports_ranges: true,
             segments: vec![SegmentState {
                 index: 0,
@@ -675,6 +714,39 @@ mod tests {
         assert_eq!(meta.segments[1].downloaded, 44);
     }
 
+    // LG-003: a snapshot taken while a work-steal is mid-flight can miss the
+    // stolen segment; such a non-partitioning snapshot must never replace
+    // the previous (valid) segment layout in the meta.
+    #[test]
+    fn meta_snapshot_keeps_previous_segments_when_snapshot_does_not_partition() {
+        let mut meta = sample_meta();
+        meta.total_bytes = Some(1024);
+        meta.segments = vec![
+            SegmentState {
+                index: 0,
+                start: 0,
+                end: 511,
+                downloaded: 128,
+            },
+            SegmentState {
+                index: 1,
+                start: 512,
+                end: 1023,
+                downloaded: 256,
+            },
+        ];
+        // Post-steal gap: the victim shrank but the stolen segment is not in
+        // the cloned table list yet.
+        let table = Mutex::new(WorkTable {
+            segments: vec![active_segment(0, 128, 255)],
+            next_unclaimed: 0,
+        });
+        sync_meta_from_work(&table, &mut meta);
+        assert_eq!(meta.segments.len(), 2);
+        assert_eq!(meta.segments[1].end, 1023);
+        assert!(meta.segments_form_partition());
+    }
+
     #[tokio::test]
     async fn meta_snapshot_keeps_previous_segments_when_no_segment_locks() {
         let empty = Arc::new(Mutex::new(WorkTable {
@@ -710,12 +782,15 @@ mod tests {
             .expect("2-worker runtime");
 
         runtime.block_on(async {
+            // Segment ends tile sample_meta's 512-byte total so the LG-003
+            // partition guard admits the snapshot (it keeps the previous
+            // layout for a candidate that does not tile the total).
             let table_a = Arc::new(Mutex::new(WorkTable {
-                segments: vec![active_segment(0, 64, 255)],
+                segments: vec![active_segment(0, 64, 511)],
                 next_unclaimed: 0,
             }));
             let table_b = Arc::new(Mutex::new(WorkTable {
-                segments: vec![active_segment(0, 32, 255)],
+                segments: vec![active_segment(0, 32, 511)],
                 next_unclaimed: 0,
             }));
 

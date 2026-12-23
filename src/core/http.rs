@@ -70,10 +70,14 @@ fn build_http_client_with_redirects(
         .http2_initial_stream_window_size(2u32 * 1024 * 1024)
         .http2_initial_connection_window_size(8u32 * 1024 * 1024);
     if let Some(raw) = proxy_url.as_deref() {
-        let proxy = Proxy::all(raw).map_err(EngineError::ClientInit)?;
+        let proxy = Proxy::all(raw).map_err(|e| {
+            EngineError::ClientInit(crate::core::log_redact::redact_log_text(&e.to_string()))
+        })?;
         builder = builder.proxy(proxy);
     }
-    builder.build().map_err(EngineError::ClientInit)
+    builder.build().map_err(|e| {
+        EngineError::ClientInit(crate::core::log_redact::redact_log_text(&e.to_string()))
+    })
 }
 
 /// Error from the manual redirect loop. Kept separate from `reqwest::Error` so callers can tell a

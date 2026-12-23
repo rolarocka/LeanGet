@@ -1,7 +1,7 @@
 //! Multi-segment ranged transfers, single-stream fallback and segment work-stealing.
 
 use std::fs::File;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -64,6 +64,21 @@ fn response_validator_missing(
         response_last_modified
     };
     response.is_none_or(|value| value.trim().is_empty())
+}
+
+/// LG-004: without a strong validator (ETag / Last-Modified) no ranged
+/// response can prove the representation stayed the same, so concurrent
+/// segments could splice changed same-size bytes. Fresh multi-segment
+/// downloads fall back to a single stream; a single segment, and any
+/// resumed download, keeps the ranged path (resumed bytes were already
+/// accepted under the strict total/validator checks, and a total
+/// mismatch there must keep failing instead of restarting).
+fn validatorless_multisegment_fallback(
+    validator: Option<&str>,
+    segment_count: usize,
+    had_progress: bool,
+) -> bool {
+    !had_progress && segment_count > 1 && validator.is_none_or(|v| v.trim().is_empty())
 }
 
 /// Minimum size of the stolen half when rebalancing an unfinished segment to an idle worker.
@@ -227,10 +242,19 @@ impl Drop for HealthyGuard {
 }
 
 impl ActiveSegment {
-    fn current_range(&self) -> Option<(u64, u64)> {
-        let b = self.bounds.lock().ok()?;
-        (b.pos <= b.end).then_some((b.pos, b.end))
+    /// LG-034: a poisoned bounds lock is a hard segment failure, never a
+    /// silently skipped segment (which could publish a file with a hole).
+    fn current_range(&self) -> Result<Option<(u64, u64)>, SegmentErr> {
+        let b = self
+            .bounds
+            .lock()
+            .map_err(|_| SegmentErr::Failed("segment lock poisoned".to_string()))?;
+        Ok((b.pos <= b.end).then_some((b.pos, b.end)))
     }
+}
+
+fn poisoned_bounds_err<E>(_: E) -> SegmentErr {
+    SegmentErr::Failed("segment lock poisoned".to_string())
 }
 
 pub(in crate::core) struct WorkTable {
@@ -241,23 +265,24 @@ pub(in crate::core) struct WorkTable {
 pub(in crate::core) fn claim_or_steal_segment(
     table: &Mutex<WorkTable>,
     counters: Option<&SegmentCounterList>,
-) -> Option<(Arc<ActiveSegment>, u64, u64)> {
-    let mut wt = table.lock().ok()?;
+) -> Result<Option<(Arc<ActiveSegment>, u64, u64)>, SegmentErr> {
+    let mut wt = table
+        .lock()
+        .map_err(|_| SegmentErr::Failed("work table lock poisoned".to_string()))?;
     while wt.next_unclaimed < wt.segments.len() {
         let idx = wt.next_unclaimed;
         wt.next_unclaimed += 1;
         // Borrow the table entry and clone only the Arc handed to the caller:
         // one refcount bump per claim instead of a throwaway local clone.
         let seg = &wt.segments[idx];
-        if let Ok(b) = seg.bounds.lock()
-            && b.pos <= b.end
-        {
-            return Some((Arc::clone(seg), b.pos, b.end));
+        let b = seg.bounds.lock().map_err(poisoned_bounds_err)?;
+        if b.pos <= b.end {
+            return Ok(Some((Arc::clone(seg), b.pos, b.end)));
         }
     }
 
     if wt.segments.len() >= MAX_DYNAMIC_SEGMENTS {
-        return None;
+        return Ok(None);
     }
 
     // Rebalance by splitting the back half of whichever active segment has the most bytes left.
@@ -273,13 +298,15 @@ pub(in crate::core) fn claim_or_steal_segment(
             best_victim = Some((idx, rem));
         }
     }
-    let (victim_idx, _) = best_victim?;
+    let Some((victim_idx, _)) = best_victim else {
+        return Ok(None);
+    };
     let stolen = {
         let victim = &wt.segments[victim_idx];
-        let mut vb = victim.bounds.lock().ok()?;
+        let mut vb = victim.bounds.lock().map_err(poisoned_bounds_err)?;
         let rem = (vb.end.saturating_add(1)).saturating_sub(vb.pos);
         if rem < MIN_SPLIT_HALF_BYTES * 2 {
-            return None;
+            return Ok(None);
         }
         let mid = vb.pos + rem / 2;
         let old_end = vb.end;
@@ -312,9 +339,11 @@ pub(in crate::core) fn claim_or_steal_segment(
     {
         seg_list.push((Arc::clone(&seg.downloaded), Arc::clone(&seg.len)));
     }
-    let seg = wt.segments.last()?;
-    let b = seg.bounds.lock().ok()?;
-    Some((Arc::clone(seg), b.pos, b.end))
+    let Some(seg) = wt.segments.last() else {
+        return Ok(None);
+    };
+    let b = seg.bounds.lock().map_err(poisoned_bounds_err)?;
+    Ok(Some((Arc::clone(seg), b.pos, b.end)))
 }
 
 /// A segment write running on the blocking pool (P-01). Its bytes were taken out of the
@@ -569,7 +598,15 @@ impl DownloadEngine {
         // P-02: seal the meta URL once for the whole session; periodic saves reuse the
         // ciphertext instead of one DPAPI/LSASS RPC per tick. A failed seal degrades to the
         // ordinary per-save sealing path (with its refusal and throttled-note semantics).
-        let presealed_url = preseal_meta_url(&meta.url);
+        // LG-030: sealing runs a synchronous DPAPI RPC; keep it off the
+        // Tokio workers on the blocking pool.
+        let presealed_url = {
+            let meta_url = meta.url.clone();
+            tokio::task::spawn_blocking(move || preseal_meta_url(&meta_url))
+                .await
+                .ok()
+                .flatten()
+        };
         // Bytes already made durable before this session started (task.rs saves the fresh
         // meta right before starting the workers).
         let mut last_flushed_bytes: u64 = meta.segments.iter().map(|s| s.downloaded).sum();
@@ -612,10 +649,25 @@ impl DownloadEngine {
 
         let (restart_tx, mut restart_rx) = watch::channel(false);
         let validator = if_range_validator(meta, probe.date.as_deref());
+        // Bytes already made durable before this session started (task.rs saves the fresh
+        // meta right before starting the workers).
+        let had_progress = meta.segments.iter().any(|segment| segment.downloaded > 0);
+        // LG-004: no strong validator means a changed same-size file cannot
+        // be detected between segments; restart as a single stream instead
+        // of splicing unverifiable bytes into the .part. Fresh starts only:
+        // a resumed download with progress must keep failing on a total
+        // mismatch (RB-20) instead of discarding the partial data through
+        // this fallback.
+        if validatorless_multisegment_fallback(
+            validator.as_deref(),
+            meta.segments.len(),
+            had_progress,
+        ) {
+            return Err(RangedOutcome::RestartSingleStream);
+        }
         let expected_total = meta.total_bytes;
         // RB-20: only a fresh start (no saved progress) may adopt a differing 206 total by
         // falling back to a rangeless GET; resumed partial data must keep failing on a mismatch.
-        let had_progress = meta.segments.iter().any(|segment| segment.downloaded > 0);
         let allow_total_conflict_fallback = !had_progress;
         let healthy_workers = Arc::new(AtomicUsize::new(0));
         let allow_retries = self.read_idle_timeout >= Duration::from_secs(5);
@@ -628,6 +680,9 @@ impl DownloadEngine {
             unfinished.min(max_workers)
         };
 
+        // LG-027: the redirect-expiry fallback decision is shared by all
+        // workers, so siblings stop retrying the dead redirect target too.
+        let shared_use_original_url = Arc::new(AtomicBool::new(false));
         let mut join_set = JoinSet::new();
         for _ in 0..worker_count {
             let transfer_client = Arc::clone(&self.transfer_client);
@@ -650,15 +705,15 @@ impl DownloadEngine {
             let mut seg_cancel = cancel_rx.clone();
             let mut seg_restart = restart_rx.clone();
             let restart_signal = restart_tx.clone();
+            let use_original_url = Arc::clone(&shared_use_original_url);
 
             join_set.spawn(async move {
-                let mut use_original_url = false;
                 // P-01: the worker keeps both write buffers for its whole lifetime; they are
                 // reused across flushes and retry attempts instead of one allocation per attempt.
                 let mut write_buf = Vec::with_capacity(WRITE_BUF_BYTES);
                 let mut spare_buf = Vec::with_capacity(WRITE_BUF_BYTES);
                 loop {
-                    let Some((seg, _, _)) = claim_or_steal_segment(&table, counters.as_ref())
+                    let Some((seg, _, _)) = claim_or_steal_segment(&table, counters.as_ref())?
                     else {
                         return Ok(());
                     };
@@ -667,13 +722,17 @@ impl DownloadEngine {
                     let mut coop_retries = 0u32;
                     let mut consecutive_failures = 0u32;
 
-                    while let Some((request_offset, end_offset)) = seg.current_range() {
+                    loop {
+                        let (request_offset, end_offset) = match seg.current_range()? {
+                            Some(range) => range,
+                            None => break,
+                        };
                         // WHY: A sibling that failed fatally or saw `200 OK` already signalled a
                         // restart. Do not open another request (or wait on its headers) first.
                         if *seg_restart.borrow() {
                             return Err(SegmentErr::SiblingRestarted);
                         }
-                        let active_url = if use_original_url {
+                        let active_url = if use_original_url.load(Ordering::Relaxed) {
                             &original_url
                         } else {
                             &redirect_url
@@ -826,7 +885,7 @@ impl DownloadEngine {
                                     SegmentErr::RestartWithResponse(Box::new(resp)),
                                 ));
                             }
-                            if !use_original_url
+                            if !use_original_url.load(Ordering::Relaxed)
                                 && redirect_url != original_url
                                 && matches!(
                                     status,
@@ -836,7 +895,7 @@ impl DownloadEngine {
                                         | StatusCode::GONE
                                 )
                             {
-                                use_original_url = true;
+                                use_original_url.store(true, Ordering::Relaxed);
                                 return Err(AttemptFailure::Retry {
                                     msg: format!(
                                         "{} on redirect target",
@@ -1363,6 +1422,12 @@ impl DownloadEngine {
                     if synced_bytes == last_flushed_bytes {
                         continue;
                     }
+                    // LG-003: never persist a snapshot that does not tile the
+                    // file (a work-steal mid-snapshot can produce one); the
+                    // previous valid meta stays on disk for the next tick.
+                    if !meta.segments_form_partition() {
+                        continue;
+                    }
                     if sync_part_file(&shared_file).await
                         && save_part_meta_presealed_async(
                             item.meta_path.clone(),
@@ -1414,6 +1479,34 @@ impl DownloadEngine {
         *meta = synced_meta;
         let part_synced = sync_part_file(&shared_file).await;
 
+        // LG-001: a user stop recorded by any worker (or still pending on
+        // the stop watch) wins over a 200 OK restart / total conflict: the
+        // caller must keep the resumable part/meta instead of wiping them
+        // and downloading the whole file against the stop signal.
+        let user_stop_abort = match *cancel_rx.borrow() {
+            StopReason::Pause => Some(TaskAbort::Paused),
+            StopReason::CancelRemove => Some(TaskAbort::Removed),
+            StopReason::Running | StopReason::CancelPostProcessing => None,
+        };
+        // Peek instead of take(): a non-stop error (e.g. a total conflict on
+        // resume) must stay in `first_error` for the failure return below,
+        // not be silently swallowed into an Ok.
+        match first_error {
+            Some(err @ (SegmentErr::Paused | SegmentErr::Removed)) => {
+                return Err(RangedOutcome::Abort {
+                    abort: map_segment_err(err, *cancel_rx.borrow()),
+                    part_synced,
+                });
+            }
+            other => {
+                first_error = other;
+            }
+        }
+        if (restart_resp.is_some() || total_conflict)
+            && let Some(abort) = user_stop_abort
+        {
+            return Err(RangedOutcome::Abort { abort, part_synced });
+        }
         if let Some(resp) = restart_resp {
             return Err(RangedOutcome::ServerRestarted(Box::new(resp)));
         }
@@ -1445,6 +1538,17 @@ impl DownloadEngine {
         cancel_rx: &watch::Receiver<StopReason>,
         live_bytes: &Arc<AtomicU64>,
     ) -> Result<(), TaskAbort> {
+        // LG-001: a stop requested while the ranged workers were winding
+        // down (e.g. Pause racing a 200 OK) is honored before the part
+        // file is truncated below, so the caller keeps part/meta then.
+        match *cancel_rx.borrow() {
+            StopReason::Pause => return Err(TaskAbort::Paused),
+            StopReason::CancelRemove => return Err(TaskAbort::Removed),
+            StopReason::Running | StopReason::CancelPostProcessing => {}
+        }
+        if self.shutting_down.load(Ordering::SeqCst) || self.power_firing.load(Ordering::SeqCst) {
+            return Err(TaskAbort::Paused);
+        }
         // LeanGet requests identity bytes and disables automatic decompression so resumed
         // offsets stay valid. A non-conforming server that encodes anyway must not have its
         // encoded payload published under the requested filename.

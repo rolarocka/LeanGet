@@ -10,11 +10,24 @@
     return Object.assign({}, payload, { v: PROTOCOL_VERSION });
   }
 
+  // True when the answering app speaks a protocol newer than this extension:
+  // its replies must not be presented (or acted on) as if they were current.
+  function protocolTooNew(resp) {
+    return Boolean(resp) && typeof resp.protocol === "number" && resp.protocol > PROTOCOL_VERSION;
+  }
+
   // Popup status line for a ping reply. Apps before 0.1.5 answer without `protocol`.
   function describeHost(resp) {
+    if (protocolTooNew(resp)) {
+      return {
+        text: "Update extension",
+        cls: "status warn",
+        title: `This LeanGet speaks protocol ${resp.protocol}, newer than this extension (${PROTOCOL_VERSION}). Update the browser extension.`,
+      };
+    }
     if (!resp || resp.ok !== true) {
       const error = resp && typeof resp.error === "string" ? resp.error : "";
-      if (error.includes("Update LeanGet")) {
+      if (error.toLowerCase().includes("update leanget")) {
         return { text: "Update LeanGet", cls: "status warn", title: error };
       }
       return { text: "Host offline", cls: "status err", title: error };
@@ -34,7 +47,7 @@
     };
   }
 
-  const api = { PROTOCOL_VERSION, withVersion, describeHost };
+  const api = { PROTOCOL_VERSION, withVersion, describeHost, protocolTooNew };
   root.LeanGetProtocol = api;
   if (typeof module !== "undefined" && module.exports) {
     module.exports = api;

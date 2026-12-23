@@ -151,7 +151,7 @@ async function loadBackground(options = {}) {
       getAllCookieStores: async () => [],
       getAll: async (query) => {
         env.cookieQueries.push(query);
-        return [{ name: "sid", value: "1", secure: false }];
+        return options.cookies || [{ name: "sid", value: "1", secure: false }];
       },
     },
     tabs: {
@@ -501,6 +501,70 @@ async function main() {
       false,
       "popup checkbox reflects the stored setting"
     );
+  }
+
+  // LG-011: gatherCookies forwards only what Chrome would send for the initiator.
+  // Cross-site page: SameSite=Strict/Lax (and unspecified) are omitted, Secure None kept.
+  {
+    const env = await loadBackground({
+      cookies: [
+        { name: "strict", value: "1", sameSite: "strict", secure: true },
+        { name: "lax", value: "2", sameSite: "lax", secure: true },
+        { name: "unspecified", value: "9", sameSite: "unspecified", secure: false },
+        { name: "none", value: "3", sameSite: "no_restriction", secure: true },
+      ],
+    });
+    await env.listeners.onCreated({
+      ...downloadItem(1),
+      referrer: "https://attacker.test/page",
+    });
+    assert.strictEqual(env.nativeCalls.length, 1);
+    assert.strictEqual(env.nativeCalls[0].payload.cookies, "none=3");
+  }
+  // Same-site page: Strict/Lax cookies are forwarded.
+  {
+    const env = await loadBackground({
+      cookies: [
+        { name: "strict", value: "1", sameSite: "strict", secure: true },
+        { name: "lax", value: "2", sameSite: "lax", secure: true },
+        { name: "none", value: "3", sameSite: "no_restriction", secure: true },
+      ],
+    });
+    await env.listeners.onCreated(downloadItem(1)); // referrer https://example.com/page
+    assert.strictEqual(env.nativeCalls[0].payload.cookies, "strict=1; lax=2; none=3");
+  }
+  // LG-046: an uppercase-scheme download URL is still intercepted.
+  {
+    const env = await loadBackground();
+    await env.listeners.onCreated({
+      ...downloadItem(1),
+      url: "HTTPS://EXAMPLE.COM/A.ZIP",
+      finalUrl: "HTTPS://EXAMPLE.COM/A.ZIP",
+    });
+    assert.strictEqual(env.nativeCalls.length, 1, "HTTPS:// must be recognised as http(s)");
+    assert.strictEqual(env.nativeCalls[0].payload.cookies, "sid=1");
+  }
+  // LG-012: a newer app protocol is not acted on — the download stays in Chrome
+  // (resumed, never erased) and a ping reports the failure with its protocol kept.
+  {
+    const env = await loadBackground({
+      nativeResponder: async () => ({ ok: true, protocol: 2 }),
+    });
+    await env.listeners.onCreated(downloadItem(1));
+    assert.strictEqual(env.nativeCalls.length, 1, "the attempt itself still happens");
+    assert.strictEqual(env.eraseCalls.length, 0, "must not drop the browser download");
+    assert.deepStrictEqual(env.resumeCalls, [1], "Chrome download is resumed");
+    assert.strictEqual(env.badge.text, "ERR");
+    assert.strictEqual(env.sessionStore.badgeCount || 0, 0);
+
+    let pingResponse = null;
+    env.listeners.message({ type: "ping" }, popupSender, (value) => {
+      pingResponse = value;
+    });
+    await waitFor(() => pingResponse !== null);
+    assert.strictEqual(pingResponse.ok, false);
+    assert.strictEqual(pingResponse.protocol, 2);
+    assert.match(pingResponse.error, /update the browser extension/);
   }
 
   console.log("badge.test.js: ok");

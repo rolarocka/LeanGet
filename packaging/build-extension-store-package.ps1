@@ -7,7 +7,7 @@
   or derive their own signing key; the pinned unpacked ID key must not be uploaded), then zips
   the stage with manifest.json at the archive root. Local preparation only — uploading to a
   store happens manually in the developer dashboards after the repository is public
-  (docs/GO-LIVE.md). The same zip is used for both stores.
+  (docs/RUNBOOK.md). The same zip is used for both stores.
 
 .EXAMPLE
   pwsh -File packaging\build-extension-store-package.ps1
@@ -34,6 +34,28 @@ if ($version -notmatch '^\d+\.\d+\.\d+$') {
 Write-Host "Extension version: $version"
 
 $stage = Join-Path $OutputDir "stage-$version"
+# LG-055: containment/reparse guard before wiping $stage, mirroring
+# release-local.ps1. -OutputDir must resolve to the dedicated
+# 'leanget-extension-store' folder strictly under %TEMP% — never the repo, the
+# home directory, or %TEMP% itself — and neither it nor the stage folder may
+# be a reparse point (a planted junction at the leaf would pass the logical
+# GetFullPath checks but delete through the link).
+$resolvedOutputDir = [IO.Path]::GetFullPath($OutputDir).TrimEnd('\')
+$resolvedTemp = [IO.Path]::GetFullPath($env:TEMP).TrimEnd('\')
+$resolvedStage = [IO.Path]::GetFullPath($stage).TrimEnd('\')
+if ((Split-Path $resolvedOutputDir -Leaf) -ne 'leanget-extension-store' -or -not $resolvedOutputDir.StartsWith($resolvedTemp + '\', [StringComparison]::OrdinalIgnoreCase)) {
+    throw "refusing recursive delete of '$resolvedStage': -OutputDir must be the 'leanget-extension-store' folder under %TEMP%"
+}
+foreach ($protectedRoot in @($resolvedTemp, [IO.Path]::GetFullPath($repo).TrimEnd('\'), [IO.Path]::GetFullPath($HOME).TrimEnd('\'))) {
+    if ($resolvedStage -eq $protectedRoot -or $protectedRoot.StartsWith($resolvedStage + '\', [StringComparison]::OrdinalIgnoreCase)) {
+        throw "refusing recursive delete of '$resolvedStage': it equals or contains the protected path '$protectedRoot'"
+    }
+}
+foreach ($guardPath in @($resolvedOutputDir, $resolvedStage)) {
+    if ((Test-Path -LiteralPath $guardPath) -and ((Get-Item -LiteralPath $guardPath -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw "refusing recursive delete of '$resolvedStage': '$guardPath' is a reparse point (junction/symlink)"
+    }
+}
 Remove-Item $stage -Recurse -Force -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force $stage | Out-Null
 Copy-Item -Recurse 'extension\*' $stage

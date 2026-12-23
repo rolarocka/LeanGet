@@ -16,15 +16,23 @@ use windows::Win32::Storage::FileSystem::{
     OPEN_EXISTING, READ_CONTROL,
 };
 
-/// Unique per-test pipe name so tests never touch the real `LeanGet.IPC` pipe.
+/// Unique per-test pipe name so tests never touch the real LeanGet.IPC pipe.
+/// The suffix is 32 hex digits (pid + tag hash + sequence) so the name passes
+/// the LG-042 valid_pipe_name precheck in send_ipc_command_with_timeout
+/// and the tests exercise the real client/server contract.
 fn test_pipe_name(tag: &str) -> String {
     static SEQ: AtomicUsize = AtomicUsize::new(0);
-    format!(
-        r"\\.\pipe\LeanGet.IPC.Test.{}.{}.{}",
-        std::process::id(),
-        tag,
-        SEQ.fetch_add(1, Ordering::Relaxed)
-    )
+    let pid = u64::from(std::process::id());
+    // FNV-1a over the tag and pid: stable per (pid, tag), no RNG needed.
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in tag.bytes().chain(pid.to_le_bytes()) {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed) as u64;
+    // Odd multiplier => bijective in seq, so names stay unique per call.
+    let mix = seq.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ hash.rotate_left(23) ^ pid.rotate_left(41);
+    format!("{PIPE_NAME_PREFIX}{hash:016x}{mix:016x}")
 }
 
 /// Writes a discovery-file fixture the way production claims do: exclusively
@@ -736,7 +744,7 @@ fn clients_that_connect_and_vanish_do_not_kill_the_server() {
 
 #[test]
 fn ipc_round_trip_ping_and_add_download() {
-    let pipe = format!(r"\\.\pipe\LeanGet.IPC.Test.{}", std::process::id());
+    let pipe = test_pipe_name("roundtrip");
     let received = Arc::new(Mutex::new(Vec::new()));
     let rec_clone = Arc::clone(&received);
 

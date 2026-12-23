@@ -1723,6 +1723,54 @@ fn compact_subtitle(snapshot: &EngineSnapshot, speed_bps: u64) -> String {
             format_speed(speed_bps),
             format_eta(snapshot.active_eta_max)
         )
+    } else if snapshot
+        .items
+        .iter()
+        .any(|i| matches!(i.status, DownloadStatus::Failed { .. }))
+    {
+        let failed = snapshot
+            .items
+            .iter()
+            .filter(|i| matches!(i.status, DownloadStatus::Failed { .. }))
+            .count();
+        format!("{failed} failed")
+    } else if snapshot
+        .items
+        .iter()
+        .any(|i| matches!(i.status, DownloadStatus::Queued))
+    {
+        let queued = snapshot
+            .items
+            .iter()
+            .filter(|i| matches!(i.status, DownloadStatus::Queued))
+            .count();
+        if queued == 0 {
+            "Scheduled".to_string()
+        } else {
+            format!("{queued} queued")
+        }
+    } else if snapshot
+        .items
+        .iter()
+        .any(|i| matches!(i.status, DownloadStatus::Failed { .. }))
+    {
+        let failed = snapshot
+            .items
+            .iter()
+            .filter(|i| matches!(i.status, DownloadStatus::Failed { .. }))
+            .count();
+        format!("{failed} failed")
+    } else if snapshot
+        .items
+        .iter()
+        .any(|i| matches!(i.status, DownloadStatus::Queued))
+    {
+        let queued = snapshot
+            .items
+            .iter()
+            .filter(|i| matches!(i.status, DownloadStatus::Queued))
+            .count();
+        format!("{queued} queued")
     } else if snapshot.all_paused {
         let paused = snapshot
             .items

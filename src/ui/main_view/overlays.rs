@@ -26,6 +26,8 @@ impl MainView {
     ) -> impl IntoElement {
         div()
                         .flex()
+                        .flex_wrap()
+                        .min_w_0()
                         .items_center()
                         .gap_2()
                         .px_3()
@@ -108,21 +110,39 @@ impl MainView {
             self.hash_states.get(&id),
             Some(HashVerifyState::Computed(_))
         );
+        // LG-016: the context-menu Remove shares the row delete's two-click armed
+        // state (`helpers::delete_click_action`): the first activation only arms,
+        // the second confirms. Dismissing the menu via the backdrop disarms again.
+        let remove_armed = self
+            .armed_delete
+            .is_some_and(|(armed_id, _)| armed_id == id);
         div()
             .id("row-context-backdrop")
             .absolute()
             .inset_0()
             .on_mouse_down(
                 gpui::MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
+                cx.listener(move |this, _, _, cx| {
                     this.context_menu = None;
+                    if this
+                        .armed_delete
+                        .is_some_and(|(armed_id, _)| armed_id == id)
+                    {
+                        this.armed_delete = None;
+                    }
                     cx.notify();
                 }),
             )
             .on_mouse_down(
                 gpui::MouseButton::Right,
-                cx.listener(|this, _, _, cx| {
+                cx.listener(move |this, _, _, cx| {
                     this.context_menu = None;
+                    if this
+                        .armed_delete
+                        .is_some_and(|(armed_id, _)| armed_id == id)
+                    {
+                        this.armed_delete = None;
+                    }
                     cx.notify();
                 }),
             )
@@ -333,7 +353,9 @@ impl MainView {
                             context_menu_item(
                                 theme,
                                 "ctx-remove",
-                                if is_completed {
+                                if remove_armed {
+                                    "Confirm remove"
+                                } else if is_completed {
                                     "Remove"
                                 } else {
                                     "Cancel & delete partial"
@@ -343,8 +365,26 @@ impl MainView {
                                 ctx_focused(&menu, "ctx-remove", window),
                                 cx,
                                 move |this, _, cx| {
-                                    this.shared.engine.cancel_remove(id, false);
-                                    this.context_menu = None;
+                                    // LG-016: route through the same two-click gate as
+                                    // the row button — a single activation only arms
+                                    // (menu stays open showing "Confirm remove"); the
+                                    // second activation removes and closes the menu.
+                                    // Never delete the file from disk here (`false`),
+                                    // exactly like the previous menu behaviour.
+                                    let was_armed = this
+                                        .armed_delete
+                                        .is_some_and(|(armed_id, _)| armed_id == id);
+                                    if was_armed {
+                                        // Confirm click: clear the arm and remove without
+                                        // touching the file on disk — the menu never
+                                        // deletes files, even if the row was shift-armed.
+                                        this.armed_delete = None;
+                                        this.shared.engine.cancel_remove(id, false);
+                                        this.context_menu = None;
+                                    } else {
+                                        // First activation only arms (with disarm timeout).
+                                        this.on_delete_click(id, is_completed, false, cx);
+                                    }
                                     cx.notify();
                                 },
                             ),
@@ -432,6 +472,7 @@ impl MainView {
                                 d.border_1()
                                     .track_focus(&handle)
                                     .tab_stop(true)
+                                    .border_color(gpui::transparent_black())
                                     .when(focused, |d| d.border_color(theme.text_primary))
                                     .on_key_down(cx.listener(
                                         move |this, ev: &gpui::KeyDownEvent, _, cx| {

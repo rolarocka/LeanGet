@@ -705,13 +705,42 @@ impl SettingsView {
         // A download from an earlier view instance may still be running
         // (it outlives the view by design): show Downloading instead of
         // spawning a second thread whose CAS claim fails misleadingly.
-        // Reopening Settings re-checks and lands on Ready when it lands.
+        // LG-020: attach a reattach poller anyway — when the in-flight download
+        // finishes (flag drops), resolve the state off-thread via
+        // `check_updates_blocking` so this view advances to Ready (or back to
+        // Available for a retry) instead of sitting at 0% forever. There is no
+        // process-wide progress channel in `app_update`, so percent stays 0
+        // while reattached; completion is detected via `download_in_flight()`.
         if app_update::download_in_flight() {
             self.update_ui = UpdateUi::Downloading {
-                version: version.clone(),
+                version,
                 percent: 0,
             };
             cx.notify();
+            let engine = Arc::clone(&self.shared.engine);
+            cx.spawn(async move |weak_self, cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(250))
+                        .await;
+                    if app_update::download_in_flight() {
+                        continue;
+                    }
+                    let engine = Arc::clone(&engine);
+                    let next = cx
+                        .background_executor()
+                        .spawn(async move { check_updates_blocking(&engine) })
+                        .await;
+                    let _ = weak_self.update(cx, |this, cx| {
+                        if matches!(this.update_ui, UpdateUi::Downloading { .. }) {
+                            this.update_ui = next;
+                        }
+                        cx.notify();
+                    });
+                    break;
+                }
+            })
+            .detach();
             return;
         }
         self.update_ui = UpdateUi::Downloading {
@@ -793,7 +822,9 @@ impl SettingsView {
         self.update_ui = UpdateUi::Restarting;
         cx.notify();
         let shared = Arc::clone(&self.shared);
-        let (tx, rx) = std::sync::mpsc::channel::<String>();
+        // LG-018: the apply thread reports its full result, including Ok(()),
+        // so a clean restart is distinguishable from the thread dying silently.
+        let (tx, rx) = std::sync::mpsc::channel::<Result<(), String>>();
         // Plain thread, not the GPUI executor: closing the window to tray
         // ends the GPUI session and could drop the executor future before
         // the apply is even registered with the updater. The thread owns
@@ -805,10 +836,11 @@ impl SettingsView {
             .name("leanget-update-apply".to_string())
             .spawn(move || match app_update::restart_to_apply(&manager) {
                 Ok(()) => {
+                    let _ = tx.send(Ok(()));
                     shared.request_mode(AppMode::Quit);
                 }
                 Err(err) => {
-                    let _ = tx.send(err);
+                    let _ = tx.send(Err(err));
                 }
             })
         {
@@ -820,7 +852,11 @@ impl SettingsView {
         cx.spawn(async move |weak_self, cx| {
             loop {
                 match rx.try_recv() {
-                    Ok(err) => {
+                    // LG-018: clean apply reported Ok(()) and the thread requested
+                    // Quit — stop polling without touching the restart intent or
+                    // flashing a failure. The UI is about to tear down for restart.
+                    Ok(Ok(())) => break,
+                    Ok(Err(err)) => {
                         let _ = weak_self.update(cx, |this, cx| {
                             this.update_ui = UpdateUi::Failed(err);
                             cx.notify();
@@ -833,9 +869,15 @@ impl SettingsView {
                             .await;
                     }
                     Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                        // Apply thread ended without reporting (should not
-                        // happen): unstick intent + UI so quit can apply
-                        // on exit and the user is not stranded in Restarting.
+                        // LG-018: with the Ok(()) report above, Disconnected now
+                        // means the apply thread died without reporting — unless a
+                        // restart intent is still pending, in which case this was
+                        // the intentional restart path ending and must not flash
+                        // Failed or clear the intent. Otherwise unstick intent +
+                        // UI so quit can apply on exit.
+                        if app_update::restart_intent_pending() {
+                            break;
+                        }
                         app_update::clear_restart_intent();
                         let _ = weak_self.update(cx, |this, cx| {
                             if matches!(this.update_ui, UpdateUi::Restarting) {
@@ -879,7 +921,7 @@ impl SettingsView {
                 this.proxy_busy = false;
                 match result {
                     Ok(()) => this.proxy_error = None,
-                    Err(err) => this.proxy_error = Some(err.to_string()),
+                    Err(err) => this.proxy_error = Some(err.proxy_reason()),
                 }
                 cx.notify();
             });

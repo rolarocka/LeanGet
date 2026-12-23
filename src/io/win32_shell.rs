@@ -151,6 +151,14 @@ fn shell_execute_failure(code: isize) -> String {
 }
 
 pub fn open_folder_in_explorer(dir: &Path) -> Result<(), ShellError> {
+    // LG-041: ShellExecute open on a regular file would launch its editor,
+    // not reveal a folder; fail closed instead.
+    if !dir.is_dir() {
+        return Err(ShellError::OpenFolder(format!(
+            "not a folder: {}",
+            dir.display()
+        )));
+    }
     open_with_shell(dir)
 }
 
@@ -208,7 +216,9 @@ pub fn open_url_in_browser_async(url: String) {
 /// Opens an `http://` or `https://` URL in the user's default browser.
 pub fn open_url_in_browser(url: &str) -> Result<(), ShellError> {
     let trimmed = url.trim();
-    if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
+    // LG-046: URL schemes are case-insensitive.
+    let lower = trimmed.to_ascii_lowercase();
+    if !(lower.starts_with("http://") || lower.starts_with("https://")) {
         return Err(ShellError::OpenFolder(
             "only http:// and https:// URLs can be opened".to_string(),
         ));
