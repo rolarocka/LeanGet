@@ -50,7 +50,7 @@ LeanGet is a minimalist, native Windows 11 HTTP/HTTPS download manager built wit
 ## 4. Build & Verification Commands (`pwsh`)
 Run all checks from the repository root:
 
-**Verify entry point:** `.\scripts\verify.ps1` runs the full list below as quiet-on-pass gates (`cargo fmt --check`, clippy `--all-targets` `-D warnings`, `cargo test`, the six node extension suites plus the feed-signing suite, trailing-whitespace grep, release build, portable smoke). `cargo fmt --check` is a gate in both `scripts/verify.ps1` and `.github/workflows/release.yml` (no longer advisory since the repo-wide formatting cleanup in `4e9dfa8`).
+**Verify entry point:** `.\scripts\verify.ps1` runs the full list below as quiet-on-pass gates (`cargo fmt --check`, clippy `--all-targets` `-D warnings`, `cargo test`, the eight node extension suites plus the two packaging suites (feed-signing and third-party-license generation — 10 Node suites total), trailing-whitespace grep, release build, portable smoke). `cargo fmt --check` is a gate in both `scripts/verify.ps1` and `.github/workflows/release.yml` (no longer advisory since the repo-wide formatting cleanup in `4e9dfa8`).
 ```pwsh
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
@@ -61,7 +61,10 @@ node extension\protocol.test.js
 node extension\eligibility.test.js
 node extension\timeout.test.js
 node extension\router.test.js
+node extension\badge.test.js
+node extension\content.test.js
 node packaging\sign-release-feed.test.js
+node packaging\gen-third-party-licenses.test.js
 git grep -nI -E '[[:blank:]]+$'
 cargo build --release
 $smoke = "$env:TEMP\leanget-smoke"; New-Item -ItemType Directory -Force $smoke | Out-Null
