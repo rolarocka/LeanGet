@@ -9,3 +9,6 @@ docs/TODO.md
 docs/PC_TODO*.md
 *.local.md
 docs/archive/
+.agents/
+.env
+.env.*

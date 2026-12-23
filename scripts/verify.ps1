@@ -1,4 +1,4 @@
-#Requires -Version 7.0
+﻿#Requires -Version 7.0
 <#
 .SYNOPSIS
   Quiet-on-pass verification runner for LeanGet.
@@ -98,6 +98,29 @@ try {
             $global:LASTEXITCODE = $wsCode
         } else {
             $global:LASTEXITCODE = 0
+        }
+    }
+    Invoke-QuietGate 'public-hygiene' {
+        $forbidden = '^(TODO|HANDOFF.*|STATE)\.md$|^docs/(TODO|PC_TODO.*)\.md$|\.local\.md$|^docs/archive/|^\.agents/|^externalreview\.md$|^\.env(\.|$)'
+        $badPaths = @(git ls-files | Where-Object { $_ -match $forbidden })
+        if ($LASTEXITCODE -ne 0) {
+            $global:LASTEXITCODE = $LASTEXITCODE
+        } elseif ($badPaths.Count -gt 0) {
+            $badPaths | ForEach-Object { Write-Output $_ }
+            Write-Output 'public-hygiene: forbidden private/internal file tracked in git (above)'
+            $global:LASTEXITCODE = 9
+        } else {
+            $secretMatches = git grep -nI -E 'BEGIN [A-Z ]*PRIVATE KEY|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}'
+            $secretCode = $LASTEXITCODE
+            if ($secretCode -eq 0) {
+                $secretMatches | ForEach-Object { Write-Output $_ }
+                Write-Output 'public-hygiene: potential secret material found (above)'
+                $global:LASTEXITCODE = 9
+            } elseif ($secretCode -ne 1) {
+                $global:LASTEXITCODE = $secretCode
+            } else {
+                $global:LASTEXITCODE = 0
+            }
         }
     }
     Invoke-QuietGate 'release' { cargo build --locked --release --message-format=short }

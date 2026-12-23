@@ -47,6 +47,18 @@ jobs:
           if ($LASTEXITCODE -ne 1) { throw "git grep failed with exit code $LASTEXITCODE" }
           exit 0
 
+      - name: Public-repo hygiene
+        shell: pwsh
+        run: |
+          $forbidden = '^(TODO|HANDOFF.*|STATE)\.md$|^docs/(TODO|PC_TODO.*)\.md$|\.local\.md$|^docs/archive/|^\.agents/|^externalreview\.md$|^\.env(\.|$)'
+          $badPaths = @(git ls-files | Where-Object { $_ -match $forbidden })
+          if ($LASTEXITCODE -ne 0) { throw "git ls-files failed with exit code $LASTEXITCODE" }
+          if ($badPaths.Count -gt 0) { throw "Forbidden private/internal files tracked:`n$($badPaths -join "`n")" }
+          $secretMatches = git grep -nI -E 'BEGIN [A-Z ]*PRIVATE KEY|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}'
+          if ($LASTEXITCODE -eq 0) { throw "Potential secret material found:`n$secretMatches" }
+          if ($LASTEXITCODE -ne 1) { throw "git grep failed with exit code $LASTEXITCODE" }
+          exit 0
+
       - name: Clippy and unit tests
         shell: pwsh
         run: |
