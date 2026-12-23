@@ -205,6 +205,35 @@ pub struct MainView {
     zip_preview: ZipPreviewController,
 }
 
+/// LG-019: first/last rendered item of the row context menu for the trap wrap,
+/// mirroring the conditional item order in `render_context_menu_overlay`:
+/// completed starts at Open, finalizing at Cancel post-processing, everything
+/// else at Pause/Resume; the last item is Remove unless finalizing (which
+/// drops Remove), where a ZIP row ends at Inspect ZIP and others at Copy URL.
+fn context_menu_trap_bounds(
+    is_completed: bool,
+    is_finalizing: bool,
+    is_zip_url: bool,
+) -> (&'static str, &'static str) {
+    let first = if is_completed {
+        "ctx-open"
+    } else if is_finalizing {
+        "ctx-cancel-post"
+    } else {
+        "ctx-toggle"
+    };
+    let last = if is_finalizing {
+        if is_zip_url {
+            "ctx-inspect-zip"
+        } else {
+            "ctx-copy-url"
+        }
+    } else {
+        "ctx-remove"
+    };
+    (first, last)
+}
+
 #[derive(Clone)]
 struct RowContextMenu {
     id: DownloadId,
@@ -1057,10 +1086,77 @@ impl MainView {
 
     fn on_focus_next(&mut self, _: &FocusNext, window: &mut Window, _: &mut Context<Self>) {
         window.focus_next();
+        self.trap_focus_in_modal(window, true);
     }
 
     fn on_focus_prev(&mut self, _: &FocusPrev, window: &mut Window, _: &mut Context<Self>) {
         window.focus_prev();
+        self.trap_focus_in_modal(window, false);
+    }
+
+    /// LG-019: while a modal overlay is open, Tab/Shift+Tab must stay inside it.
+    /// GPUI has no focus-trap primitive here, so step normally first and only
+    /// redirect when the step escaped the overlay (focus landed on a background
+    /// control behind the backdrop, or had not entered the overlay at all):
+    /// forward wraps to the overlay's first item, backward to its last. Zip
+    /// preview takes precedence — opening it clears the context menu.
+    fn trap_focus_in_modal(&mut self, window: &mut Window, forward: bool) {
+        if let Some(state) = self.zip_preview.current() {
+            let entry_count = state.entries.len();
+            let focused_in_zip = [
+                "zip-close-btn",
+                "zip-all-btn",
+                "zip-none-btn",
+                "zip-extract-btn",
+            ]
+            .iter()
+            .any(|key| {
+                self.focus_handles
+                    .get(&SharedString::from(*key))
+                    .is_some_and(|handle| handle.is_focused(window))
+            }) || (0..entry_count).any(|index| {
+                self.focus_handles
+                    .get(&SharedString::from(format!("zip-entry-{index}")))
+                    .is_some_and(|handle| handle.is_focused(window))
+            });
+            if !focused_in_zip {
+                let key = if forward {
+                    "zip-close-btn"
+                } else {
+                    "zip-extract-btn"
+                };
+                if let Some(handle) = self.focus_handles.get(&SharedString::from(key)).cloned() {
+                    window.focus(&handle);
+                }
+            }
+            return;
+        }
+        let Some(menu) = self.context_menu.clone() else {
+            return;
+        };
+        if menu
+            .handles
+            .values()
+            .any(|handle| handle.is_focused(window))
+        {
+            return;
+        }
+        let Some(item) = self
+            .snapshot
+            .items
+            .iter()
+            .find(|item| item.id == menu.id)
+            .cloned()
+        else {
+            return;
+        };
+        let is_completed = item.status.is_terminal();
+        let is_finalizing = matches!(item.status, DownloadStatus::Finalizing);
+        let (first, last) =
+            context_menu_trap_bounds(is_completed, is_finalizing, looks_like_zip_url(&item.url));
+        if let Some(handle) = menu.handles.get(if forward { first } else { last }) {
+            window.focus(handle);
+        }
     }
 
     fn toggle_after_hook(&mut self, cx: &mut Context<Self>) {

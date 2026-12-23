@@ -305,6 +305,8 @@ impl SettingsView {
         let initial_proxy = cfg.proxy_url.clone().unwrap_or_default();
         let proxy_input = cx.new(|cx| {
             let mut input = TextInput::new(cx, "Proxy URL (optional)", theme);
+            // LG-017: mask the password segment of an authenticated proxy URL.
+            input.set_mask_url_password(cx);
             if !initial_proxy.is_empty() {
                 input.set_text(initial_proxy, cx);
             }

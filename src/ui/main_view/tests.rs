@@ -794,3 +794,29 @@ fn shortcut_file_read_is_size_capped() {
     // Missing file is a clean None, not a panic.
     assert_eq!(parse_internet_shortcut(&dir.join("missing.url")), None);
 }
+
+// LG-019: trap wrap bounds mirror the rendered context-menu item order
+// (completed vs. finalizing vs. active; ZIP only matters while finalizing).
+#[test]
+fn context_menu_trap_bounds_match_rendered_item_order() {
+    assert_eq!(
+        context_menu_trap_bounds(true, false, false),
+        ("ctx-open", "ctx-remove")
+    );
+    assert_eq!(
+        context_menu_trap_bounds(false, true, false),
+        ("ctx-cancel-post", "ctx-copy-url")
+    );
+    assert_eq!(
+        context_menu_trap_bounds(false, true, true),
+        ("ctx-cancel-post", "ctx-inspect-zip")
+    );
+    assert_eq!(
+        context_menu_trap_bounds(false, false, false),
+        ("ctx-toggle", "ctx-remove")
+    );
+    assert_eq!(
+        context_menu_trap_bounds(false, false, true),
+        ("ctx-toggle", "ctx-remove")
+    );
+}

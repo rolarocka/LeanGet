@@ -913,7 +913,7 @@ impl DownloadEngine {
                 }
             }
             if recycle_after_extract {
-                // SHFileOperationW is synchronous shell work; keep it off the
+                // IFileOperation is synchronous shell work; keep it off the
                 // clamped-worker runtime like the hash/extract steps above.
                 let recycle_path = archive_path.clone();
                 match tokio::task::spawn_blocking(move || win32_shell::recycle_file(&recycle_path))

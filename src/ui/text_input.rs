@@ -80,6 +80,9 @@ pub struct TextInput {
     is_selecting: bool,
     theme: ThemeTokens,
     on_submit: Option<SubmitCallback>,
+    /// LG-017: mask the password segment of `scheme://user:password@host` in the
+    /// rendered line only (see `masked_url_display`); the stored text is unchanged.
+    mask_url_password: bool,
 }
 
 impl TextInput {
@@ -101,6 +104,7 @@ impl TextInput {
             is_selecting: false,
             theme,
             on_submit: None,
+            mask_url_password: false,
         }
     }
 
@@ -116,6 +120,28 @@ impl TextInput {
 
     pub fn on_submit(&mut self, callback: impl Fn(String, &mut Window, &mut App) + 'static) {
         self.on_submit = Some(Rc::new(callback));
+    }
+
+    /// LG-017: render the password part of a URL userinfo as `*`s (proxy credentials
+    /// in Settings). Display-only: `text()` and submit keep returning the real value.
+    pub fn set_mask_url_password(&mut self, cx: &mut Context<Self>) {
+        if !self.mask_url_password {
+            self.mask_url_password = true;
+            cx.notify();
+        }
+    }
+
+    fn masked_password_span(&self) -> Option<Range<usize>> {
+        self.mask_url_password
+            .then(|| url_password_span(&self.content))
+            .flatten()
+    }
+
+    /// Copy/cut must not put a masked password on the clipboard (LG-017).
+    fn selection_includes_masked_password(&self) -> bool {
+        self.masked_password_span().is_some_and(|span| {
+            self.selected_range.start < span.end && span.start < self.selected_range.end
+        })
     }
 
     pub fn text(&self) -> &str {
@@ -279,6 +305,9 @@ impl TextInput {
     }
 
     fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
+        if self.selection_includes_masked_password() {
+            return;
+        }
         if !self.selected_range.is_empty()
             && let Some(slice) = self.content.get(self.selected_range.clone())
         {
@@ -287,6 +316,10 @@ impl TextInput {
     }
 
     fn cut(&mut self, _: &Cut, window: &mut Window, cx: &mut Context<Self>) {
+        // LG-017: like copy, never route a masked password through the clipboard.
+        if self.selection_includes_masked_password() {
+            return;
+        }
         if !self.selected_range.is_empty()
             && let Some(slice) = self.content.get(self.selected_range.clone())
         {
@@ -744,6 +777,54 @@ fn utf16_offset_to_utf8_in_str(s: &str, utf16_offset: usize) -> usize {
     utf8_count
 }
 
+/// LG-017: byte range of the password in `scheme://user:password@host`, if any.
+/// The authority runs to the first `/`, `?` or `#`; userinfo ends at the last `@`
+/// in it (a literal `@` cannot appear in a host), and the password starts after
+/// the first `:` in that userinfo — so a host port (`proxy:8080`, `[::1]:8080`)
+/// is never mistaken for a password. A valid scheme prefix is required, so a
+/// plain `user:pass@host` string without `://` is left alone.
+fn url_password_span(text: &str) -> Option<Range<usize>> {
+    let scheme_end = text.find("://")?;
+    let scheme = &text[..scheme_end];
+    let mut scheme_chars = scheme.chars();
+    if !scheme_chars.next().is_some_and(|c| c.is_ascii_alphabetic())
+        || !scheme_chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+    {
+        return None;
+    }
+    let authority_start = scheme_end + 3;
+    let authority_end = text[authority_start..]
+        .find(['/', '?', '#'])
+        .map(|rel| authority_start + rel)
+        .unwrap_or(text.len());
+    let authority = &text[authority_start..authority_end];
+    let at = authority.rfind('@')?;
+    let colon = authority[..at].find(':')?;
+    let span = authority_start + colon + 1..authority_start + at;
+    (!span.is_empty()).then_some(span)
+}
+
+/// LG-017: `text` with its URL password replaced by `*`s, one per password *byte*.
+/// Keeping the byte length identical is load-bearing: every cursor, selection,
+/// mouse-position and marked-range index in this widget is a byte offset into the
+/// real content, and the shaped line indexes the display text — with equal lengths
+/// all of those mappings stay 1:1 and no caller needs to know masking happened.
+/// Non-ASCII passwords simply render a few extra `*`s (one per UTF-8 byte).
+fn masked_url_display(text: &str) -> SharedString {
+    let Some(span) = url_password_span(text) else {
+        return text.to_owned().into();
+    };
+    let mut bytes = text.as_bytes().to_vec();
+    bytes[span].fill(b'*');
+    // The span starts after an ASCII `:` and ends before an ASCII `@`, so the
+    // untouched prefix/suffix keep their char boundaries and the result is valid
+    // UTF-8; fall back to all-`*` rather than the plaintext if that ever breaks.
+    match String::from_utf8(bytes) {
+        Ok(masked) => masked.into(),
+        Err(_) => "*".repeat(text.len()).into(),
+    }
+}
+
 /// Per-field content cap enforced on paste (LG-022): every TextInput here holds a URL,
 /// search term, hex colour or short setting, so 64 KiB is far above any legitimate value.
 const MAX_PASTE_BYTES: usize = 64 * 1024;
@@ -843,6 +924,10 @@ impl Element for TextElement {
 
         let (display_text, text_color) = if content.is_empty() {
             (input.placeholder.clone(), theme.text_muted)
+        } else if input.mask_url_password {
+            // LG-017: same byte length as `content`, so the marked-range runs,
+            // cursor and selection indices below stay valid for the shaped line.
+            (masked_url_display(&content), theme.text_primary)
         } else {
             (content, theme.text_primary)
         };
@@ -1202,5 +1287,52 @@ mod tests {
         assert_eq!(previous_word_boundary(unicode, 7), 0);
         assert_eq!(next_word_boundary(unicode, 999), unicode.len());
         assert_eq!(previous_word_boundary(unicode, 999), 10);
+    }
+
+    #[test]
+    fn masked_url_display_hides_only_the_password_segment() {
+        // LG-017: scheme, user, host, port and path stay visible; the password
+        // becomes one `*` per byte so every byte index keeps its meaning.
+        let url = "http://alice:s3cret@proxy.local:8080/path?x=1";
+        let masked = masked_url_display(url);
+        assert_eq!(masked, "http://alice:******@proxy.local:8080/path?x=1");
+        assert_eq!(masked.len(), url.len());
+        assert!(!masked.contains("s3cret"));
+
+        // Encoded `@`/`:` inside the password stay masked (span runs to the last `@`).
+        assert_eq!(
+            masked_url_display("http://u:p%40ss@h:81"),
+            "http://u:******@h:81"
+        );
+        assert_eq!(masked_url_display("http://u:p@ss@h"), "http://u:****@h");
+
+        // Non-ASCII password: one `*` per UTF-8 byte ('ä' = 2 bytes), length preserved.
+        let unicode = "http://u:päss@h";
+        let masked_unicode = masked_url_display(unicode);
+        assert_eq!(masked_unicode, "http://u:*****@h");
+        assert_eq!(masked_unicode.len(), unicode.len());
+        assert!(masked_unicode.is_char_boundary(0));
+    }
+
+    #[test]
+    fn masked_url_display_leaves_passwordless_values_unchanged() {
+        // LG-017: no userinfo password -> nothing to mask (a port colon is not a
+        // password, and without `scheme://` there is no authority to parse).
+        for unchanged in [
+            "http://proxy.local:8080",
+            "http://[::1]:8080/path",
+            "http://alice@proxy.local:8080",
+            "http://alice:@proxy.local",
+            "alice:s3cret@proxy.local",
+            "Proxy URL (optional)",
+            "",
+        ] {
+            assert_eq!(masked_url_display(unchanged), unchanged);
+            assert_eq!(url_password_span(unchanged), None);
+        }
+        assert_eq!(
+            url_password_span("http://alice:s3cret@proxy.local:8080"),
+            Some(13..19)
+        );
     }
 }

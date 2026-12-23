@@ -3,12 +3,13 @@ use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 use windows::Win32::Foundation::{ERROR_CANCELLED, ERROR_FILE_NOT_FOUND, HWND};
-use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance, CoTaskMemFree};
+use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance, CoTaskMemFree, IBindCtx};
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
-    FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FOS_FORCEFILESYSTEM,
-    FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog, SHFILEOPSTRUCTW, SHFileOperationW,
-    SHGetDesktopFolder, SHOpenFolderAndSelectItems, SIGDN_FILESYSPATH, ShellExecuteW,
+    FOF_NO_UI, FOFX_ADDUNDORECORD, FOFX_RECYCLEONDELETE, FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS,
+    FileOpenDialog, FileOperation, IFileOpenDialog, IFileOperation, IFileOperationProgressSink,
+    IShellItem, SHCreateItemFromParsingName, SHGetDesktopFolder, SHOpenFolderAndSelectItems,
+    SIGDN_FILESYSPATH, ShellExecuteW,
 };
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWDEFAULT;
 use windows::core::{HSTRING, PCWSTR, PWSTR, w};
@@ -242,35 +243,48 @@ fn encode_double_nul_utf16(path: &Path) -> Vec<u16> {
     wide
 }
 
-/// Moves `target` to the Windows Recycle Bin (`FO_DELETE` + `FOF_ALLOWUNDO`).
+/// Moves `target` to the Windows Recycle Bin via `IFileOperation` (LG-014).
+///
+/// `FOFX_RECYCLEONDELETE` is the safety-critical flag: the operation only
+/// ever moves the item to the Recycle Bin and fails (HRESULT or aborted)
+/// when it cannot, instead of the old `SHFileOperationW` + `FOF_ALLOWUNDO`
+/// behaviour of silently permanently deleting on volumes without a
+/// Recycle Bin (network/FAT/removable, quota overflow). `FOF_NO_UI` keeps
+/// the old silent background contract (no modal from the `spawn_blocking`
+/// caller; failures surface as `Err` for the caller to log). A failed or
+/// aborted operation is propagated, mirroring the old
+/// `fAnyOperationsAborted` check.
 pub fn recycle_file(target: &Path) -> Result<(), ShellError> {
     if !target.exists() {
         return Ok(());
     }
     let _com = ComStaGuard::init()?;
     let wide = encode_double_nul_utf16(&shell_path(target));
-    let mut op = SHFILEOPSTRUCTW {
-        wFunc: FO_DELETE,
-        pFrom: PCWSTR(wide.as_ptr()),
-        fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT).0 as u16,
-        ..Default::default()
-    };
-    // SAFETY: `wide` stays pinned on stack and ends with two NUL UTF-16 code units as required by `SHFileOperationW`.
-    let rc = unsafe { SHFileOperationW(&mut op) };
-    if rc == 0 && !op.fAnyOperationsAborted.as_bool() {
+    // SAFETY: Runs on the initialized COM STA thread above. `wide` stays
+    // alive until `SHCreateItemFromParsingName` has copied/parsed it and
+    // ends with two NUL UTF-16 code units. `operation` and `item` are
+    // owned COM references released on drop, including on error paths.
+    unsafe {
+        let operation: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL)?;
+        operation.SetOperationFlags(FOFX_RECYCLEONDELETE | FOFX_ADDUNDORECORD | FOF_NO_UI)?;
+        let item: IShellItem =
+            SHCreateItemFromParsingName(PCWSTR(wide.as_ptr()), None::<&IBindCtx>)?;
+        operation.DeleteItem(&item, None::<&IFileOperationProgressSink>)?;
+        operation.PerformOperations()?;
+        if operation.GetAnyOperationsAborted()?.as_bool() {
+            return Err(ShellError::OpenFolder(
+                "IFileOperation recycle was aborted".to_string(),
+            ));
+        }
         Ok(())
-    } else {
-        Err(ShellError::OpenFolder(format!(
-            "SHFileOperationW failed with code {rc}"
-        )))
     }
 }
 
 /// Strips the verbatim \\?\ prefix (mapping \\?\UNC\ back to \\) for shell
-/// verbs: ShellExecuteW, ParseDisplayName and SHFileOperationW reject
-/// verbatim paths even though the download engine accepts them (AR-018
-/// remainder). Long paths lose their prefix here and rely on the shell's
-/// own handling, which is the best the shell APIs can do.
+/// verbs: ShellExecuteW, ParseDisplayName and SHCreateItemFromParsingName
+/// reject verbatim paths even though the download engine accepts them
+/// (AR-018 remainder). Long paths lose their prefix here and rely on the
+/// shell's own handling, which is the best the shell APIs can do.
 fn shell_path(path: &Path) -> PathBuf {
     let text = path.to_string_lossy();
     if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
