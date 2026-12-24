@@ -22,7 +22,7 @@
 
       heroBadge: "v0.5.3 released · Native Rust · Zero telemetry",
       heroTitle: "Downloads at full speed. Zero bloat.",
-      heroLede: "Built in <strong>Rust</strong> for Windows 11 — native code, no Electron, no web runtime, no garbage collector. Each file streams over up to 8 parallel segments, interrupted downloads resume safely, and Chrome, Edge and Brave hand downloads straight over. Free and open source (GPL-3.0-only).",
+      heroLede: "Built in <strong>Rust</strong> for Windows 11 — compiled native code without Electron or a garbage collector. Each file streams over up to 8 parallel segments, interrupted downloads resume safely, and Chrome, Edge and Brave hand downloads straight over. Free and open source (GPL-3.0-only).",
       heroDownload: "Download for Windows",
       heroSource: "Source on GitHub",
       heroMeta: "v0.5.3 · Windows 11 (x64) · native Rust · ~10 MB · GPL-3.0-only · no account",
@@ -40,29 +40,28 @@
       m3Val: "~370 KB", m3Lbl: "Browser native bridge",
       m4Val: "0", m4Lbl: "Telemetry or trackers",
 
-      featEyebrow: "Capabilities",
-      featTitle: "Everything a modern download manager should be",
-      featSub: "Engineered for reliability, speed and calm Windows 11 integration — without accounts, popups or background bloat.",
+      featTitle: "What LeanGet does",
+      featSub: "Built for Windows 11 with direct browser handoff, resume safety, and a small memory footprint.",
       f1Title: "Parallel segments with work-stealing",
       f1Text: "Up to 8 connections per file. When a segment finishes early, its worker splits the largest remaining range and takes the back half — so the last few percent never crawl while one slow connection finishes alone.",
       f2Title: "Crash-safe resume",
       f2Text: "Pause, crash, reboot, come back days later. Progress lives beside the partial file, and strict <code>If-Range</code> validation (RFC 9110) verifies the server file before reusing a single byte.",
-      f3Title: "Seamless browser handoff",
+      f3Title: "Direct browser handoff",
       f3Text: "The Manifest V3 extension passes downloads of 1&nbsp;MB and up to LeanGet with cookies, referrer and user-agent, so login-gated files work cleanly. Right-click sends any link; <code>Alt+Click</code> lets the browser keep it. The Batch Link Grabber collects up to 200 filtered links per page. Cookies stay strictly in memory.",
       f4Title: "Mini View & tray mode",
-      f4Text: "A crisp always-on-top bar that snaps to screen edges and collapses into a pill when idle. Or close to tray: windows vanish, downloads keep flying.",
+      f4Text: "A crisp always-on-top bar that snaps to screen edges and collapses into a pill when idle. Close to tray to hide the window while downloads keep running.",
       f5Title: "SHA-256 verification",
       f5Text: "Paste a hash with your link and LeanGet marks the file <em>Verified</em> or <em>Mismatch</em> as soon as it lands. Every release ships a <code>SHA256SUMS.txt</code> for the same reason.",
       f6Title: "Inspect remote ZIPs",
-      f6Text: "Browse the contents of a <code>.zip</code> on a server using small HTTP Range requests and extract only the entries you actually need.",
+      f6Text: "Browse the contents of a <code>.zip</code> on a server using small HTTP Range requests and extract only the entries you need.",
       f7Title: "Scheduler & speed limiter",
       f7Text: "Queue downloads for a time window — overnight and across midnight. A global token-bucket limiter and one-click Focus mode keep the rest of your connection snappy.",
       f8Title: "Polite to servers",
-      f8Text: "Retries respect <code>Retry-After</code>, hosts returning <code>429</code> or <code>503</code> back off automatically, and expired signed links fall back gracefully instead of failing outright.",
+      f8Text: "Retries honor <code>Retry-After</code>, hosts returning <code>429</code> or <code>503</code> back off automatically, and expired signed links can be replaced without losing partial data.",
 
       featMoreTitle: "Built for real daily use",
       f9Title: "Site rules per domain",
-      f9Text: "Configure behavior per domain so individual hosts follow their own rules instead of one rigid global preset.",
+      f9Text: "Set max connections, target subfolder, and Mini View behavior per domain.",
       f10Title: "Auto-extract archives",
       f10Text: "<code>ZIP</code>, <code>TAR.GZ</code>, <code>TGZ</code> and <code>TAR</code> extract automatically on completion — path-traversal safe, with optional Recycle Bin cleanup.",
       f11Title: "Mark of the Web",
@@ -82,9 +81,8 @@
       f18Title: "HTTP proxy (DPAPI-sealed)",
       f18Text: "Routes downloads through an HTTP proxy when required. Proxy credentials are encrypted at rest with Windows DPAPI.",
 
-      labEyebrow: "Live Engine Model",
-      labTitle: "Watch work-stealing in action",
-      labSub: "An interactive illustration of how LeanGet keeps all segments busy — pick a segment count and press run.",
+      labTitle: "How work-stealing splits a download",
+      labSub: "An interactive model of how LeanGet keeps active segments busy — pick a segment count and run it.",
       p1: "<b>Work-stealing:</b> a finished worker splits the largest remaining range and takes the tail half.",
       p2: "<b>Disk never blocks the network:</b> 256 KiB write buffers run on Tokio's blocking pool with a two-thread engine.",
       p3: "<b>Zero GC pauses:</b> engine snapshots share immutable state by reference; GPUI draws only visible rows.",
@@ -103,11 +101,10 @@
       playPause: "❚❚ Pause",
       playAgain: "↻ Run again",
 
-      rustEyebrow: "Architecture",
       rustTitle: "Built in Rust. On purpose.",
       rustSub: "Rust compiles to lean native Windows code and guarantees memory safety at compile time — <em>without</em> a garbage collector.",
       r1Title: "Native, not a web page in a box",
-      r1Text: "No Electron, no bundled Chromium, no .NET runtime. One ~10 MB executable with a GPU-rendered GPUI interface — fast to launch and right at home on Windows 11.",
+      r1Text: "One ~10 MB executable with a GPU-rendered GPUI interface — runs directly on Windows 11 without Electron, Chromium, or .NET.",
       r2Title: "Memory safety with zero GC pauses",
       r2Text: "Whole bug classes — use-after-free, data races between segment workers — are impossible to compile. No collector pauses during heavy transfers.",
       r3Title: "Engineered for parallel I/O",
@@ -115,7 +112,6 @@
       r4Title: "Small enough to audit",
       r4Text: "About 10 MB total, a ~370 KB standalone browser bridge, no background Windows service. Delta updates download only what changed.",
 
-      specEyebrow: "Specifications",
       specTitle: "The technical short version",
       sp0k: "Built with", sp0v: "<span class=\"mono\">Rust</span> (Edition 2024), native x64 Windows binary.",
       sp1k: "Size", sp1v: "<span class=\"mono\">~10 MB</span> self-contained. No .NET, no VC++ redistributable.",
@@ -124,11 +120,10 @@
       sp4k: "Browser", sp4v: "Chrome, Edge, Brave — MV3 extension + <span class=\"mono\">~370 KB</span> bridge.",
       sp5k: "Interface", sp5v: "GPUI (GPU-rendered), Mica/Acrylic, light &amp; dark themes.",
       sp6k: "Your data", sp6v: "Local only in <code>%APPDATA%\\LeanGet\\</code>. Nothing uploaded.",
-      sp7k: "Telemetry", sp7v: "None. No analytics, no crash uploads, no ad IDs.",
-      sp8k: "License", sp8v: "GPL-3.0-only. Free, no paid tier, no ads.",
+      sp7k: "Telemetry", sp7v: "None (zero analytics, crash uploads, or ad IDs).",
+      sp8k: "License", sp8v: "GPL-3.0-only. Free and ad-free.",
       sp9k: "Updates", sp9v: "<span class=\"mono\">Velopack</span> per-user install, no admin, signed delta updates.",
 
-      galEyebrow: "Interface",
       galTitle: "Clean in every theme",
       galSub: "Ten theme presets, ten accent colors, custom hex palettes, Mica or Acrylic backdrop. Full keyboard navigation.",
       cmpTitle: "Main window — Dark vs. Light",
@@ -143,18 +138,16 @@
       capSettings: "Ten theme presets, accent palettes and custom hex colors — contrast is validated against theme tokens.",
       capMini: "Always-on-top compact bar that snaps to screen edges and collapses into a pill when idle.",
 
-      privEyebrow: "Privacy",
-      privTitle: "Silent by design",
+      privTitle: "What LeanGet connects to",
       privSub: "LeanGet connects to the servers you download from, to a proxy if you configure one, and to GitHub only when you click <em>Check for updates</em>. That is the entire list.",
       privNote: "Details: <a href=\"#datenschutz\">privacy policy</a>. The app's own policy ships in the repo (PRIVACY.md) and inside <em>Settings → About</em>.",
-      c1: "<b>No telemetry.</b> No usage analytics, crash uploads, advertising IDs or device fingerprints.",
-      c2: "<b>No account.</b> No login, no license server, no background startup ping.",
+      c1: "<b>No telemetry.</b> Usage analytics, crash uploads, advertising IDs, and fingerprints are never collected.",
+      c2: "<b>No account.</b> Starts offline with zero login prompts, license servers, or startup pings.",
       c3: "<b>Cookies stay in memory.</b> Session cookies from your browser never touch disk and stay on their origin domain.",
       c4: "<b>Secrets stay sealed.</b> Signed URLs are redacted in logs; referrers and proxy credentials are DPAPI-sealed at rest.",
       c5: "<b>Updates are manual.</b> Checked only when you click, verified against an Ed25519-signed feed.",
       c6: "<b>Open source.</b> GPL-3.0-only — read every line or build it yourself.",
 
-      instEyebrow: "Get Started",
       instTitle: "Install in under a minute",
       instSub: "Windows 11, x64. Per-user Velopack installer or portable ZIP — both on GitHub Releases with SHA-256 checksums.",
       s1Title: "Download",
@@ -172,11 +165,11 @@
       ssHashText: "If the hash matches, the file is byte-for-byte identical to the published release. If not, delete it immediately and re-download from GitHub. You can also build LeanGet directly from source.",
       copyBtn: "Copy",
       copiedBtn: "Copied ✓",
+      copyFailBtn: "Copy failed",
 
-      faqEyebrow: "FAQ",
       faqTitle: "Common questions",
       q1: "Is it really free?",
-      a1: "Yes. Free software under the GNU General Public License v3.0 only — no ads, no paid tier, no account. And, as the license says, absolutely no warranty.",
+      a1: "Yes. Free software under the GNU General Public License v3.0 only — free of ads, paid tiers, and accounts. And, as the license says, without any warranty.",
       q2: "Which browsers are supported?",
       a2: "Chrome, Edge and Brave, via a Manifest V3 extension and Native Messaging. Until the extension is listed in the browser stores it is loaded as an unpacked extension; <em>Settings → Browser</em> walks through the setup.",
       q3: "Installer or portable ZIP?",
@@ -192,16 +185,15 @@
       q8: "Why Rust?",
       a8: "Because it compiles to small, fast native code, catches memory and concurrency bugs at compile time, and needs no garbage collector and no Electron runtime. That is how LeanGet stays around 10 MB while running up to 8 parallel segments per file.",
 
-      clEyebrow: "Releases",
       clTitle: "Changelog",
       clSub: "The latest releases at a glance. The full history lives in the repository.",
       clLatest: "Latest",
       clShowOlder: "Show earlier releases (v0.1.14 → v0.1.0)",
       cl053: "<ul><li>Blind-review remediation: pause/cancel wins over server restarts without wiping partial data; resumed downloads keep strict validator/total checks; credentialed proxy URLs no longer leak through errors or logs.</li><li>Hardening &amp; privacy: handle-based Remote ZIP marking, IFileOperation recycle bin, masked proxy passwords, modal focus trap, clipboard-monitor toggle.</li><li>Release pipeline: static-CRT import scan, Velopack delta feed, Chrome MV3 extension load verified.</li></ul>",
       cl052: "<ul><li>Security hardening: update packages verified through a single locked handle, elevated/non-elevated discovery bridge, hash-gated extraction, and public-to-private redirect blocking.</li><li>IPC &amp; batch fixes: partial-batch retries no longer re-send accepted links, stale-claim race closed, strict protocol versioning.</li><li>Extension: session badge counter for handed-off downloads; release pipeline hardened (immutable assets, scoped signing).</li></ul>",
-      cl051: "<ul><li>Security &amp; engine fixes: NTFS junction guard, safe finalize metadata errors, case-insensitive site rules, ZIP64 tail-window fetch, and honest partial batch errors.</li><li>IPC &amp; extension hardening: handle-based discovery verification, bounded startup forward timeout, <code>download</code> attribute support, and cold-start settings guard.</li><li>UI polish: Mini View DWM theme/DPI/status fixes, ZIP preview focus fix, equal-height delete confirmation, and Windows word-navigation shortcuts.</li></ul>",
+      cl051: "<ul><li>Security &amp; engine fixes: NTFS junction guard, safe finalize metadata errors, case-insensitive site rules, ZIP64 tail-window fetch, and explicit partial batch errors.</li><li>IPC &amp; extension hardening: handle-based discovery verification, bounded startup forward timeout, <code>download</code> attribute support, and cold-start settings guard.</li><li>UI polish: Mini View DWM theme/DPI/status fixes, ZIP preview focus fix, equal-height delete confirmation, and Windows word-navigation shortcuts.</li></ul>",
       cl050: "<ul><li>Hardening: clipboard read cap, DPAPI buffers zeroed, bounded shutdown.</li><li>Browser extension: faster batch grabbing, media filter parity.</li><li>Winget package submitted (moderator approval pending), CI verification on every push.</li></ul>",
-      cl0114: "<ul><li>Security hardening for Mark of the Web, updater restart, native host and archive extraction.</li><li>Fresh installs now quit on close instead of silently hiding in the tray.</li><li>Mini View spacing rebuilt on a consistent grid.</li></ul>",
+      cl0114: "<ul><li>Security hardening for Mark of the Web, updater restart, native host and archive extraction.</li><li>Fresh installs now quit when you close the window.</li><li>Mini View spacing rebuilt on a consistent grid.</li></ul>",
       cl0113: "<ul><li>Fixed in-app delta updates being refused at apply time.</li></ul>",
       cl0112: "<ul><li>Fixed elevated starts being blocked by the single-instance check.</li></ul>",
       cl0111: "<ul><li>Fixed a tray reopen leak that kept window state alive.</li></ul>",
@@ -214,8 +206,8 @@
       cl010: "<ul><li>First release: multi-segment downloads, browser extension, remote ZIP inspector, tray mode.</li></ul>",
       clFull: "Full history: <a href=\"https://github.com/rolarocka/LeanGet/blob/main/CHANGELOG.md\" target=\"_blank\" rel=\"noopener\">CHANGELOG.md on GitHub</a>",
 
-      aboutTitle: "Built independently. Ready for Windows 11.",
-      aboutText: "LeanGet is written by <b>one person</b> — rolarocka, in Osnabrück, Germany. No company, no investors, nothing to sell you. That is why there is no account system and no telemetry: nobody wants your data. Bugs and ideas go to <a href=\"mailto:rr.ai.support@gmail.com\">rr.ai.support@gmail.com</a> or GitHub issues.",
+      aboutTitle: "Built by one developer.",
+      aboutText: "LeanGet is written by <b>one person</b> — rolarocka, in Osnabrück, Germany. Independent, self-funded, and free. That is why there is no account system and no telemetry. Bugs and ideas go to <a href=\"mailto:rr.ai.support@gmail.com\">rr.ai.support@gmail.com</a> or GitHub issues.",
       finalDownload: "Download LeanGet",
       finalNote: "Not code-signed yet — SmartScreen may warn on first launch. <a href=\"#install\">Why, and how to verify the download</a>",
       backLink: "← Back to LeanGet",
@@ -241,7 +233,7 @@
 
       heroBadge: "v0.5.3 veröffentlicht · Natives Rust · Null Telemetrie",
       heroTitle: "Downloads mit voller Kraft. Ohne Ballast.",
-      heroLede: "Gebaut in <strong>Rust</strong> für Windows 11 — nativer Code, kein Electron, keine Web-Runtime, kein Garbage Collector. Jede Datei lädt über bis zu 8 parallele Segmente, unterbrochene Downloads setzen sicher fort, und Chrome, Edge und Brave übergeben Downloads direkt. Kostenlos und Open Source (GPL-3.0-only).",
+      heroLede: "Gebaut in <strong>Rust</strong> für Windows 11 — kompilierter nativer Code ohne Electron oder Garbage Collector. Jede Datei lädt über bis zu 8 parallele Segmente, unterbrochene Downloads setzen sicher fort, und Chrome, Edge und Brave übergeben Downloads direkt. Kostenlos und Open Source (GPL-3.0-only).",
       heroDownload: "Für Windows herunterladen",
       heroSource: "Quellcode auf GitHub",
       heroMeta: "v0.5.3 · Windows 11 (x64) · natives Rust · ~10 MB · GPL-3.0-only · kein Konto",
@@ -259,29 +251,28 @@
       m3Val: "~370 KB", m3Lbl: "Browser-Native-Bridge",
       m4Val: "0", m4Lbl: "Telemetrie oder Tracker",
 
-      featEyebrow: "Funktionen",
-      featTitle: "Alles, was ein moderner Download-Manager braucht",
-      featSub: "Entwickelt für Zuverlässigkeit, Tempo und ruhige Windows-11-Integration — ohne Konten, Popups oder Hintergrund-Ballast.",
+      featTitle: "Funktionen im Überblick",
+      featSub: "Gebaut für Windows 11: direkte Browser-Übergabe, sicheres Fortsetzen und geringer Speicherbedarf.",
       f1Title: "Parallele Segmente mit Work-Stealing",
       f1Text: "Bis zu 8 Verbindungen pro Datei. Ist ein Segment früh fertig, teilt sein Worker das größte verbleibende und übernimmt die hintere Hälfte — so kriechen die letzten Prozent nie hinterher.",
       f2Title: "Absturzsicheres Fortsetzen",
       f2Text: "Pause, Absturz, Neustart, Tage später weitermachen. Der Fortschritt liegt neben der Teildatei, und strikte <code>If-Range</code>-Prüfungen (RFC 9110) sichern ab, dass die Datei unverändert ist.",
-      f3Title: "Nahtlose Browser-Übergabe",
+      f3Title: "Direkte Browser-Übergabe",
       f3Text: "Die Manifest-V3-Erweiterung übergibt Downloads ab 1&nbsp;MB samt Cookies, Referrer und User-Agent an LeanGet — auch hinter Logins. Rechtsklick sendet jeden Link; <code>Alt+Klick</code> lässt ihn im Browser. Der Batch Link Grabber sammelt bis zu 200 gefilterte Links pro Seite. Cookies bleiben strikt im RAM.",
       f4Title: "Mini View & Tray-Modus",
-      f4Text: "Eine schwebende Always-on-top-Leiste, die an Bildschirmrändern einrastet und im Leerlauf zur Pille schrumpft. Oder in den Tray schließen: Fenster weg, Downloads laufen weiter.",
+      f4Text: "Eine schwebende Always-on-top-Leiste, die an Bildschirmrändern einrastet und im Leerlauf zur Pille schrumpft. Schließen in den Tray versteckt das Fenster, während Downloads weiterlaufen.",
       f5Title: "SHA-256-Prüfung",
       f5Text: "Füge einen Hash zum Link hinzu und LeanGet zeigt sofort <em>Verified</em> oder <em>Mismatch</em> nach Abschluss. Jedes Release enthält aus demselben Grund eine <code>SHA256SUMS.txt</code>.",
       f6Title: "In entfernte ZIPs schauen",
-      f6Text: "Liste den Inhalt einer <code>.zip</code> per kleinen HTTP-Range-Requests direkt vom Server und lade nur die Dateien, die du wirklich brauchst.",
+      f6Text: "Liste den Inhalt einer <code>.zip</code> per kleinen HTTP-Range-Requests direkt vom Server und lade nur die Dateien, die du brauchst.",
       f7Title: "Zeitplan & Geschwindigkeitslimit",
       f7Text: "Starte Warteschlangen in einem Zeitfenster — auch über Mitternacht. Ein globaler Token-Bucket-Begrenzer und Fokus-Modus halten deine Leitung für alles andere flüssig.",
       f8Title: "Höflich zu Servern",
-      f8Text: "Wiederholungen beachten <code>Retry-After</code>, Hosts mit <code>429</code> oder <code>503</code> werden automatisch gedrosselt, und abgelaufene signierte Links fallen sauber zurück.",
+      f8Text: "Wiederholungen beachten <code>Retry-After</code>, Hosts mit <code>429</code> oder <code>503</code> werden automatisch gedrosselt, und abgelaufene signierte Links lassen sich ohne Verlust der Teildatei ersetzen.",
 
       featMoreTitle: "Gemacht für den echten Alltag",
       f9Title: "Regeln pro Domain",
-      f9Text: "Lege Regeln für einzelne Domains fest, statt eine starre globale Einstellung für alle Seiten zu nutzen.",
+      f9Text: "Lege maximale Verbindungen, Ziel-Unterordner und Mini-View-Verhalten pro Domain fest.",
       f10Title: "Archive automatisch entpacken",
       f10Text: "<code>ZIP</code>, <code>TAR.GZ</code>, <code>TGZ</code> und <code>TAR</code> werden pfadsicher automatisch entpackt — auf Wunsch landet das Archiv danach im Papierkorb.",
       f11Title: "Mark of the Web",
@@ -301,9 +292,8 @@
       f18Title: "HTTP-Proxy (DPAPI-versiegelt)",
       f18Text: "Unterstützt HTTP-Proxys im Firmen- oder Heimnetz. Zugangsdaten werden mit Windows DPAPI versiegelt gespeichert.",
 
-      labEyebrow: "Live-Engine-Modell",
-      labTitle: "Work-Stealing live erleben",
-      labSub: "Eine interaktive Illustration, wie LeanGet alle Segmente auslastet — wähle die Segmentanzahl und starte die Simulation.",
+      labTitle: "So teilt Work-Stealing eine Datei auf",
+      labSub: "Ein interaktives Modell, wie LeanGet aktive Segmente auslastet — wähle die Segmentanzahl und starte es.",
       p1: "<b>Work-Stealing:</b> Ein fertiger Worker teilt den größten verbleibenden Bereich und übernimmt die hintere Hälfte.",
       p2: "<b>Die Platte blockiert nie das Netz:</b> 256-KiB-Schreibpuffer laufen auf Tokios Blocking-Pool mit Zwei-Thread-Engine.",
       p3: "<b>Null GC-Pausen:</b> Engine-Snapshots teilen Zustand per Referenz; GPUI rendert nur sichtbare Zeilen.",
@@ -322,11 +312,10 @@
       playPause: "❚❚ Pause",
       playAgain: "↻ Nochmal",
 
-      rustEyebrow: "Architektur",
       rustTitle: "In Rust gebaut. Mit Absicht.",
       rustSub: "Rust kompiliert zu schlankem, nativem Windows-Code und erzwingt Speichersicherheit zur Compile-Zeit — <em>ohne</em> Garbage Collector.",
       r1Title: "Nativ, keine Webseite in einer Box",
-      r1Text: "Kein Electron, kein mitgeliefertes Chromium, keine .NET-Runtime. Eine ~10 MB kleine Binary mit GPU-gerenderter GPUI-Oberfläche — sofort da auf Windows 11.",
+      r1Text: "Eine ~10 MB kleine Binary mit GPU-gerenderter GPUI-Oberfläche — läuft direkt auf Windows 11, ohne Electron, Chromium oder .NET.",
       r2Title: "Speichersicher ohne GC-Pausen",
       r2Text: "Ganze Fehlerklassen — Use-after-Free, Data Races zwischen Segment-Workern — sind zur Compile-Zeit ausgeschlossen. Keine Collector-Ruckler unter Last.",
       r3Title: "Gemacht für parallele I/O",
@@ -334,7 +323,6 @@
       r4Title: "Klein genug zum Prüfen",
       r4Text: "Rund 10 MB insgesamt, eine ~370 KB Browser-Bridge, kein Windows-Hintergrunddienst. Delta-Updates laden nur Änderungen.",
 
-      specEyebrow: "Spezifikationen",
       specTitle: "Die technische Kurzfassung",
       sp0k: "Gebaut mit", sp0v: "<span class=\"mono\">Rust</span> (Edition 2024), native x64-Windows-Binary.",
       sp1k: "Größe", sp1v: "<span class=\"mono\">~10 MB</span> eigenständig. Kein .NET, kein VC++-Redistributable.",
@@ -343,11 +331,10 @@
       sp4k: "Browser", sp4v: "Chrome, Edge, Brave — MV3-Erweiterung + <span class=\"mono\">~370 KB</span> Bridge.",
       sp5k: "Oberfläche", sp5v: "GPUI (GPU-gerendert), Mica/Acrylic, helles &amp; dunkles Design.",
       sp6k: "Deine Daten", sp6v: "Nur lokal unter <code>%APPDATA%\\LeanGet\\</code>. Nichts wird hochgeladen.",
-      sp7k: "Telemetrie", sp7v: "Keine. Keine Analyse, keine Absturz-Uploads, keine Werbe-IDs.",
-      sp8k: "Lizenz", sp8v: "GPL-3.0-only. Kostenlos, keine Bezahlstufe, keine Werbung.",
+      sp7k: "Telemetrie", sp7v: "Keine (null Analysen, Absturz-Uploads oder Werbe-IDs).",
+      sp8k: "Lizenz", sp8v: "GPL-3.0-only. Kostenlos und werbefrei.",
       sp9k: "Updates", sp9v: "<span class=\"mono\">Velopack</span> pro Benutzer, ohne Admin, signierte Delta-Updates.",
 
-      galEyebrow: "Oberfläche",
       galTitle: "Klar in jedem Design",
       galSub: "Zehn Design-Presets, zehn Akzentfarben, eigene Hex-Paletten, Mica oder Acrylic. Vollständige Tastaturnavigation.",
       cmpTitle: "Hauptfenster — Dunkel vs. Hell",
@@ -362,18 +349,16 @@
       capSettings: "Zehn Design-Presets, Akzentfarben und eigene Hex-Paletten — der Kontrast wird gegen Design-Tokens geprüft.",
       capMini: "Kompakte Always-on-top-Leiste, die an Bildschirmrändern einrastet und im Leerlauf zur Pille schrumpft.",
 
-      privEyebrow: "Privatsphäre",
-      privTitle: "Stumm aus Prinzip",
+      privTitle: "Wohin LeanGet sich verbindet",
       privSub: "LeanGet verbindet sich mit den Servern deiner Downloads, einem Proxy (falls eingerichtet) und GitHub nur bei Klick auf <em>Check for updates</em>. Das ist die gesamte Liste.",
       privNote: "Details: <a href=\"#datenschutz\">Datenschutzerklärung</a>. Die eigene Policy der App liegt im Repo (PRIVACY.md) und unter <em>Settings → About</em>.",
-      c1: "<b>Keine Telemetrie.</b> Keine Nutzungsanalyse, keine Absturz-Uploads, keine Werbe-IDs oder Fingerabdrücke.",
-      c2: "<b>Kein Konto.</b> Kein Login, kein Lizenzserver, kein Ping beim Start.",
+      c1: "<b>Keine Telemetrie.</b> Nutzungsanalysen, Absturz-Uploads, Werbe-IDs und Fingerabdrücke werden nicht erhoben.",
+      c2: "<b>Kein Konto.</b> Startet offline — ohne Login, Lizenzserver oder Start-Ping.",
       c3: "<b>Cookies bleiben im RAM.</b> Session-Cookies aus dem Browser landen nie auf der Festplatte und bleiben bei ihrer Domain.",
       c4: "<b>Geheimnisse bleiben versiegelt.</b> Signierte URLs werden in Logs geschwärzt; Referrer und Proxy-Daten sind per DPAPI geschützt.",
       c5: "<b>Updates nur auf Wunsch.</b> Prüfung erst per Klick, verifiziert gegen einen Ed25519-signierten Feed.",
       c6: "<b>Open Source.</b> GPL-3.0-only — lies jede Zeile oder baue es selbst.",
 
-      instEyebrow: "Starten",
       instTitle: "In unter einer Minute installiert",
       instSub: "Windows 11, x64. Velopack-Installer pro Benutzer oder portable ZIP — beides auf GitHub Releases mit SHA-256-Prüfsummen.",
       s1Title: "Herunterladen",
@@ -391,11 +376,11 @@
       ssHashText: "Stimmt der Hash überein, entspricht die Datei exakt dem veröffentlichten Release. Wenn nicht, sofort löschen und neu von GitHub laden. Alternativ kannst du LeanGet direkt selbst kompilieren.",
       copyBtn: "Kopieren",
       copiedBtn: "Kopiert ✓",
+      copyFailBtn: "Fehler beim Kopieren",
 
-      faqEyebrow: "FAQ",
       faqTitle: "Häufige Fragen",
       q1: "Ist es wirklich kostenlos?",
-      a1: "Ja. Freie Software unter der GNU General Public License v3.0 only — keine Werbung, keine Bezahlstufe, kein Konto. Und, wie es in der Lizenz steht, absolut keine Gewährleistung.",
+      a1: "Ja. Freie Software unter der GNU General Public License v3.0 only — werbefrei und ohne Konto oder Bezahlstufe. Und, wie es in der Lizenz steht, ohne Gewährleistung.",
       q2: "Welche Browser werden unterstützt?",
       a2: "Chrome, Edge und Brave, über eine Manifest-V3-Erweiterung und Native Messaging. Bis die Erweiterung in den Browser-Stores gelistet ist, wird sie als entpackte Erweiterung geladen; <em>Settings → Browser</em> führt durch die Einrichtung.",
       q3: "Installer oder portable ZIP?",
@@ -411,16 +396,15 @@
       q8: "Warum Rust?",
       a8: "Weil es zu kleinem, schnellem nativem Code kompiliert, Speicher- und Concurrency-Fehler zur Compile-Zeit abfängt und weder Garbage Collector noch Electron-Runtime braucht. So bleibt LeanGet bei etwa 10 MB und fährt trotzdem bis zu 8 parallele Segmente pro Datei.",
 
-      clEyebrow: "Releases",
       clTitle: "Changelog",
       clSub: "Die neuesten Versionen auf einen Blick. Die vollständige Historie liegt im Repository.",
       clLatest: "Aktuell",
       clShowOlder: "Ältere Versionen anzeigen (v0.1.14 → v0.1.0)",
       cl053: "<ul><li>Blind-Review-Sanierung: Pause/Abbruch gewinnt gegen Server-Neustarts, ohne Teil-Daten zu verwerfen; fortgesetzte Downloads behalten strikte Validator-/Total-Prüfungen; Zugangsdaten in Proxy-URLs gelangen nicht mehr über Fehlermeldungen oder Logs nach außen.</li><li>Härtung &amp; Datenschutz: Remote-ZIP-Markierung über den offenen Handle, Papierkorb per IFileOperation, maskierte Proxy-Passwörter, Modal-Fokusfalle, Clipboard-Monitor-Schalter.</li><li>Release-Pipeline: Static-CRT-Import-Scan, Velopack-Delta-Feed, Chrome-MV3-Ladeverifikation der Extension.</li></ul>",
       cl052: "<ul><li>Sicherheits-Härtung: Update-Pakete über einen gesperrten Handle verifiziert, Discovery-Bridge zwischen erhöhten und normalen Rechten, Hash-geschützte Extraktion und Blockierung von Redirects auf private Hosts.</li><li>IPC- &amp; Batch-Fixes: Teil-Batch-Wiederholungen senden akzeptierte Links nicht erneut, Stale-Claim-Race geschlossen, strikte Protokollversion.</li><li>Extension: Sitzungs-Badgezähler für übergebene Downloads; Release-Pipeline gehärtet (unveränderliche Assets, eingeschränkter Signing-Secret).</li></ul>",
-      cl051: "<ul><li>Sicherheits- &amp; Engine-Fixes: NTFS-Junction-Schutz, sichere Finalize-Fehlerbehandlung, case-insensitive Site-Rules, ZIP64-Tail-Fetch und ehrliche Teilfehler bei Batch-Downloads.</li><li>IPC- &amp; Extension-Härtung: Handle-basierte Discovery-Prüfung, begrenzte Start-Deadline, <code>download</code>-Attribut und Cold-Start-Schutz für Einstellungen.</li><li>UI-Feinschliff: Mini-View-DWM-/DPI-/Status-Fixes, ZIP-Preview-Fokus, einheitliche Zeilenhöhe beim Löschen und Windows-Wortnavigation.</li></ul>",
+      cl051: "<ul><li>Sicherheits- &amp; Engine-Fixes: NTFS-Junction-Schutz, sichere Finalize-Fehlerbehandlung, case-insensitive Site-Rules, ZIP64-Tail-Fetch und explizite Teilfehler bei Batch-Downloads.</li><li>IPC- &amp; Extension-Härtung: Handle-basierte Discovery-Prüfung, begrenzte Start-Deadline, <code>download</code>-Attribut und Cold-Start-Schutz für Einstellungen.</li><li>UI-Feinschliff: Mini-View-DWM-/DPI-/Status-Fixes, ZIP-Preview-Fokus, einheitliche Zeilenhöhe beim Löschen und Windows-Wortnavigation.</li></ul>",
       cl050: "<ul><li>Härtung: Obergrenze beim Lesen der Zwischenablage, DPAPI-Puffer werden genullt, begrenztes Herunterfahren.</li><li>Browser-Erweiterung: schnelleres Batch-Grabbing, Medienfilter angeglichen.</li><li>Winget-Paket eingereicht (Moderator-Freigabe ausstehend), CI-Prüfung bei jedem Push.</li></ul>",
-      cl0114: "<ul><li>Sicherheitshärtung für Mark of the Web, Updater-Neustart, Native Host und Archiv-Entpacken.</li><li>Frische Installationen beenden sich jetzt beim Schließen, statt sich still im Tray zu verstecken.</li><li>Abstände der Mini View auf einem einheitlichen Raster neu aufgebaut.</li></ul>",
+      cl0114: "<ul><li>Sicherheitshärtung für Mark of the Web, Updater-Neustart, Native Host und Archiv-Entpacken.</li><li>Frische Installationen beenden sich jetzt beim Schließen des Fensters.</li><li>Abstände der Mini View auf einem einheitlichen Raster neu aufgebaut.</li></ul>",
       cl0113: "<ul><li>Behoben: Delta-Updates in der App wurden beim Anwenden abgelehnt.</li></ul>",
       cl0112: "<ul><li>Behoben: Starts mit Administratorrechten wurden von der Einzelinstanz-Prüfung blockiert.</li></ul>",
       cl0111: "<ul><li>Tray-Wiederöffnen-Leak behoben, der Fensterzustand am Leben hielt.</li></ul>",
@@ -433,8 +417,8 @@
       cl010: "<ul><li>Erstes Release: Segment-Downloads, Browser-Erweiterung, Remote-ZIP-Inspektor, Tray-Modus.</li></ul>",
       clFull: "Vollständige Historie: <a href=\"https://github.com/rolarocka/LeanGet/blob/main/CHANGELOG.md\" target=\"_blank\" rel=\"noopener\">CHANGELOG.md auf GitHub</a>",
 
-      aboutTitle: "Unabhängig gebaut. Bereit für Windows 11.",
-      aboutText: "LeanGet wird von <b>einer Person</b> geschrieben — rolarocka, in Osnabrück. Keine Firma, keine Investoren, nichts zu verkaufen. Deshalb gibt es kein Kontosystem und keine Telemetrie: Niemand will deine Daten. Fehler und Ideen gehen an <a href=\"mailto:rr.ai.support@gmail.com\">rr.ai.support@gmail.com</a> oder in die GitHub-Issues.",
+      aboutTitle: "Von einem Entwickler gebaut.",
+      aboutText: "LeanGet wird von <b>einer Person</b> geschrieben — rolarocka, in Osnabrück. Unabhängig, ohne Firma und kostenlos. Deshalb gibt es kein Kontosystem und keine Telemetrie. Fehler und Ideen gehen an <a href=\"mailto:rr.ai.support@gmail.com\">rr.ai.support@gmail.com</a> oder in die GitHub-Issues.",
       finalDownload: "LeanGet herunterladen",
       finalNote: "Noch nicht code-signiert — SmartScreen kann beim ersten Start warnen. <a href=\"#install\">Warum, und wie du den Download prüfst</a>",
       backLink: "← Zurück zu LeanGet",
@@ -855,20 +839,34 @@
   var copyBtn = document.getElementById("copy-hash-btn");
   var hashCmd = document.getElementById("hash-cmd");
   if (copyBtn && hashCmd) {
+    var selectHashText = function () {
+      if (!window.getSelection || !document.createRange) return;
+      var sel = window.getSelection();
+      var range = document.createRange();
+      range.selectNodeContents(hashCmd);
+      sel.removeAllRanges();
+      sel.addRange(range);
+    };
     copyBtn.addEventListener("click", function () {
       var text = hashCmd.textContent.trim();
-      var finish = function () {
-        copyBtn.textContent = t("copiedBtn");
-        copyBtn.classList.add("is-copied");
+      var showState = function (labelKey, ok) {
+        copyBtn.textContent = t(labelKey);
+        copyBtn.classList.toggle("is-copied", ok);
+        copyBtn.classList.toggle("is-error", !ok);
         setTimeout(function () {
           copyBtn.textContent = t("copyBtn");
-          copyBtn.classList.remove("is-copied");
-        }, 1800);
+          copyBtn.classList.remove("is-copied", "is-error");
+        }, 2000);
+      };
+      var onOk = function () { showState("copiedBtn", true); };
+      var onFail = function () {
+        selectHashText();
+        showState("copyFailBtn", false);
       };
       if (navigator.clipboard && navigator.clipboard.writeText) {
-        navigator.clipboard.writeText(text).then(finish, finish);
+        navigator.clipboard.writeText(text).then(onOk, onFail);
       } else {
-        finish();
+        onFail();
       }
     });
   }
@@ -925,7 +923,13 @@
     });
   }
   document.addEventListener("keydown", function (e) {
-    if (e.key === "Escape") closeLightbox();
+    if (!lightbox || lightbox.hidden) return;
+    if (e.key === "Escape") {
+      closeLightbox();
+    } else if (e.key === "Tab" && lbClose) {
+      e.preventDefault();
+      lbClose.focus();
+    }
   });
 
   /* ========================================================================

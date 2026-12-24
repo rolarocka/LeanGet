@@ -15,12 +15,7 @@
 </head>
 <body>
 
-<div class="ambient" aria-hidden="true">
-  <div class="ambient-grid"></div>
-  <div class="orb orb-1"></div>
-  <div class="orb orb-2"></div>
-  <div class="orb orb-3"></div>
-</div>
+<div class="ambient" aria-hidden="true"></div>
 
 <div class="scroll-rail" aria-hidden="true">
   <div class="scroll-rail-fill"></div>
@@ -67,7 +62,7 @@
 
       <h1 class="hero-enter d-2" data-i18n="heroTitle">Downloads at full speed. Zero bloat.</h1>
 
-      <p class="hero-lede hero-enter d-3" data-i18n="heroLede">Built in <strong>Rust</strong> for Windows 11 — native code, no Electron, no web runtime, no garbage collector. Each file streams over up to 8 parallel segments, interrupted downloads resume safely, and Chrome, Edge and Brave hand downloads straight over. Free and open source (GPL-3.0-only).</p>
+      <p class="hero-lede hero-enter d-3" data-i18n="heroLede">Built in <strong>Rust</strong> for Windows 11 — compiled native code without Electron or a garbage collector. Each file streams over up to 8 parallel segments, interrupted downloads resume safely, and Chrome, Edge and Brave hand downloads straight over. Free and open source (GPL-3.0-only).</p>
 
       <div class="cta-row hero-enter d-4">
         <a class="btn btn-primary" href="https://github.com/rolarocka/LeanGet/releases/latest" target="_blank" rel="noopener">
@@ -116,19 +111,19 @@
     <!-- METRIC STRIP -->
     <div class="metrics" aria-label="Key metrics">
       <div class="metrics-grid">
-        <div class="metric-card reveal d-1">
+        <div class="metric-item reveal d-1">
           <div class="metric-val" data-i18n="m1Val">~10 MB</div>
           <div class="metric-lbl" data-i18n="m1Lbl">Self-contained binary</div>
         </div>
-        <div class="metric-card reveal d-2">
+        <div class="metric-item reveal d-2">
           <div class="metric-val" data-i18n="m2Val">1–8</div>
           <div class="metric-lbl" data-i18n="m2Lbl">Parallel segments per file</div>
         </div>
-        <div class="metric-card reveal d-3">
+        <div class="metric-item reveal d-3">
           <div class="metric-val" data-i18n="m3Val">~370 KB</div>
           <div class="metric-lbl" data-i18n="m3Lbl">Browser native bridge</div>
         </div>
-        <div class="metric-card reveal d-4">
+        <div class="metric-item reveal d-4">
           <div class="metric-val" data-i18n="m4Val">0</div>
           <div class="metric-lbl" data-i18n="m4Lbl">Telemetry or trackers</div>
         </div>
@@ -138,9 +133,8 @@
     <!-- FEATURES BENTO -->
     <section id="features" class="block">
       <div class="sec-head reveal">
-        <span class="eyebrow" data-i18n="featEyebrow">Capabilities</span>
-        <h2 data-i18n="featTitle">Everything a modern download manager should be</h2>
-        <p class="sec-sub" data-i18n="featSub">Engineered for reliability, speed and calm Windows 11 integration — without accounts, popups or background bloat.</p>
+        <h2 data-i18n="featTitle">What LeanGet does</h2>
+        <p class="sec-sub" data-i18n="featSub">Built for Windows 11 with direct browser handoff, resume safety, and a small memory footprint.</p>
       </div>
 
       <div class="bento">
@@ -150,12 +144,6 @@
           </div>
           <h3 data-i18n="f1Title">Parallel segments with work-stealing</h3>
           <p data-i18n="f1Text">Up to 8 connections per file. When a segment finishes early, its worker splits the largest remaining range and takes the back half — so the last few percent never crawl while one slow connection finishes alone.</p>
-          <div class="mini-bars" aria-hidden="true">
-            <div class="mini-bar-row"><span></span></div>
-            <div class="mini-bar-row"><span></span></div>
-            <div class="mini-bar-row"><span></span></div>
-            <div class="mini-bar-row"><span></span></div>
-          </div>
         </article>
 
         <article class="spot-card bento-card span-2 reveal d-2">
@@ -170,7 +158,7 @@
           <div class="card-icon">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M2 12h20"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>
           </div>
-          <h3 data-i18n="f3Title">Seamless browser handoff</h3>
+          <h3 data-i18n="f3Title">Direct browser handoff</h3>
           <p data-i18n="f3Text">The Manifest V3 extension passes downloads of 1&nbsp;MB and up to LeanGet with cookies, referrer and user-agent, so login-gated files work cleanly. Right-click sends any link; <code>Alt+Click</code> lets the browser keep it. The Batch Link Grabber collects up to 200 filtered links per page. Cookies stay strictly in memory.</p>
         </article>
 
@@ -179,7 +167,7 @@
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M7 15h4"/><path d="M15 9h2"/></svg>
           </div>
           <h3 data-i18n="f4Title">Mini View &amp; tray mode</h3>
-          <p data-i18n="f4Text">A crisp always-on-top bar that snaps to screen edges and collapses into a pill when idle. Or close to tray: windows vanish, downloads keep flying.</p>
+          <p data-i18n="f4Text">A crisp always-on-top bar that snaps to screen edges and collapses into a pill when idle. Close to tray to hide the window while downloads keep running.</p>
         </article>
 
         <article class="spot-card bento-card span-3 reveal d-1">
@@ -195,7 +183,7 @@
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 8v13H3V8"/><path d="M1 3h22v5H1z"/><path d="M10 12h4"/></svg>
           </div>
           <h3 data-i18n="f6Title">Inspect remote ZIPs</h3>
-          <p data-i18n="f6Text">Browse the contents of a <code>.zip</code> on a server using small HTTP Range requests and extract only the entries you actually need.</p>
+          <p data-i18n="f6Text">Browse the contents of a <code>.zip</code> on a server using small HTTP Range requests and extract only the entries you need.</p>
         </article>
 
         <article class="spot-card bento-card span-3 reveal d-2">
@@ -211,13 +199,13 @@
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20.42 4.58a5.4 5.4 0 0 0-7.65 0l-.77.78-.77-.78a5.4 5.4 0 0 0-7.65 0C1.46 6.7 1.33 10.28 4 13l8 8 8-8c2.67-2.72 2.54-6.3.42-8.42z"/></svg>
           </div>
           <h3 data-i18n="f8Title">Polite to servers</h3>
-          <p data-i18n="f8Text">Retries respect <code>Retry-After</code>, hosts returning <code>429</code> or <code>503</code> back off automatically, and expired signed links fall back gracefully instead of failing outright.</p>
+          <p data-i18n="f8Text">Retries honor <code>Retry-After</code>, hosts returning <code>429</code> or <code>503</code> back off automatically, and expired signed links can be replaced without losing partial data.</p>
         </article>
       </div>
 
       <h3 class="details-heading reveal" data-i18n="featMoreTitle">Built for real daily use</h3>
       <div class="details-grid">
-        <div class="detail-item reveal d-1"><h4 data-i18n="f9Title">Site rules per domain</h4><p data-i18n="f9Text">Configure behavior per domain so individual hosts follow their own rules instead of one rigid global preset.</p></div>
+        <div class="detail-item reveal d-1"><h4 data-i18n="f9Title">Site rules per domain</h4><p data-i18n="f9Text">Set max connections, target subfolder, and Mini View behavior per domain.</p></div>
         <div class="detail-item reveal d-2"><h4 data-i18n="f10Title">Auto-extract archives</h4><p data-i18n="f10Text"><code>ZIP</code>, <code>TAR.GZ</code>, <code>TGZ</code> and <code>TAR</code> extract automatically on completion — path-traversal safe, with optional Recycle Bin cleanup.</p></div>
         <div class="detail-item reveal d-1"><h4 data-i18n="f11Title">Mark of the Web</h4><p data-i18n="f11Text">Every downloaded and extracted file receives NTFS <code>Zone.Identifier</code> metadata, just like a browser, so Windows and Office apply their usual protections.</p></div>
         <div class="detail-item reveal d-2"><h4 data-i18n="f12Title">Taskbar progress &amp; flash</h4><p data-i18n="f12Text">Overall progress tracks right on the Windows taskbar button and flashes on completion — no need to keep the window open in front.</p></div>
@@ -233,9 +221,8 @@
     <!-- INTERACTIVE SEGMENT COCKPIT -->
     <section id="speed" class="block">
       <div class="sec-head reveal">
-        <span class="eyebrow" data-i18n="labEyebrow">Live Engine Model</span>
-        <h2 data-i18n="labTitle">Watch work-stealing in action</h2>
-        <p class="sec-sub" data-i18n="labSub">An interactive illustration of how LeanGet keeps all segments busy — pick a segment count and press run.</p>
+        <h2 data-i18n="labTitle">How work-stealing splits a download</h2>
+        <p class="sec-sub" data-i18n="labSub">An interactive model of how LeanGet keeps active segments busy — pick a segment count and run it.</p>
       </div>
 
       <div class="lab-layout">
@@ -288,7 +275,6 @@
     <!-- WHY RUST -->
     <section id="rust" class="block">
       <div class="sec-head reveal">
-        <span class="eyebrow" data-i18n="rustEyebrow">Architecture</span>
         <h2 data-i18n="rustTitle">Built in Rust. On purpose.</h2>
         <p class="sec-sub" data-i18n="rustSub">Rust compiles to lean native Windows code and guarantees memory safety at compile time — <em>without</em> a garbage collector.</p>
       </div>
@@ -296,7 +282,7 @@
       <div class="rust-grid">
         <article class="spot-card bento-card reveal d-1">
           <h3 data-i18n="r1Title">Native, not a web page in a box</h3>
-          <p data-i18n="r1Text">No Electron, no bundled Chromium, no .NET runtime. One ~10 MB executable with a GPU-rendered GPUI interface — fast to launch and right at home on Windows 11.</p>
+          <p data-i18n="r1Text">One ~10 MB executable with a GPU-rendered GPUI interface — runs directly on Windows 11 without Electron, Chromium, or .NET.</p>
         </article>
         <article class="spot-card bento-card reveal d-2">
           <h3 data-i18n="r2Title">Memory safety with zero GC pauses</h3>
@@ -316,7 +302,6 @@
     <!-- SPECS -->
     <section id="specs" class="block">
       <div class="sec-head reveal">
-        <span class="eyebrow" data-i18n="specEyebrow">Specifications</span>
         <h2 data-i18n="specTitle">The technical short version</h2>
       </div>
 
@@ -329,8 +314,8 @@
           <div class="spec-row"><span class="spec-k" data-i18n="sp4k">Browser</span><span class="spec-v" data-i18n="sp4v">Chrome, Edge, Brave — MV3 extension + <span class="mono">~370 KB</span> bridge.</span></div>
           <div class="spec-row"><span class="spec-k" data-i18n="sp5k">Interface</span><span class="spec-v" data-i18n="sp5v">GPUI (GPU-rendered), Mica/Acrylic, light &amp; dark themes.</span></div>
           <div class="spec-row"><span class="spec-k" data-i18n="sp6k">Your data</span><span class="spec-v" data-i18n="sp6v">Local only in <code>%APPDATA%\LeanGet\</code>. Nothing uploaded.</span></div>
-          <div class="spec-row"><span class="spec-k" data-i18n="sp7k">Telemetry</span><span class="spec-v" data-i18n="sp7v">None. No analytics, no crash uploads, no ad IDs.</span></div>
-          <div class="spec-row"><span class="spec-k" data-i18n="sp8k">License</span><span class="spec-v" data-i18n="sp8v">GPL-3.0-only. Free, no paid tier, no ads.</span></div>
+          <div class="spec-row"><span class="spec-k" data-i18n="sp7k">Telemetry</span><span class="spec-v" data-i18n="sp7v">None (zero analytics, crash uploads, or ad IDs).</span></div>
+          <div class="spec-row"><span class="spec-k" data-i18n="sp8k">License</span><span class="spec-v" data-i18n="sp8v">GPL-3.0-only. Free and ad-free.</span></div>
           <div class="spec-row"><span class="spec-k" data-i18n="sp9k">Updates</span><span class="spec-v" data-i18n="sp9v"><span class="mono">Velopack</span> per-user install, no admin, signed delta updates.</span></div>
         </div>
       </div>
@@ -339,7 +324,6 @@
     <!-- SCREENSHOTS SHOWCASE -->
     <section id="screenshots" class="block">
       <div class="sec-head reveal">
-        <span class="eyebrow" data-i18n="galEyebrow">Interface</span>
         <h2 data-i18n="galTitle">Clean in every theme</h2>
         <p class="sec-sub" data-i18n="galSub">Ten theme presets, ten accent colors, custom hex palettes, Mica or Acrylic backdrop. Full keyboard navigation.</p>
       </div>
@@ -356,11 +340,11 @@
           </div>
           <span class="compare-badge compare-badge-l" data-i18n="cmpDark">Dark</span>
           <span class="compare-badge compare-badge-r" data-i18n="cmpLight">Light</span>
+          <input class="compare-range" id="compare-range" type="range" min="0" max="100" value="54" data-i18n-attr="aria-label:cmpSliderAria" aria-label="Compare dark and light theme screenshots">
           <div class="compare-divider" aria-hidden="true"></div>
           <div class="compare-handle" aria-hidden="true">
             <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18-6-6 6-6"/><path d="m15 6 6 6-6 6"/></svg>
           </div>
-          <input class="compare-range" id="compare-range" type="range" min="0" max="100" value="54" data-i18n-attr="aria-label:cmpSliderAria" aria-label="Compare dark and light theme screenshots">
         </div>
       </div>
 
@@ -398,14 +382,13 @@
     <!-- PRIVACY -->
     <section id="privacy" class="block">
       <div class="sec-head reveal">
-        <span class="eyebrow" data-i18n="privEyebrow">Privacy</span>
-        <h2 data-i18n="privTitle">Silent by design</h2>
+        <h2 data-i18n="privTitle">What LeanGet connects to</h2>
         <p class="sec-sub" data-i18n="privSub">LeanGet connects to the servers you download from, to a proxy if you configure one, and to GitHub only when you click <em>Check for updates</em>. That is the entire list.</p>
       </div>
 
       <div class="privacy-grid">
-        <div class="spot-card privacy-card reveal d-1"><p data-i18n="c1"><b>No telemetry.</b> No usage analytics, crash uploads, advertising IDs or device fingerprints.</p></div>
-        <div class="spot-card privacy-card reveal d-2"><p data-i18n="c2"><b>No account.</b> No login, no license server, no background startup ping.</p></div>
+        <div class="spot-card privacy-card reveal d-1"><p data-i18n="c1"><b>No telemetry.</b> Usage analytics, crash uploads, advertising IDs, and fingerprints are never collected.</p></div>
+        <div class="spot-card privacy-card reveal d-2"><p data-i18n="c2"><b>No account.</b> Starts offline with zero login prompts, license servers, or startup pings.</p></div>
         <div class="spot-card privacy-card reveal d-3"><p data-i18n="c3"><b>Cookies stay in memory.</b> Session cookies from your browser never touch disk and stay on their origin domain.</p></div>
         <div class="spot-card privacy-card reveal d-1"><p data-i18n="c4"><b>Secrets stay sealed.</b> Signed URLs are redacted in logs; referrers and proxy credentials are DPAPI-sealed at rest.</p></div>
         <div class="spot-card privacy-card reveal d-2"><p data-i18n="c5"><b>Updates are manual.</b> Checked only when you click, verified against an Ed25519-signed feed.</p></div>
@@ -418,7 +401,6 @@
     <!-- INSTALL -->
     <section id="install" class="block">
       <div class="sec-head reveal">
-        <span class="eyebrow" data-i18n="instEyebrow">Get Started</span>
         <h2 data-i18n="instTitle">Install in under a minute</h2>
         <p class="sec-sub" data-i18n="instSub">Windows 11, x64. Per-user Velopack installer or portable ZIP — both on GitHub Releases with SHA-256 checksums.</p>
       </div>
@@ -461,12 +443,11 @@
     <!-- FAQ -->
     <section id="faq" class="block">
       <div class="sec-head reveal">
-        <span class="eyebrow" data-i18n="faqEyebrow">FAQ</span>
         <h2 data-i18n="faqTitle">Common questions</h2>
       </div>
 
       <div class="faq-list reveal">
-        <details><summary><span data-i18n="q1">Is it really free?</span><span class="faq-plus" aria-hidden="true">+</span></summary><p data-i18n="a1">Yes. Free software under the GNU General Public License v3.0 only — no ads, no paid tier, no account.</p></details>
+        <details><summary><span data-i18n="q1">Is it really free?</span><span class="faq-plus" aria-hidden="true">+</span></summary><p data-i18n="a1">Yes. Free software under the GNU General Public License v3.0 only — free of ads, paid tiers, and accounts.</p></details>
         <details><summary><span data-i18n="q2">Which browsers are supported?</span><span class="faq-plus" aria-hidden="true">+</span></summary><p data-i18n="a2">Chrome, Edge and Brave, via a Manifest V3 extension and Native Messaging.</p></details>
         <details><summary><span data-i18n="q3">Installer or portable ZIP?</span><span class="faq-plus" aria-hidden="true">+</span></summary><p data-i18n="a3">The installer sets up the browser bridge and delta updates; portable keeps everything beside the executable.</p></details>
         <details><summary><span data-i18n="q4">Where does my data live?</span><span class="faq-plus" aria-hidden="true">+</span></summary><p data-i18n="a4">Under <code>%APPDATA%\LeanGet\</code> — config, queue, log.</p></details>
@@ -480,7 +461,6 @@
     <!-- CHANGELOG TIMELINE -->
     <section id="changelog" class="block">
       <div class="sec-head reveal">
-        <span class="eyebrow" data-i18n="clEyebrow">Releases</span>
         <h2 data-i18n="clTitle">Changelog</h2>
         <p class="sec-sub" data-i18n="clSub">The latest releases at a glance. The full history lives in the repository.</p>
       </div>
@@ -527,8 +507,8 @@
     <!-- FINAL CTA -->
     <section class="block">
       <div class="spot-card final-cta reveal reveal-scale">
-        <h2 data-i18n="aboutTitle">Built independently. Ready for Windows 11.</h2>
-        <p data-i18n="aboutText">LeanGet is written by <b>one person</b> — rolarocka, in Osnabrück, Germany. No company, no investors, nothing to sell you.</p>
+        <h2 data-i18n="aboutTitle">Built by one developer.</h2>
+        <p data-i18n="aboutText">LeanGet is written by <b>one person</b> — rolarocka, in Osnabrück, Germany. Independent, self-funded, and free.</p>
         <div class="cta-row">
           <a class="btn btn-primary" href="https://github.com/rolarocka/LeanGet/releases/latest" target="_blank" rel="noopener">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M5 21h14"/></svg>
@@ -758,7 +738,7 @@
   </div>
 </footer>
 
-<div class="lightbox" id="lightbox" role="dialog" aria-modal="true" hidden>
+<div class="lightbox" id="lightbox" role="dialog" aria-modal="true" aria-labelledby="lightbox-cap" hidden>
   <button class="lightbox-close" id="lightbox-close" type="button" data-i18n-attr="aria-label:closeLightbox" aria-label="Close image preview">×</button>
   <div class="lightbox-inner">
     <img id="lightbox-img" src="assets/main-dark.png" alt="">
