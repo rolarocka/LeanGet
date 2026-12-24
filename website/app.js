@@ -19,16 +19,14 @@
       navChangelog: "Changelog",
       navDownload: "Download",
       langLabel: "Language",
+      skipToContent: "Skip to content",
 
-      heroBadge: "v0.5.3 released · Native Rust · Zero telemetry",
       heroTitle: "Downloads at full speed. Zero bloat.",
       heroLede: "Built in <strong>Rust</strong> for Windows 11 — compiled native code without Electron or a garbage collector. Each file streams over up to 8 parallel segments, interrupted downloads resume safely, and Chrome, Edge and Brave hand downloads straight over. Free and open source (GPL-3.0-only).",
       heroDownload: "Download for Windows",
       heroSource: "Source on GitHub",
       heroMeta: "v0.5.3 · Windows 11 (x64) · native Rust · ~10 MB · GPL-3.0-only · no account",
       heroNote: "<b>Heads-up: Windows SmartScreen will probably warn you.</b> LeanGet is <em>not code-signed yet</em>, so a fresh download may show “Windows protected your PC” with an unknown publisher. That warning is expected for an unsigned app. Click <em>More info → Run anyway</em> — or verify the SHA-256 first. <a href=\"#install\">How to check ↓</a>",
-      pillSpeedVal: "Up to 8×",
-      pillSpeedLbl: "Work-stealing segments",
       capMain: "Main window, dark theme. Every progress bar splits into live segments; the status bar shows combined speed and sparkline.",
       altMainDark: "LeanGet main window in the dark theme: three active downloads with per-segment progress bars, two completed downloads and one failed download",
       altMainLight: "LeanGet main window in the light theme",
@@ -230,16 +228,14 @@
       navChangelog: "Changelog",
       navDownload: "Download",
       langLabel: "Sprache",
+      skipToContent: "Zum Inhalt springen",
 
-      heroBadge: "v0.5.3 veröffentlicht · Natives Rust · Null Telemetrie",
       heroTitle: "Downloads mit voller Kraft. Ohne Ballast.",
       heroLede: "Gebaut in <strong>Rust</strong> für Windows 11 — kompilierter nativer Code ohne Electron oder Garbage Collector. Jede Datei lädt über bis zu 8 parallele Segmente, unterbrochene Downloads setzen sicher fort, und Chrome, Edge und Brave übergeben Downloads direkt. Kostenlos und Open Source (GPL-3.0-only).",
       heroDownload: "Für Windows herunterladen",
       heroSource: "Quellcode auf GitHub",
       heroMeta: "v0.5.3 · Windows 11 (x64) · natives Rust · ~10 MB · GPL-3.0-only · kein Konto",
       heroNote: "<b>Vorab: Windows SmartScreen wird dich wahrscheinlich warnen.</b> LeanGet ist <em>noch nicht code-signiert</em>, daher zeigt Windows bei einem frischen Download möglicherweise „Windows hat Ihren PC geschützt“ mit unbekanntem Herausgeber. Diese Warnung ist bei einer unsignierten App zu erwarten. Klicke auf <em>Weitere Informationen → Trotzdem ausführen</em> — oder prüfe vorher die SHA-256. <a href=\"#install\">So geht die Prüfung ↓</a>",
-      pillSpeedVal: "Bis zu 8×",
-      pillSpeedLbl: "Work-Stealing-Segmente",
       capMain: "Hauptfenster im dunklen Design. Jeder Fortschrittsbalken teilt sich in Live-Segmente auf; die Statuszeile zeigt Gesamtgeschwindigkeit und Sparkline.",
       altMainDark: "LeanGet-Hauptfenster im dunklen Design: drei aktive Downloads mit Fortschrittsbalken je Segment, zwei abgeschlossene Downloads und ein fehlgeschlagener Download",
       altMainLight: "LeanGet-Hauptfenster im hellen Design",
@@ -523,37 +519,32 @@
   var railFill = document.querySelector(".scroll-rail-fill");
   var stageFrame = document.querySelector(".stage-frame");
   var floatMini = document.querySelector(".float-mini");
-  var floatPill = document.querySelector(".float-pill");
   var scrollTicking = false;
 
+  var hasScrollTimeline = window.CSS && CSS.supports && CSS.supports("(animation-timeline: scroll()) and (animation-range: entry)");
   function updateScrollEffects() {
     scrollTicking = false;
     var y = window.scrollY || window.pageYOffset || 0;
     var docH = document.documentElement.scrollHeight - window.innerHeight;
     var ratio = docH > 0 ? Math.min(1, Math.max(0, y / docH)) : 0;
 
-    if (railFill) railFill.style.transform = "scaleX(" + ratio.toFixed(4) + ")";
-    if (nav) nav.classList.toggle("is-scrolled", y > 24);
+    if (railFill && (reduced || !hasScrollTimeline)) railFill.style.transform = "scaleX(" + ratio.toFixed(4) + ")";
+    if (nav) nav.classList.toggle("is-scrolled", y > 16);
 
-    if (!reduced && stageFrame) {
-      var heroP = Math.min(1, Math.max(0, y / 520));
-      var rotX = (1 - heroP) * 7.5;
-      var sc = 0.955 + heroP * 0.045;
-      stageFrame.style.transform = "rotateX(" + rotX.toFixed(2) + "deg) scale(" + sc.toFixed(4) + ")";
+    if (!reduced && stageFrame && window.innerWidth > 900) {
+      var heroP = Math.min(1, Math.max(0, y / 600));
+      var sy = heroP * 18;
+      stageFrame.style.transform = "translate3d(0, " + sy.toFixed(1) + "px, 0)";
+    } else if (stageFrame) {
+      stageFrame.style.transform = "";
     }
 
     if (!reduced && floatMini && window.innerWidth > 720) {
-      var dy = Math.min(24, y * -0.04);
-      floatMini.style.transform = "translate3d(0, " + dy.toFixed(1) + "px, 0)";
+      var dy = Math.min(28, y * -0.055);
+      var dx = Math.min(16, y * 0.02);
+      floatMini.style.transform = "translate3d(" + dx.toFixed(1) + "px, " + dy.toFixed(1) + "px, 0)";
     } else if (floatMini) {
       floatMini.style.transform = "";
-    }
-
-    if (!reduced && floatPill && window.innerWidth > 1020) {
-      var py = Math.min(22, y * -0.03);
-      floatPill.style.transform = "translate3d(0, " + py.toFixed(1) + "px, 0)";
-    } else if (floatPill) {
-      floatPill.style.transform = "";
     }
 
     if (typeof updateNavSpy === "function") updateNavSpy(y);
@@ -604,19 +595,6 @@
     });
   }
   updateNavSpy(window.scrollY || 0);
-
-  /* ========================================================================
-     Cursor Spotlight Glow on Glass Bento Cards
-     ======================================================================== */
-  if (!reduced && window.matchMedia("(pointer: fine)").matches) {
-    document.querySelectorAll(".spot-card").forEach(function (card) {
-      card.addEventListener("pointermove", function (e) {
-        var r = card.getBoundingClientRect();
-        card.style.setProperty("--mx", (e.clientX - r.left).toFixed(1) + "px");
-        card.style.setProperty("--my", (e.clientY - r.top).toFixed(1) + "px");
-      });
-    });
-  }
 
   /* ========================================================================
      Interactive Dark / Light Screenshot Comparison Slider
