@@ -23,8 +23,8 @@ use crate::ui::icon;
 use crate::ui::theme::{ThemeCache, ThemeTokens, metrics};
 use crate::ui::{
     AppMode, SharedAppContext, SpeedDisplay, extract_urls_from_external_paths, finalizing_label,
-    format_eta, format_speed, hwnd_from_window, is_activation_key, push_format_bytes,
-    push_format_eta, push_format_speed, text_tooltip, tnum, unix_now_secs,
+    format_eta, format_speed, hwnd_from_window, push_format_bytes, push_format_eta,
+    push_format_speed, text_tooltip, tnum, unix_now_secs,
 };
 
 pub const MINI_WIDTH_PX: f32 = 300.0;
@@ -547,13 +547,9 @@ impl Render for MiniView {
                 .on_action(cx.listener(Self::on_focus_next))
                 .on_action(cx.listener(Self::on_focus_prev))
                 .when(pill_focused, |el| el.border_color(theme.accent))
-                .on_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, window, cx| {
+                .on_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, window, _cx| {
                     if ev.keystroke.key.as_str() == "escape" {
                         this.mini_hide_to_tray(window);
-                    } else if is_activation_key(ev) {
-                        this.last_active_at = Instant::now();
-                        this.hovered = true;
-                        cx.notify();
                     }
                 }))
                 .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
@@ -917,9 +913,6 @@ impl Render for MiniView {
                                             "escape" => this.mini_hide_to_tray(window),
                                             "up" | "+" => this.mini_adjust_opacity(5, cx),
                                             "down" | "-" => this.mini_adjust_opacity(-5, cx),
-                                            _ if is_activation_key(ev) => {
-                                                this.mini_toggle_opacity(cx)
-                                            }
                                             _ => {}
                                         }
                                     },
@@ -963,8 +956,6 @@ impl Render for MiniView {
                                         |this, ev: &gpui::KeyDownEvent, window, _cx| {
                                             if ev.keystroke.key.as_str() == "escape" {
                                                 this.mini_hide_to_tray(window);
-                                            } else if is_activation_key(ev) {
-                                                this.mini_toggle_pause_all();
                                             }
                                         },
                                     )),
@@ -987,12 +978,9 @@ impl Render for MiniView {
                                     this.mini_expand(window);
                                 }))
                                 .on_key_down(cx.listener(
-                                    |this, ev: &gpui::KeyDownEvent, window, cx| {
+                                    |this, ev: &gpui::KeyDownEvent, window, _cx| {
                                         if ev.keystroke.key.as_str() == "escape" {
                                             this.mini_hide_to_tray(window);
-                                        } else if is_activation_key(ev) {
-                                            this.mini_expand(window);
-                                            cx.notify();
                                         }
                                     },
                                 )),
@@ -1019,9 +1007,7 @@ impl Render for MiniView {
                                 }))
                                 .on_key_down(cx.listener(
                                     |this, ev: &gpui::KeyDownEvent, window, _cx| {
-                                        if ev.keystroke.key.as_str() == "escape"
-                                            || is_activation_key(ev)
-                                        {
+                                        if ev.keystroke.key.as_str() == "escape" {
                                             this.mini_hide_to_tray(window);
                                         }
                                     },

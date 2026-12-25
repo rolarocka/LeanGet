@@ -47,11 +47,6 @@ pub(crate) fn icon(path: &'static str, color: gpui::Hsla) -> gpui::AnyElement {
         .into_any_element()
 }
 
-/// Enter or Space activates a focused button-like control.
-pub fn is_activation_key(ev: &gpui::KeyDownEvent) -> bool {
-    matches!(ev.keystroke.key.as_str(), "enter" | "space")
-}
-
 /// Enables tabular numerals so dynamic numbers (speed, sizes, timers) keep a stable width.
 pub fn tnum<E: gpui::Styled>(mut el: E) -> E {
     use std::sync::LazyLock;

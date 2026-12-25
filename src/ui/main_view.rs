@@ -27,7 +27,7 @@ use crate::ui::zip_preview::ZipPreviewController;
 use crate::ui::{
     AppMode, FOCUS_MODE_BPS, SharedAppContext, SpeedDisplay, detect_direct_download_url,
     extract_http_urls, extract_urls_from_external_paths, format_speed, hwnd_from_window,
-    is_activation_key, text_tooltip, tnum, unix_now_secs,
+    text_tooltip, tnum, unix_now_secs,
 };
 
 actions!(
@@ -1823,13 +1823,6 @@ impl Render for MainView {
                                     .tab_stop(true)
                                     .hover(|s| s.bg(theme.primary_hover))
                                     .active(|s| s.bg(theme.primary_hover))
-                                    .on_key_down(cx.listener(
-                                        |this, ev: &gpui::KeyDownEvent, _, cx| {
-                                            if is_activation_key(ev) {
-                                                this.submit_url_bar(cx);
-                                            }
-                                        },
-                                    ))
                                     .on_click(cx.listener(|this, _, _, cx| this.submit_url_bar(cx)))
                                     .child("Download"),
                             ),
@@ -1898,14 +1891,6 @@ impl Render for MainView {
                                                 .hover(move |s| {
                                                     s.bg(seg_active_bg).text_color(theme.text_primary)
                                                 })
-                                                .on_key_down(cx.listener(
-                                                    move |this, ev: &gpui::KeyDownEvent, _, cx| {
-                                                        if is_activation_key(ev) {
-                                                            this.status_filter = filter;
-                                                            cx.notify();
-                                                        }
-                                                    },
-                                                ))
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     this.status_filter = filter;
                                                     cx.notify();
@@ -1940,13 +1925,6 @@ impl Render for MainView {
                                                         .text_color(theme.warning)
                                                         .track_focus(&retry_handle)
                                                         .tab_stop(true)
-                                                        .on_key_down(cx.listener(
-                                                            |this, ev: &gpui::KeyDownEvent, _, _| {
-                                                                if is_activation_key(ev) {
-                                                                    this.shared.engine.retry_failed();
-                                                                }
-                                                            },
-                                                        ))
                                                         .on_click(cx.listener(|this, _, _, _| {
                                                             this.shared.engine.retry_failed();
                                                         })),
@@ -1967,13 +1945,6 @@ impl Render for MainView {
                                                         })
                                                         .track_focus(&clear_handle)
                                                         .tab_stop(true)
-                                                        .on_key_down(cx.listener(
-                                                            |this, ev: &gpui::KeyDownEvent, _, cx| {
-                                                                if is_activation_key(ev) {
-                                                                    this.on_clear_completed_click(cx);
-                                                                }
-                                                            },
-                                                        ))
                                                         .on_click(cx.listener(|this, _, _, cx| {
                                                             this.on_clear_completed_click(cx);
                                                         })),
@@ -2008,8 +1979,6 @@ impl Render for MainView {
                     })
                     .when_some(self.duplicate_prompt.clone(), |el, (existing, pending_url)| {
                         let open_existing = existing.target_path.clone();
-                        let open_existing_key = open_existing.clone();
-                        let pending_url_key = pending_url.clone();
                         el.child(
                             div()
                                 .flex()
@@ -2053,14 +2022,6 @@ impl Render for MainView {
                                                 &dup_open_handle,
                                                 dup_open_handle.is_focused(window),
                                                 theme,
-                                                cx,
-                                                move |this, cx| {
-                                                    this.pending_focus_restore =
-                                                        Some(this.url_input.read(cx).focus_handle(cx));
-                                                    shell::open_file(open_existing_key.clone());
-                                                    this.duplicate_prompt = None;
-                                                    cx.notify();
-                                                },
                                             ),
                                         )
                                         .child(
@@ -2078,15 +2039,6 @@ impl Render for MainView {
                                                 &dup_again_handle,
                                                 dup_again_handle.is_focused(window),
                                                 theme,
-                                                cx,
-                                                move |this, cx| {
-                                                    this.pending_focus_restore =
-                                                        Some(this.url_input.read(cx).focus_handle(cx));
-                                                    this.add_urls_forced_async(
-                                                        &pending_url_key,
-                                                        cx,
-                                                    );
-                                                },
                                             ),
                                         )
                                         .child(
@@ -2109,13 +2061,6 @@ impl Render for MainView {
                                                 &dup_dismiss_handle,
                                                 dup_dismiss_handle.is_focused(window),
                                                 theme,
-                                                cx,
-                                                |this, cx| {
-                                                    this.pending_focus_restore =
-                                                        Some(this.url_input.read(cx).focus_handle(cx));
-                                                    this.duplicate_prompt = None;
-                                                    cx.notify();
-                                                },
                                             ),
                                         ),
                                 ),
@@ -2159,25 +2104,12 @@ impl Render for MainView {
                                     &power_cancel_handle,
                                     power_cancel_handle.is_focused(window),
                                     theme,
-                                    cx,
-                                    |this, cx| {
-                                        this.pending_focus_restore =
-                                            Some(this.url_input.read(cx).focus_handle(cx));
-                                        this.shared.cancel_power_countdown();
-                                        this.shared.set_after_completion_action(
-                                            AfterCompletionAction::None,
-                                        );
-                                        this.power_countdown = None;
-                                        cx.notify();
-                                    },
                                 )),
                         )
                     })
                     .when_some(clipboard_suggestion, |el, (clip_url, clip_name)| {
                         let url_add = clip_url.clone();
-                        let url_add_key = url_add.clone();
                         let url_dismiss = clip_url.clone();
-                        let url_dismiss_key = url_dismiss.clone();
                         el.child(
                             div()
                                 .flex()
@@ -2213,13 +2145,6 @@ impl Render for MainView {
                                     &clip_add_handle,
                                     clip_add_handle.is_focused(window),
                                     theme,
-                                    cx,
-                                    move |this, cx| {
-                                        this.pending_focus_restore =
-                                            Some(this.url_input.read(cx).focus_handle(cx));
-                                        this.add_urls_from_text_async(&url_add_key, false, cx);
-                                        this.dismiss_clipboard_url(url_add_key.clone(), cx);
-                                    },
                                 ))
                                 .child(focus_button(
                                     div()
@@ -2245,12 +2170,6 @@ impl Render for MainView {
                                     &clip_dismiss_handle,
                                     clip_dismiss_handle.is_focused(window),
                                     theme,
-                                    cx,
-                                    move |this, cx| {
-                                        this.pending_focus_restore =
-                                            Some(this.url_input.read(cx).focus_handle(cx));
-                                        this.dismiss_clipboard_url(url_dismiss_key.clone(), cx);
-                                    },
                                 )),
                         )
                     }),
@@ -2308,13 +2227,6 @@ impl Render for MainView {
                                             })
                                             .track_focus(&empty_handle)
                                             .tab_stop(true)
-                                            .on_key_down(cx.listener(
-                                                |this, ev: &gpui::KeyDownEvent, _, cx| {
-                                                    if is_activation_key(ev) {
-                                                        this.run_empty_action(cx);
-                                                    }
-                                                },
-                                            ))
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.run_empty_action(cx);
                                             }))
@@ -2390,13 +2302,6 @@ impl Render for MainView {
                                     })
                                     .track_focus(&after_handle)
                                     .tab_stop(true)
-                                    .on_key_down(cx.listener(
-                                        |this, ev: &gpui::KeyDownEvent, _, cx| {
-                                            if is_activation_key(ev) {
-                                                this.toggle_after_hook(cx);
-                                            }
-                                        },
-                                    ))
                                     .on_click(cx.listener(|this, _, _, cx| this.toggle_after_hook(cx)))
                                     .tooltip(text_tooltip(
                                         theme,
@@ -2412,13 +2317,6 @@ impl Render for MainView {
                                         })
                                         .track_focus(&speed_handle)
                                         .tab_stop(true)
-                                        .on_key_down(cx.listener(
-                                            |this, ev: &gpui::KeyDownEvent, _, cx| {
-                                                if is_activation_key(ev) {
-                                                    this.toggle_speed_menu(cx);
-                                                }
-                                            },
-                                        ))
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.toggle_speed_menu(cx);
                                         })),
@@ -2431,13 +2329,6 @@ impl Render for MainView {
                                     })
                                     .track_focus(&mini_handle)
                                     .tab_stop(true)
-                                    .on_key_down(cx.listener(
-                                        |this, ev: &gpui::KeyDownEvent, _, _| {
-                                            if is_activation_key(ev) {
-                                                this.shared.request_mode(AppMode::Mini);
-                                            }
-                                        },
-                                    ))
                                     .on_click(cx.listener(|this, _, _, _| {
                                         this.shared.request_mode(AppMode::Mini);
                                     })),
@@ -2449,13 +2340,6 @@ impl Render for MainView {
                                     })
                                     .track_focus(&settings_handle)
                                     .tab_stop(true)
-                                    .on_key_down(cx.listener(
-                                        |this, ev: &gpui::KeyDownEvent, window, cx| {
-                                            if is_activation_key(ev) {
-                                                this.open_settings(window, cx);
-                                            }
-                                        },
-                                    ))
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.open_settings(window, cx);
                                     })),

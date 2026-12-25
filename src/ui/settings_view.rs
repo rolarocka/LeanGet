@@ -31,7 +31,7 @@ use crate::io::native_host_reg::RegistrationStatus;
 use crate::ui::shell;
 use crate::ui::text_input::TextInput;
 use crate::ui::theme::ThemeTokens;
-use crate::ui::{AppMode, SharedAppContext, hwnd_from_window, is_activation_key, text_tooltip};
+use crate::ui::{AppMode, SharedAppContext, hwnd_from_window, text_tooltip};
 
 /// Registration status touches the registry and filesystem; refresh it at most this often.
 const REGISTRATION_STATUS_TTL: Duration = Duration::from_secs(2);
@@ -476,7 +476,7 @@ impl SettingsView {
         theme: ThemeTokens,
         window: &Window,
         cx: &mut Context<Self>,
-        activate: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + Clone + 'static,
+        activate: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
     ) -> gpui::Stateful<gpui::Div> {
         let key: SharedString = id.into();
         self.control_cards.insert(key.clone(), self.current_card);
@@ -484,19 +484,11 @@ impl SettingsView {
         let focused = handle.is_focused(window);
         let _ = active;
         let ring = theme.text_primary;
-        let on_click = activate.clone();
         el.track_focus(&handle)
             .tab_stop(true)
             .when(focused, |el| el.border_color(ring))
-            .on_key_down(
-                cx.listener(move |this, ev: &gpui::KeyDownEvent, window, cx| {
-                    if is_activation_key(ev) {
-                        activate(this, window, cx);
-                    }
-                }),
-            )
             .on_click(cx.listener(move |this, _: &gpui::ClickEvent, window, cx| {
-                on_click(this, window, cx);
+                activate(this, window, cx);
             }))
     }
 
@@ -1403,14 +1395,6 @@ impl SettingsView {
                             })
                             .hover(|s| s.bg(theme.surface_hover))
                             .active(|s| s.bg(theme.surface_hover).border_color(theme.accent))
-                            .on_key_down({
-                                let on_back = std::rc::Rc::clone(&on_back);
-                                cx.listener(move |_, ev: &gpui::KeyDownEvent, window, cx| {
-                                    if is_activation_key(ev) {
-                                        on_back(window, cx);
-                                    }
-                                })
-                            })
                             .on_click({
                                 let on_back = std::rc::Rc::clone(&on_back);
                                 cx.listener(move |_, _, window, cx| on_back(window, cx))
@@ -1512,13 +1496,6 @@ impl SettingsView {
                     .hover(|s| s.bg(theme.surface_hover).text_color(theme.text_primary))
                     .track_focus(&handle)
                     .tab_stop(true)
-                    .on_key_down(
-                        cx.listener(move |this, ev: &gpui::KeyDownEvent, window, cx| {
-                            if is_activation_key(ev) {
-                                go(this, window, cx);
-                            }
-                        }),
-                    )
                     .on_click(cx.listener(move |this, _: &gpui::ClickEvent, window, cx| {
                         go(this, window, cx);
                     }))

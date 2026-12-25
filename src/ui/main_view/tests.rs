@@ -820,3 +820,84 @@ fn context_menu_trap_bounds_match_rendered_item_order() {
         ("ctx-toggle", "ctx-remove")
     );
 }
+
+// Regression: GPUI 0.2.2's `on_click` natively fires `ClickEvent::Keyboard`
+// on `KeyUpEvent("enter" | "space")` when focused. A duplicate `on_key_down`
+// handler in `context_menu_item` caused `ctx-inspect-zip` to open the ZIP
+// picker on `KeyDown` and move focus to `zip-close-btn`, where the matching
+// `KeyUp` 3 ms later immediately clicked Close (and could double-fire
+// `ctx-remove`).
+#[test]
+fn context_menu_item_uses_on_click_without_duplicate_key_down() {
+    let src = include_str!("widgets.rs");
+    let start = src
+        .find("pub(super) fn context_menu_item(")
+        .expect("context_menu_item function must exist");
+    let end = src[start..]
+        .find("pub(super) fn status_button(")
+        .expect("status_button boundary must exist");
+    let body = &src[start..start + end];
+    assert!(
+        body.contains(".on_click("),
+        "context_menu_item must handle activation via GPUI's native on_click"
+    );
+    assert!(
+        !body.contains(".on_key_down("),
+        "context_menu_item must not duplicate activation on KeyDown (leaks KeyUp across focus changes)"
+    );
+    assert!(
+        !body.contains("is_activation_key("),
+        "context_menu_item must rely on GPUI's KeyUp Enter/Space click dispatch"
+    );
+}
+
+// Regression: every focusable control in LeanGet uses GPUI 0.2.2's native
+// `on_click` (which already dispatches `ClickEvent::Keyboard` on `KeyUp` for
+// unmodified Enter/Space). Duplicate `on_key_down(is_activation_key)` handlers
+// caused toggles to flip ON->OFF, steppers to jump by 2, and two-step delete
+// buttons to arm on KeyDown and confirm on KeyUp.
+#[test]
+fn ui_helpers_and_views_do_not_duplicate_keydown_activation() {
+    let widgets = include_str!("widgets.rs");
+    let fb_start = widgets
+        .find("pub(super) fn focus_button(")
+        .expect("focus_button function must exist");
+    let fb_body = &widgets[fb_start..];
+    assert!(
+        !fb_body.contains(".on_key_down("),
+        "focus_button must not add a duplicate KeyDown activation handler"
+    );
+
+    let settings = include_str!("../settings_view.rs");
+    let fc_start = settings
+        .find("fn focusable_chip(")
+        .expect("focusable_chip function must exist");
+    let fc_end = settings[fc_start..]
+        .find("fn stepper_row(")
+        .expect("stepper_row boundary must exist");
+    let fc_body = &settings[fc_start..fc_start + fc_end];
+    assert!(
+        fc_body.contains(".on_click("),
+        "focusable_chip must handle activation via GPUI's native on_click"
+    );
+    assert!(
+        !fc_body.contains(".on_key_down("),
+        "focusable_chip must not duplicate activation on KeyDown"
+    );
+
+    let ui_sources = [
+        ("src/ui/mod.rs", include_str!("../mod.rs")),
+        ("src/ui/main_view.rs", include_str!("../main_view.rs")),
+        ("src/ui/main_view/overlays.rs", include_str!("overlays.rs")),
+        ("src/ui/main_view/row.rs", include_str!("row.rs")),
+        ("src/ui/main_view/widgets.rs", widgets),
+        ("src/ui/settings_view.rs", settings),
+        ("src/ui/mini_view.rs", include_str!("../mini_view.rs")),
+    ];
+    for (path, src) in ui_sources {
+        assert!(
+            !src.contains("is_activation_key"),
+            "{path} must not define or call is_activation_key (use GPUI's native on_click)"
+        );
+    }
+}

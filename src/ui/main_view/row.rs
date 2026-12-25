@@ -330,11 +330,8 @@ impl MainView {
                                     },
                                 };
                                 let open_row = Arc::clone(item);
-                                let open_row_key = Arc::clone(item);
                                 let reveal_row = Arc::clone(item);
-                                let reveal_row_key = Arc::clone(item);
                                 let hash_row = Arc::clone(item);
-                                let hash_row_key = Arc::clone(item);
                                 el.child(focus_button(
                                     row_button(
                                         theme,
@@ -348,10 +345,6 @@ impl MainView {
                                     open_handle,
                                     open_handle.is_focused(window),
                                     theme,
-                                    cx,
-                                    move |_, _| {
-                                        shell::open_file(open_row_key.target_path.clone());
-                                    },
                                 ))
                                 .child(focus_button(
                                     row_button(
@@ -369,10 +362,6 @@ impl MainView {
                                     sha_handle,
                                     sha_handle.is_focused(window),
                                     theme,
-                                    cx,
-                                    move |this, cx| {
-                                        this.verify_sha256(id, hash_row_key.target_path.clone(), cx)
-                                    },
                                 ))
                                 .when(show_copy_hash, |el| {
                                     let Some(copy_handle) = copy_handle.as_ref() else {
@@ -390,8 +379,6 @@ impl MainView {
                                         copy_handle,
                                         copy_handle.is_focused(window),
                                         theme,
-                                        cx,
-                                        move |this, cx| this.copy_hash(id, cx),
                                     ))
                                 })
                                 .child(focus_button(
@@ -406,10 +393,6 @@ impl MainView {
                                     reveal_handle,
                                     reveal_handle.is_focused(window),
                                     theme,
-                                    cx,
-                                    move |_, _| {
-                                        shell::reveal(reveal_row_key.target_path.clone());
-                                    },
                                 ))
                             })
                             .when(!is_completed && !is_finalizing, |el| {
@@ -418,7 +401,6 @@ impl MainView {
                                 };
                                 let shared_start = Arc::clone(&shared);
                                 let shared_pause = Arc::clone(&shared);
-                                let shared_pause_key = Arc::clone(&shared);
                                 el.when(is_queued, |el| {
                                     let (Some(next_handle), Some(now_handle)) =
                                         (next_handle.as_ref(), now_handle.as_ref())
@@ -426,9 +408,7 @@ impl MainView {
                                         return el;
                                     };
                                     let shared_next = Arc::clone(&shared_start);
-                                    let shared_next_key = Arc::clone(&shared_start);
                                     let shared_now = Arc::clone(&shared_start);
-                                    let shared_now_key = Arc::clone(&shared_start);
                                     el.child(focus_button(
                                         row_button(
                                             theme,
@@ -441,10 +421,6 @@ impl MainView {
                                         next_handle,
                                         next_handle.is_focused(window),
                                         theme,
-                                        cx,
-                                        move |_, _| {
-                                            shared_next_key.engine.download_next(id);
-                                        },
                                     ))
                                     .child(focus_button(
                                         row_button(
@@ -459,10 +435,6 @@ impl MainView {
                                         now_handle,
                                         now_handle.is_focused(window),
                                         theme,
-                                        cx,
-                                        move |_, _| {
-                                            shared_now_key.engine.start_now(id);
-                                        },
                                     ))
                                 })
                                 .when(controls.reauth, |el| {
@@ -475,7 +447,6 @@ impl MainView {
                                         .referrer
                                         .clone()
                                         .unwrap_or_else(|| item.url.clone());
-                                    let browser_url_key = browser_url.clone();
                                     el.child(focus_button(
                                         row_button(
                                             theme,
@@ -491,12 +462,6 @@ impl MainView {
                                         reauth_handle,
                                         reauth_handle.is_focused(window),
                                         theme,
-                                        cx,
-                                        move |_, _| {
-                                            shell::open_url(
-                                                browser_url_key.clone(),
-                                            );
-                                        },
                                     ))
                                 })
                                 .when(!is_running && !is_queued, |el| {
@@ -515,8 +480,6 @@ impl MainView {
                                         url_handle,
                                         url_handle.is_focused(window),
                                         theme,
-                                        cx,
-                                        move |this, cx| this.update_row_url(id, cx),
                                     ))
                                 })
                                 .child(focus_button(
@@ -539,11 +502,6 @@ impl MainView {
                                     toggle_handle,
                                     toggle_handle.is_focused(window),
                                     theme,
-                                    cx,
-                                    move |_, _| match toggle_action(is_running, is_queued) {
-                                        ToggleAction::Pause => shared_pause_key.engine.pause(id),
-                                        ToggleAction::Resume => shared_pause_key.engine.resume(id),
-                                    },
                                 ))
                             })
                             .when(is_finalizing, |el| {
@@ -551,7 +509,6 @@ impl MainView {
                                     return el;
                                 };
                                 let shared_cancel = Arc::clone(&shared);
-                                let shared_cancel_key = Arc::clone(&shared);
                                 el.child(focus_button(
                                     row_button(
                                         theme,
@@ -568,10 +525,6 @@ impl MainView {
                                     toggle_handle,
                                     toggle_handle.is_focused(window),
                                     theme,
-                                    cx,
-                                    move |_, _| {
-                                        shared_cancel_key.engine.cancel_post_processing(id)
-                                    },
                                 ))
                             })
                             .when(!is_finalizing, |el| {
@@ -619,8 +572,6 @@ impl MainView {
                                     delete_handle,
                                     delete_handle.is_focused(window),
                                     theme,
-                                    cx,
-                                    move |this, cx| this.on_delete_click(id, is_completed, false, cx),
                                 ))
                             }),
                     ),

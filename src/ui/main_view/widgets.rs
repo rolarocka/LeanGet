@@ -1,7 +1,7 @@
 use gpui::{Context, FocusHandle, SharedString, Window, div, prelude::*, px};
 
+use crate::ui::icon;
 use crate::ui::theme::{ThemeTokens, metrics};
-use crate::ui::{icon, is_activation_key};
 
 use super::{MainView, RowContextMenu};
 
@@ -19,9 +19,13 @@ pub(super) fn ctx_focused(menu: &RowContextMenu, id: &'static str, window: &Wind
     menu.handles.get(id).is_some_and(|h| h.is_focused(window))
 }
 
-/// One activation action shared by click and keyboard (Enter/Space).
-pub(super) type ContextMenuActivate = dyn Fn(&mut MainView, &mut Window, &mut Context<MainView>);
-
+/// Context-menu row whose activation action is shared by mouse click and
+/// keyboard (Enter/Space). GPUI 0.2.2's `on_click` already fires
+/// `ClickEvent::Keyboard` on `KeyUpEvent("enter" | "space")` when focused
+/// (`div.rs`), so registering a duplicate `on_key_down` here would double-fire
+/// and leak the matching `KeyUp` onto a newly focused control (for example,
+/// `ctx-inspect-zip` moving focus to `zip-close-btn` immediately closed the
+/// picker).
 #[allow(clippy::too_many_arguments)] // theme+label+color+focus+action; 12 call sites share this shape
 pub(super) fn context_menu_item(
     theme: ThemeTokens,
@@ -33,8 +37,6 @@ pub(super) fn context_menu_item(
     cx: &Context<MainView>,
     on_activate: impl Fn(&mut MainView, &mut Window, &mut Context<MainView>) + 'static,
 ) -> gpui::Stateful<gpui::Div> {
-    let activate: std::rc::Rc<ContextMenuActivate> = std::rc::Rc::new(on_activate);
-    let click_activate = activate.clone();
     div()
         .id(id)
         .w_full()
@@ -50,15 +52,8 @@ pub(super) fn context_menu_item(
         .when(focused, |el| el.border_color(theme.text_primary))
         .hover(move |s| s.bg(theme.surface_hover))
         .on_click(cx.listener(move |this, _, window, cx| {
-            click_activate(this, window, cx);
+            on_activate(this, window, cx);
         }))
-        .on_key_down(
-            cx.listener(move |this, ev: &gpui::KeyDownEvent, window, cx| {
-                if is_activation_key(ev) {
-                    activate(this, window, cx);
-                }
-            }),
-        )
         .child(label.into())
 }
 
@@ -136,21 +131,18 @@ pub(super) fn row_icon_button(
         .child(icon(path, color))
 }
 
-/// Adds a stable focus handle, a visible ring and Enter/Space activation to a row button.
+/// Adds a stable focus handle and a visible focus ring to a button that already
+/// handles activation via `on_click`. GPUI 0.2.2's `on_click` natively fires
+/// `ClickEvent::Keyboard` on `KeyUpEvent("enter" | "space")` when focused
+/// (`div.rs`), so registering a duplicate `on_key_down` here would double-fire
+/// and leak the matching `KeyUp` onto any newly focused control.
 pub(super) fn focus_button(
     el: gpui::Stateful<gpui::Div>,
     handle: &FocusHandle,
     focused: bool,
     theme: ThemeTokens,
-    cx: &Context<MainView>,
-    activate: impl Fn(&mut MainView, &mut Context<MainView>) + 'static,
 ) -> gpui::Stateful<gpui::Div> {
     el.track_focus(handle)
         .tab_stop(true)
         .when(focused, |el| el.border_color(theme.text_primary))
-        .on_key_down(cx.listener(move |this, ev: &gpui::KeyDownEvent, _, cx| {
-            if is_activation_key(ev) {
-                activate(this, cx);
-            }
-        }))
 }

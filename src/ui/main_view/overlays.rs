@@ -8,7 +8,7 @@ use gpui::{
 use crate::core::model::{DownloadItem, DownloadStatus};
 use crate::ui::shell;
 use crate::ui::theme::{ThemeTokens, metrics};
-use crate::ui::{format_bytes, is_activation_key, text_tooltip};
+use crate::ui::{format_bytes, text_tooltip};
 
 use super::helpers::{HashVerifyState, ToggleAction, looks_like_zip_url, toggle_action};
 use super::widgets::{context_menu_item, ctx_focused, ctx_handle, focus_button, row_button};
@@ -47,11 +47,6 @@ impl MainView {
                                 })
                                 .track_focus(focus_handle)
                                 .tab_stop(true)
-                                .on_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, _, cx| {
-                                    if is_activation_key(ev) {
-                                        this.toggle_focus_mode(cx);
-                                    }
-                                }))
                                 .on_click(cx.listener(|this, _, _, cx| this.toggle_focus_mode(cx)))
                                 .tooltip(text_tooltip(
                                     theme,
@@ -66,13 +61,6 @@ impl MainView {
                                 .when(pill_focused, |el| el.border_color(theme.text_primary))
                                 .track_focus(&pill_handle)
                                 .tab_stop(true)
-                                .on_key_down(cx.listener(
-                                    move |this, ev: &gpui::KeyDownEvent, _, cx| {
-                                        if is_activation_key(ev) {
-                                            this.apply_speed_limit(bps, cx);
-                                        }
-                                    },
-                                ))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.apply_speed_limit(bps, cx);
                                 }))
@@ -474,13 +462,6 @@ impl MainView {
                                     .tab_stop(true)
                                     .border_color(gpui::transparent_black())
                                     .when(focused, |d| d.border_color(theme.text_primary))
-                                    .on_key_down(cx.listener(
-                                        move |this, ev: &gpui::KeyDownEvent, _, cx| {
-                                            if is_activation_key(ev) {
-                                                this.toggle_zip_entry(index, cx);
-                                            }
-                                        },
-                                    ))
                             })
                             .child(
                                 div()
@@ -591,8 +572,6 @@ impl MainView {
                                         &zip_close_handle,
                                         zip_close_handle.is_focused(window),
                                         theme,
-                                        cx,
-                                        |this, cx| this.close_zip_preview(cx),
                                     )
                                     .flex_none(),
                                 ),
@@ -633,8 +612,6 @@ impl MainView {
                                     &zip_all_handle,
                                     zip_all_handle.is_focused(window),
                                     theme,
-                                    cx,
-                                    |this, cx| this.select_all_zip_entries(cx),
                                 ))
                                 .child(focus_button(
                                     row_button(theme, "zip-select-none", "None").on_click(
@@ -645,8 +622,6 @@ impl MainView {
                                     &zip_none_handle,
                                     zip_none_handle.is_focused(window),
                                     theme,
-                                    cx,
-                                    |this, cx| this.select_no_zip_entries(cx),
                                 ))
                                 .child(div().flex_1())
                                 .when_some(status_line, |d, line| {
@@ -687,8 +662,6 @@ impl MainView {
                                     &zip_extract_handle,
                                     zip_extract_handle.is_focused(window),
                                     theme,
-                                    cx,
-                                    |this, cx| this.extract_selected_zip_entries(cx),
                                 )),
                         ),
                 )
