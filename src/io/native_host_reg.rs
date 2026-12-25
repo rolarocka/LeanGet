@@ -95,6 +95,10 @@ impl ChromiumBrowser {
     /// clean profile), and the default-browser shell verb only accepts http(s). A new window opens
     /// on the new-tab page with the address bar focused, ready for Ctrl+V.
     pub fn open_new_window(self) -> Result<(), RegError> {
+        #[cfg(feature = "chaos-hook")]
+        if crate::chaos_hook::block_tabu("browser-open-new-window") {
+            return Ok(());
+        }
         let exe = self
             .installed_exe()
             .ok_or(RegError::BrowserNotInstalled(self.display_name()))?;
@@ -154,6 +158,11 @@ fn is_under_program_files(path: &Path) -> bool {
 /// to enable it on next launch. Returns `Ok(false)` while the browser has no store listing
 /// (`ChromiumBrowser::store_extension_id`), so the caller falls back to the manual install.
 pub fn offer_extension(browser: ChromiumBrowser) -> Result<bool, RegError> {
+    #[cfg(feature = "chaos-hook")]
+    if crate::chaos_hook::block_tabu("offer-extension") {
+        let _ = browser;
+        return Ok(false);
+    }
     let Some(store_id) = browser.store_extension_id() else {
         return Ok(false);
     };
@@ -393,6 +402,11 @@ impl RegistrationBackend for WindowsBackend {
 /// All-or-nothing: the host executable must exist, and if any registry key fails to write, the
 /// keys written so far and the manifest file are restored to their previous state.
 pub fn register_native_host(extension_id: &str, host_exe_path: &Path) -> Result<PathBuf, RegError> {
+    #[cfg(feature = "chaos-hook")]
+    if crate::chaos_hook::block_tabu("register-native-host") {
+        let _ = (extension_id, host_exe_path);
+        return Ok(host_manifest_path());
+    }
     register_native_host_with(
         &WindowsBackend,
         extension_id,
@@ -456,6 +470,10 @@ fn register_native_host_with(
 ///
 /// Best-effort: every step runs even when an earlier one fails, and the first error is returned.
 pub fn unregister_native_host() -> Result<(), RegError> {
+    #[cfg(feature = "chaos-hook")]
+    if crate::chaos_hook::block_tabu("unregister-native-host") {
+        return Ok(());
+    }
     unregister_native_host_with(&WindowsBackend, &host_manifest_path())
 }
 
@@ -564,6 +582,11 @@ pub fn set_autostart(
     exe_path: &Path,
     start_minimized: bool,
 ) -> Result<(), RegError> {
+    #[cfg(feature = "chaos-hook")]
+    if crate::chaos_hook::block_tabu("set-autostart") {
+        let _ = (enabled, exe_path, start_minimized);
+        return Ok(());
+    }
     if enabled {
         let cmd = format_autostart_command(exe_path, start_minimized);
         write_hkcu_named_sz(RUN_SUBKEY, Some(RUN_VALUE_NAME), &cmd)

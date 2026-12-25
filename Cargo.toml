@@ -5,6 +5,11 @@ edition = "2024"
 license = "GPL-3.0-only"
 build = "build.rs"
 
+[features]
+# Opt-in observability & tabu-action safety seam for invariant-based chaos testing.
+# Disabled in regular builds (0 B overhead).
+chaos-hook = []
+
 [[bin]]
 name = "leanget"
 path = "src/main.rs"

@@ -42,6 +42,8 @@ pub fn log_path() -> PathBuf {
 /// Records one line. Diagnostics must never change the behaviour they observe, so write errors
 /// are dropped on the floor.
 pub fn note(message: &str) {
+    #[cfg(feature = "chaos-hook")]
+    crate::chaos_hook::record_diag_line(message);
     let _ = append_line(&log_path(), message);
 }
 

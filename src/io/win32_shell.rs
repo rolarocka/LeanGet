@@ -42,6 +42,11 @@ impl Drop for CoTaskMemGuard {
 /// Opens a native Win32 folder picker (`IFileOpenDialog` with `FOS_PICKFOLDERS`).
 /// Returns `Ok(None)` if the user cancels the dialog.
 pub fn pick_folder(owner_hwnd: Option<isize>) -> Result<Option<PathBuf>, ShellError> {
+    #[cfg(feature = "chaos-hook")]
+    if crate::chaos_hook::block_tabu("pick-folder") {
+        let _ = owner_hwnd;
+        return Ok(None);
+    }
     let _com = ComStaGuard::init()?;
     // SAFETY: Runs the standard `FileOpenDialog` modal on an initialized COM STA thread.
     unsafe {
@@ -76,6 +81,11 @@ pub fn pick_folder(owner_hwnd: Option<isize>) -> Result<Option<PathBuf>, ShellEr
 /// Opens Windows Explorer with `target` selected (`SHOpenFolderAndSelectItems`), falling back
 /// to opening the parent directory if the exact file cannot be selected.
 pub fn reveal_in_explorer(target: &Path) -> Result<(), ShellError> {
+    #[cfg(feature = "chaos-hook")]
+    if crate::chaos_hook::block_tabu("reveal-in-explorer") {
+        let _ = target;
+        return Ok(());
+    }
     let Some(dir) = target.parent() else {
         return open_folder_in_explorer(target);
     };
@@ -152,6 +162,11 @@ fn shell_execute_failure(code: isize) -> String {
 }
 
 pub fn open_folder_in_explorer(dir: &Path) -> Result<(), ShellError> {
+    #[cfg(feature = "chaos-hook")]
+    if crate::chaos_hook::block_tabu("open-folder") {
+        let _ = dir;
+        return Ok(());
+    }
     // LG-041: ShellExecute open on a regular file would launch its editor,
     // not reveal a folder; fail closed instead.
     if !dir.is_dir() {
@@ -165,6 +180,11 @@ pub fn open_folder_in_explorer(dir: &Path) -> Result<(), ShellError> {
 
 /// Opens `target` with its associated Windows default application (`ShellExecuteW("open")`).
 pub fn open_file(target: &Path) -> Result<(), ShellError> {
+    #[cfg(feature = "chaos-hook")]
+    if crate::chaos_hook::block_tabu("open-file") {
+        let _ = target;
+        return Ok(());
+    }
     open_with_shell(target)
 }
 
@@ -216,6 +236,11 @@ pub fn open_url_in_browser_async(url: String) {
 
 /// Opens an `http://` or `https://` URL in the user's default browser.
 pub fn open_url_in_browser(url: &str) -> Result<(), ShellError> {
+    #[cfg(feature = "chaos-hook")]
+    if crate::chaos_hook::block_tabu("open-url-in-browser") {
+        let _ = url;
+        return Ok(());
+    }
     let trimmed = url.trim();
     // LG-046: URL schemes are case-insensitive.
     let lower = trimmed.to_ascii_lowercase();

@@ -203,6 +203,8 @@ pub struct MainView {
     last_context_menu_id: Option<DownloadId>,
     /// Remote-ZIP picker overlay (inspect a `.zip` URL and extract selected entries).
     zip_preview: ZipPreviewController,
+    #[cfg(feature = "chaos-hook")]
+    chaos_scroll_handle: gpui::UniformListScrollHandle,
 }
 
 /// LG-019: first/last rendered item of the row context menu for the trap wrap,
@@ -535,6 +537,8 @@ impl MainView {
             context_menu_was_open: false,
             last_context_menu_id: None,
             zip_preview: ZipPreviewController::new(),
+            #[cfg(feature = "chaos-hook")]
+            chaos_scroll_handle: gpui::UniformListScrollHandle::new(),
         };
         if this.shared.power_countdown().is_some() {
             this.start_power_display(cx);
@@ -617,6 +621,11 @@ impl MainView {
 
     /// Explicit user action: copy the full computed digest of row `id` to the clipboard.
     fn copy_hash(&mut self, id: DownloadId, cx: &mut Context<Self>) {
+        #[cfg(feature = "chaos-hook")]
+        if crate::chaos_hook::block_tabu("clipboard-write") {
+            let _ = (id, cx);
+            return;
+        }
         if let Some(HashVerifyState::Computed(hex)) = self.hash_states.get(&id) {
             let hex = hex.as_str().to_string();
             cx.write_to_clipboard(ClipboardItem::new_string(hex.clone()));
@@ -627,6 +636,11 @@ impl MainView {
 
     /// Starts one background clipboard read if none is in flight (RB-25).
     fn poll_clipboard(&mut self, cx: &mut Context<Self>) {
+        #[cfg(feature = "chaos-hook")]
+        if crate::chaos_hook::is_active() {
+            let _ = cx;
+            return;
+        }
         // LG-023: the sniffer is opt-out via `clipboard_monitor` (default on).
         // Explicit paste (Ctrl+V / paste button) is unaffected. When disabled,
         // drop any pending suggestion so its chip disappears too.
@@ -1160,6 +1174,11 @@ impl MainView {
     }
 
     fn toggle_after_hook(&mut self, cx: &mut Context<Self>) {
+        #[cfg(feature = "chaos-hook")]
+        if crate::chaos_hook::block_tabu("after-hook") {
+            let _ = cx;
+            return;
+        }
         let next = match self.shared.after_completion_action() {
             AfterCompletionAction::None => AfterCompletionAction::OpenFolder,
             AfterCompletionAction::OpenFolder => AfterCompletionAction::Sleep,
@@ -1513,6 +1532,126 @@ impl MainView {
         self.pending_focus_restore = Some(handle);
         cx.notify();
     }
+
+    #[cfg(feature = "chaos-hook")]
+    fn chaos_focus_inside_modal(&self, window: &Window) -> Option<bool> {
+        if let Some(state) = self.zip_preview.current() {
+            let entry_count = state.entries.len();
+            let inside = [
+                "zip-close-btn",
+                "zip-all-btn",
+                "zip-none-btn",
+                "zip-extract-btn",
+            ]
+            .iter()
+            .any(|key| {
+                self.focus_handles
+                    .get(&SharedString::from(*key))
+                    .is_some_and(|handle| handle.is_focused(window))
+            }) || (0..entry_count).any(|index| {
+                self.focus_handles
+                    .get(&SharedString::from(format!("zip-entry-{index}")))
+                    .is_some_and(|handle| handle.is_focused(window))
+            });
+            return Some(inside);
+        }
+        if let Some(menu) = self.context_menu.as_ref() {
+            let inside = menu
+                .handles
+                .values()
+                .any(|handle| handle.is_focused(window));
+            return Some(inside);
+        }
+        None
+    }
+
+    #[cfg(feature = "chaos-hook")]
+    fn chaos_focused_control_id(&self, window: &Window, cx: &Context<Self>) -> Option<String> {
+        if self.url_input.read(cx).focus_handle(cx).is_focused(window) {
+            return Some("url-input".to_string());
+        }
+        if self
+            .search_input
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window)
+        {
+            return Some("search-input".to_string());
+        }
+        if self
+            .custom_speed_input
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window)
+        {
+            return Some("custom-speed-input".to_string());
+        }
+        if let Some(menu) = self.context_menu.as_ref()
+            && let Some((key, _)) = menu.handles.iter().find(|(_, h)| h.is_focused(window))
+        {
+            return Some(key.to_string());
+        }
+        self.focus_handles
+            .iter()
+            .find(|(_, handle)| handle.is_focused(window))
+            .map(|(key, _)| key.to_string())
+    }
+
+    #[cfg(feature = "chaos-hook")]
+    fn publish_chaos_state(&self, window: &Window, cx: &Context<Self>) {
+        if !crate::chaos_hook::is_active() {
+            return;
+        }
+        let zip_state = self.zip_preview.current();
+        let (settings_nav, settings_scroll_y) = if self.show_settings {
+            let (nav, scroll_y) = self.settings_view.read(cx).chaos_state();
+            (Some(nav), Some(scroll_y))
+        } else {
+            (None, None)
+        };
+        let overlays = crate::chaos_hook::ChaosOverlayState {
+            show_settings: self.show_settings,
+            context_menu_id: self.context_menu.as_ref().map(|m| m.id.0),
+            zip_preview_open: zip_state.is_some(),
+            zip_preview_loading: zip_state.is_some_and(|s| s.loading),
+            zip_preview_extracting: zip_state.is_some_and(|s| s.extracting),
+            zip_preview_entry_count: zip_state.map_or(0, |s| s.entries.len()),
+            zip_preview_selected_count: zip_state.map_or(0, |s| s.selected.len()),
+            show_speed_menu: self.show_speed_menu,
+            duplicate_prompt_open: self.duplicate_prompt.is_some(),
+            power_countdown_active: self.power_countdown.is_some(),
+            clipboard_candidate_open: self.clipboard_candidate.is_some(),
+            armed_delete_id: self.armed_delete.map(|(id, _)| id.0),
+            armed_clear_completed: self.armed_clear_completed,
+        };
+        let status_filter = match self.status_filter {
+            StatusFilter::All => "All",
+            StatusFilter::Active => "Active",
+            StatusFilter::Paused => "Paused",
+            StatusFilter::Completed => "Completed",
+            StatusFilter::Failed => "Failed",
+        };
+        let input = crate::chaos_hook::ChaosViewInput {
+            mode: "Full",
+            window_active: window.is_window_active(),
+            window_bounds: crate::chaos_hook::window_bounds_rect(window),
+            overlays,
+            status_filter: status_filter.to_string(),
+            search_text: self.search_input.read(cx).text().to_string(),
+            url_input_len: self.url_input.read(cx).text().len(),
+            focus_inside_modal: self.chaos_focus_inside_modal(window),
+            focused_control_id: self.chaos_focused_control_id(window, cx),
+            download_scroll_y: crate::chaos_hook::uniform_scroll_y(&self.chaos_scroll_handle),
+            zip_scroll_y: zip_state.and_then(|s| crate::chaos_hook::uniform_scroll_y(&s.scroll)),
+            settings_nav,
+            settings_scroll_y,
+            mini_pill_collapsed: None,
+            mini_hovered: None,
+            status_error: self.status_error.clone(),
+            config_error: SharedAppContext::last_config_error(),
+        };
+        crate::chaos_hook::publish(&input, &self.snapshot);
+    }
 }
 
 impl Focusable for MainView {
@@ -1584,6 +1723,8 @@ impl Render for MainView {
         }
 
         if self.show_settings {
+            #[cfg(feature = "chaos-hook")]
+            self.publish_chaos_state(window, cx);
             let weak_main = cx.entity().downgrade();
             return self
                 .settings_view
@@ -1694,6 +1835,8 @@ impl Render for MainView {
             }),
         )
         .size_full();
+        #[cfg(feature = "chaos-hook")]
+        let download_list = download_list.track_scroll(self.chaos_scroll_handle.clone());
 
         // Detection result is cached by the poller; render only applies the cheap filters.
         // The O(N) duplicate-URL scan is cached by `(clipboard fingerprint, ids_revision)` so a
@@ -1768,7 +1911,7 @@ impl Render for MainView {
             format_speed(self.snapshot.speed_limit_bps)
         };
 
-        div()
+        let root = div()
             .flex()
             .flex_col()
             .size_full()
@@ -2369,7 +2512,9 @@ impl Render for MainView {
                     cx,
                 ),
                 |el, overlay| el.child(overlay),
-            )
-            .into_any_element()
+            );
+        #[cfg(feature = "chaos-hook")]
+        self.publish_chaos_state(window, cx);
+        root.into_any_element()
     }
 }

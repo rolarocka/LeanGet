@@ -665,6 +665,11 @@ impl SettingsView {
     }
 
     fn check_updates(&mut self, cx: &mut Context<Self>) {
+        #[cfg(feature = "chaos-hook")]
+        if crate::chaos_hook::block_tabu("check-updates") {
+            let _ = cx;
+            return;
+        }
         if self.update_ui.is_busy() {
             return;
         }
@@ -688,6 +693,11 @@ impl SettingsView {
     /// Downloads the offered package on its own thread (the transfer can take a while on a slow
     /// line) and polls its progress four times a second.
     fn download_update(&mut self, cx: &mut Context<Self>) {
+        #[cfg(feature = "chaos-hook")]
+        if crate::chaos_hook::block_tabu("download-update") {
+            let _ = cx;
+            return;
+        }
         let UpdateUi::Available {
             version,
             manager,
@@ -804,6 +814,11 @@ impl SettingsView {
     /// are flushed); the updater waits for the exit, applies the package and starts LeanGet again.
     /// Interrupted transfers resume from their `.leanget.part` files after the restart.
     fn restart_to_update(&mut self, cx: &mut Context<Self>) {
+        #[cfg(feature = "chaos-hook")]
+        if crate::chaos_hook::block_tabu("restart-to-update") {
+            let _ = cx;
+            return;
+        }
         let UpdateUi::Ready { manager, .. } = self.update_ui.clone() else {
             return;
         };
@@ -1001,6 +1016,11 @@ impl SettingsView {
     /// app state was borrowed, which panicked and aborted the process (same class as AGENTS.md
     /// invariant 3). On a separate thread GPUI keeps pumping its own messages normally.
     fn pick_download_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(feature = "chaos-hook")]
+        if crate::chaos_hook::block_tabu("pick-download-folder") {
+            let _ = (window, cx);
+            return;
+        }
         if self.picking_folder {
             return;
         }
@@ -1072,6 +1092,11 @@ impl SettingsView {
     }
 
     fn register_bridge(&mut self, cx: &mut Context<Self>) {
+        #[cfg(feature = "chaos-hook")]
+        if crate::chaos_hook::block_tabu("register-bridge") {
+            let _ = cx;
+            return;
+        }
         if self.bridge_busy {
             return;
         }
@@ -1122,6 +1147,11 @@ impl SettingsView {
         browser: native_host_reg::ChromiumBrowser,
         cx: &mut Context<Self>,
     ) {
+        #[cfg(feature = "chaos-hook")]
+        if crate::chaos_hook::block_tabu("add-extension-for-browser") {
+            let _ = (browser, cx);
+            return;
+        }
         if self.bridge_busy {
             return;
         }
@@ -1230,6 +1260,11 @@ impl SettingsView {
     }
 
     fn toggle_autostart(&mut self, cx: &mut Context<Self>) {
+        #[cfg(feature = "chaos-hook")]
+        if crate::chaos_hook::block_tabu("toggle-autostart") {
+            let _ = cx;
+            return;
+        }
         if self.autostart_busy {
             return;
         }
@@ -1506,6 +1541,14 @@ impl SettingsView {
                     }))
                     .child(label)
             }))
+    }
+
+    #[cfg(feature = "chaos-hook")]
+    pub(crate) fn chaos_state(&self) -> (String, f32) {
+        (
+            self.nav_selected.to_string(),
+            crate::chaos_hook::scroll_y(&self.scroll_handle),
+        )
     }
 }
 

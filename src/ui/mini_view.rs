@@ -523,6 +523,20 @@ impl Render for MiniView {
             window.focus(&self.mini_handle(target, cx));
         }
 
+        #[cfg(feature = "chaos-hook")]
+        if crate::chaos_hook::is_active() {
+            let input = crate::chaos_hook::ChaosViewInput {
+                mode: "Mini",
+                window_active: window.is_window_active(),
+                window_bounds: crate::chaos_hook::window_bounds_rect(window),
+                mini_pill_collapsed: Some(self.pill_collapsed),
+                mini_hovered: Some(self.hovered),
+                config_error: SharedAppContext::last_config_error(),
+                ..Default::default()
+            };
+            crate::chaos_hook::publish(&input, &self.snapshot);
+        }
+
         if self.pill_collapsed {
             let pill_handle = self.mini_handle("mini-pill", cx);
             let pill_focused = pill_handle.is_focused(window);

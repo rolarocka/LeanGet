@@ -331,6 +331,12 @@ impl MainView {
                         ctx_focused(&menu, "ctx-copy-url", window),
                         cx,
                         move |this, _, cx| {
+                            #[cfg(feature = "chaos-hook")]
+                            if crate::chaos_hook::block_tabu("clipboard-write") {
+                                this.context_menu = None;
+                                cx.notify();
+                                return;
+                            }
                             cx.write_to_clipboard(ClipboardItem::new_string(item.url.clone()));
                             this.context_menu = None;
                             cx.notify();

@@ -570,6 +570,10 @@ fn enable_shutdown_privilege() -> Result<(), Win32WindowError> {
 /// Requests Windows system sleep (`SetSuspendState`). Enables `SeShutdownPrivilege` first so
 /// sleep/hibernate follows the same token rules as shutdown.
 pub fn sleep_system() -> Result<(), Win32WindowError> {
+    #[cfg(feature = "chaos-hook")]
+    if crate::chaos_hook::block_tabu("sleep-system") {
+        return Ok(());
+    }
     enable_shutdown_privilege()?;
     // SAFETY: Suspends the system to sleep when user-triggered power action fires.
     let ok = unsafe { SetSuspendState(false, false, false) };
@@ -582,6 +586,10 @@ pub fn sleep_system() -> Result<(), Win32WindowError> {
 
 /// Enables `SeShutdownPrivilege` and requests system power-off.
 pub fn shutdown_system() -> Result<(), Win32WindowError> {
+    #[cfg(feature = "chaos-hook")]
+    if crate::chaos_hook::block_tabu("shutdown-system") {
+        return Ok(());
+    }
     enable_shutdown_privilege()?;
     // SAFETY: The privilege required by `ExitWindowsEx` is enabled above.
     unsafe {
