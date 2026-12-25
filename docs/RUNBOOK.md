@@ -5,7 +5,7 @@ checked for personal data, what went wrong before, and what is still open. Read 
 [AGENTS.md](../AGENTS.md) (coding rules) and [INDEX.md](../INDEX.md) (file map). Keep this file
 current: when you change a process or learn a trap, update it in the same commit.
 
-_Last updated: 2026-12-25 (v0.5.4 published on GitHub Actions run `51860038313` from `e5efa3c`: duplicate keyboard activation fix across UI controls, opt-in `chaos-hook` test harness added on `main`; Cloudflare Pages deploy pending).
+_Last updated: 2026-12-26 (v0.5.4 published on GitHub Actions run `51860038313` from `e5efa3c`: duplicate keyboard activation fix across UI controls, opt-in `chaos-hook` test harness added on `main`; Cloudflare Pages deployed to `leanget.pages.dev` as `d127595a-8d4a-43f3-b5f2-4979fb0b6f78`, live byte-match verified).
 Previous: 2026-12-23 (v0.5.3 published on GitHub Actions run `51282381446` from `ef1f1f2`)._
 
 ## 1. Status snapshot
