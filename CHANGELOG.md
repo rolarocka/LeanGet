@@ -8,6 +8,11 @@ shipped in the next published release; they are kept here so the history has
 no gaps. Internal process references are intentionally omitted from new
 entries.
 
+## [0.5.4] - 2026-12-25
+
+### Fixed
+- **Duplicate keyboard activation in UI controls:** removed redundant `on_key_down` activation handlers (including `focus_button`, `focusable_chip`, context-menu items, dialogs, settings controls, and Mini View actions) that fired alongside GPUI `0.2.2`'s native `on_click` `KeyUp` activation for `Enter`/`Space`. Pressing `Enter`/`Space` no longer double-toggles switches, steps numeric controls twice, arms and confirms two-step actions in one press, or leaks activation into a newly focused overlay button (for example opening Remote ZIP inspection and immediately closing it). Added regression tests covering context-menu activation and UI helper/view handlers.
+
 ## [0.5.3] - 2026-12-23
 
 ### Fixed
