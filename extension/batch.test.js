@@ -71,8 +71,40 @@ assert.deepStrictEqual(withHuge.skippedUrls, ["https://example.com/huge.bin"]);
   assert.strictEqual(skippedResult.ok, false);
   assert.ok(skippedResult.error.includes("were skipped"), skippedResult.error);
   assert.strictEqual(skippedResult.accepted, 1);
-  // Partial acceptance inside a single batch must not claim all URLs were queued.
+  // Partial acceptance inside a single batch: a host that lists its queued
+  // URLs must surface exactly those, so a retry never re-sends them.
   const serverPartial = await sendBatches(
+    [[{ url: "https://a/1" }, { url: "https://a/2" }, { url: "https://a/3" }]],
+    async () => ({
+      ok: false,
+      added: 2,
+      failed: 1,
+      queuedUrls: ["https://a/1", "https://a/2"],
+      error: "queued 2 of 3 downloads (1 failed: bad url)",
+    })
+  );
+  assert.deepStrictEqual(serverPartial, {
+    ok: false,
+    error: "queued 2 of 3 downloads (1 failed: bad url)",
+    accepted: 2,
+    queuedUrls: ["https://a/1", "https://a/2"],
+  });
+  assert.strictEqual(serverPartial.accepted, serverPartial.queuedUrls.length);
+  // Even if an older/misbehaving reply sets ok:true with failed>0, treat it as a failure.
+  const okWithFailed = await sendBatches(
+    [[{ url: "https://a/1" }, { url: "https://a/2" }]],
+    async () => ({ ok: true, added: 1, failed: 1, queuedUrls: ["https://a/1"] })
+  );
+  assert.deepStrictEqual(okWithFailed, {
+    ok: false,
+    error: "1 item(s) could not be queued",
+    accepted: 1,
+    queuedUrls: ["https://a/1"],
+  });
+  assert.strictEqual(okWithFailed.accepted, okWithFailed.queuedUrls.length);
+  // Old-host fallback: counts only, no queued-URL list — the accepted URLs
+  // cannot be named, so only the count is reported (all-or-nothing URLs).
+  const oldHostPartial = await sendBatches(
     [[{ url: "https://a/1" }, { url: "https://a/2" }, { url: "https://a/3" }]],
     async () => ({
       ok: false,
@@ -81,20 +113,77 @@ assert.deepStrictEqual(withHuge.skippedUrls, ["https://example.com/huge.bin"]);
       error: "queued 2 of 3 downloads (1 failed: bad url)",
     })
   );
-  assert.deepStrictEqual(serverPartial, {
+  assert.deepStrictEqual(oldHostPartial, {
     ok: false,
     error: "queued 2 of 3 downloads (1 failed: bad url)",
     accepted: 2,
     queuedUrls: [],
   });
-  // Even if an older/misbehaving reply sets ok:true with failed>0, treat it as a failure.
-  const okWithFailed = await sendBatches(
+  // The snake_case wire spelling is accepted too.
+  const snakePartial = await sendBatches(
     [[{ url: "https://a/1" }, { url: "https://a/2" }]],
-    async () => ({ ok: true, added: 1, failed: 1 })
+    async () => ({ ok: false, added: 1, failed: 1, queued_urls: ["https://a/2"] })
   );
-  assert.deepStrictEqual(okWithFailed, {
+  assert.deepStrictEqual(snakePartial.queuedUrls, ["https://a/2"]);
+  assert.strictEqual(snakePartial.accepted, 1);
+  // Full success with a list: exactly the listed URLs, accepted matches.
+  const fullWithList = await sendBatches(
+    [[{ url: "https://a/1" }, { url: "https://a/2" }]],
+    async () => ({ ok: true, added: 2, failed: 0, queuedUrls: ["https://a/1", "https://a/2"] })
+  );
+  assert.deepStrictEqual(fullWithList, {
+    ok: true,
+    error: null,
+    accepted: 2,
+    queuedUrls: ["https://a/1", "https://a/2"],
+  });
+  // Hostile list: a foreign URL and an over-count duplicate are dropped by
+  // the occurrence-consistent intersection. added corroborates the filtered
+  // length (1), so the list path survives with only the real batch URL.
+  const hostile = await sendBatches(
+    [[{ url: "https://a/1" }, { url: "https://a/2" }]],
+    async () => ({
+      ok: false,
+      added: 1,
+      failed: 1,
+      queuedUrls: ["https://evil/x", "https://a/1", "https://a/1"],
+    })
+  );
+  assert.deepStrictEqual(hostile, {
     ok: false,
     error: "1 item(s) could not be queued",
+    accepted: 1,
+    queuedUrls: ["https://a/1"],
+  });
+  assert.strictEqual(hostile.accepted, hostile.queuedUrls.length);
+  // Occurrence-consistency is a multiset, not a set: a URL sent twice in the
+  // batch may legitimately be listed twice (a third listing is dropped).
+  const duplicateBatch = await sendBatches(
+    [[{ url: "https://a/1" }, { url: "https://a/1" }]],
+    async () => ({
+      ok: false,
+      added: 2,
+      failed: 0,
+      queuedUrls: ["https://a/1", "https://a/1", "https://a/1"],
+    })
+  );
+  assert.deepStrictEqual(duplicateBatch.queuedUrls, ["https://a/1", "https://a/1"]);
+  assert.strictEqual(duplicateBatch.accepted, 2);
+  // Count/list mismatch: distrust the list entirely and fall back to counts
+  // (queuedUrls stays empty on a partial, accepted comes from resp.added).
+  const mismatch = await sendBatches(
+    [[{ url: "https://a/1" }, { url: "https://a/2" }, { url: "https://a/3" }]],
+    async () => ({
+      ok: false,
+      added: 1,
+      failed: 2,
+      queuedUrls: ["https://a/1", "https://a/2", "https://a/3"],
+      error: "queued 1 of 3 downloads (2 failed)",
+    })
+  );
+  assert.deepStrictEqual(mismatch, {
+    ok: false,
+    error: "queued 1 of 3 downloads (2 failed)",
     accepted: 1,
     queuedUrls: [],
   });

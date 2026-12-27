@@ -48,18 +48,64 @@
         resp && typeof resp.failed === "number" && Number.isFinite(resp.failed)
           ? resp.failed
           : 0;
+      // Newer hosts list exactly which URLs were queued (`queuedUrls` on the
+      // wire; `queued_urls` accepted as well). The list is intersected with
+      // this batch's URLs occurrence-consistently: a URL survives only while
+      // an unconsumed occurrence of it remains in `items`, so foreign URLs
+      // and duplicates beyond the batch count are dropped. If a count is
+      // present and disagrees with the filtered list length, the list is
+      // distrusted entirely (counts-only fallback below). Older hosts send
+      // only counts, so a partial batch then cannot name its accepted URLs
+      // and we fall back to the all-or-nothing behaviour.
+      const providedRaw =
+        resp && Array.isArray(resp.queuedUrls)
+          ? resp.queuedUrls
+          : resp && Array.isArray(resp.queued_urls)
+            ? resp.queued_urls
+            : null;
+      let providedUrls = null;
+      if (providedRaw !== null) {
+        const remaining = new Map();
+        for (const item of items) {
+          remaining.set(item.url, (remaining.get(item.url) || 0) + 1);
+        }
+        const filtered = [];
+        for (const url of providedRaw) {
+          if (typeof url !== "string") continue;
+          const left = remaining.get(url) || 0;
+          if (left === 0) continue;
+          remaining.set(url, left - 1);
+          filtered.push(url);
+        }
+        if (!(hasCounts && resp.added !== filtered.length)) {
+          providedUrls = filtered;
+        }
+      }
       if (
         resp &&
         resp.ok === true &&
         failedCount === 0 &&
-        (!hasCounts || resp.added >= items.length)
+        (providedUrls !== null
+          ? providedUrls.length >= items.length
+          : !hasCounts || resp.added >= items.length)
       ) {
-        for (const item of items) queuedUrls.push(item.url);
-        accepted += items.length;
+        if (providedUrls !== null) {
+          for (const url of providedUrls) queuedUrls.push(url);
+          accepted += providedUrls.length;
+        } else {
+          for (const item of items) queuedUrls.push(item.url);
+          accepted += items.length;
+        }
       } else {
-        const addedInBatch = hasCounts
-          ? Math.max(0, Math.min(items.length, resp.added))
-          : 0;
+        const addedInBatch =
+          providedUrls !== null
+            ? providedUrls.length
+            : hasCounts
+              ? Math.max(0, Math.min(items.length, resp.added))
+              : 0;
+        if (providedUrls !== null) {
+          for (const url of providedUrls) queuedUrls.push(url);
+        }
         accepted += addedInBatch;
         if (error === null) {
           const missing = Math.max(failedCount, items.length - addedInBatch);
