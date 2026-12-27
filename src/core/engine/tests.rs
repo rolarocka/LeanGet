@@ -2014,8 +2014,11 @@ async fn batch_intake_reports_queue_full_per_url_at_the_cap() {
 
 #[test]
 fn matching_site_rule_handles_uppercase_www_and_subdomains() {
+    // LG-R15-006: stored domains are lowercase by entry-point invariant
+    // (`normalize_site_domain` at Config load/save and in the settings UI), so
+    // `matching_site_rule` compares allocation-free; exercise the rule as stored.
     let rules = vec![SiteRule {
-        domain: "WWW.Example.COM".to_string(),
+        domain: crate::config::normalize_site_domain("WWW.Example.COM").expect("domain"),
         subfolder: None,
         max_connections: Some(2),
         show_mini: false,

@@ -36,10 +36,23 @@ impl StatePersister {
         path: PathBuf,
         save_lock: Arc<Mutex<()>>,
     ) -> Result<Self, std::io::Error> {
+        Self::new_with_seal_seed(state, path, save_lock, HashMap::new())
+    }
+
+    /// Like [`new`](Self::new), but starts with `seal_seed` (plaintext referrer ->
+    /// the `dpapi1:` blob it was loaded from; LG-R15-003b) pre-populating the seal
+    /// cache, so the session's first save reuses the loaded ciphertexts instead of
+    /// re-sealing every historical referrer.
+    pub(in crate::core) fn new_with_seal_seed(
+        state: Arc<Mutex<EngineState>>,
+        path: PathBuf,
+        save_lock: Arc<Mutex<()>>,
+        seal_seed: HashMap<String, String>,
+    ) -> Result<Self, std::io::Error> {
         let worker_state = Arc::clone(&state);
         let worker_path = path.clone();
         let worker_lock = Arc::clone(&save_lock);
-        let seal_cache = Arc::new(Mutex::new(HashMap::new()));
+        let seal_cache = Arc::new(Mutex::new(seal_seed));
         let worker_cache = Arc::clone(&seal_cache);
         Ok(Self {
             state,

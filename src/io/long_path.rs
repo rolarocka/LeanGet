@@ -9,6 +9,8 @@
 //! R15+ design decision).
 
 use std::path::Path;
+#[cfg(windows)]
+use std::sync::OnceLock;
 
 /// Classic Win32 `MAX_PATH` limit, counted in UTF-16 code units.
 pub const LONG_PATH_LIMIT_UNITS: usize = 260;
@@ -55,6 +57,15 @@ pub fn note_if_overlong_path(path: &Path) {
 /// builds always report `false`.
 #[cfg(windows)]
 pub fn long_paths_enabled() -> bool {
+    // LG-R15-004: the registry value is a process-global policy that cannot
+    // change for a running process in practice; cache the probe so per-intake
+    // overlong-path checks do not re-read the registry on every download.
+    static CACHE: OnceLock<bool> = OnceLock::new();
+    *CACHE.get_or_init(read_long_paths_enabled_from_registry)
+}
+
+#[cfg(windows)]
+fn read_long_paths_enabled_from_registry() -> bool {
     use windows::Win32::Foundation::ERROR_SUCCESS;
     use windows::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RegGetValueW};
     use windows::core::w;

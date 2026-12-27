@@ -13,9 +13,7 @@ use crate::core::filename::{
     resolve_filename, sanitize_windows_filename,
 };
 use crate::core::hash::extract_sha256_from_text;
-use crate::core::http::{
-    canonical_url, header_value_is_valid, strip_url_userinfo, strip_url_userinfo_str,
-};
+use crate::core::http::{header_value_is_valid, strip_url_userinfo, strip_url_userinfo_str};
 use crate::core::model::{AddDownloadRequest, DownloadId, DownloadItem, DownloadStatus};
 use crate::core::part_file::unix_now;
 use crate::io::win32_window;
@@ -136,7 +134,10 @@ impl DownloadEngine {
         let meta_path = meta_path_for(&target_path);
         // LG-R13-013: warn-only surface for an overlong download target while
         // long paths are disabled; creation/outcome semantics are unchanged.
-        crate::io::long_path::note_if_overlong_path(&target_path);
+        // LG-R15-004: only capture the path under the state lock here; the
+        // diag emission itself runs after `drop(guard)` below so no
+        // diagnostic I/O happens while the lock is held.
+        let overlong_note_path = target_path.clone();
 
         let cookies = req
             .cookies
@@ -205,6 +206,8 @@ impl DownloadEngine {
         Arc::make_mut(&mut guard.items).push_front(Arc::new(item));
         guard.ids_revision = guard.ids_revision.wrapping_add(1);
         drop(guard);
+        // LG-R15-004: emitted only on the committed path, after the guard drop.
+        crate::io::long_path::note_if_overlong_path(&overlong_note_path);
 
         self.request_persist_state();
         self.publish_snapshot();
@@ -730,8 +733,14 @@ impl DownloadEngine {
 
 /// LG-R13-005: the first row, if any, that is still unfinished (it may still produce its
 /// file) and whose URL matches `canonical` (see `add_download_inner` for the exact rules).
-/// Rows ingested before canonical storage are re-canonicalized on the fly, mirroring
-/// `find_existing_completed`; the plain string comparison covers every current row.
+/// LG-R15-002: pure string equality suffices — every stored row already carries the
+/// canonical form: ingestion stores `parsed.to_string()` with userinfo/fragment stripped
+/// (`queue.rs`, Add), relink stores the same form (`relink.rs`), and load rewrites every
+/// row through `sanitize_stored_url` (`engine.rs`), which returns the parsed canonical
+/// string for any parseable URL. A row whose stored URL does not parse at all can never
+/// equal `canonical` (itself the `to_string()` of a successfully parsed URL), and
+/// re-canonicalizing it yields `None`, so the former on-the-fly fallback could never
+/// match a row the plain comparison misses.
 fn find_unfinished_duplicate(
     items: &std::collections::VecDeque<Arc<DownloadItem>>,
     canonical: &str,
@@ -746,7 +755,7 @@ fn find_unfinished_duplicate(
                     | DownloadStatus::Downloading
                     | DownloadStatus::Paused
                     | DownloadStatus::Finalizing
-            ) && (item.url == canonical || canonical_url(&item.url).as_deref() == Some(canonical))
+            ) && item.url == canonical
         })
         .map(|item| item.id)
 }
@@ -818,8 +827,11 @@ pub(super) fn normalized_host(url: &Url) -> Option<String> {
 pub(super) fn matching_site_rule<'a>(rules: &'a [SiteRule], url: &Url) -> Option<&'a SiteRule> {
     let host = normalized_host(url)?;
     rules.iter().find(|r| {
-        let lower = r.domain.trim().to_ascii_lowercase();
-        let pat = lower.trim_start_matches("www.");
+        // LG-R15-006: no per-rule lowercase allocation — stored domains are already
+        // lowercase: `normalize_site_domain` lowercases (and punycodes) at every entry
+        // point (Config load/save normalization, settings UI), and `normalized_host`
+        // lowercases the URL host above (the `url` parser already does).
+        let pat = r.domain.trim().trim_start_matches("www.");
         !pat.is_empty()
             && (host == pat
                 || (host.len() > pat.len()

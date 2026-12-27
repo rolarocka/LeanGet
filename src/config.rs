@@ -704,26 +704,53 @@ impl PersistedState {
         Self::load_from_with_unsealer(path, crate::io::dpapi::unseal_from_storage).0
     }
 
+    /// Like [`load_from_with_notice`](Self::load_from_with_notice), but also returns the
+    /// seal seed (LG-R15-003b): plaintext referrer -> the `dpapi1:` blob it was loaded
+    /// from, for every referrer that was actually sealed at rest. The engine hands this
+    /// to its `StatePersister` so the first save of the session reuses the loaded
+    /// ciphertexts instead of paying one DPAPI seal per historical referrer. Plaintext
+    /// (legacy) referrers are never seeded: their "blob" is the plaintext itself and
+    /// the seal cache would otherwise persist it verbatim.
+    pub fn load_from_with_notice_and_seal_seed(
+        path: &Path,
+    ) -> (Self, Option<PathBuf>, HashMap<String, String>) {
+        Self::load_from_with_unsealer(path, crate::io::dpapi::unseal_from_storage)
+    }
+
     /// Like [`load_from`](Self::load_from), but also returns the corruption
     /// backup path when the state file was corrupt/unreadable and moved
     /// aside (LG-R13-010; see `Config::load_from_with_notice`).
     pub fn load_from_with_notice(path: &Path) -> (Self, Option<PathBuf>) {
-        Self::load_from_with_unsealer(path, crate::io::dpapi::unseal_from_storage)
+        let (state, notice, _seal_seed) =
+            Self::load_from_with_unsealer(path, crate::io::dpapi::unseal_from_storage);
+        (state, notice)
     }
 
     /// [`load_from`](Self::load_from) with an injectable unsealer so the per-blob dedup
     /// (P-07) is testable without real DPAPI.
-    fn load_from_with_unsealer<F>(path: &Path, unseal: F) -> (Self, Option<PathBuf>)
+    fn load_from_with_unsealer<F>(
+        path: &Path,
+        unseal: F,
+    ) -> (Self, Option<PathBuf>, HashMap<String, String>)
     where
         F: Fn(&str) -> Result<Option<String>, String>,
     {
         let (raw, mut notice) = read_text_or_preserve(path);
         let Some(raw) = raw else {
-            return (Self::default(), notice.take());
+            return (Self::default(), notice.take(), HashMap::new());
         };
 
         match toml::from_str::<Self>(&raw) {
             Ok(mut state) => {
+                // LG-R15-003a: enforce the row cap before the sanitize/unseal loop so
+                // dropped (oldest-tail) rows cost no unseal RPCs and no sanitize work.
+                // The drop itself (newest-first truncation) is unchanged.
+                let dropped = apply_state_item_cap(&mut state, MAX_STATE_ITEMS);
+                if dropped > 0 {
+                    crate::io::diag::note(&format!(
+                        "dropped {dropped} oldest download row(s) past the {MAX_STATE_ITEMS}-row cap"
+                    ));
+                }
                 // DPAPI-sealed referrers (state files written by current builds) are
                 // unsealed here; plaintext referrers from older files pass through
                 // (migration), and values sealed for another user/machine are dropped
@@ -731,6 +758,10 @@ impl PersistedState {
                 // blobs are unsealed once (P-07): every DPAPI call is an LSASS RPC.
                 let mut unseal_failures = 0u32;
                 let mut unseal_cache: HashMap<String, (Option<String>, bool)> = HashMap::new();
+                // LG-R15-003c: pending ids built once, consulted per Finalizing row
+                // below instead of an O(pending) scan per row.
+                let mut pending_ids: std::collections::HashSet<_> =
+                    state.post_processing.iter().map(|p| p.id).collect();
                 for item in &mut state.items {
                     if let Some(referrer) = &item.referrer {
                         let (decoded, failed) = if let Some(cached) = unseal_cache.get(referrer) {
@@ -779,7 +810,7 @@ impl PersistedState {
                     if matches!(item.status, DownloadStatus::Finalizing) {
                         item.status = DownloadStatus::Completed;
                         item.eta_secs = Some(0);
-                        if !state.post_processing.iter().any(|p| p.id == item.id) {
+                        if pending_ids.insert(item.id) {
                             state.post_processing.push(PendingPostProcessing {
                                 id: item.id,
                                 resumes: 0,
@@ -797,21 +828,19 @@ impl PersistedState {
                         .components()
                         .any(|c| matches!(c, Component::ParentDir))
                 });
-                for pending in &mut state.post_processing {
-                    let sanitized = state
-                        .items
-                        .iter()
-                        .find(|item| item.id == pending.id)
-                        .map(|item| item.target_path.clone());
-                    if let Some(sanitized) = sanitized {
-                        pending.target_path = sanitized;
-                    }
+                // LG-R15-003c: row targets indexed once by id (first occurrence wins,
+                // matching the former `items.iter().find`) instead of a linear scan
+                // per pending entry.
+                let mut target_by_id: HashMap<_, PathBuf> = HashMap::new();
+                for item in &state.items {
+                    target_by_id
+                        .entry(item.id)
+                        .or_insert_with(|| item.target_path.clone());
                 }
-                let dropped = apply_state_item_cap(&mut state, MAX_STATE_ITEMS);
-                if dropped > 0 {
-                    crate::io::diag::note(&format!(
-                        "dropped {dropped} oldest download row(s) past the {MAX_STATE_ITEMS}-row cap"
-                    ));
+                for pending in &mut state.post_processing {
+                    if let Some(sanitized) = target_by_id.get(&pending.id) {
+                        pending.target_path = sanitized.clone();
+                    }
                 }
                 // Duplicate ids would make finish/cancel hit the wrong row;
                 // corrupt state keeps the first occurrence of each id.
@@ -822,11 +851,27 @@ impl PersistedState {
                         "dropped {unseal_failures} sealed referrer(s) that could not be unsealed (different Windows user or machine?)"
                     ));
                 }
-                (state, notice.take())
+                // LG-R15-003b: invert the successful unseals of genuinely sealed blobs
+                // into a plaintext -> blob seal seed for the persister. Plaintext
+                // passthrough entries (blob == plain, no `dpapi1:` prefix) are excluded:
+                // seeding them would make the seal cache persist plaintext verbatim.
+                // First blob wins when several blobs unseal to the same plaintext.
+                let mut seal_seed: HashMap<String, String> = HashMap::new();
+                for (blob, (plain, failed)) in &unseal_cache {
+                    if *failed || !blob.starts_with(crate::io::dpapi::SEALED_PREFIX) {
+                        continue;
+                    }
+                    if let Some(plain) = plain {
+                        seal_seed
+                            .entry(plain.clone())
+                            .or_insert_with(|| blob.clone());
+                    }
+                }
+                (state, notice.take(), seal_seed)
             }
             Err(err) => {
                 let backup = backup_corrupt_file(path, &err.to_string());
-                (Self::default(), backup.or(notice.take()))
+                (Self::default(), backup.or(notice.take()), HashMap::new())
             }
         }
     }
