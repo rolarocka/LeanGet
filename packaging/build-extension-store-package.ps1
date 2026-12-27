@@ -7,7 +7,8 @@
   or derive their own signing key; the pinned unpacked ID key must not be uploaded), then zips
   the stage with manifest.json at the archive root. Local preparation only — uploading to a
   store happens manually in the developer dashboards after the repository is public
-  (docs/GO-LIVE.md). The same zip is used for both stores.
+  (docs/RUNBOOK.md section 7; the removed STORE-LISTING.md/GO-LIVE.md guides are preserved
+  in git history). The same zip is used for both stores.
 
 .EXAMPLE
   pwsh -File packaging\build-extension-store-package.ps1

@@ -4,8 +4,9 @@
   without GitHub Actions.
 
 .DESCRIPTION
-  Mirrors .github/workflows/release.yml for the case that Actions is unavailable (for example the
-  account's Actions quota is used up). Steps: lint + test (unless -SkipChecks), release build with
+  Fallback mirror of .github/workflows/release.yml for the case that Actions is unavailable (for
+  example the account's Actions quota is used up); the CI workflow on version tags is the release
+  path, this script only mirrors it locally. Steps: lint + test (unless -SkipChecks), release build with
   the home directory remapped out of every embedded path, a scan of both executables for the
   build machine's user profile path and computer name, packaging (portable ZIP plus Velopack
   installer and update feed), checksums and a smoke test.
@@ -71,7 +72,7 @@ if (-not $SkipChecks) {
     if ($LASTEXITCODE -ne 0) { throw 'clippy failed' }
     cargo test --locked
     if ($LASTEXITCODE -ne 0) { throw 'tests failed' }
-    foreach ($jsTest in @(Get-ChildItem 'extension\*.test.js') + @(Get-ChildItem 'packaging\sign-release-feed.test.js')) {
+    foreach ($jsTest in @(Get-ChildItem 'extension\*.test.js') + @(Get-ChildItem 'packaging\sign-release-feed.test.js') + @(Get-ChildItem 'packaging\gen-third-party-licenses.test.js')) {
         node $jsTest.FullName
         if ($LASTEXITCODE -ne 0) { throw "$($jsTest.Name) failed" }
     }
@@ -82,18 +83,20 @@ if (-not $SkipChecks) {
     $metadataJson = Join-Path $env:TEMP 'leanget-cargo-metadata.json'
     cargo metadata --format-version 1 --locked --filter-platform x86_64-pc-windows-msvc > $metadataJson
     if ($LASTEXITCODE -ne 0) { throw 'cargo metadata failed' }
-    $genCmd = 'node packaging\gen-third-party-licenses.js "' + $freshLicenses + '" < "' + $metadataJson + '"'
-    & cmd.exe /c $genCmd
-    if ($LASTEXITCODE -ne 0) { throw 'license generator failed' }
+    # Same temp-file/Start-Process pattern as release.yml (no `cmd.exe /c` quoting):
+    # piping the multi-MB cargo metadata output through pwsh can break the pipe.
+    $genProc = Start-Process -FilePath 'node' `
+        -ArgumentList @('packaging\gen-third-party-licenses.js', $freshLicenses) `
+        -RedirectStandardInput $metadataJson -NoNewWindow -Wait -PassThru
+    if ($genProc.ExitCode -ne 0) { throw 'license generator failed' }
     Remove-Item $metadataJson -ErrorAction SilentlyContinue
     if ((Get-FileHash 'THIRD_PARTY_LICENSES.txt' -Algorithm SHA256).Hash -ne (Get-FileHash $freshLicenses -Algorithm SHA256).Hash) {
         throw 'THIRD_PARTY_LICENSES.txt is stale; regenerate and commit'
     }
     Remove-Item $freshLicenses -ErrorAction SilentlyContinue
+    # Hard gate like CI (release.yml / verify.ps1); only -SkipChecks bypasses it.
     cargo fmt --check
-    if ($LASTEXITCODE -ne 0) {
-        Write-Warning 'cargo fmt --check failed; repo-wide formatting cleanup is still pending'
-    }
+    if ($LASTEXITCODE -ne 0) { throw 'cargo fmt --check failed' }
     $badWhitespace = git grep -nI -E '[[:blank:]]+$'
     if ($LASTEXITCODE -eq 0) { throw "Trailing whitespace:`n$badWhitespace" }
     if ($LASTEXITCODE -ne 1) { throw "git grep failed with exit code $LASTEXITCODE" }
@@ -177,7 +180,8 @@ Copy-Item 'LICENSE', 'PRIVACY.md', 'THIRD_PARTY_NOTICES.md', 'THIRD_PARTY_LICENS
 Set-Content -Path (Join-Path $stage 'portable.flag') -Value 'portable=1' -NoNewline
 Compress-Archive -Path "$stage\*" -DestinationPath (Join-Path $assets "LeanGet-$Tag-win64-portable.zip") -Force
 
-# Velopack installer and update feed (docs/INSTALLER-PLAN.md step 7). The pack id is read from
+# Velopack installer and update feed (docs/RUNBOOK.md section 10; the original INSTALLER-PLAN.md
+# step 7 was removed in the Dec 2026 cleanup and is preserved in git history). The pack id is read from
 # PACK_ID in src/io/velopack_hooks.rs so the installer and the hooks cannot drift apart; it
 # installs into %LocalAppData%\<packId>\.
 $packIdLine = Select-String -Path 'src\io\velopack_hooks.rs' -Pattern 'pub const PACK_ID: &str = "([^"]+)"' | Select-Object -First 1
@@ -214,7 +218,17 @@ New-Item -ItemType Directory -Force -Path $velopackOut | Out-Null
 $downloadArgs = @('download', 'github', '--repoUrl', 'https://github.com/rolarocka/LeanGet', '-o', $velopackOut)
 if ($env:GITHUB_TOKEN) { $downloadArgs += @('--token', $env:GITHUB_TOKEN) }
 & $Vpk @downloadArgs
-if ($LASTEXITCODE -ne 0) { Write-Warning 'No previous Velopack release downloaded; this release ships without a delta package.' }
+if ($LASTEXITCODE -ne 0) {
+    # Like release.yml: a failed download that left files behind is partial/corrupt and
+    # must not silently become the delta base for `vpk pack`. Only a completely empty
+    # download falls back to "no delta" (the first Velopack release has no predecessor).
+    $downloaded = @(Get-ChildItem $velopackOut -File -ErrorAction SilentlyContinue)
+    if ($downloaded.Count -gt 0) {
+        $names = ($downloaded.Name -join ', ')
+        throw "vpk download failed with exit code $LASTEXITCODE but $velopackOut contains $($downloaded.Count) file(s) ($names); refusing to use a partial previous release as the delta base"
+    }
+    Write-Warning 'No previous Velopack release downloaded; this release ships without a delta package.'
+}
 $previousFiles = @(Get-ChildItem $velopackOut -File | Select-Object -ExpandProperty Name)
 & $Vpk pack -u $packId -v $packVersion -p $packDir -e 'leanget.exe' `
     --packTitle 'LeanGet' --packAuthors 'rolarocka' --icon (Join-Path $repo 'resources\leanget.ico') `
