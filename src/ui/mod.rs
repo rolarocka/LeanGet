@@ -141,6 +141,63 @@ pub struct BrowserIntakeNotice {
     pub at: Instant,
 }
 
+/// Which on-disk file a corrupt-backup notice refers to (LG-R15-008).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CorruptFileKind {
+    Config,
+    State,
+}
+
+impl CorruptFileKind {
+    pub fn file_label(self) -> &'static str {
+        match self {
+            Self::Config => "config.toml",
+            Self::State => "state.toml",
+        }
+    }
+
+    /// Parses the persisted `kind` string of a staged notice.
+    pub fn from_persisted(kind: &str) -> Option<Self> {
+        match kind {
+            "config" => Some(Self::Config),
+            "state" => Some(Self::State),
+            _ => None,
+        }
+    }
+
+    pub fn as_persisted(self) -> &'static str {
+        match self {
+            Self::Config => "config",
+            Self::State => "state",
+        }
+    }
+}
+
+/// A corrupt config/state file was backed up as `.corrupt` at load and
+/// defaults were loaded instead (LG-R15-008). Queued in `SharedAppContext`
+/// (same slot pattern as [`BrowserIntakeNotice`]) so the GUI can surface it
+/// via a tray balloon and a persistent Settings line; the load-time
+/// diag/stderr lines stay as the always-on record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CorruptBackupNotice {
+    pub kind: CorruptFileKind,
+    pub backup_path: PathBuf,
+}
+
+impl CorruptBackupNotice {
+    /// The exact dismissal key persisted in `Config::dismissed_corrupt_backups`.
+    pub fn backup_key(&self) -> String {
+        self.backup_path.display().to_string()
+    }
+}
+
+/// Pure visibility predicate (LG-R15-008): a notice shows only when its exact
+/// backup path is not in the user's dismissed list.
+pub fn corrupt_notice_is_visible(notice: &CorruptBackupNotice, dismissed: &[String]) -> bool {
+    let key = notice.backup_key();
+    !dismissed.iter().any(|d| d == &key)
+}
+
 pub struct SharedAppContext {
     pub engine: Arc<DownloadEngine>,
     pub config: Arc<Mutex<Config>>,
@@ -150,6 +207,10 @@ pub struct SharedAppContext {
     pub config_persister: ConfigPersister,
     pub mode_tx: watch::Sender<AppMode>,
     pub intake_notice: Mutex<Option<BrowserIntakeNotice>>,
+    /// Corrupt config/state backup notices queued at startup (LG-R15-008),
+    /// following the `intake_notice` slot pattern; dismissal removes the
+    /// entry and persists its path in the config.
+    pub corrupt_notices: Mutex<Vec<CorruptBackupNotice>>,
     pub after_completion: Mutex<AfterCompletionAction>,
     /// Armed by a completion monitor; executed by the tray monitor. Access only through the
     /// methods below so the single-slot invariant holds.
@@ -213,6 +274,37 @@ impl SharedAppContext {
                 at: Instant::now(),
             });
         }
+    }
+
+    /// Queues a corrupt-backup notice (LG-R15-008); duplicate paths are kept
+    /// once so a config+pending double-delivery shows a single notice.
+    pub fn notify_corrupt_backup(&self, kind: CorruptFileKind, backup_path: PathBuf) {
+        let mut guard = lock_recover(&self.corrupt_notices);
+        if !guard
+            .iter()
+            .any(|n| n.kind == kind && n.backup_path == backup_path)
+        {
+            guard.push(CorruptBackupNotice { kind, backup_path });
+        }
+    }
+
+    /// Queued corrupt-backup notices not yet dismissed (LG-R15-008).
+    pub fn visible_corrupt_notices(&self) -> Vec<CorruptBackupNotice> {
+        let cfg = self.config_arc();
+        let dismissed = &cfg.dismissed_corrupt_backups;
+        lock_recover(&self.corrupt_notices)
+            .iter()
+            .filter(|n| corrupt_notice_is_visible(n, dismissed))
+            .cloned()
+            .collect()
+    }
+
+    /// Dismisses a notice (LG-R15-008): persists its backup path in the
+    /// config (per-path, so a future corruption elsewhere still surfaces)
+    /// and drops it from the queue so the Settings line disappears at once.
+    pub fn dismiss_corrupt_notice(&self, notice: &CorruptBackupNotice) {
+        self.update_config(|cfg| cfg.dismiss_corrupt_backup(&notice.backup_path));
+        lock_recover(&self.corrupt_notices).retain(|n| n.backup_path != notice.backup_path);
     }
 
     pub fn active_browser_intake(&self) -> Option<String> {
@@ -856,6 +948,40 @@ mod tests {
             );
         }
         assert!(contains_ascii_case_insensitive("anything", ""));
+    }
+
+    #[test]
+    fn corrupt_notice_visible_only_when_backup_path_not_dismissed() {
+        // LG-R15-008: dismissal is per exact backup path; a different
+        // backup (even of the same kind) still surfaces.
+        let notice = CorruptBackupNotice {
+            kind: CorruptFileKind::Config,
+            backup_path: PathBuf::from("config.toml.corrupt"),
+        };
+        let other = CorruptBackupNotice {
+            kind: CorruptFileKind::State,
+            backup_path: PathBuf::from("state.toml.corrupt"),
+        };
+        assert!(corrupt_notice_is_visible(&notice, &[]));
+        assert!(!corrupt_notice_is_visible(
+            &notice,
+            &["config.toml.corrupt".to_string()]
+        ));
+        assert!(corrupt_notice_is_visible(
+            &notice,
+            &["state.toml.corrupt".to_string()]
+        ));
+        assert!(!corrupt_notice_is_visible(
+            &other,
+            &["state.toml.corrupt".to_string()]
+        ));
+        assert_eq!(CorruptFileKind::Config.file_label(), "config.toml");
+        assert_eq!(CorruptFileKind::State.file_label(), "state.toml");
+        assert_eq!(
+            CorruptFileKind::from_persisted(CorruptFileKind::State.as_persisted()),
+            Some(CorruptFileKind::State)
+        );
+        assert_eq!(CorruptFileKind::from_persisted("bogus"), None);
     }
 
     #[test]

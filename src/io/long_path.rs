@@ -9,7 +9,6 @@
 //! R15+ design decision).
 
 use std::path::Path;
-#[cfg(windows)]
 use std::sync::OnceLock;
 
 /// Classic Win32 `MAX_PATH` limit, counted in UTF-16 code units.
@@ -38,6 +37,13 @@ fn overlong_len(path: &Path, long_paths_enabled: bool) -> Option<usize> {
     (len > LONG_PATH_LIMIT_UNITS).then_some(len)
 }
 
+/// Pure row-warning predicate (LG-R15-009): `path` is over the 260-unit
+/// limit while long paths are disabled. Factored out of the row renderer so
+/// the condition is unit-testable without GPUI; no outcome changes.
+pub fn overlong_row_warning(path: &Path, long_paths_enabled: bool) -> bool {
+    overlong_len(path, long_paths_enabled).is_some()
+}
+
 /// Notes a warning (naming the length) when `path` exceeds 260 UTF-16 units
 /// and long paths are disabled. Diagnostics are best-effort and never change
 /// the behaviour they observe.
@@ -55,7 +61,10 @@ pub fn note_if_overlong_path(path: &Path) {
 /// `HKLM\SYSTEM\CurrentControlSet\Control\FileSystem\LongPathsEnabled`.
 /// A missing value, `0`, or any read failure means disabled; non-Windows
 /// builds always report `false`.
-#[cfg(windows)]
+/// Cached probe (LG-R15-009): the registry value cannot change for this
+/// process's lifetime in any way the UI acts on, so row rendering must not
+/// re-read the registry per row per frame. First call probes, later calls
+/// return the cached answer.
 pub fn long_paths_enabled() -> bool {
     // LG-R15-004: the registry value is a process-global policy that cannot
     // change for a running process in practice; cache the probe so per-intake
@@ -89,7 +98,7 @@ fn read_long_paths_enabled_from_registry() -> bool {
 
 /// Non-Windows builds have no such registry policy; long paths are disabled.
 #[cfg(not(windows))]
-pub fn long_paths_enabled() -> bool {
+fn read_long_paths_enabled_from_registry() -> bool {
     false
 }
 
@@ -126,6 +135,17 @@ mod tests {
         assert_eq!(overlong_len(&over_astral, false), Some(262));
         assert_eq!(overlong_len(&over, true), None);
         assert_eq!(overlong_len(Path::new("short"), false), None);
+    }
+
+    #[test]
+    fn overlong_row_warning_only_when_disabled_and_over_260() {
+        // LG-R15-009: the download-row chip condition, factored pure.
+        let at_limit = PathBuf::from("a".repeat(LONG_PATH_LIMIT_UNITS));
+        let over = PathBuf::from("a".repeat(LONG_PATH_LIMIT_UNITS + 1));
+        assert!(overlong_row_warning(&over, false));
+        assert!(!overlong_row_warning(&over, true));
+        assert!(!overlong_row_warning(&at_limit, false));
+        assert!(!overlong_row_warning(Path::new("short"), false));
     }
 
     #[test]

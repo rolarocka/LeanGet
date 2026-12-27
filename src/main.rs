@@ -2,6 +2,7 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
 use std::collections::HashSet;
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -36,7 +37,10 @@ use leanget::io::win32_window::{
 use leanget::ui::main_view::{MainView, bind_main_keys};
 use leanget::ui::mini_view::{MINI_HEIGHT_PX, MINI_WIDTH_PX, MiniView, bind_mini_keys};
 use leanget::ui::text_input::bind_text_input_keys;
-use leanget::ui::{AppMode, SharedAppContext, format_tray_tooltip, hwnd_from_window};
+use leanget::ui::{
+    AppMode, CorruptBackupNotice, CorruptFileKind, SharedAppContext, format_tray_tooltip,
+    hwnd_from_window,
+};
 
 /// How long a quit waits for running post-processing, and then for blocking work.
 const QUIT_GRACE: Duration = Duration::from_secs(2);
@@ -355,7 +359,7 @@ fn unregister_native_host_and_exit() -> ExitCode {
 }
 
 fn register_native_host_and_exit() -> ExitCode {
-    let (config, corruption) = Config::load_from_with_notice(&config_path());
+    let (mut config, corruption) = Config::load_from_with_notice(&config_path());
     if let Some(backup) = &corruption {
         // LG-R13-010: surface a corrupt-config recovery at startup (the
         // load already logged it; this is the main-visible surface).
@@ -365,6 +369,16 @@ fn register_native_host_and_exit() -> ExitCode {
         );
         diag::note(&msg);
         eprintln!("[leanget] {msg}");
+        // LG-R15-008: this CLI path exits without any UI, so stage the
+        // notice in the (fresh defaults) config for the next GUI start to
+        // surface via balloon + Settings. Best-effort: a failed save must
+        // not fail the registration itself.
+        config.queue_corrupt_notice(CorruptFileKind::Config.as_persisted(), backup);
+        if let Err(err) = config.save_to(&config_path()) {
+            diag::note(&format!(
+                "could not stage corrupt-config notice for the next GUI start: {err}"
+            ));
+        }
     }
     let host_exe = match std::env::current_exe()
         .ok()
@@ -474,7 +488,7 @@ fn main() -> ExitCode {
 
     let cfg_path = config_path();
     let st_path = state_path();
-    let (config, config_corruption) = Config::load_from_with_notice(&cfg_path);
+    let (mut config, config_corruption) = Config::load_from_with_notice(&cfg_path);
     let (persisted, state_corruption, seal_seed) =
         PersistedState::load_from_with_notice_and_seal_seed(&st_path);
     // LG-R13-010: a corrupt config/state file was backed up as `.corrupt`
@@ -482,17 +496,44 @@ fn main() -> ExitCode {
     // original path. Surface it loudly here (diag log + stderr) — there
     // is no generic UI banner mechanism to raise this through, so the
     // log/diag is the user-visible surface (see config.rs).
-    for (label, backup) in [
-        ("config.toml", config_corruption),
-        ("state.toml", state_corruption),
+    // LG-R15-008 additions: the same notices are queued into the app
+    // context below for ONE tray balloon (after tray start) plus a
+    // persistent, dismissable Settings line — the GUI-subsystem-visible
+    // surface this comment lacked. Log lines above stay untouched.
+    let mut startup_corrupt_notices: Vec<CorruptBackupNotice> = Vec::new();
+    for (kind, backup) in [
+        (CorruptFileKind::Config, config_corruption),
+        (CorruptFileKind::State, state_corruption),
     ] {
         if let Some(backup) = &backup {
+            let label = kind.file_label();
             let msg = format!(
                 "ERROR: {label} was corrupt and was backed up to {}; defaults loaded \u{2014} the next save will write a fresh {label}",
                 backup.display()
             );
             diag::note(&msg);
             eprintln!("[leanget] {msg}");
+            startup_corrupt_notices.push(CorruptBackupNotice {
+                kind,
+                backup_path: backup.clone(),
+            });
+        }
+    }
+    // Notices staged by a no-UI process (`--register-native-host`, LG-R15-008)
+    // ride the config file; drain them into the same queue. Unknown kinds are
+    // dropped with a diag line rather than guessed at.
+    let staged_notices = config.take_pending_corrupt_notices();
+    let had_staged_notices = !staged_notices.is_empty();
+    for staged in staged_notices {
+        match CorruptFileKind::from_persisted(&staged.kind) {
+            Some(kind) => startup_corrupt_notices.push(CorruptBackupNotice {
+                kind,
+                backup_path: PathBuf::from(staged.backup_path),
+            }),
+            None => diag::note(&format!(
+                "dropping staged corrupt-backup notice with unknown kind {:?}",
+                staged.kind
+            )),
         }
     }
 
@@ -581,9 +622,21 @@ fn main() -> ExitCode {
         config_persister,
         mode_tx,
         intake_notice: Mutex::new(None),
+        corrupt_notices: Mutex::new(Vec::new()),
         after_completion: Mutex::new(AfterCompletionAction::None),
         power_countdown: Mutex::new(None),
     });
+
+    // LG-R15-008: hand the startup corruption notices to the app context
+    // queue (dedup handles the direct + staged double-delivery). Persist the
+    // drained pending list so a staged notice is not re-delivered next start;
+    // the queue itself is in-memory and re-derived from the load each start.
+    for notice in startup_corrupt_notices {
+        shared.notify_corrupt_backup(notice.kind, notice.backup_path);
+    }
+    if had_staged_notices {
+        shared.config_persister.mark_dirty();
+    }
 
     let tray_cell: Arc<OnceLock<Arc<TrayController>>> = Arc::new(OnceLock::new());
 
@@ -750,6 +803,21 @@ fn main() -> ExitCode {
 
     if let Some(ref t) = tray {
         let _ = tray_cell.set(Arc::clone(t));
+        // LG-R15-008: exactly ONE balloon for all visible corrupt-backup
+        // notices (queued via pending_balloons; flushed once the tray icon
+        // is accepted). The persistent Settings line carries the details.
+        let visible = shared.visible_corrupt_notices();
+        if let Some(first) = visible.first() {
+            let mut body = format!(
+                "{} was corrupt and backed up to {}. Defaults loaded \u{2014} open Settings for details.",
+                first.kind.file_label(),
+                first.backup_path.display()
+            );
+            if visible.len() > 1 {
+                body.push_str(&format!(" (+{} more in Settings)", visible.len() - 1));
+            }
+            t.show_balloon("LeanGet \u{00B7} Recovered settings", &body);
+        }
     }
     if tray.is_none() && shared.current_mode() == AppMode::Tray {
         // Never enter the invisible Tray wait loop without a tray icon. Fall back to a visible

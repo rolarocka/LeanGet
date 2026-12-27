@@ -17,6 +17,21 @@ use crate::io::atomic_fs::{self, FsError};
 /// refuses new rules past the cap.
 pub const MAX_STATE_ITEMS: usize = 10_000;
 pub const MAX_SITE_RULES: usize = 256;
+/// Bound for remembered corrupt-backup notices (LG-R15-008): only the most
+/// recent paths are kept, so a repeatedly corrupting file cannot grow the
+/// config without bound.
+pub const MAX_DISMISSED_CORRUPT_BACKUPS: usize = 32;
+
+/// A corrupt-file recovery staged in the config by a process that has no UI
+/// surface of its own (the `--register-native-host` CLI path, LG-R15-008).
+/// The next GUI start drains it into the in-app notice queue.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingCorruptNotice {
+    /// `"config"` or `"state"` (see `CorruptFileKind` in `ui`).
+    pub kind: String,
+    /// `Path::display()` of the `.corrupt` backup.
+    pub backup_path: String,
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
@@ -388,6 +403,16 @@ pub struct Config {
     /// the persisted limit/pre-Focus pair (see `effective_focus_active` in `ui`).
     #[serde(default)]
     pub focus_active: Option<bool>,
+    /// Backup paths (`Path::display()` strings) of corrupt config/state files
+    /// whose recovery notice the user dismissed (LG-R15-008). A notice shows
+    /// only for backup paths not in this list.
+    #[serde(default)]
+    pub dismissed_corrupt_backups: Vec<String>,
+    /// Corrupt-backup notices staged by a no-UI process (native-host
+    /// registration) for the next GUI start to surface (LG-R15-008); drained
+    /// into the app context at startup.
+    #[serde(default)]
+    pub pending_corrupt_notices: Vec<PendingCorruptNotice>,
 }
 
 impl Default for Config {
@@ -432,6 +457,8 @@ impl Default for Config {
             schedule: ScheduleConfig::default(),
             pre_focus_limit_bps: None,
             focus_active: None,
+            dismissed_corrupt_backups: Vec::new(),
+            pending_corrupt_notices: Vec::new(),
         }
     }
 }
@@ -543,6 +570,53 @@ impl Config {
         if self.download_dir.as_os_str().is_empty() {
             self.download_dir = default_download_dir();
         }
+        // LG-R15-008 notices: drop empty/duplicate dismissal paths and cap
+        // the list (oldest first-out), mirroring the site-rule hygiene above.
+        {
+            let mut seen = std::collections::HashSet::new();
+            self.dismissed_corrupt_backups
+                .retain(|p| !p.trim().is_empty() && seen.insert(p.clone()));
+            if self.dismissed_corrupt_backups.len() > MAX_DISMISSED_CORRUPT_BACKUPS {
+                let excess = self.dismissed_corrupt_backups.len() - MAX_DISMISSED_CORRUPT_BACKUPS;
+                self.dismissed_corrupt_backups.drain(..excess);
+            }
+        }
+    }
+
+    /// Records `backup` as dismissed (LG-R15-008): the corrupt-backup notice
+    /// for this exact path will not be shown again. Duplicate-safe and capped.
+    pub fn dismiss_corrupt_backup(&mut self, backup: &Path) {
+        let key = backup.display().to_string();
+        if !self.dismissed_corrupt_backups.contains(&key) {
+            self.dismissed_corrupt_backups.push(key);
+        }
+        if self.dismissed_corrupt_backups.len() > MAX_DISMISSED_CORRUPT_BACKUPS {
+            let excess = self.dismissed_corrupt_backups.len() - MAX_DISMISSED_CORRUPT_BACKUPS;
+            self.dismissed_corrupt_backups.drain(..excess);
+        }
+    }
+
+    /// Whether the notice for `backup` was already dismissed (LG-R15-008).
+    pub fn corrupt_backup_dismissed(&self, backup: &Path) -> bool {
+        let key = backup.display().to_string();
+        self.dismissed_corrupt_backups.iter().any(|p| p == &key)
+    }
+
+    /// Stages a corrupt-backup notice for the next GUI start (LG-R15-008;
+    /// used by the no-UI native-host registration path). Duplicate-safe.
+    pub fn queue_corrupt_notice(&mut self, kind: &str, backup: &Path) {
+        let notice = PendingCorruptNotice {
+            kind: kind.to_string(),
+            backup_path: backup.display().to_string(),
+        };
+        if !self.pending_corrupt_notices.contains(&notice) {
+            self.pending_corrupt_notices.push(notice);
+        }
+    }
+
+    /// Drains staged corrupt-backup notices (LG-R15-008).
+    pub fn take_pending_corrupt_notices(&mut self) -> Vec<PendingCorruptNotice> {
+        std::mem::take(&mut self.pending_corrupt_notices)
     }
 
     pub fn load_from(path: &Path) -> Self {

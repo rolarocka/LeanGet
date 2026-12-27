@@ -1278,6 +1278,62 @@ impl SettingsView {
         let save_error = SharedAppContext::last_config_error();
         let on_back: BackHandler = std::rc::Rc::new(on_back);
 
+        // LG-R15-008: persistent corrupt-backup recovery lines (the tray
+        // balloon is one-shot; this stays until dismissed, and dismissal
+        // persists per backup path in the config).
+        let corrupt_notice_els: Vec<gpui::Stateful<gpui::Div>> = self
+            .shared
+            .visible_corrupt_notices()
+            .into_iter()
+            .enumerate()
+            .map(|(ix, notice)| {
+                let label = notice.kind.file_label();
+                let path = notice.backup_path.display().to_string();
+                let dismiss_notice = notice.clone();
+                div()
+                    .id(SharedString::from(format!("corrupt-notice-{ix}")))
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .p_3()
+                    .rounded_sm()
+                    .bg(theme.surface_alt)
+                    .border_1()
+                    .border_color(theme.warning)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(13.0))
+                            .text_color(theme.text_primary)
+                            .child(format!(
+                                "{label} was corrupt and backed up to {path} \u{2014} \
+                                 defaults loaded; the next save writes a fresh {label}."
+                            )),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("corrupt-dismiss-{ix}")))
+                            .flex_none()
+                            .px_3()
+                            .py_1()
+                            .rounded_sm()
+                            .bg(theme.surface)
+                            .border_1()
+                            .border_color(theme.control_border)
+                            .text_size(px(13.0))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme.surface_hover))
+                            .active(|s| s.bg(theme.surface_hover).border_color(theme.accent))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.shared.dismiss_corrupt_notice(&dismiss_notice);
+                                cx.notify();
+                            }))
+                            .child("Dismiss"),
+                    )
+            })
+            .collect();
+
         div()
             .flex()
             .flex_col()
@@ -1401,6 +1457,7 @@ impl SettingsView {
                                         .child(format!("Could not save settings: {err}")),
                                 )
                             })
+                            .children(corrupt_notice_els)
                             .child(self.card_download(theme, &cfg, window, cx))
                             .child(self.card_speed_limit(theme, &cfg, window, cx))
                             .child(self.card_concurrency(theme, &cfg, window, cx))
