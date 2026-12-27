@@ -1098,6 +1098,12 @@ mod tests {
     /// run can attribute hash-vs-extract cost before any optimization.
     /// Patterned (highly compressible) payload: timings cover the pipeline
     /// mechanics, not deflate's worst case.
+    /// LG-R13-001: mirrors the production handle path in `task.rs`
+    /// (`post_process`): the archive is opened once via
+    /// `open_downloaded_archive_handle`, hashed through that handle, and
+    /// extracted from the same handle (which rewinds it to 0) via
+    /// `extract_archive_safely_cancellable_from_file` — no path-based
+    /// reopen for either step.
     /// Run with: cargo test --release --lib measure_hash_extract_cost -- --ignored --nocapture
     #[test]
     #[ignore = "measurement harness; run with --ignored --nocapture"]
@@ -1121,12 +1127,24 @@ mod tests {
             write_test_zip(&zip_path, &refs, &[]);
             let zip_bytes = fs::metadata(&zip_path).expect("zip metadata").len();
 
+            // Production path (task.rs post_process): open once, hash through
+            // the handle, then extract from the same handle (the extraction
+            // entry rewinds it to the start, as in production).
             let hash_start = std::time::Instant::now();
-            let hash = crate::core::hash::compute_sha256_hex(&zip_path).expect("hash zip");
+            let mut handle =
+                open_downloaded_archive_handle(&zip_path).expect("open zip once for hash");
+            let (hash, _bytes) = crate::core::hash::compute_sha256_hex_from_reader(&mut handle)
+                .expect("hash zip through handle");
             let hash_elapsed = hash_start.elapsed();
 
             let extract_start = std::time::Instant::now();
-            let outcome = extract_archive_safely(&zip_path, None).expect("extract zip");
+            let outcome = extract_archive_safely_cancellable_from_file(
+                &zip_path,
+                handle,
+                None,
+                &AtomicBool::new(false),
+            )
+            .expect("extract zip from hash handle");
             let extract_elapsed = extract_start.elapsed();
 
             assert!(outcome.extracted, "synthetic zip must extract");
