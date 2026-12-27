@@ -527,6 +527,17 @@ impl Config {
             .and_then(parse_hex_rgb)
             .map(format_hex_rgb);
         self.schedule.normalize();
+        // LG-R16-009: cap before the normalize/dedup loop so a tampered config
+        // with thousands of rules pays no per-rule domain normalization (IDNA)
+        // for entries past the cap. For legitimate configs (valid, distinct
+        // rules) the kept set is identical to capping after the loop.
+        if self.site_rules.len() > MAX_SITE_RULES {
+            let dropped = self.site_rules.len() - MAX_SITE_RULES;
+            self.site_rules.truncate(MAX_SITE_RULES);
+            crate::io::diag::note(&format!(
+                "dropped {dropped} site rule(s) past the {MAX_SITE_RULES}-rule cap"
+            ));
+        }
         let mut seen_domains = std::collections::HashSet::new();
         let mut kept_rules = Vec::with_capacity(self.site_rules.len());
         for mut rule in self.site_rules.drain(..) {
@@ -560,13 +571,6 @@ impl Config {
             kept_rules.push(rule);
         }
         self.site_rules = kept_rules;
-        if self.site_rules.len() > MAX_SITE_RULES {
-            let dropped = self.site_rules.len() - MAX_SITE_RULES;
-            self.site_rules.truncate(MAX_SITE_RULES);
-            crate::io::diag::note(&format!(
-                "dropped {dropped} site rule(s) past the {MAX_SITE_RULES}-rule cap"
-            ));
-        }
         if self.download_dir.as_os_str().is_empty() {
             self.download_dir = default_download_dir();
         }
@@ -736,14 +740,12 @@ fn parent_is_local_disk_path(parent: &Path) -> bool {
 }
 
 fn sanitize_loaded_item_paths(item: &mut DownloadItem) {
-    item.filename = crate::core::filename::sanitize_windows_filename(&item.filename);
-    let has_parent_dir = item
-        .target_path
-        .components()
-        .any(|c| matches!(c, Component::ParentDir));
     // Leaf from the raw string, not `Path::file_name`: the std parser reads
     // `a:stream.exe` as a drive-relative component and would silently drop
     // the ADS stem before sanitizing.
+    // LG-R16-007: extract the leaf before touching `filename` so the common
+    // case (leaf == filename) can reuse the single sanitize result below
+    // instead of sanitizing the same string twice.
     let raw_leaf = item
         .target_path
         .to_string_lossy()
@@ -751,6 +753,16 @@ fn sanitize_loaded_item_paths(item: &mut DownloadItem) {
         .next()
         .unwrap_or("")
         .to_string();
+    let leaf_matches_filename = raw_leaf == item.filename;
+    // Fast check: a provably-clean filename is already sanitized, so skip the
+    // allocating sanitize pass entirely (conservative: any doubt sanitizes).
+    if crate::core::filename::filename_needs_sanitize(&item.filename) {
+        item.filename = crate::core::filename::sanitize_windows_filename(&item.filename);
+    }
+    let has_parent_dir = item
+        .target_path
+        .components()
+        .any(|c| matches!(c, Component::ParentDir));
     let valid_parent = if has_parent_dir {
         None
     } else {
@@ -761,7 +773,17 @@ fn sanitize_loaded_item_paths(item: &mut DownloadItem) {
     };
     match valid_parent {
         Some(parent) if !raw_leaf.is_empty() => {
-            let safe_leaf = crate::core::filename::sanitize_windows_filename(&raw_leaf);
+            // LG-R16-007: when the raw leaf is the (original) filename, the
+            // sanitize result above is exactly `sanitize(raw_leaf)` (pure
+            // function, same input) — reuse it. Otherwise fast-check the leaf
+            // and only pay for the full sanitize when it is not provably clean.
+            let safe_leaf = if leaf_matches_filename {
+                item.filename.clone()
+            } else if crate::core::filename::filename_needs_sanitize(&raw_leaf) {
+                crate::core::filename::sanitize_windows_filename(&raw_leaf)
+            } else {
+                raw_leaf.clone()
+            };
             if safe_leaf != raw_leaf {
                 item.filename = safe_leaf.clone();
                 item.target_path = parent.join(safe_leaf);
@@ -834,8 +856,18 @@ impl PersistedState {
                 let mut unseal_cache: HashMap<String, (Option<String>, bool)> = HashMap::new();
                 // LG-R15-003c: pending ids built once, consulted per Finalizing row
                 // below instead of an O(pending) scan per row.
-                let mut pending_ids: std::collections::HashSet<_> =
-                    state.post_processing.iter().map(|p| p.id).collect();
+                // LG-R16-008: the set is only consulted when a Finalizing row is
+                // synthesized below, so skip building it (hash + alloc per pending
+                // entry) when no such row exists.
+                let needs_pending_ids = state
+                    .items
+                    .iter()
+                    .any(|i| matches!(i.status, DownloadStatus::Finalizing));
+                let mut pending_ids: std::collections::HashSet<_> = if needs_pending_ids {
+                    state.post_processing.iter().map(|p| p.id).collect()
+                } else {
+                    std::collections::HashSet::new()
+                };
                 for item in &mut state.items {
                     if let Some(referrer) = &item.referrer {
                         let (decoded, failed) = if let Some(cached) = unseal_cache.get(referrer) {
@@ -905,15 +937,19 @@ impl PersistedState {
                 // LG-R15-003c: row targets indexed once by id (first occurrence wins,
                 // matching the former `items.iter().find`) instead of a linear scan
                 // per pending entry.
-                let mut target_by_id: HashMap<_, PathBuf> = HashMap::new();
-                for item in &state.items {
-                    target_by_id
-                        .entry(item.id)
-                        .or_insert_with(|| item.target_path.clone());
-                }
-                for pending in &mut state.post_processing {
-                    if let Some(sanitized) = target_by_id.get(&pending.id) {
-                        pending.target_path = sanitized.clone();
+                // LG-R16-008: the index's only consumer is the pending-entry loop
+                // below, so skip building it when there is nothing to repoint.
+                if !state.post_processing.is_empty() {
+                    let mut target_by_id: HashMap<_, PathBuf> = HashMap::new();
+                    for item in &state.items {
+                        target_by_id
+                            .entry(item.id)
+                            .or_insert_with(|| item.target_path.clone());
+                    }
+                    for pending in &mut state.post_processing {
+                        if let Some(sanitized) = target_by_id.get(&pending.id) {
+                            pending.target_path = sanitized.clone();
+                        }
                     }
                 }
                 // Duplicate ids would make finish/cancel hit the wrong row;

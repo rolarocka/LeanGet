@@ -1470,6 +1470,48 @@ fn normalize_drops_invalid_and_duplicate_site_rules() {
     assert_eq!(domains, ["example.com", "xn--mnchen-3ya.de"]);
 }
 
+// LG-R16-009: the 256-rule cap truncates the input before normalization.
+// Legitimate configs (valid, distinct) keep the first 256 rules exactly as
+// the former post-loop cap did; entries past the cap are never normalized.
+#[test]
+fn site_rule_cap_truncates_input_before_normalization() {
+    let rule = |domain: String| SiteRule {
+        domain,
+        subfolder: None,
+        max_connections: None,
+        show_mini: false,
+    };
+    let mut cfg = Config {
+        site_rules: (0..300)
+            .map(|i| rule(format!("host{i}.example.com")))
+            .collect(),
+        ..Config::default()
+    };
+    cfg.normalize();
+    assert_eq!(cfg.site_rules.len(), MAX_SITE_RULES);
+    assert_eq!(cfg.site_rules[0].domain, "host0.example.com");
+    assert_eq!(
+        cfg.site_rules[MAX_SITE_RULES - 1].domain,
+        "host255.example.com"
+    );
+
+    // An invalid rule inside the capped window consumes its slot: the valid
+    // rule past the cap is dropped unnormalized, not promoted into the gap.
+    let mut rules = vec![rule("not a domain".into())];
+    rules.extend((0..=255).map(|i| rule(format!("host{i}.example.com"))));
+    let mut cfg = Config {
+        site_rules: rules,
+        ..Config::default()
+    };
+    cfg.normalize();
+    assert_eq!(cfg.site_rules.len(), MAX_SITE_RULES - 1);
+    assert_eq!(cfg.site_rules[0].domain, "host0.example.com");
+    assert_eq!(
+        cfg.site_rules[MAX_SITE_RULES - 2].domain,
+        "host254.example.com"
+    );
+}
+
 #[test]
 fn proxy_url_is_normalized_on_load_and_invalid_values_are_kept() {
     assert_eq!(
