@@ -248,3 +248,53 @@ Everything is UNVERIFIED until observed there.
   success/failure and the final remote integration tip are reported with the
   handoff message that accompanies this commit; verify independently with
   `git ls-remote origin` before trusting it.
+
+## 8. Version 1.0 bump (owner suggestion 2026-12-27)
+
+**Why 1.0 is justified:** R10–R21 (§2) layered a full security/perf/engine/
+UX hardening pass — twelve gated rounds plus the blocked-patch integration —
+on top of the owner's 0.5.x line: new hardening surface across IPC/trust,
+update feed, and release gates, not a patch increment. This section invents
+no changelog entries: the PC fills `[1.0.0]` from actual commits —
+`git log origin/main..integration` plus origin's own 0.5.2–0.5.4 commits
+since the merge-base.
+
+**Sequencing (non-negotiable) — bump ONLY during landing, AFTER all of:**
+(a) integration merged onto current `origin/main` (0.5.4 base, resolving the
+30 content conflicts in §1); (b) full PC gates (§3 `verify.ps1`, cargo
+test/clippy on Windows, node suites; §4 manual checks) green on the merged
+tree; (c) hero-selector recheck on the redesigned website (§1). **Never
+bump on the stale 0.5.1 base** this branch still carries.
+
+**Bump checklist** (presence verified on the integration tree 2026-12-27;
+re-verify on the merged tree):
+
+- `Cargo.toml`: 0.5.4 → 1.0.0 from the landing merge result (integration
+  alone reads 0.5.1; `origin/main` reads 0.5.4).
+- `Cargo.lock`: `cargo update -w` (or `-p leanget`) on the PC, never
+  hand-edit; its `leanget` entry must match `Cargo.toml`.
+- `extension/manifest.json`: `version` → 1.0.0.
+- `website/index.html`: current strings only (nav `<span class="ver">`,
+  `heroMeta` paragraph + its two i18n variants; grep `0.5.`). Historical
+  `<dt>v0.5.x</dt>` entries stay.
+- `packaging/leanget.iss`: **absent on this base and on `origin/main`**
+  (2026-12-27; Velopack-based packaging). Recheck after merge; bump only
+  IF present.
+- `CHANGELOG.md`: new `## [1.0.0]` from the real commits named above.
+- `docs/RUNBOOK.md`: current-version refs only (header, version-sites
+  table); historical release entries stay.
+
+**Release-gate checks after the bump:** `packaging\go-live-check.ps1`
+version consistency for 1.0.0 (Cargo = lock = manifest, `## [1.0.0]`,
+website nav + hero) and Velopack-pin coherence (pin ≠ app version, so it
+is unchanged by this bump); `packaging\verify-release-feed.ps1` feed↔asset
+agreement for the 1.0.0 assets; `release.yml` version-sync gate in full —
+incl. the Cargo.lock parse from patch `d17bc45` and the website hero
+asserts, adapted to the redesigned site per (c) and kept positive at their
+hero locations, never weakened to anywhere-in-file.
+
+**Tag/publish stays OWNER-GATED:** no `v1.0.0` tag or publish without the
+owner's explicit go at landing time; unsigned/Velopack steps per RUNBOOK.
+
+**Fallback:** if gates reveal blockers making 1.0.0 premature, ship a
+**0.6.0** bump with this same checklist — the owner decides at landing.
