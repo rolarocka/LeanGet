@@ -5,7 +5,8 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     App, ClipboardItem, Context, Entity, ExternalPaths, FocusHandle, Focusable, KeyBinding,
-    SharedString, Window, actions, div, prelude::*, px, uniform_list,
+    ScrollStrategy, SharedString, UniformListScrollHandle, Window, actions, div, prelude::*, px,
+    uniform_list,
 };
 
 use crate::config::{AfterCompletionAction, CloseBehavior, MainWindowSize};
@@ -190,6 +191,17 @@ pub struct MainView {
     focus_handles: HashMap<SharedString, FocusHandle>,
     /// Invoker handle to refocus when the ZIP preview closes.
     zip_return_focus: Option<FocusHandle>,
+    /// Row that opened the ZIP preview, revealed in the list when it closes.
+    zip_return_id: Option<DownloadId>,
+    /// Scroll handle for the download `uniform_list` (mirrors the ZIP preview's).
+    list_scroll: UniformListScrollHandle,
+    /// Reveal this row at the next render that can see it (own add / overlay-close
+    /// focus restore). Kept while the row is absent from this view's snapshot (the
+    /// watcher may lag the engine snapshot the id came from); ids are never reused
+    /// in-session, so a removed row's pending reveal can never fire on a wrong row.
+    pending_scroll_id: Option<DownloadId>,
+    /// Whether the filename query was non-empty at the previous render.
+    query_was_nonempty: bool,
     /// Settings invoker handle to refocus when the panel closes.
     settings_return_focus: Option<FocusHandle>,
     /// Handle to focus at the next render (consumed once).
@@ -491,6 +503,10 @@ impl MainView {
             power_countdown: None,
             focus_handles: HashMap::new(),
             zip_return_focus: None,
+            zip_return_id: None,
+            list_scroll: UniformListScrollHandle::new(),
+            pending_scroll_id: None,
+            query_was_nonempty: false,
             settings_return_focus: None,
             pending_focus_restore: None,
             context_menu: None,
@@ -913,14 +929,27 @@ impl MainView {
             })
             .collect();
         let submitted = update_input.then_some(text);
+        // Reveal-on-add baseline: a changed engine `ids_revision` after the batch
+        // proves a row was inserted (an absorbed duplicate add changes nothing and
+        // deliberately does not scroll). One snapshot here is O(N) per submit.
+        let baseline_ids_revision = self.shared.engine.snapshot().ids_revision;
+        let engine_for_reveal = Arc::clone(&self.shared.engine);
         cx.spawn(async move |weak, cx| {
             let results = cx
                 .background_executor()
                 .spawn(async move { engine.add_downloads_batch_detailed(requests) })
                 .await;
+            let mut any_success = false;
             let failed: Vec<(String, String)> = results
                 .into_iter()
-                .filter_map(|(url, result)| result.err().map(|err| (url, err.to_string())))
+                .filter_map(|(url, result)| {
+                    if result.is_ok() {
+                        any_success = true;
+                        None
+                    } else {
+                        result.err().map(|err| (url, err.to_string()))
+                    }
+                })
                 .collect();
             let _ = weak.update(cx, |this, cx| {
                 if update_input && this.url_submit_epoch != epoch {
@@ -934,6 +963,17 @@ impl MainView {
                 if let Some(submitted) = submitted.as_deref() {
                     let failed_urls = failed.iter().map(|(url, _)| url.clone()).collect();
                     this.apply_submit_outcome(submitted, failed_urls, cx);
+                }
+                // Own-add reveal: the fresh engine snapshot's front row is the last
+                // inserted one (`push_front` per batch item). Arm only when the
+                // membership revision actually moved.
+                if any_success {
+                    let fresh = engine_for_reveal.snapshot();
+                    if fresh.ids_revision != baseline_ids_revision
+                        && let Some(front) = fresh.items.front()
+                    {
+                        this.pending_scroll_id = Some(front.id);
+                    }
                 }
                 cx.notify();
             });
@@ -997,6 +1037,7 @@ impl MainView {
         } else if let Some(menu) = self.context_menu.take() {
             self.context_menu_was_open = false;
             self.last_context_menu_id = None;
+            self.pending_scroll_id = Some(menu.id);
             if let Some(handle) = self.row_caches.get(&menu.id).and_then(|cache| {
                 cache
                     .open_handle
@@ -1105,6 +1146,7 @@ impl MainView {
         self.context_menu_was_open = false;
         self.last_context_menu_id = None;
         self.pending_focus_restore = None;
+        self.zip_return_id = Some(item.id);
         self.zip_return_focus = self.row_caches.get(&item.id).and_then(|cache| {
             cache
                 .open_handle
@@ -1262,6 +1304,9 @@ impl MainView {
     fn close_zip_preview(&mut self, cx: &mut Context<Self>) {
         self.prune_zip_handles();
         self.zip_preview.close();
+        if let Some(id) = self.zip_return_id.take() {
+            self.pending_scroll_id = Some(id);
+        }
         let handle = self
             .zip_return_focus
             .take()
@@ -1417,6 +1462,7 @@ impl Render for MainView {
                 })
             {
                 self.pending_focus_restore = Some(handle);
+                self.pending_scroll_id = Some(id);
             }
         } else if self.context_menu.is_some() {
             self.context_menu_was_open = true;
@@ -1529,6 +1575,33 @@ impl Render for MainView {
         let list_indices =
             RowIndexMap::build(&self.snapshot.items, self.status_filter, search_query);
         let has_rows = !list_indices.is_empty();
+        let hit_count_text = filter_hit_count_text(list_indices.len(), self.snapshot.items.len());
+        let no_match_text = (!search_query.is_empty()).then(|| no_match_message(search_query));
+        // No RowIndexMap cache here (deliberate): `ids_revision` bumps only on
+        // insert/remove (core/model.rs), while the map also depends on row status
+        // and filename, which change without a revision bump (pause/resume/complete,
+        // relink rename). The clipboard cache below is safe because its predicate is
+        // URL membership alone; a `(query, filter, ids_revision)` key would serve a
+        // stale filtered list after a status-only change.
+        if let Some(id) = self.pending_scroll_id {
+            match visible_index_of_id(&list_indices, &self.snapshot.items, id) {
+                Some(ix) => {
+                    self.list_scroll.scroll_to_item(ix, ScrollStrategy::Top);
+                    self.pending_scroll_id = None;
+                }
+                // Present but filtered out: nothing to reveal without changing the filter.
+                None if self.snapshot.items.iter().any(|item| item.id == id) => {
+                    self.pending_scroll_id = None;
+                }
+                // Absent: this view's snapshot may lag the engine's; stay armed.
+                None => {}
+            }
+        }
+        let query_nonempty = !search_query.is_empty();
+        if query_became_nonempty(self.query_was_nonempty, query_nonempty, list_indices.len()) {
+            self.list_scroll.scroll_to_item(0, ScrollStrategy::Top);
+        }
+        self.query_was_nonempty = query_nonempty;
         // Reuse the theme and config already resolved for this frame instead of rebuilding them
         // inside the list processor on every paint.
         let row_theme = theme;
@@ -1573,6 +1646,7 @@ impl Render for MainView {
                     .collect::<Vec<_>>()
             }),
         )
+        .track_scroll(self.list_scroll.clone())
         .size_full();
 
         // Detection result is cached by the poller; render only applies the cheap filters.
@@ -1861,6 +1935,12 @@ impl Render for MainView {
                                                 }),
                                         )
                                         .child(
+                                            div()
+                                                .text_size(metrics::TEXT_CAPTION)
+                                                .text_color(theme.text_muted)
+                                                .child(hit_count_text.clone()),
+                                        )
+                                        .child(
                                             div().w(px(180.0)).child(self.search_input.clone()),
                                         ),
                                 )
@@ -2145,8 +2225,11 @@ impl Render for MainView {
                         let list_empty = self.snapshot.items.is_empty();
                         let empty_msg = if list_empty {
                             "Paste a URL (Ctrl+V), drop a link, or start a download in Chrome."
+                                .to_string()
+                        } else if let Some(msg) = &no_match_text {
+                            msg.clone()
                         } else {
-                            "No downloads match the current filter."
+                            "No downloads match the current filter.".to_string()
                         };
                         let (action_label, action_id) = if list_empty {
                             ("Paste from clipboard", "empty-paste")

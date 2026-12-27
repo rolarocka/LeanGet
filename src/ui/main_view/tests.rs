@@ -96,6 +96,48 @@ fn row_index_map_filtered_path_keeps_the_old_predicate() {
 }
 
 #[test]
+fn filter_hit_count_and_no_match_texts_are_honest_about_filenames() {
+    assert_eq!(filter_hit_count_text(2, 3), "2 of 3");
+    assert_eq!(filter_hit_count_text(0, 3), "0 of 3");
+    assert_eq!(filter_hit_count_text(3, 3), "3 of 3");
+    assert_eq!(
+        no_match_message("mkv"),
+        "No filenames match \"mkv\". The filter checks filenames only."
+    );
+}
+
+#[test]
+fn visible_index_of_id_maps_through_filter_and_identity() {
+    let items = map_items();
+    let filtered = RowIndexMap::build(&items, StatusFilter::All, "mkv");
+    assert_eq!(
+        visible_index_of_id(&filtered, &items, DownloadId(1)),
+        Some(0)
+    );
+    assert_eq!(
+        visible_index_of_id(&filtered, &items, DownloadId(3)),
+        Some(1)
+    );
+    // b.zip is filtered out by the filename query.
+    assert_eq!(visible_index_of_id(&filtered, &items, DownloadId(2)), None);
+    let identity = RowIndexMap::build(&items, StatusFilter::All, "");
+    assert_eq!(
+        visible_index_of_id(&identity, &items, DownloadId(2)),
+        Some(1)
+    );
+    assert_eq!(visible_index_of_id(&identity, &items, DownloadId(99)), None);
+}
+
+#[test]
+fn query_became_nonempty_only_fires_on_the_transition_with_a_match() {
+    assert!(query_became_nonempty(false, true, 1));
+    assert!(!query_became_nonempty(true, true, 1), "later keystrokes");
+    assert!(!query_became_nonempty(false, false, 1), "still empty");
+    assert!(!query_became_nonempty(false, true, 0), "no match to reveal");
+    assert!(!query_became_nonempty(true, false, 1), "clearing the query");
+}
+
+#[test]
 fn row_control_keys_recover_only_row_download_ids() {
     assert_eq!(row_control_id("open-42"), Some(DownloadId(42)));
     assert_eq!(row_control_id("del-9001"), Some(DownloadId(9001)));
@@ -243,7 +285,10 @@ fn reauth_is_offered_for_auth_failures_and_cookie_rows() {
     assert!(offers_reauth("server returned a web page", false));
     assert!(offers_reauth("HTTP 404 Not Found", true));
     assert!(!offers_reauth("HTTP 404 Not Found", false));
-    assert!(offers_reauth("HTTP 407 Proxy Authentication Required", false));
+    assert!(offers_reauth(
+        "HTTP 407 Proxy Authentication Required",
+        false
+    ));
     assert!(offers_reauth("Access Denied", false));
     assert!(offers_reauth("Proxy Authentication Required", false));
 }

@@ -424,6 +424,15 @@ fn collapsed_pill_takes_focus_even_when_a_bar_handle_is_still_marked_focused() {
 }
 
 #[test]
+fn mini_overflow_footer_text_only_when_rows_are_hidden() {
+    assert_eq!(mini_overflow_footer_text(0), None);
+    assert_eq!(
+        mini_overflow_footer_text(3).as_deref(),
+        Some("+3 more — open the full view")
+    );
+}
+
+#[test]
 fn expanded_bar_reseeds_root_when_only_the_pill_is_focused() {
     assert_eq!(focus_target_for_mode(false, true, false), Some("mini-root"));
     assert_eq!(
