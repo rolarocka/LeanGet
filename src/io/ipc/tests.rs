@@ -164,6 +164,19 @@ fn heartbeat_interval_stays_below_the_stale_age() {
     assert!(HEARTBEAT_INTERVAL <= Duration::from_millis(500));
 }
 
+/// Writes a crafted claim through the production private-DACL creation path so the
+/// handle-safe reader accepts it also under an elevated (BA-owned) token, as on CI
+/// runners; a plain `fs::write` inherits the temp-dir DACL, which the BA-owned
+/// branch of `read_discovery_handle_safe` rightly refuses.
+fn write_claim_with_private_dacl(path: &Path, content: &str) {
+    let _ = fs::remove_file(path);
+    let claimed = claim_pipe_name_with(path, |file| {
+        std::io::Write::write_all(file, content.as_bytes())
+    })
+    .expect("write claim");
+    assert!(claimed, "claim file should be newly created");
+}
+
 #[test]
 fn v2_claim_is_stale_only_when_the_owner_is_dead() {
     // LG-R17-002: with a pid= line the owner verdict replaces age + pipe
@@ -171,7 +184,7 @@ fn v2_claim_is_stale_only_when_the_owner_is_dead() {
     let path = std::env::temp_dir().join(format!("leanget-ipc-v2-stale-{}", std::process::id()));
     let name = format!("{PIPE_NAME_PREFIX}89abcdef0123456789abcdef01234567");
     let content = format_discovery_content(&name, Some(424_242), Some(133_700_000_000_000_000));
-    fs::write(&path, &content).expect("write v2 claim");
+    write_claim_with_private_dacl(&path, &content);
     let modified = fs::metadata(&path)
         .expect("metadata")
         .modified()
@@ -212,7 +225,7 @@ fn v2_claim_is_stale_only_when_the_owner_is_dead() {
         &owner_dead,
     ));
     assert!(!path.exists());
-    fs::write(&path, &content).expect("rewrite v2 claim");
+    write_claim_with_private_dacl(&path, &content);
     OpenOptions::new()
         .write(true)
         .open(&path)
@@ -235,7 +248,7 @@ fn legacy_claim_without_pid_falls_back_to_pipe_liveness() {
     let path =
         std::env::temp_dir().join(format!("leanget-ipc-legacy-stale-{}", std::process::id()));
     let name = format!("{PIPE_NAME_PREFIX}fedcba9876543210fedcba9876543210");
-    fs::write(&path, &name).expect("write legacy claim");
+    write_claim_with_private_dacl(&path, &name);
     let modified = fs::metadata(&path)
         .expect("metadata")
         .modified()
@@ -298,7 +311,7 @@ fn heartbeat_touch_bumps_only_our_own_claim() {
             .expect("mtime not in the future")
     };
 
-    fs::write(&path, &ours_content).expect("write own claim");
+    write_claim_with_private_dacl(&path, &ours_content);
     backdate(&path);
     assert!(
         heartbeat_touch_at(&path, &ours),
