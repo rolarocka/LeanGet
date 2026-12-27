@@ -376,9 +376,11 @@ async function restoreBadgeUnlocked() {
       await chrome.action.setTitle({ title: badgeTitleForCount(count) });
     } else {
       await chrome.action.setBadgeText({ text: "" });
-      // Also drop any error/count title a flash left behind: resetting the
-      // title to the default (empty string) returns to the manifest title.
-      await chrome.action.setTitle({ title: "" });
+      // Also drop any error/count title a flash left behind. The manifest has
+      // no `default_title`, so set the explicit default title: "LeanGet" is
+      // correct whether Chrome renders "" as an empty tooltip or ignores it
+      // (which would leave the stale error title alive).
+      await chrome.action.setTitle({ title: BADGE_DEFAULT_TITLE });
     }
   } catch {
     // Ignore badge errors if action is unavailable.

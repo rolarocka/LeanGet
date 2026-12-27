@@ -359,8 +359,8 @@ async function main() {
     assert.strictEqual(env.badge.text, "ERR");
     await env.listeners.alarm({ name: "leanget-clear-badge" });
     assert.strictEqual(env.badge.text, "");
-    // R16 005: count==0 restore also resets the title to the default (empty).
-    assert.strictEqual(env.badge.title, "");
+    // R16 005: count==0 restore also resets the title to the explicit default.
+    assert.strictEqual(env.badge.title, "LeanGet");
     assert.strictEqual(env.sessionStore.badgeCount || 0, 0);
   }
   // Batch success increments by the accepted count; a partial batch increments by the
