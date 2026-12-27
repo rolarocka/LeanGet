@@ -176,8 +176,11 @@ fn published_pipe_name() -> Option<String> {
         .filter(|p| !p.as_os_str().is_empty())?;
     let path = base.join("LeanGet").join("ipc-pipe");
     let raw = ipc_trust::read_discovery_file_safe(&path, 4096)?;
-    let name = raw.trim();
-    valid_pipe_name(name).then(|| name.to_string())
+    // LG-R17-002: v2 claims carry pid=/start= lines under the pipe name;
+    // the host only needs the line-1 name (stale judgment stays in the app).
+    ipc_trust::parse_discovery_content(&raw)
+        .filter(|claim| valid_pipe_name(&claim.pipe_name))
+        .map(|claim| claim.pipe_name)
 }
 
 /// F8a: retries `probe` within `budget` while it reports `NotRunning` (no published name or

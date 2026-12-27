@@ -51,9 +51,10 @@ use crate::core::model::AddDownloadRequest;
 pub use crate::io::ipc_trust::PIPE_NAME_PREFIX;
 pub use crate::io::ipc_trust::valid_pipe_name;
 use crate::io::ipc_trust::{
-    OwnedProcessHandle, OwnedTokenHandle, ResponseLineError, ServerTrustError,
-    current_user_sid_string, pipe_image_matches_expected, pipe_server_image_is_leanget,
-    process_image_path, token_user_sid_string,
+    DiscoveryClaim, OwnedProcessHandle, OwnedTokenHandle, ResponseLineError, ServerTrustError,
+    current_process_start_filetime, current_user_sid_string, discovery_owner_is_dead,
+    format_discovery_content, parse_discovery_content, pipe_image_matches_expected,
+    pipe_server_image_is_leanget, process_image_path, token_user_sid_string,
 };
 #[cfg(test)]
 use crate::io::ipc_trust::{current_token_owner_sid_string, owner_matches_current_token};
@@ -79,6 +80,10 @@ const CLIENT_RESPONSE_TIMEOUT: Duration = Duration::from_secs(20);
 const SHUTDOWN_JOIN_TIMEOUT: Duration = Duration::from_secs(2);
 const ACCEPT_BACKOFF_MIN: Duration = Duration::from_millis(50);
 const ACCEPT_BACKOFF_MAX: Duration = Duration::from_secs(2);
+/// LG-R17-003: cadence of the discovery-file heartbeat that keeps a live
+/// primary's claim mtime fresh (see `STALE_DISCOVERY_AGE`). Must stay below
+/// `STALE_DISCOVERY_AGE` — asserted at compile time below and in tests.
+const HEARTBEAT_INTERVAL: Duration = Duration::from_millis(250);
 
 #[derive(Debug, thiserror::Error)]
 pub enum IpcError {
@@ -327,12 +332,28 @@ pub fn try_claim_pipe_name(pipe_name: &str) -> std::io::Result<bool> {
             "LOCALAPPDATA is not set; refusing a shared-temp IPC discovery file",
         )
     })?;
-    claim_pipe_name_at(&path, pipe_name)
+    let claimed = claim_pipe_name_at(&path, pipe_name)?;
+    if claimed {
+        // LG-R17-003: the primary that just published its claim keeps the
+        // discovery file's mtime fresh from here on (stopped by
+        // `unpublish_pipe_name`, which every release path calls).
+        start_heartbeat(pipe_name, &path);
+    }
+    Ok(claimed)
 }
 
 fn claim_pipe_name_at(path: &Path, pipe_name: &str) -> std::io::Result<bool> {
+    // LG-R17-002: publish the owner pid and process start time next to the
+    // pipe name so a later start can tell a crashed owner from a live one
+    // still binding its pipe. The start capture is best-effort: without it
+    // the claim still carries the pid (liveness without the reuse guard).
+    let content = format_discovery_content(
+        pipe_name,
+        Some(std::process::id()),
+        current_process_start_filetime(),
+    );
     claim_pipe_name_with(path, |file| {
-        file.write_all(pipe_name.as_bytes())?;
+        file.write_all(content.as_bytes())?;
         file.sync_all()
     })
 }
@@ -408,10 +429,13 @@ fn read_discovery_capped(path: &Path) -> Option<String> {
 }
 
 /// Reads and validates the published pipe name. `None` means missing, stale or tampered.
+/// LG-R17-002: reads the pipe name from line 1 of the v2 format; the appended
+/// `pid=`/`start=` lines are for the stale judgment only.
 pub fn published_pipe_name() -> Option<String> {
     let raw = read_discovery_capped(&pipe_name_file()?)?;
-    let name = raw.trim();
-    valid_pipe_name(name).then(|| name.to_string())
+    parse_discovery_content(&raw)
+        .filter(|claim| valid_pipe_name(&claim.pipe_name))
+        .map(|claim| claim.pipe_name)
 }
 
 /// The native host is the sibling binary beside the app exe. Delegates to the
@@ -430,22 +454,127 @@ fn pipe_client_is_sibling_host(image_path: &str, expected_app_exe: &Path) -> boo
 }
 
 /// Removes the discovery file if it still points at `pipe_name` (best effort).
+/// Also stops the claim heartbeat (LG-R17-003): every primary release path
+/// (server drop, panic hook, claim rollback in `main`) funnels through here.
 pub fn unpublish_pipe_name(pipe_name: &str) {
+    stop_heartbeat();
     if let Some(path) = pipe_name_file() {
         unpublish_pipe_name_at(&path, pipe_name);
     }
 }
 
 fn unpublish_pipe_name_at(path: &Path, pipe_name: &str) {
-    if read_discovery_capped(path).is_some_and(|raw| raw.trim() == pipe_name) {
+    // LG-R17-002: compare the parsed line-1 pipe name, not the whole file
+    // (a v2 claim carries pid=/start= lines after the name).
+    if read_discovery_capped(path).is_some_and(|raw| {
+        parse_discovery_content(&raw).is_some_and(|claim| claim.pipe_name == pipe_name)
+    }) {
         let _ = fs::remove_file(path);
     }
+}
+
+/// The single claim heartbeat (LG-R17-003): stop flag + thread of the claim
+/// this process currently owns, if any. A process claims at most once at a
+/// time, so one slot is enough; starting a new heartbeat stops the old one.
+static HEARTBEAT: Mutex<Option<(Arc<AtomicBool>, JoinHandle<()>)>> = Mutex::new(None);
+
+/// Starts the heartbeat for a just-published claim. Best effort: a spawn
+/// failure only loses the mtime freshness (the v2 pid check in
+/// `valid_claim_is_stale` still protects a live owner), so it is logged
+/// instead of failing the claim that already succeeded.
+fn start_heartbeat(pipe_name: &str, path: &Path) {
+    // Replace any previous heartbeat (e.g. a rolled-back claim in the same
+    // process) before installing the new one.
+    stop_heartbeat();
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let thread_stop = Arc::clone(&stop);
+    let thread_pipe = pipe_name.to_string();
+    let thread_path = path.to_path_buf();
+    let spawned = thread::Builder::new()
+        .name("leanget-ipc-heartbeat".to_string())
+        .spawn(move || {
+            while !thread_stop.load(Ordering::Acquire) {
+                sleep_unless_shutdown(HEARTBEAT_INTERVAL, &thread_stop);
+                if thread_stop.load(Ordering::Acquire) {
+                    break;
+                }
+                heartbeat_touch_at(&thread_path, &thread_pipe);
+            }
+        });
+    match spawned {
+        Ok(handle) => {
+            let mut slot = HEARTBEAT.lock().unwrap_or_else(PoisonError::into_inner);
+            *slot = Some((stop, handle));
+        }
+        Err(err) => log_ipc(&format!("cannot start IPC claim heartbeat: {err}")),
+    }
+}
+
+/// Stops the claim heartbeat, if any, joining it with a bounded wait (the
+/// loop wakes every <=20 ms of `sleep_unless_shutdown`, so the join normally
+/// returns at once; a wedged touch detaches instead of hanging shutdown).
+fn stop_heartbeat() {
+    let taken = HEARTBEAT
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take();
+    let Some((stop, handle)) = taken else {
+        return;
+    };
+    stop.store(true, Ordering::Release);
+    let deadline = Instant::now() + SHUTDOWN_JOIN_TIMEOUT;
+    while !handle.is_finished() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(5));
+    }
+    if handle.is_finished() {
+        let _ = handle.join();
+    } else {
+        log_ipc("IPC claim heartbeat did not stop in time; detaching");
+    }
+}
+
+/// One heartbeat tick: bumps the discovery file's mtime, but only while its
+/// content still names our pipe. The content is re-read immediately before
+/// the touch (the same read-check pattern as `unpublish_pipe_name_at`), and
+/// the touch itself only sets file times (`FILE_WRITE_ATTRIBUTES`, no data
+/// write), so it can never clobber a stealer's claim content. Residual race
+/// (accepted): between the re-read and `set_modified` a stealer could
+/// replace the file, and we would bump the stealer's mtime instead — bounded
+/// harm, since the stealer is then the primary with its own heartbeat.
+fn heartbeat_touch_at(path: &Path, pipe_name: &str) -> bool {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    use windows::Win32::Storage::FileSystem::{
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES,
+    };
+
+    if !read_discovery_capped(path).is_some_and(|raw| {
+        parse_discovery_content(&raw).is_some_and(|claim| claim.pipe_name == pipe_name)
+    }) {
+        return false;
+    }
+    let Ok(file) = OpenOptions::new()
+        .access_mode(FILE_WRITE_ATTRIBUTES.0)
+        // Share delete so a stealer's removal is never blocked by our brief
+        // handle; the touch then lands on the unlinked file and is harmless.
+        .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0 | FILE_SHARE_DELETE.0)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+        .open(path)
+    else {
+        return false;
+    };
+    file.set_modified(std::time::SystemTime::now()).is_ok()
 }
 
 /// How long an invalid discovery file must be untouched before it is treated as a crash
 /// artifact. A live claim writes its name immediately after `create_new`, so a real writer is
 /// far below this age; requiring it avoids deleting a claim another process is still filling in.
 const STALE_DISCOVERY_AGE: Duration = Duration::from_secs(2);
+
+/// LG-R17-003 invariant: a live primary's heartbeat must land well inside
+/// the stale window, or its own claim would look like a crash artifact.
+const _: () = assert!(HEARTBEAT_INTERVAL.as_millis() < STALE_DISCOVERY_AGE.as_millis());
 
 /// Removes a discovery file that does not contain a valid pipe name once it is clearly stale
 /// (see `STALE_DISCOVERY_AGE`). Without this, an empty file left by a hard kill between
@@ -461,6 +590,8 @@ pub fn discard_stale_discovery_file() -> bool {
 /// `STALE_DISCOVERY_AGE` old, and a re-read shows the content unchanged. A winner publishes
 /// its claim immediately before binding its pipe, so a young claim may simply be a primary
 /// that is still starting; unpublishing it would let a second primary in (LG-001).
+/// LG-R17-002: a v2 claim (with `pid=`) instead requires the owner process
+/// to be definitively dead (see `valid_claim_is_stale_checked`).
 pub fn valid_claim_is_stale(pipe_name: &str) -> bool {
     match pipe_name_file() {
         Some(path) => valid_claim_is_stale_at(&path, pipe_name, std::time::SystemTime::now()),
@@ -481,28 +612,54 @@ pub fn pipe_name_is_live(pipe_name: &str) -> bool {
 }
 
 fn valid_claim_is_stale_at(path: &Path, pipe_name: &str, now: std::time::SystemTime) -> bool {
-    valid_claim_is_stale_checked(path, pipe_name, now, &pipe_name_is_live)
+    valid_claim_is_stale_checked(
+        path,
+        pipe_name,
+        now,
+        &pipe_name_is_live,
+        &|claim: &DiscoveryClaim| discovery_owner_is_dead(claim),
+    )
 }
 
-fn valid_claim_is_stale_checked<F: Fn(&str) -> bool>(
+fn valid_claim_is_stale_checked<F: Fn(&str) -> bool, D: Fn(&DiscoveryClaim) -> bool>(
     path: &Path,
     pipe_name: &str,
     now: std::time::SystemTime,
     pipe_is_live: &F,
+    owner_is_dead: &D,
 ) -> bool {
-    let Some(first) = read_discovery_capped(path) else {
+    let Some(first_raw) = read_discovery_capped(path) else {
         return false;
     };
-    if first.trim() != pipe_name {
+    let Some(first) = parse_discovery_content(&first_raw) else {
+        return false;
+    };
+    if first.pipe_name != pipe_name {
         return false;
     }
+    // Unchanged-content gate shared by both judgments: a claim still being
+    // written (or just replaced) is never disturbed.
+    let unchanged = || read_discovery_capped(path).is_some_and(|second| second == first_raw);
+    if first.owner_pid.is_some() {
+        // LG-R17-002 (v2): the owner pid is authoritative. The claim is
+        // stale only when the owner is definitively dead (including a
+        // start-time mismatch after PID reuse), regardless of the file's
+        // age or of whether anything listens on the pipe name — and never
+        // stale while the owner lives, even if its pipe has not bound yet
+        // or its heartbeat thread is stalled. No age gate: the writer
+        // recorded its pid while alive, so a dead pid needs no settling
+        // window (a file whose pid line is not written yet parses as
+        // legacy below and keeps the age gate).
+        return unchanged() && owner_is_dead(&first);
+    }
+    // Legacy (v1, no pid): the pre-R17 judgment.
     let old_enough = fs::metadata(path)
         .and_then(|meta| meta.modified())
         .ok()
         .and_then(|modified| now.duration_since(modified).ok())
         .is_some_and(|age| age >= STALE_DISCOVERY_AGE);
     old_enough
-        && read_discovery_capped(path).is_some_and(|second| second.trim() == pipe_name && second == first)
+        && unchanged()
         // RB-12: a valid claim whose pipe is actually listening is never stale, whatever the
         // file's mtime granularity says (FAT/exFAT/SMB can round mtime down by up to 2 s).
         && !pipe_is_live(pipe_name)
@@ -526,27 +683,49 @@ pub fn remove_stale_valid_claim(pipe_name: &str) -> bool {
 }
 
 fn remove_stale_valid_claim_at(path: &Path, pipe_name: &str) -> bool {
-    remove_stale_valid_claim_checked(path, pipe_name, &pipe_name_is_live)
+    remove_stale_valid_claim_checked(
+        path,
+        pipe_name,
+        &pipe_name_is_live,
+        &|claim: &DiscoveryClaim| discovery_owner_is_dead(claim),
+    )
 }
 
-fn remove_stale_valid_claim_checked<F: Fn(&str) -> bool>(
+fn remove_stale_valid_claim_checked<F: Fn(&str) -> bool, D: Fn(&DiscoveryClaim) -> bool>(
     path: &Path,
     pipe_name: &str,
     pipe_is_live: &F,
+    owner_is_dead: &D,
 ) -> bool {
-    if !valid_claim_is_stale_checked(path, pipe_name, std::time::SystemTime::now(), pipe_is_live) {
+    if !valid_claim_is_stale_checked(
+        path,
+        pipe_name,
+        std::time::SystemTime::now(),
+        pipe_is_live,
+        owner_is_dead,
+    ) {
         return false;
     }
     // Re-check directly attached to the removal: the stale verdict above may already be
     // stale itself if the owner resumed and bound its pipe in the meantime (P2-1).
-    if pipe_is_live(pipe_name) {
+    // LG-R17-002: a v2 claim re-proves owner death (pid/start can only move
+    // one way here — a reused pid reads as a different start time, still
+    // dead); a legacy claim re-proves pipe liveness as before.
+    let Some(claim) = read_discovery_capped(path).and_then(|raw| parse_discovery_content(&raw))
+    else {
+        return false;
+    };
+    if claim.pipe_name != pipe_name {
         return false;
     }
-    if read_discovery_capped(path).is_some_and(|raw| raw.trim() == pipe_name) {
-        fs::remove_file(path).is_ok()
-    } else {
-        false
+    if claim.owner_pid.is_some() {
+        if !owner_is_dead(&claim) {
+            return false;
+        }
+    } else if pipe_is_live(pipe_name) {
+        return false;
     }
+    fs::remove_file(path).is_ok()
 }
 
 fn discard_stale_discovery_file_at(path: &Path, min_age: Duration) -> bool {
@@ -573,7 +752,9 @@ fn discard_stale_discovery_file_at(path: &Path, min_age: Duration) -> bool {
     let Some(raw) = crate::io::ipc_trust::read_discovery_handle_safe(&mut file, 4096) else {
         return false;
     };
-    if valid_pipe_name(raw.trim()) {
+    // LG-R17-002: judge the line-1 pipe name, not the whole file — a v2
+    // claim's pid=/start= lines must not make it look like garbage.
+    if parse_discovery_content(&raw).is_some_and(|claim| valid_pipe_name(&claim.pipe_name)) {
         return false;
     }
     let stale = file

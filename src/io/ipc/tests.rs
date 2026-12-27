@@ -111,15 +111,197 @@ fn stale_valid_claim_removal_rechecks_pipe_liveness_immediately_before_removing(
         probes.set(probes.get() + 1);
         probes.get() > 1
     };
+    // Legacy claim (no pid=): the owner-dead probe is never consulted.
+    let owner_never_dead = |_: &DiscoveryClaim| false;
     assert!(
-        !remove_stale_valid_claim_checked(&path, &name, &became_live),
+        !remove_stale_valid_claim_checked(&path, &name, &became_live, &owner_never_dead),
         "a pipe that is live at removal time must not lose its discovery claim"
     );
     assert!(path.exists(), "the live owner's claim file must survive");
 
     // Still dead at both probes: the stale claim is removed as before.
     let never_live = |_: &str| false;
-    assert!(remove_stale_valid_claim_checked(&path, &name, &never_live));
+    assert!(remove_stale_valid_claim_checked(
+        &path,
+        &name,
+        &never_live,
+        &owner_never_dead
+    ));
+    assert!(!path.exists());
+}
+
+#[test]
+fn heartbeat_interval_stays_below_the_stale_age() {
+    // LG-R17-003 invariant (also a compile-time assert next to the consts):
+    // a live primary must heartbeat inside its own stale window.
+    assert!(
+        HEARTBEAT_INTERVAL < STALE_DISCOVERY_AGE,
+        "heartbeat {HEARTBEAT_INTERVAL:?} must be below stale age {STALE_DISCOVERY_AGE:?}"
+    );
+    assert!(HEARTBEAT_INTERVAL <= Duration::from_millis(500));
+}
+
+#[test]
+fn v2_claim_is_stale_only_when_the_owner_is_dead() {
+    // LG-R17-002: with a pid= line the owner verdict replaces age + pipe
+    // liveness entirely. Probes are injected — no real process is killed.
+    let path = std::env::temp_dir().join(format!("leanget-ipc-v2-stale-{}", std::process::id()));
+    let name = format!("{PIPE_NAME_PREFIX}89abcdef0123456789abcdef01234567");
+    let content = format_discovery_content(&name, Some(424_242), Some(133_700_000_000_000_000));
+    fs::write(&path, &content).expect("write v2 claim");
+    let modified = fs::metadata(&path)
+        .expect("metadata")
+        .modified()
+        .expect("mtime");
+
+    let owner_dead = |claim: &DiscoveryClaim| {
+        assert_eq!(claim.owner_pid, Some(424_242));
+        true
+    };
+    let owner_alive = |_: &DiscoveryClaim| false;
+    let pipe_live = |_: &str| true;
+    let pipe_dead = |_: &str| false;
+
+    // Owner dead: stale even when young and even though the pipe name
+    // answers (regardless of pipe visibility).
+    assert!(valid_claim_is_stale_checked(
+        &path,
+        &name,
+        modified,
+        &pipe_live,
+        &owner_dead,
+    ));
+    // Owner alive: never stale, even when old and the pipe is not bound yet.
+    assert!(!valid_claim_is_stale_checked(
+        &path,
+        &name,
+        modified + Duration::from_secs(3600),
+        &pipe_dead,
+        &owner_alive,
+    ));
+
+    // Removal follows the same verdict: dead owner loses the claim even
+    // with a live pipe probe; a live owner keeps it even with a dead pipe.
+    assert!(remove_stale_valid_claim_checked(
+        &path,
+        &name,
+        &pipe_live,
+        &owner_dead,
+    ));
+    assert!(!path.exists());
+    fs::write(&path, &content).expect("rewrite v2 claim");
+    OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .expect("open claim")
+        .set_modified(std::time::SystemTime::now() - Duration::from_secs(3600))
+        .expect("backdate claim");
+    assert!(!remove_stale_valid_claim_checked(
+        &path,
+        &name,
+        &pipe_dead,
+        &owner_alive,
+    ));
+    assert!(path.exists(), "a live owner's claim must survive");
+    let _ = fs::remove_file(&path);
+}
+
+#[test]
+fn legacy_claim_without_pid_falls_back_to_pipe_liveness() {
+    // LG-R17-002: no pid= line -> pre-R17 judgment (age + unchanged + pipe).
+    let path =
+        std::env::temp_dir().join(format!("leanget-ipc-legacy-stale-{}", std::process::id()));
+    let name = format!("{PIPE_NAME_PREFIX}fedcba9876543210fedcba9876543210");
+    fs::write(&path, &name).expect("write legacy claim");
+    let modified = fs::metadata(&path)
+        .expect("metadata")
+        .modified()
+        .expect("mtime");
+    let later = modified + Duration::from_secs(3600);
+
+    let owner_dead = |_: &DiscoveryClaim| true;
+    let pipe_live = |_: &str| true;
+    let pipe_dead = |_: &str| false;
+
+    // Old + pipe dead -> stale (the owner probe is never consulted).
+    assert!(valid_claim_is_stale_checked(
+        &path,
+        &name,
+        later,
+        &pipe_dead,
+        &owner_dead,
+    ));
+    // Old + pipe live -> not stale, whatever the owner probe would say.
+    assert!(!valid_claim_is_stale_checked(
+        &path,
+        &name,
+        later,
+        &pipe_live,
+        &owner_dead,
+    ));
+    // Young -> not stale even with a dead pipe.
+    assert!(!valid_claim_is_stale_checked(
+        &path,
+        &name,
+        modified,
+        &pipe_dead,
+        &owner_dead,
+    ));
+    let _ = fs::remove_file(&path);
+}
+
+#[test]
+fn heartbeat_touch_bumps_only_our_own_claim() {
+    // LG-R17-003: the tick refreshes mtime only while the file still names
+    // our pipe; a stealer's claim is left completely alone.
+    let path = std::env::temp_dir().join(format!("leanget-ipc-heartbeat-{}", std::process::id()));
+    let ours = format!("{PIPE_NAME_PREFIX}aaaaaaaabbbbbbbbccccccccdddddddd");
+    let theirs = format!("{PIPE_NAME_PREFIX}11111111222222223333333344444444");
+    let ours_content = format_discovery_content(&ours, Some(std::process::id()), Some(1));
+    let backdate = |path: &Path| {
+        OpenOptions::new()
+            .write(true)
+            .open(path)
+            .expect("open claim")
+            .set_modified(std::time::SystemTime::now() - Duration::from_secs(3600))
+            .expect("backdate claim");
+    };
+    let age = |path: &Path| {
+        fs::metadata(path)
+            .expect("metadata")
+            .modified()
+            .expect("mtime")
+            .elapsed()
+            .expect("mtime not in the future")
+    };
+
+    fs::write(&path, &ours_content).expect("write own claim");
+    backdate(&path);
+    assert!(
+        heartbeat_touch_at(&path, &ours),
+        "own claim must be touched"
+    );
+    assert!(age(&path) < Duration::from_secs(5), "mtime must be fresh");
+    assert_eq!(
+        fs::read_to_string(&path).expect("read claim"),
+        ours_content,
+        "the touch must not rewrite content"
+    );
+
+    // A stealer replaced the claim: no touch, mtime and content untouched.
+    let theirs_content = format_discovery_content(&theirs, Some(999_999), Some(2));
+    fs::write(&path, &theirs_content).expect("write stealer claim");
+    backdate(&path);
+    assert!(!heartbeat_touch_at(&path, &ours));
+    assert!(age(&path) >= Duration::from_secs(3600));
+    assert_eq!(
+        fs::read_to_string(&path).expect("read claim"),
+        theirs_content
+    );
+
+    // Missing file: no touch, and the tick must not recreate it.
+    let _ = fs::remove_file(&path);
+    assert!(!heartbeat_touch_at(&path, &ours));
     assert!(!path.exists());
 }
 
@@ -444,7 +626,12 @@ fn discovery_claim_is_atomic_and_only_removes_its_own_name() {
 
     assert!(claim_pipe_name_at(&path, first).expect("first claim"));
     assert!(!claim_pipe_name_at(&path, second).expect("second claim"));
-    assert_eq!(fs::read_to_string(&path).expect("read"), first);
+    // LG-R17-002: the claim carries our pid and process start under the name.
+    let claim =
+        parse_discovery_content(&fs::read_to_string(&path).expect("read")).expect("claim parses");
+    assert_eq!(claim.pipe_name, first);
+    assert_eq!(claim.owner_pid, Some(std::process::id()));
+    assert!(claim.owner_start_filetime.is_some_and(|start| start > 0));
 
     unpublish_pipe_name_at(&path, second);
     assert!(path.exists(), "a mismatched name must not remove the claim");
@@ -463,7 +650,14 @@ fn discovery_claim_file_is_owned_by_current_user_with_a_private_dacl() {
     let path = dir.join("LeanGet").join("ipc-pipe");
     let name = r"\\.\pipe\LeanGet.IPC.0123456789abcdef0123456789abcdef";
     assert!(claim_pipe_name_at(&path, name).expect("claim"));
-    assert_eq!(read_discovery_capped(&path).as_deref(), Some(name));
+    // LG-R17-002: line-1 pipe name parses out of the v2 content.
+    assert_eq!(
+        read_discovery_capped(&path)
+            .and_then(|raw| parse_discovery_content(&raw))
+            .map(|claim| claim.pipe_name)
+            .as_deref(),
+        Some(name)
+    );
 
     let wide = HSTRING::from(path.as_os_str());
     let mut owner = PSID::default();
