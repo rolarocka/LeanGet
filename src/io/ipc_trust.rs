@@ -410,6 +410,7 @@ unsafe fn allow_sids_of_dacl(dacl: *const windows::Win32::Security::ACL) -> Opti
         ACCESS_ALLOWED_ACE, ACE_HEADER, ACL_SIZE_INFORMATION, AclSizeInformation, GetAce,
         GetAclInformation,
     };
+    use windows::Win32::Storage::FileSystem::FILE_ALL_ACCESS;
 
     let mut info = ACL_SIZE_INFORMATION::default();
     // SAFETY: `dacl` is valid per this function's contract; `info` is a correctly sized
@@ -451,9 +452,16 @@ unsafe fn allow_sids_of_dacl(dacl: *const windows::Win32::Security::ACL) -> Opti
         // fixed part, whose SID follows the Mask per `ACCESS_ALLOWED_ACE`; the
         // pointer stays inside the live DACL.
         let ace = unsafe { &*(ace_ptr as *const ACCESS_ALLOWED_ACE) };
-        // Only a full-control ACE can be a template ACE (`PipeSecurity` grants
-        // `GA`); a read-only or otherwise narrower mask is not the template.
-        if ace.Mask & GENERIC_ALL.0 != GENERIC_ALL.0 {
+        // Only a full-control ACE can be a template ACE. `PipeSecurity` grants
+        // `GA` via SDDL, but the object maps that to `FILE_ALL_ACCESS`
+        // (0x001F01FF, which lacks the `GENERIC_ALL` bit) in the stored ACE —
+        // cf. the live-pipe DACL assertions in `ipc/tests.rs`. Accept either
+        // full form (superset choice): fully-present `FILE_ALL_ACCESS` (the
+        // real mapped template) or fully-present `GENERIC_ALL` (unmapped).
+        // A read-only or otherwise narrower mask is not the template.
+        if ace.Mask & FILE_ALL_ACCESS.0 != FILE_ALL_ACCESS.0
+            && ace.Mask & GENERIC_ALL.0 != GENERIC_ALL.0
+        {
             return None;
         }
         // SID length from its header (revision+count, then 6-byte authority):
@@ -731,10 +739,13 @@ mod tests {
     #[test]
     fn crafted_dacl_template_aces_are_collected() {
         use windows::Win32::Foundation::GENERIC_ALL;
+        use windows::Win32::Storage::FileSystem::FILE_ALL_ACCESS;
 
+        // Real template ACEs: the SDDL `GA` grant mapped to `FILE_ALL_ACCESS`
+        // (same mask the live-pipe DACL assertions expect in `ipc/tests.rs`).
         let dacl = crafted_dacl(&[
-            (USER, GENERIC_ALL.0, None),
-            (SYSTEM_SID, GENERIC_ALL.0, None),
+            (USER, FILE_ALL_ACCESS.0, None),
+            (SYSTEM_SID, FILE_ALL_ACCESS.0, None),
         ]);
         // SAFETY: `dacl` is a well-formed ACL allocation for the call duration.
         let collected = unsafe { allow_sids_of_dacl(dacl.as_ptr().cast()) };
@@ -742,34 +753,46 @@ mod tests {
         assert_eq!(collected.len(), 2);
         assert!(collected.iter().any(|sid| sid == USER));
         assert!(collected.iter().any(|sid| sid == SYSTEM_SID));
+
+        // Superset arm: the unmapped `GENERIC_ALL` form is also accepted.
+        let dacl = crafted_dacl(&[
+            (USER, GENERIC_ALL.0, None),
+            (SYSTEM_SID, GENERIC_ALL.0, None),
+        ]);
+        // SAFETY: `dacl` is a well-formed ACL allocation for the call duration.
+        let collected = unsafe { allow_sids_of_dacl(dacl.as_ptr().cast()) };
+        let collected = collected.expect("unmapped GENERIC_ALL DACL must enumerate");
+        assert_eq!(collected.len(), 2);
     }
 
     #[test]
     fn crafted_dacl_short_ace_size_is_refused() {
-        use windows::Win32::Foundation::GENERIC_ALL;
         use windows::Win32::Security::ACCESS_ALLOWED_ACE;
+        use windows::Win32::Storage::FileSystem::FILE_ALL_ACCESS;
 
         // AceSize below the fixed allow-ACE part: refused before any deref.
         let short = (std::mem::size_of::<ACCESS_ALLOWED_ACE>() - 1) as u16;
-        let dacl = crafted_dacl(&[(USER, GENERIC_ALL.0, Some(short))]);
+        let dacl = crafted_dacl(&[(USER, FILE_ALL_ACCESS.0, Some(short))]);
         // SAFETY: the buffer is a well-formed ACL header + ACE bytes; only the
         // claimed `AceSize` is short, which the enumeration must reject.
         assert!(unsafe { allow_sids_of_dacl(dacl.as_ptr().cast()) }.is_none());
 
         // AceSize covers the fixed part but not the SID that follows it.
         let fixed_only = std::mem::size_of::<ACCESS_ALLOWED_ACE>() as u16;
-        let dacl = crafted_dacl(&[(USER, GENERIC_ALL.0, Some(fixed_only))]);
+        let dacl = crafted_dacl(&[(USER, FILE_ALL_ACCESS.0, Some(fixed_only))]);
         // SAFETY: as above.
         assert!(unsafe { allow_sids_of_dacl(dacl.as_ptr().cast()) }.is_none());
     }
 
     #[test]
     fn crafted_dacl_read_only_mask_is_refused() {
-        use windows::Win32::Foundation::GENERIC_ALL;
+        use windows::Win32::Storage::FileSystem::FILE_ALL_ACCESS;
 
+        // GENERIC_READ carries neither the full FILE_ALL_ACCESS bits nor the
+        // GENERIC_ALL bit, so it fails the production mask gate.
         const GENERIC_READ_MASK: u32 = 0x8000_0000;
         let dacl = crafted_dacl(&[
-            (USER, GENERIC_ALL.0, None),
+            (USER, FILE_ALL_ACCESS.0, None),
             (SYSTEM_SID, GENERIC_READ_MASK, None),
         ]);
         // SAFETY: `dacl` is a well-formed ACL allocation for the call duration.
