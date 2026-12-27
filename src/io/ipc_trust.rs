@@ -355,27 +355,30 @@ pub fn owner_matches_current_token(
 
 /// `BUILTIN\Administrators`: the owner Windows stamps on files an elevated token creates.
 const BUILTIN_ADMINISTRATORS_SID: &str = "S-1-5-32-544";
-/// `NT AUTHORITY\SYSTEM`, one of the three ACEs the expected discovery DACL grants.
+/// `NT AUTHORITY\SYSTEM`, one of the two ACEs the expected discovery DACL grants.
 const SYSTEM_SID: &str = "S-1-5-18";
 
 /// Pure DACL decision for a BA-owned discovery file (P2-2/P3-1): the DACL must be
 /// protected (no inheritance from the parent directory) and its allow ACEs must be
-/// exactly the template set `PipeSecurity::current_user_only` creates — three ACEs, the
-/// current user, SYSTEM and Administrators, each exactly once. Subsets, duplicates and
-/// extra SIDs are all refused. Deny (and any other non-allow) ACEs never reach this
-/// predicate: enumeration refuses them outright, since the template creates none.
+/// exactly the template set `PipeSecurity::current_user_only` creates — two ACEs, the
+/// current user and SYSTEM, each exactly once (P2-2: no Administrators ACE, since
+/// that group is shared by every elevated account on the machine). Subsets,
+/// duplicates and extra SIDs — including a leftover Administrators ACE from the
+/// pre-P2-2 template — are all refused. Deny (and any other non-allow) ACEs never
+/// reach this predicate: enumeration refuses them outright, since the template
+/// creates none.
 fn ba_owned_dacl_is_expected(
     allow_sids: &[String],
     protected: bool,
     user_sid: Option<&str>,
 ) -> bool {
-    if !protected || allow_sids.len() != 3 {
+    if !protected || allow_sids.len() != 2 {
         return false;
     }
     let Some(user_sid) = user_sid.filter(|sid| !sid.is_empty()) else {
         return false;
     };
-    let expected = [user_sid, SYSTEM_SID, BUILTIN_ADMINISTRATORS_SID];
+    let expected = [user_sid, SYSTEM_SID];
     expected.iter().all(|wanted| {
         let mut count = 0usize;
         for sid in allow_sids {
@@ -535,9 +538,10 @@ pub fn read_discovery_handle_safe(file: &mut std::fs::File, cap: usize) -> Optio
         // process's file would pass an owner-only check, while a non-elevated reader
         // (e.g. the browser-launched `leanget_host`) of an elevated app's file would fail
         // it. Per-user separation is restored by the DACL instead: accepted only when the
-        // DACL is protected and carries exactly the three allow ACEs
-        // `PipeSecurity::current_user_only` creates (current user, SYSTEM, Administrators,
-        // each exactly once — the predicate rejects subsets, duplicates and extra SIDs),
+        // DACL is protected and carries exactly the two allow ACEs
+        // `PipeSecurity::current_user_only` creates (current user, SYSTEM, each
+        // exactly once — the predicate rejects subsets, duplicates, extra SIDs and
+        // any leftover Administrators ACE from the pre-P2-2 template),
         // which also admits that non-elevated reader because the DACL grants its user
         // explicitly. Any DACL query failure refuses
         // (fail closed) — including a null DACL, which Windows would otherwise read as
@@ -598,62 +602,63 @@ mod tests {
 
     #[test]
     fn ba_owned_dacl_accepts_the_exact_template_set() {
-        let allow = sids(&[USER, SYSTEM_SID, BUILTIN_ADMINISTRATORS_SID]);
+        let allow = sids(&[USER, SYSTEM_SID]);
         assert!(ba_owned_dacl_is_expected(&allow, true, Some(USER)));
     }
 
     #[test]
     fn ba_owned_dacl_rejects_an_extra_allow_sid() {
-        let allow = sids(&[USER, SYSTEM_SID, BUILTIN_ADMINISTRATORS_SID, OTHER_USER]);
+        let allow = sids(&[USER, SYSTEM_SID, OTHER_USER]);
         assert!(!ba_owned_dacl_is_expected(&allow, true, Some(USER)));
-        // Another elevated user's template DACL must not pass for this user either.
-        let foreign = sids(&[OTHER_USER, SYSTEM_SID, BUILTIN_ADMINISTRATORS_SID]);
+        // Another user's template DACL must not pass for this user either.
+        let foreign = sids(&[OTHER_USER, SYSTEM_SID]);
         assert!(!ba_owned_dacl_is_expected(&foreign, true, Some(USER)));
     }
 
     #[test]
     fn ba_owned_dacl_rejects_subsets_of_the_template_set() {
-        // A subset containing the user is not the template: the file must carry
-        // all three ACEs, exactly as `PipeSecurity::current_user_only` creates them.
+        // A subset is not the template: the file must carry both ACEs, exactly as
+        // `PipeSecurity::current_user_only` creates them.
         let user_only = sids(&[USER]);
         assert!(!ba_owned_dacl_is_expected(&user_only, true, Some(USER)));
-        let user_and_system = sids(&[USER, SYSTEM_SID]);
-        assert!(!ba_owned_dacl_is_expected(&user_and_system, true, Some(USER)));
+        let system_only = sids(&[SYSTEM_SID]);
+        assert!(!ba_owned_dacl_is_expected(&system_only, true, Some(USER)));
+        assert!(!ba_owned_dacl_is_expected(&[], true, Some(USER)));
     }
 
     #[test]
     fn ba_owned_dacl_rejects_duplicate_sids() {
-        let dup_user = sids(&[USER, USER, SYSTEM_SID, BUILTIN_ADMINISTRATORS_SID]);
+        let dup_user = sids(&[USER, USER, SYSTEM_SID]);
         assert!(!ba_owned_dacl_is_expected(&dup_user, true, Some(USER)));
-        let dup_admins = sids(&[
-            USER,
-            SYSTEM_SID,
-            BUILTIN_ADMINISTRATORS_SID,
-            BUILTIN_ADMINISTRATORS_SID,
-        ]);
-        assert!(!ba_owned_dacl_is_expected(&dup_admins, true, Some(USER)));
-        // Length three with a duplicate still misses a template SID.
-        let dup_user_short = sids(&[USER, USER, SYSTEM_SID]);
-        assert!(!ba_owned_dacl_is_expected(&dup_user_short, true, Some(USER)));
+        let dup_system = sids(&[USER, SYSTEM_SID, SYSTEM_SID]);
+        assert!(!ba_owned_dacl_is_expected(&dup_system, true, Some(USER)));
+        // Length two with a duplicate still misses a template SID.
+        let dup_user_only = sids(&[USER, USER]);
+        assert!(!ba_owned_dacl_is_expected(&dup_user_only, true, Some(USER)));
     }
 
     #[test]
-    fn ba_owned_dacl_rejects_a_missing_administrators_ace() {
-        let allow = sids(&[USER, SYSTEM_SID, OTHER_USER]);
+    fn ba_owned_dacl_rejects_an_administrators_ace() {
+        // P2-2: the pre-P2-2 three-ACE template (with Administrators) is refused.
+        let allow = sids(&[USER, SYSTEM_SID, BUILTIN_ADMINISTRATORS_SID]);
         assert!(!ba_owned_dacl_is_expected(&allow, true, Some(USER)));
+        // Length two with Administrators instead of SYSTEM is not the template.
+        let swapped = sids(&[USER, BUILTIN_ADMINISTRATORS_SID]);
+        assert!(!ba_owned_dacl_is_expected(&swapped, true, Some(USER)));
     }
 
     #[test]
     fn ba_owned_dacl_rejects_an_unprotected_dacl() {
-        let allow = sids(&[USER, SYSTEM_SID, BUILTIN_ADMINISTRATORS_SID]);
+        let allow = sids(&[USER, SYSTEM_SID]);
         assert!(!ba_owned_dacl_is_expected(&allow, false, Some(USER)));
     }
 
     #[test]
     fn ba_owned_dacl_rejects_a_missing_current_user() {
-        let allow = sids(&[SYSTEM_SID, BUILTIN_ADMINISTRATORS_SID]);
+        let allow = sids(&[SYSTEM_SID]);
         assert!(!ba_owned_dacl_is_expected(&allow, true, Some(USER)));
-        assert!(!ba_owned_dacl_is_expected(&allow, true, None));
-        assert!(!ba_owned_dacl_is_expected(&allow, true, Some("")));
+        let template = sids(&[USER, SYSTEM_SID]);
+        assert!(!ba_owned_dacl_is_expected(&template, true, None));
+        assert!(!ba_owned_dacl_is_expected(&template, true, Some("")));
     }
 }
