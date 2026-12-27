@@ -313,7 +313,7 @@ async function initBatchGrabber(activeTab) {
         updateSendLabel();
       });
       const text = document.createElement("span");
-      text.title = item.url;
+      text.title = item.url.slice(0, 4096);
       text.textContent = item.label || item.url;
       row.appendChild(cb);
       row.appendChild(text);

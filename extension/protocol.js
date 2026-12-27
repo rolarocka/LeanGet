@@ -10,16 +10,29 @@
     return Object.assign({}, payload, { v: PROTOCOL_VERSION });
   }
 
+  // LG-R19-002: host-supplied text (error / app_version) is untrusted display
+  // input. Strip C0/C1 controls plus the bidi/zero-width classes mirrored from
+  // `sanitized_tag_for_display` in src/core/update.rs, then cap at 200 chars so
+  // neither `title` nor a version-bearing `text` can smuggle overrides or blow
+  // out the popup layout.
+  const HOST_TEXT_MAX_CHARS = 200;
+  function sanitizeHostText(raw) {
+    if (typeof raw !== "string") return "";
+    return raw
+      .replace(/[\u0000-\u001f\u007f-\u009f\u061c\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g, "")
+      .slice(0, HOST_TEXT_MAX_CHARS);
+  }
+
   // Popup status line for a ping reply. Apps before 0.1.5 answer without `protocol`.
   function describeHost(resp) {
     if (!resp || resp.ok !== true) {
-      const error = resp && typeof resp.error === "string" ? resp.error : "";
+      const error = sanitizeHostText(resp && typeof resp.error === "string" ? resp.error : "");
       if (error.includes("Update LeanGet")) {
         return { text: "Update LeanGet", cls: "status warn", title: error };
       }
       return { text: "Host offline", cls: "status err", title: error };
     }
-    const version = typeof resp.app_version === "string" ? resp.app_version : "";
+    const version = sanitizeHostText(resp.app_version);
     const protocol = resp.protocol;
     // A clean "Connected" needs a plausible protocol this extension speaks: an
     // integer in [1, PROTOCOL_VERSION]. Anything else is a warn, never clean.

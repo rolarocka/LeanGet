@@ -2,7 +2,7 @@
 
 // Node test for the Batch Grabber size splitter. Run: node extension/batch.test.js
 const assert = require("node:assert");
-const { splitBatchBySize, sendBatches, BATCH_BUDGET_BYTES } = require("./batch.js");
+const { splitBatchBySize, sendBatches, BATCH_BUDGET_BYTES, MAX_BATCH_ITEMS } = require("./batch.js");
 
 const NATIVE_CAP_BYTES = 256 * 1024;
 const cookie = "session=" + "a".repeat(2000);
@@ -46,6 +46,25 @@ assert.strictEqual(
   "oversize item must be skipped, the rest kept"
 );
 assert.deepStrictEqual(withHuge.skippedUrls, ["https://example.com/huge.bin"]);
+
+// LG-R19-003: the per-batch count cap lives inside the splitter, so even tiny
+// items can never produce a batch over MAX_BATCH_ITEMS (200).
+{
+  assert.strictEqual(MAX_BATCH_ITEMS, 200);
+  const tiny = Array.from({ length: 250 }, (_, i) => ({
+    url: `https://example.com/tiny-${i}.bin`,
+  }));
+  const tinyBatches = splitBatchBySize(tiny, BATCH_BUDGET_BYTES);
+  assert.ok(tinyBatches.length >= 2, "250 tiny items must split into >=2 batches");
+  for (const batch of tinyBatches) {
+    assert.ok(batch.length <= MAX_BATCH_ITEMS, `batch of ${batch.length} exceeds count cap`);
+  }
+  assert.strictEqual(
+    tinyBatches.reduce((count, batch) => count + batch.length, 0),
+    tiny.length,
+    "count-cap splitting must not drop or duplicate items"
+  );
+}
 
 // A failing middle batch: the others are still sent and exactly their URLs count as queued.
 (async () => {
