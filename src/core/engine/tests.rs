@@ -557,6 +557,8 @@ async fn start_now_bypasses_max_concurrent_limit() {
         .add_download(AddDownloadRequest {
             url,
             filename: Some("second.bin".to_string()),
+            // Deliberate same-URL fixture (LG-R13-005): the second row must exist queued.
+            force_duplicate: true,
             ..Default::default()
         })
         .expect("add 2");
@@ -709,6 +711,9 @@ async fn parallel_adds_of_one_name_get_distinct_targets() {
                         .add_download(AddDownloadRequest {
                             url: url.clone(),
                             filename: Some("same.bin".to_string()),
+                            // Deliberate same-URL fixture (LG-R13-005): this test stresses
+                            // filename reservation under parallel adds, not URL dedup.
+                            force_duplicate: true,
                             ..Default::default()
                         })
                         .expect("add");
@@ -768,6 +773,9 @@ async fn queue_storm_respects_caps_and_never_resurrects_completed() {
                 .add_download(AddDownloadRequest {
                     url: url.clone(),
                     filename: Some(format!("storm-{i:03}.bin")),
+                    // Deliberate same-URL fixture (LG-R13-005): the storm stresses queue
+                    // caps with one shared URL; URL dedup would collapse it to one row.
+                    force_duplicate: true,
                     ..Default::default()
                 })
                 .expect("add")
@@ -1312,6 +1320,154 @@ async fn duplicate_guard_uses_the_canonical_url_without_fragments() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+// LG-R13-005: a second add of a URL that is still in flight (here Queued: the synchronous
+// body never awaits, so spawned transfer tasks do not run) returns the existing row's id
+// instead of silently downloading a second copy to `<name> (1)`. The fragment-only and
+// host-case variants canonicalize to the same URL and dedup too.
+#[tokio::test]
+async fn inflight_double_add_returns_existing_id_without_a_second_row() {
+    let dir = fresh_dir("url_dedup_inflight");
+    let engine = engine_for(&dir, |_| {});
+    let url = "https://example.com/a.bin";
+    let id = add_url(&engine, url);
+    assert_eq!(add_url(&engine, url), id, "exact double-add must dedup");
+    assert_eq!(
+        add_url(&engine, &format!("{url}#section-2")),
+        id,
+        "a fragment-only difference must dedup"
+    );
+    assert_eq!(
+        add_url(&engine, "https://EXAMPLE.com/a.bin"),
+        id,
+        "host case must not make the same URL look new"
+    );
+    assert_eq!(
+        engine.snapshot().items.len(),
+        1,
+        "no second row may be created"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// LG-R13-005: Paused still blocks. A restart restores in-flight rows as Paused, so leaving
+// Paused out would reopen the double-download hole for every restored queue.
+#[tokio::test]
+async fn paused_existing_row_blocks_a_duplicate_add() {
+    let dir = fresh_dir("url_dedup_paused");
+    let engine = engine_for(&dir, |_| {});
+    let url = "https://example.com/paused.bin";
+    let id = add_url(&engine, url);
+    {
+        let mut guard = engine.state.lock().expect("state lock");
+        guard.item_mut(id).expect("row").status = DownloadStatus::Paused;
+    }
+    assert_eq!(add_url(&engine, url), id);
+    assert_eq!(engine.snapshot().items.len(), 1);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// LG-R13-005: deliberate re-download stays possible once the existing row is finished —
+// Completed and Failed rows do not block a new add (existing semantics unchanged).
+#[tokio::test]
+async fn completed_existing_row_allows_a_new_download() {
+    let dir = fresh_dir("url_dedup_completed");
+    let engine = engine_for(&dir, |_| {});
+    let url = "https://example.com/done.bin";
+    let id = add_url(&engine, url);
+    {
+        let mut guard = engine.state.lock().expect("state lock");
+        guard.item_mut(id).expect("row").status = DownloadStatus::Completed;
+    }
+    let again = add_url(&engine, url);
+    assert_ne!(again, id, "a completed row must not absorb a re-download");
+    assert_eq!(engine.snapshot().items.len(), 2);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn failed_existing_row_allows_a_new_download() {
+    let dir = fresh_dir("url_dedup_failed");
+    let engine = engine_for(&dir, |_| {});
+    let url = "https://example.com/failed.bin";
+    let id = add_url(&engine, url);
+    {
+        let mut guard = engine.state.lock().expect("state lock");
+        guard.item_mut(id).expect("row").status = DownloadStatus::Failed {
+            error: "boom".to_string(),
+        };
+    }
+    let again = add_url(&engine, url);
+    assert_ne!(again, id, "a failed row must not absorb a retry-by-readd");
+    assert_eq!(engine.snapshot().items.len(), 2);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// LG-R13-005: the query is part of the canonical URL, so signed URLs that differ only in
+// their query stay distinct downloads while an identical query still dedups.
+#[tokio::test]
+async fn different_query_is_a_different_download() {
+    let dir = fresh_dir("url_dedup_query");
+    let engine = engine_for(&dir, |_| {});
+    let id = add_url(&engine, "https://example.com/a.bin?token=one");
+    assert_eq!(add_url(&engine, "https://example.com/a.bin?token=one"), id);
+    let other = add_url(&engine, "https://example.com/a.bin?token=two");
+    assert_ne!(other, id, "a different query must not dedup");
+    assert_eq!(engine.snapshot().items.len(), 2);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// LG-R13-005: `force_duplicate` is the deliberate-download escape hatch (the UI duplicate
+// prompt's "Download again"); it bypasses the in-flight check even for a live row.
+#[tokio::test]
+async fn force_duplicate_bypasses_the_inflight_check() {
+    let dir = fresh_dir("url_dedup_forced");
+    let engine = engine_for(&dir, |_| {});
+    let url = "https://example.com/forced.bin";
+    let id = add_url(&engine, url);
+    let forced = engine
+        .add_download(AddDownloadRequest {
+            url: url.to_string(),
+            force_duplicate: true,
+            ..Default::default()
+        })
+        .expect("forced add");
+    assert_ne!(forced, id);
+    assert_eq!(engine.snapshot().items.len(), 2);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// LG-R13-005: batch intake dedups within the batch too — each entry is checked against
+// the rows committed by the entries before it, so only the first copy lands.
+#[tokio::test]
+async fn batch_add_dedups_within_the_batch() {
+    let dir = fresh_dir("url_dedup_batch");
+    let engine = engine_for(&dir, |_| {});
+    let requests: Vec<AddDownloadRequest> = [
+        "https://example.com/batch.bin",
+        "https://example.com/batch.bin",
+        "https://example.com/batch.bin#frag",
+        "https://example.com/other.bin",
+    ]
+    .into_iter()
+    .map(|url| AddDownloadRequest {
+        url: url.to_string(),
+        ..Default::default()
+    })
+    .collect();
+    let results = engine.add_downloads_batch_detailed(requests);
+    assert_eq!(results.len(), 4);
+    assert!(
+        results.iter().all(|(_, result)| result.is_ok()),
+        "a deduped add is a success for its URL: {results:?}"
+    );
+    assert_eq!(
+        engine.snapshot().items.len(),
+        2,
+        "the repeated URL must land once, plus the distinct one"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
 #[tokio::test]
 async fn snapshot_rows_are_copy_on_write_and_insert_bumps_the_membership_revision() {
     let dir = fresh_dir("snapshot_cow");
@@ -1333,6 +1489,8 @@ async fn snapshot_rows_are_copy_on_write_and_insert_bumps_the_membership_revisio
         .add_download(AddDownloadRequest {
             url: url.clone(),
             filename: Some("two.bin".to_string()),
+            // Deliberate same-URL fixture (LG-R13-005): COW revision needs a second row.
+            force_duplicate: true,
             ..Default::default()
         })
         .expect("add second");
@@ -1417,7 +1575,14 @@ async fn clear_completed_removes_only_completed_rows_and_bumps_the_revision_once
     wait_within(&mut rx, done_id, |s| s.is_active(), 5)
         .await
         .expect("first active");
-    let held_id = add_url(&engine, &url);
+    // Deliberate same-URL fixture (LG-R13-005): the held row must exist beside the active one.
+    let held_id = engine
+        .add_download(AddDownloadRequest {
+            url: url.clone(),
+            force_duplicate: true,
+            ..Default::default()
+        })
+        .expect("add held");
     engine.pause(held_id);
     let done = wait_within(&mut rx, done_id, is_final, 5)
         .await
