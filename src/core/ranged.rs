@@ -114,32 +114,61 @@ pub(in crate::core) struct RangedContext {
 /// target refreshed mid-download (observed redirect or coordinator re-probe) is picked up by
 /// the next attempt instead of staying pinned to the probe's per-worker clone. The re-probe
 /// claim is one-shot and never reset: at most one re-probe of the original URL per session.
+/// LG-R14-P3: the target carries a generation. A worker tags its observe with the generation
+/// read at attempt start, so an in-flight stale response cannot overwrite the coordinator's
+/// fresh re-probe target (which bumps the generation via `observe_fresh`).
 pub(in crate::core) struct RedirectTargetCell {
-    target: Mutex<Option<String>>,
+    target: Mutex<Option<(u64, String)>>,
     reprobe_claimed: AtomicBool,
 }
 
 impl RedirectTargetCell {
     fn new(initial: String) -> Self {
         Self {
-            target: Mutex::new(Some(initial)),
+            target: Mutex::new(Some((0, initial))),
             reprobe_claimed: AtomicBool::new(false),
         }
     }
 
-    fn current(&self) -> Option<String> {
+    fn current_with_generation(&self) -> Option<(u64, String)> {
         match self.target.lock() {
             Ok(guard) => guard.clone(),
             Err(poisoned) => poisoned.into_inner().clone(),
         }
     }
 
-    fn observe(&self, url: &str) {
+    fn current(&self) -> Option<String> {
+        self.current_with_generation().map(|(_, url)| url)
+    }
+
+    /// Worker observe: ignored when the attempt started before the cell's current
+    /// generation (a coordinator re-probe has since refreshed the target).
+    fn observe(&self, url: &str, attempt_generation: u64) {
         let mut guard = match self.target.lock() {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
         };
-        *guard = Some(url.to_string());
+        match guard.as_mut() {
+            Some((generation, slot)) => {
+                if attempt_generation >= *generation {
+                    *slot = url.to_string();
+                }
+            }
+            None => *guard = Some((attempt_generation, url.to_string())),
+        }
+    }
+
+    /// Coordinator re-probe observe: always applies and bumps the generation, invalidating
+    /// any worker attempt that started against the previous target.
+    fn observe_fresh(&self, url: &str) {
+        let mut guard = match self.target.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let generation = guard
+            .as_ref()
+            .map_or(0, |(generation, _)| generation.saturating_add(1));
+        *guard = Some((generation, url.to_string()));
     }
 
     /// True only for the first caller; every later caller gets false.
@@ -724,9 +753,17 @@ impl DownloadEngine {
                         // observed redirect or the coordinator's re-probe may have refreshed
                         // it); the per-worker original-URL fallback still wins when set.
                         let cell_url;
+                        // LG-R14-P3: tag this attempt with the cell generation read now; a
+                        // coordinator re-probe landing while the request is in flight bumps
+                        // the generation, and this attempt's observe is then stale/ignored.
+                        let (attempt_generation, cell_target) =
+                            match redirect_cell.current_with_generation() {
+                                Some((generation, url)) => (generation, Some(url)),
+                                None => (0, None),
+                            };
                         let active_url: &str = if use_original_url {
                             &original_url
-                        } else if let Some(current) = redirect_cell.current() {
+                        } else if let Some(current) = cell_target {
                             cell_url = current;
                             &cell_url
                         } else {
@@ -865,8 +902,11 @@ impl DownloadEngine {
                                 }
                                 HeaderOutcome::Response(Ok(response)) => {
                                     // LG-R12-004: publish the final URL of every response
-                                    // before any status branch acts on it.
-                                    redirect_cell.observe(response.url().as_str());
+                                    // before any status branch acts on it. LG-R14-P3: tagged
+                                    // with this attempt's generation; ignored if a coordinator
+                                    // re-probe refreshed the target in the meantime.
+                                    redirect_cell
+                                        .observe(response.url().as_str(), attempt_generation);
                                     response
                                 }
                                 HeaderOutcome::Response(Err(err)) => {
@@ -1465,7 +1505,7 @@ impl DownloadEngine {
                                     && fresh.etag == probe.etag
                                     && fresh.last_modified == probe.last_modified;
                                 if unchanged {
-                                    redirect_cell.observe(&fresh.final_url);
+                                    redirect_cell.observe_fresh(&fresh.final_url);
                                 } else {
                                     // The representation changed under us: discard the
                                     // segment layout like LG-R12-001, but carry the fresh
@@ -1473,7 +1513,7 @@ impl DownloadEngine {
                                     // retry does not GET the stale probe target.
                                     let _ = restart_tx.send_replace(true);
                                     total_conflict = true;
-                                    redirect_cell.observe(&fresh.final_url);
+                                    redirect_cell.observe_fresh(&fresh.final_url);
                                 }
                             }
                             Err(abort) => {
