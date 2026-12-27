@@ -476,8 +476,29 @@ impl Config {
     }
 
     pub fn load_from(path: &Path) -> Self {
-        let Some(raw) = read_text_or_preserve(path) else {
-            return Self::default();
+        // LG-R13-010: the corruption notice is still logged loudly inside
+        // the load (diag + stderr, see `backup_corrupt_file`); callers that
+        // want to surface it themselves use `load_from_with_notice`.
+        Self::load_from_inner(path).0
+    }
+
+    /// Like [`load_from`](Self::load_from), but also returns the backup
+    /// path when the file existed yet was corrupt/unreadable and was moved
+    /// aside as `<name>.corrupt` (LG-R13-010). `None` on a clean load and
+    /// on first run (missing file). The caller (main) is expected to log
+    /// the notice where a user will see it; the load itself already notes
+    /// it loudly via diag/stderr, so this is a second, startup-visible
+    /// surface, not the only one. No generic UI banner exists to raise
+    /// here (the only banner is the power-countdown one), so log/diag is
+    /// the honest minimum.
+    pub fn load_from_with_notice(path: &Path) -> (Self, Option<PathBuf>) {
+        Self::load_from_inner(path)
+    }
+
+    fn load_from_inner(path: &Path) -> (Self, Option<PathBuf>) {
+        let (raw, mut notice) = read_text_or_preserve(path);
+        let Some(raw) = raw else {
+            return (Self::default(), notice.take());
         };
 
         match toml::from_str::<Self>(&raw) {
@@ -498,11 +519,11 @@ impl Config {
                     }
                 }
                 cfg.normalize();
-                cfg
+                (cfg, notice.take())
             }
-            Err(_) => {
-                backup_corrupt_file(path);
-                Self::default()
+            Err(err) => {
+                let backup = backup_corrupt_file(path, &err.to_string());
+                (Self::default(), backup.or(notice.take()))
             }
         }
     }
@@ -610,17 +631,25 @@ fn sanitize_loaded_item_paths(item: &mut DownloadItem) {
 
 impl PersistedState {
     pub fn load_from(path: &Path) -> Self {
+        Self::load_from_with_unsealer(path, crate::io::dpapi::unseal_from_storage).0
+    }
+
+    /// Like [`load_from`](Self::load_from), but also returns the corruption
+    /// backup path when the state file was corrupt/unreadable and moved
+    /// aside (LG-R13-010; see `Config::load_from_with_notice`).
+    pub fn load_from_with_notice(path: &Path) -> (Self, Option<PathBuf>) {
         Self::load_from_with_unsealer(path, crate::io::dpapi::unseal_from_storage)
     }
 
     /// [`load_from`](Self::load_from) with an injectable unsealer so the per-blob dedup
     /// (P-07) is testable without real DPAPI.
-    fn load_from_with_unsealer<F>(path: &Path, unseal: F) -> Self
+    fn load_from_with_unsealer<F>(path: &Path, unseal: F) -> (Self, Option<PathBuf>)
     where
         F: Fn(&str) -> Result<Option<String>, String>,
     {
-        let Some(raw) = read_text_or_preserve(path) else {
-            return Self::default();
+        let (raw, mut notice) = read_text_or_preserve(path);
+        let Some(raw) = raw else {
+            return (Self::default(), notice.take());
         };
 
         match toml::from_str::<Self>(&raw) {
@@ -723,11 +752,11 @@ impl PersistedState {
                         "dropped {unseal_failures} sealed referrer(s) that could not be unsealed (different Windows user or machine?)"
                     ));
                 }
-                state
+                (state, notice.take())
             }
-            Err(_) => {
-                backup_corrupt_file(path);
-                Self::default()
+            Err(err) => {
+                let backup = backup_corrupt_file(path, &err.to_string());
+                (Self::default(), backup.or(notice.take()))
             }
         }
     }
@@ -858,22 +887,25 @@ const READ_ATTEMPTS: u32 = 2;
 const MAX_CONFIG_BYTES: usize = 16 * 1024 * 1024;
 const READ_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(500);
 
-/// Reads a config/state file as UTF-8 text. `None` means "use defaults": either the file does
-/// not exist (first run) or it could not be read. One short retry covers the transient
+/// Reads a config/state file as UTF-8 text. The first component is `None`
+/// for "use defaults": either the file does not exist (first run, second
+/// component also `None`) or it was corrupt/unreadable, in which case the
+/// second component carries the `.corrupt` backup path (LG-R13-010) so
+/// `main` can surface it. One short retry covers the transient
 /// sharing/permission window while an antivirus or indexer holds the file; the former ten
 /// attempts could delay every start by five seconds (P3-9). Structural errors are preserved
 /// immediately.
-fn read_text_or_preserve(path: &Path) -> Option<String> {
+fn read_text_or_preserve(path: &Path) -> (Option<String>, Option<PathBuf>) {
     // A directory can never be a config/state file; preserve it without retry storms.
     if path.is_dir() {
-        backup_corrupt_file(path);
-        return None;
+        let backup = backup_corrupt_file(path, "path is a directory");
+        return (None, backup);
     }
     // Length precheck before reading: fs::read would allocate the whole file
     // even when it is far beyond the cap checked after the read.
     if fs::metadata(path).map(|m| m.len()).unwrap_or(0) > MAX_CONFIG_BYTES as u64 {
-        backup_corrupt_file(path);
-        return None;
+        let backup = backup_corrupt_file(path, "file exceeds the size cap");
+        return (None, backup);
     }
     for attempt in 1..=READ_ATTEMPTS {
         // Bounded read: at most cap+1 bytes are ever allocated, even if the
@@ -887,18 +919,18 @@ fn read_text_or_preserve(path: &Path) -> Option<String> {
         });
         match read_result {
             Ok(bytes) if bytes.len() > MAX_CONFIG_BYTES => {
-                backup_corrupt_file(path);
-                return None;
+                let backup = backup_corrupt_file(path, "file exceeds the size cap");
+                return (None, backup);
             }
             Ok(bytes) => match String::from_utf8(bytes) {
-                Ok(text) => return Some(text),
+                Ok(text) => return (Some(text), None),
                 Err(_) => {
                     // Not valid UTF-8 can never parse as TOML: treat as corrupt, keep the bytes.
-                    backup_corrupt_file(path);
-                    return None;
+                    let backup = backup_corrupt_file(path, "file is not valid UTF-8");
+                    return (None, backup);
                 }
             },
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return None,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return (None, None),
             Err(err) => {
                 if attempt < READ_ATTEMPTS && is_retryable_read_error(&err) {
                     // Possibly transient (antivirus / indexer holding the file).
@@ -914,12 +946,12 @@ fn read_text_or_preserve(path: &Path) -> Option<String> {
                     path.display(),
                     redact_log_text(&err.to_string())
                 );
-                backup_corrupt_file(path);
-                return None;
+                let backup = backup_corrupt_file(path, &err.to_string());
+                return (None, backup);
             }
         }
     }
-    None
+    (None, None)
 }
 
 /// Sharing/lock/permission failures are commonly transient on Windows (AV scanners, indexers,
@@ -939,59 +971,96 @@ fn is_retryable_read_error(err: &std::io::Error) -> bool {
 }
 
 /// Moves `path` aside as `<name>.corrupt`, `<name>.corrupt.1`, ... without ever replacing an
-/// earlier backup. Failures are logged (the original then stays where it is).
-fn backup_corrupt_file(path: &Path) {
+/// earlier backup. Returns the backup path on success (LG-R13-010) so the
+/// caller can surface it; `None` when no backup could be made (the original
+/// then stays where it is and the next save may overwrite it — also logged
+/// loudly). Every outcome is logged loudly (diag log + stderr) naming the
+/// backup path: previously a successful backup was silent and the next
+/// save overwrote the original with no trace beyond the `.corrupt` file.
+fn backup_corrupt_file(path: &Path, reason: &str) -> Option<PathBuf> {
     let base = path.with_extension("toml.corrupt");
     let mut candidate = base.clone();
     let mut n = 0u32;
     while candidate.exists() {
         n += 1;
         if n > 999 {
-            eprintln!(
-                "[leanget] too many backups next to {}; leaving it",
+            let msg = format!(
+                "ERROR: too many backups next to {}; corrupt file left in place ({reason})",
                 path.display()
             );
-            return;
+            eprintln!("[leanget] {msg}");
+            crate::io::diag::note(&msg);
+            return None;
         }
         let mut name = base.as_os_str().to_owned();
         name.push(format!(".{n}"));
         candidate = PathBuf::from(name);
     }
-    if let Err(err) = fs::rename(path, &candidate) {
-        eprintln!(
-            "[leanget] cannot move {} to {}: {}; trying to copy it instead",
-            path.display(),
-            candidate.display(),
-            redact_log_text(&err.to_string())
-        );
-        // The original stays in place and the next save will replace it, so keep a copy —
-        // stream-bounded like a read (`take(cap+1)`), so a source that grows
-        // or is swapped after the metadata precheck cannot fill the disk.
-        let copy_result = (|| -> std::io::Result<()> {
-            use std::io::{Read, Write};
-            if fs::metadata(path).map(|m| m.len()).unwrap_or(0) > MAX_CONFIG_BYTES as u64 {
-                return Err(std::io::Error::other("source exceeds the backup size cap"));
-            }
-            let src = fs::File::open(path)?;
-            let mut dst = fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&candidate)?;
-            let copied = std::io::copy(&mut src.take(MAX_CONFIG_BYTES as u64 + 1), &mut dst)?;
-            if copied > MAX_CONFIG_BYTES as u64 {
-                return Err(std::io::Error::other("source exceeds the backup size cap"));
-            }
-            dst.flush()
-        })();
-        if let Err(copy_err) = copy_result {
+    match fs::rename(path, &candidate) {
+        Ok(()) => {
+            note_corruption_backup(path, &candidate, reason);
+            Some(candidate)
+        }
+        Err(err) => {
             eprintln!(
-                "[leanget] cannot back up {} to {}: {}",
+                "[leanget] cannot move {} to {}: {}; trying to copy it instead",
                 path.display(),
                 candidate.display(),
-                redact_log_text(&copy_err.to_string())
+                redact_log_text(&err.to_string())
             );
+            // The original stays in place and the next save will replace it, so keep a copy —
+            // stream-bounded like a read (`take(cap+1)`), so a source that grows
+            // or is swapped after the metadata precheck cannot fill the disk.
+            let copy_result = (|| -> std::io::Result<()> {
+                use std::io::{Read, Write};
+                if fs::metadata(path).map(|m| m.len()).unwrap_or(0) > MAX_CONFIG_BYTES as u64 {
+                    return Err(std::io::Error::other("source exceeds the backup size cap"));
+                }
+                let src = fs::File::open(path)?;
+                let mut dst = fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&candidate)?;
+                let copied = std::io::copy(&mut src.take(MAX_CONFIG_BYTES as u64 + 1), &mut dst)?;
+                if copied > MAX_CONFIG_BYTES as u64 {
+                    return Err(std::io::Error::other("source exceeds the backup size cap"));
+                }
+                dst.flush()
+            })();
+            match copy_result {
+                Ok(()) => {
+                    note_corruption_backup(path, &candidate, reason);
+                    Some(candidate)
+                }
+                Err(copy_err) => {
+                    let msg = format!(
+                        "ERROR: cannot back up corrupt {} to {}: {}; original left in place ({reason})",
+                        path.display(),
+                        candidate.display(),
+                        redact_log_text(&copy_err.to_string())
+                    );
+                    eprintln!("[leanget] {msg}");
+                    crate::io::diag::note(&msg);
+                    None
+                }
+            }
         }
     }
+}
+
+/// Loud corruption notice (LG-R13-010): diag log line + stderr line naming
+/// the backup path and the fact that defaults were loaded and the next
+/// save will write a fresh `path`. Visible in `leanget.log`/console; there
+/// is no generic UI banner to raise this from the load path.
+fn note_corruption_backup(path: &Path, backup: &Path, reason: &str) {
+    let msg = format!(
+        "ERROR: corrupt file {} ({reason}) was backed up to {}; loaded defaults instead \u{2014} the next save will write a fresh {}",
+        path.display(),
+        backup.display(),
+        path.display()
+    );
+    eprintln!("[leanget] {msg}");
+    crate::io::diag::note(&msg);
 }
 
 /// Returns true when Portable Mode is activated (`portable.flag` or `leanget.portable` beside exe).
