@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 use std::mem::size_of;
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -10,7 +10,7 @@ use windows::Win32::Foundation::{
     WAIT_FAILED, WAIT_OBJECT_0, WPARAM,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Threading::{CreateEventW, INFINITE, SetEvent};
+use windows::Win32::System::Threading::{CreateEventW, GetTickCount64, INFINITE, SetEvent};
 use windows::Win32::UI::Shell::{
     NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE, NIM_MODIFY,
     NOTIFYICONDATAW, Shell_NotifyIconW,
@@ -30,9 +30,16 @@ use windows::core::{PCWSTR, w};
 use crate::io::win32_window::SleepInhibitor;
 
 const TRAY_ICON_ID: u32 = 1;
-// Accepted residual: any local process that finds this hidden HWND can post
-// these `WM_APP` messages; effects stay limited to tray icon/menu/balloons
-// (shutdown is separately gated on our own stop flag).
+// Accepted residuals: any local process that finds this hidden HWND can post
+// these `WM_APP` messages, but none carries a payload we trust:
+// - `WM_TRAY_CALLBACK` / `WM_TRAY_UPDATE` act only on shared state and are
+//   coalesced (left-click debounce + `menu_open` guard; `update_pending` swap).
+// - `WM_TRAY_BALLOON` is state-checked: it only drains balloons we queued and
+//   only while the icon is visible.
+// - `WM_DESTROY` is gated on a destroy we initiated ourselves
+//   (`destroy_initiated` / `stop_requested`); posted copies are swallowed.
+// `WM_ENDSESSION` is accepted as indistinguishable: a graceful quit and an OS
+// logoff arrive the same way, so both simply request quit.
 const WM_TRAY_CALLBACK: u32 = WM_APP + 1;
 const WM_TRAY_UPDATE: u32 = WM_APP + 2;
 const WM_TRAY_SHUTDOWN: u32 = WM_APP + 3;
@@ -41,6 +48,10 @@ const WM_TRAY_BALLOON: u32 = WM_APP + 4;
 /// Timer id used to retry adding the notification icon until the shell accepts it.
 const TIMER_ICON_RETRY: usize = 1;
 const ICON_RETRY_INTERVAL_MS: u32 = 3_000;
+
+/// Minimum gap between two accepted tray left-clicks (LG-R13-001): repeated
+/// `WM_LBUTTONUP` callbacks inside this window are dropped as duplicates/spam.
+const LEFT_CLICK_DEBOUNCE_MS: u64 = 300;
 
 /// Balloons queued while the tray thread is busy (e.g. in the popup menu loop); oldest dropped first.
 const MAX_PENDING_BALLOONS: usize = 4;
@@ -97,6 +108,21 @@ struct TrayShared {
     /// HWND value a second time — it may already be recycled by another
     /// thread's window creation.
     destroyed: AtomicBool,
+    /// Coalescing flag for `WM_TRAY_UPDATE` (LG-R13-001): `update_status` sets
+    /// it before posting and the handler swaps it back out, so a burst of
+    /// posted updates collapses into a single state application.
+    update_pending: AtomicBool,
+    /// `GetTickCount64` time of the last accepted tray left-click; `0` until
+    /// the first one. Only ever touched on the tray thread.
+    last_left_click_ms: AtomicU64,
+    /// Re-entrancy guard for the popup menu (LG-R13-001): claimed with a CAS
+    /// before `TrackPopupMenu` and released after `DestroyMenu`, so a
+    /// re-entrant right-click from the menu's modal loop cannot stack menus.
+    menu_open: AtomicBool,
+    /// Set synchronously by our own `DestroyWindow` callers before they
+    /// destroy the tray window (LG-R13-001): gates the `WM_DESTROY` tail so a
+    /// posted `WM_DESTROY` cannot delete the icon or quit the tray loop.
+    destroy_initiated: AtomicBool,
     /// Owned by the tray thread: `SetThreadExecutionState` is per-thread, so it is only ever
     /// driven from `tray_wnd_proc` (also reached from `TrackPopupMenu`'s modal loop) and cleared
     /// on that thread before it exits.
@@ -181,6 +207,10 @@ impl TrayController {
             stop_requested: AtomicBool::new(false),
             stop_event,
             destroyed: AtomicBool::new(false),
+            update_pending: AtomicBool::new(false),
+            last_left_click_ms: AtomicU64::new(0),
+            menu_open: AtomicBool::new(false),
+            destroy_initiated: AtomicBool::new(false),
             inhibitor: Mutex::new(SleepInhibitor::new()),
             on_event: Box::new(on_event),
         });
@@ -269,6 +299,9 @@ impl TrayController {
             }
         }
         if let Some(hwnd) = self.live_hwnd() {
+            // LG-R13-001: flag the pending update immediately before posting so the handler
+            // can coalesce duplicate posts queued by a burst of status changes.
+            self.shared.update_pending.store(true, Ordering::Release);
             // SAFETY: `hwnd` is the tray thread's live hidden tray window (just verified).
             unsafe {
                 if PostMessageW(Some(hwnd), WM_TRAY_UPDATE, WPARAM(0), LPARAM(0)).is_err() {
@@ -415,6 +448,21 @@ fn update_needs_icon_retry(icon_visible: &AtomicBool, modify_ok: bool) -> bool {
     icon_visible.swap(false, Ordering::AcqRel)
 }
 
+/// Decides whether a tray left-click at `now_ms` is fresh enough to act on.
+///
+/// WHY: `0` means no click has been accepted yet, so the first click is always
+/// fresh. A repeat inside `LEFT_CLICK_DEBOUNCE_MS` of the last *accepted* click
+/// is dropped without moving the window; a backwards clock reading counts as
+/// fresh rather than wedging the debounce shut.
+fn click_is_fresh(last: &AtomicU64, now_ms: u64) -> bool {
+    let prev = last.load(Ordering::Acquire);
+    if prev != 0 && now_ms >= prev && now_ms - prev < LEFT_CLICK_DEBOUNCE_MS {
+        return false;
+    }
+    last.store(now_ms, Ordering::Release);
+    true
+}
+
 fn run_tray_loop(
     shared: Arc<TrayShared>,
     ready_tx: std::sync::mpsc::SyncSender<Result<isize, ()>>,
@@ -463,6 +511,7 @@ fn run_tray_loop(
         if GetWindowLongPtrW(hwnd, GWLP_USERDATA) != shared_ptr as isize {
             // The wndproc would dereference a missing/garbage userdata pointer:
             // fail the start instead of running a tray loop with a dead proc.
+            shared.destroy_initiated.store(true, Ordering::Release);
             let _ = DestroyWindow(hwnd);
             drop(Arc::from_raw(shared_ptr));
             let _ = ready_tx.send(Err(()));
@@ -489,6 +538,7 @@ fn run_tray_loop(
             // Destroy explicitly instead of relying on thread-exit cleanup:
             // the cleanup below (icon delete, Arc reclaim) expects the same
             // end state as after a normal loop exit.
+            shared.destroy_initiated.store(true, Ordering::Release);
             let _ = DestroyWindow(hwnd);
         } else {
             // P-12: wait on the manual-reset stop event plus this thread's message queue. An
@@ -550,6 +600,10 @@ fn run_tray_loop(
         // window may still hold the raw pointer — leak the clone via `forget`
         // instead of leaving a dangling pointer behind (mirrors the read-back
         // verification at startup above).
+        // LG-R13-001: this fallback destroy is one of ours; flag it before the
+        // call so the resulting `WM_DESTROY` may run its icon-delete/quit tail.
+        // Harmless when `destroyed` already short-circuits the call below.
+        shared.destroy_initiated.store(true, Ordering::Release);
         let userdata_cleared =
             shared.destroyed.load(Ordering::Acquire) || DestroyWindow(hwnd).is_ok() || {
                 SetLastError(ERROR_SUCCESS);
@@ -597,7 +651,13 @@ unsafe extern "system" fn tray_wnd_proc(
             if let Some(shared) = shared_opt {
                 let mouse_msg = (lparam.0 as u32) & 0xFFFF;
                 if mouse_msg == WM_LBUTTONUP {
-                    (shared.on_event)(TrayEvent::LeftClick);
+                    // LG-R13-001: debounce synthetic/duplicated left-click
+                    // callbacks inside the 300 ms window.
+                    // SAFETY: `GetTickCount64` takes no arguments and cannot fail.
+                    let now_ms = unsafe { GetTickCount64() };
+                    if click_is_fresh(&shared.last_left_click_ms, now_ms) {
+                        (shared.on_event)(TrayEvent::LeftClick);
+                    }
                 } else if mouse_msg == WM_RBUTTONUP {
                     show_context_menu(hwnd, shared);
                 }
@@ -606,6 +666,12 @@ unsafe extern "system" fn tray_wnd_proc(
         }
         WM_TRAY_UPDATE => {
             if let Some(shared) = shared_opt {
+                // LG-R13-001: coalesce bursts — only the first queued update for a
+                // pending state applies it; duplicates (incl. spoofed posts with no
+                // preceding `update_status`) return before any shell call.
+                if !shared.update_pending.swap(false, Ordering::AcqRel) {
+                    return LRESULT(0);
+                }
                 // WHY: Handled here, not in the outer `GetMessageW` loop: while the popup menu's
                 // modal loop runs, this message is dispatched straight to this procedure and
                 // would otherwise never reach the inhibitor.
@@ -673,6 +739,9 @@ unsafe extern "system" fn tray_wnd_proc(
             // WM_TRAY_SHUTDOWN); an unsolicited close must not quit the app or destroy the
             // tray window.
             if shared_opt.is_some_and(|shared| shared.stop_requested.load(Ordering::Acquire)) {
+                if let Some(shared) = shared_opt {
+                    shared.destroy_initiated.store(true, Ordering::Release);
+                }
                 // SAFETY: `hwnd` is this thread's own tray window.
                 unsafe {
                     let _ = DestroyWindow(hwnd);
@@ -691,6 +760,9 @@ unsafe extern "system" fn tray_wnd_proc(
         WM_TRAY_SHUTDOWN => {
             // RB-03: only honour our own shutdown request, not a posted WM_APP+3.
             if shared_opt.is_some_and(|shared| shared.stop_requested.load(Ordering::Acquire)) {
+                if let Some(shared) = shared_opt {
+                    shared.destroy_initiated.store(true, Ordering::Release);
+                }
                 // SAFETY: `hwnd` is owned by this thread.
                 unsafe {
                     let _ = DestroyWindow(hwnd);
@@ -699,6 +771,21 @@ unsafe extern "system" fn tray_wnd_proc(
             LRESULT(0)
         }
         WM_DESTROY => {
+            // LG-R13-001: only a destroy we initiated ourselves may delete the icon and
+            // quit the loop. Every legit `DestroyWindow` caller sets
+            // `destroy_initiated` first, and the `stop_requested` shutdown path (which
+            // already gates WM_CLOSE / WM_TRAY_SHUTDOWN above) is accepted as the same
+            // signal so legit shutdown is never double-gated. A posted `WM_DESTROY`
+            // sets neither flag and is swallowed — crucially without touching
+            // `destroyed`, which the loop-exit cleanup trusts to skip its own destroy.
+            let legit_destroy = shared_opt.is_some_and(|shared| {
+                shared.destroy_initiated.load(Ordering::Acquire)
+                    || shared.stop_requested.load(Ordering::Acquire)
+            });
+            if !legit_destroy {
+                crate::io::diag::note("tray WM_DESTROY without an initiated destroy swallowed");
+                return LRESULT(0);
+            }
             if let Some(shared) = shared_opt {
                 shared.destroyed.store(true, Ordering::Release);
             }
@@ -728,9 +815,20 @@ unsafe extern "system" fn tray_wnd_proc(
 }
 
 fn show_context_menu(hwnd: HWND, shared: &TrayShared) {
+    // LG-R13-001: claim the menu slot before tracking; a re-entrant right-click
+    // dispatched from `TrackPopupMenu`'s modal loop (or a spoofed callback while
+    // a menu is open) must not stack a second menu.
+    if shared
+        .menu_open
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
     // SAFETY: Creates a transient popup menu, tracks selection synchronously, and destroys it.
     unsafe {
         let Ok(menu) = CreatePopupMenu() else {
+            shared.menu_open.store(false, Ordering::Release);
             return;
         };
 
@@ -768,6 +866,7 @@ fn show_context_menu(hwnd: HWND, shared: &TrayShared) {
         // WHY: Standard Win32 requirement so clicking outside the tray popup menu dismisses it.
         let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
         let _ = DestroyMenu(menu);
+        shared.menu_open.store(false, Ordering::Release);
 
         match cmd.0 as usize {
             MENU_OPEN_MAIN => (shared.on_event)(TrayEvent::OpenMain),
@@ -929,5 +1028,46 @@ mod tests {
         let visible = AtomicBool::new(true);
         assert!(!update_needs_icon_retry(&visible, true));
         assert!(visible.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn first_left_click_is_always_fresh() {
+        let last = AtomicU64::new(0);
+        assert!(click_is_fresh(&last, 50));
+        assert_eq!(last.load(Ordering::Acquire), 50);
+    }
+
+    #[test]
+    fn left_click_within_300ms_of_the_last_accepted_one_is_not_fresh() {
+        let last = AtomicU64::new(0);
+        assert!(click_is_fresh(&last, 1_000));
+        // Repeats inside the window are dropped and must not move the window.
+        assert!(!click_is_fresh(&last, 1_100));
+        assert!(!click_is_fresh(&last, 1_299));
+        assert_eq!(last.load(Ordering::Acquire), 1_000);
+    }
+
+    #[test]
+    fn left_click_at_or_after_300ms_is_fresh_again() {
+        let last = AtomicU64::new(0);
+        assert!(click_is_fresh(&last, 1_000));
+        assert!(click_is_fresh(&last, 1_300));
+        assert_eq!(last.load(Ordering::Acquire), 1_300);
+        // The window restarts from the newly accepted click.
+        assert!(!click_is_fresh(&last, 1_599));
+        assert!(click_is_fresh(&last, 1_600));
+    }
+
+    #[test]
+    fn update_pending_swap_coalesces_duplicate_updates() {
+        // Flag-only mirror of the `WM_TRAY_UPDATE` handler guard: `update_status`
+        // stores `true` before posting, the handler swaps it back out, and any
+        // duplicate queued post then sees `false` and is dropped.
+        let pending = AtomicBool::new(false);
+        assert!(!pending.swap(false, Ordering::AcqRel));
+        pending.store(true, Ordering::Release);
+        pending.store(true, Ordering::Release);
+        assert!(pending.swap(false, Ordering::AcqRel));
+        assert!(!pending.swap(false, Ordering::AcqRel));
     }
 }
