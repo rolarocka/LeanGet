@@ -148,7 +148,9 @@ fn check_updates_blocking(engine: &DownloadEngine) -> UpdateUi {
             let checked = engine.runtime_handle().block_on(engine.check_for_updates());
             match checked {
                 Ok(info) if info.is_newer => UpdateUi::Release(info),
-                Ok(info) => UpdateUi::UpToDate(info.latest_tag),
+                // Up to date: show this binary's own version, never the feed
+                // tag (untrusted display text, here older or non-strict).
+                Ok(_info) => UpdateUi::UpToDate(env!("CARGO_PKG_VERSION").to_string()),
                 Err(err) => UpdateUi::Failed(err),
             }
         }

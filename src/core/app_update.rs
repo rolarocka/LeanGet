@@ -148,7 +148,10 @@ impl Drop for DownloadInFlight {
 /// that triplet, so a prerelease can never lower the stored floor below
 /// its triplet and suffix ordering is deliberately not distinguished here
 /// (keep `max(stored, triplet)` semantics in [`enforce_feed_monotonic_at`]).
-fn parse_version_tuple(raw: &str) -> Option<(u64, u64, u64)> {
+/// `pub(crate)` so the portable GitHub-release check in `crate::core::update`
+/// can delegate to this one strict rule (it strips a single optional `v`/`V`
+/// tag prefix first); no behaviour change for the Velopack path.
+pub(crate) fn parse_version_tuple(raw: &str) -> Option<(u64, u64, u64)> {
     let trimmed = raw.trim();
     if !valid_release_version(trimmed) {
         return None;
