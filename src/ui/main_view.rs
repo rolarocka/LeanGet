@@ -120,6 +120,11 @@ pub struct MainView {
     snapshot: EngineSnapshot,
     status_filter: StatusFilter,
     show_settings: bool,
+    /// Last snapshot-spawn `cx.notify()` (LG-R19-101): while Settings is open the
+    /// snapshot spawn is throttled to ≤1 Hz against this instant (see
+    /// `settings_notify_allowed` in helpers). Settings interactions notify via
+    /// `cx.observe(settings_view)` and do not touch this field.
+    last_snapshot_notify: Option<Instant>,
     show_speed_menu: bool,
     speed_menu_was_open: bool,
     status_error: Option<String>,
@@ -318,7 +323,8 @@ impl MainView {
             while rx.changed().await.is_ok() {
                 let next_snap = rx.borrow().clone();
                 let updated = weak_self.update(cx, |this, cx| {
-                    let speed_changed = this.speed_display.ingest(Instant::now(), &next_snap);
+                    let now = Instant::now();
+                    let speed_changed = this.speed_display.ingest(now, &next_snap);
                     if speed_changed {
                         let shown = this.speed_display.total();
                         this.push_speed_sample(shown);
@@ -363,12 +369,23 @@ impl MainView {
                     }
                     let structural =
                         membership_changed || newly_completed || this.power_countdown.is_some();
+                    // LG-R19-101: while Settings is open every notify re-renders the
+                    // whole panel (all cards) at up to 20 Hz under download; throttle
+                    // snapshot-driven notifies to ≤1 Hz. Tradeoff: the updates hint
+                    // and taskbar progress then refresh at ≤1 Hz while Settings is
+                    // open. Settings' own interactions still notify promptly via
+                    // `cx.observe(settings_view)`, and with Settings closed
+                    // `settings_notify_allowed` always passes (no behavior change).
                     let should_notify = main_snapshot_should_notify(
                         &this.snapshot,
                         &next_snap,
                         speed_changed,
                         structural,
                         this.window_active,
+                    ) && settings_notify_allowed(
+                        this.show_settings,
+                        this.last_snapshot_notify,
+                        now,
                     );
                     this.snapshot = next_snap;
                     if this.snapshot.ids_revision != this.pruned_ids_revision {
@@ -376,6 +393,7 @@ impl MainView {
                         this.pruned_ids_revision = this.snapshot.ids_revision;
                     }
                     if should_notify {
+                        this.last_snapshot_notify = Some(now);
                         cx.notify();
                     }
                 });
@@ -469,6 +487,7 @@ impl MainView {
             snapshot,
             status_filter: StatusFilter::All,
             show_settings: false,
+            last_snapshot_notify: None,
             show_speed_menu: false,
             speed_menu_was_open: false,
             status_error: None,
