@@ -28,8 +28,8 @@ use crate::ui::theme::{ThemeCache, ThemeTokens, metrics};
 use crate::ui::zip_preview::{ZipPreviewController, zip_preview_headers_hash};
 use crate::ui::{
     AppMode, SharedAppContext, SpeedDisplay, detect_direct_download_url, extract_http_urls,
-    extract_urls_from_external_paths, format_speed, hwnd_from_window, is_activation_key,
-    push_format_speed, text_tooltip, tnum, unix_now_secs,
+    extract_urls_from_external_paths, format_speed, hwnd_from_window, push_format_speed,
+    text_tooltip, tnum, unix_now_secs,
 };
 
 actions!(
@@ -232,6 +232,37 @@ pub struct MainView {
     last_context_menu_id: Option<DownloadId>,
     /// Remote-ZIP picker overlay (inspect a `.zip` URL and extract selected entries).
     zip_preview: ZipPreviewController,
+    #[cfg(feature = "chaos-hook")]
+    chaos_scroll_handle: gpui::UniformListScrollHandle,
+}
+
+/// LG-019: first/last rendered item of the row context menu for the trap wrap,
+/// mirroring the conditional item order in `render_context_menu_overlay`:
+/// completed starts at Open, finalizing at Cancel post-processing, everything
+/// else at Pause/Resume; the last item is Remove unless finalizing (which
+/// drops Remove), where a ZIP row ends at Inspect ZIP and others at Copy URL.
+fn context_menu_trap_bounds(
+    is_completed: bool,
+    is_finalizing: bool,
+    is_zip_url: bool,
+) -> (&'static str, &'static str) {
+    let first = if is_completed {
+        "ctx-open"
+    } else if is_finalizing {
+        "ctx-cancel-post"
+    } else {
+        "ctx-toggle"
+    };
+    let last = if is_finalizing {
+        if is_zip_url {
+            "ctx-inspect-zip"
+        } else {
+            "ctx-copy-url"
+        }
+    } else {
+        "ctx-remove"
+    };
+    (first, last)
 }
 
 #[derive(Clone)]
@@ -428,7 +459,9 @@ impl MainView {
         })
         .detach();
 
-        // Watch for native titlebar Minimize (`_`) -> Zero-VRAM Tray.
+        // Watch for native titlebar Minimize (`_`) -> Tray, but only when
+        // `close_behavior` is MinimizeToTray (LG-052); with Quit it stays a
+        // normal taskbar minimize. (Tray keeps the single Application resident.)
         let shared_min = Arc::clone(&shared);
         cx.spawn_in(window, async move |_, window_cx| {
             let mut wait = MINIMIZE_POLL_INTERVAL;
@@ -444,8 +477,15 @@ impl MainView {
                 });
                 match minimized {
                     Ok(true) => {
-                        shared_min.request_mode(AppMode::Tray);
-                        break;
+                        // LG-052: `_` follows the close setting instead of always
+                        // hiding to the Tray; with Quit the window simply stays
+                        // minimized on the taskbar and polling continues.
+                        if shared_min.config_snapshot().close_behavior
+                            == CloseBehavior::MinimizeToTray
+                        {
+                            shared_min.request_mode(AppMode::Tray);
+                            break;
+                        }
                     }
                     Ok(false) => {}
                     Err(_) => break,
@@ -547,6 +587,8 @@ impl MainView {
             context_menu_was_open: false,
             last_context_menu_id: None,
             zip_preview: ZipPreviewController::new(),
+            #[cfg(feature = "chaos-hook")]
+            chaos_scroll_handle: gpui::UniformListScrollHandle::new(),
         };
         if this.shared.power_countdown().is_some() {
             this.start_power_display(cx);
@@ -629,6 +671,11 @@ impl MainView {
 
     /// Explicit user action: copy the full computed digest of row `id` to the clipboard.
     fn copy_hash(&mut self, id: DownloadId, cx: &mut Context<Self>) {
+        #[cfg(feature = "chaos-hook")]
+        if crate::chaos_hook::block_tabu("clipboard-write") {
+            let _ = (id, cx);
+            return;
+        }
         if let Some(HashVerifyState::Computed(hex)) = self.hash_states.get(&id) {
             let hex = hex.as_str().to_string();
             cx.write_to_clipboard(ClipboardItem::new_string(hex.clone()));
@@ -639,6 +686,19 @@ impl MainView {
 
     /// Starts one background clipboard read if none is in flight (RB-25).
     fn poll_clipboard(&mut self, cx: &mut Context<Self>) {
+        #[cfg(feature = "chaos-hook")]
+        if crate::chaos_hook::is_active() {
+            let _ = cx;
+            return;
+        }
+        // LG-023: the sniffer is opt-out via `clipboard_monitor` (default on).
+        // Explicit paste (Ctrl+V / paste button) is unaffected. When disabled,
+        // drop any pending suggestion so its chip disappears too.
+        if !self.shared.config_arc().clipboard_monitor {
+            self.clipboard_candidate = None;
+            self.last_clipboard_hash = None;
+            return;
+        }
         if self.clipboard_busy {
             return;
         }
@@ -679,6 +739,13 @@ impl MainView {
     }
 
     fn apply_clipboard_text(&mut self, text: Option<String>, cx: &mut Context<Self>) {
+        // LG-023: a read that was in flight when the toggle turned off must not
+        // resurrect a suggestion.
+        if !self.shared.config_arc().clipboard_monitor {
+            self.clipboard_candidate = None;
+            self.last_clipboard_hash = None;
+            return;
+        }
         let fingerprint = text.as_deref().map(clipboard_fingerprint);
         if fingerprint == self.last_clipboard_fingerprint {
             return;
@@ -1184,13 +1251,85 @@ impl MainView {
 
     fn on_focus_next(&mut self, _: &FocusNext, window: &mut Window, _: &mut Context<Self>) {
         window.focus_next();
+        self.trap_focus_in_modal(window, true);
     }
 
     fn on_focus_prev(&mut self, _: &FocusPrev, window: &mut Window, _: &mut Context<Self>) {
         window.focus_prev();
+        self.trap_focus_in_modal(window, false);
+    }
+
+    /// LG-019: while a modal overlay is open, Tab/Shift+Tab must stay inside it.
+    /// GPUI has no focus-trap primitive here, so step normally first and only
+    /// redirect when the step escaped the overlay (focus landed on a background
+    /// control behind the backdrop, or had not entered the overlay at all):
+    /// forward wraps to the overlay's first item, backward to its last. Zip
+    /// preview takes precedence — opening it clears the context menu.
+    fn trap_focus_in_modal(&mut self, window: &mut Window, forward: bool) {
+        if let Some(state) = self.zip_preview.current() {
+            let entry_count = state.entries().len();
+            let focused_in_zip = [
+                "zip-close-btn",
+                "zip-all-btn",
+                "zip-none-btn",
+                "zip-extract-btn",
+            ]
+            .iter()
+            .any(|key| {
+                self.focus_handles
+                    .get(&SharedString::from(*key))
+                    .is_some_and(|handle| handle.is_focused(window))
+            }) || (0..entry_count).any(|index| {
+                self.focus_handles
+                    .get(&SharedString::from(format!("zip-entry-{index}")))
+                    .is_some_and(|handle| handle.is_focused(window))
+            });
+            if !focused_in_zip {
+                let key = if forward {
+                    "zip-close-btn"
+                } else {
+                    "zip-extract-btn"
+                };
+                if let Some(handle) = self.focus_handles.get(&SharedString::from(key)).cloned() {
+                    window.focus(&handle);
+                }
+            }
+            return;
+        }
+        let Some(menu) = self.context_menu.clone() else {
+            return;
+        };
+        if menu
+            .handles
+            .values()
+            .any(|handle| handle.is_focused(window))
+        {
+            return;
+        }
+        let Some(item) = self
+            .snapshot
+            .items
+            .iter()
+            .find(|item| item.id == menu.id)
+            .cloned()
+        else {
+            return;
+        };
+        let is_completed = item.status.is_terminal();
+        let is_finalizing = matches!(item.status, DownloadStatus::Finalizing);
+        let (first, last) =
+            context_menu_trap_bounds(is_completed, is_finalizing, looks_like_zip_url(&item.url));
+        if let Some(handle) = menu.handles.get(if forward { first } else { last }) {
+            window.focus(handle);
+        }
     }
 
     fn toggle_after_hook(&mut self, cx: &mut Context<Self>) {
+        #[cfg(feature = "chaos-hook")]
+        if crate::chaos_hook::block_tabu("after-hook") {
+            let _ = cx;
+            return;
+        }
         let next = match self.shared.after_completion_action() {
             AfterCompletionAction::None => AfterCompletionAction::OpenFolder,
             AfterCompletionAction::OpenFolder => AfterCompletionAction::Sleep,
@@ -1339,8 +1478,8 @@ impl MainView {
                         // the full inspection below — a cancelled preview's closed
                         // watch aborts that inspection at once, so nothing leaks.
                         let mut reused = None;
-                        if let Some(cached) = cached_index {
-                            if let Ok((validator, total_bytes)) = engine
+                        if let Some(cached) = cached_index
+                            && let Ok((validator, total_bytes)) = engine
                                 .revalidate_remote_zip(
                                     &url,
                                     &headers,
@@ -1349,25 +1488,24 @@ impl MainView {
                                     cached.total_bytes,
                                 )
                                 .await
-                            {
-                                // LG-R20-005: `cached` is the cache's shared Arc.
-                                // Reuse it as-is when revalidation confirms the
-                                // same identity; only a changed identity pays for
-                                // a fresh Arc (the cached entry keeps its own).
-                                reused = Some(
-                                    if validator == cached.validator
-                                        && total_bytes == cached.total_bytes
-                                    {
-                                        cached
-                                    } else {
-                                        Arc::new(RemoteZipIndex {
-                                            entries: cached.entries.clone(),
-                                            validator,
-                                            total_bytes,
-                                        })
-                                    },
-                                );
-                            }
+                        {
+                            // LG-R20-005: `cached` is the cache's shared Arc.
+                            // Reuse it as-is when revalidation confirms the
+                            // same identity; only a changed identity pays for
+                            // a fresh Arc (the cached entry keeps its own).
+                            reused = Some(
+                                if validator == cached.validator
+                                    && total_bytes == cached.total_bytes
+                                {
+                                    cached
+                                } else {
+                                    Arc::new(RemoteZipIndex {
+                                        entries: cached.entries.clone(),
+                                        validator,
+                                        total_bytes,
+                                    })
+                                },
+                            );
                         }
                         match reused {
                             Some(index) => Ok(index),
@@ -1714,6 +1852,126 @@ impl MainView {
         self.pending_focus_restore = Some(handle);
         cx.notify();
     }
+
+    #[cfg(feature = "chaos-hook")]
+    fn chaos_focus_inside_modal(&self, window: &Window) -> Option<bool> {
+        if let Some(state) = self.zip_preview.current() {
+            let entry_count = state.entries().len();
+            let inside = [
+                "zip-close-btn",
+                "zip-all-btn",
+                "zip-none-btn",
+                "zip-extract-btn",
+            ]
+            .iter()
+            .any(|key| {
+                self.focus_handles
+                    .get(&SharedString::from(*key))
+                    .is_some_and(|handle| handle.is_focused(window))
+            }) || (0..entry_count).any(|index| {
+                self.focus_handles
+                    .get(&SharedString::from(format!("zip-entry-{index}")))
+                    .is_some_and(|handle| handle.is_focused(window))
+            });
+            return Some(inside);
+        }
+        if let Some(menu) = self.context_menu.as_ref() {
+            let inside = menu
+                .handles
+                .values()
+                .any(|handle| handle.is_focused(window));
+            return Some(inside);
+        }
+        None
+    }
+
+    #[cfg(feature = "chaos-hook")]
+    fn chaos_focused_control_id(&self, window: &Window, cx: &Context<Self>) -> Option<String> {
+        if self.url_input.read(cx).focus_handle(cx).is_focused(window) {
+            return Some("url-input".to_string());
+        }
+        if self
+            .search_input
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window)
+        {
+            return Some("search-input".to_string());
+        }
+        if self
+            .custom_speed_input
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window)
+        {
+            return Some("custom-speed-input".to_string());
+        }
+        if let Some(menu) = self.context_menu.as_ref()
+            && let Some((key, _)) = menu.handles.iter().find(|(_, h)| h.is_focused(window))
+        {
+            return Some(key.to_string());
+        }
+        self.focus_handles
+            .iter()
+            .find(|(_, handle)| handle.is_focused(window))
+            .map(|(key, _)| key.to_string())
+    }
+
+    #[cfg(feature = "chaos-hook")]
+    fn publish_chaos_state(&self, window: &Window, cx: &Context<Self>) {
+        if !crate::chaos_hook::is_active() {
+            return;
+        }
+        let zip_state = self.zip_preview.current();
+        let (settings_nav, settings_scroll_y) = if self.show_settings {
+            let (nav, scroll_y) = self.settings_view.read(cx).chaos_state();
+            (Some(nav), Some(scroll_y))
+        } else {
+            (None, None)
+        };
+        let overlays = crate::chaos_hook::ChaosOverlayState {
+            show_settings: self.show_settings,
+            context_menu_id: self.context_menu.as_ref().map(|m| m.id.0),
+            zip_preview_open: zip_state.is_some(),
+            zip_preview_loading: zip_state.is_some_and(|s| s.loading),
+            zip_preview_extracting: zip_state.is_some_and(|s| s.extracting),
+            zip_preview_entry_count: zip_state.map_or(0, |s| s.entries().len()),
+            zip_preview_selected_count: zip_state.map_or(0, |s| s.selected.len()),
+            show_speed_menu: self.show_speed_menu,
+            duplicate_prompt_open: self.duplicate_prompt.is_some(),
+            power_countdown_active: self.power_countdown.is_some(),
+            clipboard_candidate_open: self.clipboard_candidate.is_some(),
+            armed_delete_id: self.armed_delete.map(|(id, _)| id.0),
+            armed_clear_completed: self.armed_clear_completed,
+        };
+        let status_filter = match self.status_filter {
+            StatusFilter::All => "All",
+            StatusFilter::Active => "Active",
+            StatusFilter::Paused => "Paused",
+            StatusFilter::Completed => "Completed",
+            StatusFilter::Failed => "Failed",
+        };
+        let input = crate::chaos_hook::ChaosViewInput {
+            mode: "Full",
+            window_active: window.is_window_active(),
+            window_bounds: crate::chaos_hook::window_bounds_rect(window),
+            overlays,
+            status_filter: status_filter.to_string(),
+            search_text: self.search_input.read(cx).text().to_string(),
+            url_input_len: self.url_input.read(cx).text().len(),
+            focus_inside_modal: self.chaos_focus_inside_modal(window),
+            focused_control_id: self.chaos_focused_control_id(window, cx),
+            download_scroll_y: crate::chaos_hook::uniform_scroll_y(&self.chaos_scroll_handle),
+            zip_scroll_y: zip_state.and_then(|s| crate::chaos_hook::uniform_scroll_y(&s.scroll)),
+            settings_nav,
+            settings_scroll_y,
+            mini_pill_collapsed: None,
+            mini_hovered: None,
+            status_error: self.status_error.clone(),
+            config_error: SharedAppContext::last_config_error(),
+        };
+        crate::chaos_hook::publish(&input, &self.snapshot);
+    }
 }
 
 impl Focusable for MainView {
@@ -1786,6 +2044,8 @@ impl Render for MainView {
         }
 
         if self.show_settings {
+            #[cfg(feature = "chaos-hook")]
+            self.publish_chaos_state(window, cx);
             let weak_main = cx.entity().downgrade();
             return self
                 .settings_view
@@ -1872,14 +2132,18 @@ impl Render for MainView {
             ));
             list_indices = Some(map);
         }
-        let list_indices = list_indices.expect("cache hit or just built");
+        let list_indices = list_indices.unwrap_or_else(|| panic!("cache hit or just built"));
         let has_rows = !list_indices.is_empty();
         // LG-R20-002: cached by (visible, total) — hit ~every frame.
         let hit_count_key = (list_indices.len(), self.snapshot.items.len());
         let hit_count_hit =
             matches!(&self.hit_count_cache, Some((key, _)) if *key == hit_count_key);
         let hit_count_text: SharedString = if hit_count_hit {
-            self.hit_count_cache.as_ref().expect("cache hit").1.clone()
+            self.hit_count_cache
+                .as_ref()
+                .unwrap_or_else(|| panic!("cache hit"))
+                .1
+                .clone()
         } else {
             let label = SharedString::from(filter_hit_count_text(hit_count_key.0, hit_count_key.1));
             self.hit_count_cache = Some((hit_count_key, label.clone()));
@@ -1969,6 +2233,8 @@ impl Render for MainView {
         )
         .track_scroll(self.list_scroll.clone())
         .size_full();
+        #[cfg(feature = "chaos-hook")]
+        let download_list = download_list.track_scroll(self.chaos_scroll_handle.clone());
 
         // Detection result is cached by the poller; render only applies the cheap filters.
         // The O(N) duplicate-URL scan is cached by `(clipboard fingerprint, ids_revision)` so a
@@ -2043,7 +2309,7 @@ impl Render for MainView {
         let speed_label: SharedString = if speed_label_hit {
             self.speed_label_cache
                 .as_ref()
-                .expect("cache hit")
+                .unwrap_or_else(|| panic!("cache hit"))
                 .1
                 .clone()
         } else {
@@ -2061,7 +2327,7 @@ impl Render for MainView {
             label
         };
 
-        div()
+        let root = div()
             .flex()
             .flex_col()
             .size_full()
@@ -2116,13 +2382,6 @@ impl Render for MainView {
                                     .tab_stop(true)
                                     .hover(|s| s.bg(theme.primary_hover))
                                     .active(|s| s.bg(theme.primary_hover))
-                                    .on_key_down(cx.listener(
-                                        |this, ev: &gpui::KeyDownEvent, _, cx| {
-                                            if is_activation_key(ev) {
-                                                this.submit_url_bar(cx);
-                                            }
-                                        },
-                                    ))
                                     .on_click(cx.listener(|this, _, _, cx| this.submit_url_bar(cx)))
                                     .child("Download"),
                             ),
@@ -2191,14 +2450,6 @@ impl Render for MainView {
                                                 .hover(move |s| {
                                                     s.bg(seg_active_bg).text_color(theme.text_primary)
                                                 })
-                                                .on_key_down(cx.listener(
-                                                    move |this, ev: &gpui::KeyDownEvent, _, cx| {
-                                                        if is_activation_key(ev) {
-                                                            this.status_filter = filter;
-                                                            cx.notify();
-                                                        }
-                                                    },
-                                                ))
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     this.status_filter = filter;
                                                     cx.notify();
@@ -2233,13 +2484,6 @@ impl Render for MainView {
                                                         .text_color(theme.warning)
                                                         .track_focus(&retry_handle)
                                                         .tab_stop(true)
-                                                        .on_key_down(cx.listener(
-                                                            |this, ev: &gpui::KeyDownEvent, _, _| {
-                                                                if is_activation_key(ev) {
-                                                                    this.shared.engine.retry_failed();
-                                                                }
-                                                            },
-                                                        ))
                                                         .on_click(cx.listener(|this, _, _, _| {
                                                             this.shared.engine.retry_failed();
                                                         })),
@@ -2260,13 +2504,6 @@ impl Render for MainView {
                                                         })
                                                         .track_focus(&clear_handle)
                                                         .tab_stop(true)
-                                                        .on_key_down(cx.listener(
-                                                            |this, ev: &gpui::KeyDownEvent, _, cx| {
-                                                                if is_activation_key(ev) {
-                                                                    this.on_clear_completed_click(cx);
-                                                                }
-                                                            },
-                                                        ))
                                                         .on_click(cx.listener(|this, _, _, cx| {
                                                             this.on_clear_completed_click(cx);
                                                         })),
@@ -2307,8 +2544,6 @@ impl Render for MainView {
                     })
                     .when_some(self.duplicate_prompt.clone(), |el, (existing, pending_url)| {
                         let open_existing = existing.target_path.clone();
-                        let open_existing_key = open_existing.clone();
-                        let pending_url_key = pending_url.clone();
                         el.child(
                             div()
                                 .flex()
@@ -2352,14 +2587,6 @@ impl Render for MainView {
                                                 &dup_open_handle,
                                                 dup_open_handle.is_focused(window),
                                                 theme,
-                                                cx,
-                                                move |this, cx| {
-                                                    this.pending_focus_restore =
-                                                        Some(this.url_input.read(cx).focus_handle(cx));
-                                                    shell::open_file(open_existing_key.clone());
-                                                    this.duplicate_prompt = None;
-                                                    cx.notify();
-                                                },
                                             ),
                                         )
                                         .child(
@@ -2377,15 +2604,6 @@ impl Render for MainView {
                                                 &dup_again_handle,
                                                 dup_again_handle.is_focused(window),
                                                 theme,
-                                                cx,
-                                                move |this, cx| {
-                                                    this.pending_focus_restore =
-                                                        Some(this.url_input.read(cx).focus_handle(cx));
-                                                    this.add_urls_forced_async(
-                                                        &pending_url_key,
-                                                        cx,
-                                                    );
-                                                },
                                             ),
                                         )
                                         .child(
@@ -2408,13 +2626,6 @@ impl Render for MainView {
                                                 &dup_dismiss_handle,
                                                 dup_dismiss_handle.is_focused(window),
                                                 theme,
-                                                cx,
-                                                |this, cx| {
-                                                    this.pending_focus_restore =
-                                                        Some(this.url_input.read(cx).focus_handle(cx));
-                                                    this.duplicate_prompt = None;
-                                                    cx.notify();
-                                                },
                                             ),
                                         ),
                                 ),
@@ -2458,25 +2669,12 @@ impl Render for MainView {
                                     &power_cancel_handle,
                                     power_cancel_handle.is_focused(window),
                                     theme,
-                                    cx,
-                                    |this, cx| {
-                                        this.pending_focus_restore =
-                                            Some(this.url_input.read(cx).focus_handle(cx));
-                                        this.shared.cancel_power_countdown();
-                                        this.shared.set_after_completion_action(
-                                            AfterCompletionAction::None,
-                                        );
-                                        this.power_countdown = None;
-                                        cx.notify();
-                                    },
                                 )),
                         )
                     })
                     .when_some(clipboard_suggestion, |el, (clip_url, clip_name)| {
                         let url_add = clip_url.clone();
-                        let url_add_key = url_add.clone();
                         let url_dismiss = clip_url.clone();
-                        let url_dismiss_key = url_dismiss.clone();
                         el.child(
                             div()
                                 .flex()
@@ -2498,7 +2696,10 @@ impl Render for MainView {
                                         .line_clamp(1).text_ellipsis()
                                         .text_color(theme.accent_text)
                                         .cursor_pointer()
-                                        .tooltip(text_tooltip(theme, clip_url.clone()))
+                                        .tooltip(text_tooltip(
+                                            theme,
+                                            crate::core::log_redact::redact_log_text(&clip_url),
+                                        ))
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.pending_focus_restore =
                                                 Some(this.url_input.read(cx).focus_handle(cx));
@@ -2509,13 +2710,6 @@ impl Render for MainView {
                                     &clip_add_handle,
                                     clip_add_handle.is_focused(window),
                                     theme,
-                                    cx,
-                                    move |this, cx| {
-                                        this.pending_focus_restore =
-                                            Some(this.url_input.read(cx).focus_handle(cx));
-                                        this.add_urls_from_text_async(&url_add_key, false, cx);
-                                        this.dismiss_clipboard_url(url_add_key.clone(), cx);
-                                    },
                                 ))
                                 .child(focus_button(
                                     div()
@@ -2541,12 +2735,6 @@ impl Render for MainView {
                                     &clip_dismiss_handle,
                                     clip_dismiss_handle.is_focused(window),
                                     theme,
-                                    cx,
-                                    move |this, cx| {
-                                        this.pending_focus_restore =
-                                            Some(this.url_input.read(cx).focus_handle(cx));
-                                        this.dismiss_clipboard_url(url_dismiss_key.clone(), cx);
-                                    },
                                 )),
                         )
                     }),
@@ -2607,13 +2795,6 @@ impl Render for MainView {
                                             })
                                             .track_focus(&empty_handle)
                                             .tab_stop(true)
-                                            .on_key_down(cx.listener(
-                                                |this, ev: &gpui::KeyDownEvent, _, cx| {
-                                                    if is_activation_key(ev) {
-                                                        this.run_empty_action(cx);
-                                                    }
-                                                },
-                                            ))
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.run_empty_action(cx);
                                             }))
@@ -2689,13 +2870,6 @@ impl Render for MainView {
                                     })
                                     .track_focus(&after_handle)
                                     .tab_stop(true)
-                                    .on_key_down(cx.listener(
-                                        |this, ev: &gpui::KeyDownEvent, _, cx| {
-                                            if is_activation_key(ev) {
-                                                this.toggle_after_hook(cx);
-                                            }
-                                        },
-                                    ))
                                     .on_click(cx.listener(|this, _, _, cx| this.toggle_after_hook(cx)))
                                     .tooltip(text_tooltip(
                                         theme,
@@ -2711,13 +2885,6 @@ impl Render for MainView {
                                         })
                                         .track_focus(&speed_handle)
                                         .tab_stop(true)
-                                        .on_key_down(cx.listener(
-                                            |this, ev: &gpui::KeyDownEvent, _, cx| {
-                                                if is_activation_key(ev) {
-                                                    this.toggle_speed_menu(cx);
-                                                }
-                                            },
-                                        ))
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.toggle_speed_menu(cx);
                                         })),
@@ -2730,13 +2897,6 @@ impl Render for MainView {
                                     })
                                     .track_focus(&mini_handle)
                                     .tab_stop(true)
-                                    .on_key_down(cx.listener(
-                                        |this, ev: &gpui::KeyDownEvent, _, _| {
-                                            if is_activation_key(ev) {
-                                                this.shared.request_mode(AppMode::Mini);
-                                            }
-                                        },
-                                    ))
                                     .on_click(cx.listener(|this, _, _, _| {
                                         this.shared.request_mode(AppMode::Mini);
                                     })),
@@ -2748,13 +2908,6 @@ impl Render for MainView {
                                     })
                                     .track_focus(&settings_handle)
                                     .tab_stop(true)
-                                    .on_key_down(cx.listener(
-                                        |this, ev: &gpui::KeyDownEvent, window, cx| {
-                                            if is_activation_key(ev) {
-                                                this.open_settings(window, cx);
-                                            }
-                                        },
-                                    ))
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.open_settings(window, cx);
                                     })),
@@ -2784,7 +2937,9 @@ impl Render for MainView {
                     cx,
                 ),
                 |el, overlay| el.child(overlay),
-            )
-            .into_any_element()
+            );
+        #[cfg(feature = "chaos-hook")]
+        self.publish_chaos_state(window, cx);
+        root.into_any_element()
     }
 }

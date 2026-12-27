@@ -23,11 +23,24 @@
       .slice(0, HOST_TEXT_MAX_CHARS);
   }
 
+  // True when the answering app speaks a protocol newer than this extension:
+  // its replies must not be presented (or acted on) as if they were current.
+  function protocolTooNew(resp) {
+    return Boolean(resp) && typeof resp.protocol === "number" && Number.isInteger(resp.protocol) && resp.protocol > PROTOCOL_VERSION;
+  }
+
   // Popup status line for a ping reply. Apps before 0.1.5 answer without `protocol`.
   function describeHost(resp) {
+    if (protocolTooNew(resp)) {
+      return {
+        text: "Update extension",
+        cls: "status warn",
+        title: `This LeanGet speaks protocol ${resp.protocol}, newer than this extension (${PROTOCOL_VERSION}). Update the browser extension.`,
+      };
+    }
     if (!resp || resp.ok !== true) {
       const error = sanitizeHostText(resp && typeof resp.error === "string" ? resp.error : "");
-      if (error.includes("Update LeanGet")) {
+      if (error.toLowerCase().includes("update leanget")) {
         return { text: "Update LeanGet", cls: "status warn", title: error };
       }
       return { text: "Host offline", cls: "status err", title: error };
@@ -42,16 +55,6 @@
         text: "Connected · update LeanGet",
         cls: "status warn",
         title: "This LeanGet is older than the extension. Downloads work; update LeanGet for the newest features.",
-      };
-    }
-    if (protocol > PROTOCOL_VERSION) {
-      // Mirrors the Rust client guard in src/io/ipc.rs ("LeanGet answered with
-      // protocol {protocol}, this LeanGet speaks {IPC_PROTOCOL_VERSION}; update
-      // LeanGet"): a newer host's reply must not be consumed as this protocol.
-      return {
-        text: "Update LeanGet",
-        cls: "status warn",
-        title: `LeanGet answered with protocol ${protocol}, this LeanGet speaks ${PROTOCOL_VERSION}; update LeanGet`,
       };
     }
     return {
@@ -87,13 +90,7 @@
     return true;
   }
 
-  const api = {
-    PROTOCOL_VERSION,
-    withVersion,
-    describeHost,
-    isAmbiguousExchangeTimeout,
-    shouldResumePausedDownload,
-  };
+  const api = { PROTOCOL_VERSION, withVersion, describeHost, protocolTooNew, isAmbiguousExchangeTimeout, shouldResumePausedDownload };
   root.LeanGetProtocol = api;
   if (typeof module !== "undefined" && module.exports) {
     module.exports = api;

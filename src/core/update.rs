@@ -15,12 +15,18 @@ const CANONICAL_RELEASES_URL: &str = "https://github.com/rolarocka/LeanGet/relea
 /// so a forged feed cannot send the user to a phishing "release" page.
 fn pinned_release_url(raw: &str) -> String {
     let trimmed = raw.trim();
+    // LG-010: require the default HTTPS port and no userinfo, and return the
+    // parser's canonical form (the raw input can carry characters the URL
+    // parser strips, e.g. tab/CR/LF, which must not ride along).
     if let Ok(parsed) = url::Url::parse(trimmed)
         && parsed.scheme() == "https"
         && parsed.host_str() == Some("github.com")
+        && parsed.port().is_none()
+        && parsed.username().is_empty()
+        && parsed.password().is_none()
         && parsed.path().starts_with("/rolarocka/LeanGet/releases/")
     {
-        return trimmed.to_string();
+        return parsed.as_str().to_string();
     }
     CANONICAL_RELEASES_URL.to_string()
 }
@@ -86,30 +92,59 @@ struct GitHubRelease {
     html_url: String,
 }
 
-/// Strict triplet parser for the portable (GitHub Releases) prompt path
-/// (LG-R16-004): delegates to `app_update::parse_version_tuple`, which gates
-/// on `app_update::valid_release_version` — exactly `MAJOR.MINOR.PATCH`
-/// (all three parts present, digits only, no extra components) with an
-/// optional validated `-prerelease`/`+build` suffix stripped for the
-/// compare. The one portable allowance on top is a *single* optional
-/// leading `v`/`V`, because GitHub tags are `vX.Y.Z`; everything else
-/// non-strict (`v1`, `v1.2`, `1.2.3.4`, `vv1.2.3`, missing parts, empty or
-/// malformed suffix segments) parses to `None` and therefore never prompts.
-fn parse_semver_triplet(raw: &str) -> Option<(u64, u64, u64)> {
+/// A parsed version: (major, minor, patch, prerelease); strict triplet only.
+fn parse_semver_triplet(raw: &str) -> Option<(u64, u64, u64, Option<String>)> {
     let trimmed = raw.trim();
-    let core = trimmed
-        .strip_prefix('v')
-        .or_else(|| trimmed.strip_prefix('V'))
-        .unwrap_or(trimmed);
-    crate::core::app_update::parse_version_tuple(core)
+    let trimmed = trimmed.strip_prefix(['v', 'V']).unwrap_or(trimmed).trim();
+    let (major, minor, patch) = crate::core::app_update::parse_version_tuple(trimmed)?;
+    let without_build = trimmed.split('+').next()?;
+    let prerelease = without_build
+        .split_once('-')
+        .map(|(_, pre)| pre.to_string());
+    Some((major, minor, patch, prerelease))
+}
+/// Semver precedence: core first; a release outranks each of its
+/// prereleases; prerelease identifiers compare numerically when both are
+/// numeric, numeric identifiers rank below alphanumeric ones, and a longer
+/// identifier list outranks a shorter prefix-equal one (semver §11).
+fn compare_semver(
+    a: &(u64, u64, u64, Option<String>),
+    b: &(u64, u64, u64, Option<String>),
+) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let core = (a.0, a.1, a.2).cmp(&(b.0, b.1, b.2));
+    if core != Ordering::Equal {
+        return core;
+    }
+    match (&a.3, &b.3) {
+        (None, None) => Ordering::Equal,
+        (None, Some(_)) => Ordering::Greater,
+        (Some(_), None) => Ordering::Less,
+        (Some(left), Some(right)) => {
+            let mut left_parts = left.split('.');
+            let mut right_parts = right.split('.');
+            loop {
+                match (left_parts.next(), right_parts.next()) {
+                    (None, None) => return Ordering::Equal,
+                    (None, Some(_)) => return Ordering::Less,
+                    (Some(_), None) => return Ordering::Greater,
+                    (Some(l), Some(r)) => {
+                        let ordering = match (l.parse::<u64>(), r.parse::<u64>()) {
+                            (Ok(l_num), Ok(r_num)) => l_num.cmp(&r_num),
+                            (Ok(_), Err(_)) => Ordering::Less,
+                            (Err(_), Ok(_)) => Ordering::Greater,
+                            _ => l.cmp(r),
+                        };
+                        if ordering != Ordering::Equal {
+                            return ordering;
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
-/// Feed-supplied tag text made safe to render in a chip label (LG-R16-004):
-/// strips C0/C1 control characters plus the bidi/zero-width classes mirrored
-/// from `cleanDownloadName` in `extension/content.js`
-/// (`U+061C`, `U+200B..U+200F`, `U+202A..U+202E`, `U+2066..U+2069`, `U+FEFF`;
-/// the same bidi class as `filename.rs::is_bidi_control`, which is private
-/// and whose filename sanitizer would mangle a version tag), then caps the
 /// result at 64 characters so a hostile tag cannot blow out the chip layout
 /// or spoof the displayed version via directional overrides.
 pub(crate) fn sanitized_tag_for_display(raw: &str) -> String {
@@ -129,18 +164,13 @@ pub(crate) fn sanitized_tag_for_display(raw: &str) -> String {
         .collect()
 }
 
-/// Returns true if `latest_tag` parses to a strictly higher `(major, minor, patch)` version than `current`.
-///
-/// Portable prompt-only rule (LG-R16-004): a strict triplet greater than the
-/// running binary's own version suffices to offer the release-page prompt —
-/// there is deliberately no monotonic floor here. Feed-replay/monotonicity
-/// enforcement belongs to the signed Velopack path (`app_update`) only.
+/// Returns true if `latest_tag` parses to a strictly higher version than `current`.
 pub fn is_newer_version(current: &str, latest_tag: &str) -> bool {
     match (
         parse_semver_triplet(current),
         parse_semver_triplet(latest_tag),
     ) {
-        (Some(cur), Some(lat)) => lat > cur,
+        (Some(cur), Some(lat)) => compare_semver(&lat, &cur) == std::cmp::Ordering::Greater,
         _ => false,
     }
 }
@@ -165,7 +195,7 @@ async fn check_latest_release_at(
     // The guarded-redirect loop does not carry the builder timeout onto
     // later hops, so send + body read share one explicit budget (LG-008):
     // prompt headers followed by a stalled body cannot hang unbounded.
-    let expected_origin = url::Url::parse(api_url).map(|u| u.origin());
+    let expected_origin = url::Url::parse(api_url).map(|u| u.origin()).ok();
     let body = tokio::time::timeout(std::time::Duration::from_secs(10), async {
         let resp = crate::core::http::send_with_origin_guarded_redirects(
             client,
@@ -277,6 +307,14 @@ mod tests {
         assert!(!is_newer_version("0.2.0", "v0.2.0"));
         assert!(!is_newer_version("0.2.0", "v0.1.9"));
         assert!(!is_newer_version("0.2.0", "invalid"));
+        // LG-035: a malformed minor/patch must fail the parse instead of
+        // silently mapping to 0 (which could invent a newer version), and a
+        // prerelease of the same core version is not newer than the release.
+        assert!(!is_newer_version("0.5.2", "v1.abc.9"));
+        assert!(!is_newer_version("0.5.2", "v1.2.x"));
+        assert!(!is_newer_version("1.0.0", "v1.0.0-beta"));
+        assert!(is_newer_version("1.0.0-beta", "v1.0.0"));
+        assert!(is_newer_version("1.0.0-alpha", "v1.0.0-beta"));
     }
 
     #[test]
@@ -403,6 +441,12 @@ mod tests {
             pinned_release_url("https://github.com/rolarocka/LeanGet/releases/tag/v0.2.0#assets"),
             "https://github.com/rolarocka/LeanGet/releases/tag/v0.2.0#assets"
         );
+        // The parsed (canonicalized) form is returned, so characters the URL
+        // parser strips (tab CR LF) cannot ride along in the offered URL.
+        assert_eq!(
+            pinned_release_url("https://github.com/rolarocka/LeanGet/releases/tag/v0.2.0\t"),
+            "https://github.com/rolarocka/LeanGet/releases/tag/v0.2.0"
+        );
         // Everything else falls back to the canonical page.
         for foreign in [
             "https://evil.example/rolarocka/LeanGet/releases/tag/v9.9.9",
@@ -410,6 +454,10 @@ mod tests {
             "https://github.com/someoneelse/LeanGet/releases/tag/v0.2.0",
             "https://github.com/rolarocka/other/releases/tag/v0.2.0",
             "https://github.com@evil.example/rolarocka/LeanGet/releases/tag/v0.2.0",
+            // LG-010: userinfo and non-default ports are not the pinned page.
+            "https://user:pass@github.com/rolarocka/LeanGet/releases/tag/v0.2.0",
+            "https://user@github.com/rolarocka/LeanGet/releases/tag/v0.2.0",
+            "https://github.com:4443/rolarocka/LeanGet/releases/tag/v0.2.0",
             "not a url",
             "",
         ] {

@@ -80,6 +80,9 @@ pub struct TextInput {
     is_selecting: bool,
     theme: ThemeTokens,
     on_submit: Option<SubmitCallback>,
+    /// LG-017: mask the password segment of `scheme://user:password@host` in the
+    /// rendered line only (see `masked_url_display`); the stored text is unchanged.
+    mask_url_password: bool,
 }
 
 impl TextInput {
@@ -101,6 +104,7 @@ impl TextInput {
             is_selecting: false,
             theme,
             on_submit: None,
+            mask_url_password: false,
         }
     }
 
@@ -118,13 +122,39 @@ impl TextInput {
         self.on_submit = Some(Rc::new(callback));
     }
 
+    /// LG-017: render the password part of a URL userinfo as `*`s (proxy credentials
+    /// in Settings). Display-only: `text()` and submit keep returning the real value.
+    pub fn set_mask_url_password(&mut self, cx: &mut Context<Self>) {
+        if !self.mask_url_password {
+            self.mask_url_password = true;
+            cx.notify();
+        }
+    }
+
+    fn masked_password_span(&self) -> Option<Range<usize>> {
+        self.mask_url_password
+            .then(|| url_password_span(&self.content))
+            .flatten()
+    }
+
+    /// Copy/cut must not put a masked password on the clipboard (LG-017).
+    fn selection_includes_masked_password(&self) -> bool {
+        self.masked_password_span().is_some_and(|span| {
+            self.selected_range.start < span.end && span.start < self.selected_range.end
+        })
+    }
+
     pub fn text(&self) -> &str {
         self.content.as_ref()
     }
 
     pub fn set_text(&mut self, text: impl Into<SharedString>, cx: &mut Context<Self>) {
         let text: SharedString = text.into();
-        let s: SharedString = single_line(&text).into();
+        // LG-022: programmatic insertion obeys the same per-field cap as paste.
+        let owned = single_line(&text);
+        let s: SharedString = capped_paste(0, 0, &owned, MAX_PASTE_BYTES)
+            .to_string()
+            .into();
         let len = s.len();
         self.content = s;
         self.selected_range = len..len;
@@ -263,11 +293,21 @@ impl TextInput {
     fn paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
             let text = single_line(&text);
-            self.replace_text_in_range(None, &text, window, cx);
+            // LG-022: cap the field at 64 KiB so a multi-MB clipboard paste cannot
+            // stall the UI thread in the O(n) UTF-16/cluster/shape walks.
+            let removed = self
+                .selected_range
+                .end
+                .saturating_sub(self.selected_range.start);
+            let text = capped_paste(self.content.len(), removed, &text, MAX_PASTE_BYTES);
+            self.replace_text_in_range(None, text, window, cx);
         }
     }
 
     fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
+        if self.selection_includes_masked_password() {
+            return;
+        }
         if !self.selected_range.is_empty()
             && let Some(slice) = self.content.get(self.selected_range.clone())
         {
@@ -276,6 +316,10 @@ impl TextInput {
     }
 
     fn cut(&mut self, _: &Cut, window: &mut Window, cx: &mut Context<Self>) {
+        // LG-017: like copy, never route a masked password through the clipboard.
+        if self.selection_includes_masked_password() {
+            return;
+        }
         if !self.selected_range.is_empty()
             && let Some(slice) = self.content.get(self.selected_range.clone())
         {
@@ -620,11 +664,13 @@ impl EntityInputHandler for TextInput {
 
         let start = clamp_to_char_boundary(&self.content, range.start);
         let end = clamp_to_char_boundary(&self.content, range.end.max(start));
-        let new_text = single_line(new_text);
+        // LG-022: IME/programmatic inserts obey the same per-field cap as paste.
+        let owned = single_line(new_text);
+        let new_text = capped_paste(self.content.len(), end - start, &owned, MAX_PASTE_BYTES);
 
         let mut next = String::with_capacity(self.content.len() + new_text.len());
         next.push_str(&self.content[..start]);
-        next.push_str(&new_text);
+        next.push_str(new_text);
         next.push_str(&self.content[end..]);
 
         self.content = next.into();
@@ -652,11 +698,13 @@ impl EntityInputHandler for TextInput {
 
         let start = clamp_to_char_boundary(&self.content, range.start);
         let end = clamp_to_char_boundary(&self.content, range.end.max(start));
-        let new_text = single_line(new_text);
+        // LG-022: IME composition inserts obey the same per-field cap as paste.
+        let owned = single_line(new_text);
+        let new_text = capped_paste(self.content.len(), end - start, &owned, MAX_PASTE_BYTES);
 
         let mut next = String::with_capacity(self.content.len() + new_text.len());
         next.push_str(&self.content[..start]);
-        next.push_str(&new_text);
+        next.push_str(new_text);
         next.push_str(&self.content[end..]);
 
         self.content = next.into();
@@ -668,8 +716,8 @@ impl EntityInputHandler for TextInput {
         self.selected_range = new_selected_range_utf16
             .as_ref()
             .map(|r| {
-                let s = utf16_offset_to_utf8_in_str(&new_text, r.start.min(r.end));
-                let e = utf16_offset_to_utf8_in_str(&new_text, r.start.max(r.end));
+                let s = utf16_offset_to_utf8_in_str(new_text, r.start.min(r.end));
+                let e = utf16_offset_to_utf8_in_str(new_text, r.start.max(r.end));
                 let (s, e) = (s.min(e), s.max(e));
                 (start + s).min(self.content.len())..(start + e).min(self.content.len())
             })
@@ -727,6 +775,67 @@ fn utf16_offset_to_utf8_in_str(s: &str, utf16_offset: usize) -> usize {
         utf8_count += ch.len_utf8();
     }
     utf8_count
+}
+
+/// LG-017: byte range of the password in `scheme://user:password@host`, if any.
+/// The authority runs to the first `/`, `?` or `#`; userinfo ends at the last `@`
+/// in it (a literal `@` cannot appear in a host), and the password starts after
+/// the first `:` in that userinfo — so a host port (`proxy:8080`, `[::1]:8080`)
+/// is never mistaken for a password. A valid scheme prefix is required, so a
+/// plain `user:pass@host` string without `://` is left alone.
+fn url_password_span(text: &str) -> Option<Range<usize>> {
+    let scheme_end = text.find("://")?;
+    let scheme = &text[..scheme_end];
+    let mut scheme_chars = scheme.chars();
+    if !scheme_chars.next().is_some_and(|c| c.is_ascii_alphabetic())
+        || !scheme_chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+    {
+        return None;
+    }
+    let authority_start = scheme_end + 3;
+    let authority_end = text[authority_start..]
+        .find(['/', '?', '#'])
+        .map(|rel| authority_start + rel)
+        .unwrap_or(text.len());
+    let authority = &text[authority_start..authority_end];
+    let at = authority.rfind('@')?;
+    let colon = authority[..at].find(':')?;
+    let span = authority_start + colon + 1..authority_start + at;
+    (!span.is_empty()).then_some(span)
+}
+
+/// LG-017: `text` with its URL password replaced by `*`s, one per password *byte*.
+/// Keeping the byte length identical is load-bearing: every cursor, selection,
+/// mouse-position and marked-range index in this widget is a byte offset into the
+/// real content, and the shaped line indexes the display text — with equal lengths
+/// all of those mappings stay 1:1 and no caller needs to know masking happened.
+/// Non-ASCII passwords simply render a few extra `*`s (one per UTF-8 byte).
+fn masked_url_display(text: &str) -> SharedString {
+    let Some(span) = url_password_span(text) else {
+        return text.to_owned().into();
+    };
+    let mut bytes = text.as_bytes().to_vec();
+    bytes[span].fill(b'*');
+    // The span starts after an ASCII `:` and ends before an ASCII `@`, so the
+    // untouched prefix/suffix keep their char boundaries and the result is valid
+    // UTF-8; fall back to all-`*` rather than the plaintext if that ever breaks.
+    match String::from_utf8(bytes) {
+        Ok(masked) => masked.into(),
+        Err(_) => "*".repeat(text.len()).into(),
+    }
+}
+
+/// Per-field content cap enforced on paste (LG-022): every TextInput here holds a URL,
+/// search term, hex colour or short setting, so 64 KiB is far above any legitimate value.
+const MAX_PASTE_BYTES: usize = 64 * 1024;
+
+/// The part of `text` that fits the paste cap given the current field length and the
+/// selection about to be replaced, truncated down to a char boundary.
+fn capped_paste(field_len: usize, selected_len: usize, text: &str, cap: usize) -> &str {
+    let kept = field_len.saturating_sub(selected_len);
+    let room = cap.saturating_sub(kept);
+    let end = clamp_to_char_boundary(text, room);
+    &text[..end]
 }
 
 /// Collapses every line break and tab to a space so a single-line input never accepts them.
@@ -815,6 +924,10 @@ impl Element for TextElement {
 
         let (display_text, text_color) = if content.is_empty() {
             (input.placeholder.clone(), theme.text_muted)
+        } else if input.mask_url_password {
+            // LG-017: same byte length as `content`, so the marked-range runs,
+            // cursor and selection indices below stay valid for the shaped line.
+            (masked_url_display(&content), theme.text_primary)
         } else {
             (content, theme.text_primary)
         };
@@ -1103,6 +1216,20 @@ mod tests {
     }
 
     #[test]
+    fn capped_paste_truncates_to_cap_on_char_boundary() {
+        // Under the cap: unchanged.
+        assert_eq!(capped_paste(0, 0, "abc", 64), "abc");
+        // Existing content consumes the budget.
+        assert_eq!(capped_paste(60, 0, "abcdefgh", 64), "abcd");
+        // The replaced selection frees its bytes again.
+        assert_eq!(capped_paste(60, 10, "abcdefgh", 64), "abcdefgh");
+        // Truncation snaps down to a char boundary ('Ü' is 2 bytes; cap 3 keeps one).
+        assert_eq!(capped_paste(0, 0, "ÜÜÜ", 3), "Ü");
+        // A field already at the cap accepts nothing more.
+        assert_eq!(capped_paste(64, 0, "abc", 64), "");
+    }
+
+    #[test]
     fn clamp_to_char_boundary_snaps_inside_multibyte_chars() {
         let s = "Übung €";
         // 'Ü' occupies bytes 0..2, so offset 1 is not a boundary.
@@ -1160,5 +1287,52 @@ mod tests {
         assert_eq!(previous_word_boundary(unicode, 7), 0);
         assert_eq!(next_word_boundary(unicode, 999), unicode.len());
         assert_eq!(previous_word_boundary(unicode, 999), 10);
+    }
+
+    #[test]
+    fn masked_url_display_hides_only_the_password_segment() {
+        // LG-017: scheme, user, host, port and path stay visible; the password
+        // becomes one `*` per byte so every byte index keeps its meaning.
+        let url = "http://alice:s3cret@proxy.local:8080/path?x=1";
+        let masked = masked_url_display(url);
+        assert_eq!(masked, "http://alice:******@proxy.local:8080/path?x=1");
+        assert_eq!(masked.len(), url.len());
+        assert!(!masked.contains("s3cret"));
+
+        // Encoded `@`/`:` inside the password stay masked (span runs to the last `@`).
+        assert_eq!(
+            masked_url_display("http://u:p%40ss@h:81"),
+            "http://u:******@h:81"
+        );
+        assert_eq!(masked_url_display("http://u:p@ss@h"), "http://u:****@h");
+
+        // Non-ASCII password: one `*` per UTF-8 byte ('ä' = 2 bytes), length preserved.
+        let unicode = "http://u:päss@h";
+        let masked_unicode = masked_url_display(unicode);
+        assert_eq!(masked_unicode, "http://u:*****@h");
+        assert_eq!(masked_unicode.len(), unicode.len());
+        assert!(masked_unicode.is_char_boundary(0));
+    }
+
+    #[test]
+    fn masked_url_display_leaves_passwordless_values_unchanged() {
+        // LG-017: no userinfo password -> nothing to mask (a port colon is not a
+        // password, and without `scheme://` there is no authority to parse).
+        for unchanged in [
+            "http://proxy.local:8080",
+            "http://[::1]:8080/path",
+            "http://alice@proxy.local:8080",
+            "http://alice:@proxy.local",
+            "alice:s3cret@proxy.local",
+            "Proxy URL (optional)",
+            "",
+        ] {
+            assert_eq!(masked_url_display(unchanged), unchanged);
+            assert_eq!(url_password_span(unchanged), None);
+        }
+        assert_eq!(
+            url_password_span("http://alice:s3cret@proxy.local:8080"),
+            Some(13..19)
+        );
     }
 }

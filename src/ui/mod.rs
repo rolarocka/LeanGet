@@ -47,11 +47,6 @@ pub(crate) fn icon(path: &'static str, color: gpui::Hsla) -> gpui::AnyElement {
         .into_any_element()
 }
 
-/// Enter or Space activates a focused button-like control.
-pub fn is_activation_key(ev: &gpui::KeyDownEvent) -> bool {
-    matches!(ev.keystroke.key.as_str(), "enter" | "space")
-}
-
 /// Enables tabular numerals so dynamic numbers (speed, sizes, timers) keep a stable width.
 pub fn tnum<E: gpui::Styled>(mut el: E) -> E {
     use std::sync::LazyLock;
@@ -1171,11 +1166,11 @@ mod tests {
     fn persist_config_writes_latest_state_after_sequential_updates() {
         let path = temp_config_path("persist");
         let config = Mutex::new(Config::default());
-        apply_config_update(&config, |c| c.global_speed_limit_bps = 111);
-        apply_config_update(&config, |c| c.global_speed_limit_bps = 222);
+        apply_config_update(&config, |c| c.global_speed_limit_bps = 10_351);
+        apply_config_update(&config, |c| c.global_speed_limit_bps = 10_462);
         // Saving after both updates must persist the newest value, never an older snapshot.
         persist_config(&config, &path).expect("save");
-        assert_eq!(Config::load_from(&path).global_speed_limit_bps, 222);
+        assert_eq!(Config::load_from(&path).global_speed_limit_bps, 10_462);
     }
 
     #[test]
@@ -1193,10 +1188,10 @@ mod tests {
             "lock must be poisoned for this test"
         );
 
-        apply_config_update(&config, |c| c.global_speed_limit_bps = 777);
+        apply_config_update(&config, |c| c.global_speed_limit_bps = 11_017);
         persist_config(&config, &path).expect("save");
-        assert_eq!(lock_recover(&config).global_speed_limit_bps, 777);
-        assert_eq!(Config::load_from(&path).global_speed_limit_bps, 777);
+        assert_eq!(lock_recover(&config).global_speed_limit_bps, 11_017);
+        assert_eq!(Config::load_from(&path).global_speed_limit_bps, 11_017);
     }
 
     #[test]

@@ -62,6 +62,21 @@ $manifestVersion = (Get-Content 'extension\manifest.json' -Raw | ConvertFrom-Jso
 if ("v$manifestVersion" -ne $Tag) { throw "extension/manifest.json version $manifestVersion does not match tag $Tag" }
 $changelogVersion = $Tag.TrimStart('v')
 if (-not (Select-String -Path 'CHANGELOG.md' -Pattern "\[${changelogVersion}\]")) { throw "CHANGELOG.md has no [$changelogVersion] section" }
+# LG-024d (release.yml parity): the website must name the current version and the
+# Velopack pin must agree across Cargo.toml, release.yml and this script.
+if (-not (Select-String -Path 'website\index.html' -SimpleMatch -Pattern "v$cargoVersion")) {
+    throw "website/index.html does not contain the current version v$cargoVersion"
+}
+$cargoPinMatch = Select-String -Path 'Cargo.toml' -Pattern 'velopack\s*=\s*(?:\{[^}]*version\s*=\s*)?"=([0-9.]+)"' | Select-Object -First 1
+if (-not $cargoPinMatch) { throw 'Velopack pin not found in Cargo.toml (expected velopack version = "=<x.y.z>")' }
+$cargoPin = $cargoPinMatch.Matches[0].Groups[1].Value
+$ciPinMatch = Select-String -Path '.github\workflows\release.yml' -Pattern '--version\s+([0-9.]+)' | Select-Object -First 1
+if (-not $ciPinMatch) { throw 'Velopack pin not found in .github/workflows/release.yml (expected vpk --version <x.y.z>)' }
+$ciPin = $ciPinMatch.Matches[0].Groups[1].Value
+$localPinMatch = Select-String -Path 'packaging\release-local.ps1' -Pattern '\$VpkVersion\s*=\s*''([0-9.]+)''' | Select-Object -First 1
+if (-not $localPinMatch) { throw 'Velopack pin not found in packaging/release-local.ps1 (expected $VpkVersion = ''<x.y.z>'')' }
+$localPin = $localPinMatch.Matches[0].Groups[1].Value
+if ($cargoPin -ne $ciPin -or $cargoPin -ne $localPin) { throw "Velopack pin mismatch (Cargo.toml=$cargoPin, workflow=$ciPin, release-local=$localPin)" }
 Write-Host "Release tag: $Tag"
 
 if ($SkipChecks) {
@@ -83,8 +98,8 @@ if (-not $SkipChecks) {
     $metadataJson = Join-Path $env:TEMP 'leanget-cargo-metadata.json'
     cargo metadata --format-version 1 --locked --filter-platform x86_64-pc-windows-msvc > $metadataJson
     if ($LASTEXITCODE -ne 0) { throw 'cargo metadata failed' }
-    # Same temp-file/Start-Process pattern as release.yml (no `cmd.exe /c` quoting):
-    # piping the multi-MB cargo metadata output through pwsh can break the pipe.
+    # LG-059: feed stdin via Start-Process -RedirectStandardInput (as in
+    # release.yml) instead of a cmd.exe /c redirect.
     $genProc = Start-Process -FilePath 'node' `
         -ArgumentList @('packaging\gen-third-party-licenses.js', $freshLicenses) `
         -RedirectStandardInput $metadataJson -NoNewWindow -Wait -PassThru
@@ -94,7 +109,7 @@ if (-not $SkipChecks) {
         throw 'THIRD_PARTY_LICENSES.txt is stale; regenerate and commit'
     }
     Remove-Item $freshLicenses -ErrorAction SilentlyContinue
-    # Hard gate like CI (release.yml / verify.ps1); only -SkipChecks bypasses it.
+    # LG-024b: formatting is a hard gate here too (release.yml parity), not a warning.
     cargo fmt --check
     if ($LASTEXITCODE -ne 0) { throw 'cargo fmt --check failed' }
     $badWhitespace = git grep -nI -E '[[:blank:]]+$'
@@ -180,8 +195,7 @@ Copy-Item 'LICENSE', 'PRIVACY.md', 'THIRD_PARTY_NOTICES.md', 'THIRD_PARTY_LICENS
 Set-Content -Path (Join-Path $stage 'portable.flag') -Value 'portable=1' -NoNewline
 Compress-Archive -Path "$stage\*" -DestinationPath (Join-Path $assets "LeanGet-$Tag-win64-portable.zip") -Force
 
-# Velopack installer and update feed (docs/RUNBOOK.md section 10; the original INSTALLER-PLAN.md
-# step 7 was removed in the Dec 2026 cleanup and is preserved in git history). The pack id is read from
+# Velopack installer and update feed (docs/RUNBOOK.md section 4). The pack id is read from
 # PACK_ID in src/io/velopack_hooks.rs so the installer and the hooks cannot drift apart; it
 # installs into %LocalAppData%\<packId>\.
 $packIdLine = Select-String -Path 'src\io\velopack_hooks.rs' -Pattern 'pub const PACK_ID: &str = "([^"]+)"' | Select-Object -First 1
@@ -218,16 +232,22 @@ New-Item -ItemType Directory -Force -Path $velopackOut | Out-Null
 $downloadArgs = @('download', 'github', '--repoUrl', 'https://github.com/rolarocka/LeanGet', '-o', $velopackOut)
 if ($env:GITHUB_TOKEN) { $downloadArgs += @('--token', $env:GITHUB_TOKEN) }
 & $Vpk @downloadArgs
-if ($LASTEXITCODE -ne 0) {
-    # Like release.yml: a failed download that left files behind is partial/corrupt and
-    # must not silently become the delta base for `vpk pack`. Only a completely empty
-    # download falls back to "no delta" (the first Velopack release has no predecessor).
+$downloadExitCode = $LASTEXITCODE
+if ($downloadExitCode -ne 0) {
+    # LG-024c (release.yml parity): a failed download that left files behind is
+    # partial/corrupt and must not become the delta base for `vpk pack`. Only a
+    # completely empty download falls back to "no delta" (settled decision).
     $downloaded = @(Get-ChildItem $velopackOut -File -ErrorAction SilentlyContinue)
     if ($downloaded.Count -gt 0) {
-        $names = ($downloaded.Name -join ', ')
-        throw "vpk download failed with exit code $LASTEXITCODE but $velopackOut contains $($downloaded.Count) file(s) ($names); refusing to use a partial previous release as the delta base"
+        $downloadedNames = ($downloaded.Name -join ', ')
+        throw "vpk download failed with exit code $downloadExitCode but $velopackOut contains $($downloaded.Count) file(s) ($downloadedNames); refusing to use a partial previous release as the delta base"
     }
     Write-Warning 'No previous Velopack release downloaded; this release ships without a delta package.'
+}
+elseif (@(Get-ChildItem $velopackOut -File -ErrorAction SilentlyContinue).Count -eq 0) {
+    # A "successful" download that left no artifacts behind is not a usable delta
+    # base either — gate before `vpk pack` instead of feeding it an empty folder.
+    throw "vpk download reported success but $velopackOut contains no previous-release artifacts; refusing to pack against a missing delta base"
 }
 $previousFiles = @(Get-ChildItem $velopackOut -File | Select-Object -ExpandProperty Name)
 & $Vpk pack -u $packId -v $packVersion -p $packDir -e 'leanget.exe' `

@@ -648,7 +648,9 @@ async fn scheme_less_proxy_is_normalized_before_the_client_is_built() {
     let mut cfg = test_config(&dir);
     cfg.proxy_url = Some(" 127.0.0.1:8080 ".to_string());
     cfg.normalize();
-    assert_eq!(cfg.proxy_url.as_deref(), Some("http://127.0.0.1:8080"));
+    // LG-029: normalize_proxy_url stores the URL parser's canonical form
+    // (trailing slash), not the raw candidate.
+    assert_eq!(cfg.proxy_url.as_deref(), Some("http://127.0.0.1:8080/"));
 
     let engine = DownloadEngine::new(
         tokio::runtime::Handle::current(),
@@ -1817,7 +1819,7 @@ async fn redirect_target_rule_caps_segments_after_probe() {
             )]
         }))
         .await;
-    let queued_url = source_url.replace("127.0.0.1", "localhost");
+    let queued_url = source_url.clone(); // loopback original: LG-008 guard rejects public->private hops; the 127.0.0.1 rule cap must still govern after the probe
 
     let engine = engine_for(&dir, |cfg| {
         cfg.segments_per_download = 4;
@@ -2026,7 +2028,7 @@ async fn batch_add_dedups_within_the_batch() {
         .filter(|(_, r)| matches!(r, Ok(AddOutcome::AlreadyQueued(_))))
         .count();
     assert_eq!((created, deduped), (2, 2), "batch outcomes: {results:?}");
-    let first_id = results[0].1.expect("first batch.bin").id();
+    let first_id = results[0].1.as_ref().expect("first batch.bin").id();
     assert!(
         matches!(results[1].1, Ok(AddOutcome::AlreadyQueued(id)) if id == first_id),
         "second batch.bin must absorb into the first row: {results:?}"
@@ -2054,6 +2056,7 @@ async fn relink_during_batch_still_dedups_the_new_url() {
     let id = add_url(&engine, "https://example.com/old-link.bin");
     {
         let mut guard = engine.state.lock().expect("state lock");
+        guard.active.remove(&id);
         guard.item_mut(id).expect("row").status = DownloadStatus::Paused;
     }
     let (mut batch, revision_before) = {
@@ -2943,8 +2946,8 @@ fn segment_cap_after_probe_final_rule_wins_over_original() {
 
 // LG-R18-005: the engine seam remote-ZIP extraction uses to honour the
 // source URL's site-rule subfolder (same sanitization as intake).
-#[test]
-fn matching_rule_subfolder_uses_intake_sanitization() {
+#[tokio::test]
+async fn matching_rule_subfolder_uses_intake_sanitization() {
     let dir = fresh_dir("rule_subfolder_seam");
     let engine = engine_for(&dir, |cfg| {
         cfg.site_rules.push(SiteRule {
@@ -3077,4 +3080,17 @@ async fn resume_post_processing_does_not_stamp_extraction_abandoned_when_done() 
         "completed extraction must not be stamped as abandoned"
     );
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn proxy_client_init_error_never_exposes_credentials() {
+    let err = build_redirectless_http_client(Some("http://user:s3cret@127.0.0.1:99999"))
+        .expect_err("an out-of-range proxy port must fail client init");
+    let shown = err.to_string();
+    assert!(!shown.contains("s3cret"), "{shown}");
+    assert!(
+        !err.proxy_reason().contains("s3cret"),
+        "{}",
+        err.proxy_reason()
+    );
 }

@@ -705,9 +705,7 @@ pub fn read_discovery_handle_safe(file: &mut std::fs::File, cap: usize) -> Optio
     }
     let user_sid = current_user_sid_string().ok();
     let token_owner_sid = current_token_owner_sid_string().ok();
-    let Some(owner_sid) = owner_sid else {
-        return None;
-    };
+    let owner_sid = owner_sid?;
     if owner_sid.eq_ignore_ascii_case(BUILTIN_ADMINISTRATORS_SID) {
         // BA-owned (P2-2/P3-1): `BUILTIN\Administrators` is shared by every elevated
         // account on the machine, so as an owner it identifies no user — another elevated
@@ -800,6 +798,12 @@ mod tests {
         let system_only = sids(&[SYSTEM_SID]);
         assert!(!ba_owned_dacl_is_expected(&system_only, true, Some(USER)));
         assert!(!ba_owned_dacl_is_expected(&[], true, Some(USER)));
+        let user_and_system = sids(&[USER, SYSTEM_SID]);
+        assert!(ba_owned_dacl_is_expected(
+            &user_and_system,
+            true,
+            Some(USER)
+        ));
     }
 
     #[test]
@@ -811,6 +815,20 @@ mod tests {
         // Length two with a duplicate still misses a template SID.
         let dup_user_only = sids(&[USER, USER]);
         assert!(!ba_owned_dacl_is_expected(&dup_user_only, true, Some(USER)));
+        let dup_admins = sids(&[
+            USER,
+            SYSTEM_SID,
+            BUILTIN_ADMINISTRATORS_SID,
+            BUILTIN_ADMINISTRATORS_SID,
+        ]);
+        assert!(!ba_owned_dacl_is_expected(&dup_admins, true, Some(USER)));
+        // Length three with a duplicate still misses a template SID.
+        let dup_user_short = sids(&[USER, USER, SYSTEM_SID]);
+        assert!(!ba_owned_dacl_is_expected(
+            &dup_user_short,
+            true,
+            Some(USER)
+        ));
     }
 
     #[test]

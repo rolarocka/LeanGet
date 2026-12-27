@@ -1672,11 +1672,22 @@ fn normalize_tamper_fixture_clamps_fields_and_bounds_speed_limit() {
 fn proxy_url_is_normalized_on_load_and_invalid_values_are_kept() {
     assert_eq!(
         normalize_proxy_url(" 127.0.0.1:8080 ").expect("normalizable"),
-        Some("http://127.0.0.1:8080".to_string())
+        Some("http://127.0.0.1:8080/".to_string())
     );
     assert_eq!(
         normalize_proxy_url("https://proxy.example:443").expect("scheme kept"),
-        Some("https://proxy.example:443".to_string())
+        // The parser drops the default HTTPS port; the canonical form is stored.
+        Some("https://proxy.example/".to_string())
+    );
+    // LG-029: the parser strips tab/CR/LF, so the stored value must be the
+    // parsed form, never the raw candidate carrying control characters.
+    assert_eq!(
+        normalize_proxy_url("http://127.0.0.1:8080\r\n").expect("crlf stripped by parser"),
+        Some("http://127.0.0.1:8080/".to_string())
+    );
+    assert_eq!(
+        normalize_proxy_url("http://127.0.0.1:8080").expect("plain"),
+        Some("http://127.0.0.1:8080/".to_string())
     );
     assert_eq!(normalize_proxy_url("   ").expect("empty"), None);
     assert!(normalize_proxy_url("http://").is_err());
@@ -1691,7 +1702,7 @@ fn proxy_url_is_normalized_on_load_and_invalid_values_are_kept() {
         ..Config::default()
     };
     cfg.normalize();
-    assert_eq!(cfg.proxy_url.as_deref(), Some("http://127.0.0.1:8080"));
+    assert_eq!(cfg.proxy_url.as_deref(), Some("http://127.0.0.1:8080/"));
 
     // An invalid value is preserved verbatim so it stays visible and keeps blocking downloads.
     let mut cfg = Config {
@@ -1721,7 +1732,7 @@ fn proxy_credentials_are_sealed_at_rest_and_restored_on_load() {
     );
     assert_eq!(
         Config::load_from(&path).proxy_url.as_deref(),
-        Some("http://user:SECRET@127.0.0.1:8080")
+        Some("http://user:SECRET@127.0.0.1:8080/")
     );
 
     // A proxy without userinfo stays plaintext, so portable config copies keep working.
@@ -1738,7 +1749,7 @@ fn proxy_credentials_are_sealed_at_rest_and_restored_on_load() {
     );
     assert_eq!(
         Config::load_from(&path).proxy_url.as_deref(),
-        Some("http://127.0.0.1:8080")
+        Some("http://127.0.0.1:8080/")
     );
     let _ = fs::remove_dir_all(&dir);
 }
@@ -1798,8 +1809,10 @@ fn proxy_unseal_sentinel_and_sealed_blob_survive_unrelated_save() {
 
     // Sentinel-only fallback: with no backup left (blob lost before this
     // change), the persisted flag alone still blocks direct connections.
-    let mut sentinel_only = Config::default();
-    sentinel_only.proxy_unseal_failed = true;
+    let sentinel_only = Config {
+        proxy_unseal_failed: true,
+        ..Config::default()
+    };
     sentinel_only
         .save_to(&path)
         .expect("save sentinel-only config");
@@ -1844,7 +1857,7 @@ fn post_marker_plaintext_credentialed_proxy_is_blocked() {
     };
     fs::write(&path, toml::to_string_pretty(&plain).expect("serialize")).expect("write");
     let loaded = Config::load_from(&path);
-    assert_eq!(loaded.proxy_url.as_deref(), Some("http://127.0.0.1:8080"));
+    assert_eq!(loaded.proxy_url.as_deref(), Some("http://127.0.0.1:8080/"));
     assert!(!loaded.proxy_unseal_failed);
 
     let _ = fs::remove_dir_all(&dir);
@@ -1877,7 +1890,10 @@ fn proxy_unseal_sentinel_clears_only_on_explicit_reconfigure() {
     let reloaded = Config::load_from(&path);
     assert!(!reloaded.proxy_unseal_failed);
     assert_eq!(reloaded.proxy_sealed_blob_backup, None);
-    assert_eq!(reloaded.proxy_url.as_deref(), Some("http://127.0.0.1:8080"));
+    assert_eq!(
+        reloaded.proxy_url.as_deref(),
+        Some("http://127.0.0.1:8080/")
+    );
 
     // Explicit clear (empty input in Settings) likewise stays cleared.
     let mut reloaded = reloaded;
@@ -1916,7 +1932,7 @@ fn legacy_plaintext_credentialed_proxy_loads_and_next_save_seals_with_marker() {
     assert!(!loaded.proxy_unseal_failed);
     assert_eq!(
         loaded.proxy_url.as_deref(),
-        Some("http://user:SECRET@127.0.0.1:8080")
+        Some("http://user:SECRET@127.0.0.1:8080/")
     );
 
     loaded.save_to(&path).expect("save migrated");
@@ -1929,7 +1945,7 @@ fn legacy_plaintext_credentialed_proxy_loads_and_next_save_seals_with_marker() {
     assert!(reloaded.sealed_v1);
     assert_eq!(
         reloaded.proxy_url.as_deref(),
-        Some("http://user:SECRET@127.0.0.1:8080")
+        Some("http://user:SECRET@127.0.0.1:8080/")
     );
 
     let _ = fs::remove_dir_all(&dir);

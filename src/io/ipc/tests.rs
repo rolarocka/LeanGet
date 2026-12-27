@@ -16,15 +16,38 @@ use windows::Win32::Storage::FileSystem::{
     OPEN_EXISTING, READ_CONTROL,
 };
 
-/// Unique per-test pipe name so tests never touch the real `LeanGet.IPC` pipe.
+/// Unique per-test pipe name so tests never touch the real LeanGet.IPC pipe.
+/// The suffix is 32 hex digits (pid + tag hash + sequence) so the name passes
+/// the LG-042 valid_pipe_name precheck in send_ipc_command_with_timeout
+/// and the tests exercise the real client/server contract.
 fn test_pipe_name(tag: &str) -> String {
     static SEQ: AtomicUsize = AtomicUsize::new(0);
-    format!(
-        r"\\.\pipe\LeanGet.IPC.Test.{}.{}.{}",
-        std::process::id(),
-        tag,
-        SEQ.fetch_add(1, Ordering::Relaxed)
-    )
+    let pid = u64::from(std::process::id());
+    // FNV-1a over the tag and pid: stable per (pid, tag), no RNG needed.
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in tag.bytes().chain(pid.to_le_bytes()) {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed) as u64;
+    // Odd multiplier => bijective in seq, so names stay unique per call.
+    let mix = seq.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ hash.rotate_left(23) ^ pid.rotate_left(41);
+    format!("{PIPE_NAME_PREFIX}{hash:016x}{mix:016x}")
+}
+
+/// Writes a discovery-file fixture the way production claims do: exclusively
+/// created with the protected current-user template DACL
+/// (`create_private_claim_file`). Plain `fs::write` inherits the temp
+/// directory's DACL, which the BA-owned branch of `read_discovery_handle_safe`
+/// rightly refuses when the test process runs with a full administrator token
+/// (its files are owned by BUILTIN\Administrators) - as on GitHub's Windows
+/// runners, unlike a filtered-token developer shell. Rewrites of an existing
+/// fixture keep its DACL and can use plain `fs::write`.
+fn write_discovery_fixture(path: &Path, content: &[u8]) {
+    use std::io::Write as _;
+    let _ = fs::remove_file(path);
+    let mut file = create_private_claim_file(path).expect("create discovery fixture");
+    file.write_all(content).expect("write discovery fixture");
 }
 
 fn ok_handler(_cmd: IpcCommand) -> IpcResponse {
@@ -55,7 +78,7 @@ fn oversized_ipc_batch_is_rejected_not_truncated() {
 fn valid_claim_is_stale_only_when_old_and_unchanged() {
     let path = std::env::temp_dir().join(format!("leanget-ipc-valid-claim-{}", std::process::id()));
     let name = format!("{PIPE_NAME_PREFIX}0123abcd");
-    fs::write(&path, &name).expect("write claim");
+    write_discovery_fixture(&path, name.as_bytes());
     let modified = fs::metadata(&path)
         .expect("metadata")
         .modified()
@@ -98,7 +121,7 @@ fn stale_valid_claim_removal_rechecks_pipe_liveness_immediately_before_removing(
     let path =
         std::env::temp_dir().join(format!("leanget-ipc-stale-recheck-{}", std::process::id()));
     let name = format!("{PIPE_NAME_PREFIX}4567abcd");
-    fs::write(&path, &name).expect("write claim");
+    write_discovery_fixture(&path, name.as_bytes());
     OpenOptions::new()
         .write(true)
         .open(&path)
@@ -744,7 +767,7 @@ fn stale_invalid_discovery_file_is_discarded_but_valid_claims_survive() {
     };
 
     // A crash artifact: empty and old -> removed so the next start can claim.
-    fs::write(&path, b"").expect("write empty");
+    write_discovery_fixture(&path, b"");
     age(&path, 30);
     assert!(discard_stale_discovery_file_at(
         &path,
@@ -753,11 +776,10 @@ fn stale_invalid_discovery_file_is_discarded_but_valid_claims_survive() {
     assert!(!path.exists());
 
     // A valid claim is never removed, no matter how old.
-    fs::write(
+    write_discovery_fixture(
         &path,
-        r"\\.\pipe\LeanGet.IPC.0123456789abcdef0123456789abcdef",
-    )
-    .expect("write valid");
+        br"\\.\pipe\LeanGet.IPC.0123456789abcdef0123456789abcdef",
+    );
     age(&path, 3600);
     assert!(!discard_stale_discovery_file_at(
         &path,
@@ -915,7 +937,7 @@ fn clients_that_connect_and_vanish_do_not_kill_the_server() {
 
 #[test]
 fn ipc_round_trip_ping_and_add_download() {
-    let pipe = format!(r"\\.\pipe\LeanGet.IPC.Test.{}", std::process::id());
+    let pipe = test_pipe_name("roundtrip");
     let received = Arc::new(Mutex::new(Vec::new()));
     let rec_clone = Arc::clone(&received);
 

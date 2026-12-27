@@ -8,8 +8,7 @@
   changes repository visibility. Run it from anywhere:
     pwsh -File packaging\go-live-check.ps1
   WARN is expected pre-Go for: uncommitted prep changes, store IDs not set yet, manifest-key
-  custody not yet recorded. Those become hard gates only at submission time (docs/RUNBOOK.md
-  section 7; the removed STORE-LISTING.md/GO-LIVE.md guides are preserved in git history).
+  custody not yet recorded. Those become hard gates only at submission time (docs/RUNBOOK.md).
 #>
 $ErrorActionPreference = 'Continue'
 $repo = Split-Path -Parent $PSScriptRoot
@@ -83,7 +82,12 @@ if ($LASTEXITCODE -eq 1) {
 # LG-003: no exclusion for current docs — RUNBOOK/HANDOFF user paths are anonymized, so the
 # scan covers every tracked file except the historical archive. Unit-test fixtures use a
 # synthetic test-user path that never matches the current-user pattern below.
-$leakPattern = 'BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY|ghp_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|C:\\Users\\' + $env:USERNAME + '\\'
+# LG-026: cover backslash and forward-slash profile paths plus the computer
+# name (UNC/share and /host/ forms). The pattern is built from the escaped
+# current values, so this script does not match itself.
+$userEsc = [regex]::Escape($env:USERNAME)
+$hostEsc = [regex]::Escape($env:COMPUTERNAME)
+$leakPattern = 'BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY|ghp_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|C:\\Users\\' + $userEsc + '\\|C:/Users/' + $userEsc + '/|/Users/' + $userEsc + '/|\\\\' + $hostEsc + '\\|/' + $hostEsc + '/'
 $leaks = git grep -nI -E $leakPattern -- . ':(exclude)docs/archive/**' 2>$null
 if ($LASTEXITCODE -eq 1) {
     Add-Result 'PASS' 'no secrets or current-user paths in tracked files (archive excluded)'

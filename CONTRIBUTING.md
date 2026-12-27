@@ -13,7 +13,7 @@ Before opening a pull request:
 ```powershell
 cargo clippy --all-targets -- -D warnings
 cargo test
-Get-ChildItem extension\*.test.js | % { node $_ }
+Get-ChildItem extension\*.test.js | % { node $_ }   # 8 extension suites (+ 2 packaging suites = 10 Node suites)
 scripts\verify.ps1
 ```
 

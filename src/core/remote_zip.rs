@@ -101,6 +101,13 @@ impl RemoteZipEntry {
         !self.is_dir
             && !self.is_symlink
             && !self.name.is_empty()
+            && !self.name.contains('\\')
+            && !self.name.starts_with(['/', '\\'])
+            && !self
+                .name
+                .split(['/', '\\'])
+                .any(|segment| segment == ".." || segment.is_empty())
+            && !self.name.chars().any(|c| c.is_control())
             && self.flags & FLAG_ENCRYPTED == 0
             && matches!(self.method, METHOD_STORED | METHOD_DEFLATE)
             && self.compressed_size <= MAX_SELECTIVE_ENTRY_BYTES
@@ -804,13 +811,13 @@ fn parse_entries_from_central_dir_with_limit(
             local_offset_32,
             &cd_bytes[extra_start..extra_start + extra_len],
         )?;
-        let is_dir = name.ends_with('/');
+        let is_dir = name.ends_with('/') || name.ends_with('\\');
         let version_made_by =
             read_u16_le(cd_bytes, pos + 4).ok_or(RemoteZipError::MalformedCentralDirectory)?;
         let external_attrs =
             read_u32_le(cd_bytes, pos + 38).ok_or(RemoteZipError::MalformedCentralDirectory)?;
         let is_symlink =
-            (version_made_by >> 8) == 3 && (external_attrs >> 16) & 0o170000 == 0o120000;
+            matches!(version_made_by >> 8, 3 | 19) && (external_attrs >> 16) & 0o170000 == 0o120000;
 
         entries.push(RemoteZipEntry {
             name,
@@ -1436,6 +1443,7 @@ pub fn decompress_entry(
     Ok(out)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn fetch_range(
     client: &reqwest::Client,
     url: &str,
@@ -2011,7 +2019,6 @@ fn write_entry_from_stream(
         drop(buffered_file);
         file.flush()?;
         file.sync_data()?;
-        drop(file);
         // LG-R20-003 publish gate: cancel first, then the reparse re-checks.
         if cancel_requested(cancel) {
             return Err(RemoteZipError::Cancelled);
@@ -2032,14 +2039,17 @@ fn write_entry_from_stream(
         // Mark before the rename, so a crash cannot publish an unmarked file. A failure is
         // logged (LG-022), not fatal for non-executables; executables fail closed.
         if let Some(zone) = zone {
-            apply_motw_with_retry(&target, &tmp.display().to_string(), || zone.apply(&tmp))
-                .map_err(|msg| RemoteZipError::Write(target.clone(), msg))?;
+            apply_motw_with_retry(&target, &tmp.display().to_string(), || {
+                zone.apply_to_file(&file, &tmp)
+            })
+            .map_err(|msg| RemoteZipError::Write(target.clone(), msg))?;
         }
         // LG-R20-003: last cancel gate before anything becomes visible — a
         // cancel that landed while streaming/flushing/MotW must not publish.
         if cancel_requested(cancel) {
             return Err(RemoteZipError::Cancelled);
         }
+        drop(file);
         // LG-008: claim the final name atomically ('create_new' placeholder) at publish
         // time. A file created at the target while streaming exists by now, so the
         // claim deduplicates around it; the rename only ever replaces our own
@@ -2133,6 +2143,7 @@ async fn stream_entry_payload(
 }
 
 /// Extracts one selected entry into `destination`, sanitizing its relative path for Windows.
+#[allow(clippy::too_many_arguments)]
 pub async fn extract_entry(
     client: &reqwest::Client,
     url: &str,
@@ -2321,6 +2332,7 @@ fn check_extraction_budget(entries: &[RemoteZipEntry], limit: u64) -> Result<(),
 /// Targets are re-derived from the raw archive names; prefer
 /// [`extract_entries_with_display_paths`] for preview-driven extraction
 /// (LG-R19-001), where the previewed dedup fate is the faithful target.
+#[allow(clippy::too_many_arguments)]
 pub async fn extract_entries(
     client: &reqwest::Client,
     url: &str,
@@ -2352,6 +2364,7 @@ pub async fn extract_entries(
 /// still lands the survivor at its previewed (possibly suffixed) name. Paths
 /// are re-validated via `safe_archive_target`, and the publish-time claim loop
 /// may still shift a name when the destination pre-exists (documented residual).
+#[allow(clippy::too_many_arguments)]
 pub async fn extract_entries_with_display_paths(
     client: &reqwest::Client,
     url: &str,
@@ -2379,6 +2392,7 @@ pub async fn extract_entries_with_display_paths(
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn extract_planned_entries(
     client: &reqwest::Client,
     url: &str,

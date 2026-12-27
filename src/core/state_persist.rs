@@ -31,6 +31,7 @@ pub(in crate::core) struct StatePersister {
 }
 
 impl StatePersister {
+    #[allow(dead_code)]
     pub(in crate::core) fn new(
         state: Arc<Mutex<EngineState>>,
         path: PathBuf,

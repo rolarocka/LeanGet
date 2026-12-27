@@ -171,6 +171,15 @@ fn unprotect(data: &[u8]) -> Result<Vec<u8>, String> {
             result
         }
         // RB-09 migration: blobs sealed by older builds used no entropy.
+        // LG-045: retirement of this legacy fallback is planned once no
+        // pre-entropy blobs remain in the wild (Wave 3 in the review doc).
+        // LG-045: retirement of this legacy fallback is planned once no
+        // pre-entropy blobs remain in the wild (Wave 3 in the review doc).
+        // LG-045: retirement of this legacy fallback is planned once no
+        // pre-entropy blobs remain in the wild (Wave 3 in the review doc).
+        // LG-045: retirement of this legacy no-entropy fallback is planned
+        // for a future release (see the 2026-12-23 review, Wave 3); until
+        // then it must stay for unsealing pre-marker blobs.
         Err(_) => unprotect_raw(data, None),
     }
 }

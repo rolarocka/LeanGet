@@ -1262,7 +1262,13 @@ fn preview_infos_sanitize_names_and_dedupe_collisions() {
 // collisions, and non-canonical ` (001)` lookalikes that do not occupy index 1.
 #[test]
 fn preview_infos_dedup_matches_linear_probe_on_collision_sequences() {
-    let path = |relative: &str| Path::new(relative).to_string_lossy().into_owned();
+    let path = |relative: &str| {
+        relative
+            .split('/')
+            .collect::<PathBuf>()
+            .to_string_lossy()
+            .into_owned()
+    };
     let infos = preview_entry_infos(
         &[
             stored_entry("a (2).txt", 1),

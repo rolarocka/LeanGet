@@ -2,7 +2,7 @@
 //!
 //! Trust model (LG-021): the pipe name is a per-start GUID published through a per-user
 //! discovery file (`%LOCALAPPDATA%\LeanGet\ipc-pipe`, ACL-protected), the pipe DACL grants
-//! the current user only, and clients verify both the server process SID *and* that the
+//! the current user, SYSTEM and Administrators only, and clients verify both the server process SID *and* that the
 //! server process image is LeanGet itself before sending any bytes. Residual risk is a
 //! same-user process that is itself LeanGet-named or runs inside the user's session with
 //! equal integrity - accepted for a single-user desktop app; cross-user access is blocked
@@ -301,6 +301,7 @@ impl IpcResponse {
 
 /// Decodes one request line. A request that asks for a newer protocol than this app speaks is
 /// refused with a message the extension can show, instead of being half-understood.
+#[allow(clippy::result_large_err)]
 pub fn decode_request(line: &str) -> Result<IpcCommand, IpcResponse> {
     let value: serde_json::Value = serde_json::from_str(line.trim())
         .map_err(|e| IpcResponse::err(format!("invalid command JSON: {e}")))?;
@@ -741,6 +742,50 @@ fn remove_stale_valid_claim_at(path: &Path, pipe_name: &str) -> bool {
     )
 }
 
+/// LG-047: opens the discovery file with DELETE access and the
+/// open-reparse-point flag, re-reads its contents from the handle, and
+/// only then marks it for deletion through that same handle.
+fn delete_discovery_file_via_handle(path: &Path, pipe_name: &str) -> bool {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Storage::FileSystem::{
+        DELETE, FILE_DISPOSITION_INFO, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ,
+        FILE_SHARE_READ, FileDispositionInfo, SetFileInformationByHandle,
+    };
+    let mut file = match OpenOptions::new()
+        .access_mode(FILE_GENERIC_READ.0 | DELETE.0)
+        .share_mode(FILE_SHARE_READ.0)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(_) => return false,
+    };
+    let Some(raw) = crate::io::ipc_trust::read_discovery_handle_safe(&mut file, 4096) else {
+        return false;
+    };
+    let claimed = parse_discovery_content(&raw)
+        .map(|claim| claim.pipe_name)
+        .unwrap_or_else(|| raw.trim().to_string());
+    if claimed != pipe_name {
+        return false;
+    }
+    let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
+    let handle = HANDLE(file.as_raw_handle());
+    // SAFETY: handle is an open handle owned by file with DELETE access;
+    // disposition outlives the call and matches FileDispositionInfo layout.
+    unsafe {
+        SetFileInformationByHandle(
+            handle,
+            FileDispositionInfo,
+            (&raw const disposition).cast(),
+            std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32,
+        )
+    }
+    .is_ok()
+}
+
 fn remove_stale_valid_claim_checked<F: Fn(&str) -> bool, D: Fn(&DiscoveryClaim) -> bool>(
     path: &Path,
     pipe_name: &str,
@@ -775,7 +820,7 @@ fn remove_stale_valid_claim_checked<F: Fn(&str) -> bool, D: Fn(&DiscoveryClaim) 
     } else if pipe_is_live(pipe_name) {
         return false;
     }
-    fs::remove_file(path).is_ok()
+    delete_discovery_file_via_handle(path, pipe_name)
 }
 
 fn discard_stale_discovery_file_at(path: &Path, min_age: Duration) -> bool {
@@ -1606,6 +1651,13 @@ pub fn send_ipc_command_with_timeout(
     cmd: &IpcCommand,
     timeout: Duration,
 ) -> Result<IpcResponse, IpcError> {
+    // LG-042: never open a non-GUID pipe name from a tampered discovery file.
+    if !valid_pipe_name(pipe_name) {
+        return Err(IpcError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "invalid pipe name",
+        )));
+    }
     let overall_deadline = Instant::now() + timeout;
     let open_deadline = overall_deadline.min(Instant::now() + Duration::from_secs(2));
     let mut pipe = loop {

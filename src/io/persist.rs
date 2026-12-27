@@ -309,7 +309,7 @@ mod tests {
         let config = Arc::new(Mutex::new(Config::default()));
         let writer = ConfigPersister::new(Arc::clone(&config), path.clone()).expect("worker");
 
-        for bps in 1..=32 {
+        for bps in 10_241..=10_272 {
             config
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -317,7 +317,7 @@ mod tests {
             writer.mark_dirty();
         }
         writer.flush().expect("flush");
-        assert_eq!(Config::load_from(&path).global_speed_limit_bps, 32);
+        assert_eq!(Config::load_from(&path).global_speed_limit_bps, 10_272);
 
         let _ = fs::remove_dir_all(&dir);
     }

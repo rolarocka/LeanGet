@@ -12,7 +12,7 @@ use crate::ui::zip_preview::{
     ZIP_IDENTITY_UNVERIFIED_WARNING, ZipPreviewRowProjection, archive_identity_unverified,
     unselectable_reason_suffix,
 };
-use crate::ui::{format_bytes, is_activation_key, text_tooltip};
+use crate::ui::{format_bytes, text_tooltip};
 
 use super::helpers::{HashVerifyState, ToggleAction, looks_like_zip_url, toggle_action};
 use super::widgets::{context_menu_item, ctx_focused, ctx_handle, focus_button, row_button};
@@ -36,6 +36,8 @@ impl MainView {
         let current_bps = self.snapshot.speed_limit_bps;
         div()
                         .flex()
+                        .flex_wrap()
+                        .min_w_0()
                         .items_center()
                         .gap_2()
                         .px_3()
@@ -55,11 +57,6 @@ impl MainView {
                                 })
                                 .track_focus(focus_handle)
                                 .tab_stop(true)
-                                .on_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, _, cx| {
-                                    if is_activation_key(ev) {
-                                        this.toggle_focus_mode(cx);
-                                    }
-                                }))
                                 .on_click(cx.listener(|this, _, _, cx| this.toggle_focus_mode(cx)))
                                 .tooltip(text_tooltip(
                                     theme,
@@ -86,13 +83,6 @@ impl MainView {
                                 .when(pill_focused, |el| el.border_color(theme.text_primary))
                                 .track_focus(&pill_handle)
                                 .tab_stop(true)
-                                .on_key_down(cx.listener(
-                                    move |this, ev: &gpui::KeyDownEvent, _, cx| {
-                                        if is_activation_key(ev) {
-                                            this.apply_speed_limit(bps, cx);
-                                        }
-                                    },
-                                ))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.apply_speed_limit(bps, cx);
                                 }))
@@ -130,21 +120,39 @@ impl MainView {
             self.hash_states.get(&id),
             Some(HashVerifyState::Computed(_))
         );
+        // LG-016: the context-menu Remove shares the row delete's two-click armed
+        // state (`helpers::delete_click_action`): the first activation only arms,
+        // the second confirms. Dismissing the menu via the backdrop disarms again.
+        let remove_armed = self
+            .armed_delete
+            .is_some_and(|(armed_id, _)| armed_id == id);
         div()
             .id("row-context-backdrop")
             .absolute()
             .inset_0()
             .on_mouse_down(
                 gpui::MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
+                cx.listener(move |this, _, _, cx| {
                     this.context_menu = None;
+                    if this
+                        .armed_delete
+                        .is_some_and(|(armed_id, _)| armed_id == id)
+                    {
+                        this.armed_delete = None;
+                    }
                     cx.notify();
                 }),
             )
             .on_mouse_down(
                 gpui::MouseButton::Right,
-                cx.listener(|this, _, _, cx| {
+                cx.listener(move |this, _, _, cx| {
                     this.context_menu = None;
+                    if this
+                        .armed_delete
+                        .is_some_and(|(armed_id, _)| armed_id == id)
+                    {
+                        this.armed_delete = None;
+                    }
                     cx.notify();
                 }),
             )
@@ -345,6 +353,12 @@ impl MainView {
                         ctx_focused(&menu, "ctx-copy-url", window),
                         cx,
                         move |this, _, cx| {
+                            #[cfg(feature = "chaos-hook")]
+                            if crate::chaos_hook::block_tabu("clipboard-write") {
+                                this.context_menu = None;
+                                cx.notify();
+                                return;
+                            }
                             cx.write_to_clipboard(ClipboardItem::new_string(item.url.clone()));
                             this.context_menu = None;
                             cx.notify();
@@ -355,7 +369,9 @@ impl MainView {
                             context_menu_item(
                                 theme,
                                 "ctx-remove",
-                                if is_completed {
+                                if remove_armed {
+                                    "Confirm remove"
+                                } else if is_completed {
                                     "Remove"
                                 } else {
                                     "Cancel & delete partial"
@@ -365,8 +381,26 @@ impl MainView {
                                 ctx_focused(&menu, "ctx-remove", window),
                                 cx,
                                 move |this, _, cx| {
-                                    this.shared.engine.cancel_remove(id, false);
-                                    this.context_menu = None;
+                                    // LG-016: route through the same two-click gate as
+                                    // the row button — a single activation only arms
+                                    // (menu stays open showing "Confirm remove"); the
+                                    // second activation removes and closes the menu.
+                                    // Never delete the file from disk here (`false`),
+                                    // exactly like the previous menu behaviour.
+                                    let was_armed = this
+                                        .armed_delete
+                                        .is_some_and(|(armed_id, _)| armed_id == id);
+                                    if was_armed {
+                                        // Confirm click: clear the arm and remove without
+                                        // touching the file on disk — the menu never
+                                        // deletes files, even if the row was shift-armed.
+                                        this.armed_delete = None;
+                                        this.shared.engine.cancel_remove(id, false);
+                                        this.context_menu = None;
+                                    } else {
+                                        // First activation only arms (with disarm timeout).
+                                        this.on_delete_click(id, is_completed, false, cx);
+                                    }
                                     cx.notify();
                                 },
                             ),
@@ -475,14 +509,8 @@ impl MainView {
                                 d.border_1()
                                     .track_focus(&handle)
                                     .tab_stop(true)
+                                    .border_color(gpui::transparent_black())
                                     .when(focused, |d| d.border_color(theme.text_primary))
-                                    .on_key_down(cx.listener(
-                                        move |this, ev: &gpui::KeyDownEvent, _, cx| {
-                                            if is_activation_key(ev) {
-                                                this.toggle_zip_entry(index, cx);
-                                            }
-                                        },
-                                    ))
                             })
                             .child(
                                 div()
@@ -629,8 +657,6 @@ impl MainView {
                                         &zip_close_handle,
                                         zip_close_handle.is_focused(window),
                                         theme,
-                                        cx,
-                                        |this, cx| this.close_zip_preview(cx),
                                     )
                                     .flex_none(),
                                 ),
@@ -671,8 +697,6 @@ impl MainView {
                                     &zip_all_handle,
                                     zip_all_handle.is_focused(window),
                                     theme,
-                                    cx,
-                                    |this, cx| this.select_all_zip_entries(cx),
                                 ))
                                 .child(focus_button(
                                     row_button(theme, "zip-select-none", "None").on_click(
@@ -683,8 +707,6 @@ impl MainView {
                                     &zip_none_handle,
                                     zip_none_handle.is_focused(window),
                                     theme,
-                                    cx,
-                                    |this, cx| this.select_no_zip_entries(cx),
                                 ))
                                 .child(div().flex_1())
                                 .when_some(status_line, |d, line| {
@@ -725,8 +747,6 @@ impl MainView {
                                     &zip_extract_handle,
                                     zip_extract_handle.is_focused(window),
                                     theme,
-                                    cx,
-                                    |this, cx| this.extract_selected_zip_entries(cx),
                                 )),
                         ),
                 )

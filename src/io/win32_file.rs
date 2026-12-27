@@ -18,6 +18,7 @@ use windows::Win32::Storage::FileSystem::{
 /// (`FileDispositionInfo`), so removing it never follows a swapped path.
 /// `file` must have been opened with `DELETE` access. Best effort: returns
 /// `false` when the marking call fails.
+#[allow(dead_code)]
 pub(crate) fn delete_via_handle(file: &File) -> bool {
     let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
     let handle = HANDLE(file.as_raw_handle());

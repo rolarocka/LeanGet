@@ -123,7 +123,10 @@ fn payload_has_line_break(payload: &[u8]) -> bool {
 /// F3: the trimmed payload must parse as a JSON object before it is forwarded.
 fn payload_is_json_object(payload: &[u8]) -> bool {
     let is_space = |byte: &u8| matches!(byte, b' ' | b'\t' | b'\r' | b'\n');
-    let start = payload.iter().position(|b| !is_space(b)).unwrap_or(payload.len());
+    let start = payload
+        .iter()
+        .position(|b| !is_space(b))
+        .unwrap_or(payload.len());
     let end = payload
         .iter()
         .rposition(|b| !is_space(b))
@@ -340,21 +343,43 @@ fn run_with_timeout<T: Send + 'static>(
 /// pipe also keeps retrying until the deadline (both the initial-probe budget loop in
 /// `forward_with_discovery` and the post-launch discovery loop rely on that); without it, a
 /// missing pipe is reported immediately as `NotRunning`.
+fn refreshed_pipe_name(current: &str, published: Option<&str>) -> String {
+    match published {
+        Some(fresh) if fresh != current => fresh.to_string(),
+        _ => current.to_string(),
+    }
+}
+
 fn open_pipe_with_retry(
     pipe_name: &str,
     timeout: Duration,
     retry_not_found: bool,
 ) -> Result<std::fs::File, ForwardError> {
     let deadline = Instant::now() + timeout;
+    // LG-013: take up a freshly published pipe name instead of burning the
+    // whole retry budget on a stale GUID after a crash/restart.
+    let mut current_name = pipe_name.to_string();
     loop {
-        match OpenOptions::new().read(true).write(true).open(pipe_name) {
+        match OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&current_name)
+        {
             Ok(file) => return Ok(file),
             Err(err) => {
                 if !retry_not_found && is_pipe_not_found(&err) {
-                    return Err(classify_open_error(pipe_name, &err));
+                    return Err(classify_open_error(&current_name, &err));
+                }
+                if is_pipe_not_found(&err) {
+                    let refreshed =
+                        refreshed_pipe_name(&current_name, published_pipe_name().as_deref());
+                    if refreshed != current_name {
+                        current_name = refreshed;
+                        continue;
+                    }
                 }
                 if Instant::now() >= deadline {
-                    return Err(classify_open_error(pipe_name, &err));
+                    return Err(classify_open_error(&current_name, &err));
                 }
                 std::thread::sleep(Duration::from_millis(50));
             }
@@ -712,6 +737,75 @@ mod tests {
         );
     }
 
+    /// Creates a discovery fixture with the production claim DACL (protected:
+    /// current user + SYSTEM + Administrators) instead of inheriting the temp
+    /// directory DACL via `fs::write`. Under a full administrator token (GitHub
+    /// Windows runners) plain files are owned by BUILTIN\Administrators, and
+    /// `read_discovery_handle_safe` rightly refuses BA-owned files whose DACL
+    /// is not exactly this template.
+    fn write_discovery_fixture(path: &Path, content: &[u8]) {
+        use std::io::Write as _;
+        use std::os::windows::ffi::OsStrExt;
+        use std::os::windows::io::FromRawHandle;
+        use windows::Win32::Foundation::{FALSE, GENERIC_WRITE, HLOCAL, LocalFree};
+        use windows::Win32::Security::Authorization::{
+            ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+        };
+        use windows::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
+        use windows::Win32::Storage::FileSystem::{
+            CREATE_NEW, CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ,
+        };
+        use windows::core::{HSTRING, PCWSTR};
+
+        let _ = std::fs::remove_file(path);
+        let sid = ipc_trust::current_user_sid_string().expect("current user SID");
+        let sddl = HSTRING::from(format!("D:P(A;;GA;;;{sid})(A;;GA;;;SY)(A;;GA;;;BA)"));
+        let mut descriptor = PSECURITY_DESCRIPTOR::default();
+        // SAFETY: `sddl` is a valid NUL-terminated SDDL string; `descriptor` receives
+        // a LocalAlloc allocation freed below once CreateFileW has copied the DACL.
+        unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                &sddl,
+                SDDL_REVISION_1,
+                &mut descriptor,
+                None,
+            )
+            .expect("template DACL descriptor");
+        }
+        let attrs = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: descriptor.0,
+            bInheritHandle: FALSE,
+        };
+        let wide: Vec<u16> = path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        // SAFETY: `wide` is NUL-terminated; `attrs` points at the live descriptor
+        // for the duration of the call, which copies the DACL into the new file.
+        let handle = unsafe {
+            CreateFileW(
+                PCWSTR(wide.as_ptr()),
+                GENERIC_WRITE.0,
+                FILE_SHARE_READ,
+                Some(&attrs),
+                CREATE_NEW,
+                FILE_ATTRIBUTE_NORMAL,
+                None,
+            )
+        }
+        .expect("create discovery fixture");
+        // SAFETY: `descriptor` was allocated by the conversion above and ownership
+        // stays with this scope; CreateFileW has copied the DACL by now.
+        unsafe {
+            let _ = LocalFree(Some(HLOCAL(descriptor.0)));
+        }
+        // SAFETY: `handle` is a valid owned file handle returned by CreateFileW.
+        let mut file = unsafe { std::fs::File::from_raw_handle(handle.0 as _) };
+        file.write_all(content).expect("write discovery fixture");
+    }
+
     #[test]
     fn discovery_file_reader_reads_owned_regular_file_and_enforces_cap() {
         let dir = std::env::temp_dir().join(format!("leanget_host_disc_{}", std::process::id()));
@@ -719,7 +813,7 @@ mod tests {
         std::fs::create_dir_all(&dir).expect("mkdir");
         let path = dir.join("ipc-pipe");
         let pipe_name = r"\\.\pipe\LeanGet.IPC.0123456789abcdef0123456789abcdef";
-        std::fs::write(&path, pipe_name).expect("write");
+        write_discovery_fixture(&path, pipe_name.as_bytes());
 
         assert_eq!(
             ipc_trust::read_discovery_file_safe(&path, 4096).as_deref(),
@@ -736,5 +830,16 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod lg013_tests {
+    use super::refreshed_pipe_name;
+    #[test]
+    fn refreshed_pipe_name_takes_up_fresh() {
+        assert_eq!(refreshed_pipe_name("old", Some("new")), "new");
+        assert_eq!(refreshed_pipe_name("old", Some("old")), "old");
+        assert_eq!(refreshed_pipe_name("old", None), "old");
     }
 }

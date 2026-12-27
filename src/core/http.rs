@@ -70,7 +70,9 @@ fn build_http_client_with_redirects(
         .http2_initial_stream_window_size(2u32 * 1024 * 1024)
         .http2_initial_connection_window_size(8u32 * 1024 * 1024);
     if let Some(raw) = proxy_url.as_deref() {
-        let proxy = Proxy::all(raw).map_err(EngineError::ClientInit)?;
+        let proxy = Proxy::all(raw).map_err(|e| {
+            EngineError::ClientInit(crate::core::log_redact::redact_log_text(&e.to_string()))
+        })?;
         builder = builder.proxy(proxy);
     } else {
         // LG-R15-001: no configured proxy means direct connections only. Without this,
@@ -79,7 +81,9 @@ fn build_http_client_with_redirects(
         // through a proxy the user never configured in LeanGet.
         builder = builder.no_proxy();
     }
-    builder.build().map_err(EngineError::ClientInit)
+    builder.build().map_err(|e| {
+        EngineError::ClientInit(crate::core::log_redact::redact_log_text(&e.to_string()))
+    })
 }
 
 /// Error from the manual redirect loop. Kept separate from `reqwest::Error` so callers can tell a
@@ -185,7 +189,14 @@ fn redirect_private_host_rejection(original: &Url, to: &Url) -> Option<String> {
         return None;
     }
     let host = to.host_str()?;
-    is_private_or_linklocal_host(host).then(|| host.to_string())
+    // host_str keeps the brackets of an IPv6 literal; report the bare host so
+    // IPv4 and IPv6 targets read the same in the error payload.
+    is_private_or_linklocal_host(host).then(|| {
+        host.strip_prefix('[')
+            .and_then(|h| h.strip_suffix(']'))
+            .unwrap_or(host)
+            .to_string()
+    })
 }
 
 pub(in crate::core) async fn send_with_origin_guarded_redirects(
@@ -692,7 +703,7 @@ fn redact_url_userinfo_fallback(raw: &str) -> String {
         0
     };
     let authority = &without_fragment[authority_start..];
-    let segment_end = authority.find(['/', '?']).map_or(authority.len(), |rel| rel);
+    let segment_end = authority.find(['/', '?']).unwrap_or(authority.len());
     let segment = &authority[..segment_end];
     if let Some(at_rel) = segment.rfind('@') {
         let at = authority_start + at_rel;

@@ -1,6 +1,15 @@
 /target
+/target-chaos
 *.leanget.part
 *.leanget.meta
 externalreview.md
 HANDOFF*.md
+STATE.md
+TODO.md
+docs/TODO.md
+docs/PC_TODO*.md
+*.local.md
 docs/archive/
+.agents/
+.env
+.env.*

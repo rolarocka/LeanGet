@@ -9,7 +9,7 @@ use flate2::read::MultiGzDecoder;
 use tar::Archive;
 
 use crate::core::filename::sanitize_windows_filename;
-use crate::io::atomic_fs::{write_zone_identifier, write_zone_identifier_for_file};
+use crate::io::atomic_fs::write_zone_identifier_for_file;
 
 /// Mark-of-the-Web origin copied onto every extracted file. Without it, an `.exe`, script or
 /// Office file inside a downloaded archive would lose the SmartScreen / Protected View warning
@@ -21,13 +21,9 @@ pub struct ZoneMark {
 }
 
 impl ZoneMark {
-    pub(in crate::core) fn apply(&self, path: &Path) -> Result<(), String> {
-        write_zone_identifier(path, self.referrer.as_deref(), self.host_url.as_deref())
-    }
-
     /// RB-11: marks the file via an already open handle, so a path swap after the
     /// exclusive create cannot redirect the stream to another file object.
-    fn apply_to_file(&self, file: &File, path: &Path) -> Result<(), String> {
+    pub(in crate::core) fn apply_to_file(&self, file: &File, path: &Path) -> Result<(), String> {
         write_zone_identifier_for_file(
             file,
             path,
@@ -174,7 +170,8 @@ pub(in crate::core) fn create_new_delete_capable(path: &Path) -> std::io::Result
         use windows::Win32::Storage::FileSystem::{DELETE, FILE_GENERIC_WRITE};
         opts.access_mode(FILE_GENERIC_WRITE.0 | DELETE.0);
     }
-    #[cfg(not(windows))]
+    // std rejects create_new without write/append access even when access_mode
+    // already carries FILE_GENERIC_WRITE, so set the write flag unconditionally.
     opts.write(true);
     opts.open(path)
 }
@@ -184,14 +181,7 @@ pub(in crate::core) fn create_new_delete_capable(path: &Path) -> std::io::Result
 /// outside the destination root never follows a swapped path. Best effort: a failure
 /// leaves the still-empty file to the staging cleanup.
 pub(in crate::core) fn delete_file_via_handle(file: &File) -> bool {
-    #[cfg(windows)]
-    let deleted = crate::io::win32_file::delete_via_handle(file);
-    #[cfg(not(windows))]
-    let deleted = {
-        let _ = file;
-        false
-    };
-    deleted
+    crate::io::atomic_fs::delete_file_via_handle(file)
 }
 
 /// Verifies that the file behind `file` really lives below `root`: compares the handle's
@@ -203,7 +193,7 @@ pub(in crate::core) fn delete_file_via_handle(file: &File) -> bool {
 /// handle-relative opens).
 pub(in crate::core) fn verify_handle_inside_root(file: &File, root: &Path) -> bool {
     #[cfg(windows)]
-    let inside = verify_handle_inside_root_windows(file, root);
+    let inside = crate::io::atomic_fs::final_path_inside_root(file, root);
     #[cfg(not(windows))]
     let inside = {
         let _ = (file, root);
@@ -279,7 +269,7 @@ pub(in crate::core) fn unique_dir(parent: &Path, name: &str) -> Result<PathBuf, 
 
 fn unique_dir_with_limit(parent: &Path, name: &str, max_suffix: u32) -> Result<PathBuf, String> {
     let first = parent.join(name);
-    if !first.exists() {
+    if std::fs::symlink_metadata(&first).is_err() {
         return Ok(first);
     }
     for idx in 1..max_suffix {
@@ -611,6 +601,7 @@ pub(in crate::core) fn extract_archive_safely(
 /// `cancelled` is set (checked per entry and per copied chunk, LG-011). The staging
 /// folder is removed on cancel exactly like on any other extraction failure, so no
 /// half-extracted files are ever published.
+#[cfg(test)]
 pub(in crate::core) fn extract_archive_safely_cancellable(
     archive_path: &Path,
     zone: Option<&ZoneMark>,
@@ -787,6 +778,7 @@ fn is_cloud_archive_tag(tag: u32) -> bool {
     tag & 0xFFFF_0FFF == 0x9000_001A
 }
 
+#[cfg(test)]
 fn extract_archive_with_limits_cancellable(
     archive_path: &Path,
     limits: ExtractLimits,

@@ -51,7 +51,7 @@ pub enum EngineError {
     #[error("LeanGet is shutting down")]
     ShuttingDown,
     #[error("HTTP error: {0}")]
-    Http(#[from] reqwest::Error),
+    Http(String),
     #[error("unexpected HTTP status {0}")]
     HttpStatus(StatusCode),
     #[error("filesystem error: {0}")]
@@ -59,24 +59,34 @@ pub enum EngineError {
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
     #[error("failed to build HTTP client: {0}")]
-    ClientInit(reqwest::Error),
+    ClientInit(String),
     #[error("downloads are blocked until the proxy configuration is fixed: {0}")]
     ProxyInvalid(String),
+}
+
+impl From<reqwest::Error> for EngineError {
+    fn from(err: reqwest::Error) -> Self {
+        // LG-006: reqwest errors can embed a credentialed proxy URL; only
+        // the redacted text is kept, never the raw error.
+        Self::Http(redact_log_text(&err.to_string()))
+    }
 }
 
 impl EngineError {
     /// The underlying reason without the user-facing "downloads are blocked" prefix. Stored in
     /// `proxy_error` so the per-download error does not repeat the prefix.
-    fn proxy_reason(&self) -> String {
+    pub(crate) fn proxy_reason(&self) -> String {
+        // LG-006: proxy/client errors can embed the credentialed proxy URL;
+        // the stored/rendered reason must never carry it (or any signed URL).
         match self {
-            Self::ProxyInvalid(reason) => reason.clone(),
-            other => other.to_string(),
+            Self::ProxyInvalid(reason) => redact_log_text(reason),
+            other => redact_log_text(&other.to_string()),
         }
     }
 }
 
 pub fn build_engine_runtime() -> Result<tokio::runtime::Runtime, std::io::Error> {
-    // P-05: two workers starved up to 48 rustls streams plus the ticker; scale with the
+    // P-05: the clamped (2-4) Tokio workers starve up to 48 rustls streams plus the ticker; scale with the
     // machine but keep the cap modest for the UI thread and the blocking pool.
     let workers = std::thread::available_parallelism()
         .map(|n| n.get().clamp(2, 4))
@@ -133,9 +143,7 @@ mod snapshot;
 mod tests;
 
 use queue::site_rule_subfolder_path;
-pub(in crate::core) use queue::{
-    SegmentCapDecision, matching_site_rule, normalized_host, segment_cap_after_probe,
-};
+pub(in crate::core) use queue::{matching_site_rule, normalized_host, segment_cap_after_probe};
 use snapshot::build_snapshot;
 
 pub(in crate::core) const HOST_BACKOFF_SECS: u64 = 120;
@@ -316,6 +324,10 @@ pub struct DownloadEngine {
     /// callbacks, the resume thread and the schedule tick cannot mutate
     /// state after the final flushes.
     pub(in crate::core) shutting_down: Arc<AtomicBool>,
+    /// LG-021: watch mirror of `shutting_down` so long-parked monitors
+    /// (tray tooltip loop) wake promptly at quit instead of sleeping
+    /// through their idle timeout while holding strong Arcs.
+    pub(in crate::core) shutdown_tx: watch::Sender<bool>,
     /// Latched by the final quit flush: late persist jobs/dirty marks become
     /// no-ops so a wedged task finishing after the waits cannot rename a
     /// stale snapshot over a successor instance's file.
@@ -562,6 +574,7 @@ impl DownloadEngine {
             zip_jobs_in_flight: Arc::new(AtomicUsize::new(0)),
             power_firing: Arc::new(AtomicBool::new(false)),
             shutting_down: Arc::new(AtomicBool::new(false)),
+            shutdown_tx: watch::channel(false).0,
             final_flush_done: Arc::new(AtomicBool::new(false)),
             publish_hold: AtomicUsize::new(0),
             snapshot_tx,
@@ -819,6 +832,7 @@ impl DownloadEngine {
     /// Each entry carries its previewed display path (LG-R19-001) — the dedup fate
     /// computed over ALL accepted entries — so extraction lands files at the
     /// previewed names even for a subset selection.
+    #[allow(clippy::too_many_arguments)]
     pub async fn extract_remote_zip_entries(
         &self,
         url: &str,

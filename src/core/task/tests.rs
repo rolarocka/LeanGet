@@ -679,7 +679,7 @@ async fn single_stream_rate_limit_caps_the_host() {
     let (done, engine, dir) = single_stream_outcome(
         "single_429",
         "archive.zip",
-        "429 Too Many Requests\r\n",
+        "429 Too Many Requests\r\nRetry-After: 0\r\n",
         b"slow down",
     )
     .await;

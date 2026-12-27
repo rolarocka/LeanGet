@@ -404,7 +404,7 @@ impl DownloadEngine {
         // `ids_revision`, and `bump_content_revision()` must reflect the
         // same committed insert; both happen under the same guard lock,
         // so no observer can see one without the other.
-        if let Some(batch) = batch_in.as_deref_mut() {
+        if let Some(batch) = batch_in {
             batch.unfinished.insert(canonical.clone(), id);
             batch.revivable_failed.remove(&canonical);
             batch.unfinished_revision = guard.ids_revision;
@@ -758,6 +758,14 @@ impl DownloadEngine {
             // Defensive: a row whose task is still registered is never cleared.
             items.retain(|item| !item.status.is_terminal() || state.active.contains_key(&item.id));
             changed = items.len() != before;
+            // LG-031: pruning the rows must also prune their in-memory
+            // post-processing bookkeeping, not just the persisted view.
+            let live_ids: std::collections::HashSet<DownloadId> =
+                items.iter().map(|item| item.id).collect();
+            state
+                .deferred_post_processing
+                .retain(|entry| live_ids.contains(&entry.id));
+            state.post_resumes.retain(|id, _| live_ids.contains(id));
             if changed {
                 guard.ids_revision = guard.ids_revision.wrapping_add(1);
                 guard.bump_content_revision();
@@ -1122,7 +1130,7 @@ pub(super) fn site_rule_subfolder_path(sub: &str) -> Option<PathBuf> {
     (depth > 0).then_some(path)
 }
 
-pub(super) fn normalized_host(url: &Url) -> Option<String> {
+pub(crate) fn normalized_host(url: &Url) -> Option<String> {
     url.host_str()
         .map(|h| {
             h.trim()
@@ -1133,26 +1141,26 @@ pub(super) fn normalized_host(url: &Url) -> Option<String> {
         .filter(|h| !h.is_empty())
 }
 
-pub(super) fn matching_site_rule<'a>(rules: &'a [SiteRule], url: &Url) -> Option<&'a SiteRule> {
+pub(crate) fn matching_site_rule<'a>(rules: &'a [SiteRule], url: &Url) -> Option<&'a SiteRule> {
     let host = normalized_host(url)?;
-    rules.iter().find(|r| {
-        // LG-R15-006: no per-rule lowercase allocation — stored domains are already
-        // lowercase: `normalize_site_domain` lowercases (and punycodes) at every entry
-        // point (Config load/save normalization, settings UI), and `normalized_host`
-        // lowercases the URL host above (the `url` parser already does).
-        let pat = r.domain.trim().trim_start_matches("www.");
-        !pat.is_empty()
+    let mut best: Option<(&SiteRule, usize)> = None;
+    for rule in rules {
+        let pat = rule.domain.trim().trim_start_matches("www.");
+        let matches = !pat.is_empty()
             && (host == pat
                 || (host.len() > pat.len()
                     && host.ends_with(pat)
-                    && host.as_bytes()[host.len() - pat.len() - 1] == b'.'))
-    })
+                    && host.as_bytes()[host.len() - pat.len() - 1] == b'.'));
+        if matches && best.is_none_or(|(_, len)| pat.len() > len) {
+            best = Some((rule, pat.len()));
+        }
+    }
+    best.map(|(rule, _)| rule)
 }
-
 /// LG-R18-004: outcome of re-matching site rules against a probe's
 /// `final_url` (the redirect target) once probing has completed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct SegmentCapDecision {
+pub(crate) struct SegmentCapDecision {
     /// Effective segment cap to use from here on (fresh segment layout and
     /// ranged worker count).
     pub cap: u8,
@@ -1170,7 +1178,7 @@ pub(super) struct SegmentCapDecision {
 /// rule as the governing one). With no final rule, the original rule still
 /// governs. `final_host_throttle_cap` is the live per-host backoff cap for
 /// the final host (the transfer actually hits), if any.
-pub(super) fn segment_cap_after_probe(
+pub(crate) fn segment_cap_after_probe(
     global_segments: u8,
     rules: &[SiteRule],
     original_url: &Url,

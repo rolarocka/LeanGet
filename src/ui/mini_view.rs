@@ -24,8 +24,8 @@ use crate::ui::icon;
 use crate::ui::theme::{ThemeCache, ThemeTokens, metrics};
 use crate::ui::{
     AppMode, SharedAppContext, SpeedDisplay, display_bytes_key, extract_urls_from_external_paths,
-    finalizing_label, hwnd_from_window, is_activation_key, push_format_bytes, push_format_eta,
-    push_format_speed, text_tooltip, tnum, unix_now_secs,
+    finalizing_label, hwnd_from_window, push_format_bytes, push_format_eta, push_format_speed,
+    text_tooltip, tnum, unix_now_secs,
 };
 
 pub const MINI_WIDTH_PX: f32 = 300.0;
@@ -569,10 +569,13 @@ impl MiniView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let size = window.bounds().size;
-        let Some((new_w, new_h)) =
-            keyboard_resized_dimensions(f32::from(size.width), f32::from(size.height), key, shift)
-        else {
+        let bounds_size = window.bounds().size;
+        let Some((new_w, new_h)) = keyboard_resized_dimensions(
+            f32::from(bounds_size.width),
+            f32::from(bounds_size.height),
+            key,
+            shift,
+        ) else {
             return false;
         };
         self.last_requested_size = Some((new_w, new_h));
@@ -658,6 +661,20 @@ impl Render for MiniView {
             window.focus(&self.mini_handle(target, cx));
         }
 
+        #[cfg(feature = "chaos-hook")]
+        if crate::chaos_hook::is_active() {
+            let input = crate::chaos_hook::ChaosViewInput {
+                mode: "Mini",
+                window_active: window.is_window_active(),
+                window_bounds: crate::chaos_hook::window_bounds_rect(window),
+                mini_pill_collapsed: Some(self.pill_collapsed),
+                mini_hovered: Some(self.hovered),
+                config_error: SharedAppContext::last_config_error(),
+                ..Default::default()
+            };
+            crate::chaos_hook::publish(&input, &self.snapshot);
+        }
+
         if self.pill_collapsed {
             let pill_handle = self.mini_handle("mini-pill", cx);
             let pill_focused = pill_handle.is_focused(window);
@@ -682,13 +699,9 @@ impl Render for MiniView {
                 .on_action(cx.listener(Self::on_focus_next))
                 .on_action(cx.listener(Self::on_focus_prev))
                 .when(pill_focused, |el| el.border_color(theme.accent))
-                .on_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, window, cx| {
+                .on_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, window, _cx| {
                     if ev.keystroke.key.as_str() == "escape" {
                         this.mini_hide_to_tray(window);
-                    } else if is_activation_key(ev) {
-                        this.last_active_at = Instant::now();
-                        this.hovered = true;
-                        cx.notify();
                     }
                 }))
                 .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
@@ -1071,9 +1084,6 @@ impl Render for MiniView {
                                             "escape" => this.mini_hide_to_tray(window),
                                             "up" | "+" => this.mini_adjust_opacity(5, cx),
                                             "down" | "-" => this.mini_adjust_opacity(-5, cx),
-                                            _ if is_activation_key(ev) => {
-                                                this.mini_toggle_opacity(cx)
-                                            }
                                             _ => {}
                                         }
                                     },
@@ -1117,8 +1127,6 @@ impl Render for MiniView {
                                         |this, ev: &gpui::KeyDownEvent, window, _cx| {
                                             if ev.keystroke.key.as_str() == "escape" {
                                                 this.mini_hide_to_tray(window);
-                                            } else if is_activation_key(ev) {
-                                                this.mini_toggle_pause_all();
                                             }
                                         },
                                     )),
@@ -1141,12 +1149,9 @@ impl Render for MiniView {
                                     this.mini_expand(window);
                                 }))
                                 .on_key_down(cx.listener(
-                                    |this, ev: &gpui::KeyDownEvent, window, cx| {
+                                    |this, ev: &gpui::KeyDownEvent, window, _cx| {
                                         if ev.keystroke.key.as_str() == "escape" {
                                             this.mini_hide_to_tray(window);
-                                        } else if is_activation_key(ev) {
-                                            this.mini_expand(window);
-                                            cx.notify();
                                         }
                                     },
                                 )),
@@ -1173,9 +1178,7 @@ impl Render for MiniView {
                                 }))
                                 .on_key_down(cx.listener(
                                     |this, ev: &gpui::KeyDownEvent, window, _cx| {
-                                        if ev.keystroke.key.as_str() == "escape"
-                                            || is_activation_key(ev)
-                                        {
+                                        if ev.keystroke.key.as_str() == "escape" {
                                             this.mini_hide_to_tray(window);
                                         }
                                     },
@@ -1304,9 +1307,6 @@ impl Render for MiniView {
                                         window,
                                         cx,
                                     ) {
-                                        cx.stop_propagation();
-                                    } else if is_activation_key(ev) {
-                                        this.persist_mini_size(window);
                                         cx.stop_propagation();
                                     }
                                 },
@@ -1941,6 +1941,54 @@ fn compact_subtitle(snapshot: &EngineSnapshot, speed_bps: u64) -> String {
         out.push_str(" · ETA ");
         push_format_eta(&mut out, snapshot.active_eta_max);
         out
+    } else if snapshot
+        .items
+        .iter()
+        .any(|i| matches!(i.status, DownloadStatus::Failed { .. }))
+    {
+        let failed = snapshot
+            .items
+            .iter()
+            .filter(|i| matches!(i.status, DownloadStatus::Failed { .. }))
+            .count();
+        format!("{failed} failed")
+    } else if snapshot
+        .items
+        .iter()
+        .any(|i| matches!(i.status, DownloadStatus::Queued))
+    {
+        let queued = snapshot
+            .items
+            .iter()
+            .filter(|i| matches!(i.status, DownloadStatus::Queued))
+            .count();
+        if queued == 0 {
+            "Scheduled".to_string()
+        } else {
+            format!("{queued} queued")
+        }
+    } else if snapshot
+        .items
+        .iter()
+        .any(|i| matches!(i.status, DownloadStatus::Failed { .. }))
+    {
+        let failed = snapshot
+            .items
+            .iter()
+            .filter(|i| matches!(i.status, DownloadStatus::Failed { .. }))
+            .count();
+        format!("{failed} failed")
+    } else if snapshot
+        .items
+        .iter()
+        .any(|i| matches!(i.status, DownloadStatus::Queued))
+    {
+        let queued = snapshot
+            .items
+            .iter()
+            .filter(|i| matches!(i.status, DownloadStatus::Queued))
+            .count();
+        format!("{queued} queued")
     } else if snapshot.all_paused {
         let paused = snapshot
             .items

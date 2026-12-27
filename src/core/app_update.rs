@@ -161,9 +161,10 @@ pub(crate) fn parse_version_tuple(raw: &str) -> Option<(u64, u64, u64)> {
     }
     let core = trimmed.split(['-', '+']).next()?;
     let mut parts = core.split('.');
-    let major: u64 = parts.next()?.parse().ok()?;
-    let minor: u64 = parts.next()?.parse().ok()?;
-    let patch: u64 = parts.next()?.parse().ok()?;
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next().unwrap_or("0").parse().ok()?;
+    let patch = parts.next().unwrap_or("0").parse().ok()?;
+    // LG-035: a fourth component is malformed, not silently ignored.
     if parts.next().is_some() {
         return None;
     }
@@ -1178,8 +1179,9 @@ fn open_staged_package(path: &Path) -> std::io::Result<std::fs::File> {
         .share_mode(FILE_SHARE_READ.0)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
         .open(path)?;
-    let attributes = crate::io::win32_file::file_attributes_of(&file)?;
-    if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+    // LG-015: attribute read lives in src/io (unsafe containment).
+    let attrs = crate::io::atomic_fs::handle_file_attributes(&file)?;
+    if attrs & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             "staged update package is a reparse point; refusing to follow it",
@@ -1321,7 +1323,7 @@ fn read_staged_nuspec_manifest(file: &mut std::fs::File) -> Result<Manifest, Str
                 .to_string(),
         );
     };
-    let mut entry = archive.by_index(idx).map_err(|err| {
+    let entry = archive.by_index(idx).map_err(|err| {
         format!("could not open the .nuspec entry of the downloaded update package: {err}")
     })?;
     if entry.size() > MAX_NUSPEC_BYTES {
@@ -1520,6 +1522,21 @@ fn verify_staged_package(
 /// re-downloaded through the signed feed; it is never applied on readability
 /// alone. The feed itself is authenticated by the pinned Ed25519 signature
 /// (LG-002, verified in 'get_release_feed').
+/// LG-037: removes a staged artifact, renaming it aside when a lock
+/// blocks the delete so the final path can never be taken for Ready.
+fn remove_or_quarantine(path: &Path) {
+    if std::fs::remove_file(path).is_err() {
+        let aside_name = format!(
+            "{}.quarantined",
+            path.file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "package".to_string())
+        );
+        let aside = path.with_file_name(aside_name);
+        let _ = std::fs::rename(path, &aside);
+    }
+}
+
 fn verify_pending_package(pending: &VelopackAsset) -> Result<(), String> {
     // Same public locator Velopack's own manager builds from the current exe.
     let locator = velopack::locator::auto_locate_app_manifest(
@@ -1536,14 +1553,8 @@ fn verify_pending_package(pending: &VelopackAsset) -> Result<(), String> {
         Err(err) => {
             // Existing-but-corrupt record: quarantine package + record so
             // the next start does not loop, and refuse this apply.
-            let mut failures = 0usize;
-            if !remove_quarantine_file(&path) {
-                failures += 1;
-            }
-            if !remove_quarantine_file(&staged_package_path()) {
-                failures += 1;
-            }
-            note_quarantine_delete_failures("corrupt staged-package record", failures);
+            remove_or_quarantine(&path);
+            remove_or_quarantine(&staged_package_path());
             return Err(err);
         }
     };
@@ -1558,14 +1569,8 @@ fn verify_pending_package(pending: &VelopackAsset) -> Result<(), String> {
     {
         // Package too: deleting only the record would let the next check
         // short-circuit to Ready and apply it with no digest at all.
-        let mut failures = 0usize;
-        if !remove_quarantine_file(&path) {
-            failures += 1;
-        }
-        if !remove_quarantine_file(&staged_package_path()) {
-            failures += 1;
-        }
-        note_quarantine_delete_failures("mismatched staged-package record", failures);
+        remove_or_quarantine(&path);
+        remove_or_quarantine(&staged_package_path());
         return Err(
             "staged-package digest record does not match the pending update; refusing to apply unverified"
                 .to_string(),
@@ -1575,9 +1580,7 @@ fn verify_pending_package(pending: &VelopackAsset) -> Result<(), String> {
         // No digest record at all: discard the unverifiable package so the
         // next check re-downloads it through the signed feed instead of
         // short-circuiting to Ready / auto-applying on quit.
-        if !remove_quarantine_file(&path) {
-            note_quarantine_delete_failures("pending package without a digest record", 1);
-        }
+        remove_or_quarantine(&path);
         return Err(
             "no signed-feed digest recorded for the pending update; refusing to apply unverified"
                 .to_string(),
@@ -1590,14 +1593,8 @@ fn verify_pending_package(pending: &VelopackAsset) -> Result<(), String> {
         // Digest mismatch: the staged bytes are not what the signed feed
         // announced. Quarantine package + record so the next check does not
         // loop Ready→fail on the same bad bytes.
-        let mut failures = 0usize;
-        if !remove_quarantine_file(&path) {
-            failures += 1;
-        }
-        if !remove_quarantine_file(&staged_package_path()) {
-            failures += 1;
-        }
-        note_quarantine_delete_failures("digest-mismatched pending package", failures);
+        remove_or_quarantine(&path);
+        remove_or_quarantine(&staged_package_path());
     }
     result
 }

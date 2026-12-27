@@ -10,7 +10,12 @@ use windows::Win32::Foundation::{
     WAIT_FAILED, WAIT_OBJECT_0, WPARAM,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Threading::{CreateEventW, GetTickCount64, INFINITE, SetEvent};
+use windows::Win32::System::Threading::{CreateEventW, INFINITE, SetEvent};
+
+#[allow(non_snake_case)]
+unsafe extern "system" {
+    fn GetTickCount64() -> u64;
+}
 use windows::Win32::UI::Shell::{
     NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE, NIM_MODIFY,
     NOTIFYICONDATAW, Shell_NotifyIconW,
@@ -339,7 +344,6 @@ impl Drop for TrayController {
         // FC2: ask the loop to stop via the shared flag and event first, so even a failed
         // PostMessageW below cannot leave a ghost tray (with its sleep inhibitor) running
         // until process exit.
-        self.shared.request_stop();
         let raw = self.hwnd_raw.swap(0, Ordering::AcqRel);
         if raw != 0 {
             let hwnd = HWND(raw as *mut _);
@@ -349,10 +353,14 @@ impl Drop for TrayController {
             unsafe {
                 if IsWindow(Some(hwnd)).as_bool() {
                     let _ = PostMessageW(Some(hwnd), WM_CANCELMODE, WPARAM(0), LPARAM(0));
+                    // LG-044: stop requested only after the cancel-mode post
+                    // on the still-validated HWND.
+                    self.shared.request_stop();
                     let _ = PostMessageW(Some(hwnd), WM_TRAY_SHUTDOWN, WPARAM(0), LPARAM(0));
                 }
             }
         }
+        self.shared.request_stop();
         if let Some(handle) = self.thread.take() {
             join_thread_bounded(handle, TRAY_SHUTDOWN_TIMEOUT);
         }
@@ -623,7 +631,7 @@ fn run_tray_loop(
             // Reclaim the `Arc` stored in `GWLP_USERDATA` directly (HWND may already be destroyed).
             drop(Arc::from_raw(shared_ptr));
         } else {
-            std::mem::forget(shared_ptr);
+            let _ = shared_ptr;
         }
     }
 }

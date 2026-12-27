@@ -90,6 +90,8 @@ pub fn log_path() -> PathBuf {
 /// Records one line. Diagnostics must never change the behaviour they observe, so write errors
 /// are dropped on the floor.
 pub fn note(message: &str) {
+    #[cfg(feature = "chaos-hook")]
+    crate::chaos_hook::record_diag_line(message);
     let _ = append_line(&log_path(), message);
 }
 
@@ -198,6 +200,16 @@ fn append_line_with_lock_state(path: &Path, message: &str, lock_held: bool) -> s
     // single `write_all`, so a racing peer append cannot interleave
     // mid-line pieces. The locked path (rotate + `writeln!`) is unchanged.
     let mut file = open_append(path)?;
+    if file
+        .metadata()
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "diag log path is a reparse point; refusing to append",
+        ));
+    }
     if lock_held {
         writeln!(
             file,

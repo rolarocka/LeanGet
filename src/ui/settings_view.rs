@@ -31,7 +31,7 @@ use crate::io::native_host_reg::RegistrationStatus;
 use crate::ui::shell;
 use crate::ui::text_input::TextInput;
 use crate::ui::theme::ThemeTokens;
-use crate::ui::{AppMode, SharedAppContext, hwnd_from_window, is_activation_key, text_tooltip};
+use crate::ui::{AppMode, SharedAppContext, hwnd_from_window, text_tooltip};
 
 /// Registration status touches the registry and filesystem; refresh it at most this often.
 const REGISTRATION_STATUS_TTL: Duration = Duration::from_secs(2);
@@ -307,6 +307,8 @@ impl SettingsView {
         let initial_proxy = cfg.proxy_url.clone().unwrap_or_default();
         let proxy_input = cx.new(|cx| {
             let mut input = TextInput::new(cx, "Proxy URL (optional)", theme);
+            // LG-017: mask the password segment of an authenticated proxy URL.
+            input.set_mask_url_password(cx);
             if !initial_proxy.is_empty() {
                 input.set_text(initial_proxy, cx);
             }
@@ -476,7 +478,7 @@ impl SettingsView {
         theme: ThemeTokens,
         window: &Window,
         cx: &mut Context<Self>,
-        activate: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + Clone + 'static,
+        activate: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
     ) -> gpui::Stateful<gpui::Div> {
         let key: SharedString = id.into();
         self.control_cards.insert(key.clone(), self.current_card);
@@ -484,19 +486,11 @@ impl SettingsView {
         let focused = handle.is_focused(window);
         let _ = active;
         let ring = theme.text_primary;
-        let on_click = activate.clone();
         el.track_focus(&handle)
             .tab_stop(true)
             .when(focused, |el| el.border_color(ring))
-            .on_key_down(
-                cx.listener(move |this, ev: &gpui::KeyDownEvent, window, cx| {
-                    if is_activation_key(ev) {
-                        activate(this, window, cx);
-                    }
-                }),
-            )
             .on_click(cx.listener(move |this, _: &gpui::ClickEvent, window, cx| {
-                on_click(this, window, cx);
+                activate(this, window, cx);
             }))
     }
 
@@ -673,6 +667,11 @@ impl SettingsView {
     }
 
     fn check_updates(&mut self, cx: &mut Context<Self>) {
+        #[cfg(feature = "chaos-hook")]
+        if crate::chaos_hook::block_tabu("check-updates") {
+            let _ = cx;
+            return;
+        }
         if self.update_ui.is_busy() {
             return;
         }
@@ -696,6 +695,11 @@ impl SettingsView {
     /// Downloads the offered package on its own thread (the transfer can take a while on a slow
     /// line) and polls its progress four times a second.
     fn download_update(&mut self, cx: &mut Context<Self>) {
+        #[cfg(feature = "chaos-hook")]
+        if crate::chaos_hook::block_tabu("download-update") {
+            let _ = cx;
+            return;
+        }
         let UpdateUi::Available {
             version,
             manager,
@@ -707,13 +711,42 @@ impl SettingsView {
         // A download from an earlier view instance may still be running
         // (it outlives the view by design): show Downloading instead of
         // spawning a second thread whose CAS claim fails misleadingly.
-        // Reopening Settings re-checks and lands on Ready when it lands.
+        // LG-020: attach a reattach poller anyway — when the in-flight download
+        // finishes (flag drops), resolve the state off-thread via
+        // `check_updates_blocking` so this view advances to Ready (or back to
+        // Available for a retry) instead of sitting at 0% forever. There is no
+        // process-wide progress channel in `app_update`, so percent stays 0
+        // while reattached; completion is detected via `download_in_flight()`.
         if app_update::download_in_flight() {
             self.update_ui = UpdateUi::Downloading {
-                version: version.clone(),
+                version,
                 percent: 0,
             };
             cx.notify();
+            let engine = Arc::clone(&self.shared.engine);
+            cx.spawn(async move |weak_self, cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(250))
+                        .await;
+                    if app_update::download_in_flight() {
+                        continue;
+                    }
+                    let engine = Arc::clone(&engine);
+                    let next = cx
+                        .background_executor()
+                        .spawn(async move { check_updates_blocking(&engine) })
+                        .await;
+                    let _ = weak_self.update(cx, |this, cx| {
+                        if matches!(this.update_ui, UpdateUi::Downloading { .. }) {
+                            this.update_ui = next;
+                        }
+                        cx.notify();
+                    });
+                    break;
+                }
+            })
+            .detach();
             return;
         }
         self.update_ui = UpdateUi::Downloading {
@@ -783,6 +816,11 @@ impl SettingsView {
     /// are flushed); the updater waits for the exit, applies the package and starts LeanGet again.
     /// Interrupted transfers resume from their `.leanget.part` files after the restart.
     fn restart_to_update(&mut self, cx: &mut Context<Self>) {
+        #[cfg(feature = "chaos-hook")]
+        if crate::chaos_hook::block_tabu("restart-to-update") {
+            let _ = cx;
+            return;
+        }
         let UpdateUi::Ready { manager, .. } = self.update_ui.clone() else {
             return;
         };
@@ -795,7 +833,9 @@ impl SettingsView {
         self.update_ui = UpdateUi::Restarting;
         cx.notify();
         let shared = Arc::clone(&self.shared);
-        let (tx, rx) = std::sync::mpsc::channel::<String>();
+        // LG-018: the apply thread reports its full result, including Ok(()),
+        // so a clean restart is distinguishable from the thread dying silently.
+        let (tx, rx) = std::sync::mpsc::channel::<Result<(), String>>();
         // Plain thread, not the GPUI executor: closing the window to tray
         // ends the GPUI session and could drop the executor future before
         // the apply is even registered with the updater. The thread owns
@@ -807,10 +847,11 @@ impl SettingsView {
             .name("leanget-update-apply".to_string())
             .spawn(move || match app_update::restart_to_apply(&manager) {
                 Ok(()) => {
+                    let _ = tx.send(Ok(()));
                     shared.request_mode(AppMode::Quit);
                 }
                 Err(err) => {
-                    let _ = tx.send(err);
+                    let _ = tx.send(Err(err));
                 }
             })
         {
@@ -822,7 +863,11 @@ impl SettingsView {
         cx.spawn(async move |weak_self, cx| {
             loop {
                 match rx.try_recv() {
-                    Ok(err) => {
+                    // LG-018: clean apply reported Ok(()) and the thread requested
+                    // Quit — stop polling without touching the restart intent or
+                    // flashing a failure. The UI is about to tear down for restart.
+                    Ok(Ok(())) => break,
+                    Ok(Err(err)) => {
                         let _ = weak_self.update(cx, |this, cx| {
                             this.update_ui = UpdateUi::Failed(err);
                             cx.notify();
@@ -835,9 +880,15 @@ impl SettingsView {
                             .await;
                     }
                     Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                        // Apply thread ended without reporting (should not
-                        // happen): unstick intent + UI so quit can apply
-                        // on exit and the user is not stranded in Restarting.
+                        // LG-018: with the Ok(()) report above, Disconnected now
+                        // means the apply thread died without reporting — unless a
+                        // restart intent is still pending, in which case this was
+                        // the intentional restart path ending and must not flash
+                        // Failed or clear the intent. Otherwise unstick intent +
+                        // UI so quit can apply on exit.
+                        if app_update::restart_intent_pending() {
+                            break;
+                        }
                         app_update::clear_restart_intent();
                         let _ = weak_self.update(cx, |this, cx| {
                             if matches!(this.update_ui, UpdateUi::Restarting) {
@@ -888,7 +939,7 @@ impl SettingsView {
                 this.proxy_busy = false;
                 match result {
                     Ok(()) => this.proxy_error = None,
-                    Err(err) => this.proxy_error = Some(err.to_string()),
+                    Err(err) => this.proxy_error = Some(err.proxy_reason()),
                 }
                 cx.notify();
             });
@@ -974,6 +1025,11 @@ impl SettingsView {
     /// app state was borrowed, which panicked and aborted the process (same class as AGENTS.md
     /// invariant 3). On a separate thread GPUI keeps pumping its own messages normally.
     fn pick_download_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(feature = "chaos-hook")]
+        if crate::chaos_hook::block_tabu("pick-download-folder") {
+            let _ = (window, cx);
+            return;
+        }
         if self.picking_folder {
             return;
         }
@@ -1045,6 +1101,11 @@ impl SettingsView {
     }
 
     fn register_bridge(&mut self, cx: &mut Context<Self>) {
+        #[cfg(feature = "chaos-hook")]
+        if crate::chaos_hook::block_tabu("register-bridge") {
+            let _ = cx;
+            return;
+        }
         if self.bridge_busy {
             return;
         }
@@ -1095,6 +1156,11 @@ impl SettingsView {
         browser: native_host_reg::ChromiumBrowser,
         cx: &mut Context<Self>,
     ) {
+        #[cfg(feature = "chaos-hook")]
+        if crate::chaos_hook::block_tabu("add-extension-for-browser") {
+            let _ = (browser, cx);
+            return;
+        }
         if self.bridge_busy {
             return;
         }
@@ -1203,6 +1269,11 @@ impl SettingsView {
     }
 
     fn toggle_autostart(&mut self, cx: &mut Context<Self>) {
+        #[cfg(feature = "chaos-hook")]
+        if crate::chaos_hook::block_tabu("toggle-autostart") {
+            let _ = cx;
+            return;
+        }
         if self.autostart_busy {
             return;
         }
@@ -1431,14 +1502,6 @@ impl SettingsView {
                             })
                             .hover(|s| s.bg(theme.surface_hover))
                             .active(|s| s.bg(theme.surface_hover).border_color(theme.accent))
-                            .on_key_down({
-                                let on_back = std::rc::Rc::clone(&on_back);
-                                cx.listener(move |_, ev: &gpui::KeyDownEvent, window, cx| {
-                                    if is_activation_key(ev) {
-                                        on_back(window, cx);
-                                    }
-                                })
-                            })
                             .on_click({
                                 let on_back = std::rc::Rc::clone(&on_back);
                                 cx.listener(move |_, _, window, cx| on_back(window, cx))
@@ -1541,13 +1604,6 @@ impl SettingsView {
                     .hover(|s| s.bg(theme.surface_hover).text_color(theme.text_primary))
                     .track_focus(&handle)
                     .tab_stop(true)
-                    .on_key_down(
-                        cx.listener(move |this, ev: &gpui::KeyDownEvent, window, cx| {
-                            if is_activation_key(ev) {
-                                go(this, window, cx);
-                            }
-                        }),
-                    )
                     .on_click(cx.listener(move |this, _: &gpui::ClickEvent, window, cx| {
                         go(this, window, cx);
                     }))
@@ -1558,6 +1614,14 @@ impl SettingsView {
                     }))
                     .child(label)
             }))
+    }
+
+    #[cfg(feature = "chaos-hook")]
+    pub(crate) fn chaos_state(&self) -> (String, f32) {
+        (
+            self.nav_selected.to_string(),
+            crate::chaos_hook::scroll_y(&self.scroll_handle),
+        )
     }
 }
 

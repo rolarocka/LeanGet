@@ -14,8 +14,7 @@ use reqwest::header::HeaderMap;
 use tokio::sync::watch;
 
 use crate::core::remote_zip::{
-    MAX_SELECTIVE_TOTAL_BYTES, OVER_BUDGET_REASON, PreviewEntryInfo, RemoteZipEntry,
-    RemoteZipIndex, preview_entry_infos,
+    MAX_SELECTIVE_TOTAL_BYTES, OVER_BUDGET_REASON, PreviewEntryInfo, RemoteZipEntry, RemoteZipIndex,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -126,12 +125,14 @@ impl ZipPreview {
 
     /// Assigns the inspected entries and computes their preview fates (LG-R13-007/008).
     /// Clears any previous selection; callers select afterwards (e.g. [`Self::select_all`]).
+    #[cfg(test)]
     pub(crate) fn set_entries(
         &mut self,
         entries: Vec<RemoteZipEntry>,
         dest_root_prefix_len: usize,
     ) {
-        let preview_infos = preview_entry_infos(&entries, dest_root_prefix_len);
+        let preview_infos =
+            crate::core::remote_zip::preview_entry_infos(&entries, dest_root_prefix_len);
         self.set_entries_precomputed(
             Arc::new(RemoteZipIndex {
                 entries,
@@ -655,7 +656,7 @@ mod tests {
             entry("a.txt", true),
             entry("a.txt", true),
         ];
-        let infos = preview_entry_infos(&entries, 0);
+        let infos = crate::core::remote_zip::preview_entry_infos(&entries, 0);
         let mut controller = ZipPreviewController::new();
         let (_, _) = controller.open("u".into(), "a.zip".into(), HeaderMap::new());
         let preview = controller.current_mut().expect("preview");

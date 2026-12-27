@@ -787,6 +787,7 @@ async fn rate_limited_range_probe_backs_off_before_retrying() {
 
     let dir = fresh_dir("r13_002");
     let body = payload(100_000);
+    let body_len = body.len();
     let inner = ranged_handler(body.clone(), "");
     let probe_attempts = Arc::new(AtomicUsize::new(0));
     let handler: Handler = {
@@ -794,7 +795,7 @@ async fn rate_limited_range_probe_backs_off_before_retrying() {
         Arc::new(move |req: &ParsedReq| {
             if req.method.eq_ignore_ascii_case("HEAD") {
                 // No Accept-Ranges: forces the confirmation probe.
-                return vec![Step::Write(head_ok(body.len(), ""))];
+                return vec![Step::Write(head_ok(body_len, ""))];
             }
             if req.range() == Some((0, 0)) && probe_attempts.fetch_add(1, Ordering::SeqCst) == 0 {
                 return vec![Step::Write(
@@ -940,14 +941,18 @@ async fn content_range_start_mismatch_fails() {
     let dir = fresh_dir("e9a");
     let body = payload(100_000);
     let handler: Handler = Arc::new(move |req: &ParsedReq| {
+        // ETag keeps this on the ranged path (LG-004: validatorless -> single-stream).
         if req.method.eq_ignore_ascii_case("HEAD") {
-            return vec![Step::Write(head_ok(body.len(), "Accept-Ranges: bytes\r\n"))];
+            return vec![Step::Write(head_ok(
+                body.len(),
+                "Accept-Ranges: bytes\r\nETag: \"v1\"\r\n",
+            ))];
         }
         let (s, e) = req.range().unwrap_or((0, body.len() - 1));
         let len = e - s + 1;
         // Lies about the offset: always answers with the first `len` bytes.
         vec![
-            Step::Write(partial_head(0, len - 1, body.len(), "")),
+            Step::Write(partial_head(0, len - 1, body.len(), "ETag: \"v1\"\r\n")),
             Step::Write(body[..len].to_vec()),
         ]
     });
@@ -1106,15 +1111,19 @@ async fn content_range_star_total_completes() {
     let body = payload(100_000);
     let expected_body = body.clone();
     let handler: Handler = Arc::new(move |req: &ParsedReq| {
+        // ETag keeps this on the ranged path (LG-004: validatorless -> single-stream).
         if req.method.eq_ignore_ascii_case("HEAD") {
-            return vec![Step::Write(head_ok(body.len(), "Accept-Ranges: bytes\r\n"))];
+            return vec![Step::Write(head_ok(
+                body.len(),
+                "Accept-Ranges: bytes\r\nETag: \"v1\"\r\n",
+            ))];
         }
         let (s, e) = req.range().unwrap_or((0, body.len() - 1));
         let payload = body[s..=e].to_vec();
         vec![
             Step::Write(
                 format!(
-                    "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {s}-{e}/*\r\nConnection: close\r\n\r\n",
+                    "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {s}-{e}/*\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n",
                     payload.len()
                 )
                 .into_bytes(),
@@ -1288,15 +1297,19 @@ async fn partial_content_with_unknown_total_is_accepted_when_start_matches() {
     let dir = fresh_dir("e11_star_total");
     let body_len = 100_000usize;
     let handler: Handler = Arc::new(move |req: &ParsedReq| {
+        // ETag keeps this on the ranged path (LG-004: validatorless -> single-stream).
         if req.method.eq_ignore_ascii_case("HEAD") {
-            return vec![Step::Write(head_ok(body_len, "Accept-Ranges: bytes\r\n"))];
+            return vec![Step::Write(head_ok(
+                body_len,
+                "Accept-Ranges: bytes\r\nETag: \"v1\"\r\n",
+            ))];
         }
         let (s, e) = req.range().unwrap_or((0, body_len - 1));
         let payload = vec![7u8; e - s + 1];
         vec![
             Step::Write(
                 format!(
-                    "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {s}-{e}/*\r\nConnection: close\r\n\r\n",
+                    "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {s}-{e}/*\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n",
                     payload.len()
                 )
                 .into_bytes(),
@@ -1328,6 +1341,7 @@ async fn partial_content_with_unknown_total_is_accepted_when_start_matches() {
 async fn same_origin_referrer_is_stripped_on_cross_origin_redirect() {
     let dir = fresh_dir("r2_10_referrer");
     let body = payload(4096);
+    let body_len = body.len();
     let body_for_target = body.clone();
     let (target_url, target_log, target_server) =
         spawn_script_server(Arc::new(move |req: &ParsedReq| {
@@ -1343,7 +1357,6 @@ async fn same_origin_referrer_is_stripped_on_cross_origin_redirect() {
         .await;
 
     let location = target_url.clone();
-    let body_len = body.len();
     let source_log = Arc::new(std::sync::Mutex::new(Vec::new()));
     let source_log_for_handler = Arc::clone(&source_log);
     let (source_url, _script_log, source_server) =
