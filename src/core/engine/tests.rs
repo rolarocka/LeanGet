@@ -404,6 +404,40 @@ async fn remote_zip_errors_are_redacted_before_they_reach_the_ui() {
 }
 
 #[tokio::test]
+async fn a_second_extract_is_refused_while_a_zip_job_is_in_flight() {
+    // LG-R20-004: with the in-flight counter preset, extraction is refused
+    // (Busy) instead of running concurrently into the same destination.
+    let dir = fresh_dir("remote_zip_busy_gate");
+    let engine = DownloadEngine::new(
+        tokio::runtime::Handle::current(),
+        &test_config(&dir),
+        PersistedState::default(),
+        dir.join("state.toml"),
+    )
+    .expect("engine");
+    engine.zip_jobs_in_flight.store(1, Ordering::SeqCst);
+    let (_tx, cancel) = tokio::sync::watch::channel(());
+    let err = engine
+        .extract_remote_zip_entries(
+            "http://127.0.0.1:1/a.zip",
+            &HeaderMap::new(),
+            &cancel,
+            &[],
+            None,
+            None,
+            dir.join("out"),
+        )
+        .await
+        .expect_err("in-flight ZIP job must refuse a second extraction");
+    assert!(matches!(err, ZipExtractError::Busy), "{err:?}");
+    let notice = err.main_notice(1).expect("busy message is user-visible");
+    assert!(notice.contains("already running"), "{notice}");
+    // The refusal must not touch the counter owned by the running job.
+    assert_eq!(engine.zip_jobs_in_flight.load(Ordering::SeqCst), 1);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
 async fn scheme_less_proxy_is_normalized_before_the_client_is_built() {
     let dir = fresh_dir("proxy_scheme_less");
     let mut cfg = test_config(&dir);

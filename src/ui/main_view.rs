@@ -1406,6 +1406,9 @@ impl MainView {
             cx.notify();
             return;
         }
+        // LG-R20-002: the selected total travels with the outcome so a partial
+        // extraction can name "X of Y" on the main status line after close.
+        let selected_count = entries.len();
 
         let url = state.url.clone();
         let headers = state.headers.clone();
@@ -1439,7 +1442,13 @@ impl MainView {
 
         let engine = Arc::clone(&self.shared.engine);
         let rt = engine.runtime_handle();
-        let task = cx.spawn(async move |weak, cx| {
+        // LG-R20-002: detached on purpose — unlike the inspect task, this
+        // task's handle must NOT live in the preview state. Dropping the
+        // preview (close/replace) would cancel the GPUI task before its
+        // completion callback could surface a partial extraction; detached,
+        // the callback still runs and the inner work observes the preview's
+        // cancel watch instead.
+        cx.spawn(async move |weak, cx| {
             let dest_for_result = dest_root.clone();
             let result = cx
                 .background_executor()
@@ -1460,28 +1469,43 @@ impl MainView {
                 })
                 .await;
             let _ = weak.update(cx, |this, cx| {
-                if !this.zip_preview.is_current(request_id) {
-                    return;
-                }
-                if let Some(state) = this.zip_preview.current_mut() {
-                    state.extracting = false;
-                    match result {
-                        Ok(paths) => {
-                            state.result = Some(format!(
-                                "Extracted {} file(s) to {}",
-                                paths.len(),
-                                dest_for_result.display()
-                            ));
+                // LG-R20-002: capture the main-view notice BEFORE the currency
+                // check — closing/replacing the preview mid-extraction drops
+                // its error/result state, but the outcome itself must survive
+                // on the main status line (`status_error`, rendered in the
+                // main layout and kept until the next action replaces it).
+                let main_notice = match &result {
+                    Ok(paths) if !paths.is_empty() => Some(format!(
+                        "Extracted {} file(s) to {}",
+                        paths.len(),
+                        dest_for_result.display()
+                    )),
+                    Err(err) => err.main_notice(selected_count),
+                    Ok(_) => None,
+                };
+                if this.zip_preview.is_current(request_id) {
+                    if let Some(state) = this.zip_preview.current_mut() {
+                        state.extracting = false;
+                        match result {
+                            Ok(paths) => {
+                                state.result = Some(format!(
+                                    "Extracted {} file(s) to {}",
+                                    paths.len(),
+                                    dest_for_result.display()
+                                ));
+                            }
+                            Err(err) => {
+                                state.error = Some(err.preview_text(selected_count));
+                            }
                         }
-                        Err(err) => state.error = Some(err),
                     }
+                } else if let Some(notice) = main_notice {
+                    this.status_error = Some(notice);
                 }
                 cx.notify();
             });
-        });
-        if let Some(state) = self.zip_preview.current_mut() {
-            state.extract_task = Some(task);
-        }
+        })
+        .detach();
         cx.notify();
     }
 

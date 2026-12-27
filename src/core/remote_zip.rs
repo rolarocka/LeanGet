@@ -436,6 +436,110 @@ pub enum RemoteZipError {
     Io(#[from] std::io::Error),
 }
 
+/// User-visible text for the concurrent-extraction gate (LG-R20-004): a second
+/// extraction is refused (not queued) while any ZIP job is in flight.
+pub const ZIP_EXTRACT_BUSY_MESSAGE: &str =
+    "Another remote ZIP job is already running — wait for it to finish, then extract again.";
+
+/// Typed extraction outcome at the engine boundary (LG-R20-002/004). The engine
+/// redacts the cause text before constructing it, so a signed URL can never leak
+/// through the partial-extraction notice; the structured `kept`/`folder` survive
+/// so the main view can surface them even after the preview is gone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ZipExtractError {
+    /// Another ZIP job was in flight; nothing was extracted by this call.
+    Busy,
+    /// At least one entry was published before the failure/cancellation.
+    Partial {
+        kept: usize,
+        folder: PathBuf,
+        cause: String,
+    },
+    /// Failure before any entry was published.
+    Other(String),
+}
+
+/// Pure notice text for a partially extracted batch (LG-R20-002): the kept
+/// count, the selected total and the destination folder, plus the cause.
+pub fn partial_extraction_notice(
+    kept: usize,
+    total_selected: usize,
+    folder: &Path,
+    cause: &str,
+) -> String {
+    if total_selected > kept {
+        format!(
+            "Extracted {kept} of {total_selected} files to {} — rest not extracted ({cause})",
+            folder.display()
+        )
+    } else {
+        format!(
+            "Extracted {kept} file(s) to {} — extraction stopped ({cause})",
+            folder.display()
+        )
+    }
+}
+
+impl ZipExtractError {
+    /// Notice for the main view's persistent status line when the preview is
+    /// already gone (LG-R20-002). `None` for failures that kept nothing — those
+    /// stay silent on the main view exactly as a dismissed preview would.
+    pub fn main_notice(&self, total_selected: usize) -> Option<String> {
+        match self {
+            ZipExtractError::Busy => Some(ZIP_EXTRACT_BUSY_MESSAGE.to_string()),
+            ZipExtractError::Partial {
+                kept,
+                folder,
+                cause,
+            } => Some(partial_extraction_notice(
+                *kept,
+                total_selected,
+                folder,
+                cause,
+            )),
+            ZipExtractError::Other(_) => None,
+        }
+    }
+
+    /// Error text for the still-open preview (same partial notice as the main
+    /// status line, so both surfaces agree on what was kept).
+    pub fn preview_text(&self, total_selected: usize) -> String {
+        match self {
+            ZipExtractError::Busy => ZIP_EXTRACT_BUSY_MESSAGE.to_string(),
+            ZipExtractError::Partial {
+                kept,
+                folder,
+                cause,
+            } => partial_extraction_notice(*kept, total_selected, folder, cause),
+            ZipExtractError::Other(message) => message.clone(),
+        }
+    }
+}
+
+/// Synchronous cancel probe (LG-R20-003): true once the sender has bumped the
+/// watch version since this receiver was created/subscribed, or when every
+/// sender is gone (preview dropped without an explicit cancel still means the
+/// work must stop). The extraction passes one long-lived receiver, so a cancel
+/// stays latched for every later check.
+fn cancel_requested(cancel: &watch::Receiver<()>) -> bool {
+    cancel.has_changed().unwrap_or(true)
+}
+
+/// Batch-loop outcome for a cancellation between entries (LG-R20-003): plain
+/// `Cancelled` when nothing was published yet, otherwise a `PartialExtraction`
+/// naming the kept files so the caller can surface them.
+fn cancelled_outcome(kept: usize, folder: &Path) -> RemoteZipError {
+    if kept == 0 {
+        RemoteZipError::Cancelled
+    } else {
+        RemoteZipError::PartialExtraction {
+            kept,
+            folder: folder.to_path_buf(),
+            cause: Box::new(RemoteZipError::Cancelled),
+        }
+    }
+}
+
 /// Reads a little-endian `u16` at `at`, or `None` when the slice is truncated.
 fn read_u16_le(bytes: &[u8], at: usize) -> Option<u16> {
     let end = at.checked_add(2)?;
@@ -1642,6 +1746,7 @@ fn write_entry_from_stream(
     target: PathBuf,
     zone: Option<&ZoneMark>,
     rx: mpsc::Receiver<Result<Bytes, RemoteZipError>>,
+    cancel: &watch::Receiver<()>,
 ) -> Result<PathBuf, RemoteZipError> {
     let parent = target
         .parent()
@@ -1657,6 +1762,12 @@ fn write_entry_from_stream(
     let mut claimed: Option<PathBuf> = None;
 
     let outcome = (|| -> Result<(), RemoteZipError> {
+        // LG-R20-003: a cancel that landed before this entry starts must not
+        // publish anything — bail before the temp file is even created (the
+        // zero-length shortcuts below have no streaming await to notice it).
+        if cancel_requested(cancel) {
+            return Err(RemoteZipError::Cancelled);
+        }
         // LG-027: create the temp file exclusively; a pre-planted symlink at the predictable
         // tmp name fails closed by retrying under a fresh sequence number, never by
         // following/truncating the planted target.
@@ -1698,8 +1809,14 @@ fn write_entry_from_stream(
         let mut buffered_file = BufWriter::with_capacity(256 * 1024, &mut file);
         let crc = if entry.compressed_size == 0 && entry.uncompressed_size == 0 {
             // Empty deflate streams are valid ZIP entries; do not feed the decoder a zero-length
-            // stream it may reject.
-            Ok(0)
+            // stream it may reject. LG-R20-003: this shortcut never reads the
+            // stream, so a cancel landing after the entry started must fail
+            // here instead of publishing the empty file.
+            if cancel_requested(cancel) {
+                Err(RemoteZipError::Cancelled)
+            } else {
+                Ok(0)
+            }
         } else {
             match entry.method {
                 METHOD_STORED => copy_stored(entry, &mut reader, &mut buffered_file),
@@ -1733,6 +1850,11 @@ fn write_entry_from_stream(
         if let Some(zone) = zone {
             apply_motw_with_retry(&target, &tmp.display().to_string(), || zone.apply(&tmp))
                 .map_err(|msg| RemoteZipError::Write(target.clone(), msg))?;
+        }
+        // LG-R20-003: last cancel gate before anything becomes visible — a
+        // cancel that landed while streaming/flushing must not publish.
+        if cancel_requested(cancel) {
+            return Err(RemoteZipError::Cancelled);
         }
         // LG-008: claim the final name atomically ('create_new' placeholder) at publish
         // time. A file created at the target while streaming exists by now, so the
@@ -1885,6 +2007,12 @@ async fn extract_entry_planned(
     if !matches!(entry.method, METHOD_STORED | METHOD_DEFLATE) {
         return Err(RemoteZipError::UnsupportedCompression(entry.method));
     }
+    // LG-R20-003: never spawn the writer (let alone publish) for an entry that
+    // starts after the cancel — the `compressed_size == 0` shortcut below
+    // would otherwise publish a zero-length file without any network await.
+    if cancel_requested(cancel) {
+        return Err(RemoteZipError::Cancelled);
+    }
 
     // Depth 16 (was 4): keeps the producer/network ahead of the blocking writer
     // without unbounded buffering — `send().await` still blocks when full, so
@@ -1893,6 +2021,7 @@ async fn extract_entry_planned(
     let owned_entry = entry.clone();
     let owned_zone = zone.cloned();
     let owned_dest_root = dest_root.to_path_buf();
+    let writer_cancel = cancel.clone();
     let blocking = tokio::task::spawn_blocking(move || {
         write_entry_from_stream(
             &owned_entry,
@@ -1900,10 +2029,18 @@ async fn extract_entry_planned(
             target,
             owned_zone.as_ref(),
             rx,
+            &writer_cancel,
         )
     });
 
     if entry.compressed_size == 0 {
+        // LG-R20-003: re-check at the shortcut itself — a cancel that landed
+        // while the writer was spawning must surface as a terminal stream
+        // error (the writer aborts and removes its temp file) instead of the
+        // EOF `drop(tx)` that would let it publish the empty entry.
+        if cancel_requested(cancel) {
+            let _ = tx.send(Err(RemoteZipError::Cancelled)).await;
+        }
         drop(tx);
     } else {
         match open_entry_payload(
@@ -2019,6 +2156,13 @@ async fn extract_planned_entries(
     check_extraction_budget(&entries, MAX_SELECTIVE_TOTAL_BYTES)?;
     let mut written = Vec::new();
     for (entry, display_path) in planned.iter().filter(|(entry, _)| !entry.is_dir) {
+        // LG-R20-003: re-check the cancel watch before every entry. Entries
+        // reached only via the zero-length shortcuts (and the writer's
+        // both-zero shortcut) have no await that would notice a cancel, so
+        // without this a post-cancel remainder would still publish files.
+        if cancel_requested(cancel) {
+            return Err(cancelled_outcome(written.len(), destination.root));
+        }
         let extracted = extract_entry_planned(
             client,
             url,

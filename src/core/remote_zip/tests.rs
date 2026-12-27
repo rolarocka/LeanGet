@@ -653,7 +653,8 @@ fn a_streamed_crc_failure_removes_the_tmp_file_and_target() {
         .expect("send");
     drop(tx);
 
-    let result = write_entry_from_stream(&entry, &dir, dir.join("bad.txt"), None, rx);
+    let (_cancel_tx, cancel) = watch::channel(());
+    let result = write_entry_from_stream(&entry, &dir, dir.join("bad.txt"), None, rx, &cancel);
     assert!(matches!(result, Err(RemoteZipError::CrcMismatch { .. })));
     assert!(!dir.join("bad.txt").exists());
     let leftovers: Vec<_> = std::fs::read_dir(&dir)
@@ -676,7 +677,9 @@ fn a_cancelled_stream_removes_the_tmp_file_and_target() {
     tx.try_send(Err(RemoteZipError::Cancelled)).expect("send");
     drop(tx);
 
-    let result = write_entry_from_stream(&entry, &dir, dir.join("cancelled.txt"), None, rx);
+    let (_cancel_tx, cancel) = watch::channel(());
+    let result =
+        write_entry_from_stream(&entry, &dir, dir.join("cancelled.txt"), None, rx, &cancel);
     assert!(matches!(result, Err(RemoteZipError::Cancelled)));
     assert!(!dir.join("cancelled.txt").exists());
     let leftovers: Vec<_> = std::fs::read_dir(&dir)
@@ -689,6 +692,123 @@ fn a_cancelled_stream_removes_the_tmp_file_and_target() {
         "temporary file left behind: {leftovers:?}"
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_preset_cancel_writes_no_zero_length_entry() {
+    // LG-R20-003: the both-zero writer shortcut must not publish after cancel.
+    let dir = temp_zip_dir("cancel_zero_writer");
+    let entry = RemoteZipEntry {
+        compressed_size: 0,
+        uncompressed_size: 0,
+        crc32: 0,
+        ..stored_entry("empty.txt", 0)
+    };
+    let (tx, rx) = mpsc::channel(2);
+    drop(tx);
+    let (cancel_tx, cancel) = watch::channel(());
+    cancel_tx.send_replace(());
+    let result = write_entry_from_stream(&entry, &dir, dir.join("empty.txt"), None, rx, &cancel);
+    assert!(matches!(result, Err(RemoteZipError::Cancelled)));
+    assert!(!dir.join("empty.txt").exists());
+    let leftovers: Vec<_> = std::fs::read_dir(&dir)
+        .expect("read dir")
+        .filter_map(Result::ok)
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "temporary file left behind: {leftovers:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn a_preset_cancel_stops_a_zero_length_batch_before_any_publish() {
+    // LG-R20-003: loop-top cancel check — a batch of only zero-length entries
+    // (no network await on the happy path) publishes nothing once cancelled.
+    let dir = temp_zip_dir("cancel_zero_batch");
+    let zero = |name: &str| RemoteZipEntry {
+        compressed_size: 0,
+        uncompressed_size: 0,
+        crc32: 0,
+        ..stored_entry(name, 0)
+    };
+    let first = zero("a.txt");
+    let second = zero("b.txt");
+    let planned: Vec<(&RemoteZipEntry, Option<&str>)> = vec![(&first, None), (&second, None)];
+    let (cancel_tx, cancel) = watch::channel(());
+    cancel_tx.send_replace(());
+    let client = Client::new();
+    let headers = HeaderMap::new();
+    let destination = ExtractDestination {
+        root: &dir,
+        zone: None,
+    };
+    let err = extract_planned_entries(
+        &client,
+        "http://127.0.0.1:1/a.zip",
+        &headers,
+        &planned,
+        destination,
+        None,
+        None,
+        &cancel,
+    )
+    .await
+    .expect_err("preset cancel must stop the batch");
+    assert!(matches!(err, RemoteZipError::Cancelled));
+    assert!(!dir.join("a.txt").exists());
+    assert!(!dir.join("b.txt").exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cancelled_outcome_distinguishes_nothing_kept_from_partial() {
+    // LG-R20-003: used by the batch-loop cancel check.
+    let folder = Path::new("dest");
+    assert!(matches!(
+        cancelled_outcome(0, folder),
+        RemoteZipError::Cancelled
+    ));
+    match cancelled_outcome(2, folder) {
+        RemoteZipError::PartialExtraction {
+            kept,
+            folder,
+            cause,
+        } => {
+            assert_eq!(kept, 2);
+            assert_eq!(folder, Path::new("dest"));
+            assert!(matches!(*cause, RemoteZipError::Cancelled));
+        }
+        other => panic!("expected PartialExtraction, got {other:?}"),
+    }
+}
+
+#[test]
+fn partial_extraction_notice_names_kept_total_and_folder() {
+    // LG-R20-002: the text the main status line shows after the preview closes.
+    let folder = PathBuf::from("dest");
+    let err = ZipExtractError::Partial {
+        kept: 1,
+        folder: folder.clone(),
+        cause: "remote ZIP request was cancelled".to_string(),
+    };
+    assert_eq!(
+        err.main_notice(3).expect("partial surfaces on main view"),
+        format!(
+            "Extracted 1 of 3 files to {} — rest not extracted (remote ZIP request was cancelled)",
+            folder.display()
+        )
+    );
+    assert_eq!(err.preview_text(3), err.main_notice(3).expect("notice"));
+    let poor = ZipExtractError::Other("boom".to_string());
+    assert_eq!(poor.main_notice(3), None, "nothing kept stays silent");
+    assert_eq!(poor.preview_text(3), "boom");
+    assert_eq!(
+        ZipExtractError::Busy.main_notice(3).expect("busy surfaces"),
+        ZIP_EXTRACT_BUSY_MESSAGE
+    );
 }
 
 #[test]
@@ -710,8 +830,10 @@ fn a_file_created_during_the_stream_is_never_overwritten() {
     });
     let target = dir.join("entry.txt");
     let root = dir.clone();
-    let consumer =
-        std::thread::spawn(move || write_entry_from_stream(&entry, &root, target, None, rx));
+    let (_cancel_tx, cancel) = watch::channel(());
+    let consumer = std::thread::spawn(move || {
+        write_entry_from_stream(&entry, &root, target, None, rx, &cancel)
+    });
     started_rx.recv().expect("stream started");
     // The file appears at the originally requested target while the entry is
     // still streaming in (the LG-008 race).
@@ -827,7 +949,9 @@ fn deflated_entry_surfaces_trailing_body_length_mismatch() {
     .unwrap();
     drop(tx);
 
-    let err = write_entry_from_stream(&entry, &dir, dir.join("out.txt"), None, rx).unwrap_err();
+    let (_cancel_tx, cancel) = watch::channel(());
+    let err =
+        write_entry_from_stream(&entry, &dir, dir.join("out.txt"), None, rx, &cancel).unwrap_err();
     assert!(matches!(
         err,
         RemoteZipError::BodyLengthMismatch {
