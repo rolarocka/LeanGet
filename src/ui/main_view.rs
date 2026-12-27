@@ -25,7 +25,7 @@ use crate::ui::settings_view::{SettingsBack, SettingsView};
 use crate::ui::shell;
 use crate::ui::text_input::TextInput;
 use crate::ui::theme::{ThemeCache, ThemeTokens, metrics};
-use crate::ui::zip_preview::ZipPreviewController;
+use crate::ui::zip_preview::{ZipPreviewController, zip_preview_headers_hash};
 use crate::ui::{
     AppMode, SharedAppContext, SpeedDisplay, detect_direct_download_url, extract_http_urls,
     extract_urls_from_external_paths, format_speed, hwnd_from_window, is_activation_key,
@@ -1198,6 +1198,11 @@ impl MainView {
         // Prune before open() replaces the preview (afterwards the old
         // entry count is gone and the prune would remove nothing).
         self.prune_zip_handles();
+        // PREVCACHE-001: a matching, fresh, verifiable cached index is revalidated
+        // with one tail fetch in the spawn below instead of a full re-inspection.
+        let headers_hash = zip_preview_headers_hash(&url, &headers);
+        let cached_index = self.zip_preview.cached_index(&url, headers_hash);
+        let cache_url = url.clone();
         let (request_id, cancel_rx) =
             self.zip_preview
                 .open(url.clone(), display_name, headers.clone());
@@ -1223,7 +1228,32 @@ impl MainView {
                 .background_executor()
                 .spawn(async move {
                     let inspected = rt.block_on(async move {
-                        engine.inspect_remote_zip(&url, &headers, &cancel_rx).await
+                        // PREVCACHE-001: reuse the cached index only after one tail
+                        // range fetch confirms the archive is unchanged; any probe
+                        // failure (changed, unreachable, cancelled) falls through to
+                        // the full inspection below — a cancelled preview's closed
+                        // watch aborts that inspection at once, so nothing leaks.
+                        let mut reused = None;
+                        if let Some(mut cached) = cached_index {
+                            if let Ok((validator, total_bytes)) = engine
+                                .revalidate_remote_zip(
+                                    &url,
+                                    &headers,
+                                    &cancel_rx,
+                                    cached.validator.as_deref(),
+                                    cached.total_bytes,
+                                )
+                                .await
+                            {
+                                cached.validator = validator;
+                                cached.total_bytes = total_bytes;
+                                reused = Some(cached);
+                            }
+                        }
+                        match reused {
+                            Some(index) => Ok(index),
+                            None => engine.inspect_remote_zip(&url, &headers, &cancel_rx).await,
+                        }
                     });
                     // LG-R15-003: compute the preview fates here, on the background
                     // executor, so the UI-thread callback below only assigns them.
@@ -1239,10 +1269,18 @@ impl MainView {
                 if !this.zip_preview.is_current(request_id) {
                     return;
                 }
-                if let Some(state) = this.zip_preview.current_mut() {
-                    state.loading = false;
-                    match result {
-                        Ok((index, preview_infos)) => {
+                match result {
+                    Ok((index, preview_infos)) => {
+                        // PREVCACHE-001: remember this index for the next open of the
+                        // same URL+headers (stored before `current_mut()` below, which
+                        // would borrow the controller).
+                        this.zip_preview.store_cache(
+                            cache_url.clone(),
+                            headers_hash,
+                            index.clone(),
+                        );
+                        if let Some(state) = this.zip_preview.current_mut() {
+                            state.loading = false;
                             // LG-R13-007/008 + LG-R15-003: the preview fates (unsafe
                             // target, cumulative budget, sanitized deduped names) were
                             // computed in the background spawn above; assigning them
@@ -1253,12 +1291,20 @@ impl MainView {
                             state.validator = index.validator;
                             state.total_bytes = index.total_bytes;
                         }
-                        Err(err) => state.error = Some(err),
+                    }
+                    Err(err) => {
+                        if let Some(state) = this.zip_preview.current_mut() {
+                            state.loading = false;
+                            state.error = Some(err);
+                        }
                     }
                 }
                 cx.notify();
             });
         });
+        // PREVCACHE-002: the outer task handle lives in the preview state, so
+        // close/replace (dropping the preview) drops — and thereby cancels — it;
+        // the inner background spawn observes the same cancel watch.
         if let Some(state) = self.zip_preview.current_mut() {
             state.inspect_task = Some(task);
         }

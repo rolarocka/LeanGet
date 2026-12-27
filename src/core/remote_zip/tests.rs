@@ -970,3 +970,31 @@ fn preview_next_free_skips_taken_runs_and_keeps_gaps_free() {
     assert_eq!(find_next_free(&mut next, 3), 3);
     assert_eq!(find_next_free(&mut next, 2), 4);
 }
+
+// PREVCACHE-001: the pure decision behind the one-byte revalidation probe.
+#[test]
+fn revalidation_unchanged_requires_a_confirming_identity() {
+    // Validator cached: a 206 to If-Range confirms even without probe headers,
+    // but a differing probe validator/total is a changed archive.
+    assert!(revalidation_unchanged(Some("v1"), Some(10), None, None));
+    assert!(revalidation_unchanged(
+        Some("v1"),
+        None,
+        Some("v1"),
+        Some(10)
+    ));
+    assert!(!revalidation_unchanged(Some("v1"), None, Some("v2"), None));
+    assert!(!revalidation_unchanged(
+        Some("v1"),
+        Some(10),
+        None,
+        Some(11)
+    ));
+    // No validator: only an equal numeric total confirms; `*` cannot.
+    assert!(revalidation_unchanged(None, Some(10), None, Some(10)));
+    assert!(!revalidation_unchanged(None, Some(10), None, Some(11)));
+    assert!(!revalidation_unchanged(None, Some(10), Some("v1"), None));
+    // Neither cached: never reusable (splice-safe gate).
+    assert!(!revalidation_unchanged(None, None, None, None));
+    assert!(!revalidation_unchanged(None, None, Some("v1"), Some(10)));
+}

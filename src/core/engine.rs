@@ -764,6 +764,55 @@ impl DownloadEngine {
             .map_err(|err| redact_log_text(&err.to_string()))
     }
 
+    /// Revalidates a cached Remote-ZIP index with one tail range fetch (PREVCACHE-001),
+    /// under the same `zip_jobs_in_flight` guard as inspection/extraction. Returns the
+    /// refreshed validator/total; any probe failure maps to the same redacted `String`
+    /// error shape as [`Self::inspect_remote_zip`] and the caller falls back to a full
+    /// inspection (which the cancel watch aborts at once when the preview was closed).
+    pub async fn revalidate_remote_zip(
+        &self,
+        url: &str,
+        headers: &HeaderMap,
+        cancel: &tokio::sync::watch::Receiver<()>,
+        cached_validator: Option<&str>,
+        cached_total: Option<u64>,
+    ) -> Result<(Option<String>, Option<u64>), String> {
+        if self.shutting_down.load(Ordering::SeqCst) || self.power_firing.load(Ordering::SeqCst) {
+            return Err("shutting down".to_string());
+        }
+        if let Some(message) = self.proxy_config_error() {
+            return Err(format!(
+                "Remote-ZIP access is blocked until the proxy configuration is fixed: {message}"
+            ));
+        }
+        self.zip_jobs_in_flight.fetch_add(1, Ordering::SeqCst);
+        if self.shutting_down.load(Ordering::SeqCst)
+            || self.power_firing.load(Ordering::SeqCst)
+            || self.final_flush_done.load(Ordering::SeqCst)
+        {
+            self.zip_jobs_in_flight.fetch_sub(1, Ordering::SeqCst);
+            return Err("shutting down".to_string());
+        }
+        struct ZipJobGuard(Arc<AtomicUsize>);
+        impl Drop for ZipJobGuard {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        let _zip_guard = ZipJobGuard(Arc::clone(&self.zip_jobs_in_flight));
+        let client = self.transfer_http_client();
+        remote_zip::revalidate_remote_zip(
+            &client,
+            url,
+            headers,
+            cancel,
+            cached_validator,
+            cached_total,
+        )
+        .await
+        .map_err(|err| redact_log_text(&err.to_string()))
+    }
+
     /// Extracts the selected entries of a remote ZIP directly through Ranged requests.
     pub async fn extract_remote_zip_entries(
         &self,
