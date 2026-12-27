@@ -9,16 +9,19 @@ use std::fs;
 use std::path::Path;
 use std::sync::atomic::AtomicUsize;
 
-/// Measurement harness (AR-038, LG-005): times one 20 Hz tick
+/// Measurement harness (AR-038, LG-005; R17/Item 137): times one 20 Hz tick
 /// (`sample_active_progress` with active rows + `publish_snapshot`) while
 /// a published snapshot is retained. Rows are `Arc`-shared, so the tick
-/// copies only the deque spine plus the few active rows.
+/// copies only the deque spine plus the few active rows. The 10_000-row
+/// variant additionally prints a spine-clone line: a fresh snapshot `Arc`
+/// is held alive across every sample, so `Arc::make_mut` on the deque spine
+/// must clone the 10k pointer spine on every tick.
 /// Run with: cargo test --release --lib measure_publish_snapshot_cost -- --ignored --nocapture
 #[tokio::test]
 #[ignore = "measurement harness; run with --ignored --nocapture"]
 async fn measure_publish_snapshot_cost() {
     let dir = fresh_dir("tick_measure");
-    for count in [100usize, 1_000, 5_000] {
+    for count in [100usize, 1_000, 5_000, 10_000] {
         let items: Vec<DownloadItem> = (0..count)
             .map(|i| DownloadItem {
                 id: DownloadId(i as u64 + 1),
@@ -96,6 +99,218 @@ async fn measure_publish_snapshot_cost() {
             "tick(sample+publish) rows={count} avg={:?} per tick (200 ticks in {:?})",
             elapsed / 200,
             elapsed
+        );
+        if count == 10_000 {
+            // Spine-clone case: hold a fresh snapshot Arc alive across each
+            // sample (publish beforehand re-shares the current spine), so
+            // `Arc::make_mut` in the sampler cannot avoid cloning the deque
+            // spine on any tick. Same 200-tick loop, printed separately.
+            let start = std::time::Instant::now();
+            for _ in 0..200 {
+                for live in &live_handles {
+                    live.fetch_add(4_096, Ordering::Relaxed);
+                }
+                engine.publish_snapshot();
+                let _held_snapshot = engine.snapshot();
+                engine.sample_active_progress();
+                engine.publish_snapshot();
+            }
+            let elapsed = start.elapsed();
+            eprintln!(
+                "tick(sample+publish, held snapshot per tick/spine-clone) rows={count} avg={:?} per tick (200 ticks in {:?})",
+                elapsed / 200,
+                elapsed
+            );
+        }
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Measurement harness (R17, Item 137): times loading a synthetic
+/// 10_000-row state file via
+/// `PersistedState::load_from_with_notice_and_seal_seed` and engine
+/// construction from the loaded rows; prints load ms and rows/sec for both.
+///
+/// Fixture limitation (honest gap): the primary timed variant writes the
+/// TOML directly (`toml::to_string_pretty`, bypassing save-time sealing,
+/// like the legacy-plaintext tests in `config/tests.rs`), so its distinct
+/// referrers are plaintext and load takes the no-RPC passthrough in
+/// `unseal_from_storage`. It therefore measures TOML parse + sanitize +
+/// dedup (and the seal-seed build), NOT per-blob DPAPI unseal RPCs.
+/// Forging pre-sealed `dpapi1:` blobs without DPAPI is infeasible
+/// off-Windows, so a sealed variant is only timed when the roundtrip
+/// through `save_to` on this machine actually wrote `dpapi1:` blobs
+/// (verified in the file contents); otherwise that line prints a skip
+/// note instead of a number. On the PC gate the sealed variant is
+/// expected to appear (10_000 distinct seals/unseals dominate it).
+/// Run with: cargo test --release --lib measure_state_load_cost -- --ignored --nocapture
+#[tokio::test]
+#[ignore = "measurement harness; run with --ignored --nocapture"]
+async fn measure_state_load_cost() {
+    let dir = fresh_dir("state_load_measure");
+    let count = 10_000usize;
+    let items: Vec<DownloadItem> = (0..count)
+        .map(|i| {
+            let mut row = capped_row(&dir, i as u64 + 1, DownloadStatus::Paused);
+            row.referrer = Some(format!("https://example.com/page-{i}?token=tok{i}"));
+            row
+        })
+        .collect();
+    let state = PersistedState {
+        items,
+        ..Default::default()
+    };
+    // Primary variant: plaintext referrers written directly (see the
+    // doc comment for what this does and does not measure).
+    let plain_path = dir.join("state-plain.toml");
+    fs::write(
+        &plain_path,
+        toml::to_string_pretty(&state).expect("serialize plaintext state"),
+    )
+    .expect("write plaintext state");
+    let start = std::time::Instant::now();
+    let (loaded, _notice, seal_seed) =
+        PersistedState::load_from_with_notice_and_seal_seed(&plain_path);
+    let load_elapsed = start.elapsed();
+    assert_eq!(loaded.items.len(), count, "all synthetic rows must load");
+    eprintln!(
+        "state-load(plaintext referrers, no DPAPI RPC) rows={count} load={:?} rows/sec={:.0} seal_seed_entries={}",
+        load_elapsed,
+        count as f64 / load_elapsed.as_secs_f64(),
+        seal_seed.len()
+    );
+    // Sealed variant, only when this machine really sealed (DPAPI/PC):
+    // a `save_to` whose sealing failed drops the referrers silently, so
+    // the file contents — not the Ok — decide whether timing is honest.
+    let sealed_path = dir.join("state-sealed.toml");
+    let mut engine_state = None;
+    match state.save_to(&sealed_path) {
+        Ok(()) => {
+            let sealed_on_disk = fs::read_to_string(&sealed_path)
+                .map(|text| text.contains("dpapi1:"))
+                .unwrap_or(false);
+            if sealed_on_disk {
+                let start = std::time::Instant::now();
+                let (loaded_sealed, _notice, seal_seed) =
+                    PersistedState::load_from_with_notice_and_seal_seed(&sealed_path);
+                let load_elapsed = start.elapsed();
+                assert_eq!(loaded_sealed.items.len(), count);
+                eprintln!(
+                    "state-load(sealed distinct referrers, DPAPI unseal per blob) rows={count} load={:?} rows/sec={:.0} seal_seed_entries={}",
+                    load_elapsed,
+                    count as f64 / load_elapsed.as_secs_f64(),
+                    seal_seed.len()
+                );
+                engine_state = Some(loaded_sealed);
+            } else {
+                eprintln!(
+                    "state-load(sealed variant) SKIPPED: save_to produced no dpapi1: blobs on this machine (no DPAPI?); only the plaintext numbers above are valid"
+                );
+            }
+        }
+        Err(err) => {
+            eprintln!("state-load(sealed variant) SKIPPED: save_to failed: {err}");
+        }
+    }
+    let start = std::time::Instant::now();
+    let engine = DownloadEngine::new(
+        tokio::runtime::Handle::current(),
+        &test_config(&dir),
+        engine_state.unwrap_or(loaded),
+        dir.join("state.toml"),
+    )
+    .expect("engine");
+    let construct_elapsed = start.elapsed();
+    eprintln!(
+        "state-load engine-construction rows={count} construct={:?} rows/sec={:.0}",
+        construct_elapsed,
+        count as f64 / construct_elapsed.as_secs_f64()
+    );
+    drop(engine);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Measurement harness (R17, Item 137): times
+/// `add_downloads_batch_detailed` for 200 distinct URLs against a
+/// 10_000-row queue; prints total time, per-add average, and the
+/// created/error split so the PC reader can see which path dominated.
+///
+/// Variant A (as briefed): 9_900 `Completed` + 100 `Paused` at the default
+/// 10_000-row intake cap — every add prunes the oldest `Completed` row to
+/// make room, so the timing includes at-cap prune/evict work.
+/// Variant B: 10_000 `Paused` with the test-only `item_cap` raised (the
+/// `intake_cap_*` tests set it the same way), so neither pruning nor a
+/// `QueueFull` refusal occurs — pure intake-into-history cost. (At the
+/// default cap an all-`Paused` 10k queue would refuse every add, timing
+/// only the refusal path, so it is not measured as-is.)
+/// Run with: cargo test --release --lib measure_batch_intake_cost -- --ignored --nocapture
+#[tokio::test]
+#[ignore = "measurement harness; run with --ignored --nocapture"]
+async fn measure_batch_intake_cost() {
+    let dir = fresh_dir("batch_intake_measure");
+    for (variant, (label, completed, paused, raise_cap)) in [
+        (
+            "A 9900 Completed + 100 Paused @ default cap (prunes oldest Completed per add)",
+            9_900usize,
+            100usize,
+            false,
+        ),
+        (
+            "B 10000 Paused, item_cap raised (no prune/refusal)",
+            0usize,
+            10_000usize,
+            true,
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let preloaded = completed + paused;
+        let mut items = Vec::with_capacity(preloaded);
+        for i in 0..completed {
+            items.push(capped_row(&dir, i as u64 + 1, DownloadStatus::Completed));
+        }
+        for i in 0..paused {
+            items.push(capped_row(
+                &dir,
+                (completed + i) as u64 + 1,
+                DownloadStatus::Paused,
+            ));
+        }
+        let persisted = PersistedState {
+            items,
+            ..Default::default()
+        };
+        let engine = DownloadEngine::new(
+            tokio::runtime::Handle::current(),
+            &test_config(&dir),
+            persisted,
+            dir.join("state.toml"),
+        )
+        .expect("engine");
+        if raise_cap {
+            engine.state.lock().expect("state lock").item_cap = 20_000;
+        }
+        let requests: Vec<AddDownloadRequest> = (0..200)
+            .map(|i| AddDownloadRequest {
+                url: format!("http://127.0.0.1:1/intake-v{variant}-{i}.bin"),
+                filename: Some(format!("intake-v{variant}-{i}.bin")),
+                ..Default::default()
+            })
+            .collect();
+        let start = std::time::Instant::now();
+        let results = engine.add_downloads_batch_detailed(requests);
+        let elapsed = start.elapsed();
+        let created = results
+            .iter()
+            .filter(|(_, result)| matches!(result, Ok(AddOutcome::Created(_))))
+            .count();
+        let errors = results.iter().filter(|(_, result)| result.is_err()).count();
+        eprintln!(
+            "batch-intake[{label}] preloaded={preloaded} urls=200 total={:?} per-add avg={:?} created={created} errors={errors} snapshot_rows={}",
+            elapsed,
+            elapsed / 200,
+            engine.snapshot().items.len()
         );
     }
     let _ = fs::remove_dir_all(&dir);
