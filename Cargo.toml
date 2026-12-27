@@ -1,6 +1,6 @@
 [package]
 name = "leanget"
-version = "0.5.4"
+version = "1.0.0"
 edition = "2024"
 license = "GPL-3.0-only"
 build = "build.rs"

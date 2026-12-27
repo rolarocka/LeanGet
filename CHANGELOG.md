@@ -8,6 +8,13 @@ shipped in the next published release; they are kept here so the history has
 no gaps. Internal process references are intentionally omitted from new
 entries.
 
+## [1.0.0] - 2026-12-27
+
+### Added
+- **Security and robustness hardening:** IPC/discovery trust now verifies the claim owner (pid + start time) and deletes stale claims through the verified handle; discovery files owned by BUILTIN\Administrators are accepted only with the exact protected current-user+SYSTEM DACL template; staged update packages are sealed against their pending record and quarantined on mismatch; redirect handling refuses public-to-private downgrade hops and cross-origin credential leakage; extraction writes through open handles with reparse-point refusal at download, extraction, update and diag paths; Remote ZIP streaming through bounded range requests with preview-accurate dedup display paths and CRC-verified extraction.
+- **Engine and transfer improvements:** site-rule segment caps re-matched against the redirect target after probing (most-specific rule wins), batch intake with a revision watermark that survives relinks, per-host 429/503 throttling with bounded backoff, heartbeat-refreshed discovery claims, and a debounced config/state persister that detaches a wedged fsync instead of hanging shutdown.
+- **Update checks:** strict MAJOR.MINOR.PATCH parsing for release tags (malformed components, extra parts and invalid prerelease suffixes never prompt) with full prerelease precedence, monotonic signed-feed enforcement, and display-safe tag rendering.
+
 ## [0.5.4] - 2026-12-25
 
 ### Fixed
