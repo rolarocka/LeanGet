@@ -387,7 +387,7 @@ impl MainView {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let state = self.zip_preview.current()?;
-        let entry_count = state.entries.len();
+        let entry_count = state.entries().len();
         let loading = state.loading;
         let extracting = state.extracting;
         let is_error = state.error.is_some();
@@ -395,7 +395,7 @@ impl MainView {
         // fields are still at their loading-time `None` defaults).
         let identity_unverified = !loading
             && !is_error
-            && archive_identity_unverified(state.validator.as_deref(), state.total_bytes);
+            && archive_identity_unverified(state.validator(), state.total_bytes());
         // One owned copy each, borrowed from the preview state: the
         // old String clones added a second copy when converting to
         // SharedString, and the tooltip clones below are refcounts.

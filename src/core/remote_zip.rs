@@ -44,6 +44,10 @@ pub const MAX_SELECTIVE_ENTRY_BYTES: u64 = 512 * 1024 * 1024;
 /// Total uncompressed bytes one selective extraction may write across all selected entries,
 /// matching the automatic extractor's 16 GiB cap so "select all" cannot fill the disk.
 pub const MAX_SELECTIVE_TOTAL_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+/// Unselectable reason shown when an entry would push the CURRENT selection over
+/// [`MAX_SELECTIVE_TOTAL_BYTES`] (LG-R20-001). Deliberately not part of the static
+/// preview fate: deselecting earlier entries frees budget and clears this reason.
+pub const OVER_BUDGET_REASON: &str = "Over the 16 GiB extraction budget";
 const CD_HEADER_SIG: &[u8; 4] = b"PK\x01\x02";
 const CD_FIXED_LEN: usize = 46;
 const LOCAL_HEADER_SIG: &[u8; 4] = b"PK\x03\x04";
@@ -314,17 +318,21 @@ fn split_existing_suffix_mirror(stem: &str) -> (&str, u32) {
     }
 }
 
-/// Computes the preview fate of every entry in index order (LG-R13-007/008):
+/// Computes the STATIC preview fate of every entry in index order (LG-R13-007/008):
 /// inherent selectability, `safe_archive_target` validity (traversal, depth and length
 /// caps — checked against an empty root, so the destination folder's own length is not
-/// counted here; extraction still re-validates with the real root), a cumulative budget
-/// of [`MAX_SELECTIVE_TOTAL_BYTES`] over the entries accepted so far, and sanitized-name
+/// counted here; extraction still re-validates with the real root), and sanitized-name
 /// collision deduplication mirroring the publish-time claim loop. Entries failing any
 /// check get a reason and are not selectable; collisions are resolved by the deduped
 /// final name and stay selectable, exactly as the claim loop would publish them.
+///
+/// The cumulative [`MAX_SELECTIVE_TOTAL_BYTES`] budget is deliberately NOT a static
+/// fate (LG-R20-001): it is evaluated dynamically against the current selection in
+/// `ZipPreview` (`entry_selectable` / `toggle` / `select_all`), so deselecting an
+/// earlier large entry frees budget for later entries. The extractor rechecks the
+/// budget over the actually-selected subset regardless.
 pub fn preview_entry_infos(entries: &[RemoteZipEntry]) -> Vec<PreviewEntryInfo> {
     let mut dedup = PreviewDedup::default();
-    let mut accepted_total: u64 = 0;
     entries
         .iter()
         .map(|entry| {
@@ -346,12 +354,6 @@ pub fn preview_entry_infos(entries: &[RemoteZipEntry]) -> Vec<PreviewEntryInfo> 
                     unselectable_reason: Some("Unsafe path"),
                 };
             };
-            if accepted_total.saturating_add(entry.uncompressed_size) > MAX_SELECTIVE_TOTAL_BYTES {
-                return PreviewEntryInfo {
-                    display_path,
-                    unselectable_reason: Some("Over the 16 GiB extraction budget"),
-                };
-            }
             let parent = target.parent().unwrap_or_else(|| Path::new(""));
             let file_name = target
                 .file_name()
@@ -359,7 +361,6 @@ pub fn preview_entry_infos(entries: &[RemoteZipEntry]) -> Vec<PreviewEntryInfo> 
                 .unwrap_or_default();
             let claimed = dedup_preview_path(parent, &file_name, &mut dedup);
             dedup.register_claimed(&claimed);
-            accepted_total = accepted_total.saturating_add(entry.uncompressed_size);
             PreviewEntryInfo {
                 display_path: claimed.to_string_lossy().into_owned().into(),
                 unselectable_reason: None,
