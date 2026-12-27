@@ -1364,6 +1364,122 @@ async fn extraction_success_is_persisted_before_completion_and_not_repeated_afte
     let _ = fs::remove_dir_all(&dir);
 }
 
+// LG-R13 rehash: a row persisted with `sha256_verified = Some(true)` and extraction
+// still pending must be re-hashed on resume when no handle proves the verdict is
+// fresh (cross-run resume). A same-size valid archive swapped in between runs then
+// settles via the existing mismatch path (no extraction, archive kept), while the
+// untouched control file still re-verifies and extracts.
+#[tokio::test]
+async fn a_resumed_verified_row_rehashes_and_blocks_a_swapped_archive() {
+    fn stored_zip(payload: &[u8], comment_len: usize) -> Vec<u8> {
+        use std::io::{Cursor, Write as _};
+        let mut buf = Cursor::new(Vec::new());
+        {
+            let mut writer = zip::ZipWriter::new(&mut buf);
+            let options = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            writer.start_file("inner.txt", options).expect("zip entry");
+            writer.write_all(payload).expect("zip write");
+            if comment_len > 0 {
+                writer
+                    .set_comment("x".repeat(comment_len))
+                    .expect("zip comment");
+            }
+            let _ = writer.finish().expect("zip finish");
+        }
+        buf.into_inner()
+    }
+
+    let (dir, held, body) = interrupted_in_post_processing("resume_rehash_swap", true).await;
+    let mut persisted = PersistedState::load_from(&dir.join("state.toml"));
+    assert_eq!(persisted.post_processing.len(), 1);
+    persisted.items[0].sha256_verified = Some(true);
+    assert!(!persisted.items[0].post_extract_done);
+    let target = persisted.items[0].target_path.clone();
+
+    // Same-size valid ZIP with different content: stored bytes shrink 1:1 with the
+    // payload, and any shortfall is padded into the archive comment.
+    let mut swapped_payload = b"other payload".to_vec();
+    let mut swapped = stored_zip(&swapped_payload, 0);
+    while swapped.len() > body.len() {
+        swapped_payload.pop().expect("payload to shrink");
+        swapped = stored_zip(&swapped_payload, 0);
+    }
+    if swapped.len() < body.len() {
+        swapped = stored_zip(&swapped_payload, body.len() - swapped.len());
+    }
+    assert_eq!(swapped.len(), body.len(), "swap must be same-size");
+    assert_ne!(swapped, body, "swap must differ from the verified archive");
+    fs::write(&target, &swapped).expect("swap target");
+
+    let engine = restart(&dir, persisted);
+    let mut rx = engine.subscribe();
+    let id = engine.snapshot().items[0].id;
+    assert_eq!(engine.resume_interrupted_post_processing(), 0);
+    let done = wait_for_item_within(
+        &mut rx,
+        id,
+        |item| {
+            item.status == DownloadStatus::Completed
+                && item.sha256_verified.is_some()
+                && item.post_extract_done
+        },
+        10,
+    )
+    .await
+    .expect("rehash settles the resumed row");
+    assert_eq!(done.sha256_verified, Some(false));
+    assert_eq!(
+        done.extract_error.as_deref(),
+        Some("skipped: SHA-256 verification failed")
+    );
+    assert!(done.post_extract_done);
+    assert!(
+        !dir.join("bundle").exists(),
+        "swapped archive must not be extracted"
+    );
+    assert_eq!(
+        fs::read(&target).expect("archive kept"),
+        swapped,
+        "swapped archive must stay on disk unextracted and unrecycled"
+    );
+    drop(held);
+    let _ = fs::remove_dir_all(&dir);
+
+    // Control: the untouched file still re-verifies and extracts on resume.
+    let (dir, held, body) = interrupted_in_post_processing("resume_rehash_control", true).await;
+    let mut persisted = PersistedState::load_from(&dir.join("state.toml"));
+    assert_eq!(persisted.post_processing.len(), 1);
+    persisted.items[0].sha256_verified = Some(true);
+    assert!(!persisted.items[0].post_extract_done);
+
+    let engine = restart(&dir, persisted);
+    let mut rx = engine.subscribe();
+    let id = engine.snapshot().items[0].id;
+    assert_eq!(engine.resume_interrupted_post_processing(), 0);
+    let done = wait_for_item_within(
+        &mut rx,
+        id,
+        |item| item.status == DownloadStatus::Completed && item.post_extract_done,
+        10,
+    )
+    .await
+    .expect("control resume finishes");
+    assert_eq!(done.sha256_verified, Some(true));
+    assert_eq!(done.extract_error, None);
+    assert_eq!(
+        fs::read(dir.join("bundle").join("inner.txt")).expect("extracted"),
+        b"inner payload"
+    );
+    assert_eq!(
+        fs::read(&done.target_path).expect("archive kept"),
+        body,
+        "untouched archive must survive the control resume"
+    );
+    drop(held);
+    let _ = fs::remove_dir_all(&dir);
+}
+
 // RB-16: giving up on interrupted post-processing must be visible on the row (hash/
 // extraction were requested but abandoned), not just in the log.
 #[tokio::test]
