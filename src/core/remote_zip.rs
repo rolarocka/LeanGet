@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use bytes::Bytes;
 use reqwest::header::{
     ACCEPT_ENCODING, CONTENT_LENGTH, CONTENT_RANGE, DATE, ETAG, HeaderMap, IF_RANGE, LAST_MODIFIED,
     RANGE,
@@ -1061,17 +1062,17 @@ pub struct ExtractDestination<'a> {
 /// comes from the channel capacity, so peak memory stays at a few chunks instead of the whole
 /// compressed and uncompressed entry.
 struct ChannelReader {
-    rx: mpsc::Receiver<Result<Vec<u8>, RemoteZipError>>,
-    pending: Vec<u8>,
+    rx: mpsc::Receiver<Result<Bytes, RemoteZipError>>,
+    pending: Bytes,
     pos: usize,
     terminal: Option<RemoteZipError>,
 }
 
 impl ChannelReader {
-    fn new(rx: mpsc::Receiver<Result<Vec<u8>, RemoteZipError>>) -> Self {
+    fn new(rx: mpsc::Receiver<Result<Bytes, RemoteZipError>>) -> Self {
         Self {
             rx,
-            pending: Vec::new(),
+            pending: Bytes::new(),
             pos: 0,
             terminal: None,
         }
@@ -1110,7 +1111,7 @@ impl Read for ChannelReader {
                 self.pos += take;
                 return Ok(take);
             }
-            self.pending.clear();
+            self.pending = Bytes::new();
             self.pos = 0;
             match self.rx.blocking_recv() {
                 Some(Ok(chunk)) => {
@@ -1252,7 +1253,7 @@ fn write_entry_from_stream(
     dest_root: &Path,
     target: PathBuf,
     zone: Option<&ZoneMark>,
-    rx: mpsc::Receiver<Result<Vec<u8>, RemoteZipError>>,
+    rx: mpsc::Receiver<Result<Bytes, RemoteZipError>>,
 ) -> Result<PathBuf, RemoteZipError> {
     let parent = target
         .parent()
@@ -1360,7 +1361,7 @@ async fn stream_entry_payload(
     expected_len: u64,
     body_timeout: Duration,
     cancel: &watch::Receiver<()>,
-    tx: mpsc::Sender<Result<Vec<u8>, RemoteZipError>>,
+    tx: mpsc::Sender<Result<Bytes, RemoteZipError>>,
 ) {
     if let Some(declared) = response
         .headers()
@@ -1400,7 +1401,8 @@ async fn stream_entry_payload(
                     actual: sent,
                 });
             }
-            if chunk_tx.send(Ok(chunk.to_vec())).await.is_err() {
+            // `chunk` is already a `Bytes`; forward it zero-copy (no `to_vec`).
+            if chunk_tx.send(Ok(chunk)).await.is_err() {
                 return Err(RemoteZipError::Cancelled);
             }
         }

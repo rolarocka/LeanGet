@@ -2504,6 +2504,7 @@ dependencies = [
 name = "leanget"
 version = "0.5.1"
 dependencies = [
+ "bytes",
  "embed-resource",
  "flate2",
  "futures-util",
