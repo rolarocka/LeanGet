@@ -16,7 +16,7 @@ use crate::core::hash::{compute_sha256_hex, extract_sha256_from_text};
 use crate::core::model::{
     AddDownloadRequest, DownloadId, DownloadItem, DownloadStatus, EngineSnapshot,
 };
-use crate::core::remote_zip::preview_entry_infos;
+use crate::core::remote_zip::{RemoteZipIndex, preview_entry_infos};
 use crate::io::win32_window::{
     TaskbarProgress, TaskbarProgressState, apply_window_backdrop, extend_frame_into_client_area,
     flash_taskbar_icon, is_window_minimized, set_immersive_dark_mode,
@@ -1276,7 +1276,7 @@ impl MainView {
                         // the full inspection below — a cancelled preview's closed
                         // watch aborts that inspection at once, so nothing leaks.
                         let mut reused = None;
-                        if let Some(mut cached) = cached_index {
+                        if let Some(cached) = cached_index {
                             if let Ok((validator, total_bytes)) = engine
                                 .revalidate_remote_zip(
                                     &url,
@@ -1287,19 +1287,36 @@ impl MainView {
                                 )
                                 .await
                             {
-                                cached.validator = validator;
-                                cached.total_bytes = total_bytes;
-                                reused = Some(cached);
+                                // LG-R20-005: `cached` is the cache's shared Arc.
+                                // Reuse it as-is when revalidation confirms the
+                                // same identity; only a changed identity pays for
+                                // a fresh Arc (the cached entry keeps its own).
+                                reused = Some(
+                                    if validator == cached.validator
+                                        && total_bytes == cached.total_bytes
+                                    {
+                                        cached
+                                    } else {
+                                        Arc::new(RemoteZipIndex {
+                                            entries: cached.entries.clone(),
+                                            validator,
+                                            total_bytes,
+                                        })
+                                    },
+                                );
                             }
                         }
                         match reused {
                             Some(index) => Ok(index),
-                            None => engine.inspect_remote_zip(&url, &headers, &cancel_rx).await,
+                            None => engine
+                                .inspect_remote_zip(&url, &headers, &cancel_rx)
+                                .await
+                                .map(Arc::new),
                         }
                     });
                     // LG-R15-003: compute the preview fates here, on the background
                     // executor, so the UI-thread callback below only assigns them.
-                    // The inspected index is moved (not cloned) into this spawn, so
+                    // The inspected index arrives as a shared `Arc` (LG-R20-005);
                     // borrowing its entries for the fates costs no entry clone.
                     inspected.map(|index| {
                         let preview_infos = preview_entry_infos(&index.entries);
@@ -1316,22 +1333,24 @@ impl MainView {
                         // PREVCACHE-001: remember this index for the next open of the
                         // same URL+headers (stored before `current_mut()` below, which
                         // would borrow the controller).
+                        // LG-R20-005: both the cache and the preview hold the same
+                        // `Arc<RemoteZipIndex>` — refcount clones, no deep copy.
                         this.zip_preview.store_cache(
                             cache_url.clone(),
                             headers_hash,
-                            index.clone(),
+                            Arc::clone(&index),
                         );
                         if let Some(state) = this.zip_preview.current_mut() {
                             state.loading = false;
                             // LG-R13-007/008 + LG-R15-003: the preview fates (unsafe
-                            // target, cumulative budget, sanitized deduped names) were
-                            // computed in the background spawn above; assigning them
-                            // here keeps this UI-thread callback free of that work.
-                            // Then preselect everything selectable.
-                            state.set_entries_precomputed(index.entries, preview_infos);
+                            // target, sanitized deduped names; the budget is dynamic
+                            // selection state, LG-R20-001) were computed in the
+                            // background spawn above; assigning them here keeps this
+                            // UI-thread callback free of that work. Validator/total
+                            // ride along inside the shared index. Then preselect
+                            // everything selectable.
+                            state.set_entries_precomputed(index, preview_infos);
                             state.select_all();
-                            state.validator = index.validator;
-                            state.total_bytes = index.total_bytes;
                         }
                     }
                     Err(err) => {
@@ -1369,7 +1388,7 @@ impl MainView {
 
     fn select_no_zip_entries(&mut self, cx: &mut Context<Self>) {
         if let Some(state) = self.zip_preview.current_mut() {
-            state.selected.clear();
+            state.clear_selection();
         }
         cx.notify();
     }
@@ -1390,8 +1409,8 @@ impl MainView {
 
         let url = state.url.clone();
         let headers = state.headers.clone();
-        let validator = state.validator.clone();
-        let total_bytes = state.total_bytes;
+        let validator = state.validator().map(str::to_string);
+        let total_bytes = state.total_bytes();
         let request_id = state.request_id;
         let cancel_rx = state.cancel_receiver();
         let zip_name = if state.display_name.trim().is_empty() {

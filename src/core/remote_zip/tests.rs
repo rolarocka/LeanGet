@@ -839,8 +839,9 @@ fn deflated_entry_surfaces_trailing_body_length_mismatch() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-// LG-R13-007/008: preview fates mark unsafe/over-budget entries unselectable and
-// render the sanitized, deduped final relative path.
+// LG-R13-007/008: preview fates mark unsafe entries unselectable and render the
+// sanitized, deduped final relative path. The extraction budget is dynamic
+// selection state (LG-R20-001), not a static fate.
 #[test]
 fn preview_infos_reject_traversal_and_over_deep_targets() {
     let deep = format!("{}/leaf.txt", vec!["d"; 65].join("/"));
@@ -856,8 +857,13 @@ fn preview_infos_reject_traversal_and_over_deep_targets() {
     assert_eq!(&*infos[2].display_path, "ok.txt");
 }
 
+// LG-R20-001: the budget is no longer a static fate — every statically-safe entry
+// keeps `unselectable_reason: None` here, however far past 16 GiB the archive runs.
+// The dynamic, selection-relative budget lives in `ZipPreview` (see
+// `deselecting_frees_budget_for_later_entries` in `ui::zip_preview::tests`); the
+// extractor still rechecks the selected subset.
 #[test]
-fn preview_infos_enforce_the_cumulative_extraction_budget() {
+fn preview_infos_carry_no_static_budget_fate() {
     let entries: Vec<RemoteZipEntry> = (0..34)
         .map(|i| {
             let mut entry = stored_entry(&format!("f{i}.bin"), 0);
@@ -865,18 +871,11 @@ fn preview_infos_enforce_the_cumulative_extraction_budget() {
             entry
         })
         .collect();
-    // Exactly 32 entries of 512 MiB fill the 16 GiB budget (indices 0..31 accepted);
-    // index 32 already overflows, as does every entry after it.
     assert_eq!(entries.len(), 34);
     let infos = preview_entry_infos(&entries);
-    assert_eq!(infos[31].unselectable_reason, None);
-    assert_eq!(
-        infos[32].unselectable_reason,
-        Some("Over the 16 GiB extraction budget")
-    );
-    assert_eq!(
-        infos[33].unselectable_reason,
-        Some("Over the 16 GiB extraction budget")
+    assert!(
+        infos.iter().all(|info| info.unselectable_reason.is_none()),
+        "budget must not be baked into the static preview fate (LG-R20-001)"
     );
 }
 
