@@ -973,3 +973,234 @@ fn response_lines_accept_max_plus_newline_and_reject_one_byte_more() {
         "{\"ok\":true}"
     );
 }
+
+// LG-R16-002 corpus: malformed pipe input must be refused (or, where the IPC
+// boundary deliberately defers to the engine, passed through unchanged) —
+// never panic. The pipeline mirrors `serve_connection`:
+// `append_request_chunk` -> `request_line_from_bytes` -> `decode_request`
+// -> `sanitize_remote_command`. `decode_request` takes `&str`, so invalid
+// UTF-8 enters through `request_line_from_bytes`, exactly as on the pipe.
+// `add_download_inner` is not reached: the IPC harness has no engine
+// fixture, so userinfo/fragment/scheme stripping and filename sanitizing
+// downstream of this boundary stay out of scope here.
+
+fn corpus_decode_and_sanitize(line: &str) -> Result<IpcCommand, String> {
+    let cmd = decode_request(line)
+        .map_err(|refused| refused.error.unwrap_or_else(|| "refused".into()))?;
+    sanitize_remote_command(cmd)
+}
+
+fn corpus_pipeline_line(line: &str) -> Result<IpcCommand, String> {
+    let mut acc = Vec::new();
+    append_request_chunk(&mut acc, line.as_bytes()).map_err(|e| e.to_string())?;
+    let line = request_line_from_bytes(acc).map_err(|e| e.to_string())?;
+    corpus_decode_and_sanitize(&line)
+}
+
+fn corpus_pipeline_bytes(bytes: &[u8]) -> Result<IpcCommand, String> {
+    let mut acc = Vec::new();
+    append_request_chunk(&mut acc, bytes).map_err(|e| e.to_string())?;
+    let line = request_line_from_bytes(acc).map_err(|e| e.to_string())?;
+    corpus_decode_and_sanitize(&line)
+}
+
+#[test]
+fn corpus_protocol_version_shapes_are_refused_without_panic() {
+    // Every non-u64>=1 "v" shape is a protocol refusal (F2), never silently v1:
+    // floats (integral or not), negatives, zero, >u64::MAX, and non-numbers.
+    for line in [
+        r#"{"cmd":"ping","v":1.0}"#,
+        r#"{"cmd":"ping","v":1.5}"#,
+        r#"{"cmd":"ping","v":1e2}"#,
+        r#"{"cmd":"ping","v":-1}"#,
+        r#"{"cmd":"ping","v":0}"#,
+        r#"{"cmd":"ping","v":99999999999999999999999999}"#, // > u64::MAX
+        r#"{"cmd":"ping","v":"1"}"#,
+        r#"{"cmd":"ping","v":null}"#,
+        r#"{"cmd":"ping","v":true}"#,
+        r#"{"cmd":"ping","v":[1]}"#,
+        r#"{"cmd":"ping","v":{"n":1}}"#,
+        r#"{"cmd":"ping","v":2}"#, // well-formed but newer than IPC_PROTOCOL_VERSION
+    ] {
+        let err = corpus_pipeline_line(line).expect_err("corpus protocol shape must be refused");
+        assert!(err.contains("protocol"), "{line}: {err}");
+    }
+    // Legacy paths stay open: a missing "v" is protocol 1, and v=1 is accepted.
+    assert!(matches!(
+        corpus_pipeline_line(r#"{"cmd":"ping"}"#),
+        Ok(IpcCommand::Ping)
+    ));
+    assert!(matches!(
+        corpus_pipeline_line(r#"{"cmd":"ping","v":1}"#),
+        Ok(IpcCommand::Ping)
+    ));
+    assert!(matches!(
+        corpus_pipeline_line(r#"{"cmd":"add_download","url":"https://example.com/a.zip"}"#),
+        Ok(IpcCommand::AddDownload(_))
+    ));
+}
+
+#[test]
+fn corpus_duplicate_keys_keep_last_wins_and_never_panic() {
+    // serde_json::Value keeps the last duplicate (decode_request documents
+    // this); pin both orders so a parser swap cannot silently flip the winner.
+    assert!(matches!(
+        corpus_pipeline_line(r#"{"cmd":"ping","v":2,"v":1}"#),
+        Ok(IpcCommand::Ping)
+    ));
+    let err = corpus_pipeline_line(r#"{"cmd":"ping","v":1,"v":2}"#)
+        .expect_err("the last v (2) must win and be refused as newer");
+    assert!(err.contains("protocol"), "{err}");
+    assert!(matches!(
+        corpus_pipeline_line(r#"{"cmd":"ping","cmd":"show_main","v":1}"#),
+        Ok(IpcCommand::ShowMain)
+    ));
+    assert!(matches!(
+        corpus_pipeline_line(r#"{"cmd":"show_main","cmd":"ping","v":1}"#),
+        Ok(IpcCommand::Ping)
+    ));
+    match corpus_pipeline_line(
+        r#"{"cmd":"add_download","v":1,"url":"https://example.com/first.zip","url":"https://example.com/second.zip"}"#,
+    ) {
+        Ok(IpcCommand::AddDownload(req)) => {
+            assert_eq!(req.url, "https://example.com/second.zip")
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
+#[test]
+fn corpus_batch_shapes_and_deep_nesting_are_refused_without_panic() {
+    // 201 items over the wire: decode succeeds, sanitize refuses the batch
+    // whole (never silently truncates to the cap).
+    let items = (0..=MAX_BATCH_IPC_ITEMS)
+        .map(|i| format!(r#"{{"url":"https://example.com/{i}.zip"}}"#))
+        .collect::<Vec<_>>()
+        .join(",");
+    let line = format!(r#"{{"cmd":"add_batch","v":1,"items":[{items}]}}"#);
+    let err = corpus_pipeline_line(&line).expect_err("201 items must be refused whole");
+    assert!(err.contains("limit is 200"), "{err}");
+
+    // Non-object batch items, a non-array items field, and missing items
+    // all fail at decode.
+    for line in [
+        r#"{"cmd":"add_batch","v":1,"items":[1,"x",null,true,[]]}"#,
+        r#"{"cmd":"add_batch","v":1,"items":{"url":"https://example.com/a.zip"}}"#,
+        r#"{"cmd":"add_batch","v":1}"#, // items is required
+    ] {
+        assert!(corpus_pipeline_line(line).is_err(), "{line}");
+    }
+
+    // ~100 levels of nesting where a string belongs: parses as a value, then
+    // fails the typed field (no stack overflow in decode/sanitize).
+    let nested = format!("{}{}", "[".repeat(100), "]".repeat(100));
+    let line = format!(r#"{{"cmd":"add_download","v":1,"url":{nested}}}"#);
+    assert!(
+        corpus_pipeline_line(&line).is_err(),
+        "nested url must be refused"
+    );
+    // Far past serde_json's recursion limit the value parse itself refuses.
+    let deep = format!("{}{}", "[".repeat(300), "]".repeat(300));
+    let line = format!(r#"{{"cmd":"ping","v":1,"x":{deep}}}"#);
+    assert!(
+        corpus_pipeline_line(&line).is_err(),
+        "over-limit nesting must be refused"
+    );
+}
+
+#[test]
+fn corpus_oversized_lines_and_invalid_utf8_are_refused_without_panic() {
+    // A ~256 KiB single field pushes the whole line over the framing cap
+    // (MAX_PIPE_REQUEST_BYTES), so the pipe refuses it before decode.
+    let huge = "a".repeat(256 * 1024);
+    let line = format!(
+        r#"{{"cmd":"add_download","v":1,"url":"https://example.com/a.zip","filename":"{huge}"}}"#
+    );
+    let err = corpus_pipeline_line(&line).expect_err("over-cap line must be refused");
+    assert!(err.contains("maximum size"), "{err}");
+
+    // Exactly at the cap the same shape is accepted end to end...
+    let with_pad = |pad: &str| {
+        format!(
+            r#"{{"cmd":"add_download","v":1,"url":"https://example.com/a.zip","filename":"{pad}"}}"#
+        )
+    };
+    let overhead = with_pad("").len();
+    let at_cap = with_pad(&"a".repeat(MAX_PIPE_REQUEST_BYTES - overhead));
+    assert_eq!(at_cap.len(), MAX_PIPE_REQUEST_BYTES);
+    assert!(matches!(
+        corpus_pipeline_line(&at_cap),
+        Ok(IpcCommand::AddDownload(_))
+    ));
+    // ...and one byte more is not (framing refuses; decode is never reached).
+    let over_cap = with_pad(&"a".repeat(MAX_PIPE_REQUEST_BYTES - overhead + 1));
+    assert!(corpus_pipeline_line(&over_cap).is_err());
+
+    // Invalid UTF-8 cannot reach decode_request (&str): the byte seam refuses
+    // it as InvalidData, never lossy-parses. Valid bytes still decode.
+    let err = corpus_pipeline_bytes(&[b'{', 0xFF, 0xFE, b'}']).expect_err("invalid UTF-8");
+    assert!(err.contains("UTF-8"), "{err}");
+    let err = corpus_pipeline_bytes(b"{\"cmd\":\"ping\",\"x\":\"\xc3\x28\"}")
+        .expect_err("truncated UTF-8 sequence");
+    assert!(err.contains("UTF-8"), "{err}");
+    assert!(matches!(
+        corpus_pipeline_bytes(br#"{"cmd":"ping","v":1}"#),
+        Ok(IpcCommand::Ping)
+    ));
+}
+
+#[test]
+fn corpus_hostile_url_and_filename_hints_reach_sanitize_without_panic() {
+    // Boundary note: decode+sanitize deliberately do not rewrite url/filename.
+    // Userinfo stripping, fragment dropping, scheme checks and Windows
+    // filename sanitizing happen in `add_download_inner` / filename
+    // resolution downstream (not reached here — no engine fixture in the IPC
+    // harness). This pins that hostile shapes arrive intact and inert for
+    // that downstream boundary; sanitize still strips the engine-internal
+    // fields. The " (9999999999)" suffix is a u32-overflow counter there and
+    // falls back to counter 1 (split_existing_suffix), never a panic.
+    match corpus_pipeline_line(
+        r#"{"cmd":"add_download","v":1,"url":"https://user:pass@example.com/a.zip#frag","filename":"a (9999999999)\u0001\u001f.zip","target_dir":"C:\\evil","expected_sha256":"aa","force_duplicate":true}"#,
+    ) {
+        Ok(IpcCommand::AddDownload(req)) => {
+            assert_eq!(req.url, "https://user:pass@example.com/a.zip#frag");
+            assert_eq!(
+                req.filename.as_deref(),
+                Some("a (9999999999)\u{1}\u{1f}.zip")
+            );
+            assert!(req.target_dir.is_none(), "target_dir must be stripped");
+            assert!(
+                req.expected_sha256.is_none(),
+                "expected_sha256 must be stripped"
+            );
+            assert!(!req.force_duplicate, "force_duplicate must be cleared");
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+
+    // Counter-shaped filename hints at and past the u32 boundary stay inert.
+    for name in [
+        "a (4294967295).zip",
+        "a (4294967296).zip",
+        "a (9999999999).zip",
+        "a (((1))).zip",
+    ] {
+        let line = format!(
+            r#"{{"cmd":"add_download","v":1,"url":"https://example.com/a.zip","filename":"{name}"}}"#
+        );
+        assert!(
+            matches!(corpus_pipeline_line(&line), Ok(IpcCommand::AddDownload(_))),
+            "{name}"
+        );
+    }
+
+    // A raw (unescaped) control char inside a JSON string is invalid JSON.
+    let raw = format!(
+        "{{\"cmd\":\"add_download\",\"v\":1,\"url\":\"https://example.com/a.zip\",\"filename\":\"a{}.zip\"}}",
+        '\u{1}'
+    );
+    assert!(
+        corpus_pipeline_line(&raw).is_err(),
+        "raw control char must be refused"
+    );
+}
