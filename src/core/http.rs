@@ -736,6 +736,30 @@ pub(in crate::core) fn rate_limit_delay(
     })
 }
 
+/// True when a probe failure message reports an HTTP 429/503 throttle. `describe_status`
+/// prefixes every status message with `HTTP <code>`, so the prefix check is stable within
+/// this module; transport errors never carry it (LG-R13-002).
+fn is_rate_limited_probe_error(msg: &str) -> bool {
+    msg.starts_with("HTTP 429") || msg.starts_with("HTTP 503")
+}
+
+/// Merges a HEAD result with a non-segmented range-probe result (LG-R13-002). The probe ran
+/// after HEAD, so a total it carries (GET `Content-Length` on a 200, `Content-Range` total
+/// on a 206) is fresher than the HEAD `Content-Length` and wins; validators keep preferring
+/// HEAD, which carried the original response's identity.
+fn merge_probe_results(head: ProbeResult, probe: ProbeResult) -> ProbeResult {
+    ProbeResult {
+        final_url: probe.final_url,
+        total_bytes: probe.total_bytes.or(head.total_bytes),
+        supports_ranges: false,
+        etag: head.etag.or(probe.etag),
+        last_modified: head.last_modified.or(probe.last_modified),
+        date: head.date.or(probe.date),
+        content_disposition: probe.content_disposition.or(head.content_disposition),
+        content_type: probe.content_type.or(head.content_type),
+    }
+}
+
 impl DownloadEngine {
     /// Sends a request while enforcing the header timeout and reacting to pause/removal. Redirects
     /// are followed manually so the full same-origin referrer and cookies are stripped before a
@@ -828,29 +852,52 @@ impl DownloadEngine {
             // RB-22: many servers honour Range requests but omit `Accept-Ranges` on HEAD.
             // Confirm with a one-byte Range GET before falling back to single-stream; the 206
             // Content-Range total is also fresher than the HEAD Content-Length (RB-20).
-            if !advertises_ranges
-                && head_probe
+            // LG-R13-001: also probe when HEAD advertises ranges but carries no usable size
+            // (missing Content-Length, or below the segment threshold) — such servers were
+            // previously settled as `supports_ranges = false` without ever being asked.
+            let total_unknown_or_segmentable = head_probe.total_bytes.is_none()
+                || advertises_ranges
+                || head_probe
                     .total_bytes
-                    .is_some_and(|n| n >= MULTI_SEGMENT_MIN_BYTES)
-            {
+                    .is_some_and(|n| n >= MULTI_SEGMENT_MIN_BYTES);
+            if !head_probe.supports_ranges && total_unknown_or_segmentable {
                 match self
                     .range_probe(item, Some(&head_probe.final_url), cancel_rx)
                     .await
                 {
                     Ok(probe) if probe.supports_ranges => return Ok(probe),
-                    Ok(probe) => {
-                        return Ok(ProbeResult {
-                            final_url: probe.final_url,
-                            total_bytes: head_probe.total_bytes.or(probe.total_bytes),
-                            supports_ranges: false,
-                            etag: head_probe.etag.or(probe.etag),
-                            last_modified: head_probe.last_modified.or(probe.last_modified),
-                            date: head_probe.date.or(probe.date),
-                            content_disposition: probe
-                                .content_disposition
-                                .or(head_probe.content_disposition),
-                            content_type: probe.content_type.or(head_probe.content_type),
-                        });
+                    Ok(probe) => return Ok(merge_probe_results(head_probe, probe)),
+                    Err(TaskAbort::Failed(msg)) if is_rate_limited_probe_error(&msg) => {
+                        // LG-R13-002: a 429/503 on the confirmation probe must not fall
+                        // through to an instant body GET against a throttling host. Wait
+                        // one `rate_limit_delay` backoff (cancellable, mirroring the
+                        // single-stream retry in `task.rs`) and probe once more; only a
+                        // second failure keeps the HEAD result.
+                        self.record_host_throttle(&head_probe.final_url, 1);
+                        let mut cancel = cancel_rx.clone();
+                        tokio::select! {
+                            biased;
+                            _ = cancel.changed() => match *cancel.borrow() {
+                                StopReason::Pause => return Err(TaskAbort::Paused),
+                                StopReason::CancelRemove => return Err(TaskAbort::Removed),
+                                StopReason::Running | StopReason::CancelPostProcessing => {
+                                    return Err(TaskAbort::Failed(
+                                        "download stop state changed unexpectedly".to_string(),
+                                    ));
+                                }
+                            },
+                            _ = tokio::time::sleep(rate_limit_delay(None, 0)) => {}
+                        }
+                        match self
+                            .range_probe(item, Some(&head_probe.final_url), cancel_rx)
+                            .await
+                        {
+                            Ok(probe) if probe.supports_ranges => return Ok(probe),
+                            Ok(probe) => return Ok(merge_probe_results(head_probe, probe)),
+                            // HEAD already succeeded; a failed confirmation keeps it.
+                            Err(TaskAbort::Failed(_)) => {}
+                            Err(abort) => return Err(abort),
+                        }
                     }
                     // HEAD already succeeded; a failed confirmation keeps the HEAD result.
                     Err(TaskAbort::Failed(_)) => {}

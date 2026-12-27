@@ -1134,14 +1134,11 @@ impl MainView {
                     state.loading = false;
                     match result {
                         Ok(index) => {
-                            state.selected = index
-                                .entries
-                                .iter()
-                                .enumerate()
-                                .filter(|(_, entry)| entry.is_selectable())
-                                .map(|(index, _)| index)
-                                .collect();
-                            state.entries = index.entries;
+                            // LG-R13-007/008: assign through `set_entries` so preview
+                            // fates (unsafe target, cumulative budget, sanitized deduped
+                            // names) are computed, then preselect everything selectable.
+                            state.set_entries(index.entries);
+                            state.select_all();
                             state.validator = index.validator;
                             state.total_bytes = index.total_bytes;
                         }

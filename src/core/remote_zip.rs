@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
 use std::future::Future;
 use std::io::{BufWriter, Read, Write};
@@ -95,6 +96,156 @@ impl RemoteZipEntry {
             && self.compressed_size <= MAX_SELECTIVE_ENTRY_BYTES
             && self.uncompressed_size <= MAX_SELECTIVE_ENTRY_BYTES
     }
+}
+
+/// Per-entry preview fate (LG-R13-007/008), computed once for the whole index so the picker
+/// can mark entries unselectable up front instead of failing only at extraction time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreviewEntryInfo {
+    /// Sanitized, collision-deduplicated relative path the entry will be written to
+    /// (mirrors the publish-time claim loop). The raw archive name when the target is
+    /// unsafe, so the user sees what the archive claimed.
+    pub display_path: String,
+    /// `Some(reason)` when the entry must not be selectable in the preview.
+    pub unselectable_reason: Option<&'static str>,
+}
+
+/// The inherent reason an entry fails [`RemoteZipEntry::is_selectable`], if any. Kept in
+/// the same condition order as `is_selectable` so the two never disagree.
+fn inherent_unselectable_reason(entry: &RemoteZipEntry) -> Option<&'static str> {
+    if entry.is_dir {
+        return Some("Directory");
+    }
+    if entry.is_symlink {
+        return Some("Symbolic link");
+    }
+    if entry.name.is_empty() {
+        return Some("Empty name");
+    }
+    if entry.flags & FLAG_ENCRYPTED != 0 {
+        return Some("Encrypted");
+    }
+    if !matches!(entry.method, METHOD_STORED | METHOD_DEFLATE) {
+        return Some("Unsupported compression");
+    }
+    if entry.compressed_size > MAX_SELECTIVE_ENTRY_BYTES
+        || entry.uncompressed_size > MAX_SELECTIVE_ENTRY_BYTES
+    {
+        return Some("Too large for selective extraction");
+    }
+    None
+}
+
+/// Mirrors the ` (n)` suffix step of the publish-time claim loop (`claim_write_target` /
+/// `dedup_with` in `filename.rs`) against an in-memory reservation set instead of the
+/// destination filesystem, which the preview does not know yet (LG-R13-008). Continuing an
+/// existing ` (n)` counter instead of nesting it is preserved.
+fn dedup_preview_path(parent: &Path, file_name: &str, reserved_lower: &HashSet<String>) -> PathBuf {
+    let is_taken = |p: &Path| reserved_lower.contains(&p.to_string_lossy().to_lowercase());
+    let candidate = parent.join(file_name);
+    if !is_taken(&candidate) {
+        return candidate;
+    }
+    let (stem, ext) = match file_name.rsplit_once('.') {
+        Some((s, e)) if !s.is_empty() => (s, Some(e)),
+        _ => (file_name, None),
+    };
+    let (base_stem, first_idx) = split_existing_suffix_mirror(stem);
+    for idx in first_idx..first_idx.saturating_add(10_000) {
+        let next_name = match ext {
+            Some(e) => format!("{base_stem} ({idx}).{e}"),
+            None => format!("{base_stem} ({idx})"),
+        };
+        let next_path = parent.join(&next_name);
+        if !is_taken(&next_path) {
+            return next_path;
+        }
+    }
+    // Last resort mirrors `dedup_with`: pid-suffixed, still reservation-checked.
+    let base = format!("{file_name}.{}", std::process::id());
+    let first = parent.join(&base);
+    if !is_taken(&first) {
+        return first;
+    }
+    for n in 1..10_000u32 {
+        let next = parent.join(format!("{base}.{n}"));
+        if !is_taken(&next) {
+            return next;
+        }
+    }
+    parent.join(base)
+}
+
+/// Copy of the suffix parsing in `filename::split_existing_suffix` (private there).
+fn split_existing_suffix_mirror(stem: &str) -> (&str, u32) {
+    if let Some(open) = stem.rfind(" (")
+        && open > 0
+        && stem.ends_with(')')
+    {
+        let digits = &stem[open + 2..stem.len() - 1];
+        if !digits.is_empty()
+            && digits.bytes().all(|b| b.is_ascii_digit())
+            && let Ok(n) = digits.parse::<u32>()
+            && n < u32::MAX
+        {
+            return (&stem[..open], n + 1);
+        }
+    }
+    (stem, 1)
+}
+
+/// Computes the preview fate of every entry in index order (LG-R13-007/008):
+/// inherent selectability, `safe_archive_target` validity (traversal, depth and length
+/// caps — checked against an empty root, so the destination folder's own length is not
+/// counted here; extraction still re-validates with the real root), a cumulative budget
+/// of [`MAX_SELECTIVE_TOTAL_BYTES`] over the entries accepted so far, and sanitized-name
+/// collision deduplication mirroring the publish-time claim loop. Entries failing any
+/// check get a reason and are not selectable; collisions are resolved by the deduped
+/// final name and stay selectable, exactly as the claim loop would publish them.
+pub fn preview_entry_infos(entries: &[RemoteZipEntry]) -> Vec<PreviewEntryInfo> {
+    let mut reserved_lower: HashSet<String> = HashSet::new();
+    let mut accepted_total: u64 = 0;
+    entries
+        .iter()
+        .map(|entry| {
+            let target = safe_archive_target(Path::new(""), Path::new(&entry.name));
+            let display_path = target
+                .as_ref()
+                .map(|path| path.to_string_lossy().into_owned())
+                .unwrap_or_else(|| entry.name.clone());
+            let inherent = inherent_unselectable_reason(entry);
+            if inherent.is_some() {
+                return PreviewEntryInfo {
+                    display_path,
+                    unselectable_reason: inherent,
+                };
+            }
+            let Some(target) = target else {
+                return PreviewEntryInfo {
+                    display_path,
+                    unselectable_reason: Some("Unsafe path"),
+                };
+            };
+            if accepted_total.saturating_add(entry.uncompressed_size) > MAX_SELECTIVE_TOTAL_BYTES {
+                return PreviewEntryInfo {
+                    display_path,
+                    unselectable_reason: Some("Over the 16 GiB extraction budget"),
+                };
+            }
+            let parent = target.parent().unwrap_or_else(|| Path::new(""));
+            let file_name = target
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let claimed = dedup_preview_path(parent, &file_name, &reserved_lower);
+            reserved_lower.insert(claimed.to_string_lossy().to_lowercase());
+            accepted_total = accepted_total.saturating_add(entry.uncompressed_size);
+            PreviewEntryInfo {
+                display_path: claimed.to_string_lossy().into_owned(),
+                unselectable_reason: None,
+            }
+        })
+        .collect()
 }
 
 #[derive(Debug, thiserror::Error)]
