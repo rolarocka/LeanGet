@@ -7,6 +7,7 @@ pub mod native_host_reg;
 pub mod persist;
 pub mod velopack_hooks;
 pub mod win32_clipboard;
+pub mod win32_file;
 pub mod win32_shell;
 pub mod win32_tray;
 pub mod win32_window;
