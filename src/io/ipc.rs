@@ -95,6 +95,12 @@ pub enum IpcError {
     Win32(#[from] windows::core::Error),
     #[error("invalid response from LeanGet")]
     EmptyResponse,
+    /// LG-R18-002: the send budget ran out before the exchange helper thread
+    /// was spawned, so provably no bytes were written and the command was
+    /// never dispatched. Distinct from the post-write `Io(TimedOut)` the
+    /// helper-thread wait returns, which may already have dispatched.
+    #[error("timed out before sending the command to LeanGet")]
+    TimedOutBeforeSend,
     #[error("another LeanGet instance already owns the IPC pipe")]
     AlreadyRunning,
     #[error("the IPC pipe is served by a different user")]
@@ -103,6 +109,50 @@ pub enum IpcError {
     WrongServerImage,
     #[error("the IPC pipe client is not LeanGet or its native host")]
     WrongClientImage,
+}
+
+/// Win32 codes for the open-phase failures `send_ipc_command_with_timeout`
+/// can return before any byte is written: file/path not found (the pipe is
+/// not bound yet) and pipe busy (all instances busy). LG-R18-001/002.
+const ERROR_FILE_NOT_FOUND_CODE: i32 = 2;
+const ERROR_PATH_NOT_FOUND_CODE: i32 = 3;
+const ERROR_PIPE_BUSY_CODE: i32 = 231;
+
+impl IpcError {
+    /// LG-R18-002 classification for errors from
+    /// [`send_ipc_command_with_timeout`]: `true` only when the error proves
+    /// the command never reached dispatch — the pipe could not be opened
+    /// (not found / busy) or the budget expired before the exchange started
+    /// ([`IpcError::TimedOutBeforeSend`]). Every other send error (helper
+    /// write/read failures and the post-write `Io(TimedOut)` wait) may
+    /// already have dispatched and must be treated as terminal by callers:
+    /// never resend. Open-phase codes are the only `Io` shapes classified
+    /// here because post-write pipe errors carry different raw codes
+    /// (broken pipe etc.), so this cannot misclassify a post-write error.
+    pub fn send_never_dispatched(&self) -> bool {
+        match self {
+            Self::TimedOutBeforeSend => true,
+            Self::Io(err) => matches!(
+                err.raw_os_error(),
+                Some(ERROR_FILE_NOT_FOUND_CODE)
+                    | Some(ERROR_PATH_NOT_FOUND_CODE)
+                    | Some(ERROR_PIPE_BUSY_CODE)
+            ),
+            _ => false,
+        }
+    }
+}
+
+/// LG-R18-001/002: server replies that refuse a command *before* dispatch —
+/// the handler slot timed out while the primary is still starting
+/// (`"LeanGet is still starting; try again"`) or the shutdown gate refused
+/// it (`"LeanGet is shutting down"`, held across the gate check and the
+/// dispatch in `serve_connection`, so the handler never ran). The fragments
+/// are the existing server messages; a rejection carrying either proves
+/// nothing was dispatched, so a forwarder may retry or move to a successor
+/// primary. Any other rejection stays terminal.
+pub fn is_pre_dispatch_rejection(message: &str) -> bool {
+    message.contains("still starting") || message.contains("shutting down")
 }
 
 const MAX_BATCH_IPC_ITEMS: usize = 200;
@@ -1563,7 +1613,7 @@ pub fn send_ipc_command_with_timeout(
             Ok(f) => break f,
             Err(err) => {
                 // Retry on ERROR_PIPE_BUSY (231) or brief startup race.
-                let is_busy = err.raw_os_error() == Some(231);
+                let is_busy = err.raw_os_error() == Some(ERROR_PIPE_BUSY_CODE);
                 if !is_busy || Instant::now() >= open_deadline {
                     return Err(IpcError::Io(err));
                 }
@@ -1582,10 +1632,10 @@ pub fn send_ipc_command_with_timeout(
 
     let remaining = overall_deadline.saturating_duration_since(Instant::now());
     if remaining.is_zero() {
-        return Err(IpcError::Io(std::io::Error::new(
-            std::io::ErrorKind::TimedOut,
-            "timed out waiting for LeanGet to answer",
-        )));
+        // LG-R18-002: the helper thread below has not been spawned, so no
+        // bytes were written — a provably never-dispatched timeout, unlike
+        // the post-write wait timeout further down.
+        return Err(IpcError::TimedOutBeforeSend);
     }
 
     // Blocking pipe I/O has no timeout in std: run the exchange on a helper thread and bound the
@@ -1623,6 +1673,10 @@ pub fn send_ipc_command_with_timeout(
 
     match rx.recv_timeout(remaining) {
         Ok(result) => result,
+        // LG-R18-002: post-write timeout — the helper may already have
+        // written the full command and the server may have dispatched it,
+        // so callers must treat this as terminal (never resend). The
+        // pre-write budget expiry above is `TimedOutBeforeSend` instead.
         Err(_) => Err(IpcError::Io(std::io::Error::new(
             std::io::ErrorKind::TimedOut,
             "timed out waiting for LeanGet to answer",
