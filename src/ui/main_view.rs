@@ -170,6 +170,10 @@ pub struct MainView {
     clipboard_candidate: Option<(String, String)>,
     /// Cached `clipboard_url_is_listed` result keyed by `(fingerprint, ids_revision)` (P-10).
     clipboard_listed_cache: ClipboardListedCache,
+    /// Cached `RowIndexMap` keyed by `(query, filter, content_revision)`: the revision
+    /// bumps on every status/filename/membership change, so a hit is never stale and
+    /// the O(N) scan runs only when one of those inputs actually changed.
+    row_index_cache: Option<(RowIndexCacheKey, RowIndexMap)>,
     /// Digest LeanGet last put on the clipboard via the explicit Copy action.
     last_copied_hash: Option<String>,
     speed_input_error: Option<String>,
@@ -491,6 +495,7 @@ impl MainView {
             last_clipboard_hash: None,
             clipboard_candidate: None,
             clipboard_listed_cache: None,
+            row_index_cache: None,
             last_copied_hash: None,
             speed_input_error: None,
             armed_delete: None,
@@ -1636,8 +1641,31 @@ impl Render for MainView {
         // Map visible positions to row indices instead of cloning every item: the row data
         // stays behind the snapshot `Arc` and only the visible rows are borrowed in the
         // list processor below. The unfiltered case needs no Vec at all (see RowIndexMap).
-        let list_indices =
-            RowIndexMap::build(&self.snapshot.items, self.status_filter, search_query);
+        let mut list_indices = self
+            .row_index_cache
+            .as_ref()
+            .filter(|(key, _)| {
+                row_index_cache_hit(
+                    key,
+                    search_query,
+                    self.status_filter,
+                    self.snapshot.content_revision,
+                )
+            })
+            .map(|(_, map)| map.clone());
+        if list_indices.is_none() {
+            let map = RowIndexMap::build(&self.snapshot.items, self.status_filter, search_query);
+            self.row_index_cache = Some((
+                (
+                    search_query.to_string(),
+                    self.status_filter,
+                    self.snapshot.content_revision,
+                ),
+                map.clone(),
+            ));
+            list_indices = Some(map);
+        }
+        let list_indices = list_indices.expect("cache hit or just built");
         let has_rows = !list_indices.is_empty();
         let hit_count_text = filter_hit_count_text(list_indices.len(), self.snapshot.items.len());
         // R15 P3: only count status-hidden filename matches when the empty state can
@@ -1653,12 +1681,12 @@ impl Render for MainView {
         };
         let no_match_text =
             (!search_query.is_empty()).then(|| no_match_message(search_query, hidden_by_status));
-        // No RowIndexMap cache here (deliberate): `ids_revision` bumps only on
-        // insert/remove (core/model.rs), while the map also depends on row status
-        // and filename, which change without a revision bump (pause/resume/complete,
-        // relink rename). The clipboard cache below is safe because its predicate is
-        // URL membership alone; a `(query, filter, ids_revision)` key would serve a
-        // stale filtered list after a status-only change.
+        // `list_indices` above is cached by `(query, filter, content_revision)`: the
+        // engine bumps `content_revision` at every status/filename/membership
+        // mutation, so unlike an `ids_revision` key this can never serve a stale
+        // filtered list after a status-only change (pause/resume/complete, relink
+        // rename). The clipboard cache below stays on `ids_revision` because its
+        // predicate is URL membership alone.
         if let Some(id) = self.pending_scroll_id {
             match visible_index_of_id(&list_indices, &self.snapshot.items, id) {
                 Some(ix) => {

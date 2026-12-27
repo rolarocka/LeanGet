@@ -183,6 +183,10 @@ pub(in crate::core) struct EngineState {
     pub(in crate::core) items: Arc<VecDeque<Arc<DownloadItem>>>,
     /// Bumped only when rows are inserted or removed (not on progress updates).
     pub(in crate::core) ids_revision: u64,
+    /// Bumped on every row status/filename/membership change (see
+    /// `EngineSnapshot::content_revision`): the single funnel every audited
+    /// status/filename mutation site must call, so no UI cache keyed on it can go stale.
+    pub(in crate::core) content_revision: u64,
     pub(in crate::core) next_id: u64,
     /// Maximum live rows kept in memory and persisted (LG-001 intake cap). Set once
     /// from `MAX_STATE_ITEMS`; tests lower it to exercise the boundary cheaply.
@@ -248,7 +252,15 @@ impl EngineState {
             .retain(|entry| !victims.contains(&entry.id));
         self.post_resumes.retain(|id, _| !victims.contains(id));
         self.ids_revision = self.ids_revision.wrapping_add(1);
+        self.bump_content_revision();
         Ok(victims.len())
+    }
+
+    /// Single funnel for content changes: every site that mutates a row's
+    /// `status` or `filename` (or inserts/removes a row) must call this under
+    /// the same state lock, so `content_revision` never lags a visible change.
+    pub(in crate::core) fn bump_content_revision(&mut self) {
+        self.content_revision = self.content_revision.wrapping_add(1);
     }
 
     /// Mutable access to one shared row: the deque spine is cloned only
@@ -496,6 +508,7 @@ impl DownloadEngine {
                     .collect::<std::collections::VecDeque<_>>(),
             ),
             ids_revision: 0,
+            content_revision: 0,
             next_id: max_id.saturating_add(1),
             item_cap: MAX_STATE_ITEMS,
             max_concurrent: config.max_concurrent_downloads.clamp(1, 6),

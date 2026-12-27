@@ -217,6 +217,7 @@ impl DownloadEngine {
         guard.prune_oldest_terminal_for_capacity(item_cap)?;
         Arc::make_mut(&mut guard.items).push_front(Arc::new(item));
         guard.ids_revision = guard.ids_revision.wrapping_add(1);
+        guard.bump_content_revision();
         drop(guard);
         // LG-R15-004: emitted only on the committed path, after the guard drop.
         crate::io::long_path::note_if_overlong_path(&overlong_note_path);
@@ -240,6 +241,9 @@ impl DownloadEngine {
                 item.speed_bps = 0;
                 item.eta_secs = None;
                 changed = true;
+            }
+            if changed {
+                guard.bump_content_revision();
             }
         }
         if changed {
@@ -291,6 +295,9 @@ impl DownloadEngine {
                 item.speed_bps = 0;
                 item.eta_secs = None;
                 changed = true;
+            }
+            if changed {
+                guard.bump_content_revision();
             }
         }
         if changed {
@@ -373,6 +380,9 @@ impl DownloadEngine {
                 guard.priority_ids.insert(0, id);
                 changed = true;
             }
+            if changed {
+                guard.bump_content_revision();
+            }
         }
         if changed {
             self.request_persist_state();
@@ -397,6 +407,9 @@ impl DownloadEngine {
                     item.eta_secs = None;
                     changed = true;
                 }
+            }
+            if changed {
+                guard.bump_content_revision();
             }
         }
         if changed {
@@ -424,6 +437,9 @@ impl DownloadEngine {
                     item.eta_secs = None;
                     count += 1;
                 }
+            }
+            if count > 0 {
+                guard.bump_content_revision();
             }
         }
         if count > 0 {
@@ -459,6 +475,9 @@ impl DownloadEngine {
                     changed = true;
                 }
             }
+            if changed {
+                guard.bump_content_revision();
+            }
         }
         if changed {
             self.request_persist_state();
@@ -493,6 +512,7 @@ impl DownloadEngine {
             };
             let removed = guard.items.iter().position(|i| i.id == id).and_then(|pos| {
                 guard.ids_revision = guard.ids_revision.wrapping_add(1);
+                guard.bump_content_revision();
                 Arc::make_mut(&mut guard.items).remove(pos)
             });
             guard.priority_ids.retain(|&pid| pid != id);
@@ -548,6 +568,7 @@ impl DownloadEngine {
             changed = items.len() != before;
             if changed {
                 guard.ids_revision = guard.ids_revision.wrapping_add(1);
+                guard.bump_content_revision();
             }
         }
         if changed {
@@ -587,6 +608,7 @@ impl DownloadEngine {
         let row = Arc::make_mut(&mut items[idx]);
         row.status = DownloadStatus::Probing;
         let item = row.clone();
+        guard.bump_content_revision();
         let (cancel_rx, live_bytes) = Self::register_task(guard, id, initial_bytes);
         (item, segments, cancel_rx, live_bytes)
     }

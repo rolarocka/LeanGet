@@ -283,6 +283,10 @@ pub struct EngineSnapshot {
     /// Monotonic counter bumped only when rows are inserted or removed, so consumers can skip
     /// rebuilding id sets while the membership is unchanged.
     pub ids_revision: u64,
+    /// Monotonic counter bumped on every change `RowIndexMap::build` depends on (row
+    /// membership, row status, row filename), so the UI can cache the filtered row
+    /// indices keyed by `(query, filter, content_revision)` instead of rescanning per frame.
+    pub content_revision: u64,
     pub stats: PersistedStats,
 }
 

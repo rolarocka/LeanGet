@@ -113,6 +113,7 @@ impl DownloadEngine {
             item.url_auth_header = next_auth_header.clone();
             item.had_url_auth = next_auth_header.is_some();
             let meta_path = item.meta_path.clone();
+            guard.bump_content_revision();
             guard.relinking.insert(id);
             (
                 meta_path,
@@ -154,6 +155,7 @@ impl DownloadEngine {
                     item.speed_bps = 0;
                     item.eta_secs = None;
                 }
+                guard.bump_content_revision();
             }
             self.publish_snapshot();
             return Err(EngineError::Io(std::io::Error::other(format!(
@@ -173,13 +175,18 @@ impl DownloadEngine {
                 // rollback below clears it after restoring, so start_now
                 // cannot race the rollback with the new URL.
                 guard.relinking.remove(&id);
+                let mut bump = false;
                 let found = guard.item_mut(id);
                 if let Some(item) = found {
                     if matches!(item.status, DownloadStatus::Paused) {
                         item.status = DownloadStatus::Queued;
+                        bump = true;
                     }
                 } else {
                     orphaned_meta = true;
+                }
+                if bump {
+                    guard.bump_content_revision();
                 }
             }
         }
@@ -195,17 +202,18 @@ impl DownloadEngine {
                     meta.url = previous_url.clone();
                     let _ = save_part_meta(&meta_path, &meta);
                 }
-                if let Ok(mut guard) = self.state.lock()
-                    && let Some(item) = guard.item_mut(id)
-                {
-                    item.url = previous_url;
-                    item.cookies = previous_cookies;
-                    item.had_cookies = previous_had_cookies;
-                    item.url_auth_header = previous_auth_header;
-                    item.had_url_auth = previous_had_url_auth;
-                    item.status = DownloadStatus::Paused;
-                    item.speed_bps = 0;
-                    item.eta_secs = None;
+                if let Ok(mut guard) = self.state.lock() {
+                    if let Some(item) = guard.item_mut(id) {
+                        item.url = previous_url;
+                        item.cookies = previous_cookies;
+                        item.had_cookies = previous_had_cookies;
+                        item.url_auth_header = previous_auth_header;
+                        item.had_url_auth = previous_had_url_auth;
+                        item.status = DownloadStatus::Paused;
+                        item.speed_bps = 0;
+                        item.eta_secs = None;
+                    }
+                    guard.bump_content_revision();
                 }
             }
             if let Ok(mut guard) = self.state.lock() {

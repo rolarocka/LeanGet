@@ -313,6 +313,23 @@ impl RowIndexMap {
     }
 }
 
+/// Cache key for the rendered `RowIndexMap`: the trimmed search query, the status
+/// filter and the snapshot's `content_revision`. The revision bumps on every row
+/// status/filename/membership change, so a hit can never serve a stale filtered
+/// list after a status-only change (the failure mode of an `ids_revision` key).
+pub(super) type RowIndexCacheKey = (String, StatusFilter, u64);
+
+/// Whether a cached `RowIndexMap` may be reused for this frame (clipboard-cache
+/// pattern): all three key parts must match exactly.
+pub(super) fn row_index_cache_hit(
+    key: &RowIndexCacheKey,
+    query: &str,
+    filter: StatusFilter,
+    content_revision: u64,
+) -> bool {
+    key.0 == query && key.1 == filter && key.2 == content_revision
+}
+
 /// Visible-row count next to the filename filter field: matches vs total rows.
 pub(super) fn filter_hit_count_text(visible: usize, total: usize) -> String {
     format!("{visible} of {total}")

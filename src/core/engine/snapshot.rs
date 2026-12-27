@@ -305,6 +305,7 @@ pub(super) fn build_snapshot(state: &EngineState, speed_limit_bps: u64) -> Engin
         schedule_waiting,
         schedule_start_hour: state.schedule.start_hour,
         ids_revision: state.ids_revision,
+        content_revision: state.content_revision,
         stats: state.stats,
     }
 }
