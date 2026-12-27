@@ -232,6 +232,57 @@ fn corrupt_load_returns_backup_notice_and_clean_load_returns_none() {
 }
 
 #[test]
+fn dismissed_corrupt_backups_roundtrip_and_dedup() {
+    // LG-R15-008: dismissal persists per backup path and survives a
+    // save/load roundtrip; re-dismissing the same path is a no-op and a
+    // legacy config without the field loads with an empty list.
+    let dir = fresh_dir("cfg_dismissed");
+    let path = dir.join("config.toml");
+    let backup = dir.join("config.toml.corrupt");
+
+    let mut cfg = Config::default();
+    assert!(!cfg.corrupt_backup_dismissed(&backup));
+    cfg.dismiss_corrupt_backup(&backup);
+    cfg.dismiss_corrupt_backup(&backup);
+    assert!(cfg.corrupt_backup_dismissed(&backup));
+    assert_eq!(cfg.dismissed_corrupt_backups.len(), 1, "duplicate-safe");
+    cfg.queue_corrupt_notice("config", &backup);
+    cfg.queue_corrupt_notice("config", &backup);
+    assert_eq!(cfg.pending_corrupt_notices.len(), 1, "duplicate-safe");
+    cfg.save_to(&path).expect("save");
+
+    let loaded = Config::load_from(&path);
+    assert!(
+        loaded.corrupt_backup_dismissed(&backup),
+        "roundtrip keeps dismissal"
+    );
+    assert_eq!(
+        loaded.pending_corrupt_notices.len(),
+        1,
+        "roundtrip keeps pending"
+    );
+    let mut loaded = loaded;
+    let drained = loaded.take_pending_corrupt_notices();
+    assert_eq!(drained.len(), 1);
+    assert_eq!(drained[0].kind, "config");
+    assert_eq!(drained[0].backup_path, backup.display().to_string());
+    assert!(
+        loaded.take_pending_corrupt_notices().is_empty(),
+        "drain empties"
+    );
+
+    // Legacy config predating the fields: both default to empty.
+    let legacy = dir.join("legacy.toml");
+    fs::write(&legacy, "max_concurrent_downloads = 2\n").expect("write legacy");
+    let loaded = Config::load_from(&legacy);
+    assert!(loaded.dismissed_corrupt_backups.is_empty());
+    assert!(loaded.pending_corrupt_notices.is_empty());
+    assert_eq!(loaded.max_concurrent_downloads, 2);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn corrupt_state_is_backed_up_too() {
     let dir = fresh_dir("state_nonutf8");
     let path = dir.join("state.toml");
