@@ -1,4 +1,5 @@
-//! Velopack startup hooks (docs/INSTALLER-PLAN.md steps 3-4).
+//! Velopack startup hooks (docs/RUNBOOK.md section 10 — the original INSTALLER-PLAN.md
+//! steps 3-4 were removed in the Dec 2026 cleanup and are preserved in git history).
 //!
 //! Velopack starts the main executable with `--veloapp-install`, `--veloapp-updated`,
 //! `--veloapp-obsolete` or `--veloapp-uninstall` to run a hook and then exits the process. Those

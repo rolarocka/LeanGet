@@ -10,7 +10,11 @@
 #   - every asset present in -AssetsDir carries a Size entry and matches its feed
 #     Size (when non-zero) and SHA256 exactly;
 #   - every asset of the feed's latest Version is present locally;
-#   - at least one Full package asset (Type "Full" or *-full.nupkg) is present locally.
+#   - at least one Full package asset (Type "Full" or *-full.nupkg) is present locally;
+#   - the sibling Velopack feed files assets.win.json and RELEASES are present, non-empty
+#     and version-consistent with the feed: each names the feed's latest Version and at
+#     least one FileName of that version (raw-text containment, deliberately schema-free:
+#     this gate must not invent a field layout for files `vpk pack` owns).
 # Assets of older versions referenced by the feed but absent locally only warn: they
 # belong to previous releases, whose files stay in their own GitHub release (the updater
 # fetches each asset from its version-specific release URL, LG-007). A missing asset of
@@ -117,6 +121,35 @@ foreach ($asset in $assets) {
 
 if (-not $fullPresent) {
     $problems.Add('no Full package asset of this release is present in the release folder')
+}
+
+# Velopack sibling feed files: releases.win.json alone is not the whole feed the updater
+# reads. assets.win.json and RELEASES must ship next to it and agree with its latest
+# version; a missing or stale sibling would publish a half-consistent feed.
+foreach ($siblingName in 'assets.win.json', 'RELEASES') {
+    $siblingPath = Join-Path $AssetsDir $siblingName
+    if (-not (Test-Path $siblingPath)) {
+        $problems.Add("sibling feed file $siblingName is missing from this release folder")
+        continue
+    }
+    if ((Get-Item $siblingPath).Length -eq 0) {
+        $problems.Add("sibling feed file $siblingName is empty")
+        continue
+    }
+    if ($null -ne $latestVersion) {
+        $siblingText = Get-Content $siblingPath -Raw
+        if (-not $siblingText.Contains($latestVersion.ToString())) {
+            $problems.Add("sibling feed file $siblingName does not name the latest feed version $latestVersion")
+        }
+        $latestNames = @($assets | Where-Object {
+                $v = $null
+                try { $v = [version][string]$_.Version } catch { $v = $null }
+                $null -ne $v -and $v -eq $latestVersion -and -not [string]::IsNullOrWhiteSpace([string]$_.FileName)
+            } | ForEach-Object { [string]$_.FileName })
+        if ($latestNames.Count -gt 0 -and -not ($latestNames | Where-Object { $siblingText.Contains($_) })) {
+            $problems.Add("sibling feed file $siblingName names none of the latest version's assets ($($latestNames -join ', '))")
+        }
+    }
 }
 
 # LG-002: the feed signature companion must exist and look like a 64-byte Ed25519 signature

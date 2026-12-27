@@ -1,4 +1,5 @@
-//! In-app updates for installed copies (Velopack, docs/INSTALLER-PLAN.md step 5).
+//! In-app updates for installed copies (Velopack; docs/RUNBOOK.md section 10 — the original
+//! INSTALLER-PLAN.md step 5 was removed in the Dec 2026 cleanup and is preserved in git history).
 //!
 //! Only the installer build can update itself: `UpdateManager::new` fails for the portable ZIP and
 //! for development builds, which keep the release-page link from [`crate::core::update`].

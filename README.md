@@ -124,7 +124,7 @@ Get-FileHash .\LeanGet.App-win-Setup.exe
 
 If the hash matches the one in `SHA256SUMS.txt`, the file is exactly the one that was published. The full source is in this repository under GPL-3.0, so you can also read it or [build LeanGet yourself](#building-from-source) instead of trusting a binary.
 
-**Portable mode:** put an empty file named `portable.flag` next to `leanget.exe` and everything (config, state, log) lives in `<exe_dir>\data\`.
+**Portable mode:** put an empty file named `portable.flag` (or `leanget.portable`) next to `leanget.exe` and everything (config, state, log) lives in `<exe_dir>\data\`. Without a portable flag, data goes to `%APPDATA%\LeanGet\`; if `APPDATA` is unset it falls back to `%USERPROFILE%\.leanget\`, and with neither variable set to `.\.leanget\` next to the working directory.
 
 ### Connect your browser
 The installer registers the bridge for you; with the portable ZIP, click **Set up in Chrome** once. Until the extension is listed in the Chrome Web Store and Edge Add-ons, it is loaded as an unpacked extension:
@@ -177,9 +177,9 @@ Packaging lives in [packaging/release-local.ps1](packaging/release-local.ps1) an
 
 | What | Where |
 |---|---|
-| Config, state and log | `%APPDATA%\LeanGet\{config.toml, state.toml, leanget.log, leanget-host.json}` |
+| Config, state and log | `%APPDATA%\LeanGet\{config.toml, state.toml, leanget.log, leanget-host.json}`; if `APPDATA` is unset: `%USERPROFILE%\.leanget\`, else `.\.leanget\` |
 | Installed program | `%LOCALAPPDATA%\LeanGet.App\` (installer only) |
-| Portable mode | `<exe_dir>\data\` (when `portable.flag` exists next to `leanget.exe`) |
+| Portable mode | `<exe_dir>\data\` (when `portable.flag` or `leanget.portable` exists next to `leanget.exe`) |
 | IPC pipe | `\\.\pipe\LeanGet.IPC.<random>`, published in `%LOCALAPPDATA%\LeanGet\ipc-pipe` |
 
 ## License, privacy and third parties

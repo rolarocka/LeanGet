@@ -8,7 +8,8 @@
   changes repository visibility. Run it from anywhere:
     pwsh -File packaging\go-live-check.ps1
   WARN is expected pre-Go for: uncommitted prep changes, store IDs not set yet, manifest-key
-  custody not yet recorded. Those become hard gates only at submission time (docs/GO-LIVE.md).
+  custody not yet recorded. Those become hard gates only at submission time (docs/RUNBOOK.md
+  section 7; the removed STORE-LISTING.md/GO-LIVE.md guides are preserved in git history).
 #>
 $ErrorActionPreference = 'Continue'
 $repo = Split-Path -Parent $PSScriptRoot
@@ -43,10 +44,22 @@ Add-Result 'INFO' "HEAD $head"
 
 # --- version consistency ------------------------------------------------------
 $cargoVersion = (Select-String -Path 'Cargo.toml' -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+# Parse the leanget [[package]] entry out of Cargo.lock (anchored to its name line, not a
+# substring search) so a Cargo.toml bump that forgot `cargo update -w` / commit of the lock
+# fails here instead of shipping a tag the lockfile disagrees with.
+$lockRaw = Get-Content 'Cargo.lock' -Raw
+$lockMatch = [regex]::Match($lockRaw, '(?ms)^\[\[package\]\]\s*\r?\nname = "leanget"\s*\r?\nversion = "([^"]+)"')
+$lockVersion = if ($lockMatch.Success) { $lockMatch.Groups[1].Value } else { '' }
 $manifest = Get-Content 'extension\manifest.json' -Raw | ConvertFrom-Json
 $changelog = Get-Content 'CHANGELOG.md' -Raw
-$versionOk = ($manifest.version -eq $cargoVersion) -and ($changelog -match [regex]::Escape("## [$cargoVersion]"))
-Check 'version consistency' $versionOk "cargo=$cargoVersion manifest=$($manifest.version) changelogSection=$($changelog -match [regex]::Escape("## [$cargoVersion]"))"
+$versionOk = ($manifest.version -eq $cargoVersion) -and ($lockVersion -eq $cargoVersion) -and ($changelog -match [regex]::Escape("## [$cargoVersion]"))
+Check 'version consistency' $versionOk "cargo=$cargoVersion lock=$lockVersion manifest=$($manifest.version) changelogSection=$($changelog -match [regex]::Escape("## [$cargoVersion]"))"
+# Website version strings are asserted positively at their hero locations, not anywhere in
+# the file (a changelog <dt>vX</dt> entry alone must not satisfy this gate).
+$website = Get-Content 'website\index.html' -Raw
+$websiteNavOk = $website.Contains("<span class=`"ver`">v$cargoVersion</span>")
+$websiteHeroOk = $website.Contains("data-i18n=`"heroMeta`">v$cargoVersion")
+Check 'website version (nav badge + hero meta)' ($websiteNavOk -and $websiteHeroOk) "navBadge=$websiteNavOk heroMeta=$websiteHeroOk"
 
 # --- velopack pin consistency (Cargo.toml = CI tool version = release-local) ------------
 $cargoMatch = Select-String -Path 'Cargo.toml' -Pattern 'velopack[^\n]*?version\s*=\s*"=([0-9.]+)"' | Select-Object -First 1
@@ -109,18 +122,16 @@ if ($manifest.PSObject.Properties.Name -contains 'key') {
 } else {
     Add-Result 'WARN' 'manifest.json has no key — pinned ID cannot be kept at Chrome Web Store'
 }
-$storeListingPath = 'docs\STORE-LISTING.md'
-if (-not (Test-Path $storeListingPath)) {
-    # A missing listing must never fall through to the PASS branch below: custody of
-    # the manifest key is then simply unverifiable, which is a hard pre-Go failure.
-    Add-Result 'FAIL' 'docs/STORE-LISTING.md missing — custody unverifiable'
+# STORE-LISTING.md was removed in the Dec 2026 cleanup (RUNBOOK section 7 records the
+# removal; the guide itself lives in git history). Custody of the manifest key is
+# therefore not recorded in the current docs: that stays the expected pre-Go WARN
+# (a hard gate only at submission time), never a FAIL on the deliberately deleted file
+# and never a PASS this script cannot substantiate.
+$runbookPath = 'docs\RUNBOOK.md'
+if (-not (Test-Path $runbookPath)) {
+    Add-Result 'FAIL' 'docs/RUNBOOK.md missing — manifest-key custody unverifiable (STORE-LISTING.md was removed; see git history)'
 } else {
-    $storeListing = Get-Content $storeListingPath -Raw
-    if ($storeListing -match 'not yet recorded') {
-        Add-Result 'WARN' 'manifest-key custody location not recorded yet (STORE-LISTING section 3, owner action before submission)'
-    } else {
-        Add-Result 'PASS' 'manifest-key custody recorded in STORE-LISTING.md'
-    }
+    Add-Result 'WARN' 'manifest-key custody location not recorded yet (removed STORE-LISTING.md section 3; RUNBOOK section 7 / git history, owner action before submission)'
 }
 
 # --- setup artifact in Downloads --------------------------------------------------
