@@ -313,6 +313,40 @@ impl RowIndexMap {
     }
 }
 
+/// Visible-row count next to the filename filter field: matches vs total rows.
+pub(super) fn filter_hit_count_text(visible: usize, total: usize) -> String {
+    format!("{visible} of {total}")
+}
+
+/// Empty-filter message: the search matches filenames only, so say so honestly instead of
+/// implying the query searched URLs or other row text.
+pub(super) fn no_match_message(query: &str) -> String {
+    format!("No filenames match \"{query}\". The filter checks filenames only.")
+}
+
+/// Visible position of `id` under `map`, if the row is currently shown.
+pub(super) fn visible_index_of_id(
+    map: &RowIndexMap,
+    items: &VecDeque<Arc<DownloadItem>>,
+    id: DownloadId,
+) -> Option<usize> {
+    (0..map.len()).find(|&visible_ix| {
+        map.get(visible_ix)
+            .and_then(|row_ix| items.get(row_ix))
+            .is_some_and(|item| item.id == id)
+    })
+}
+
+/// Scroll-to-first-match arms only on the empty -> non-empty query transition with a
+/// visible match, not on every keystroke while a query is already present.
+pub(super) fn query_became_nonempty(
+    was_nonempty: bool,
+    is_nonempty: bool,
+    visible_len: usize,
+) -> bool {
+    !was_nonempty && is_nonempty && visible_len > 0
+}
+
 /// Whether a fresh engine snapshot should repaint the full window (LG-008). Structural
 /// changes (membership, completions, the power countdown) always repaint; while the window
 /// is inactive they are the only repaint reason; while active, any visible summary or

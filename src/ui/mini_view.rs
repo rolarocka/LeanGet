@@ -1071,15 +1071,20 @@ impl Render for MiniView {
                                         detail_show_segments,
                                     )
                                 }),
+                        ),
+                )
+                // Fixed footer below the scrollable list (not scrolled away with it);
+                // the first-5 fallback renders no overflow, so it stays footer-free.
+                .when_some(
+                    mini_overflow_footer_text(detail_overflow),
+                    |d, text| {
+                        d.child(
+                            div()
+                                .text_size(metrics::TEXT_CAPTION)
+                                .text_color(theme.text_muted)
+                                .child(text),
                         )
-                        .when(detail_overflow > 0, |d| {
-                            d.child(
-                                div()
-                                    .text_size(metrics::TEXT_CAPTION)
-                                    .text_color(theme.text_muted)
-                                    .child(format!("+{detail_overflow} more — open the full view")),
-                            )
-                        }),
+                    },
                 )
             })
             .child(
@@ -1195,6 +1200,12 @@ impl Render for MiniView {
             )
             .into_any_element()
     }
+}
+
+/// Overflow label for the fixed detail footer; `None` when every active row fits
+/// under the 64-row cap (including the first-5 fallback, where nothing is active).
+fn mini_overflow_footer_text(overflow: usize) -> Option<String> {
+    (overflow > 0).then(|| format!("+{overflow} more — open the full view"))
 }
 
 /// Whether the detail list shows this row as an "active" entry (the 64-row filtered list);
