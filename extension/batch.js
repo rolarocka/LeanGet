@@ -39,11 +39,26 @@
   async function sendBatches(batches, send) {
     const queuedUrls = [];
     let accepted = 0;
+    // LG-R15-006: of the accepted URLs, how many LeanGet already had queued
+    // (server-side URL dedup) instead of newly created. Reported separately
+    // so the popup/badge never claim them as fresh downloads.
+    let alreadyQueuedCount = 0;
     let error = null;
     for (const items of batches) {
       const resp = await send(items);
       const hasCounts =
         resp && typeof resp.added === "number" && Number.isFinite(resp.added);
+      // Newer hosts split `added` (newly created) from `already_queued_count`
+      // (absorbed by dedup); the confirmed-queued total is their sum. Older
+      // hosts send neither new field, so the dedup part reads as 0.
+      const respAlreadyQueuedRaw =
+        resp && typeof resp.already_queued_count === "number" && Number.isFinite(resp.already_queued_count)
+          ? resp.already_queued_count
+          : resp && typeof resp.alreadyQueuedCount === "number" && Number.isFinite(resp.alreadyQueuedCount)
+            ? resp.alreadyQueuedCount
+            : 0;
+      const respAlreadyQueued = Math.max(0, Math.floor(respAlreadyQueuedRaw));
+      const confirmedTotal = hasCounts ? resp.added + respAlreadyQueued : respAlreadyQueued;
       const failedCount =
         resp && typeof resp.failed === "number" && Number.isFinite(resp.failed)
           ? resp.failed
@@ -77,7 +92,7 @@
           remaining.set(url, left - 1);
           filtered.push(url);
         }
-        if (!(hasCounts && resp.added !== filtered.length)) {
+        if (!(hasCounts && confirmedTotal !== filtered.length)) {
           providedUrls = filtered;
         }
       }
@@ -87,26 +102,30 @@
         failedCount === 0 &&
         (providedUrls !== null
           ? providedUrls.length >= items.length
-          : !hasCounts || resp.added >= items.length)
+          : !hasCounts || confirmedTotal >= items.length)
       ) {
         if (providedUrls !== null) {
           for (const url of providedUrls) queuedUrls.push(url);
           accepted += providedUrls.length;
+          alreadyQueuedCount += Math.min(respAlreadyQueued, providedUrls.length);
         } else {
           for (const item of items) queuedUrls.push(item.url);
           accepted += items.length;
+          alreadyQueuedCount += Math.min(respAlreadyQueued, items.length);
         }
       } else {
         const addedInBatch =
           providedUrls !== null
             ? providedUrls.length
             : hasCounts
-              ? Math.max(0, Math.min(items.length, resp.added))
+              ? Math.max(0, Math.min(items.length, confirmedTotal))
               : 0;
         if (providedUrls !== null) {
           for (const url of providedUrls) queuedUrls.push(url);
         }
         accepted += addedInBatch;
+        // Deduped share of this batch's accepted URLs (never more than landed).
+        alreadyQueuedCount += Math.min(respAlreadyQueued, addedInBatch);
         if (error === null) {
           const missing = Math.max(failedCount, items.length - addedInBatch);
           error =
@@ -120,7 +139,7 @@
     if (error === null && batches.skippedUrls && batches.skippedUrls.length > 0) {
       error = `${batches.skippedUrls.length} item(s) exceed LeanGet's message size limit and were skipped`;
     }
-    return { ok: error === null, error, accepted, queuedUrls };
+    return { ok: error === null, error, accepted, alreadyQueuedCount, queuedUrls };
   }
 
   const api = { MAX_BATCH_ITEMS, BATCH_BUDGET_BYTES, splitBatchBySize, sendBatches };

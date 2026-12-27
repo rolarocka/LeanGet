@@ -158,7 +158,15 @@
                   : result.ok
                     ? attemptedCount
                     : 0;
-            if (result.ok) {
+            // LG-R15-006: a batch that landed only as duplicates gets no
+            // green new-download flash/counter bump — neutral badge instead.
+            const alreadyQueuedCount =
+              typeof result.alreadyQueuedCount === "number" && Number.isFinite(result.alreadyQueuedCount)
+                ? Math.max(0, Math.floor(result.alreadyQueuedCount))
+                : 0;
+            if (result.ok && acceptedCount > 0 && alreadyQueuedCount >= acceptedCount) {
+              await flashBadge("=", "#64748b", 0);
+            } else if (result.ok) {
               await flashBadge("↓", "#16a34a", acceptedCount);
             } else {
               await flashBadge("ERR", "#dc2626", acceptedCount);

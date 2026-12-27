@@ -333,6 +333,14 @@ async function initBatchGrabber(activeTab) {
         incognito: activeTab?.incognito,
         referrer: activeTab?.url || null,
       });
+      // LG-R15-006: name the already-queued share instead of counting it
+      // silently as freshly queued. Computed once per handler; both the
+      // ok:true and ok:false branches below append the suffix.
+      const alreadyQueued =
+        typeof resp?.alreadyQueuedCount === "number" && Number.isFinite(resp?.alreadyQueuedCount)
+          ? Math.max(0, Math.floor(resp.alreadyQueuedCount))
+          : 0;
+      const alreadySuffix = alreadyQueued > 0 ? ` (${alreadyQueued} already queued)` : "";
       if (resp && resp.ok === true) {
         const total = resp.count ?? chosen.length;
         const accepted = typeof resp.accepted === "number" ? resp.accepted : total;
@@ -347,13 +355,21 @@ async function initBatchGrabber(activeTab) {
           for (const url of queued) selected.delete(url);
           if (queued.length > 0) renderLinks();
           const base = formatQueuedText(accepted, total, resp);
-          statusEl.textContent = resp.error ? `${base} ${resp.error}` : base;
+          statusEl.textContent = `${base}${alreadySuffix}${resp.error ? ` ${resp.error}` : ""}`;
+        } else if (alreadyQueued > 0 && alreadyQueued >= accepted && !hasDrops) {
+          // LG-R15-006 pure dedup: nothing fresh landed and the router dropped
+          // nothing, so name the already-queued outcome neutrally instead of
+          // a green "Queued" bump. When drops>0 too, the hasDrops branch
+          // below wins (formatQueuedText + already suffix) so the drop
+          // counts stay visible rather than hidden behind this sentence.
+          statusEl.className = "status";
+          statusEl.textContent = `Already queued: ${accepted} download(s) in LeanGet.`;
         } else if (hasDrops) {
           statusEl.className = "status ok";
-          statusEl.textContent = formatQueuedText(accepted, total, resp);
+          statusEl.textContent = formatQueuedText(accepted, total, resp) + alreadySuffix;
         } else {
           statusEl.className = "status ok";
-          statusEl.textContent = `Queued ${accepted} downloads in LeanGet.`;
+          statusEl.textContent = `Queued ${accepted} downloads in LeanGet.${alreadySuffix}`;
         }
       } else {
         statusEl.className = "status err";
@@ -365,7 +381,7 @@ async function initBatchGrabber(activeTab) {
           const reported =
             typeof resp.accepted === "number" ? resp.accepted : queued.length;
           const base = formatQueuedText(reported, resp.count, resp);
-          statusEl.textContent = `${base}${resp.error ? ` ${resp.error}` : ""} The rest stays selected.`;
+          statusEl.textContent = `${base}${alreadySuffix}${resp.error ? ` ${resp.error}` : ""} The rest stays selected.`;
         } else {
           statusEl.textContent = hostFailureStatusText(
             resp,

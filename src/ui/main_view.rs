@@ -940,24 +940,77 @@ impl MainView {
                 .background_executor()
                 .spawn(async move { engine.add_downloads_batch_detailed(requests) })
                 .await;
+            // `any_success` (reveal-on-add baseline) tracks any Ok outcome;
+            // the ids_revision gate below still prevents a scroll when an
+            // absorbed duplicate inserted nothing. `created`/`deduped_ids`
+            // carry the LG-R15-006 split for the status text.
             let mut any_success = false;
-            let failed: Vec<(String, String)> = results
-                .into_iter()
-                .filter_map(|(url, result)| {
-                    if result.is_ok() {
+            let mut failed: Vec<(String, String)> = Vec::new();
+            let mut deduped_ids: Vec<crate::core::model::DownloadId> = Vec::new();
+            let mut created = 0usize;
+            for (url, result) in results {
+                match result {
+                    Ok(outcome) if outcome.is_already_queued() => {
                         any_success = true;
-                        None
-                    } else {
-                        result.err().map(|err| (url, err.to_string()))
+                        deduped_ids.push(outcome.id());
                     }
-                })
-                .collect();
+                    Ok(_) => {
+                        any_success = true;
+                        created += 1;
+                    }
+                    Err(err) => failed.push((url, err.to_string())),
+                }
+            }
             let _ = weak.update(cx, |this, cx| {
                 if update_input && this.url_submit_epoch != epoch {
                     return;
                 }
+                // LG-R15-006: name the already-queued row(s) instead of
+                // clearing the URL bar silently; a paused row gets a resume
+                // hint (text only — resume stays the row's own action).
+                let deduped_status: Option<String> = if deduped_ids.is_empty() {
+                    None
+                } else {
+                    let snapshot = this.shared.engine.snapshot();
+                    let describe = |id: crate::core::model::DownloadId| {
+                        snapshot
+                            .items
+                            .iter()
+                            .find(|item| item.id == id)
+                            .map(|item| {
+                                if matches!(item.status, crate::core::model::DownloadStatus::Paused)
+                                {
+                                    format!(
+                                        "Already queued (paused): {} — resume it from the list to continue.",
+                                        item.filename
+                                    )
+                                } else {
+                                    format!("Already downloading: {}", item.filename)
+                                }
+                            })
+                    };
+                    let first = deduped_ids.first().and_then(|id| describe(*id));
+                    match (first, deduped_ids.len()) {
+                        (Some(text), 1) => Some(text),
+                        (Some(text), n) => {
+                            Some(format!("{text} (+{} more already queued)", n - 1))
+                        }
+                        _ => Some(format!("{} already queued", deduped_ids.len())),
+                    }
+                };
                 this.status_error = match failed.as_slice() {
-                    [] => None,
+                    [] => {
+                        if created == 0 {
+                            deduped_status.clone()
+                        } else if !deduped_ids.is_empty() {
+                            Some(format!(
+                                "{created} queued ({} already queued)",
+                                deduped_ids.len()
+                            ))
+                        } else {
+                            None
+                        }
+                    }
                     [(_, err)] => Some(err.clone()),
                     [(_, err), rest @ ..] => Some(format!("{err} (+{} more failed)", rest.len())),
                 };

@@ -147,6 +147,21 @@ pub struct IpcResponse {
         skip_serializing_if = "Option::is_none"
     )]
     pub queued_urls: Option<Vec<String>>,
+    /// LG-R15-006: `true` when a single add was absorbed by URL dedup — the
+    /// download was already queued and nothing new started. Additive: absent
+    /// (older apps) reads as `false`. For batches see `already_queued_count`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub already_queued: bool,
+    /// LG-R15-006: number of batch items absorbed by URL dedup (`added` counts
+    /// only newly created rows; `added + already_queued_count` is the number
+    /// of URLs now queued, matching `queuedUrls`). `None` for non-batch replies
+    /// and older apps.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub already_queued_count: Option<usize>,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 impl IpcResponse {
@@ -159,6 +174,17 @@ impl IpcResponse {
             added: None,
             failed: None,
             queued_urls: None,
+            already_queued: false,
+            already_queued_count: None,
+        }
+    }
+
+    /// LG-R15-006: a successful single add that deduped against an
+    /// already-queued download (nothing new started).
+    pub fn already_queued() -> Self {
+        Self {
+            already_queued: true,
+            ..Self::ok()
         }
     }
 
@@ -176,6 +202,29 @@ impl IpcResponse {
             error,
             added: Some(added),
             failed: Some(failed),
+            ..Self::ok()
+        }
+    }
+
+    /// LG-R15-006: batch reply with the dedup split — `added` counts only
+    /// newly created rows, `already_queued_count` the items absorbed by URL
+    /// dedup. Ok when every item landed (created or already queued) and at
+    /// least one item is queued.
+    pub fn batch_result_with_dedup(
+        added: usize,
+        already_queued_count: usize,
+        failed: usize,
+        error: Option<String>,
+        queued_urls: Vec<String>,
+    ) -> Self {
+        Self {
+            ok: added + already_queued_count > 0 && failed == 0,
+            error,
+            added: Some(added),
+            failed: Some(failed),
+            already_queued: already_queued_count > 0,
+            already_queued_count: Some(already_queued_count),
+            queued_urls: Some(queued_urls),
             ..Self::ok()
         }
     }
@@ -485,12 +534,7 @@ fn remove_stale_valid_claim_checked<F: Fn(&str) -> bool>(
     pipe_name: &str,
     pipe_is_live: &F,
 ) -> bool {
-    if !valid_claim_is_stale_checked(
-        path,
-        pipe_name,
-        std::time::SystemTime::now(),
-        pipe_is_live,
-    ) {
+    if !valid_claim_is_stale_checked(path, pipe_name, std::time::SystemTime::now(), pipe_is_live) {
         return false;
     }
     // Re-check directly attached to the removal: the stale verdict above may already be
@@ -1281,7 +1325,10 @@ fn read_pipe_line(
 /// refusal (same malformed-request outcome as the other framing errors), never lossy-parsed.
 fn request_line_from_bytes(acc: Vec<u8>) -> std::io::Result<String> {
     String::from_utf8(acc).map_err(|_| {
-        std::io::Error::new(std::io::ErrorKind::InvalidData, "IPC request is not valid UTF-8")
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "IPC request is not valid UTF-8",
+        )
     })
 }
 

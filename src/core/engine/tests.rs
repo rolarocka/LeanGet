@@ -2,7 +2,7 @@ use super::queue::{matching_site_rule, site_rule_subfolder_path};
 use super::snapshot::{ETA_SPEED_TAU_SECS, ema_step, eta_countdown_step, stable_eta_secs};
 use super::*;
 use crate::core::filename::{meta_path_for, part_path_for};
-use crate::core::model::AddDownloadRequest;
+use crate::core::model::{AddDownloadRequest, AddOutcome};
 use crate::core::part_file::{load_part_meta, save_part_meta};
 use crate::core::test_support::*;
 use std::fs;
@@ -1330,6 +1330,17 @@ async fn inflight_double_add_returns_existing_id_without_a_second_row() {
     let engine = engine_for(&dir, |_| {});
     let url = "https://example.com/a.bin";
     let id = add_url(&engine, url);
+    // LG-R15-006: the first add reports Created; a double-add reports
+    // AlreadyQueued(existing) instead of looking like a new download.
+    let outcome = engine
+        .add_download_detailed(AddDownloadRequest {
+            url: url.to_string(),
+            ..Default::default()
+        })
+        .expect("double add");
+    assert_eq!(outcome, AddOutcome::AlreadyQueued(id));
+    assert!(outcome.is_already_queued());
+    assert_eq!(outcome.id(), id);
     assert_eq!(add_url(&engine, url), id, "exact double-add must dedup");
     assert_eq!(
         add_url(&engine, &format!("{url}#section-2")),
@@ -1362,6 +1373,15 @@ async fn paused_existing_row_blocks_a_duplicate_add() {
         guard.item_mut(id).expect("row").status = DownloadStatus::Paused;
     }
     assert_eq!(add_url(&engine, url), id);
+    // LG-R15-006: a paused existing row also reports AlreadyQueued, so the UI
+    // can say "already queued (paused)" instead of a silent clear.
+    let outcome = engine
+        .add_download_detailed(AddDownloadRequest {
+            url: url.to_string(),
+            ..Default::default()
+        })
+        .expect("paused double add");
+    assert_eq!(outcome, AddOutcome::AlreadyQueued(id));
     assert_eq!(engine.snapshot().items.len(), 1);
     let _ = fs::remove_dir_all(&dir);
 }
@@ -1425,12 +1445,17 @@ async fn force_duplicate_bypasses_the_inflight_check() {
     let url = "https://example.com/forced.bin";
     let id = add_url(&engine, url);
     let forced = engine
-        .add_download(AddDownloadRequest {
+        .add_download_detailed(AddDownloadRequest {
             url: url.to_string(),
             force_duplicate: true,
             ..Default::default()
         })
         .expect("forced add");
+    assert!(
+        matches!(forced, AddOutcome::Created(_)),
+        "a forced add is a new row, never AlreadyQueued: {forced:?}"
+    );
+    let forced = forced.id();
     assert_ne!(forced, id);
     assert_eq!(engine.snapshot().items.len(), 2);
     let _ = fs::remove_dir_all(&dir);
@@ -1459,6 +1484,22 @@ async fn batch_add_dedups_within_the_batch() {
     assert!(
         results.iter().all(|(_, result)| result.is_ok()),
         "a deduped add is a success for its URL: {results:?}"
+    );
+    // LG-R15-006: per-URL outcomes split Created vs AlreadyQueued (1 created
+    // for batch.bin + 2 absorbed + 1 created for other.bin).
+    let created = results
+        .iter()
+        .filter(|(_, r)| matches!(r, Ok(AddOutcome::Created(_))))
+        .count();
+    let deduped = results
+        .iter()
+        .filter(|(_, r)| matches!(r, Ok(AddOutcome::AlreadyQueued(_))))
+        .count();
+    assert_eq!((created, deduped), (2, 2), "batch outcomes: {results:?}");
+    let first_id = results[0].1.expect("first batch.bin").id();
+    assert!(
+        matches!(results[1].1, Ok(AddOutcome::AlreadyQueued(id)) if id == first_id),
+        "second batch.bin must absorb into the first row: {results:?}"
     );
     assert_eq!(
         engine.snapshot().items.len(),

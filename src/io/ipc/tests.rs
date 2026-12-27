@@ -819,6 +819,36 @@ fn replies_carry_protocol_and_version_and_old_replies_still_parse() {
 
     assert!(json.get("added").is_none());
     assert!(json.get("failed").is_none());
+    // LG-R15-006: plain ok replies omit the additive dedup fields; old replies
+    // without them parse as not-deduped.
+    assert!(json.get("already_queued").is_none());
+    assert!(json.get("already_queued_count").is_none());
+    assert!(!old.already_queued);
+    assert_eq!(old.already_queued_count, None);
+    assert!(!sparse.already_queued);
+
+    let deduped = IpcResponse::already_queued();
+    assert!(deduped.ok && deduped.already_queued);
+    let deduped_json = serde_json::to_value(&deduped).expect("encode deduped");
+    assert_eq!(deduped_json["already_queued"], true);
+    let deduped_back: IpcResponse =
+        serde_json::from_str(&deduped_json.to_string()).expect("round-trip deduped");
+    assert!(deduped_back.already_queued);
+
+    let batch = IpcResponse::batch_result_with_dedup(
+        2,
+        3,
+        0,
+        None,
+        vec!["https://a/1".to_string(), "https://a/2".to_string()],
+    );
+    assert!(batch.ok, "created + already-queued with no failures is ok");
+    assert_eq!(batch.added, Some(2));
+    assert_eq!(batch.already_queued_count, Some(3));
+    assert!(batch.already_queued);
+    let dedup_only = IpcResponse::batch_result_with_dedup(0, 2, 0, None, Vec::new());
+    assert!(dedup_only.ok, "a batch of only duplicates still landed");
+    assert_eq!(dedup_only.added, Some(0));
 
     let partial = IpcResponse::batch_result(3, 2, Some("2 failed".to_string()));
     assert!(!partial.ok);
