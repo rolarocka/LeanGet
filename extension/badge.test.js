@@ -41,6 +41,11 @@ function storageArea(store) {
     set: async (obj) => {
       Object.assign(store, obj);
     },
+    remove: async (keys) => {
+      for (const key of Array.isArray(keys) ? keys : [keys]) {
+        delete store[key];
+      }
+    },
   };
 }
 
@@ -63,6 +68,7 @@ async function loadBackground(options = {}) {
     eraseCalls: [],
     searchCalls: [],
     pauseThrows: Boolean(options.pauseThrows),
+    actionThrows: Boolean(options.actionThrows),
     searchResult: options.searchResult || [],
     cookieQueries: [],
     listeners: {},
@@ -82,6 +88,7 @@ async function loadBackground(options = {}) {
         env.badge.text = text;
       },
       setBadgeBackgroundColor: async ({ color }) => {
+        if (env.actionThrows) throw new Error("action unavailable");
         env.badge.color = color;
       },
       setTitle: async ({ title }) => {
@@ -335,6 +342,8 @@ async function main() {
     await env.listeners.contextClick(contextInfo, tab);
     assert.strictEqual(env.badge.text, "ERR");
     assert.strictEqual(env.badge.color, RED);
+    // R16 005: the host-failure title is set inside the badge operation.
+    assert.strictEqual(env.badge.title, "LeanGet – Host offline");
     assert.strictEqual(env.sessionStore.badgeCount, 1);
     await env.listeners.alarm({ name: "leanget-clear-badge" });
     assert.strictEqual(env.badge.text, "1");
@@ -350,12 +359,15 @@ async function main() {
     assert.strictEqual(env.badge.text, "ERR");
     await env.listeners.alarm({ name: "leanget-clear-badge" });
     assert.strictEqual(env.badge.text, "");
+    // R16 005: count==0 restore also resets the title to the default (empty).
+    assert.strictEqual(env.badge.title, "");
     assert.strictEqual(env.sessionStore.badgeCount || 0, 0);
   }
   // Batch success increments by the accepted count; a partial batch increments by the
   // accepted part while flashing ERR, then the alarm restores the counter.
   {
     const env = await loadBackground({
+      sessionStore: { lastDenyReason: "stale denial" },
       nativeResponder: async (payload) =>
         payload.cmd === "add_batch"
           ? { ok: true, added: payload.items.length, failed: 0 }
@@ -381,6 +393,8 @@ async function main() {
     await waitFor(() => response !== null);
     assert.strictEqual(response.ok, true);
     assert.strictEqual(response.count, 2);
+    // R16 006: batch success clears the recorded denial.
+    assert.strictEqual(env.sessionStore.lastDenyReason, undefined);
     assert.strictEqual(env.sessionStore.badgeCount, 2);
     assert.strictEqual(env.badge.text, "2");
     assert.strictEqual(env.badge.color, GREEN);
@@ -501,6 +515,72 @@ async function main() {
       false,
       "popup checkbox reflects the stored setting"
     );
+  }
+
+  // R16 001: an ambiguous exchange timeout leaves the paused download paused
+  // (LeanGet may have queued it) and flashes ERR with the "check LeanGet"
+  // title; a definitive host failure resumes Chrome's copy.
+  {
+    const env = await loadBackground({
+      nativeResponder: async () => ({
+        ok: false,
+        error: "Timed out waiting for LeanGet",
+        ambiguous: true,
+        exchangeTimeout: true,
+      }),
+    });
+    await env.listeners.onCreated(downloadItem(1));
+    assert.deepStrictEqual(env.pauseCalls, [1]);
+    assert.deepStrictEqual(env.resumeCalls, [], "ambiguous timeout must not resume");
+    assert.strictEqual(env.badge.text, "ERR");
+    assert.strictEqual(env.badge.title, "LeanGet – check LeanGet");
+  }
+  {
+    const env = await loadBackground({
+      nativeResponder: async () => ({
+        ok: false,
+        error: "Specified native messaging host not found.",
+      }),
+    });
+    await env.listeners.onCreated(downloadItem(1));
+    assert.deepStrictEqual(env.resumeCalls, [1], "definitive failure resumes Chrome");
+    assert.strictEqual(env.badge.text, "ERR");
+    assert.strictEqual(env.badge.title, "LeanGet – Host offline");
+  }
+  // R16 006: successful auto/context handoffs clear the recorded denial.
+  {
+    const env = await loadBackground({ sessionStore: { lastDenyReason: "stale denial" } });
+    await env.listeners.onCreated(downloadItem(1));
+    assert.strictEqual(env.sessionStore.lastDenyReason, undefined);
+    assert.deepStrictEqual(env.resumeCalls, [], "handed-off download is dropped, not resumed");
+  }
+  {
+    const env = await loadBackground({ sessionStore: { lastDenyReason: "stale denial" } });
+    await env.listeners.contextClick(contextInfo, { id: 7, incognito: false });
+    assert.strictEqual(env.sessionStore.lastDenyReason, undefined);
+  }
+  // R16 005: the restore alarm is scheduled even when the action calls throw.
+  {
+    const env = await loadBackground({ actionThrows: true });
+    await env.listeners.contextClick(contextInfo, { id: 7, incognito: false });
+    assert.ok(
+      env.alarms.some((a) => a.name === "leanget-clear-badge"),
+      "alarm must be scheduled despite the action throw"
+    );
+  }
+  // R16 006: un-pausing a site in the popup clears the recorded denial.
+  {
+    const env = await loadPopup({
+      localStore: { disabledSites: ["example.com"] },
+      sessionStore: { lastDenyReason: "stale denial" },
+    });
+    await env.domReady();
+    const siteToggle = env.elements["site-disabled"];
+    assert.strictEqual(siteToggle.checked, true, "site starts paused");
+    siteToggle.checked = false;
+    await siteToggle.listeners.change();
+    assert.ok(!env.localStore.disabledSites.includes("example.com"));
+    assert.strictEqual(env.sessionStore.lastDenyReason, undefined);
   }
 
   console.log("badge.test.js: ok");
