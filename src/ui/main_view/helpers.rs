@@ -6,7 +6,9 @@ use gpui::{Context, FocusHandle, SharedString};
 use crate::core::hash::extract_sha256_from_text;
 use crate::core::http::canonical_url;
 use crate::core::model::{DownloadId, DownloadItem, DownloadStatus, EngineSnapshot, PostPhase};
-use crate::ui::{finalizing_label, push_format_bytes, push_format_eta, push_format_speed};
+use crate::ui::{
+    display_bytes_key, finalizing_label, push_format_bytes, push_format_eta, push_format_speed,
+};
 
 use super::{MAX_CUSTOM_LIMIT_MB_S, MIN_CUSTOM_LIMIT_BPS, MainView};
 
@@ -265,7 +267,8 @@ impl StatusFilter {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum RowIndexMap {
     Identity(usize),
-    Filtered(Vec<usize>),
+    // `Arc` so a cache hit clones the refcount only, not every filtered index.
+    Filtered(Arc<[usize]>),
 }
 
 impl RowIndexMap {
@@ -290,7 +293,8 @@ impl RowIndexMap {
                             ))
                 })
                 .map(|(ix, _)| ix)
-                .collect(),
+                .collect::<Vec<_>>()
+                .into(),
         )
     }
 
@@ -607,15 +611,17 @@ pub(super) enum RowStatusCache {
         start_hour: u8,
     },
     Probing,
+    // Byte inputs key on `display_bytes_key`, so sub-display progress ticks
+    // (e.g. 1024 -> 1025, both "1 KB") hit the cached status text.
     Downloading {
         shown_speed_bps: u64,
-        downloaded: u64,
-        total: Option<u64>,
+        downloaded: (u8, u64),
+        total: Option<(u8, u64)>,
         eta_secs: Option<u64>,
     },
     Paused {
-        downloaded: u64,
-        total: Option<u64>,
+        downloaded: (u8, u64),
+        total: Option<(u8, u64)>,
     },
     Finalizing {
         post_phase: Option<PostPhase>,
@@ -659,13 +665,13 @@ impl RowStatusCache {
             DownloadStatus::Probing => Self::Probing,
             DownloadStatus::Downloading => Self::Downloading {
                 shown_speed_bps,
-                downloaded: item.downloaded_bytes,
-                total: item.total_bytes,
+                downloaded: display_bytes_key(item.downloaded_bytes),
+                total: item.total_bytes.map(display_bytes_key),
                 eta_secs: item.eta_secs,
             },
             DownloadStatus::Paused => Self::Paused {
-                downloaded: item.downloaded_bytes,
-                total: item.total_bytes,
+                downloaded: display_bytes_key(item.downloaded_bytes),
+                total: item.total_bytes.map(display_bytes_key),
             },
             DownloadStatus::Finalizing => Self::Finalizing {
                 post_phase: item.post_phase,
@@ -710,12 +716,13 @@ impl RowStatusCache {
                 DownloadStatus::Downloading,
             ) => {
                 *cached_speed == shown_speed_bps
-                    && *downloaded == item.downloaded_bytes
-                    && *total == item.total_bytes
+                    && *downloaded == display_bytes_key(item.downloaded_bytes)
+                    && *total == item.total_bytes.map(display_bytes_key)
                     && *eta_secs == item.eta_secs
             }
             (Self::Paused { downloaded, total }, DownloadStatus::Paused) => {
-                *downloaded == item.downloaded_bytes && *total == item.total_bytes
+                *downloaded == display_bytes_key(item.downloaded_bytes)
+                    && *total == item.total_bytes.map(display_bytes_key)
             }
             (
                 Self::Finalizing {

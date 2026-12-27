@@ -23,9 +23,9 @@ use crate::io::win32_window::{
 use crate::ui::icon;
 use crate::ui::theme::{ThemeCache, ThemeTokens, metrics};
 use crate::ui::{
-    AppMode, SharedAppContext, SpeedDisplay, extract_urls_from_external_paths, finalizing_label,
-    format_eta, format_speed, hwnd_from_window, is_activation_key, push_format_bytes,
-    push_format_eta, push_format_speed, text_tooltip, tnum, unix_now_secs,
+    AppMode, SharedAppContext, SpeedDisplay, display_bytes_key, extract_urls_from_external_paths,
+    finalizing_label, hwnd_from_window, is_activation_key, push_format_bytes, push_format_eta,
+    push_format_speed, text_tooltip, tnum, unix_now_secs,
 };
 
 pub const MINI_WIDTH_PX: f32 = 300.0;
@@ -1428,17 +1428,19 @@ fn is_mini_detail_active(item: &DownloadItem) -> bool {
 /// `String` here is what lets a cache hit compare it with `&str`/`String` without allocating;
 /// it is cloned only when the key is (re)built on a miss.
 enum MiniRowStatusKey {
+    // Byte inputs key on `display_bytes_key` (mirrors the percent text's
+    // display-precision keying): sub-display byte ticks hit the cached text.
     Downloading {
-        downloaded: u64,
-        total: Option<u64>,
+        downloaded: (u8, u64),
+        total: Option<(u8, u64)>,
         shown_speed_bps: u64,
         eta_secs: Option<u64>,
     },
     Probing,
     Queued,
     Paused {
-        downloaded: u64,
-        total: Option<u64>,
+        downloaded: (u8, u64),
+        total: Option<(u8, u64)>,
     },
     Finalizing {
         post_phase: Option<PostPhase>,
@@ -1459,16 +1461,16 @@ impl MiniRowStatusKey {
     fn capture(item: &DownloadItem, shown_speed_bps: u64, now_unix: u64) -> Self {
         match &item.status {
             DownloadStatus::Downloading => Self::Downloading {
-                downloaded: item.downloaded_bytes,
-                total: item.total_bytes,
+                downloaded: display_bytes_key(item.downloaded_bytes),
+                total: item.total_bytes.map(display_bytes_key),
                 shown_speed_bps,
                 eta_secs: item.eta_secs,
             },
             DownloadStatus::Probing => Self::Probing,
             DownloadStatus::Queued => Self::Queued,
             DownloadStatus::Paused => Self::Paused {
-                downloaded: item.downloaded_bytes,
-                total: item.total_bytes,
+                downloaded: display_bytes_key(item.downloaded_bytes),
+                total: item.total_bytes.map(display_bytes_key),
             },
             DownloadStatus::Finalizing => Self::Finalizing {
                 post_phase: item.post_phase,
@@ -1498,15 +1500,16 @@ impl MiniRowStatusKey {
                 },
                 DownloadStatus::Downloading,
             ) => {
-                *downloaded == item.downloaded_bytes
-                    && *total == item.total_bytes
+                *downloaded == display_bytes_key(item.downloaded_bytes)
+                    && *total == item.total_bytes.map(display_bytes_key)
                     && *speed == shown_speed_bps
                     && *eta_secs == item.eta_secs
             }
             (Self::Probing, DownloadStatus::Probing) => true,
             (Self::Queued, DownloadStatus::Queued) => true,
             (Self::Paused { downloaded, total }, DownloadStatus::Paused) => {
-                *downloaded == item.downloaded_bytes && *total == item.total_bytes
+                *downloaded == display_bytes_key(item.downloaded_bytes)
+                    && *total == item.total_bytes.map(display_bytes_key)
             }
             (
                 Self::Finalizing {
@@ -1932,11 +1935,12 @@ fn compact_subtitle(snapshot: &EngineSnapshot, speed_bps: u64) -> String {
             None => "Finalizing…".to_string(),
         }
     } else if snapshot.active_count > 0 {
-        format!(
-            "{} · ETA {}",
-            format_speed(speed_bps),
-            format_eta(snapshot.active_eta_max)
-        )
+        // Single-buffer formatters instead of two intermediate strings.
+        let mut out = String::new();
+        push_format_speed(&mut out, speed_bps);
+        out.push_str(" · ETA ");
+        push_format_eta(&mut out, snapshot.active_eta_max);
+        out
     } else if snapshot.all_paused {
         let paused = snapshot
             .items

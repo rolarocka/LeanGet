@@ -67,23 +67,23 @@ fn row_index_map_filtered_path_keeps_the_old_predicate() {
     let items = map_items();
     assert_eq!(
         RowIndexMap::build(&items, StatusFilter::Completed, ""),
-        RowIndexMap::Filtered(vec![2])
+        RowIndexMap::Filtered(Arc::from([2]))
     );
     assert_eq!(
         RowIndexMap::build(&items, StatusFilter::All, "mkv"),
-        RowIndexMap::Filtered(vec![0, 2])
+        RowIndexMap::Filtered(Arc::from([0, 2]))
     );
     assert_eq!(
         RowIndexMap::build(&items, StatusFilter::All, "MkV"),
-        RowIndexMap::Filtered(vec![0, 2]),
+        RowIndexMap::Filtered(Arc::from([0, 2])),
         "the search query is borrowed raw, not pre-lowercased"
     );
     assert_eq!(
         RowIndexMap::build(&items, StatusFilter::Active, ""),
-        RowIndexMap::Filtered(vec![1])
+        RowIndexMap::Filtered(Arc::from([1]))
     );
     let none = RowIndexMap::build(&items, StatusFilter::Active, "mkv");
-    assert_eq!(none, RowIndexMap::Filtered(Vec::new()));
+    assert_eq!(none, RowIndexMap::Filtered(Arc::from([])));
     assert!(none.is_empty());
     assert_eq!(none.get(0), None);
     let filtered = RowIndexMap::build(&items, StatusFilter::All, "mkv");
@@ -93,6 +93,27 @@ fn row_index_map_filtered_path_keeps_the_old_predicate() {
         RowIndexMap::build(&VecDeque::new(), StatusFilter::All, ""),
         RowIndexMap::Identity(0)
     );
+}
+
+/// Manual timing harness for the `Filtered(Arc<[usize]>)` cache-hit clone (LG-R19-102):
+/// 5k filtered indices cloned 1000x should be refcount bumps, not 5M copied `usize`s.
+/// Ignored by default; run with `-- --ignored --nocapture`.
+#[test]
+#[ignore = "timing harness"]
+fn row_index_map_clone_timing_5k() {
+    let map = RowIndexMap::Filtered(Arc::from((0..5_000).collect::<Vec<_>>()));
+    let start = std::time::Instant::now();
+    let mut cloned_len = 0usize;
+    for _ in 0..1_000 {
+        let cloned = std::hint::black_box(map.clone());
+        cloned_len = cloned.len();
+    }
+    println!(
+        "1000 clones of a 5000-entry Filtered map: {:?}",
+        start.elapsed()
+    );
+    assert_eq!(cloned_len, 5_000);
+    assert_eq!(map.get(4_999), Some(4_999));
 }
 
 #[test]
@@ -566,6 +587,46 @@ fn row_status_cache_reuses_unchanged_inputs_and_updates_on_change() {
     assert!(
         !queued_key.matches(&queued, 0, false, 13, 100),
         "start hour change"
+    );
+}
+
+#[test]
+fn row_status_cache_keys_bytes_at_display_tier() {
+    // 1024 and 1025 both render "1 KB": the Downloading/Paused byte keys must
+    // hit across that tick and miss across the "2 KB" boundary (1536 rounds up).
+    let mut item = status_item(DownloadStatus::Downloading);
+    item.downloaded_bytes = 1024;
+    item.total_bytes = Some(2048);
+    let key = RowStatusCache::capture(&item, 0, false, 0, 100);
+    item.downloaded_bytes = 1025;
+    assert!(key.matches(&item, 0, false, 0, 100), "same displayed KB");
+    item.downloaded_bytes = 1536;
+    assert!(!key.matches(&item, 0, false, 0, 100), "crosses to 2 KB");
+    item.downloaded_bytes = 1024;
+    item.total_bytes = Some(2049);
+    assert!(
+        key.matches(&item, 0, false, 0, 100),
+        "total same displayed KB"
+    );
+    item.total_bytes = Some(2560);
+    assert!(
+        !key.matches(&item, 0, false, 0, 100),
+        "total crosses to 3 KB"
+    );
+
+    let mut paused = status_item(DownloadStatus::Paused);
+    paused.downloaded_bytes = 1024;
+    paused.total_bytes = Some(2048);
+    let paused_key = RowStatusCache::capture(&paused, 0, false, 0, 100);
+    paused.downloaded_bytes = 1025;
+    assert!(
+        paused_key.matches(&paused, 0, false, 0, 100),
+        "paused same KB"
+    );
+    paused.downloaded_bytes = 1023;
+    assert!(
+        !paused_key.matches(&paused, 0, false, 0, 100),
+        "paused drops to bytes tier"
     );
 }
 

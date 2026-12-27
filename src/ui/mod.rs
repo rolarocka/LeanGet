@@ -606,6 +606,30 @@ pub(crate) fn push_format_bytes(out: &mut String, bytes: u64) {
     }
 }
 
+/// Display-tier key for [`push_format_bytes`]: two byte counts share a key iff they format to
+/// the same string. Tier 0 is raw bytes (`B`), 1 is rounded KiB (`KB`), 2 is tenths of MiB
+/// (`MB`), and 3 is hundredths of GiB (`GB`, matching `{:.2}`), with the same round-then-pick-unit
+/// carries as the formatter (e.g. 1 MiB - 1 already keys as `"1.0 MB"`). Row status caches key
+/// their downloaded/total inputs on this so sub-display byte ticks reuse the cached text.
+pub(crate) fn display_bytes_key(bytes: u64) -> (u8, u64) {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+
+    let b = bytes as f64;
+    let mb_tenths = (b / MIB * 10.0).round() as u64;
+    let kb = (b / KIB).round() as u64;
+    if b >= GIB || mb_tenths >= 10_240 {
+        (3, (b / GIB * 100.0).round() as u64)
+    } else if b >= MIB || kb >= 1024 {
+        (2, mb_tenths)
+    } else if b >= KIB {
+        (1, kb)
+    } else {
+        (0, bytes)
+    }
+}
+
 pub fn format_bytes(bytes: u64) -> String {
     let mut out = String::new();
     push_format_bytes(&mut out, bytes);
@@ -1033,6 +1057,52 @@ mod tests {
         assert_eq!(format_bytes(1_073_741_823), "1.00 GB");
         assert_eq!(format_bytes(1_073_741_824), "1.00 GB");
         assert_eq!(format_bytes(u64::MAX), "17179869184.00 GB");
+    }
+
+    #[test]
+    fn display_bytes_key_agrees_with_push_format_bytes_output() {
+        // Boundary values around every tier edge plus the rounding carries: equal keys
+        // must be exactly the pairs that format to the same string (oracle above).
+        let values = [
+            0u64,
+            1,
+            512,
+            1023,
+            1024,
+            1025,
+            1536,
+            2047,
+            2048,
+            1023 * 1024,
+            1023 * 1024 + 511,
+            1023 * 1024 + 512,
+            1_048_575,
+            1_048_576,
+            1_048_577,
+            5 * 1_048_576,
+            1023 * 1_048_576 + 943_718,
+            1023 * 1_048_576 + 996_148,
+            1_073_741_823,
+            1_073_741_824,
+            1_073_741_825,
+            1_073_741_824 + 5 * 1_048_576,
+            2 * 1_073_741_824,
+            u64::MAX,
+        ];
+        let rendered = |bytes: u64| {
+            let mut out = String::new();
+            push_format_bytes(&mut out, bytes);
+            out
+        };
+        for &a in &values {
+            for &b in &values {
+                assert_eq!(
+                    display_bytes_key(a) == display_bytes_key(b),
+                    rendered(a) == rendered(b),
+                    "key/output parity for {a} vs {b}"
+                );
+            }
+        }
     }
 
     #[test]
