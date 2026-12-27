@@ -5,12 +5,19 @@
 #
 # Assertions (any failure exits non-zero before checksums/upload):
 #   - the feed parses and lists at least one asset;
-#   - every asset carries a FileName and a non-empty SHA256;
-#   - every asset that is present in -AssetsDir matches its feed Size and SHA256 exactly;
+#   - every asset carries a plain-leaf FileName (no path separators, no '..' segment)
+#     and a non-empty SHA256;
+#   - every asset present in -AssetsDir carries a Size entry and matches its feed
+#     Size (when non-zero) and SHA256 exactly;
+#   - every asset of the feed's latest Version is present locally;
 #   - at least one Full package asset (Type "Full" or *-full.nupkg) is present locally.
-# Assets referenced by the feed but absent locally only warn: they belong to previous
-# releases, whose files stay in their own GitHub release (the updater fetches each asset
-# from its version-specific release URL, LG-007).
+# Assets of older versions referenced by the feed but absent locally only warn: they
+# belong to previous releases, whose files stay in their own GitHub release (the updater
+# fetches each asset from its version-specific release URL, LG-007). A missing asset of
+# the CURRENT (latest) version is a hard problem, never a warning.
+# $env:LEANGET_FEED_PIN_PATH is cleared at start unless -AllowPinOverride is passed:
+# the pin override exists for tests only and must never silently weaken this gate in a
+# release run that happens to inherit the variable from its environment.
 #   - the sibling '<feed>.sig' exists and is a 128-hex-char Ed25519 signature (LG-002) that
 #     verifies against FEED_SIGNING_PUBLIC_KEY in src/core/app_update.rs (RB-02), so a feed
 #     signed with a rotated/wrong key fails here instead of on every installed client;
@@ -21,10 +28,17 @@ param(
     [string]$FeedFile = 'releases.win.json',
     # Manual-dispatch dry runs only: the signing secret is withheld there,
     # so the signature check is skipped. Tag/publish runs must never pass it.
-    [switch]$AllowUnsignedFeed
+    [switch]$AllowUnsignedFeed,
+    # Tests only: keep an inherited $env:LEANGET_FEED_PIN_PATH instead of clearing it.
+    # No release caller (release.yml, release-local.ps1) passes this switch.
+    [switch]$AllowPinOverride
 )
 
 $ErrorActionPreference = 'Stop'
+
+if (-not $AllowPinOverride) {
+    Remove-Item Env:LEANGET_FEED_PIN_PATH -ErrorAction SilentlyContinue
+}
 
 $feedPath = Join-Path $AssetsDir $FeedFile
 if (-not (Test-Path $feedPath)) {
@@ -46,10 +60,24 @@ $problems = [System.Collections.Generic.List[string]]::new()
 $warnings = [System.Collections.Generic.List[string]]::new()
 $fullPresent = $false
 
+# Latest feed Version (parsed as [version] so 0.10.0 sorts above 0.9.0): assets of
+# this version belong to THIS release and must be present; older ones may legitimately
+# be absent (LG-007). Assets without a parseable Version never match and keep warning.
+$feedVersions = @($assets | ForEach-Object {
+        try { [version][string]$_.Version } catch { $null }
+    } | Where-Object { $null -ne $_ })
+$latestVersion = $feedVersions | Sort-Object -Descending | Select-Object -First 1
+
 foreach ($asset in $assets) {
     $name = [string]$asset.FileName
     if ([string]::IsNullOrWhiteSpace($name)) {
         $problems.Add('feed asset without a FileName')
+        continue
+    }
+    # Plain leaf names only: a FileName with separators or a '..' segment would let
+    # Join-Path escape -AssetsDir and verify (or worse, ship) an unrelated file.
+    if ($name.Contains('\') -or $name.Contains('/') -or (@($name -split '[\\/]') -contains '..')) {
+        $problems.Add("asset FileName '$name' is not a plain file name")
         continue
     }
     $expectedHash = ([string]$asset.SHA256).Trim()
@@ -58,13 +86,23 @@ foreach ($asset in $assets) {
     }
     $localPath = Join-Path $AssetsDir $name
     if (-not (Test-Path $localPath)) {
-        $warnings.Add("feed asset $name is not in this release folder (previous release)")
+        $assetVersion = $null
+        try { $assetVersion = [version][string]$asset.Version } catch { $assetVersion = $null }
+        if ($null -ne $latestVersion -and $null -ne $assetVersion -and $assetVersion -eq $latestVersion) {
+            $problems.Add("feed asset $name (current version $latestVersion) is missing from this release folder")
+        } else {
+            $warnings.Add("feed asset $name is not in this release folder (previous release)")
+        }
         continue
     }
     $actualSize = (Get-Item $localPath).Length
-    $feedSize = [int64]$asset.Size
-    if ($feedSize -gt 0 -and $actualSize -ne $feedSize) {
-        $problems.Add("size mismatch for ${name}: feed says $feedSize bytes, file has $actualSize")
+    if (-not $asset.PSObject.Properties['Size']) {
+        $problems.Add("asset $name carries no Size in the feed")
+    } else {
+        $feedSize = [int64]$asset.Size
+        if ($feedSize -ne 0 -and $actualSize -ne $feedSize) {
+            $problems.Add("size mismatch for ${name}: feed says $feedSize bytes, file has $actualSize")
+        }
     }
     if (-not [string]::IsNullOrWhiteSpace($expectedHash)) {
         $actualHash = (Get-FileHash $localPath -Algorithm SHA256).Hash.ToLowerInvariant()

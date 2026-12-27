@@ -49,7 +49,14 @@ while (stack.length) {
 }
 const ws = new Set(m.workspace_members);
 const pkgs = [...seen].filter((id) => !ws.has(id)).map((id) => byId[id]).sort((a, b) => cpCompare(a.name, b.name) || cpCompare(a.version, b.version));
+// Files matching `re` are reproduced into the output when present, but only a
+// real license stem counts as license coverage (`found`): a NOTICE or COPYRIGHT
+// file alone never proves the license text shipped with the crate.
 const re = /^(licen[sc]e|copying|notice|unlicense|copyright)([-_.].*)?$/i;
+const licenseRe = /^(licen[sc]e|copying|unlicense)([-_.].*)?$/i;
+const MAX_EMBEDDED_BYTES = 1024 * 1024; // 1 MiB: cap embedded file size.
+let skippedSymlinks = 0;
+let skippedOversized = 0;
 const groups = new Map(); // hash -> {text, pkgs[], h} (h = sha256 hex, unique per group)
 const missing = [];
 const missingMit = [];
@@ -60,8 +67,16 @@ for (const p of pkgs) {
   let found = 0;
   // Sort entries: readdirSync order is filesystem-dependent (NTFS vs ext4).
   for (const f of fs.readdirSync(dir).sort(cpCompare)) {
+    if (!re.test(f)) continue;
     const full = path.join(dir, f);
-    if (!re.test(f) || !fs.statSync(full).isFile()) continue;
+    // lstat (not stat): a symlinked license file does not count and is not
+    // embedded — following it could pull in a file outside the crate package.
+    // Oversized files are skipped for the same containment reason; both are
+    // reported as a warning count at the end (they never count as coverage).
+    const st = fs.lstatSync(full);
+    if (st.isSymbolicLink()) { skippedSymlinks++; continue; }
+    if (!st.isFile()) continue;
+    if (st.size > MAX_EMBEDDED_BYTES) { skippedOversized++; continue; }
     const text = fs
       .readFileSync(full, 'utf8')
       .replace(/\r\n/g, '\n')
@@ -70,7 +85,8 @@ for (const p of pkgs) {
       .join('\n')
       .trim();
     if (!text) continue;
-    found++;
+    // NOTICE/COPYRIGHT texts stay reproduced above, but never count toward found.
+    if (licenseRe.test(f)) found++;
     const h = crypto.createHash('sha256').update(text).digest('hex');
     if (!groups.has(h)) groups.set(h, { text, pkgs: [], h });
     groups.get(h).pkgs.push(`${p.name} ${p.version}`);
@@ -158,15 +174,10 @@ if (missing.length) {
 // must not leak into the output and break the hash comparison against the
 // committed LF THIRD_PARTY_LICENSES.txt.
 out = out.replace(/\r\n/g, '\n');
-fs.writeFileSync(process.argv[2], out);
-console.log(`${pkgs.length} crates, ${groups.size} distinct texts, ${missing.length} without file, ${(out.length / 1024).toFixed(0)} KiB`);
-if (missing.length) console.log(missing.join('\n'));
-if (missing.length) {
-  console.error(
-    `WARNING(gen-third-party-licenses): ${missing.length} crate(s) ship no license file ` +
-    `(${missingMit.length} MIT, ${missingOther.length} non-MIT) — see the end of the generated file.`
-  );
-}
+// Strict verdict BEFORE writing the output (LG-037): in strict mode a failure
+// must not leave a fresh-looking output file behind that downstream steps
+// could mistake for a passed freshness check. missingOther was computed
+// during the crate loop above; uncoveredOther derives from it here.
 const apacheGroupForStrict = [...groups.values()].find(
   (g) => g.text.includes('Apache License') && g.text.includes('Version 2.0')
 );
@@ -186,4 +197,20 @@ if (uncoveredOther.length) {
     console.error('LEANGET_LICENSES_STRICT=1: failing the generator instead of shipping a potentially mislabeled license file.');
     process.exit(1);
   }
+}
+fs.writeFileSync(process.argv[2], out);
+console.log(`${pkgs.length} crates, ${groups.size} distinct texts, ${missing.length} without file, ${(out.length / 1024).toFixed(0)} KiB`);
+if (missing.length) console.log(missing.join('\n'));
+if (missing.length) {
+  console.error(
+    `WARNING(gen-third-party-licenses): ${missing.length} crate(s) ship no license file ` +
+    `(${missingMit.length} MIT, ${missingOther.length} non-MIT) — see the end of the generated file.`
+  );
+}
+if (skippedSymlinks || skippedOversized) {
+  console.error(
+    `WARNING(gen-third-party-licenses): skipped ${skippedSymlinks} symlinked and ` +
+    `${skippedOversized} oversized (>${MAX_EMBEDDED_BYTES} bytes) license/notice file(s); ` +
+    'they are not embedded and do not count as license coverage.'
+  );
 }

@@ -6,10 +6,10 @@
   synthetic mouse/keyboard input and screenshots every stage: main list, ZIP picker,
   settings navigation, About/updates card, and the tray close/reopen cycle.
 
-  Isolation: the fixture lives in %TEMP%\leanget-uitest with its own LOCALAPPDATA, so
+  Isolation: the fixture lives in %TEMP%\leanget-uitest-<guid> with its own LOCALAPPDATA, so
   the per-user IPC discovery file never collides with an installed LeanGet instance.
   Requires target\release\leanget.exe (cargo build --release) and python on PATH.
-  Screenshots and the server log stay in %TEMP%\leanget-uitest\shots for inspection.
+  Screenshots and the server log stay in %TEMP%\leanget-uitest-<guid>\shots for inspection.
 #>
 [CmdletBinding()]
 param([int]$Port = 18741)
@@ -42,6 +42,7 @@ public static class W {
   [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
   [DllImport("user32.dll", SetLastError=true)] public static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int cx, int cy, uint flags);
   [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+  [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
   [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h, uint m, IntPtr w, IntPtr l);
   [DllImport("user32.dll")] public static extern int GetSystemMetrics(int n);
   [DllImport("user32.dll")] public static extern void mouse_event(uint f, int dx, int dy, int data, UIntPtr extra);
@@ -78,6 +79,42 @@ function Place-Window($Rect) {
     Start-Sleep -Milliseconds 300
     $found = @(Get-MainRect $script:appId)
     return $found[0]
+}
+
+function Assert-SafeWorkDir([string]$Path, [string]$LeafPattern) {
+    # Recursive-delete containment: the work dir must resolve directly under %TEMP%
+    # with the expected unique leaf pattern before anything may wipe it.
+    $resolved = [IO.Path]::GetFullPath($Path).TrimEnd('\')
+    $parent = (Split-Path $resolved -Parent).TrimEnd('\')
+    $tempResolved = [IO.Path]::GetFullPath($env:TEMP).TrimEnd('\')
+    $leaf = Split-Path $resolved -Leaf
+    if ($parent -ne $tempResolved -or $leaf -notlike $LeafPattern) {
+        throw "refusing recursive delete of '$resolved' (parent must be %TEMP% and leaf must match '$LeafPattern')"
+    }
+    # Defense in depth (same-user %TEMP% threat model; the unpredictable GUID leaf
+    # is the primary barrier): a planted junction/symlink at the leaf would pass the
+    # logical GetFullPath checks above — refuse to delete through a reparse point.
+    if ((Test-Path -LiteralPath $resolved) -and ((Get-Item -LiteralPath $resolved -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw "refusing recursive delete of '$resolved': leaf is a reparse point (junction/symlink)"
+    }
+}
+
+function Assert-AppForeground($Rect) {
+    # Foreground guard before synthetic input: bring the app window forward and
+    # verify it really is the foreground window before any click/keystroke.
+    $app.Refresh()
+    $hwnd = [IntPtr]$app.MainWindowHandle
+    if ($hwnd -eq [IntPtr]::Zero -and $Rect) { $hwnd = [IntPtr]$Rect.H }
+    if ($hwnd -eq [IntPtr]::Zero) {
+        Check 'app window foreground before synthetic input' $false 'MainWindowHandle is zero'
+        throw 'app MainWindowHandle is zero - refusing synthetic input'
+    }
+    [void][UiSpot.W]::SetForegroundWindow($hwnd)
+    Start-Sleep -Milliseconds 150
+    $fg = [UiSpot.W]::GetForegroundWindow()
+    $ok = $fg -eq $hwnd
+    Check 'app window foreground before synthetic input' $ok "hwnd=$hwnd foreground=$fg"
+    if (-not $ok) { throw 'LeanGet window is not the foreground window - refusing synthetic input' }
 }
 
 function Save-Shot([string]$Name, $Rect) {
@@ -127,11 +164,18 @@ function Press-Key([byte]$Vk) {
 }
 
 # ---- fixture ---------------------------------------------------------------
-$work = Join-Path $env:TEMP 'leanget-uitest'
-# A crashed earlier run can leave fixture processes holding the exe/server port.
-Get-CimInstance Win32_Process | Where-Object { ($_.Name -eq 'leanget.exe' -and $_.ExecutablePath -like "$work*") -or ($_.Name -eq 'python.exe' -and $_.CommandLine -like '*range-server.py*') } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+$work = Join-Path $env:TEMP "leanget-uitest-$([guid]::NewGuid().ToString('N'))"
+$serverFile = Join-Path $work 'range-server.py'
+# A crashed earlier run can leave fixture processes holding the exe/server port,
+# so the kill scope covers previous runs of THIS script under %TEMP% (any GUID
+# work dir), not only the current run's $work and never a same-named server
+# elsewhere system-wide: python.exe must carry BOTH the %TEMP%\leanget-uitest-
+# prefix and the range-server.py name in its command line, and leanget.exe must
+# sit under that same prefix. Runs before the new server binds its fixed port.
+$workPrefix = Join-Path $env:TEMP 'leanget-uitest-'
+Get-CimInstance Win32_Process | Where-Object { ($_.Name -eq 'leanget.exe' -and $_.ExecutablePath -and $_.ExecutablePath.StartsWith($workPrefix, [StringComparison]::OrdinalIgnoreCase)) -or ($_.Name -eq 'python.exe' -and $_.CommandLine -and $_.CommandLine.IndexOf($workPrefix, [StringComparison]::OrdinalIgnoreCase) -ge 0 -and $_.CommandLine.IndexOf('range-server.py', [StringComparison]::OrdinalIgnoreCase) -ge 0) } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
 Start-Sleep -Milliseconds 400
-if (Test-Path $work) { Remove-Item $work -Recurse -Force }
+if (Test-Path $work) { Assert-SafeWorkDir $work 'leanget-uitest-*'; Remove-Item $work -Recurse -Force }
 $shots = Join-Path $work 'shots'; $dlDir = Join-Path $work 'downloads'
 $serve = Join-Path $work 'serve'; $dataDir = Join-Path $work 'data'
 New-Item -ItemType Directory -Force $shots, $dlDir, $serve, $dataDir | Out-Null
@@ -238,6 +282,7 @@ try {
     Save-Shot '02-list-row.png' $rect | Out-Null
 
     # ---- ZIP picker ---------------------------------------------------------
+    Assert-AppForeground $rect
     Click-Rel $rect 400 260 $true
     Start-Sleep -Milliseconds 900
     Save-Shot '03-context-menu.png' $rect | Out-Null
@@ -256,6 +301,7 @@ try {
     Check 'app alive after picker close' (-not $app.HasExited)
 
     # ---- settings nav + About ----------------------------------------------
+    Assert-AppForeground $rect
     Click-Rel $rect 1200 826
     Start-Sleep -Milliseconds 1000
     Save-Shot '06-settings-top.png' $rect | Out-Null
@@ -269,6 +315,7 @@ try {
     Start-Sleep -Seconds 8
     Save-Shot '09-update-result.png' $rect | Out-Null
     Check 'app alive after update check' (-not $app.HasExited)
+    Assert-AppForeground $rect
     Press-Key 0x09; Press-Key 0x09; Press-Key 0x09
     Start-Sleep -Milliseconds 500
     Save-Shot '10-settings-tabfocus.png' $rect | Out-Null

@@ -70,8 +70,11 @@ if (-not (Test-Path -LiteralPath $ExePath)) {
 if (-not (Get-Command node -ErrorAction SilentlyContinue)) {
     throw 'node is required in PATH for the local Range HTTP server.'
 }
+if ($DownloadRuns -eq 1 -and $Mode -in @('All', 'Download')) {
+    Write-Warning 'DownloadRuns=1: the download summary is a median-of-1 (a single run) and can swing wildly; pass -DownloadRuns 3 or more for a stable median.'
+}
 
-$benchRoot = Join-Path $env:TEMP ("leanget-bench-" + [guid]::NewGuid().ToString('N').Substring(0, 8))
+$benchRoot = Join-Path $env:TEMP ("leanget-bench-" + [guid]::NewGuid().ToString('N'))
 $serverProc = $null
 $appProc = $null
 $prevLocalAppData = $env:LOCALAPPDATA
@@ -114,8 +117,17 @@ write_zone_identifier = false
             $startupSamples.Add($netMs)
             Write-Output ("[Startup {0}/{1}] wall={2:N1} ms (net overhead ~{3:N1} ms)" -f $i, $StartupRuns, $sw.Elapsed.TotalMilliseconds, $netMs)
         }
-        $medStartup = Get-Median $startupSamples.ToArray()
-        Write-Output ("[Summary Startup] median_net={0:N1} ms over {1} run(s)" -f $medStartup, $StartupRuns)
+        if ($StartupRuns -ge 3 -and $startupSamples.Count -ge 3) {
+            # Discard the first (cold) sample from the median: it measures one-time
+            # OS/loader warm-up, not steady-state startup latency.
+            $medianSamples = @($startupSamples | Select-Object -Skip 1)
+            $medStartup = Get-Median $medianSamples
+            Write-Output '[Startup] discarded first sample from the median (warm-up run)'
+            Write-Output ("[Summary Startup] median_net={0:N1} ms over {1} run(s) (first of {2} sample(s) discarded)" -f $medStartup, ($StartupRuns - 1), $StartupRuns)
+        } else {
+            $medStartup = Get-Median $startupSamples.ToArray()
+            Write-Output ("[Summary Startup] median_net={0:N1} ms over {1} run(s)" -f $medStartup, $StartupRuns)
+        }
     }
 
     if ($Mode -in @('All', 'Download')) {

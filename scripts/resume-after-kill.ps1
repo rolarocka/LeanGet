@@ -9,10 +9,10 @@
   re-enters the same URL in the main window and verifies the duplicate guard
   creates no new file (prompt banner is in the screenshot).
 
-  Isolation: fixture in %TEMP%\leanget-resumetest with its own LOCALAPPDATA, so
+  Isolation: fixture in %TEMP%\leanget-resumetest-<guid> with its own LOCALAPPDATA, so
   the per-user IPC discovery file never collides with an installed instance.
   Requires target\release\leanget.exe (cargo build --release) and python on PATH.
-  Screenshots/server log stay in %TEMP%\leanget-resumetest\shots for inspection.
+  Screenshots/server log stay in %TEMP%\leanget-resumetest-<guid>\shots for inspection.
 #>
 [CmdletBinding()]
 param([int]$Port = 18742)
@@ -45,6 +45,7 @@ public static class W {
   [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
   [DllImport("user32.dll", SetLastError=true)] public static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int cx, int cy, uint flags);
   [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+  [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
   [DllImport("user32.dll")] public static extern int GetSystemMetrics(int n);
   [DllImport("user32.dll")] public static extern void mouse_event(uint f, int dx, int dy, int data, UIntPtr extra);
   [DllImport("user32.dll")] public static extern void keybd_event(byte vk, byte scan, uint flags, UIntPtr extra);
@@ -80,6 +81,42 @@ function Place-Window($Rect) {
     Start-Sleep -Milliseconds 300
     $found = @(Get-MainRect $script:appId)
     return $found[0]
+}
+
+function Assert-SafeWorkDir([string]$Path, [string]$LeafPattern) {
+    # Recursive-delete containment: the work dir must resolve directly under %TEMP%
+    # with the expected unique leaf pattern before anything may wipe it.
+    $resolved = [IO.Path]::GetFullPath($Path).TrimEnd('\')
+    $parent = (Split-Path $resolved -Parent).TrimEnd('\')
+    $tempResolved = [IO.Path]::GetFullPath($env:TEMP).TrimEnd('\')
+    $leaf = Split-Path $resolved -Leaf
+    if ($parent -ne $tempResolved -or $leaf -notlike $LeafPattern) {
+        throw "refusing recursive delete of '$resolved' (parent must be %TEMP% and leaf must match '$LeafPattern')"
+    }
+    # Defense in depth (same-user %TEMP% threat model; the unpredictable GUID leaf
+    # is the primary barrier): a planted junction/symlink at the leaf would pass the
+    # logical GetFullPath checks above — refuse to delete through a reparse point.
+    if ((Test-Path -LiteralPath $resolved) -and ((Get-Item -LiteralPath $resolved -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw "refusing recursive delete of '$resolved': leaf is a reparse point (junction/symlink)"
+    }
+}
+
+function Assert-AppForeground($Rect) {
+    # Foreground guard before synthetic input: bring the app window forward and
+    # verify it really is the foreground window before any click/keystroke.
+    $app.Refresh()
+    $hwnd = [IntPtr]$app.MainWindowHandle
+    if ($hwnd -eq [IntPtr]::Zero -and $Rect) { $hwnd = [IntPtr]$Rect.H }
+    if ($hwnd -eq [IntPtr]::Zero) {
+        Check 'app window foreground before synthetic input' $false 'MainWindowHandle is zero'
+        throw 'app MainWindowHandle is zero - refusing synthetic input'
+    }
+    [void][ResumeSpot.W]::SetForegroundWindow($hwnd)
+    Start-Sleep -Milliseconds 150
+    $fg = [ResumeSpot.W]::GetForegroundWindow()
+    $ok = $fg -eq $hwnd
+    Check 'app window foreground before synthetic input' $ok "hwnd=$hwnd foreground=$fg"
+    if (-not $ok) { throw 'LeanGet window is not the foreground window - refusing synthetic input' }
 }
 
 function Save-Shot([string]$Name, $Rect) {
@@ -134,11 +171,18 @@ function Wait-MainWindow([int]$ProcId, [int]$Tries = 80) {
 }
 
 # ---- fixture ---------------------------------------------------------------
-$work = Join-Path $env:TEMP 'leanget-resumetest'
-# A crashed earlier run can leave fixture processes holding the exe/server port.
-Get-CimInstance Win32_Process | Where-Object { ($_.Name -eq 'leanget.exe' -and $_.ExecutablePath -like "$work*") -or ($_.Name -eq 'python.exe' -and $_.CommandLine -like '*drip-server.py*') } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+$work = Join-Path $env:TEMP "leanget-resumetest-$([guid]::NewGuid().ToString('N'))"
+$serverFile = Join-Path $work 'drip-server.py'
+# A crashed earlier run can leave fixture processes holding the exe/server port,
+# so the kill scope covers previous runs of THIS script under %TEMP% (any GUID
+# work dir), not only the current run's $work and never a same-named server
+# elsewhere system-wide: python.exe must carry BOTH the %TEMP%\leanget-resumetest-
+# prefix and the drip-server.py name in its command line, and leanget.exe must
+# sit under that same prefix. Runs before the new server binds its fixed port.
+$workPrefix = Join-Path $env:TEMP 'leanget-resumetest-'
+Get-CimInstance Win32_Process | Where-Object { ($_.Name -eq 'leanget.exe' -and $_.ExecutablePath -and $_.ExecutablePath.StartsWith($workPrefix, [StringComparison]::OrdinalIgnoreCase)) -or ($_.Name -eq 'python.exe' -and $_.CommandLine -and $_.CommandLine.IndexOf($workPrefix, [StringComparison]::OrdinalIgnoreCase) -ge 0 -and $_.CommandLine.IndexOf('drip-server.py', [StringComparison]::OrdinalIgnoreCase) -ge 0) } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
 Start-Sleep -Milliseconds 400
-if (Test-Path $work) { Remove-Item $work -Recurse -Force }
+if (Test-Path $work) { Assert-SafeWorkDir $work 'leanget-resumetest-*'; Remove-Item $work -Recurse -Force }
 $shots = Join-Path $work 'shots'; $dlDir = Join-Path $work 'downloads'
 $serve = Join-Path $work 'serve'; $dataDir = Join-Path $work 'data'
 New-Item -ItemType Directory -Force $shots, $dlDir, $serve, $dataDir | Out-Null
@@ -278,6 +322,7 @@ try {
     # In-flight rows are restored as Paused on startup (engine.rs load path:
     # 'in-flight statuses must be restored as Paused'), so Resume is the
     # user action that continues from the sealed .part/.meta pair.
+    Assert-AppForeground $rect
     Click-Rel $rect 1156 196
     Start-Sleep -Milliseconds 1200
     $rect = Place-Window $rect
@@ -307,6 +352,7 @@ try {
     # never send keystrokes to whatever happens to be behind it.
     $rect = Place-Window $rect
     if (-not $rect) { throw 'main window lost before duplicate stage - refusing to type' }
+    Assert-AppForeground $rect
     Click-Rel $rect 400 72
     Set-Clipboard $url
     Press-Chord 0x11 0x56
