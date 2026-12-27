@@ -1,4 +1,6 @@
-use super::queue::{BatchIntake, matching_site_rule, site_rule_subfolder_path};
+use super::queue::{
+    BatchIntake, matching_site_rule, segment_cap_after_probe, site_rule_subfolder_path,
+};
 use super::snapshot::{ETA_SPEED_TAU_SECS, ema_step, eta_countdown_step, stable_eta_secs};
 use super::*;
 use crate::core::filename::{meta_path_for, part_path_for};
@@ -1544,6 +1546,71 @@ async fn duplicate_guard_uses_the_canonical_url_without_fragments() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+// LG-R18-004 integration: the queued URL's host (`localhost`) matches no
+// rule, but the probe's redirect target (`127.0.0.1`, port-stripped by
+// `host_str`) matches a cap-1 rule — the transfer must run single-segment.
+// Distinct loopback hostnames are what make origin/final distinguishable in
+// the script-server harness (both servers bind 127.0.0.1).
+#[tokio::test]
+async fn redirect_target_rule_caps_segments_after_probe() {
+    let dir = fresh_dir("r18_redirect_rule_cap");
+    let body = payload(64 * 1024);
+    let range_gets = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&range_gets);
+    let inner = ranged_handler(body.clone(), "");
+    let (target_url, _target_log, target_server) =
+        spawn_script_server(Arc::new(move |req: &ParsedReq| {
+            if req.range().is_some() {
+                let _ = counter.fetch_add(1, Ordering::Relaxed);
+            }
+            inner(req)
+        }))
+        .await;
+
+    let location = target_url.clone();
+    let (source_url, _source_log, source_server) =
+        spawn_script_server(Arc::new(move |_req| {
+            vec![Step::Write(
+                format!(
+                    "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+                .into_bytes(),
+            )]
+        }))
+        .await;
+    let queued_url = source_url.replace("127.0.0.1", "localhost");
+
+    let engine = engine_for(&dir, |cfg| {
+        cfg.segments_per_download = 4;
+        cfg.site_rules.push(SiteRule {
+            domain: "127.0.0.1".into(),
+            subfolder: None,
+            max_connections: Some(1),
+            show_mini: false,
+        });
+    });
+    let mut rx = engine.subscribe();
+    let id = add_url(&engine, &queued_url);
+    let done = wait_within(&mut rx, id, is_final, 10)
+        .await
+        .expect("redirect download final");
+    assert!(
+        matches!(done.status, DownloadStatus::Completed),
+        "{:?}",
+        done.status
+    );
+    assert_eq!(fs::read(&done.target_path).expect("read target"), body);
+    assert_eq!(
+        range_gets.load(Ordering::Relaxed),
+        1,
+        "final-host rule cap 1 must govern the segment count after the probe"
+    );
+
+    source_server.abort();
+    target_server.abort();
+    let _ = fs::remove_dir_all(&dir);
+}
+
 // LG-R13-005: a second add of a URL that is still in flight (here Queued: the synchronous
 // body never awaits, so spawned transfer tasks do not run) returns the existing row's id
 // instead of silently downloading a second copy to `<name> (1)`. The fragment-only and
@@ -2538,6 +2605,125 @@ fn matching_site_rule_matches_unicode_domain_as_punycode() {
     assert!(matching_site_rule(&rules, &sub).is_some());
     assert!(matching_site_rule(&rules, &punycode_url).is_some());
     assert!(matching_site_rule(&rules, &other).is_none());
+}
+
+// LG-R18-004: pure re-match decision after the probe resolves the redirect
+// target. Final-host rule wins over the queued-URL rule for the segment cap.
+#[test]
+fn segment_cap_after_probe_final_rule_wins_over_original() {
+    let rule = |domain: &str, subfolder: Option<&str>, cap: Option<u8>| SiteRule {
+        domain: domain.to_string(),
+        subfolder: subfolder.map(str::to_string),
+        max_connections: cap,
+        show_mini: false,
+    };
+    let original = Url::parse("https://example.com/file.bin").expect("url");
+    let redirected = Url::parse("https://cdn.example.com/file.bin").expect("url");
+    let elsewhere = Url::parse("https://other.test/file.bin").expect("url");
+
+    // Final rule only: caps segments the original-URL activation left at global.
+    let rules = vec![rule("cdn.example.com", None, Some(2))];
+    let decision = segment_cap_after_probe(4, &rules, &original, &redirected, None);
+    assert_eq!(decision.cap, 2);
+    assert!(!decision.final_subfolder_differs);
+
+    // Both rules exist and differ: final wins (raises above the original cap).
+    let rules = vec![
+        rule("example.com", None, Some(1)),
+        rule("cdn.example.com", None, Some(3)),
+    ];
+    assert_eq!(
+        segment_cap_after_probe(4, &rules, &original, &redirected, None).cap,
+        3
+    );
+    // ... and lowers below it when the final cap is the smaller one.
+    let rules = vec![
+        rule("example.com", None, Some(8)),
+        rule("cdn.example.com", None, Some(2)),
+    ];
+    assert_eq!(
+        segment_cap_after_probe(4, &rules, &original, &redirected, None).cap,
+        2
+    );
+
+    // Final rule exists without its own cap: it replaces the original rule,
+    // so the original cap no longer governs the (redirected) transfer.
+    let rules = vec![
+        rule("example.com", None, Some(1)),
+        rule("cdn.example.com", None, None),
+    ];
+    assert_eq!(
+        segment_cap_after_probe(4, &rules, &original, &redirected, None).cap,
+        4
+    );
+
+    // No final rule: the original rule still governs.
+    let rules = vec![rule("example.com", None, Some(2))];
+    assert_eq!(
+        segment_cap_after_probe(4, &rules, &original, &elsewhere, None).cap,
+        2
+    );
+
+    // Neither rule: global cap, still clamped by a final-host throttle.
+    let decision = segment_cap_after_probe(4, &[], &original, &elsewhere, Some(1));
+    assert_eq!(decision.cap, 1);
+    assert_eq!(
+        segment_cap_after_probe(4, &[], &original, &elsewhere, None).cap,
+        4
+    );
+
+    // Subfolder: warn-only flag when the final rule's subfolder differs from
+    // the intake (original-rule) subfolder; identical or absent never warns.
+    let rules = vec![
+        rule("example.com", Some("Orig"), None),
+        rule("cdn.example.com", Some("Final"), None),
+    ];
+    assert!(
+        segment_cap_after_probe(4, &rules, &original, &redirected, None).final_subfolder_differs
+    );
+    let rules = vec![
+        rule("example.com", Some("Orig"), None),
+        rule("cdn.example.com", Some("Orig"), None),
+    ];
+    assert!(
+        !segment_cap_after_probe(4, &rules, &original, &redirected, None).final_subfolder_differs
+    );
+    let rules = vec![
+        rule("example.com", Some("Orig"), None),
+        rule("cdn.example.com", None, None),
+    ];
+    assert!(
+        !segment_cap_after_probe(4, &rules, &original, &redirected, None).final_subfolder_differs
+    );
+    // Same URL (no redirect): final and original are the same rule, no warn.
+    let rules = vec![rule("example.com", Some("Orig"), Some(2))];
+    let decision = segment_cap_after_probe(4, &rules, &original, &original, None);
+    assert_eq!(decision.cap, 2);
+    assert!(!decision.final_subfolder_differs);
+}
+
+// LG-R18-005: the engine seam remote-ZIP extraction uses to honour the
+// source URL's site-rule subfolder (same sanitization as intake).
+#[test]
+fn matching_rule_subfolder_uses_intake_sanitization() {
+    let dir = fresh_dir("rule_subfolder_seam");
+    let engine = engine_for(&dir, |cfg| {
+        cfg.site_rules.push(SiteRule {
+            domain: "127.0.0.1".into(),
+            subfolder: Some("LocalHost".into()),
+            max_connections: Some(2),
+            show_mini: false,
+        });
+    });
+    assert_eq!(
+        engine.matching_rule_subfolder("http://127.0.0.1:1234/a.zip"),
+        Some(std::path::PathBuf::from("LocalHost"))
+    );
+    assert_eq!(
+        engine.matching_rule_subfolder("https://example.com/a.zip"),
+        None
+    );
+    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]

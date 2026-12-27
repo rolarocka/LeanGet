@@ -326,7 +326,7 @@ impl DownloadEngine {
     pub(in crate::core) async fn execute_download(
         &self,
         item: &mut DownloadItem,
-        max_segments: u8,
+        mut max_segments: u8,
         cancel_rx: &watch::Receiver<StopReason>,
         live_bytes: &Arc<AtomicU64>,
     ) -> Result<(), TaskAbort> {
@@ -372,6 +372,43 @@ impl DownloadEngine {
             StopReason::Pause => return Err(TaskAbort::Paused),
             StopReason::CancelRemove => return Err(TaskAbort::Removed),
             StopReason::Running | StopReason::CancelPostProcessing => {}
+        }
+
+        // LG-R18-004: the transfer is served by the probe's `final_url`
+        // (redirect target), not necessarily by the queued URL activation
+        // matched rules against. Re-match site rules on `final_url` now —
+        // before the fresh/resume segment decision below consumes
+        // `max_segments` — so the final host's rule caps segments (final
+        // rule wins over the original-URL rule; see
+        // `segment_cap_after_probe`). The intake-chosen subfolder stays:
+        // a differing final-rule subfolder is warn-only via `diag::note`
+        // (host only, never the possibly signed URL).
+        if let (Ok(original_parsed), Ok(final_parsed)) =
+            (Url::parse(&item.url), Url::parse(&probe.final_url))
+            && let Ok(guard) = self.state.lock()
+        {
+            let final_throttle_cap = normalized_host(&final_parsed).and_then(|host| {
+                self.host_caps.lock().ok().and_then(|caps| {
+                    caps.get(&host)
+                        .filter(|(_, expiry)| *expiry > std::time::Instant::now())
+                        .map(|(cap, _)| *cap)
+                })
+            });
+            let decision = segment_cap_after_probe(
+                guard.segments_per_download,
+                &guard.site_rules,
+                &original_parsed,
+                &final_parsed,
+                final_throttle_cap,
+            );
+            max_segments = decision.cap;
+            if decision.final_subfolder_differs {
+                crate::io::diag::note(&format!(
+                    "site rule for redirect target host {:?} sets a different subfolder than the rule matched at queue time; keeping the subfolder chosen at queue time for download {:?}",
+                    final_parsed.host_str().unwrap_or_default(),
+                    item.id
+                ));
+            }
         }
 
         // LG-R16-001: `part_len` predates the probe round-trip, during which

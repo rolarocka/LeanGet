@@ -130,7 +130,10 @@ mod snapshot;
 #[cfg(test)]
 mod tests;
 
-use queue::{matching_site_rule, normalized_host};
+use queue::site_rule_subfolder_path;
+pub(in crate::core) use queue::{
+    SegmentCapDecision, matching_site_rule, normalized_host, segment_cap_after_probe,
+};
 use snapshot::build_snapshot;
 
 pub(in crate::core) const HOST_BACKOFF_SECS: u64 = 120;
@@ -873,6 +876,19 @@ impl DownloadEngine {
             return false;
         };
         matching_site_rule(&guard.site_rules, &parsed).is_some_and(|r| r.show_mini)
+    }
+
+    /// LG-R18-005: the sanitized subfolder of the site rule matching `url`,
+    /// mirroring intake's `new_download_dir` composition (`site_rules` rule
+    /// subfolder via `site_rule_subfolder_path`). `None` when no rule matches
+    /// or the rule carries no/invalid subfolder — callers then keep their
+    /// existing default folder.
+    pub fn matching_rule_subfolder(&self, url: &str) -> Option<std::path::PathBuf> {
+        let parsed = Url::parse(url.trim()).ok()?;
+        let guard = self.state.lock().ok()?;
+        matching_site_rule(&guard.site_rules, &parsed)
+            .and_then(|r| r.subfolder.as_deref())
+            .and_then(site_rule_subfolder_path)
     }
 
     pub(in crate::core) fn record_host_throttle(&self, url: &str, cap_segments: u8) {

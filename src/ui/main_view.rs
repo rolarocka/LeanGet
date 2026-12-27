@@ -1320,7 +1320,15 @@ impl MainView {
             .map(|stem| sanitize_windows_filename(&stem.to_string_lossy()))
             .filter(|stem| !stem.is_empty())
             .unwrap_or_else(|| "archive".to_string());
-        let dest_root = self.shared.config_snapshot().download_dir.join(stem);
+        // LG-R18-005: remote-ZIP extraction honours the source URL's site-rule
+        // subfolder, joined under the stem base exactly like intake joins the
+        // ruled subfolder under the download dir (`new_download_dir`).
+        let engine_for_dest = Arc::clone(&self.shared.engine);
+        let stem_base = self.shared.config_snapshot().download_dir.join(stem);
+        let dest_root = match engine_for_dest.matching_rule_subfolder(&url) {
+            Some(subfolder) => stem_base.join(subfolder),
+            None => stem_base,
+        };
 
         let engine = Arc::clone(&self.shared.engine);
         let rt = engine.runtime_handle();

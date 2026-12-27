@@ -28,6 +28,19 @@ impl SettingsView {
                             .child(div().w(px(105.0)).child("Segments (1–8)")),
                     )
                     .child(
+                        // LG-R18-005: semantics note — rules are matched when a
+                        // download is queued; after a redirect the final host's
+                        // rule may still cap segments, but the intake-chosen
+                        // subfolder stands.
+                        div()
+                            .text_size(crate::ui::theme::metrics::TEXT_CAPTION)
+                            .text_color(theme.text_muted)
+                            .child(
+                                "Applies to queued downloads. After a redirect, the final host's \
+                                 rule can still cap segments; the subfolder is chosen when queued.",
+                            ),
+                    )
+                    .child(
                         div()
                             .flex()
                             .items_center()

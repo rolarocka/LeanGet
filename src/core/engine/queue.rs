@@ -1083,6 +1083,56 @@ pub(super) fn matching_site_rule<'a>(rules: &'a [SiteRule], url: &Url) -> Option
     })
 }
 
+/// LG-R18-004: outcome of re-matching site rules against a probe's
+/// `final_url` (the redirect target) once probing has completed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct SegmentCapDecision {
+    /// Effective segment cap to use from here on (fresh segment layout and
+    /// ranged worker count).
+    pub cap: u8,
+    /// True when the final_url rule carries a (valid) subfolder that differs
+    /// from the subfolder the original-URL rule chose at intake. Warn-only:
+    /// intake already fixed the download folder, so the caller only logs
+    /// this via `diag::note` and keeps the intake-chosen folder.
+    pub final_subfolder_differs: bool,
+}
+
+/// LG-R18-004: pure re-match decision after the probe. The data is served by
+/// `final_url`, so a site rule matching the final host wins over the rule
+/// that matched the queued (original) URL at activation — even when the
+/// final rule sets no `max_connections` of its own (it replaces the original
+/// rule as the governing one). With no final rule, the original rule still
+/// governs. `final_host_throttle_cap` is the live per-host backoff cap for
+/// the final host (the transfer actually hits), if any.
+pub(super) fn segment_cap_after_probe(
+    global_segments: u8,
+    rules: &[SiteRule],
+    original_url: &Url,
+    final_url: &Url,
+    final_host_throttle_cap: Option<u8>,
+) -> SegmentCapDecision {
+    let original_rule = matching_site_rule(rules, original_url);
+    let final_rule = matching_site_rule(rules, final_url);
+    let chosen_rule = final_rule.or(original_rule);
+    let mut cap = global_segments.clamp(1, 8);
+    if let Some(rule_cap) = chosen_rule.and_then(|r| r.max_connections) {
+        cap = cap.min(rule_cap.clamp(1, 8));
+    }
+    if let Some(throttle_cap) = final_host_throttle_cap {
+        cap = cap.min(throttle_cap.clamp(1, 8));
+    }
+    let ruled_subfolder = |rule: Option<&SiteRule>| {
+        rule.and_then(|r| r.subfolder.as_deref())
+            .and_then(site_rule_subfolder_path)
+    };
+    let final_subfolder = ruled_subfolder(final_rule);
+    SegmentCapDecision {
+        cap,
+        final_subfolder_differs: final_subfolder.is_some()
+            && final_subfolder != ruled_subfolder(original_rule),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
