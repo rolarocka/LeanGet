@@ -1584,6 +1584,124 @@ fn proxy_credentials_are_sealed_at_rest_and_restored_on_load() {
 }
 
 #[test]
+fn proxy_unseal_sentinel_and_sealed_blob_survive_unrelated_save() {
+    // LG-R17-001: a proxy sealed for another user/machine must not vanish
+    // (sentinel + blob) on the next unrelated save, which previously
+    // persisted `proxy_url = None` with no flag — the following start then
+    // silently connected directly, bypassing the intended proxy.
+    let dir = std::env::temp_dir().join(format!(
+        "leanget-proxy-unseal-sentinel-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("temp dir");
+    let path = dir.join("config.toml");
+
+    // Corrupt/other-user sealed blob: invalid base64 after `dpapi1:` fails
+    // unseal on every platform (same fixture style as the dpapi tests).
+    let blob = "dpapi1:!!!not-valid-base64!!!";
+    fs::write(&path, format!("proxy_url = \"{blob}\"\n")).expect("write fixture");
+
+    let loaded = Config::load_from(&path);
+    assert_eq!(loaded.proxy_url, None, "unsealed-proxy value is dropped");
+    assert!(loaded.proxy_unseal_failed, "sentinel set at load");
+    assert_eq!(
+        loaded.proxy_sealed_blob_backup.as_deref(),
+        Some(blob),
+        "sealed blob kept for verbatim write-back"
+    );
+
+    // An unrelated change saved through the normal path must preserve both.
+    let mut mutated = loaded;
+    mutated.max_concurrent_downloads = 5;
+    mutated.save_to(&path).expect("save config");
+
+    let stored = fs::read_to_string(&path).expect("stored config");
+    assert!(
+        stored.contains(blob),
+        "blob written back verbatim: {stored}"
+    );
+    assert!(
+        stored.contains("proxy_unseal_failed = true"),
+        "sentinel persisted: {stored}"
+    );
+    assert!(!stored.contains("proxy_sealed_blob_backup"), "{stored}");
+
+    let reloaded = Config::load_from(&path);
+    assert_eq!(reloaded.max_concurrent_downloads, 5);
+    assert_eq!(reloaded.proxy_url, None);
+    assert!(
+        reloaded.proxy_unseal_failed,
+        "sentinel survives save+reload"
+    );
+    assert_eq!(reloaded.proxy_sealed_blob_backup.as_deref(), Some(blob));
+
+    // Sentinel-only fallback: with no backup left (blob lost before this
+    // change), the persisted flag alone still blocks direct connections.
+    let mut sentinel_only = Config::default();
+    sentinel_only.proxy_unseal_failed = true;
+    sentinel_only
+        .save_to(&path)
+        .expect("save sentinel-only config");
+    let stored = fs::read_to_string(&path).expect("stored config");
+    assert!(stored.contains("proxy_unseal_failed = true"), "{stored}");
+    let reloaded = Config::load_from(&path);
+    assert!(reloaded.proxy_unseal_failed);
+    assert_eq!(reloaded.proxy_url, None);
+    assert_eq!(reloaded.proxy_sealed_blob_backup, None);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn proxy_unseal_sentinel_clears_only_on_explicit_reconfigure() {
+    // LG-R17-001: the Settings apply/clear path (settings_view.rs) sets the
+    // new proxy and clears sentinel + backup together; that persisted
+    // state must reload unblocked. Config-level mirror of that closure.
+    let dir =
+        std::env::temp_dir().join(format!("leanget-proxy-unseal-clear-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("temp dir");
+    let path = dir.join("config.toml");
+
+    fs::write(&path, "proxy_url = \"dpapi1:!!!not-valid-base64!!!\"\n").expect("write fixture");
+    let mut cfg = Config::load_from(&path);
+    assert!(cfg.proxy_unseal_failed);
+
+    // Explicit apply of a new proxy (what apply_proxy_input does on success).
+    cfg.proxy_url = Some("http://127.0.0.1:8080".to_string());
+    cfg.proxy_unseal_failed = false;
+    cfg.proxy_sealed_blob_backup = None;
+    cfg.save_to(&path).expect("save config");
+
+    let stored = fs::read_to_string(&path).expect("stored config");
+    assert!(!stored.contains("dpapi1:"), "stale blob gone: {stored}");
+    assert!(stored.contains("proxy_unseal_failed = false"), "{stored}");
+    let reloaded = Config::load_from(&path);
+    assert!(!reloaded.proxy_unseal_failed);
+    assert_eq!(reloaded.proxy_sealed_blob_backup, None);
+    assert_eq!(reloaded.proxy_url.as_deref(), Some("http://127.0.0.1:8080"));
+
+    // Explicit clear (empty input in Settings) likewise stays cleared.
+    let mut reloaded = reloaded;
+    reloaded.proxy_url = None;
+    reloaded.proxy_unseal_failed = false;
+    reloaded.proxy_sealed_blob_backup = None;
+    reloaded.save_to(&path).expect("save cleared config");
+    let reloaded = Config::load_from(&path);
+    assert!(!reloaded.proxy_unseal_failed);
+    assert_eq!(reloaded.proxy_url, None);
+
+    // Old files predating the persisted sentinel default to `false`.
+    fs::write(&path, "theme = \"dark\"\n").expect("write legacy fixture");
+    let legacy = Config::load_from(&path);
+    assert!(!legacy.proxy_unseal_failed, "missing key defaults to false");
+    assert_eq!(legacy.proxy_sealed_blob_backup, None);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn peek_extension_id_reads_only_that_field_and_never_writes() {
     let dir = std::env::temp_dir().join(format!("leanget-peek-{}", std::process::id()));
     fs::create_dir_all(&dir).expect("temp dir");
