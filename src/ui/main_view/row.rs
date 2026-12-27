@@ -303,37 +303,44 @@ impl MainView {
                                 // P-17: compute the SHA chip label/color only when a completed
                                 // row actually renders the chip; active/queued rows no longer
                                 // allocate a label string per repaint.
+                                // Static arms are `new_static` (no allocation per repaint);
+                                // only the dynamic `Computed` arm formats a fresh label.
                                 let (sha_label, sha_color) = match hash_state {
                                     Some(HashVerifyState::Computing) => {
-                                        ("Hashing…".to_string(), theme.text_muted)
+                                        (SharedString::new_static("Hashing…"), theme.text_muted)
                                     }
                                     Some(HashVerifyState::Verified) => {
-                                        ("✓ Verified".to_string(), theme.success)
+                                        (SharedString::new_static("✓ Verified"), theme.success)
                                     }
                                     Some(HashVerifyState::Mismatch) => {
-                                        ("✗ Mismatch".to_string(), theme.danger)
+                                        (SharedString::new_static("✗ Mismatch"), theme.danger)
                                     }
                                     Some(HashVerifyState::Computed(h)) => {
                                         let short: String = h.chars().take(8).collect();
-                                        (format!("SHA: {short}…"), theme.accent_text)
+                                        (
+                                            SharedString::from(format!("SHA: {short}…")),
+                                            theme.accent_text,
+                                        )
                                     }
                                     Some(HashVerifyState::Error) => {
-                                        ("Hash Err".to_string(), theme.danger)
+                                        (SharedString::new_static("Hash Err"), theme.danger)
                                     }
                                     None => match (item.sha256_error.as_deref(), item.sha256_verified)
                                     {
                                         // The check was requested but could not run (deleted/locked
                                         // file, worker failure): show the failure instead of the
                                         // neutral "SHA256" chip (P3-6).
-                                        (Some(_), _) => ("Hash failed".to_string(), theme.danger),
+                                        (Some(_), _) => {
+                                            (SharedString::new_static("Hash failed"), theme.danger)
+                                        }
                                         (None, Some(true)) => {
-                                            ("✓ Verified".to_string(), theme.success)
+                                            (SharedString::new_static("✓ Verified"), theme.success)
                                         }
                                         (None, Some(false)) => {
-                                            ("✗ Mismatch".to_string(), theme.danger)
+                                            (SharedString::new_static("✗ Mismatch"), theme.danger)
                                         }
                                         (None, None) => {
-                                            ("SHA256".to_string(), theme.text_primary)
+                                            (SharedString::new_static("SHA256"), theme.text_primary)
                                         }
                                     },
                                 };
@@ -365,7 +372,7 @@ impl MainView {
                                     row_button(
                                         theme,
                                         sha_id.clone(),
-                                        SharedString::from(sha_label),
+                                        sha_label,
                                     )
                                     .text_color(sha_color)
                                     .when_some(item.sha256_error.clone(), |el, error| {

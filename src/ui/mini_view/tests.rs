@@ -1,5 +1,5 @@
 use super::*;
-use crate::ui::format_bytes;
+use crate::ui::{format_bytes, format_eta, format_speed};
 
 fn item(status: DownloadStatus) -> DownloadItem {
     DownloadItem {
@@ -250,6 +250,34 @@ fn mini_row_cache_percent_key_uses_displayed_precision() {
     cache.update(&downloading, 0);
     assert_eq!(cache.percent_key, Some(2));
     assert_eq!(cache.percent_text.as_str(), "2%");
+}
+
+#[test]
+fn mini_row_status_key_keys_bytes_at_display_tier() {
+    // Mirror of the main-row rule: 1024/1025 both display "1 KB".
+    let mut downloading = item(DownloadStatus::Downloading);
+    downloading.downloaded_bytes = 1024;
+    downloading.total_bytes = Some(2048);
+    let key = MiniRowStatusKey::capture(&downloading, 0, 100);
+    downloading.downloaded_bytes = 1025;
+    assert!(key.matches_item(&downloading, 0, 100), "same displayed KB");
+    downloading.downloaded_bytes = 1536;
+    assert!(!key.matches_item(&downloading, 0, 100), "crosses to 2 KB");
+
+    let mut paused = item(DownloadStatus::Paused);
+    paused.downloaded_bytes = 1024;
+    paused.total_bytes = Some(2048);
+    let paused_key = MiniRowStatusKey::capture(&paused, 0, 100);
+    paused.total_bytes = Some(2049);
+    assert!(
+        paused_key.matches_item(&paused, 0, 100),
+        "total same displayed KB"
+    );
+    paused.total_bytes = Some(2560);
+    assert!(
+        !paused_key.matches_item(&paused, 0, 100),
+        "total crosses to 3 KB"
+    );
 }
 
 #[test]
