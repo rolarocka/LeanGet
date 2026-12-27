@@ -390,11 +390,8 @@ names with invisible text, which screen readers in this stack cannot reach eithe
   and accent are one family at two tonal steps, by design); the sparkline in the status bar was kept.
 - Version history in `CHANGELOG.md`: `0.1.0-dev` is the first internal build, `0.1.0` is the first
   published release.
-- Possible next steps: re-run the release through Actions once the quota is back (the workflow
-  packs the same files as `release-local.ps1`; the tag/version check is now in `release.yml`);
-  make the repository public when the owner says so (run section 5
-  again first); after that, verify the in-app update check finds the newest release.
-- **Resolved by the 0.1.5 hardening pass (section 21), not yet verified live:** the persister-hang
+- Current next steps (2026-12-27): owner-gated landing of `rolarocka/leanget-integration-r10` - `origin/main` (0.5.4) is merged locally into the integration branch (merge commit `6c28ef6`) and `.\scripts\verify.ps1` passes 19/19 gates on the merged tree (see `docs/HANDOFF-PC-R21.md` section 7). Push, merge to `main`, CI/release dry-runs and any tag/release still need explicit owner approval; the 1.0.0 bump checklist in that handoff stays owner-gated.
+- **Resolved by the 0.1.5 hardening pass (section 21), unit-tested and covered by the 2026-12-27 merged-tree gates, but not yet verified live:** the persister-hang
   item from section 13 (shutdown now detaches a wedged fsync after the flush timeout) and the
   "Remote ZIP buffers one entry" item from section 18 (entries stream through a bounded channel;
   per-entry size cap unchanged).
@@ -404,7 +401,7 @@ names with invisible text, which screen readers in this stack cannot reach eithe
   former `INSTALLER-PLAN.md` was removed in the Dec 2026 cleanup and survives in git history). The
   0.1.12 -> 0.1.13 delta package was applied through LeanGet's real exit path in Windows Sandbox
   on 2026-12-16 (section 1); the Settings -> Updates click path (Check / Download / Restart to
-  update) is still UNVERIFIED. Releases ship the Setup
+  update) was confirmed working by the owner on 2026-12-23 (section 1). Releases ship the Setup
   and the portable ZIP; the standalone exe was dropped on 2026-12-01. Velopack spike passed in
   Windows Sandbox on 2026-11-29.
 - **Fixed in 0.1.3: exes needed the VC++ runtime.** `leanget.exe` and
