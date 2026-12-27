@@ -160,6 +160,7 @@ async fn inspects_and_extracts_selected_entries_over_ranges() {
         &selected,
         ExtractDestination {
             root: &dest,
+            trusted_base: dest.parent().unwrap(),
             zone: Some(&zone),
         },
         None,
@@ -194,6 +195,7 @@ async fn inspects_and_extracts_selected_entries_over_ranges() {
         &selected[..1],
         ExtractDestination {
             root: &dest,
+            trusted_base: dest.parent().unwrap(),
             zone: None,
         },
         None,
@@ -224,7 +226,7 @@ async fn subset_extraction_lands_second_duplicate_at_previewed_name() {
     let index = inspect_remote_zip(&client, &url, &HeaderMap::new(), &cancel)
         .await
         .expect("inspect");
-    let infos = preview_entry_infos(&index.entries);
+    let infos = preview_entry_infos(&index.entries, 0);
     assert_eq!(infos.len(), 2);
     assert_eq!(&*infos[1].display_path, "a (1).txt");
 
@@ -239,6 +241,7 @@ async fn subset_extraction_lands_second_duplicate_at_previewed_name() {
         &planned,
         ExtractDestination {
             root: &dest,
+            trusted_base: dest.parent().unwrap(),
             zone: None,
         },
         None,
@@ -390,6 +393,7 @@ async fn corrupted_remote_bytes_are_rejected_and_not_written() {
         &index.entries[2..],
         ExtractDestination {
             root: &dest,
+            trusted_base: dest.parent().unwrap(),
             zone: None,
         },
         index.validator.as_deref(),
@@ -435,6 +439,7 @@ async fn archive_replaced_after_inspection_is_reported_and_not_written() {
         &index.entries[1..],
         ExtractDestination {
             root: &dest,
+            trusted_base: dest.parent().unwrap(),
             zone: None,
         },
         index.validator.as_deref(),
@@ -480,6 +485,7 @@ async fn unchanged_archive_extracts_with_its_validator_and_mark_of_the_web() {
         &index.entries[1..],
         ExtractDestination {
             root: &dest,
+            trusted_base: dest.parent().unwrap(),
             zone: Some(&zone),
         },
         index.validator.as_deref(),
@@ -575,6 +581,7 @@ async fn a_flipped_byte_in_a_deflated_entry_is_rejected_and_not_written() {
         &index.entries,
         ExtractDestination {
             root: &control,
+            trusted_base: control.parent().unwrap(),
             zone: None,
         },
         index.validator.as_deref(),
@@ -606,6 +613,7 @@ async fn a_flipped_byte_in_a_deflated_entry_is_rejected_and_not_written() {
         &index.entries,
         ExtractDestination {
             root: &dest,
+            trusted_base: dest.parent().unwrap(),
             zone: None,
         },
         index.validator.as_deref(),
@@ -694,6 +702,7 @@ async fn a_failure_after_the_first_file_names_what_was_kept() {
         &index.entries[1..],
         ExtractDestination {
             root: &dest,
+            trusted_base: dest.parent().unwrap(),
             zone: None,
         },
         index.validator.as_deref(),
@@ -772,6 +781,7 @@ async fn a_server_without_suffix_ranges_is_inspected_and_extracted() {
         &index.entries[1..],
         ExtractDestination {
             root: &dest,
+            trusted_base: dest.parent().unwrap(),
             zone: None,
         },
         index.validator.as_deref(),
@@ -850,6 +860,7 @@ async fn a_grown_archive_without_a_validator_is_reported_on_extract() {
         &index.entries[1..],
         ExtractDestination {
             root: &dest,
+            trusted_base: dest.parent().unwrap(),
             zone: None,
         },
         index.validator.as_deref(),

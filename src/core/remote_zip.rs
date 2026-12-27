@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet};
-use std::fs::{self, OpenOptions};
+use std::fs::{self};
 use std::future::Future;
 use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
@@ -17,8 +17,9 @@ use tokio::sync::{mpsc, watch};
 
 pub use crate::core::archive::ZoneMark;
 use crate::core::archive::{
-    apply_motw_with_retry, create_new_delete_capable, delete_file_via_handle, safe_archive_target,
-    verify_handle_inside_root,
+    ancestors_reparse_free, apply_motw_with_retry, create_new_delete_capable,
+    delete_file_via_handle, dest_root_reparse_free, safe_archive_target,
+    safe_archive_target_with_prefix_len, verify_handle_inside_root,
 };
 use crate::core::filename::deduplicate_path;
 use crate::core::http::{
@@ -319,24 +320,34 @@ fn split_existing_suffix_mirror(stem: &str) -> (&str, u32) {
 }
 
 /// Computes the STATIC preview fate of every entry in index order (LG-R13-007/008):
-/// inherent selectability, `safe_archive_target` validity (traversal, depth and length
-/// caps — checked against an empty root, so the destination folder's own length is not
-/// counted here; extraction still re-validates with the real root), and sanitized-name
-/// collision deduplication mirroring the publish-time claim loop. Entries failing any
-/// check get a reason and are not selectable; collisions are resolved by the deduped
-/// final name and stay selectable, exactly as the claim loop would publish them.
+/// inherent selectability, `safe_archive_target` validity (traversal and depth checked
+/// against an empty root so display paths stay relative; the length cap additionally
+/// counts `dest_root_prefix_len` — the real destination root's UTF-16 length, computed
+/// by the caller exactly as extraction composes it — so an entry near the cap is
+/// unselectable in the preview instead of failing mid-extraction, LG-R20-003), and
+/// sanitized-name collision deduplication mirroring the publish-time claim loop.
+/// Entries failing any check get a reason and are not selectable; collisions are
+/// resolved by the deduped final name and stay selectable, exactly as the claim loop
+/// would publish them.
 ///
 /// The cumulative [`MAX_SELECTIVE_TOTAL_BYTES`] budget is deliberately NOT a static
 /// fate (LG-R20-001): it is evaluated dynamically against the current selection in
 /// `ZipPreview` (`entry_selectable` / `toggle` / `select_all`), so deselecting an
 /// earlier large entry frees budget for later entries. The extractor rechecks the
 /// budget over the actually-selected subset regardless.
-pub fn preview_entry_infos(entries: &[RemoteZipEntry]) -> Vec<PreviewEntryInfo> {
+pub fn preview_entry_infos(
+    entries: &[RemoteZipEntry],
+    dest_root_prefix_len: usize,
+) -> Vec<PreviewEntryInfo> {
     let mut dedup = PreviewDedup::default();
     entries
         .iter()
         .map(|entry| {
-            let target = safe_archive_target(Path::new(""), Path::new(&entry.name));
+            let target = safe_archive_target_with_prefix_len(
+                Path::new(""),
+                Path::new(&entry.name),
+                dest_root_prefix_len,
+            );
             let display_path: Arc<str> = target
                 .as_ref()
                 .map(|path| path.to_string_lossy().into_owned().into())
@@ -1547,6 +1558,11 @@ pub async fn fetch_entry_compressed(
 #[derive(Debug, Clone, Copy)]
 pub struct ExtractDestination<'a> {
     pub root: &'a Path,
+    /// Trusted base the destination root is built below (the configured download
+    /// folder). Never itself checked — it may legitimately be a junction — but
+    /// every component of `root` strictly below it (stem folder, subfolder) must
+    /// be reparse-free before anything is written (LG-R20-001).
+    pub trusted_base: &'a Path,
     pub zone: Option<&'a ZoneMark>,
 }
 
@@ -1706,15 +1722,29 @@ fn entry_temp_path(target: &Path) -> PathBuf {
 /// 'create_new' (LG-008, same pattern as the final-target claim in 'task.rs').
 /// 'AlreadyExists' — including a file created while the entry was streaming in —
 /// deduplicates to the next free name instead of overwriting anything.
-fn claim_write_target(parent: &Path, target: &Path) -> Result<PathBuf, RemoteZipError> {
+fn claim_write_target(
+    parent: &Path,
+    target: &Path,
+    dest_root: &Path,
+) -> Result<PathBuf, RemoteZipError> {
     let mut candidate = target.to_path_buf();
     for _ in 0..1000 {
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&candidate)
-        {
-            Ok(_) => return Ok(candidate),
+        match create_new_delete_capable(&candidate) {
+            Ok(file) => {
+                // LG-R20-002: verify the placeholder handle really landed below
+                // `dest_root` before returning it for the publish rename; a
+                // parent swapped during streaming must not let the rename land
+                // outside. On mismatch delete through the handle itself.
+                if !verify_handle_inside_root(&file, dest_root) {
+                    let _ = delete_file_via_handle(&file);
+                    return Err(RemoteZipError::Write(
+                        candidate,
+                        "claim placeholder resolves outside the destination folder; refusing to publish through it"
+                            .to_string(),
+                    ));
+                }
+                return Ok(candidate);
+            }
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
                 candidate = match candidate.file_name() {
                     Some(name) => deduplicate_path(parent, &name.to_string_lossy()),
@@ -1743,6 +1773,7 @@ fn claim_write_target(parent: &Path, target: &Path) -> Result<PathBuf, RemoteZip
 fn write_entry_from_stream(
     entry: &RemoteZipEntry,
     dest_root: &Path,
+    trusted_base: &Path,
     target: PathBuf,
     zone: Option<&ZoneMark>,
     rx: mpsc::Receiver<Result<Bytes, RemoteZipError>>,
@@ -1751,6 +1782,22 @@ fn write_entry_from_stream(
     let parent = target
         .parent()
         .ok_or_else(|| RemoteZipError::Write(target.clone(), "missing parent".to_string()))?;
+    // LG-R20-003: cancel first at this gate, then the reparse checks — a cancel
+    // that landed before this entry starts wins over the destination checks
+    // below (the closure re-checks again before the temp file is created).
+    if cancel_requested(cancel) {
+        return Err(RemoteZipError::Cancelled);
+    }
+    // LG-R20-001: the destination root itself (stem/subfolder below the trusted
+    // download folder) is reparse-checked per entry; `create_dir_all_checked`
+    // below stops AT `dest_root` and never checks it.
+    if !dest_root_reparse_free(trusted_base, dest_root) {
+        return Err(RemoteZipError::Write(
+            target.clone(),
+            "destination folder contains a symbolic link or junction; refusing to write through it"
+                .to_string(),
+        ));
+    }
     // Checked creation (same helper as local archives): a junction planted
     // inside the destination must not redirect the writes outside the root.
     crate::core::archive::create_dir_all_checked(dest_root, parent)
@@ -1845,6 +1892,23 @@ fn write_entry_from_stream(
         file.flush()?;
         file.sync_data()?;
         drop(file);
+        // LG-R20-003 publish gate: cancel first, then the reparse re-checks.
+        if cancel_requested(cancel) {
+            return Err(RemoteZipError::Cancelled);
+        }
+        // LG-R20-002: the stream handle is dropped and everything from here is
+        // path-based (MotW, claim, rename), so re-run the ancestor re-check and
+        // the dest-root check immediately before publishing: a parent swapped
+        // for a junction during streaming must not redirect the publish.
+        if !dest_root_reparse_free(trusted_base, dest_root)
+            || !ancestors_reparse_free(dest_root, &tmp)
+        {
+            return Err(RemoteZipError::Write(
+                target.clone(),
+                "extraction path contains a symbolic link or junction; refusing to publish through it"
+                    .to_string(),
+            ));
+        }
         // Mark before the rename, so a crash cannot publish an unmarked file. A failure is
         // logged (LG-022), not fatal for non-executables; executables fail closed.
         if let Some(zone) = zone {
@@ -1852,7 +1916,7 @@ fn write_entry_from_stream(
                 .map_err(|msg| RemoteZipError::Write(target.clone(), msg))?;
         }
         // LG-R20-003: last cancel gate before anything becomes visible — a
-        // cancel that landed while streaming/flushing must not publish.
+        // cancel that landed while streaming/flushing/MotW must not publish.
         if cancel_requested(cancel) {
             return Err(RemoteZipError::Cancelled);
         }
@@ -1860,7 +1924,7 @@ fn write_entry_from_stream(
         // time. A file created at the target while streaming exists by now, so the
         // claim deduplicates around it; the rename only ever replaces our own
         // placeholder, never a foreign file.
-        let claimed_path = claim_write_target(parent, &target)?;
+        let claimed_path = claim_write_target(parent, &target, dest_root)?;
         claimed = Some(claimed_path.clone());
         rename_with_retry(&tmp, &claimed_path)
             .map_err(|err| RemoteZipError::Write(claimed_path.clone(), err.to_string()))?;
@@ -1868,6 +1932,11 @@ fn write_entry_from_stream(
     })();
 
     if outcome.is_err() {
+        // Path-based removal of only our own tmp/placeholder, guarded by the
+        // create/publish checks above (handle-verified create, pre-publish
+        // ancestor re-check, verified claim). Residual accepted: a swap racing
+        // this exact cleanup could at worst unlink our own name (remove_file
+        // on a symlink unlinks the link itself, never its target).
         let _ = fs::remove_file(&tmp);
         // Remove only the placeholder this call claimed (never a foreign file).
         if let Some(path) = &claimed {
@@ -1987,8 +2056,18 @@ async fn extract_entry_planned(
 ) -> Result<PathBuf, RemoteZipError> {
     let ExtractDestination {
         root: dest_root,
+        trusted_base,
         zone,
     } = destination;
+    // LG-R20-001: refuse before any network fetch/write when the destination
+    // root below the trusted base is a reparse point.
+    if !dest_root_reparse_free(trusted_base, dest_root) {
+        return Err(RemoteZipError::Write(
+            dest_root.to_path_buf(),
+            "destination folder contains a symbolic link or junction; refusing to write through it"
+                .to_string(),
+        ));
+    }
     if entry.is_symlink {
         return Err(RemoteZipError::SymlinkEntry(entry.name.clone()));
     }
@@ -2022,10 +2101,12 @@ async fn extract_entry_planned(
     let owned_zone = zone.cloned();
     let owned_dest_root = dest_root.to_path_buf();
     let writer_cancel = cancel.clone();
+    let owned_trusted_base = trusted_base.to_path_buf();
     let blocking = tokio::task::spawn_blocking(move || {
         write_entry_from_stream(
             &owned_entry,
             &owned_dest_root,
+            &owned_trusted_base,
             target,
             owned_zone.as_ref(),
             rx,
@@ -2154,6 +2235,17 @@ async fn extract_planned_entries(
 ) -> Result<Vec<PathBuf>, RemoteZipError> {
     let entries: Vec<RemoteZipEntry> = planned.iter().map(|(entry, _)| (*entry).clone()).collect();
     check_extraction_budget(&entries, MAX_SELECTIVE_TOTAL_BYTES)?;
+    // LG-R20-001: batch-start check so a reparse destination root refuses the
+    // whole extraction (nothing written) before the first entry is fetched.
+    // Components below the trusted base include the stem folder and any
+    // rule subfolder the caller joined under it.
+    if !dest_root_reparse_free(destination.trusted_base, destination.root) {
+        return Err(RemoteZipError::Write(
+            destination.root.to_path_buf(),
+            "destination folder contains a symbolic link or junction; refusing to write through it"
+                .to_string(),
+        ));
+    }
     let mut written = Vec::new();
     for (entry, display_path) in planned.iter().filter(|(entry, _)| !entry.is_dir) {
         // LG-R20-003: re-check the cancel watch before every entry. Entries

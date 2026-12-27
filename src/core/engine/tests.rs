@@ -466,6 +466,7 @@ async fn a_second_extract_is_refused_while_a_zip_job_is_in_flight() {
             None,
             None,
             dir.join("out"),
+            dir.clone(),
         )
         .await
         .expect_err("in-flight ZIP job must refuse a second extraction");

@@ -1236,6 +1236,23 @@ impl MainView {
         cx.notify();
     }
 
+    /// Destination root for remote-ZIP extraction of `display_name`: the trusted
+    /// download folder plus the sanitized archive stem (LG-R20-001/003). The one
+    /// composition both the preview length accounting and extraction use.
+    fn remote_zip_dest_root(download_dir: &std::path::Path, display_name: &str) -> PathBuf {
+        let zip_name = if display_name.trim().is_empty() {
+            "archive.zip"
+        } else {
+            display_name
+        };
+        let stem = std::path::Path::new(zip_name)
+            .file_stem()
+            .map(|stem| sanitize_windows_filename(&stem.to_string_lossy()))
+            .filter(|stem| !stem.is_empty())
+            .unwrap_or_else(|| "archive".to_string());
+        download_dir.join(stem)
+    }
+
     /// Opens the Remote-ZIP picker and inspects `item` on the engine runtime.
     fn open_zip_preview(
         &mut self,
@@ -1246,6 +1263,15 @@ impl MainView {
         let url = item.url.clone();
         let display_name = item.filename.clone();
         let headers = remote_zip_headers(&item, &url);
+        // LG-R20-003: real destination-root prefix length (mirrors the extraction
+        // composition in `extract_selected_zip_entries`) so preview length caps
+        // match the extraction caps.
+        let mut preview_dest_root =
+            Self::remote_zip_dest_root(&self.shared.config_snapshot().download_dir, &display_name);
+        if let Some(subfolder) = self.shared.engine.matching_rule_subfolder(&url) {
+            preview_dest_root = preview_dest_root.join(subfolder);
+        }
+        let dest_root_prefix_len = crate::core::archive::path_utf16_len(&preview_dest_root);
         // Prune before open() replaces the preview (afterwards the old
         // entry count is gone and the prune would remove nothing).
         self.prune_zip_handles();
@@ -1328,7 +1354,8 @@ impl MainView {
                     // The inspected index arrives as a shared `Arc` (LG-R20-005);
                     // borrowing its entries for the fates costs no entry clone.
                     inspected.map(|index| {
-                        let preview_infos = preview_entry_infos(&index.entries);
+                        let preview_infos =
+                            preview_entry_infos(&index.entries, dest_root_prefix_len);
                         (index, preview_infos)
                     })
                 })
@@ -1425,25 +1452,19 @@ impl MainView {
         let total_bytes = state.total_bytes();
         let request_id = state.request_id;
         let cancel_rx = state.cancel_receiver();
-        let zip_name = if state.display_name.trim().is_empty() {
-            "archive.zip".to_string()
-        } else {
-            state.display_name.clone()
-        };
         state.extracting = true;
         state.error = None;
         state.result = None;
 
-        let stem = std::path::Path::new(&zip_name)
-            .file_stem()
-            .map(|stem| sanitize_windows_filename(&stem.to_string_lossy()))
-            .filter(|stem| !stem.is_empty())
-            .unwrap_or_else(|| "archive".to_string());
+        // LG-R20-001: thread the trusted download folder (never itself checked)
+        // alongside the destination root built below it; the stem+subfolder
+        // components below it are reparse-checked before anything is written.
+        let download_dir = self.shared.config_snapshot().download_dir.clone();
+        let stem_base = Self::remote_zip_dest_root(&download_dir, &state.display_name);
         // LG-R18-005: remote-ZIP extraction honours the source URL's site-rule
         // subfolder, joined under the stem base exactly like intake joins the
         // ruled subfolder under the download dir (`new_download_dir`).
         let engine_for_dest = Arc::clone(&self.shared.engine);
-        let stem_base = self.shared.config_snapshot().download_dir.join(stem);
         let dest_root = match engine_for_dest.matching_rule_subfolder(&url) {
             Some(subfolder) => stem_base.join(subfolder),
             None => stem_base,
@@ -1472,6 +1493,7 @@ impl MainView {
                                 validator.as_deref(),
                                 total_bytes,
                                 dest_root,
+                                download_dir,
                             )
                             .await
                     })

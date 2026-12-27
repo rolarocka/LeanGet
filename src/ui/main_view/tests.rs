@@ -657,13 +657,16 @@ fn zip_selection_skips_directories_and_unsupported_entries() {
     let mut controller = ZipPreviewController::new();
     let (_, _) = controller.open("url".into(), "a.zip".into(), HeaderMap::new());
     let state = controller.current_mut().expect("preview");
-    state.set_entries(vec![
-        zip_entry("docs/", 0, 0, true),
-        zip_entry("a.txt", 0, 0, false),
-        zip_entry("a.txt.deflate", 8, 0, false),
-        zip_entry("encrypted.bin", 8, 1, false),
-        zip_entry("legacy.lzma", 14, 0, false),
-    ]);
+    state.set_entries(
+        vec![
+            zip_entry("docs/", 0, 0, true),
+            zip_entry("a.txt", 0, 0, false),
+            zip_entry("a.txt.deflate", 8, 0, false),
+            zip_entry("encrypted.bin", 8, 1, false),
+            zip_entry("legacy.lzma", 14, 0, false),
+        ],
+        0,
+    );
     state.select_all();
 
     let picked = state.selected_entries();

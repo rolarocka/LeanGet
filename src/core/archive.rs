@@ -103,7 +103,7 @@ pub(in crate::core) fn is_reparse_or_symlink(path: &Path) -> bool {
 /// callers build targets by pushing components onto `dest_root`
 /// (`safe_archive_target`), so the normal path reaches `root` exactly, and any other
 /// termination means the path is not represented below `root` at all.
-fn ancestors_reparse_free(root: &Path, path: &Path) -> bool {
+pub(in crate::core) fn ancestors_reparse_free(root: &Path, path: &Path) -> bool {
     let Some(mut current) = path.parent().map(Path::to_path_buf) else {
         return false;
     };
@@ -119,6 +119,47 @@ fn ancestors_reparse_free(root: &Path, path: &Path) -> bool {
             _ => return false,
         }
     }
+}
+
+/// Successive paths of every component of `dest_root` strictly below `trusted_base`
+/// (inclusive of `dest_root` itself), or `None` when `dest_root` is not at-or-below
+/// `trusted_base` (including a `..`/root component in the relative part). Pure
+/// component arithmetic: no filesystem access, so preview/composition callers and
+/// tests can reason about the checked set without touching disk.
+pub(in crate::core) fn dest_root_components_below(
+    trusted_base: &Path,
+    dest_root: &Path,
+) -> Option<Vec<PathBuf>> {
+    let rel = dest_root.strip_prefix(trusted_base).ok()?;
+    let mut current = trusted_base.to_path_buf();
+    let mut out = Vec::new();
+    for comp in rel.components() {
+        let Component::Normal(part) = comp else {
+            return None;
+        };
+        current.push(part);
+        out.push(current.clone());
+    }
+    Some(out)
+}
+
+/// `true` when no component of `dest_root` strictly below the trusted base is a
+/// symbolic link or reparse point (LG-R20-001). `trusted_base` itself is trusted
+/// and never checked (it may legitimately be a junction); everything the remote
+/// extraction builds below it — the per-archive stem folder and any subfolder —
+/// is. Fails closed when `dest_root` is not below `trusted_base`. Non-existent
+/// components are not reparse points (creation below them is checked separately
+/// by [`create_dir_all_checked`]/[`ancestors_reparse_free`]).
+pub(in crate::core) fn dest_root_reparse_free(trusted_base: &Path, dest_root: &Path) -> bool {
+    match dest_root_components_below(trusted_base, dest_root) {
+        Some(components) => !components.iter().any(|path| is_reparse_or_symlink(path)),
+        None => false,
+    }
+}
+
+/// UTF-16 code-unit count of `path`, the unit of [`MAX_ARCHIVE_TARGET_UNITS`].
+pub(crate) fn path_utf16_len(path: &Path) -> usize {
+    path.to_string_lossy().encode_utf16().count()
 }
 
 /// Creates `path` exclusively, with `DELETE` access as well as write access on Windows,
@@ -362,9 +403,22 @@ const MAX_ARCHIVE_TARGET_UNITS: usize = 1024;
 const MAX_ARCHIVE_TARGET_DEPTH: usize = 64;
 
 pub(in crate::core) fn safe_archive_target(dest_root: &Path, rel: &Path) -> Option<PathBuf> {
+    safe_archive_target_with_prefix_len(dest_root, rel, path_utf16_len(dest_root))
+}
+
+/// Same traversal/depth validation as [`safe_archive_target`], but the length cap
+/// starts counting at `prefix_len` UTF-16 units instead of `dest_root`'s own
+/// length (LG-R20-003). The remote-ZIP preview validates against an empty root
+/// (so display paths stay relative) while still refusing entries that would
+/// exceed the cap once the real destination root's length is counted.
+pub(in crate::core) fn safe_archive_target_with_prefix_len(
+    dest_root: &Path,
+    rel: &Path,
+    prefix_len: usize,
+) -> Option<PathBuf> {
     let clean = safe_relative_archive_path(rel)?;
     let mut out = dest_root.to_path_buf();
-    let mut units = out.to_string_lossy().encode_utf16().count();
+    let mut units = prefix_len;
     let mut depth = 0usize;
     for comp in clean.components() {
         if let Component::Normal(part) = comp {
@@ -1250,6 +1304,55 @@ mod tests {
         assert!(safe_archive_target(dest, Path::new(&long)).is_none());
         let fits = vec!["a".repeat(200); 4].join("/");
         assert!(safe_archive_target(dest, Path::new(&fits)).is_some());
+    }
+
+    // LG-R20-001: the checked set is exactly the components strictly below the
+    // trusted base (base itself trusted/unchecked, dest_root inclusive).
+    #[test]
+    fn dest_root_components_below_trusted_base_are_exact() {
+        let base = Path::new(r"C:\downloads");
+        let root = base.join("stem").join("sub");
+        assert_eq!(
+            dest_root_components_below(base, &root),
+            Some(vec![base.join("stem"), root.clone()])
+        );
+        assert_eq!(dest_root_components_below(base, base), Some(vec![]));
+        assert!(dest_root_components_below(base, Path::new(r"C:\other\stem")).is_none());
+        assert!(dest_root_components_below(base, &base.join("..").join("stem")).is_none());
+        // Non-existent components are not reparse points; a root outside the
+        // trusted base fails closed.
+        assert!(dest_root_reparse_free(base, &root));
+        assert!(!dest_root_reparse_free(Path::new(r"C:\other"), &root));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_dest_root_component_below_the_base_is_refused() {
+        let dir = fresh_dir("ziproot_stem");
+        let base = dir.join("base");
+        let outside = dir.join("outside");
+        std::fs::create_dir_all(&base).expect("base");
+        std::fs::create_dir_all(&outside).expect("outside");
+        std::os::unix::fs::symlink(&outside, base.join("stem")).expect("stem link");
+        assert!(!dest_root_reparse_free(&base, &base.join("stem")));
+        assert!(!dest_root_reparse_free(
+            &base,
+            &base.join("stem").join("sub")
+        ));
+        assert!(dest_root_reparse_free(&base, &base.join("plain")));
+        // LG-R20-002 helper seam: a parent swapped for a link mid-stream makes
+        // the publish-phase ancestor re-check fail (file path => parent included).
+        let root = base.join("plain");
+        std::fs::create_dir_all(&root).expect("root");
+        std::os::unix::fs::symlink(&outside, root.join("linkdir")).expect("linkdir");
+        assert!(!ancestors_reparse_free(
+            &root,
+            &root.join("linkdir").join("f.txt")
+        ));
+        assert!(ancestors_reparse_free(&root, &root.join("f.txt")));
+        let _ = std::fs::remove_file(base.join("stem"));
+        let _ = std::fs::remove_file(root.join("linkdir"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

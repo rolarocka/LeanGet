@@ -113,8 +113,12 @@ impl ZipPreview {
 
     /// Assigns the inspected entries and computes their preview fates (LG-R13-007/008).
     /// Clears any previous selection; callers select afterwards (e.g. [`Self::select_all`]).
-    pub(crate) fn set_entries(&mut self, entries: Vec<RemoteZipEntry>) {
-        let preview_infos = preview_entry_infos(&entries);
+    pub(crate) fn set_entries(
+        &mut self,
+        entries: Vec<RemoteZipEntry>,
+        dest_root_prefix_len: usize,
+    ) {
+        let preview_infos = preview_entry_infos(&entries, dest_root_prefix_len);
         self.set_entries_precomputed(
             Arc::new(RemoteZipIndex {
                 entries,
@@ -525,11 +529,14 @@ mod tests {
         let mut controller = ZipPreviewController::new();
         let (_, _) = controller.open("u".into(), "a.zip".into(), HeaderMap::new());
         let preview = controller.current_mut().expect("preview");
-        preview.set_entries(vec![
-            entry("a.txt", true),
-            entry("encrypted", false),
-            entry("b.txt", true),
-        ]);
+        preview.set_entries(
+            vec![
+                entry("a.txt", true),
+                entry("encrypted", false),
+                entry("b.txt", true),
+            ],
+            0,
+        );
         preview.select_all();
         assert_eq!(preview.selected, HashSet::from([0, 2]));
         preview.toggle(0);
@@ -550,6 +557,7 @@ mod tests {
             (0..500)
                 .map(|index| entry(&format!("{index}.txt"), true))
                 .collect(),
+            0,
         );
         preview.select_all();
         assert!(preview.selected.contains(&499));
@@ -580,12 +588,15 @@ mod tests {
         let mut controller = ZipPreviewController::new();
         let (_, _) = controller.open("u".into(), "a.zip".into(), HeaderMap::new());
         let preview = controller.current_mut().expect("preview");
-        preview.set_entries(vec![
-            entry("../evil.txt", true),
-            entry("a<b>\u{1}c.txt", true),
-            entry("a.txt", true),
-            entry("a.txt", true),
-        ]);
+        preview.set_entries(
+            vec![
+                entry("../evil.txt", true),
+                entry("a<b>\u{1}c.txt", true),
+                entry("a.txt", true),
+                entry("a.txt", true),
+            ],
+            0,
+        );
         assert!(!preview.entry_selectable(0));
         assert_eq!(preview.entry_unselectable_reason(0), Some("Unsafe path"));
         assert_eq!(
@@ -610,7 +621,7 @@ mod tests {
         let mut controller = ZipPreviewController::new();
         let (_, _) = controller.open("u".into(), "a.zip".into(), HeaderMap::new());
         let preview = controller.current_mut().expect("preview");
-        preview.set_entries(vec![entry("a.txt", true), entry("a.txt", true)]);
+        preview.set_entries(vec![entry("a.txt", true), entry("a.txt", true)], 0);
         preview.select_all();
         preview.toggle(0);
         let picked = preview.selected_entries();
@@ -631,7 +642,7 @@ mod tests {
             entry("a.txt", true),
             entry("a.txt", true),
         ];
-        let infos = preview_entry_infos(&entries);
+        let infos = preview_entry_infos(&entries, 0);
         let mut controller = ZipPreviewController::new();
         let (_, _) = controller.open("u".into(), "a.zip".into(), HeaderMap::new());
         let preview = controller.current_mut().expect("preview");
@@ -670,7 +681,7 @@ mod tests {
         let mut controller = ZipPreviewController::new();
         let (_, _) = controller.open("u".into(), "a.zip".into(), HeaderMap::new());
         let preview = controller.current_mut().expect("preview");
-        preview.set_entries(entries);
+        preview.set_entries(entries, 0);
         preview.select_all();
         assert_eq!(preview.selected.len(), 32);
         assert_eq!(preview.selected_total_bytes, MAX_SELECTIVE_TOTAL_BYTES);
@@ -722,7 +733,7 @@ mod tests {
         entries[0].uncompressed_size = 10;
         entries[1].uncompressed_size = 20;
         entries[2].uncompressed_size = 30;
-        preview.set_entries(entries);
+        preview.set_entries(entries, 0);
         preview.toggle(2);
         let rows = preview.row_projections(0..3);
         assert_eq!(
