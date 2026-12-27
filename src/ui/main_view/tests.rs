@@ -822,6 +822,38 @@ fn snapshot_notify_gating_skips_unchanged_and_inactive_frames() {
 }
 
 #[test]
+fn settings_notify_throttles_to_one_hz_only_while_settings_open() {
+    let t0 = Instant::now();
+    // Settings closed: always allowed, even with a very recent last notify.
+    assert!(settings_notify_allowed(false, Some(t0), t0));
+    assert!(settings_notify_allowed(
+        false,
+        Some(t0),
+        t0 + Duration::from_millis(1)
+    ));
+    assert!(settings_notify_allowed(false, None, t0));
+    // Settings open, no previous notify: allowed.
+    assert!(settings_notify_allowed(true, None, t0));
+    // Settings open, last notify < 1 s ago: throttled.
+    assert!(!settings_notify_allowed(
+        true,
+        Some(t0),
+        t0 + Duration::from_millis(999)
+    ));
+    // Settings open, last notify >= 1 s ago: allowed again.
+    assert!(settings_notify_allowed(
+        true,
+        Some(t0),
+        t0 + Duration::from_secs(1)
+    ));
+    assert!(settings_notify_allowed(
+        true,
+        Some(t0),
+        t0 + Duration::from_secs(5)
+    ));
+}
+
+#[test]
 fn clear_completed_requires_armed_confirmation() {
     // First click only arms; the second click clears.
     assert_eq!(clear_click_action(false), ClearClick::Arm);

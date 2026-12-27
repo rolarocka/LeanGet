@@ -1,5 +1,6 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use gpui::{Context, FocusHandle, SharedString};
 
@@ -424,6 +425,32 @@ pub(super) fn main_snapshot_should_notify(
         || prev.has_completed != next.has_completed
         || prev.has_queued != next.has_queued
         || prev.schedule_waiting != next.schedule_waiting
+}
+
+/// Minimum spacing between snapshot-driven repaints while the Settings panel is open
+/// (LG-R19-101, mirrors the `DETAIL_NOTIFY_MIN_INTERVAL` pattern in `mini_view`).
+pub(super) const SETTINGS_NOTIFY_MIN_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Whether a snapshot-driven `cx.notify()` may fire (LG-R19-101). With Settings closed
+/// this always allows, so the main list keeps its full 20 Hz behavior unchanged; with
+/// Settings open it allows at most once per [`SETTINGS_NOTIFY_MIN_INTERVAL`].
+/// Tradeoff: while Settings is open, the updates hint and the taskbar progress refresh
+/// run at ≤1 Hz instead of 20 Hz — settings interactions themselves are unaffected
+/// (they notify promptly via `cx.observe(settings_view)` in `MainView::new`).
+pub(super) fn settings_notify_allowed(
+    show_settings: bool,
+    last_notify: Option<Instant>,
+    now: Instant,
+) -> bool {
+    if !show_settings {
+        return true;
+    }
+    match last_notify {
+        None => true,
+        Some(last) => now
+            .checked_duration_since(last)
+            .is_some_and(|elapsed| elapsed >= SETTINGS_NOTIFY_MIN_INTERVAL),
+    }
 }
 
 /// Parses the download id out of a per-row focus-handle key (`open-42`, `del-42`, ...).
