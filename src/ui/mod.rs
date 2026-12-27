@@ -435,6 +435,17 @@ impl SharedAppContext {
         effective_focus_active(&self.config_arc())
     }
 
+    /// Limit Focus mode restores when left (`pre_focus_limit_bps`, or 0 = Unlimited when none was
+    /// stored). Only meaningful while [`Self::focus_active`] is true; returns 0 otherwise.
+    pub fn focus_restore_limit_bps(&self) -> u64 {
+        let cfg = self.config_arc();
+        if effective_focus_active(&cfg) {
+            cfg.pre_focus_limit_bps.unwrap_or(0)
+        } else {
+            0
+        }
+    }
+
     /// Applies a speed limit the user picked directly (preset, custom box or settings). Picking
     /// the Focus limit itself sets only the limit and leaves the Focus flag untouched, so a
     /// manual 2 MB/s pick never enters Focus; any other value ends Focus (see

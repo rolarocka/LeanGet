@@ -926,6 +926,7 @@ fn main() -> ExitCode {
                 }
                 let inhibit = snap.running_tasks > 0;
                 let focus_mode = shared_monitor.focus_active();
+                let focus_restore_bps = shared_monitor.focus_restore_limit_bps();
                 if let Some(ref t) = tray_monitor
                     && (inhibit != prev_inhibit
                         || focus_mode != prev_focus
@@ -937,6 +938,7 @@ fn main() -> ExitCode {
                         snap.all_paused,
                         inhibit,
                         focus_mode,
+                        focus_restore_bps,
                     );
                     prev_inhibit = inhibit;
                     prev_focus = focus_mode;

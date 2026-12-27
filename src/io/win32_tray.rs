@@ -90,6 +90,9 @@ struct TrayShared {
     all_paused: AtomicBool,
     inhibit_sleep: AtomicBool,
     focus_mode: AtomicBool,
+    /// Limit restored when leaving Focus mode (0 = Unlimited); only meaningful while
+    /// `focus_mode` is set. Read when the popup menu is built.
+    focus_restore_bps: AtomicU64,
     /// Raw `HICON` loaded once on the tray thread, reused to re-add the icon.
     icon: AtomicIsize,
     /// Message id from `RegisterWindowMessageW("TaskbarCreated")`; `0` until registered.
@@ -201,6 +204,7 @@ impl TrayController {
             all_paused: AtomicBool::new(false),
             inhibit_sleep: AtomicBool::new(false),
             focus_mode: AtomicBool::new(false),
+            focus_restore_bps: AtomicU64::new(0),
             icon: AtomicIsize::new(0),
             taskbar_created_msg: AtomicU32::new(0),
             icon_visible: AtomicBool::new(false),
@@ -270,9 +274,13 @@ impl TrayController {
         all_paused: bool,
         inhibit_sleep: bool,
         focus_mode: bool,
+        focus_restore_bps: u64,
     ) {
         self.shared.all_paused.store(all_paused, Ordering::Release);
         self.shared.focus_mode.store(focus_mode, Ordering::Release);
+        self.shared
+            .focus_restore_bps
+            .store(focus_restore_bps, Ordering::Release);
         let prev_inhibit = self
             .shared
             .inhibit_sleep
@@ -814,6 +822,21 @@ unsafe extern "system" fn tray_wnd_proc(
     }
 }
 
+/// Tray Focus menu label: names the limit Focus restores on exit, so toggling from the tray
+/// never silently drops the user's previous limit. `restore_bps == 0` means Unlimited.
+pub(crate) fn focus_menu_label(focus_active: bool, restore_bps: u64) -> String {
+    if !focus_active {
+        "Focus Mode (2 MB/s)".to_string()
+    } else if restore_bps == 0 {
+        "Focus on \u{2014} restore Unlimited".to_string()
+    } else {
+        format!(
+            "Focus on \u{2014} restore {}",
+            crate::ui::format_speed(restore_bps)
+        )
+    }
+}
+
 fn show_context_menu(hwnd: HWND, shared: &TrayShared) {
     // LG-R13-001: claim the menu slot before tracking; a re-entrant right-click
     // dispatched from `TrackPopupMenu`'s modal loop (or a spoofed callback while
@@ -837,11 +860,17 @@ fn show_context_menu(hwnd: HWND, shared: &TrayShared) {
         } else {
             w!("Pause All")
         };
-        let focus_label = if shared.focus_mode.load(Ordering::Acquire) {
-            w!("✓ Focus Mode (2 MB/s)")
-        } else {
-            w!("Focus Mode (2 MB/s)")
-        };
+        // Dynamic label: owned NUL-terminated UTF-16 kept alive in this scope until after
+        // TrackPopupMenu/DestroyMenu below (the `w!` literal macro cannot build it).
+        let focus_text = focus_menu_label(
+            shared.focus_mode.load(Ordering::Acquire),
+            shared.focus_restore_bps.load(Ordering::Acquire),
+        );
+        let focus_label_wide: Vec<u16> = focus_text
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let focus_label = PCWSTR(focus_label_wide.as_ptr());
 
         let _ = AppendMenuW(menu, MF_STRING, MENU_OPEN_MAIN, w!("Open LeanGet"));
         let _ = AppendMenuW(menu, MF_STRING, MENU_OPEN_MINI, w!("Mini View"));
@@ -943,10 +972,33 @@ mod tests {
     }
 
     #[test]
+    fn focus_menu_label_names_off_unlimited_and_restore() {
+        assert_eq!(focus_menu_label(false, 0), "Focus Mode (2 MB/s)");
+        assert_eq!(
+            focus_menu_label(false, 5 * 1024 * 1024),
+            "Focus Mode (2 MB/s)"
+        );
+        assert_eq!(
+            focus_menu_label(true, 0),
+            "Focus on \u{2014} restore Unlimited"
+        );
+        assert_eq!(
+            focus_menu_label(true, 5 * 1024 * 1024),
+            "Focus on \u{2014} restore 5.0 MB/s"
+        );
+    }
+
+    #[test]
     fn tray_create_update_and_drop_cleanly() {
         let tray = TrayController::start("LeanGet · Idle", |_| {}).expect("start tray");
-        tray.update_status("LeanGet · 2 active · 14.2 MB/s · 64%", false, true, false);
-        tray.update_status("LeanGet · Paused", true, false, true);
+        tray.update_status(
+            "LeanGet · 2 active · 14.2 MB/s · 64%",
+            false,
+            true,
+            false,
+            0,
+        );
+        tray.update_status("LeanGet · Paused", true, false, true, 5 * 1024 * 1024);
         drop(tray);
     }
 
