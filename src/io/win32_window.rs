@@ -234,7 +234,9 @@ pub fn clamp_rect_to_monitor_at_point(rect: PhysicalRect, point: PhysicalPoint) 
 /// Configures the floating Mini-View window as `HWND_TOPMOST` + `WS_EX_TOOLWINDOW`
 /// so it stays cleanly above other apps without cluttering Alt+Tab.
 /// Validates a caller-supplied raw HWND: nonzero and still a real window.
-/// A recycled handle value must never receive style/capture/flash calls.
+/// `IsWindow`-validated at check time only — callers must supply a
+/// just-obtained own-process HWND, never a stored or foreign one. A recycled
+/// handle value must never receive style/capture/flash calls.
 pub(crate) fn checked_hwnd(hwnd_raw: isize) -> Option<HWND> {
     if hwnd_raw == 0 {
         return None;
@@ -253,7 +255,8 @@ pub fn configure_mini_window(hwnd_raw: isize) -> Result<(), Win32WindowError> {
         return Err(Win32WindowError::InvalidHwnd);
     };
 
-    // SAFETY: `hwnd` is a valid window handle owned by this process.
+    // SAFETY: `hwnd` is IsWindow-validated at check time; callers must supply a
+    // just-obtained own-process HWND.
     unsafe {
         // A 0 result is ambiguous (valid 0 value vs failure): clear last-error
         // first and treat 0-with-error as the failure it is.
@@ -603,7 +606,8 @@ pub fn set_window_bounds(hwnd_raw: isize, rect: PhysicalRect) {
     let Some(hwnd) = checked_hwnd(hwnd_raw) else {
         return;
     };
-    // SAFETY: `hwnd` is a valid window handle owned by this process.
+    // SAFETY: `hwnd` is IsWindow-validated at check time; callers must supply a
+    // just-obtained own-process HWND.
     unsafe {
         let _ = SetWindowPos(
             hwnd,
@@ -629,7 +633,8 @@ pub fn set_capture(hwnd_raw: isize) {
     let Some(hwnd) = checked_hwnd(hwnd_raw) else {
         return;
     };
-    // SAFETY: `hwnd` is a valid window handle owned by this thread.
+    // SAFETY: `hwnd` is IsWindow-validated at check time; callers must supply a
+    // just-obtained own-process HWND (SetCapture only captures for the calling thread).
     unsafe {
         let _ = SetCapture(hwnd);
     }
@@ -646,7 +651,8 @@ pub fn is_window_minimized(hwnd_raw: isize) -> bool {
     let Some(hwnd) = checked_hwnd(hwnd_raw) else {
         return false;
     };
-    // SAFETY: `hwnd` is checked non-null and owned by this process.
+    // SAFETY: `hwnd` is IsWindow-validated at check time; callers must supply a
+    // just-obtained own-process HWND.
     unsafe { IsIconic(hwnd).as_bool() }
 }
 

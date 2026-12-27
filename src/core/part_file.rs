@@ -150,15 +150,47 @@ pub(in crate::core) fn load_part_meta(path: &Path) -> Option<PartMeta> {
     // any downstream sort/partition work runs on them.
     let raw = crate::io::atomic_fs::read_capped(path, 256 * 1024)?;
     let mut meta: PartMeta = serde_json::from_slice(&raw).ok()?;
+    // LG-R13-012: drop only individually-invalid segment records
+    // (`start > end`, or `downloaded` beyond the segment length incl. the
+    // overflow case) and keep the valid ones, instead of discarding the
+    // whole `.meta` for one bad record. The survivors are then
+    // re-validated for coverage (sort by start, overlap/gaps vs total via
+    // `segments_form_partition`); a repaired meta whose coverage no longer
+    // tiles falls back to the old discard-all. An unrepaired meta (no
+    // drops) keeps its previous behaviour — the downstream resume gate
+    // in task.rs applies `segments_form_partition` itself.
+    let original_count = meta.segments.len();
+    meta.segments.retain(|seg| {
+        seg.start <= seg.end
+            && (seg.end - seg.start)
+                .checked_add(1)
+                .is_some_and(|len| seg.downloaded <= len)
+    });
+    let dropped = original_count - meta.segments.len();
+    if dropped > 0 {
+        crate::io::diag::note(&format!(
+            "repairing resume metadata for {}: dropped {dropped} invalid segment record(s), keeping {}",
+            path.display(),
+            meta.segments.len()
+        ));
+    }
     if meta.segments.len() > 64 {
+        // Keep the cap, but not by truncating to an arbitrary 64 (that
+        // would silently corrupt coverage): if >64 survive the drops the
+        // whole meta is discarded, now with a diag note. A meta that was
+        // >64 only because of invalid records can still be repaired above.
+        crate::io::diag::note(&format!(
+            "discarding resume metadata for {}: {} segment(s) past the 64-segment cap (after dropping {dropped} invalid)",
+            path.display(),
+            meta.segments.len()
+        ));
         return None;
     }
-    if meta.segments.iter().any(|seg| {
-        seg.start > seg.end
-            || (seg.end - seg.start)
-                .checked_add(1)
-                .is_none_or(|len| seg.downloaded > len)
-    }) {
+    if dropped > 0 && !meta.segments_form_partition() {
+        crate::io::diag::note(&format!(
+            "discarding repaired resume metadata for {}: remaining segments do not tile the total after dropping {dropped} invalid record(s)",
+            path.display()
+        ));
         return None;
     }
     // LG-SEC-01a: the stored URL is DPAPI-sealed (see `save_part_meta`).
@@ -242,9 +274,44 @@ pub(in crate::core) async fn save_part_meta_presealed_async(
     .unwrap_or(false)
 }
 
+/// Returns the first component of `path` (final component first, then each
+/// ancestor) that is a symlink or reparse point, per
+/// [`is_reparse_or_symlink`](crate::core::archive::is_reparse_or_symlink).
+fn reparse_component(path: &Path) -> Option<PathBuf> {
+    path.ancestors()
+        .find(|&component| {
+            !component.as_os_str().is_empty()
+                && crate::core::archive::is_reparse_or_symlink(component)
+        })
+        .map(Path::to_path_buf)
+}
+
 /// Best-effort removal off the async worker threads.
+///
+/// P2-3: refuses (logs, keeps the file) when the final component or any
+/// ancestor is a symlink/reparse point. Callers pass only LeanGet's own
+/// part/meta paths and, for `delete_target_on_remove`, the finished
+/// download itself — all expected to be regular files in the download
+/// folder. A plain final symlink would make `remove_file` unlink only the
+/// link (never its target), and a junction swapped in as an ancestor would
+/// redirect the removal into a foreign folder; in both cases the path no
+/// longer identifies the expected regular file, so fail closed instead of
+/// unlinking a swapped name and masking the identity change. Regular-file
+/// paths (the normal case, including the existing meta round-trip test)
+/// are unaffected.
 pub(in crate::core) async fn remove_file_async(path: PathBuf) {
-    let _ = tokio::task::spawn_blocking(move || fs::remove_file(path)).await;
+    let _ = tokio::task::spawn_blocking(move || {
+        if let Some(component) = reparse_component(&path) {
+            crate::io::diag::note(&format!(
+                "refusing to remove {}: path component {} is a symlink or reparse point; keeping the file",
+                path.display(),
+                component.display()
+            ));
+            return;
+        }
+        let _ = fs::remove_file(path);
+    })
+    .await;
 }
 
 /// `fs::create_dir_all` on the blocking pool.
@@ -481,6 +548,53 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    // P2-3: remove_file_async must refuse a final-component symlink and a
+    // path under a symlinked ancestor, keeping link and target files, while
+    // a regular file beside them is still removed normally.
+    #[tokio::test]
+    async fn remove_file_async_refuses_reparse_paths_and_keeps_regular_delete_working() {
+        let dir = temp_dir("reparse");
+        fs::create_dir_all(&dir).expect("mkdir");
+        let victim = dir.join("victim.bin");
+        fs::write(&victim, b"victim").expect("seed victim");
+        let link = dir.join("download.leanget.part");
+        std::os::windows::fs::symlink_file(&victim, &link).expect("plant symlink");
+
+        remove_file_async(link.clone()).await;
+        assert!(
+            fs::symlink_metadata(&link).is_ok_and(|m| m.file_type().is_symlink()),
+            "the planted symlink must survive remove_file_async"
+        );
+        assert_eq!(
+            fs::read(&victim).expect("read victim"),
+            b"victim",
+            "the symlink target must not be deleted through the link"
+        );
+
+        let real = dir.join("real");
+        fs::create_dir_all(&real).expect("mkdir");
+        let victim2 = real.join("download.bin");
+        fs::write(&victim2, b"victim2").expect("seed victim2");
+        let link_dir = dir.join("linkdir");
+        std::os::windows::fs::symlink_dir(&real, &link_dir).expect("plant dir symlink");
+
+        remove_file_async(link_dir.join("download.bin")).await;
+        assert_eq!(
+            fs::read(&victim2).expect("read victim2"),
+            b"victim2",
+            "a file under a reparse ancestor must not be deleted through the link"
+        );
+
+        let regular = dir.join("regular.bin");
+        fs::write(&regular, b"regular").expect("seed regular");
+        remove_file_async(regular.clone()).await;
+        assert!(!regular.exists(), "a regular file must still be removed");
+
+        let _ = fs::remove_file(&link);
+        let _ = fs::remove_dir(&link_dir);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn presealed_meta_url_is_reused_and_falls_back_for_a_different_url() {
         let dir = temp_dir("preseal");
@@ -565,6 +679,133 @@ mod tests {
             seal_failure_note_due(&last_notified, path_b, now),
             "a different meta path must note on its first failure"
         );
+    }
+
+    #[test]
+    fn meta_with_one_bad_extra_segment_resumes_from_the_good_ones() {
+        // LG-R13-012: one invalid record must not discard the whole meta
+        // when the survivors still tile the total.
+        let dir = temp_dir("repair_good");
+        fs::create_dir_all(&dir).expect("mkdir");
+        let path = dir.join("download.leanget.meta");
+        let mut meta = sample_meta();
+        meta.total_bytes = Some(1024);
+        meta.segments = vec![
+            SegmentState {
+                index: 0,
+                start: 0,
+                end: 511,
+                downloaded: 128,
+            },
+            SegmentState {
+                index: 1,
+                start: 512,
+                end: 1023,
+                downloaded: 10,
+            },
+            // Offending extra record: start > end.
+            SegmentState {
+                index: 2,
+                start: 900,
+                end: 100,
+                downloaded: 0,
+            },
+            // Offending extra record: downloaded beyond its length.
+            SegmentState {
+                index: 3,
+                start: 1024,
+                end: 1024,
+                downloaded: 99,
+            },
+        ];
+        fs::write(&path, serde_json::to_vec(&meta).expect("encode")).expect("write meta");
+        let loaded = load_part_meta(&path).expect("repaired meta resumes");
+        assert_eq!(loaded.segments.len(), 2);
+        assert_eq!(loaded.segments[0].downloaded, 128);
+        assert_eq!(loaded.segments[1].downloaded, 10);
+        assert!(loaded.segments_form_partition());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn meta_repair_falls_back_to_discard_when_coverage_breaks() {
+        // LG-R13-012: dropping a tiling segment leaves a gap => discard
+        // all (safe fresh start), never a partially-covering resume.
+        let dir = temp_dir("repair_gap");
+        fs::create_dir_all(&dir).expect("mkdir");
+        let path = dir.join("download.leanget.meta");
+        let mut meta = sample_meta();
+        meta.total_bytes = Some(1024);
+        meta.segments = vec![
+            SegmentState {
+                index: 0,
+                start: 0,
+                end: 511,
+                downloaded: 128,
+            },
+            // Tiling segment, but its counter is impossible => dropped,
+            // leaving 512..1024 uncovered.
+            SegmentState {
+                index: 1,
+                start: 512,
+                end: 1023,
+                downloaded: 9999,
+            },
+        ];
+        fs::write(&path, serde_json::to_vec(&meta).expect("encode")).expect("write meta");
+        assert_eq!(load_part_meta(&path), None);
+        let _ = fs::remove_dir_all(&dir);
+
+        // Overlap after drop likewise falls back: survivors overlap.
+        let dir = temp_dir("repair_overlap");
+        fs::create_dir_all(&dir).expect("mkdir");
+        let path = dir.join("download.leanget.meta");
+        let mut meta = sample_meta();
+        meta.total_bytes = Some(1024);
+        meta.segments = vec![
+            SegmentState {
+                index: 0,
+                start: 0,
+                end: 600,
+                downloaded: 1,
+            },
+            SegmentState {
+                index: 1,
+                start: 512,
+                end: 1023,
+                downloaded: 1,
+            },
+            SegmentState {
+                index: 2,
+                start: 2000,
+                end: 1000,
+                downloaded: 0,
+            },
+        ];
+        fs::write(&path, serde_json::to_vec(&meta).expect("encode")).expect("write meta");
+        assert_eq!(load_part_meta(&path), None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn meta_over_segment_cap_after_drops_is_discarded() {
+        // LG-R13-012: >64 survivors stay discarded (no arbitrary
+        // truncation to 64, which would corrupt coverage).
+        let dir = temp_dir("repair_cap");
+        fs::create_dir_all(&dir).expect("mkdir");
+        let path = dir.join("download.leanget.meta");
+        let mut meta = sample_meta();
+        meta.segments = (0..65)
+            .map(|i| SegmentState {
+                index: i as u8,
+                start: i * 10,
+                end: i * 10 + 9,
+                downloaded: 0,
+            })
+            .collect();
+        fs::write(&path, serde_json::to_vec(&meta).expect("encode")).expect("write meta");
+        assert_eq!(load_part_meta(&path), None);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

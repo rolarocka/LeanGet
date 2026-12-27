@@ -2,6 +2,7 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
 use std::collections::HashSet;
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -19,12 +20,13 @@ use leanget::config::{
 use leanget::core::engine::{DownloadEngine, build_engine_runtime};
 use leanget::core::filename::resolve_filename;
 use leanget::core::log_redact::redact_log_text;
-use leanget::core::model::{AddDownloadRequest, DownloadId, DownloadStatus};
+use leanget::core::model::{AddDownloadRequest, AddOutcome, DownloadId, DownloadStatus};
 use leanget::io::diag;
 use leanget::io::ipc::{
     HandlerSlot, IpcCommand, IpcError, IpcResponse, IpcServer, discard_stale_discovery_file,
-    generate_pipe_name, pipe_name_is_live, published_pipe_name, remove_stale_valid_claim,
-    send_ipc_command_with_timeout, try_claim_pipe_name, unpublish_pipe_name, valid_claim_is_stale,
+    generate_pipe_name, is_pre_dispatch_rejection, pipe_name_is_live, published_pipe_name,
+    remove_stale_valid_claim, send_ipc_command_with_timeout, try_claim_pipe_name,
+    unpublish_pipe_name, valid_claim_is_stale,
 };
 use leanget::io::persist::ConfigPersister;
 use leanget::io::win32_shell;
@@ -37,7 +39,8 @@ use leanget::ui::main_view::{MainView, bind_main_keys};
 use leanget::ui::mini_view::{MINI_HEIGHT_PX, MINI_WIDTH_PX, MiniView, bind_mini_keys};
 use leanget::ui::text_input::bind_text_input_keys;
 use leanget::ui::{
-    AppMode, FOCUS_MODE_BPS, SharedAppContext, format_tray_tooltip, hwnd_from_window,
+    AppMode, CorruptBackupNotice, CorruptFileKind, SharedAppContext, format_tray_tooltip,
+    hwnd_from_window,
 };
 
 /// How long a quit waits for running post-processing, and then for blocking work.
@@ -101,6 +104,15 @@ fn parse_cli_args_from(mut args: impl Iterator<Item = String>) -> CliArgs {
     }
 }
 
+/// LG-R18-003: a smoke run (`--smoke-exit-ms`, including 0) skips the
+/// single-instance claim, so it can run parallel to a live primary on the
+/// same config/state files. It must therefore never intake downloads or
+/// persist anything: a write here is last-writer-wins against the primary.
+/// Pure predicate over the parsed smoke flag so every gate agrees.
+fn smoke_suppresses_intake_and_flush(smoke_exit_ms: Option<u64>) -> bool {
+    smoke_exit_ms.is_some()
+}
+
 /// Outcome of the single-instance gate.
 enum InstanceRole {
     /// This process owns the IPC pipe and must run the application.
@@ -120,6 +132,12 @@ enum ForwardOutcome {
     Delivered,
     Rejected(String),
     Stale,
+    /// LG-R18-001: the loop exhausted on provably never-dispatched attempts
+    /// while the discovery file now names a different pipe (the previous
+    /// primary went away and a successor published its name). Nothing was
+    /// delivered; the caller re-loops and re-reads discovery instead of
+    /// failing the forward.
+    Moved,
 }
 
 /// Forwards a command to the owner published in the per-user discovery file. `Stale` means the
@@ -129,17 +147,20 @@ fn forward_to_running(pipe_name: &str, cmd: &IpcCommand, deadline: Instant) -> F
     // fast path for that window; a still-young claim is waited out up to the deadline instead
     // of being unpublished (see the stale check below), so a crash leftover older than ~2 s
     // still clears quickly.
-    forward_to_running_with(
+    forward_to_running_with_discovery(
         pipe_name,
         cmd,
         deadline,
         Duration::from_millis(400),
         valid_claim_is_stale,
+        published_pipe_name,
     )
 }
 
 /// Same as [`forward_to_running`] with injectable stale-claim policy/timing so the
 /// second-instance forwarding loop is unit-testable without the real discovery file (RB-32).
+/// Discovery stays pinned to `pipe_name`: the target never moves mid-loop.
+#[cfg(test)]
 fn forward_to_running_with<S: Fn(&str) -> bool>(
     pipe_name: &str,
     cmd: &IpcCommand,
@@ -147,71 +168,105 @@ fn forward_to_running_with<S: Fn(&str) -> bool>(
     stale_wait: Duration,
     claim_is_stale: S,
 ) -> ForwardOutcome {
-    let stale_after = Instant::now() + stale_wait;
-    let mut last_still_starting: Option<String> = None;
+    forward_to_running_with_discovery(pipe_name, cmd, deadline, stale_wait, claim_is_stale, || {
+        Some(pipe_name.to_string())
+    })
+}
+
+/// LG-R18-001/002 retry loop with an injectable discovery reader. Each
+/// iteration re-reads the published pipe name; the target switches only
+/// when the previous attempt provably never dispatched
+/// (`IpcError::send_never_dispatched` or a pre-dispatch rejection via
+/// [`is_pre_dispatch_rejection`]). Post-write errors are terminal — the
+/// command may already have been dispatched, so it is never resent to
+/// either the same or a successor primary. Exhausting the deadline on
+/// never-dispatched attempts while discovery names a different pipe
+/// returns [`ForwardOutcome::Moved`].
+fn forward_to_running_with_discovery<S: Fn(&str) -> bool, D: Fn() -> Option<String>>(
+    pipe_name: &str,
+    cmd: &IpcCommand,
+    deadline: Instant,
+    stale_wait: Duration,
+    claim_is_stale: S,
+    discover: D,
+) -> ForwardOutcome {
+    let mut target = pipe_name.to_string();
+    let mut stale_after = Instant::now() + stale_wait;
+    let mut last_pre_dispatch: Option<String> = None;
+    // True once an attempt provably never dispatched, so the next iteration
+    // may adopt a successor name from discovery. Never set after a
+    // post-write error (those return terminally below).
+    let mut may_switch = false;
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero()
-            && let Some(msg) = last_still_starting
-        {
-            return ForwardOutcome::Rejected(msg);
+        if remaining.is_zero() {
+            if may_switch
+                && let Some(current) = discover()
+                && current != target
+            {
+                return ForwardOutcome::Moved;
+            }
+            return ForwardOutcome::Rejected(last_pre_dispatch.unwrap_or_else(|| {
+                "the running instance is still starting (its pipe is not bound yet)".to_string()
+            }));
         }
-        match send_ipc_command_with_timeout(pipe_name, cmd, remaining) {
+        if may_switch
+            && let Some(current) = discover()
+            && current != target
+        {
+            // The previous owner went away before dispatch and a successor
+            // published a new name (mirrors the native host's discovery
+            // loop); restart the stale window for the new target.
+            target = current;
+            stale_after = Instant::now() + stale_wait;
+        }
+        match send_ipc_command_with_timeout(&target, cmd, remaining) {
             Ok(resp) if resp.ok => return ForwardOutcome::Delivered,
             Ok(resp) => {
                 let msg = resp
                     .error
                     .unwrap_or_else(|| "running instance rejected command".to_string());
-                if msg.contains("still starting") {
-                    last_still_starting = Some(msg.clone());
-                    if Instant::now() < deadline {
-                        std::thread::sleep(
-                            Duration::from_millis(100)
-                                .min(deadline.saturating_duration_since(Instant::now())),
-                        );
-                        continue;
-                    }
+                if is_pre_dispatch_rejection(&msg) {
+                    // Still starting / shutting down: refused before
+                    // dispatch, so retrying here or on a successor is safe.
+                    last_pre_dispatch = Some(msg);
+                    may_switch = true;
+                    std::thread::sleep(
+                        Duration::from_millis(100)
+                            .min(deadline.saturating_duration_since(Instant::now())),
+                    );
+                    continue;
                 }
                 return ForwardOutcome::Rejected(msg);
             }
-            Err(IpcError::Io(err)) if matches!(err.raw_os_error(), Some(2) | Some(3)) => {
+            Err(err) if err.send_never_dispatched() => {
+                may_switch = true;
+                // Not-found is the only never-dispatched shape with a stale
+                // judgment attached (pipe never bound); busy and pre-send
+                // timeouts just retry until the deadline. `Io` raw codes
+                // 2/3 are the not-found pair the stale path has always used.
+                let not_found = matches!(&err, IpcError::Io(io_err)
+                    if matches!(io_err.raw_os_error(), Some(2) | Some(3)));
+                if not_found && Instant::now() >= stale_after && claim_is_stale(&target) {
+                    return ForwardOutcome::Stale;
+                }
                 // The discovery file can exist a moment before the pipe is bound. 400 ms is
                 // only the fast path: a winner still starting (slow claim-to-bind under load)
                 // must not be unpublished, or two primaries result. Declare the claim stale
                 // only once it is clearly old and unchanged; until the deadline, keep waiting
                 // for the pipe to appear and then fail closed instead of taking over.
-                if Instant::now() < stale_after {
-                    std::thread::sleep(
-                        Duration::from_millis(100)
-                            .min(deadline.saturating_duration_since(Instant::now())),
-                    );
-                    continue;
-                }
-                if claim_is_stale(pipe_name) {
-                    return ForwardOutcome::Stale;
-                }
-                if Instant::now() < deadline {
-                    std::thread::sleep(
-                        Duration::from_millis(100)
-                            .min(deadline.saturating_duration_since(Instant::now())),
-                    );
-                    continue;
-                }
-                return ForwardOutcome::Rejected(last_still_starting.unwrap_or_else(|| {
-                    "the running instance is still starting (its pipe is not bound yet)".to_string()
-                }));
+                std::thread::sleep(
+                    Duration::from_millis(100)
+                        .min(deadline.saturating_duration_since(Instant::now())),
+                );
+                continue;
             }
             Err(err) => {
-                if Instant::now() < deadline {
-                    std::thread::sleep(
-                        Duration::from_millis(100)
-                            .min(deadline.saturating_duration_since(Instant::now())),
-                    );
-                    continue;
-                }
-                return ForwardOutcome::Rejected(
-                    last_still_starting.unwrap_or_else(|| err.to_string()),
-                );
+                // Post-write failure (timeout waiting for the reply, read or
+                // framing error after the write): the primary may already
+                // have dispatched this command. Terminal — never resend,
+                // never switch targets (LG-R18-002).
+                return ForwardOutcome::Rejected(err.to_string());
             }
         }
     }
@@ -249,6 +304,9 @@ fn claim_single_instance(cli: &CliArgs) -> InstanceRole {
             match forward_to_running(&existing, &forward_cmd, deadline) {
                 ForwardOutcome::Delivered => return InstanceRole::AlreadyRunning,
                 ForwardOutcome::Rejected(reason) => return InstanceRole::ForwardFailed(reason),
+                // LG-R18-001: nothing was dispatched and discovery now names
+                // a successor; re-loop to re-read it and forward there.
+                ForwardOutcome::Moved => continue,
                 ForwardOutcome::Stale => {
                     // Crashed owner: drop only that exact claim, then race for a fresh name.
                     // P2-1: `remove_stale_valid_claim` re-checks pipe liveness immediately
@@ -284,14 +342,21 @@ fn claim_single_instance(cli: &CliArgs) -> InstanceRole {
                     && pipe_name_is_live(old_name)
                 {
                     unpublish_pipe_name(&pipe_name);
-                    return match forward_to_running(old_name, &forward_cmd, deadline) {
-                        ForwardOutcome::Delivered => InstanceRole::AlreadyRunning,
-                        ForwardOutcome::Rejected(reason) => InstanceRole::ForwardFailed(reason),
-                        ForwardOutcome::Stale => InstanceRole::ForwardFailed(
-                            "the previous instance appeared and vanished again before the command could be delivered"
-                                .to_string(),
-                        ),
-                    };
+                    match forward_to_running(old_name, &forward_cmd, deadline) {
+                        ForwardOutcome::Delivered => return InstanceRole::AlreadyRunning,
+                        ForwardOutcome::Rejected(reason) => {
+                            return InstanceRole::ForwardFailed(reason);
+                        }
+                        ForwardOutcome::Stale => {
+                            return InstanceRole::ForwardFailed(
+                                "the previous instance appeared and vanished again before the command could be delivered"
+                                    .to_string(),
+                            );
+                        }
+                        // LG-R18-001: never dispatched; re-loop to re-read
+                        // the successor discovery now publishes.
+                        ForwardOutcome::Moved => continue,
+                    }
                 }
                 return match IpcServer::start_early(&pipe_name) {
                     Ok((server, slot)) => {
@@ -357,7 +422,27 @@ fn unregister_native_host_and_exit() -> ExitCode {
 }
 
 fn register_native_host_and_exit() -> ExitCode {
-    let config = Config::load_from(&config_path());
+    let (mut config, corruption) = Config::load_from_with_notice(&config_path());
+    if let Some(backup) = &corruption {
+        // LG-R13-010: surface a corrupt-config recovery at startup (the
+        // load already logged it; this is the main-visible surface).
+        let msg = format!(
+            "ERROR: config.toml was corrupt and was backed up to {}; loaded defaults for native-host registration",
+            backup.display()
+        );
+        diag::note(&msg);
+        eprintln!("[leanget] {msg}");
+        // LG-R15-008: this CLI path exits without any UI, so stage the
+        // notice in the (fresh defaults) config for the next GUI start to
+        // surface via balloon + Settings. Best-effort: a failed save must
+        // not fail the registration itself.
+        config.queue_corrupt_notice(CorruptFileKind::Config.as_persisted(), backup);
+        if let Err(err) = config.save_to(&config_path()) {
+            diag::note(&format!(
+                "could not stage corrupt-config notice for the next GUI start: {err}"
+            ));
+        }
+    }
     let host_exe = match std::env::current_exe()
         .ok()
         .and_then(|exe| exe.parent().map(|dir| dir.join("leanget-host.exe")))
@@ -466,10 +551,69 @@ fn main() -> ExitCode {
 
     let cfg_path = config_path();
     let st_path = state_path();
-    let config = Config::load_from(&cfg_path);
-    let persisted = PersistedState::load_from(&st_path);
+    let (mut config, config_corruption) = Config::load_from_with_notice(&cfg_path);
+    let (persisted, state_corruption, seal_seed) =
+        PersistedState::load_from_with_notice_and_seal_seed(&st_path);
+    // LG-R13-010: a corrupt config/state file was backed up as `.corrupt`
+    // and defaults/empty state loaded; the next save overwrites the
+    // original path. Surface it loudly here (diag log + stderr) — there
+    // is no generic UI banner mechanism to raise this through, so the
+    // log/diag is the user-visible surface (see config.rs).
+    // LG-R15-008 additions: the same notices are queued into the app
+    // context below for ONE tray balloon (after tray start) plus a
+    // persistent, dismissable Settings line — the GUI-subsystem-visible
+    // surface this comment lacked. Log lines above stay untouched.
+    let mut startup_corrupt_notices: Vec<CorruptBackupNotice> = Vec::new();
+    for (kind, backup) in [
+        (CorruptFileKind::Config, config_corruption),
+        (CorruptFileKind::State, state_corruption),
+    ] {
+        if let Some(backup) = &backup {
+            let label = kind.file_label();
+            let msg = format!(
+                "ERROR: {label} was corrupt and was backed up to {}; defaults loaded \u{2014} the next save will write a fresh {label}",
+                backup.display()
+            );
+            diag::note(&msg);
+            eprintln!("[leanget] {msg}");
+            startup_corrupt_notices.push(CorruptBackupNotice {
+                kind,
+                backup_path: backup.clone(),
+            });
+        }
+    }
+    // Notices staged by a no-UI process (`--register-native-host`, LG-R15-008)
+    // ride the config file; drain them into the same queue. Unknown kinds are
+    // dropped with a diag line rather than guessed at.
+    let staged_notices = config.take_pending_corrupt_notices();
+    let had_staged_notices = !staged_notices.is_empty();
+    for staged in staged_notices {
+        match CorruptFileKind::from_persisted(&staged.kind) {
+            Some(kind) => startup_corrupt_notices.push(CorruptBackupNotice {
+                kind,
+                backup_path: PathBuf::from(staged.backup_path),
+            }),
+            None => diag::note(&format!(
+                "dropping staged corrupt-backup notice with unknown kind {:?}",
+                staged.kind
+            )),
+        }
+    }
+
+    // LG-R13-013: once per startup, warn when the system-wide long-path
+    // policy is off so >260-unit target paths may fail later (paths are not
+    // shortened in this slice).
+    if !leanget::io::long_path::long_paths_enabled() {
+        diag::note(
+            "WARNING: Windows long paths are disabled (LongPathsEnabled missing/0); \
+             target paths over 260 UTF-16 units may fail",
+        );
+    }
 
     let show_dialog = cli.smoke_exit_ms.is_none();
+    // LG-R18-003: in smoke mode every intake/persist site below checks this
+    // flag instead of re-deriving it (see `smoke_suppresses_intake_and_flush`).
+    let smoke_suppress_writes = smoke_suppresses_intake_and_flush(cli.smoke_exit_ms);
     let runtime = match build_engine_runtime() {
         Ok(runtime) => runtime,
         Err(err) => {
@@ -477,7 +621,13 @@ fn main() -> ExitCode {
         }
     };
 
-    let engine = match DownloadEngine::new(runtime.handle().clone(), &config, persisted, st_path) {
+    let engine = match DownloadEngine::new_with_seal_seed(
+        runtime.handle().clone(),
+        &config,
+        persisted,
+        st_path,
+        seal_seed,
+    ) {
         Ok(engine) => engine,
         Err(err) => {
             return startup_failed("failed to start the download engine", &err, show_dialog);
@@ -509,16 +659,21 @@ fn main() -> ExitCode {
         engine.sweep_stale_download_artifacts();
     }
 
-    if let Some(url) = cli.initial_url
-        && let Err(err) = engine.add_download(AddDownloadRequest {
+    // LG-R18-003: a smoke run never intakes a CLI URL. It holds no
+    // single-instance claim, so the queued row (and the state flush at quit)
+    // would clobber a live primary's state.toml last-writer-wins.
+    if let Some(url) = cli.initial_url {
+        if smoke_suppress_writes {
+            diag::note("smoke: ignoring CLI download URL (smoke runs never intake downloads)");
+        } else if let Err(err) = engine.add_download(AddDownloadRequest {
             url,
             ..Default::default()
-        })
-    {
-        diag::note(&format!(
-            "cli initial_url rejected: {}",
-            leanget::core::log_redact::redact_log_text(&err.to_string())
-        ));
+        }) {
+            diag::note(&format!(
+                "cli initial_url rejected: {}",
+                leanget::core::log_redact::redact_log_text(&err.to_string())
+            ));
+        }
     }
 
     // `--tray` also applies to smoke runs (LG-009 tray smoke): a smoke run must be able to
@@ -543,9 +698,23 @@ fn main() -> ExitCode {
         config_persister,
         mode_tx,
         intake_notice: Mutex::new(None),
+        corrupt_notices: Mutex::new(Vec::new()),
         after_completion: Mutex::new(AfterCompletionAction::None),
         power_countdown: Mutex::new(None),
     });
+
+    // LG-R15-008: hand the startup corruption notices to the app context
+    // queue (dedup handles the direct + staged double-delivery). Persist the
+    // drained pending list so a staged notice is not re-delivered next start;
+    // the queue itself is in-memory and re-derived from the load each start.
+    for notice in startup_corrupt_notices {
+        shared.notify_corrupt_backup(notice.kind, notice.backup_path);
+    }
+    // LG-R18-003: never mark config dirty from a smoke run; the drained
+    // pending list stays in config.toml and the next primary re-delivers it.
+    if had_staged_notices && !smoke_suppress_writes {
+        shared.config_persister.mark_dirty();
+    }
 
     let tray_cell: Arc<OnceLock<Arc<TrayController>>> = Arc::new(OnceLock::new());
 
@@ -582,6 +751,20 @@ fn main() -> ExitCode {
         }
     };
 
+    // LG-R15-006: a deduped add started nothing new — balloon only, honest
+    // text, and no intake chip / mode popup as if a fresh download arrived.
+    let notify_already_queued =
+        |shared_ipc: &SharedAppContext, tray_ipc: &OnceLock<Arc<TrayController>>, text: &str| {
+            if leanget::io::win32_window::is_user_do_not_disturb() {
+                return;
+            }
+            if shared_ipc.current_mode() == AppMode::Tray
+                && let Some(t) = tray_ipc.get()
+            {
+                t.show_balloon("LeanGet · Already queued", text);
+            }
+        };
+
     // Named Pipe IPC handler (Chrome extension native host + secondary instances). Installed before
     // `TrayController::start` so early-held requests are dispatched as soon as the engine is ready.
     if let Some(slot) = ipc_slot.as_ref() {
@@ -605,11 +788,23 @@ fn main() -> ExitCode {
             }
             IpcCommand::AddDownload(req) => {
                 let url = req.url.clone();
-                let display_name = resolve_filename(None, &url, req.filename.as_deref());
-                match shared_ipc.engine.add_download(req) {
-                    Ok(_) => {
+                let display_name = resolve_filename(
+                    None,
+                    url::Url::parse(&url).ok().as_ref(),
+                    req.filename.as_deref(),
+                );
+                match shared_ipc.engine.add_download_detailed(req) {
+                    Ok(AddOutcome::Created(_)) => {
                         notify_intake_mode(&shared_ipc, &tray_ipc, &url, &display_name);
                         IpcResponse::ok()
+                    }
+                    Ok(AddOutcome::AlreadyQueued(_)) => {
+                        notify_already_queued(
+                            &shared_ipc,
+                            &tray_ipc,
+                            &format!("Already queued: {display_name}"),
+                        );
+                        IpcResponse::already_queued()
                     }
                     Err(err) => IpcResponse::err(err.to_string()),
                 }
@@ -618,17 +813,22 @@ fn main() -> ExitCode {
                 let results = shared_ipc.engine.add_downloads_batch_detailed(items);
                 let total = results.len();
                 let mut added = 0usize;
+                let mut already_queued_count = 0usize;
                 let mut queued_urls: Vec<String> = Vec::new();
                 let mut first_url: Option<String> = None;
                 let mut first_err: Option<String> = None;
                 for (url, result) in results {
                     match result {
-                        Ok(()) => {
+                        Ok(outcome) => {
                             if first_url.is_none() {
                                 first_url = Some(url.clone());
                             }
                             queued_urls.push(url);
-                            added += 1;
+                            if outcome.is_already_queued() {
+                                already_queued_count += 1;
+                            } else {
+                                added += 1;
+                            }
                         }
                         Err(err) => {
                             if first_err.is_none() {
@@ -638,24 +838,40 @@ fn main() -> ExitCode {
                     }
                 }
                 let first_url = first_url.unwrap_or_default();
-                let failed = total.saturating_sub(added);
+                let landed = added + already_queued_count;
+                let failed = total.saturating_sub(landed);
                 if added > 0 {
-                    let label = if failed > 0 {
+                    let label = if already_queued_count > 0 {
+                        format!("{added} downloads queued ({already_queued_count} already queued)")
+                    } else if failed > 0 {
                         format!("{added} of {total} downloads queued")
                     } else {
                         format!("{added} downloads queued")
                     };
                     notify_intake_mode(&shared_ipc, &tray_ipc, &first_url, &label);
+                } else if already_queued_count > 0 {
+                    notify_already_queued(
+                        &shared_ipc,
+                        &tray_ipc,
+                        &format!("Already queued: {already_queued_count} download(s)"),
+                    );
                 }
-                if added > 0 && failed == 0 {
-                    IpcResponse::batch_result_with_queued_urls(added, 0, None, queued_urls)
-                } else if added > 0 {
-                    let reason = first_err.map(|e| format!(": {e}")).unwrap_or_default();
-                    IpcResponse::batch_result_with_queued_urls(
+                if landed > 0 && failed == 0 {
+                    IpcResponse::batch_result_with_dedup(
                         added,
+                        already_queued_count,
+                        0,
+                        None,
+                        queued_urls,
+                    )
+                } else if landed > 0 {
+                    let reason = first_err.map(|e| format!(": {e}")).unwrap_or_default();
+                    IpcResponse::batch_result_with_dedup(
+                        added,
+                        already_queued_count,
                         failed,
                         Some(format!(
-                            "queued {added} of {total} downloads ({failed} failed{reason})"
+                            "queued {landed} of {total} downloads ({failed} failed{reason})"
                         )),
                         queued_urls,
                     )
@@ -712,6 +928,21 @@ fn main() -> ExitCode {
 
     if let Some(ref t) = tray {
         let _ = tray_cell.set(Arc::clone(t));
+        // LG-R15-008: exactly ONE balloon for all visible corrupt-backup
+        // notices (queued via pending_balloons; flushed once the tray icon
+        // is accepted). The persistent Settings line carries the details.
+        let visible = shared.visible_corrupt_notices();
+        if let Some(first) = visible.first() {
+            let mut body = format!(
+                "{} was corrupt and backed up to {}. Defaults loaded \u{2014} open Settings for details.",
+                first.kind.file_label(),
+                first.backup_path.display()
+            );
+            if visible.len() > 1 {
+                body.push_str(&format!(" (+{} more in Settings)", visible.len() - 1));
+            }
+            t.show_balloon("LeanGet \u{00B7} Recovered settings", &body);
+        }
     }
     if tray.is_none() && shared.current_mode() == AppMode::Tray {
         // Never enter the invisible Tray wait loop without a tray icon. Fall back to a visible
@@ -777,7 +1008,8 @@ fn main() -> ExitCode {
                     pruned_ids_revision = snap.ids_revision;
                 }
                 let inhibit = snap.running_tasks > 0;
-                let focus_mode = snap.speed_limit_bps == FOCUS_MODE_BPS;
+                let focus_mode = shared_monitor.focus_active();
+                let focus_restore_bps = shared_monitor.focus_restore_limit_bps();
                 if let Some(ref t) = tray_monitor
                     && (inhibit != prev_inhibit
                         || focus_mode != prev_focus
@@ -789,6 +1021,7 @@ fn main() -> ExitCode {
                         snap.all_paused,
                         inhibit,
                         focus_mode,
+                        focus_restore_bps,
                     );
                     prev_inhibit = inhibit;
                     prev_focus = focus_mode;
@@ -890,7 +1123,11 @@ fn main() -> ExitCode {
                         }
                     }
                 }
-                if last_schedule_tick.elapsed() >= Duration::from_secs(30) {
+                // LG-R18-003: the schedule tick can start queued downloads
+                // (and persist their progress); a smoke run must stay inert
+                // even past the first 30 s tick, like resume/sweep above.
+                if !smoke_suppress_writes && last_schedule_tick.elapsed() >= Duration::from_secs(30)
+                {
                     last_schedule_tick = std::time::Instant::now();
                     shared_monitor.engine.tick_schedule();
                 }
@@ -966,12 +1203,17 @@ fn main() -> ExitCode {
     if let Some(server) = &ipc_server {
         server.begin_shutdown();
     }
-    if shared.config_snapshot().auto_clear_completed_on_exit {
+    // LG-R18-003: clear_completed and pause_all both mark state dirty
+    // (request_persist_state); in smoke mode they are pure clobber risk
+    // against a parallel primary, and there is no transfer to pause.
+    if !smoke_suppress_writes && shared.config_snapshot().auto_clear_completed_on_exit {
         engine.clear_completed();
     }
     engine.begin_shutdown();
     let shutdown_deadline = Instant::now() + QUIT_TOTAL_BUDGET;
-    engine.pause_all();
+    if !smoke_suppress_writes {
+        engine.pause_all();
+    }
     engine.wait_for_active_tasks(QUIT_GRACE);
     if engine.snapshot().running_tasks > 0 {
         diag::note("quit: work still running after the grace period; it resumes at the next start");
@@ -989,7 +1231,14 @@ fn main() -> ExitCode {
             );
         }
     }
-    if let Err(err) = shared.flush_config() {
+    // LG-R18-003: a smoke run holds no single-instance claim; persisting
+    // config or state here would be last-writer-wins against a live
+    // primary. The persister threads still shut down cleanly below (and
+    // on drop) and write nothing while no dirty mark reached them.
+    if smoke_suppress_writes {
+        diag::note("smoke: skipping final config/state flush (parallel-instance clobber guard)");
+    }
+    if !smoke_suppress_writes && let Err(err) = shared.flush_config() {
         diag::note(&format!(
             "final config save failed: {}",
             redact_log_text(&err)
@@ -1012,7 +1261,7 @@ fn main() -> ExitCode {
     )) {
         diag::note("quit: relink still running after the bounded wait; flushing anyway");
     }
-    if let Err(err) = engine.flush_state() {
+    if !smoke_suppress_writes && let Err(err) = engine.flush_state() {
         diag::note(&format!(
             "final state save failed: {}",
             redact_log_text(&err)
@@ -1579,10 +1828,16 @@ mod tests {
         })
         .expect("start primary IPC server");
 
-        let outcome = forward_to_running(
+        // LG-R18-001: pin discovery to this fake pipe so a real published
+        // name on the dev machine can never become the switch target.
+        let discover_pipe = pipe.clone();
+        let outcome = forward_to_running_with_discovery(
             &pipe,
             &IpcCommand::Ping,
             Instant::now() + Duration::from_millis(150),
+            Duration::from_millis(400),
+            |_| false,
+            move || Some(discover_pipe.clone()),
         );
         match outcome {
             ForwardOutcome::Rejected(message) => {
@@ -1629,6 +1884,109 @@ mod tests {
         assert!(started.elapsed() >= Duration::from_millis(50));
     }
 
+    // LG-R18-001: primary A refuses before dispatch ('shutting down') and
+    // a successor B publishes its name mid-loop; the forwarder must move
+    // to B and deliver exactly once there.
+    #[test]
+    fn forwarding_moves_to_a_successor_after_a_shutting_down_primary() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let pipe_a = forward_test_pipe("moved-a");
+        let pipe_b = forward_test_pipe("moved-b");
+        let successor_named = Arc::new(AtomicBool::new(false));
+        let hits_a = Arc::new(AtomicUsize::new(0));
+        let hits_b = Arc::new(AtomicUsize::new(0));
+
+        let named = Arc::clone(&successor_named);
+        let counter_a = Arc::clone(&hits_a);
+        let _server_a = IpcServer::start(pipe_a.clone(), move |_| {
+            counter_a.fetch_add(1, Ordering::SeqCst);
+            named.store(true, Ordering::SeqCst);
+            IpcResponse::err("LeanGet is shutting down")
+        })
+        .expect("start primary A IPC server");
+
+        let counter_b = Arc::clone(&hits_b);
+        let _server_b = IpcServer::start(pipe_b.clone(), move |_| {
+            counter_b.fetch_add(1, Ordering::SeqCst);
+            IpcResponse::ok()
+        })
+        .expect("start successor B IPC server");
+
+        let discover_a = pipe_a.clone();
+        let discover_b = pipe_b.clone();
+        let outcome = forward_to_running_with_discovery(
+            &pipe_a,
+            &IpcCommand::Ping,
+            Instant::now() + Duration::from_secs(5),
+            Duration::from_millis(400),
+            |_| false,
+            move || {
+                if successor_named.load(Ordering::SeqCst) {
+                    Some(discover_b.clone())
+                } else {
+                    Some(discover_a.clone())
+                }
+            },
+        );
+
+        assert!(
+            matches!(outcome, ForwardOutcome::Delivered),
+            "a pre-dispatch refusal by A must move the forward to successor B"
+        );
+        assert_eq!(
+            hits_a.load(Ordering::SeqCst),
+            1,
+            "A must see exactly one (refused) attempt"
+        );
+        assert_eq!(
+            hits_b.load(Ordering::SeqCst),
+            1,
+            "B must receive the command exactly once"
+        );
+    }
+
+    // LG-R18-002: the primary dispatches (fake handler is entered) but the
+    // response never arrives within the budget — a post-write timeout.
+    // The forwarder must fail terminally instead of resending, so the
+    // command is still observed exactly once.
+    #[test]
+    fn forwarding_never_resends_after_a_post_dispatch_timeout() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let pipe = forward_test_pipe("postdispatch");
+        let hits = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&hits);
+        let _server = IpcServer::start(pipe.clone(), move |_| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(800));
+            IpcResponse::ok()
+        })
+        .expect("start primary IPC server");
+
+        let started = Instant::now();
+        let outcome = forward_to_running_with(
+            &pipe,
+            &IpcCommand::Ping,
+            Instant::now() + Duration::from_millis(200),
+            Duration::from_millis(400),
+            |_| false,
+        );
+        match outcome {
+            ForwardOutcome::Rejected(message) => {
+                assert!(message.contains("timed out"), "{message}");
+            }
+            _ => panic!("a post-dispatch timeout must end in a terminal Rejected"),
+        }
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "a post-write timeout must never resend the command"
+        );
+        assert!(
+            started.elapsed() < Duration::from_millis(800),
+            "the forwarder must stop at the timeout, not retry until the handler answers"
+        );
+    }
+
     #[test]
     fn cli_parsing_keeps_existing_flags() {
         let cli = parse(&[
@@ -1644,5 +2002,14 @@ mod tests {
             Some("https://example.com/a.zip")
         );
         assert!(!cli.register_native_host);
+    }
+
+    // LG-R18-003: every smoke duration (including an immediate 0) suppresses
+    // intake and persistence; only a non-smoke run may write.
+    #[test]
+    fn smoke_suppresses_intake_and_flush_only_for_smoke_runs() {
+        assert!(smoke_suppresses_intake_and_flush(Some(0)));
+        assert!(smoke_suppresses_intake_and_flush(Some(1200)));
+        assert!(!smoke_suppresses_intake_and_flush(None));
     }
 }

@@ -109,6 +109,8 @@ pub(super) fn row_button(
 }
 
 /// Icon-only variant of [`row_button`] for destructive/dismiss controls.
+/// GPUI 0.2.2 has no accessible-name API, so this carries no screen-reader label; the
+/// caller's hover tooltip is the only name (see RUNBOOK section 9).
 pub(super) fn row_icon_button(
     theme: ThemeTokens,
     id: impl Into<gpui::ElementId>,

@@ -36,6 +36,67 @@ fn rate_limit_delay_backs_off_and_honors_retry_after() {
 }
 
 #[test]
+fn rate_limited_probe_errors_are_recognized_by_status_prefix() {
+    assert!(is_rate_limited_probe_error("HTTP 429 Too Many Requests"));
+    assert!(is_rate_limited_probe_error(
+        "HTTP 503 Service Unavailable (Cloudflare/anti-bot block)"
+    ));
+    assert!(!is_rate_limited_probe_error("HTTP 404 Not Found"));
+    assert!(!is_rate_limited_probe_error("HTTP 401 Unauthorized"));
+    assert!(!is_rate_limited_probe_error("connection reset by peer"));
+}
+
+// LG-R13-002: the later probe total wins over the stale HEAD Content-Length.
+#[test]
+fn probe_merge_prefers_the_fresher_probe_total() {
+    let head = ProbeResult {
+        final_url: "http://x/f".into(),
+        total_bytes: Some(111_000),
+        supports_ranges: false,
+        etag: Some("\"head\"".into()),
+        last_modified: None,
+        date: None,
+        content_disposition: None,
+        content_type: None,
+    };
+    let probe = ProbeResult {
+        final_url: "http://x/f".into(),
+        total_bytes: Some(100_000),
+        supports_ranges: false,
+        etag: Some("\"probe\"".into()),
+        last_modified: None,
+        date: None,
+        content_disposition: None,
+        content_type: None,
+    };
+    let merged = merge_probe_results(head.clone(), probe);
+    assert_eq!(merged.total_bytes, Some(100_000));
+    assert_eq!(merged.etag.as_deref(), Some("\"head\""));
+    // A probe without a total keeps the HEAD one.
+    let merged = merge_probe_results(
+        head,
+        ProbeResult {
+            total_bytes: None,
+            ..probe_no_total()
+        },
+    );
+    assert_eq!(merged.total_bytes, Some(111_000));
+}
+
+fn probe_no_total() -> ProbeResult {
+    ProbeResult {
+        final_url: "http://x/f".into(),
+        total_bytes: None,
+        supports_ranges: false,
+        etag: None,
+        last_modified: None,
+        date: None,
+        content_disposition: None,
+        content_type: None,
+    }
+}
+
+#[test]
 fn retry_after_allows_up_to_two_minutes() {
     let mut headers = reqwest::header::HeaderMap::new();
     headers.insert(reqwest::header::RETRY_AFTER, "90".parse().unwrap());
@@ -254,6 +315,80 @@ fn stored_url_canonicalization_strips_fragment_userinfo_and_defaults() {
     assert_eq!(canonical_url("not a url"), None);
     // Legacy/unparseable stored values keep their old passthrough form.
     assert_eq!(sanitize_stored_url("not a url").0, "not a url");
+}
+
+// LG-R16-006: the byte-scan fast path returns already-canonical URLs
+// byte-identical, and every non-canonical spelling still falls through to
+// the full parse (same output as before the fast path existed).
+#[test]
+fn stored_url_fast_path_keeps_canonical_and_defers_everything_else_to_parse() {
+    // Canonical inputs: byte-identical output, no auth header. `@` in the
+    // path/query is not userinfo, so it stays on the fast path.
+    for raw in [
+        "https://example.com/a.zip",
+        "http://example.com:8080/a.zip",
+        "https://example.com/",
+        "https://example.com/pa@th.zip?user@x",
+        "https://127.0.0.1:8443/a%20b.zip",
+        "https://sub.example.co.uk/deep/file.tar.gz?x=1&y=2",
+    ] {
+        assert!(is_already_canonical_stored_url(raw), "fast path: {raw}");
+        assert_eq!(sanitize_stored_url(raw), (raw.to_string(), None), "{raw}");
+    }
+
+    // Uppercase scheme/host, explicit default ports, fragments and userinfo
+    // are not canonical: the parse path folds/strips them as before.
+    for raw in [
+        "HTTPS://example.com/a.zip",
+        "https://Example.COM/a.zip",
+        "http://example.com:80/a.zip",
+        "https://example.com:443/a.zip",
+        "https://example.com/a.zip#download",
+        "https://user:pass@example.com/a.zip",
+    ] {
+        assert!(!is_already_canonical_stored_url(raw), "parse path: {raw}");
+    }
+    assert_eq!(
+        sanitize_stored_url("HTTPS://example.com/a.zip").0,
+        "https://example.com/a.zip"
+    );
+    assert_eq!(
+        sanitize_stored_url("https://Example.COM/a.zip").0,
+        "https://example.com/a.zip"
+    );
+    assert_eq!(
+        sanitize_stored_url("http://example.com:80/a.zip").0,
+        "http://example.com/a.zip"
+    );
+    assert_eq!(
+        sanitize_stored_url("https://example.com/a.zip#download").0,
+        "https://example.com/a.zip"
+    );
+    let (clean, auth) = sanitize_stored_url("https://user:pass@example.com/a.zip");
+    assert_eq!(clean, "https://example.com/a.zip");
+    assert_eq!(auth.as_deref(), Some("Basic dXNlcjpwYXNz"));
+
+    // Parser-normalized spellings the scan must not fast-return: empty path,
+    // dot segments, and leading-zero ports.
+    assert!(!is_already_canonical_stored_url("https://example.com"));
+    assert_eq!(
+        sanitize_stored_url("https://example.com").0,
+        "https://example.com/"
+    );
+    assert!(!is_already_canonical_stored_url(
+        "https://example.com/a/../b.zip"
+    ));
+    assert_eq!(
+        sanitize_stored_url("https://example.com/a/../b.zip").0,
+        "https://example.com/b.zip"
+    );
+    assert!(!is_already_canonical_stored_url(
+        "https://example.com:0443/a.zip"
+    ));
+    assert_eq!(
+        sanitize_stored_url("https://example.com:0443/a.zip").0,
+        "https://example.com/a.zip"
+    );
 }
 
 #[test]
@@ -603,6 +738,92 @@ async fn head_and_get_probe_failure_reports_get_status() {
         DownloadStatus::Failed { error } => assert!(error.contains("404"), "{error}"),
         other => panic!("expected failure, got {other:?}"),
     }
+    server.abort();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// LG-R13-001: HEAD advertises ranges but omits Content-Length; the one-byte range
+// probe must still run and adopt the 206 total, so the download goes segmented.
+#[tokio::test]
+async fn head_without_content_length_but_accept_ranges_is_range_probed() {
+    let dir = fresh_dir("r13_001");
+    let body = payload(100_000);
+    let inner = ranged_handler(body.clone(), "");
+    let handler: Handler = Arc::new(move |req: &ParsedReq| {
+        if req.method.eq_ignore_ascii_case("HEAD") {
+            return vec![Step::Write(
+                b"HTTP/1.1 200 OK\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n".to_vec(),
+            )];
+        }
+        inner(req)
+    });
+    let (url, log, server) = spawn_script_server(handler).await;
+    let engine = engine_for(&dir, |_| {});
+    let mut rx = engine.subscribe();
+    let id = add_url(&engine, &url);
+    let done = wait_within(&mut rx, id, is_final, 10).await.expect("final");
+    assert!(
+        matches!(done.status, DownloadStatus::Completed),
+        "{:?}",
+        done.status
+    );
+    assert_eq!(fs::read(&done.target_path).expect("read"), body);
+    assert!(
+        log.lock()
+            .expect("log")
+            .iter()
+            .any(|req| req.range() == Some((0, 0))),
+        "a bytes=0-0 confirmation probe must have run despite the missing HEAD length"
+    );
+    server.abort();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// LG-R13-002: a 429 on the confirmation probe backs off once (never an instant body
+// GET) and the retried probe adopts the 206.
+#[tokio::test]
+async fn rate_limited_range_probe_backs_off_before_retrying() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let dir = fresh_dir("r13_002");
+    let body = payload(100_000);
+    let body_len = body.len();
+    let inner = ranged_handler(body.clone(), "");
+    let probe_attempts = Arc::new(AtomicUsize::new(0));
+    let handler: Handler = {
+        let probe_attempts = Arc::clone(&probe_attempts);
+        Arc::new(move |req: &ParsedReq| {
+            if req.method.eq_ignore_ascii_case("HEAD") {
+                // No Accept-Ranges: forces the confirmation probe.
+                return vec![Step::Write(head_ok(body_len, ""))];
+            }
+            if req.range() == Some((0, 0)) && probe_attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                return vec![Step::Write(
+                    b"HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_vec(),
+                )];
+            }
+            inner(req)
+        })
+    };
+    let (url, _log, server) = spawn_script_server(handler).await;
+    let engine = engine_for(&dir, |_| {});
+    let mut rx = engine.subscribe();
+    let id = add_url(&engine, &url);
+    let started = Instant::now();
+    let done = wait_within(&mut rx, id, is_final, 15).await.expect("final");
+    assert!(
+        matches!(done.status, DownloadStatus::Completed),
+        "{:?}",
+        done.status
+    );
+    assert_eq!(fs::read(&done.target_path).expect("read"), body);
+    assert_eq!(probe_attempts.load(Ordering::SeqCst), 2);
+    assert!(
+        started.elapsed() >= Duration::from_secs(4),
+        "the 429 probe must back off before retrying, elapsed {:?}",
+        started.elapsed()
+    );
     server.abort();
     let _ = fs::remove_dir_all(&dir);
 }
@@ -1120,6 +1341,7 @@ async fn partial_content_with_unknown_total_is_accepted_when_start_matches() {
 async fn same_origin_referrer_is_stripped_on_cross_origin_redirect() {
     let dir = fresh_dir("r2_10_referrer");
     let body = payload(4096);
+    let body_len = body.len();
     let body_for_target = body.clone();
     let (target_url, target_log, target_server) =
         spawn_script_server(Arc::new(move |req: &ParsedReq| {
@@ -1135,7 +1357,6 @@ async fn same_origin_referrer_is_stripped_on_cross_origin_redirect() {
         .await;
 
     let location = target_url.clone();
-    let body_len = body.len();
     let source_log = Arc::new(std::sync::Mutex::new(Vec::new()));
     let source_log_for_handler = Arc::clone(&source_log);
     let (source_url, _script_log, source_server) =

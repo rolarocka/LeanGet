@@ -43,13 +43,22 @@ Add-Result 'INFO' "HEAD $head"
 
 # --- version consistency ------------------------------------------------------
 $cargoVersion = (Select-String -Path 'Cargo.toml' -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+# Parse the leanget [[package]] entry out of Cargo.lock (anchored to its name line, not a
+# substring search) so a Cargo.toml bump that forgot `cargo update -w` / commit of the lock
+# fails here instead of shipping a tag the lockfile disagrees with.
+$lockRaw = Get-Content 'Cargo.lock' -Raw
+$lockMatch = [regex]::Match($lockRaw, '(?ms)^\[\[package\]\]\s*\r?\nname = "leanget"\s*\r?\nversion = "([^"]+)"')
+$lockVersion = if ($lockMatch.Success) { $lockMatch.Groups[1].Value } else { '' }
 $manifest = Get-Content 'extension\manifest.json' -Raw | ConvertFrom-Json
 $changelog = Get-Content 'CHANGELOG.md' -Raw
-# LG-026: website/index.html is a version site too (release.yml checks it), so scan it here.
+$versionOk = ($manifest.version -eq $cargoVersion) -and ($lockVersion -eq $cargoVersion) -and ($changelog -match [regex]::Escape("## [$cargoVersion]"))
+Check 'version consistency' $versionOk "cargo=$cargoVersion lock=$lockVersion manifest=$($manifest.version) changelogSection=$($changelog -match [regex]::Escape("## [$cargoVersion]"))"
+# Website version strings are asserted positively at their hero locations, not anywhere in
+# the file (a changelog <dt>vX</dt> entry alone must not satisfy this gate).
 $website = Get-Content 'website\index.html' -Raw
-$websiteOk = $website.Contains("v$cargoVersion")
-$versionOk = ($manifest.version -eq $cargoVersion) -and ($changelog -match [regex]::Escape("## [$cargoVersion]")) -and $websiteOk
-Check 'version consistency' $versionOk "cargo=$cargoVersion manifest=$($manifest.version) changelogSection=$($changelog -match [regex]::Escape("## [$cargoVersion]")) websiteV$cargoVersion=$websiteOk"
+$websiteNavOk = $website.Contains("<span class=`"ver`">v$cargoVersion</span>")
+$websiteHeroOk = $website.Contains("data-i18n=`"heroMeta`">v$cargoVersion")
+Check 'website version (nav badge + hero meta)' ($websiteNavOk -and $websiteHeroOk) "navBadge=$websiteNavOk heroMeta=$websiteHeroOk"
 
 # --- velopack pin consistency (Cargo.toml = CI tool version = release-local) ------------
 $cargoMatch = Select-String -Path 'Cargo.toml' -Pattern 'velopack[^\n]*?version\s*=\s*"=([0-9.]+)"' | Select-Object -First 1
@@ -117,10 +126,17 @@ if ($manifest.PSObject.Properties.Name -contains 'key') {
 } else {
     Add-Result 'WARN' 'manifest.json has no key — pinned ID cannot be kept at Chrome Web Store'
 }
-# LG-026: docs/STORE-LISTING.md was intentionally removed (see docs/RUNBOOK.md);
-# its content survives in git history. Custody of the manifest key is an owner
-# action before submission, not a file-presence gate here.
-Add-Result 'INFO' 'docs/STORE-LISTING.md intentionally removed (content in git history; see docs/RUNBOOK.md) — manifest-key custody is an owner action before submission'
+# STORE-LISTING.md was removed in the Dec 2026 cleanup (RUNBOOK section 7 records the
+# removal; the guide itself lives in git history). Custody of the manifest key is
+# therefore not recorded in the current docs: that stays the expected pre-Go WARN
+# (a hard gate only at submission time), never a FAIL on the deliberately deleted file
+# and never a PASS this script cannot substantiate.
+$runbookPath = 'docs\RUNBOOK.md'
+if (-not (Test-Path $runbookPath)) {
+    Add-Result 'FAIL' 'docs/RUNBOOK.md missing — manifest-key custody unverifiable (STORE-LISTING.md was removed; see git history)'
+} else {
+    Add-Result 'WARN' 'manifest-key custody location not recorded yet (removed STORE-LISTING.md section 3; RUNBOOK section 7 / git history, owner action before submission)'
+}
 
 # --- setup artifact in Downloads --------------------------------------------------
 $downloads = [Environment]::GetFolderPath('UserProfile') + '\Downloads'

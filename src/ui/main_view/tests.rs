@@ -67,23 +67,23 @@ fn row_index_map_filtered_path_keeps_the_old_predicate() {
     let items = map_items();
     assert_eq!(
         RowIndexMap::build(&items, StatusFilter::Completed, ""),
-        RowIndexMap::Filtered(vec![2])
+        RowIndexMap::Filtered(Arc::from([2]))
     );
     assert_eq!(
         RowIndexMap::build(&items, StatusFilter::All, "mkv"),
-        RowIndexMap::Filtered(vec![0, 2])
+        RowIndexMap::Filtered(Arc::from([0, 2]))
     );
     assert_eq!(
         RowIndexMap::build(&items, StatusFilter::All, "MkV"),
-        RowIndexMap::Filtered(vec![0, 2]),
+        RowIndexMap::Filtered(Arc::from([0, 2])),
         "the search query is borrowed raw, not pre-lowercased"
     );
     assert_eq!(
         RowIndexMap::build(&items, StatusFilter::Active, ""),
-        RowIndexMap::Filtered(vec![1])
+        RowIndexMap::Filtered(Arc::from([1]))
     );
     let none = RowIndexMap::build(&items, StatusFilter::Active, "mkv");
-    assert_eq!(none, RowIndexMap::Filtered(Vec::new()));
+    assert_eq!(none, RowIndexMap::Filtered(Arc::from([])));
     assert!(none.is_empty());
     assert_eq!(none.get(0), None);
     let filtered = RowIndexMap::build(&items, StatusFilter::All, "mkv");
@@ -93,6 +93,129 @@ fn row_index_map_filtered_path_keeps_the_old_predicate() {
         RowIndexMap::build(&VecDeque::new(), StatusFilter::All, ""),
         RowIndexMap::Identity(0)
     );
+}
+
+/// Manual timing harness for the `Filtered(Arc<[usize]>)` cache-hit clone (LG-R19-102):
+/// 5k filtered indices cloned 1000x should be refcount bumps, not 5M copied `usize`s.
+/// Ignored by default; run with `-- --ignored --nocapture`.
+#[test]
+#[ignore = "timing harness"]
+fn row_index_map_clone_timing_5k() {
+    let map = RowIndexMap::Filtered(Arc::from((0..5_000).collect::<Vec<_>>()));
+    let start = std::time::Instant::now();
+    let mut cloned_len = 0usize;
+    for _ in 0..1_000 {
+        let cloned = std::hint::black_box(map.clone());
+        cloned_len = cloned.len();
+    }
+    println!(
+        "1000 clones of a 5000-entry Filtered map: {:?}",
+        start.elapsed()
+    );
+    assert_eq!(cloned_len, 5_000);
+    assert_eq!(map.get(4_999), Some(4_999));
+}
+
+#[test]
+fn row_index_cache_hit_requires_query_filter_and_content_revision() {
+    let key: RowIndexCacheKey = ("mkv".to_string(), StatusFilter::Completed, 7);
+    assert!(row_index_cache_hit(&key, "mkv", StatusFilter::Completed, 7));
+    assert!(
+        !row_index_cache_hit(&key, "zip", StatusFilter::Completed, 7),
+        "a query change must miss"
+    );
+    assert!(
+        !row_index_cache_hit(&key, "mkv", StatusFilter::All, 7),
+        "a filter change must miss"
+    );
+    assert!(
+        !row_index_cache_hit(&key, "mkv", StatusFilter::Completed, 8),
+        "a content_revision bump (status/filename/membership change) must miss"
+    );
+}
+
+#[test]
+fn filter_hit_count_and_no_match_texts_are_honest_about_filenames() {
+    assert_eq!(filter_hit_count_text(2, 3), "2 of 3");
+    assert_eq!(filter_hit_count_text(0, 3), "0 of 3");
+    assert_eq!(filter_hit_count_text(3, 3), "3 of 3");
+    assert_eq!(
+        no_match_message("mkv", 0),
+        "No filenames match \"mkv\". The filter checks filenames only."
+    );
+}
+
+#[test]
+fn no_match_message_counts_filenames_hidden_by_status_filter() {
+    let items = map_items();
+    // Active filter + "mkv": a.mkv (Paused) and c.mkv (Completed) match the filename
+    // but are hidden by the status filter; b.zip is active but does not match.
+    assert_eq!(
+        filename_matches_hidden_by_status_filter(&items, StatusFilter::Active, "mkv"),
+        2
+    );
+    assert_eq!(
+        no_match_message("mkv", 2),
+        "No filenames match \"mkv\" in the current filter — 2 filename matches hidden by the status filter."
+    );
+    // Singular grammar for a single hidden match (Completed filter hides Paused a.mkv).
+    assert_eq!(
+        filename_matches_hidden_by_status_filter(&items, StatusFilter::Completed, "mkv"),
+        1
+    );
+    assert_eq!(
+        no_match_message("mkv", 1),
+        "No filenames match \"mkv\" in the current filter — 1 filename match hidden by the status filter."
+    );
+    // All filter hides nothing; a query no filename matches hides nothing; an empty
+    // query never counts as hidden matches for the no-match message.
+    assert_eq!(
+        filename_matches_hidden_by_status_filter(&items, StatusFilter::All, "mkv"),
+        0
+    );
+    assert_eq!(
+        filename_matches_hidden_by_status_filter(&items, StatusFilter::Active, "nope"),
+        0
+    );
+    assert_eq!(
+        filename_matches_hidden_by_status_filter(&items, StatusFilter::Active, ""),
+        0
+    );
+    assert_eq!(
+        no_match_message("nope", 0),
+        "No filenames match \"nope\". The filter checks filenames only."
+    );
+}
+
+#[test]
+fn visible_index_of_id_maps_through_filter_and_identity() {
+    let items = map_items();
+    let filtered = RowIndexMap::build(&items, StatusFilter::All, "mkv");
+    assert_eq!(
+        visible_index_of_id(&filtered, &items, DownloadId(1)),
+        Some(0)
+    );
+    assert_eq!(
+        visible_index_of_id(&filtered, &items, DownloadId(3)),
+        Some(1)
+    );
+    // b.zip is filtered out by the filename query.
+    assert_eq!(visible_index_of_id(&filtered, &items, DownloadId(2)), None);
+    let identity = RowIndexMap::build(&items, StatusFilter::All, "");
+    assert_eq!(
+        visible_index_of_id(&identity, &items, DownloadId(2)),
+        Some(1)
+    );
+    assert_eq!(visible_index_of_id(&identity, &items, DownloadId(99)), None);
+}
+
+#[test]
+fn query_became_nonempty_only_fires_on_the_transition_with_a_match() {
+    assert!(query_became_nonempty(false, true, 1));
+    assert!(!query_became_nonempty(true, true, 1), "later keystrokes");
+    assert!(!query_became_nonempty(false, false, 1), "still empty");
+    assert!(!query_became_nonempty(false, true, 0), "no match to reveal");
+    assert!(!query_became_nonempty(true, false, 1), "clearing the query");
 }
 
 #[test]
@@ -467,6 +590,46 @@ fn row_status_cache_reuses_unchanged_inputs_and_updates_on_change() {
     );
 }
 
+#[test]
+fn row_status_cache_keys_bytes_at_display_tier() {
+    // 1024 and 1025 both render "1 KB": the Downloading/Paused byte keys must
+    // hit across that tick and miss across the "2 KB" boundary (1536 rounds up).
+    let mut item = status_item(DownloadStatus::Downloading);
+    item.downloaded_bytes = 1024;
+    item.total_bytes = Some(2048);
+    let key = RowStatusCache::capture(&item, 0, false, 0, 100);
+    item.downloaded_bytes = 1025;
+    assert!(key.matches(&item, 0, false, 0, 100), "same displayed KB");
+    item.downloaded_bytes = 1536;
+    assert!(!key.matches(&item, 0, false, 0, 100), "crosses to 2 KB");
+    item.downloaded_bytes = 1024;
+    item.total_bytes = Some(2049);
+    assert!(
+        key.matches(&item, 0, false, 0, 100),
+        "total same displayed KB"
+    );
+    item.total_bytes = Some(2560);
+    assert!(
+        !key.matches(&item, 0, false, 0, 100),
+        "total crosses to 3 KB"
+    );
+
+    let mut paused = status_item(DownloadStatus::Paused);
+    paused.downloaded_bytes = 1024;
+    paused.total_bytes = Some(2048);
+    let paused_key = RowStatusCache::capture(&paused, 0, false, 0, 100);
+    paused.downloaded_bytes = 1025;
+    assert!(
+        paused_key.matches(&paused, 0, false, 0, 100),
+        "paused same KB"
+    );
+    paused.downloaded_bytes = 1023;
+    assert!(
+        !paused_key.matches(&paused, 0, false, 0, 100),
+        "paused drops to bytes tier"
+    );
+}
+
 fn zip_entry(name: &str, method: u16, flags: u16, is_dir: bool) -> RemoteZipEntry {
     RemoteZipEntry {
         name: name.to_string(),
@@ -489,24 +652,66 @@ fn zip_preview_urls_are_detected_case_insensitively() {
     assert!(!looks_like_zip_url("https://example.com/a.tar.gz"));
 }
 
+// LG-R21-001: the open-time snapshot is the full composed root
+// (download_dir/stem[/subfolder]); mutating the "live" config values after
+// open cannot move it (extraction uses the snapshot verbatim), and the same
+// snapshot carries the trusted download dir it was composed under. The
+// cache-reuse path stamps the same fields in `open_zip_preview`.
+#[test]
+fn zip_dest_root_snapshot_is_immune_to_later_config_changes() {
+    let ruled = MainView::remote_zip_dest_root_for(
+        std::path::Path::new("/dl-a"),
+        "pack.zip",
+        Some(std::path::Path::new("sub")),
+    );
+    assert_eq!(ruled, PathBuf::from("/dl-a").join("pack").join("sub"));
+    let unruled =
+        MainView::remote_zip_dest_root_for(std::path::Path::new("/dl-a"), "pack.zip", None);
+    assert_eq!(unruled, PathBuf::from("/dl-a").join("pack"));
+
+    // Simulate open -> config change -> extract: the preview's stamped
+    // snapshot (set from the open-time composition above) must not move.
+    let mut live_download_dir = PathBuf::from("/dl-a");
+    let mut controller = ZipPreviewController::new();
+    let (_, _) = controller.open("url".into(), "pack.zip".into(), HeaderMap::new());
+    let state = controller.current_mut().expect("preview");
+    state.dest_root = ruled.clone();
+    state.download_dir = live_download_dir.clone();
+    live_download_dir = PathBuf::from("/dl-b");
+    assert_eq!(state.dest_root, ruled);
+    assert_eq!(state.download_dir, PathBuf::from("/dl-a"));
+    // A fresh composition from the mutated live values differs — extraction
+    // must NOT recompute it (that is the LG-R21-001 bug this guards).
+    let live_subfolder = Some(PathBuf::from("other"));
+    let recomputed = MainView::remote_zip_dest_root_for(
+        &live_download_dir,
+        "pack.zip",
+        live_subfolder.as_deref(),
+    );
+    assert_ne!(recomputed, state.dest_root);
+}
+
 #[test]
 fn zip_selection_skips_directories_and_unsupported_entries() {
     let mut controller = ZipPreviewController::new();
     let (_, _) = controller.open("url".into(), "a.zip".into(), HeaderMap::new());
     let state = controller.current_mut().expect("preview");
-    state.entries = vec![
-        zip_entry("docs/", 0, 0, true),
-        zip_entry("a.txt", 0, 0, false),
-        zip_entry("a.txt.deflate", 8, 0, false),
-        zip_entry("encrypted.bin", 8, 1, false),
-        zip_entry("legacy.lzma", 14, 0, false),
-    ];
+    state.set_entries(
+        vec![
+            zip_entry("docs/", 0, 0, true),
+            zip_entry("a.txt", 0, 0, false),
+            zip_entry("a.txt.deflate", 8, 0, false),
+            zip_entry("encrypted.bin", 8, 1, false),
+            zip_entry("legacy.lzma", 14, 0, false),
+        ],
+        0,
+    );
     state.select_all();
 
     let picked = state.selected_entries();
     assert_eq!(picked.len(), 2);
-    assert_eq!(picked[0].name, "a.txt");
-    assert_eq!(picked[1].name, "a.txt.deflate");
+    assert_eq!(picked[0].0.name, "a.txt");
+    assert_eq!(picked[1].0.name, "a.txt.deflate");
 }
 
 #[test]
@@ -716,6 +921,38 @@ fn snapshot_notify_gating_skips_unchanged_and_inactive_frames() {
         false,
         true,
         false
+    ));
+}
+
+#[test]
+fn settings_notify_throttles_to_one_hz_only_while_settings_open() {
+    let t0 = Instant::now();
+    // Settings closed: always allowed, even with a very recent last notify.
+    assert!(settings_notify_allowed(false, Some(t0), t0));
+    assert!(settings_notify_allowed(
+        false,
+        Some(t0),
+        t0 + Duration::from_millis(1)
+    ));
+    assert!(settings_notify_allowed(false, None, t0));
+    // Settings open, no previous notify: allowed.
+    assert!(settings_notify_allowed(true, None, t0));
+    // Settings open, last notify < 1 s ago: throttled.
+    assert!(!settings_notify_allowed(
+        true,
+        Some(t0),
+        t0 + Duration::from_millis(999)
+    ));
+    // Settings open, last notify >= 1 s ago: allowed again.
+    assert!(settings_notify_allowed(
+        true,
+        Some(t0),
+        t0 + Duration::from_secs(1)
+    ));
+    assert!(settings_notify_allowed(
+        true,
+        Some(t0),
+        t0 + Duration::from_secs(5)
     ));
 }
 

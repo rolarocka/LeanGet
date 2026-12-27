@@ -203,6 +203,55 @@ const ownSender = { id: RUNTIME_ID };
   assert.strictEqual(links[0].label, "Text label");
 }
 
+// --- SEC-004: label fallback strips bidi/control chars like cleanDownloadName ---
+{
+  const bidi = String.fromCharCode(0x202e);
+  const alm = String.fromCharCode(0x061c);
+  const zwsp = String.fromCharCode(0x200b);
+  const el = makeEl({
+    href: "https://ex.test/file.zip",
+    text: `Rea${bidi}dy${alm} file${zwsp}.zip`,
+  });
+  const { links } = collect([el], ownSender);
+  assert.strictEqual(links[0].label, "Ready file.zip");
+  for (const bad of [bidi, alm, zwsp]) {
+    assert.ok(!links[0].label.includes(bad), `label must not contain U+${bad.codePointAt(0).toString(16)}`);
+  }
+  // Empty text falls back to lastSeg; encoded controls never reach the label either.
+  const bare = makeEl({ href: "https://ex.test/plain.zip", text: "" });
+  assert.strictEqual(collect([bare], ownSender).links[0].label, "plain.zip");
+}
+
+// --- LG-R19-001: oversize URLs/names are skipped; long-but-legit URLs survive ---
+{
+  const huge = makeEl({
+    href: `https://ex.test/${"a".repeat(100000)}.zip`,
+    text: "Huge",
+  });
+  const hugeResult = collect([huge], ownSender);
+  assert.strictEqual(hugeResult.links.length, 0, "100k-char href path must yield no entry");
+  assert.strictEqual(huge.textReads, 0, "skipped oversize entry must not read textContent");
+
+  const longName = makeEl({
+    href: "https://ex.test/file.zip",
+    download: `${"n".repeat(2000)}.zip`,
+    text: "Long name",
+  });
+  assert.strictEqual(
+    collect([longName], ownSender).links.length,
+    0,
+    "effectiveName over 1024 chars must yield no entry"
+  );
+
+  const legitLong = makeEl({
+    // Long signed query (URL < 32 KiB) with a short filename segment.
+    href: `https://ex.test/file.zip?sig=${"b".repeat(10000)}`,
+    text: "Legit long",
+  });
+  const legitResult = collect([legitLong], ownSender);
+  assert.strictEqual(legitResult.links.length, 1, "long URL under 32 KiB must be unaffected");
+  assert.strictEqual(legitResult.links[0].label, "Legit long");
+}
 // --- Alt+Click bypass handler (LG-049): only a trusted Alt+click on a link reports ---
 {
   const link = { href: "https://ex.test/file.zip" };

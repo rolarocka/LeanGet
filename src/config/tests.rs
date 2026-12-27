@@ -196,6 +196,93 @@ fn repeated_corruption_keeps_every_backup() {
 }
 
 #[test]
+fn corrupt_load_returns_backup_notice_and_clean_load_returns_none() {
+    // LG-R13-010: the corruption backup path is threaded out of the load
+    // (loudly logged inside the load, returned for main to surface).
+    let dir = fresh_dir("cfg_notice");
+    let path = dir.join("config.toml");
+    fs::write(&path, "not = [valid toml").expect("write corrupt");
+    let (loaded, notice) = Config::load_from_with_notice(&path);
+    assert_eq!(loaded.max_concurrent_downloads, 3, "defaults on corruption");
+    assert_eq!(
+        notice,
+        Some(dir.join("config.toml.corrupt")),
+        "notice must name the backup path"
+    );
+
+    // Clean load: no notice.
+    loaded.save_to(&path).expect("save defaults");
+    let (_clean, notice) = Config::load_from_with_notice(&path);
+    assert_eq!(notice, None);
+
+    // Missing file (first run): no notice, no backup.
+    let missing = dir.join("absent.toml");
+    let (_fresh, notice) = Config::load_from_with_notice(&missing);
+    assert_eq!(notice, None);
+    assert!(!dir.join("absent.toml.corrupt").exists());
+
+    // State follows the same threading.
+    let spath = dir.join("state.toml");
+    fs::write(&spath, [0xffu8, 0xfe, 0x00]).expect("write corrupt state");
+    let (state, notice) = PersistedState::load_from_with_notice(&spath);
+    assert!(state.items.is_empty());
+    assert_eq!(notice, Some(dir.join("state.toml.corrupt")));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn dismissed_corrupt_backups_roundtrip_and_dedup() {
+    // LG-R15-008: dismissal persists per backup path and survives a
+    // save/load roundtrip; re-dismissing the same path is a no-op and a
+    // legacy config without the field loads with an empty list.
+    let dir = fresh_dir("cfg_dismissed");
+    let path = dir.join("config.toml");
+    let backup = dir.join("config.toml.corrupt");
+
+    let mut cfg = Config::default();
+    assert!(!cfg.corrupt_backup_dismissed(&backup));
+    cfg.dismiss_corrupt_backup(&backup);
+    cfg.dismiss_corrupt_backup(&backup);
+    assert!(cfg.corrupt_backup_dismissed(&backup));
+    assert_eq!(cfg.dismissed_corrupt_backups.len(), 1, "duplicate-safe");
+    cfg.queue_corrupt_notice("config", &backup);
+    cfg.queue_corrupt_notice("config", &backup);
+    assert_eq!(cfg.pending_corrupt_notices.len(), 1, "duplicate-safe");
+    cfg.save_to(&path).expect("save");
+
+    let loaded = Config::load_from(&path);
+    assert!(
+        loaded.corrupt_backup_dismissed(&backup),
+        "roundtrip keeps dismissal"
+    );
+    assert_eq!(
+        loaded.pending_corrupt_notices.len(),
+        1,
+        "roundtrip keeps pending"
+    );
+    let mut loaded = loaded;
+    let drained = loaded.take_pending_corrupt_notices();
+    assert_eq!(drained.len(), 1);
+    assert_eq!(drained[0].kind, "config");
+    assert_eq!(drained[0].backup_path, backup.display().to_string());
+    assert!(
+        loaded.take_pending_corrupt_notices().is_empty(),
+        "drain empties"
+    );
+
+    // Legacy config predating the fields: both default to empty.
+    let legacy = dir.join("legacy.toml");
+    fs::write(&legacy, "max_concurrent_downloads = 2\n").expect("write legacy");
+    let loaded = Config::load_from(&legacy);
+    assert!(loaded.dismissed_corrupt_backups.is_empty());
+    assert!(loaded.pending_corrupt_notices.is_empty());
+    assert_eq!(loaded.max_concurrent_downloads, 2);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn corrupt_state_is_backed_up_too() {
     let dir = fresh_dir("state_nonutf8");
     let path = dir.join("state.toml");
@@ -204,6 +291,23 @@ fn corrupt_state_is_backed_up_too() {
     assert!(state.items.is_empty());
     assert!(dir.join("state.toml.corrupt").exists());
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn corruption_backup_message_redacts_token_and_userinfo() {
+    // LG-R15-002: a reason quoting file content (parse errors can embed a signed URL or a
+    // proxy URL) must reach neither the stderr nor the diag copy of the notice.
+    let msg = corruption_backup_message(
+        Path::new("config.toml"),
+        Path::new("config.toml.corrupt"),
+        "parse failed at https://user:pass@example.com/dl?token=SECRET and http://user:pass@host",
+    );
+    assert!(!msg.contains("SECRET"), "token survived redaction: {msg}");
+    assert!(!msg.contains("pass"), "userinfo survived redaction: {msg}");
+    assert!(
+        msg.contains("config.toml.corrupt"),
+        "backup path missing from notice: {msg}"
+    );
 }
 
 #[test]
@@ -723,13 +827,77 @@ fn plaintext_referrer_from_old_state_loads_and_resaves_sealed() {
     loaded.save_to(&path).expect("save migrated");
     let saved = fs::read_to_string(&path).expect("saved text");
     assert!(
+        saved.contains("sealed_v1 = true"),
+        "migrated state must stamp the LG-R17-004 marker: {saved}"
+    );
+    assert!(
         saved.contains("dpapi1:"),
         "migrated state must be sealed: {saved}"
     );
+    let reloaded = PersistedState::load_from(&path);
+    assert!(reloaded.sealed_v1, "marker must round-trip");
+    assert_eq!(reloaded.items[0].referrer.as_deref(), Some(referrer));
     assert!(
         !saved.contains("SECRET123"),
         "plaintext token leaked after migration: {saved}"
     );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn post_marker_plaintext_referrer_is_dropped_without_unsealing() {
+    // LG-R17-004: with `sealed_v1` set, a plaintext referrer can only be a
+    // hand-downgrade of a sealed file — drop it (row survives) and never
+    // hand it to the unsealer as trusted plaintext.
+    let dir = fresh_dir("r17_marker_state_drop");
+    let path = dir.join("state.toml");
+    let mut state = state_with_referrer(&dir, Some("https://example.com/page?token=SECRET123"));
+    state.sealed_v1 = true;
+    // Serialize directly, bypassing save_to's sealing (the downgrade shape).
+    fs::write(&path, toml::to_string_pretty(&state).expect("serialize")).expect("write");
+
+    let calls = std::cell::Cell::new(0usize);
+    let (loaded, _notice, seed) = PersistedState::load_from_with_unsealer(&path, |blob| {
+        calls.set(calls.get() + 1);
+        Ok(Some(blob.to_string()))
+    });
+    assert_eq!(loaded.items.len(), 1, "row survives");
+    assert_eq!(loaded.items[0].referrer, None, "plaintext referrer dropped");
+    assert_eq!(
+        calls.get(),
+        0,
+        "post-marker plaintext never reaches the unsealer"
+    );
+    assert!(loaded.sealed_v1);
+    assert!(seed.is_empty(), "nothing sealed to seed");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn legacy_plaintext_referrer_save_stamps_marker_via_fake_sealer() {
+    // LG-R17-004 save rule on the injectable-sealer seam (no DPAPI):
+    // pre-marker in-memory state saves sealed + marker stamped on disk.
+    let dir = fresh_dir("r17_marker_state_save");
+    let path = dir.join("state.toml");
+    let state = state_with_referrer(&dir, Some("https://example.com/page?token=SECRET123"));
+    assert!(!state.sealed_v1, "legacy state starts unmarked");
+
+    let mut cache = HashMap::new();
+    state
+        .save_to_with_sealer(&path, &mut cache, |plain| {
+            Ok(format!("dpapi1:sealed({plain})"))
+        })
+        .expect("save");
+    let saved = fs::read_to_string(&path).expect("saved text");
+    assert!(saved.contains("sealed_v1 = true"), "{saved}");
+    assert!(saved.contains("dpapi1:sealed("), "{saved}");
+    assert!(!state.sealed_v1, "save stamps only the stored clone");
+
+    let loaded =
+        PersistedState::load_from_with_unsealer(&path, |blob| Ok(Some(blob.to_string()))).0;
+    assert!(loaded.sealed_v1, "marker must round-trip");
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -764,7 +932,8 @@ fn load_unseals_identical_referrer_blobs_once() {
     let loaded = PersistedState::load_from_with_unsealer(&path, |blob| {
         calls.set(calls.get() + 1);
         Ok(Some(format!("plain:{blob}")))
-    });
+    })
+    .0;
     assert_eq!(calls.get(), 2, "one unseal per distinct sealed blob");
     assert_eq!(loaded.items.len(), 3);
     assert!(loaded.items.iter().all(|item| {
@@ -783,6 +952,54 @@ fn load_unseals_identical_referrer_blobs_once() {
     assert_eq!(
         loaded.items[2].referrer.as_deref(),
         Some("plain:dpapi1:other-blob")
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn load_returns_seal_seed_for_sealed_referrers_only() {
+    // LG-R15-003b: the load unseal cache inverts into a plaintext -> blob seal seed
+    // for genuinely sealed (`dpapi1:`) referrers only. A legacy plaintext referrer
+    // must never be seeded (its "blob" is itself; the seal cache would persist it
+    // verbatim instead of sealing it on the next save).
+    let dir = std::env::temp_dir().join(format!("leanget_seal_seed_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("mkdir");
+    let path = dir.join("state.toml");
+    let mut state = state_with_referrer(&dir, Some("dpapi1:same-blob"));
+    let mut row2 = state.items[0].clone();
+    row2.id = DownloadId(2);
+    row2.filename = "file2.zip".to_string();
+    row2.target_path = dir.join("file2.zip");
+    row2.part_path = dir.join("file2.zip.leanget.part");
+    row2.meta_path = dir.join("file2.zip.leanget.meta");
+    row2.referrer = Some("dpapi1:same-blob".to_string());
+    let mut row3 = row2.clone();
+    row3.id = DownloadId(3);
+    row3.filename = "file3.zip".to_string();
+    row3.target_path = dir.join("file3.zip");
+    row3.part_path = dir.join("file3.zip.leanget.part");
+    row3.meta_path = dir.join("file3.zip.leanget.meta");
+    row3.referrer = Some("https://example.com/page?token=LEGACY".to_string());
+    state.items.push(row2);
+    state.items.push(row3);
+    fs::write(&path, toml::to_string_pretty(&state).expect("serialize")).expect("write");
+
+    let (_loaded, _notice, seed) = PersistedState::load_from_with_unsealer(&path, |blob| {
+        if let Some(rest) = blob.strip_prefix("dpapi1:") {
+            Ok(Some(format!("plain:dpapi1:{rest}")))
+        } else {
+            Ok(Some(blob.to_string()))
+        }
+    });
+    assert_eq!(
+        seed,
+        HashMap::from([(
+            "plain:dpapi1:same-blob".to_string(),
+            "dpapi1:same-blob".to_string()
+        )]),
+        "only the sealed blob seeds the persister (once, despite two rows); plaintext never seeds"
     );
 
     let _ = fs::remove_dir_all(&dir);
@@ -945,11 +1162,16 @@ fn appearance_and_focus_fields_round_trip() {
         contrast: ContrastMode::Strong,
         show_segment_progress: false,
         pre_focus_limit_bps: Some(1_500_000),
+        focus_active: Some(true),
         ..Config::default()
     };
     cfg.save_to(&path).expect("save config");
 
     let text = fs::read_to_string(&path).expect("read config");
+    assert!(
+        text.contains("focus_active = true"),
+        "explicit focus flag persisted: {text}"
+    );
     assert!(
         text.contains("accent = \"violet\""),
         "snake_case accent: {text}"
@@ -964,6 +1186,17 @@ fn appearance_and_focus_fields_round_trip() {
     assert_eq!(loaded.contrast, ContrastMode::Strong);
     assert!(!loaded.show_segment_progress);
     assert_eq!(loaded.pre_focus_limit_bps, Some(1_500_000));
+    assert_eq!(loaded.focus_active, Some(true));
+
+    // An explicit Some(false) round-trips too (manual 2 MB/s state after Focus was left).
+    let off_cfg = Config {
+        download_dir: dir.clone(),
+        global_speed_limit_bps: 2 * 1024 * 1024,
+        focus_active: Some(false),
+        ..Config::default()
+    };
+    off_cfg.save_to(&path).expect("save config");
+    assert_eq!(Config::load_from(&path).focus_active, Some(false));
 
     let none_cfg = Config {
         download_dir: dir.clone(),
@@ -1003,6 +1236,67 @@ fn old_config_without_new_fields_loads_defaults() {
 }
 
 #[test]
+fn legacy_focus_config_without_flag_derives_focus_on() {
+    use crate::ui::effective_focus_active;
+
+    let dir = fresh_dir("cfg_legacy_focus");
+    let path = dir.join("config.toml");
+    // Shape a genuine pre-flag Focus session persisted: toggle-enter stored the old limit.
+    fs::write(
+        &path,
+        "global_speed_limit_bps = 2097152\npre_focus_limit_bps = 5242880\n",
+    )
+    .expect("write legacy focus config");
+
+    let loaded = Config::load_from(&path);
+    assert_eq!(loaded.focus_active, None, "legacy file predates the flag");
+    assert!(
+        effective_focus_active(&loaded),
+        "2 MiB limit with a usable stored pre-Focus limit derives Focus on"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn legacy_manual_two_mb_config_without_flag_derives_focus_off() {
+    use crate::ui::effective_focus_active;
+
+    let dir = fresh_dir("cfg_legacy_manual2mb");
+    let path = dir.join("config.toml");
+    // Ambiguous legacy case: a hand-picked 2 MB/s preset persisted exactly this shape (the
+    // manual path never stored a pre-Focus limit), indistinguishable from a Focus session
+    // whose stored value was lost. Migration derives OFF here (see `effective_focus_active`):
+    // toggling Focus then enters Focus instead of silently dropping the picked limit to
+    // unlimited, and no stale pre-Focus limit is restored across restarts.
+    fs::write(&path, "global_speed_limit_bps = 2097152\n").expect("write legacy manual config");
+
+    let loaded = Config::load_from(&path);
+    assert_eq!(loaded.global_speed_limit_bps, 2_097_152);
+    assert_eq!(loaded.focus_active, None);
+    assert_eq!(loaded.pre_focus_limit_bps, None);
+    assert!(
+        !effective_focus_active(&loaded),
+        "manual 2 MiB/s is not Focus mode"
+    );
+
+    // An explicit flag beats even a stale stored pre-Focus limit left in the file.
+    fs::write(
+        &path,
+        "global_speed_limit_bps = 2097152\npre_focus_limit_bps = 5242880\nfocus_active = false\n",
+    )
+    .expect("write explicit-off config");
+    let loaded = Config::load_from(&path);
+    assert_eq!(loaded.focus_active, Some(false));
+    assert!(
+        !effective_focus_active(&loaded),
+        "explicit Some(false) wins over the stale stored limit"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn factory_defaults_match_the_intended_first_run_setup() {
     let d = Config::default();
     assert_eq!(d.global_speed_limit_bps, 0, "unlimited speed by default");
@@ -1010,6 +1304,10 @@ fn factory_defaults_match_the_intended_first_run_setup() {
     assert_eq!(d.accent, AccentColor::Sky);
     assert_eq!(d.contrast, ContrastMode::Default);
     assert!(!d.use_windows_accent);
+    assert_eq!(
+        d.focus_active, None,
+        "legacy Focus derivation until first toggle"
+    );
     assert_eq!(d.main_backdrop, MiniBackdrop::Mica);
     assert_eq!(d.density, Density::Comfortable);
     assert_eq!(d.mini_backdrop, MiniBackdrop::Mica);
@@ -1127,6 +1425,250 @@ fn site_rule_domains_reject_scheme_port_path_and_empty_labels() {
 }
 
 #[test]
+fn schedule_hours_reject_out_of_range_instead_of_wrapping() {
+    let mut sched = ScheduleConfig {
+        enabled: true,
+        start_hour: 9,
+        end_hour: 17,
+        queue_only_in_window: true,
+    };
+    // 25 must be rejected (not wrapped to 1), and the window left unchanged.
+    assert!(sched.try_set_hours(25, 7).is_err());
+    assert_eq!((sched.start_hour, sched.end_hour), (9, 17));
+    assert!(sched.try_set_hours(9, 24).is_err());
+    assert_eq!((sched.start_hour, sched.end_hour), (9, 17));
+    assert!(sched.try_set_hours(23, 7).is_ok());
+    assert_eq!((sched.start_hour, sched.end_hour), (23, 7));
+
+    // Load path: normalize() must not wrap either; an out-of-range persisted
+    // hour resets the pair to the default window (0..7), never 25 % 24 == 1.
+    let mut persisted = ScheduleConfig {
+        enabled: true,
+        start_hour: 25,
+        end_hour: 7,
+        queue_only_in_window: true,
+    };
+    persisted.normalize();
+    assert_eq!(
+        (persisted.start_hour, persisted.end_hour),
+        (0, 7),
+        "out-of-range hours reset to the default window instead of wrapping"
+    );
+}
+
+#[test]
+fn schedule_equal_hours_are_never_active_when_enabled() {
+    // UI copy: queued downloads "only start between these hours" — the window
+    // [h, h) is empty, so equal hours mean never (not always).
+    let equal = ScheduleConfig {
+        enabled: true,
+        start_hour: 5,
+        end_hour: 5,
+        queue_only_in_window: true,
+    };
+    for hour in [0u8, 4, 5, 6, 23] {
+        assert!(
+            !equal.is_active_at_hour(hour),
+            "hour {hour} in empty window"
+        );
+    }
+    // A disabled schedule bypasses the window entirely.
+    let disabled = ScheduleConfig {
+        enabled: false,
+        ..equal
+    };
+    assert!(disabled.is_active_at_hour(5));
+}
+
+#[test]
+fn site_rule_unicode_domain_normalizes_to_punycode_host() {
+    // `Url::host_str()` returns the xn-- form for Unicode hosts; the stored
+    // rule must use that same form or it can never match a real URL.
+    let normalized = normalize_site_domain("www.München.DE").expect("unicode domain");
+    assert_eq!(normalized, "xn--mnchen-3ya.de");
+    let url_host = Url::parse("https://münchen.de/file.bin")
+        .expect("url")
+        .host_str()
+        .expect("host")
+        .to_string();
+    assert_eq!(normalized, url_host);
+}
+
+#[test]
+fn normalize_drops_invalid_and_duplicate_site_rules() {
+    // Dropped-rule diagnostic path: `normalize` notes each drop via
+    // `diag::note` (code inspection: the invalid/duplicate branches in
+    // `Config::normalize`); there is no log-capture seam for `note()`, so
+    // this pins the observable normalized output the notes describe.
+    let mut cfg = Config {
+        site_rules: vec![
+            SiteRule {
+                domain: "example.com".into(),
+                subfolder: None,
+                max_connections: None,
+                show_mini: false,
+            },
+            SiteRule {
+                domain: "not a domain".into(),
+                subfolder: None,
+                max_connections: None,
+                show_mini: false,
+            },
+            SiteRule {
+                domain: "WWW.EXAMPLE.COM".into(),
+                subfolder: None,
+                max_connections: None,
+                show_mini: false,
+            },
+            SiteRule {
+                domain: "münchen.de".into(),
+                subfolder: None,
+                max_connections: None,
+                show_mini: false,
+            },
+        ],
+        ..Config::default()
+    };
+    cfg.normalize();
+    let domains: Vec<&str> = cfg.site_rules.iter().map(|r| r.domain.as_str()).collect();
+    assert_eq!(domains, ["example.com", "xn--mnchen-3ya.de"]);
+}
+
+// LG-R16-009: the 256-rule cap truncates the input before normalization.
+// Legitimate configs (valid, distinct) keep the first 256 rules exactly as
+// the former post-loop cap did; entries past the cap are never normalized.
+#[test]
+fn site_rule_cap_truncates_input_before_normalization() {
+    let rule = |domain: String| SiteRule {
+        domain,
+        subfolder: None,
+        max_connections: None,
+        show_mini: false,
+    };
+    let mut cfg = Config {
+        site_rules: (0..300)
+            .map(|i| rule(format!("host{i}.example.com")))
+            .collect(),
+        ..Config::default()
+    };
+    cfg.normalize();
+    assert_eq!(cfg.site_rules.len(), MAX_SITE_RULES);
+    assert_eq!(cfg.site_rules[0].domain, "host0.example.com");
+    assert_eq!(
+        cfg.site_rules[MAX_SITE_RULES - 1].domain,
+        "host255.example.com"
+    );
+
+    // An invalid rule inside the capped window consumes its slot: the valid
+    // rule past the cap is dropped unnormalized, not promoted into the gap.
+    let mut rules = vec![rule("not a domain".into())];
+    rules.extend((0..=255).map(|i| rule(format!("host{i}.example.com"))));
+    let mut cfg = Config {
+        site_rules: rules,
+        ..Config::default()
+    };
+    cfg.normalize();
+    assert_eq!(cfg.site_rules.len(), MAX_SITE_RULES - 1);
+    assert_eq!(cfg.site_rules[0].domain, "host0.example.com");
+    assert_eq!(
+        cfg.site_rules[MAX_SITE_RULES - 2].domain,
+        "host254.example.com"
+    );
+}
+
+#[test]
+fn normalize_tamper_fixture_clamps_fields_and_bounds_speed_limit() {
+    // LG-R18-006/007: a hand-edited config with every clamped/dropped field
+    // out of range. `diag::note` has no capture seam (it appends to the log
+    // file), so — following the R13 dropped-rule pattern — this asserts the
+    // normalized outputs; the one-note-per-changed-field trail is verified
+    // by code inspection of `Config::normalize`.
+    let rule = |domain: &str, max_connections: u8| SiteRule {
+        domain: domain.to_string(),
+        subfolder: None,
+        max_connections: Some(max_connections),
+        show_mini: false,
+    };
+    let mut cfg = Config {
+        global_speed_limit_bps: 1,
+        max_concurrent_downloads: 99,
+        segments_per_download: 0,
+        mini_opacity_pct: 200,
+        main_window_size: Some(MainWindowSize {
+            width: 10,
+            height: 9_999,
+        }),
+        custom_accent_hex: Some("not-a-colour".to_string()),
+        custom_bg_hex: Some("#12".to_string()),
+        site_rules: vec![rule("example.com", 0), rule("second.example.com", 99)],
+        ..Config::default()
+    };
+    cfg.normalize();
+    assert_eq!(cfg.max_concurrent_downloads, 6);
+    assert_eq!(cfg.segments_per_download, 1);
+    assert_eq!(cfg.mini_opacity_pct, 100);
+    assert_eq!(cfg.global_speed_limit_bps, MIN_GLOBAL_SPEED_LIMIT_BPS);
+    assert_eq!(
+        cfg.main_window_size,
+        Some(MainWindowSize {
+            width: MainWindowSize::MIN_WIDTH,
+            height: MainWindowSize::MAX_HEIGHT,
+        })
+    );
+    assert_eq!(cfg.custom_accent_hex, None);
+    assert_eq!(cfg.custom_bg_hex, None);
+    assert_eq!(cfg.site_rules.len(), 2);
+    assert_eq!(cfg.site_rules[0].max_connections, Some(1));
+    assert_eq!(cfg.site_rules[1].max_connections, Some(8));
+
+    // Low-side bounds clamp the other way; a valid hex is only reformatted.
+    let mut cfg = Config {
+        max_concurrent_downloads: 0,
+        segments_per_download: 99,
+        mini_opacity_pct: 10,
+        custom_accent_hex: Some("aabbcc".to_string()),
+        main_window_size: Some(MainWindowSize {
+            width: 99_999,
+            height: 1,
+        }),
+        ..Config::default()
+    };
+    cfg.normalize();
+    assert_eq!(cfg.max_concurrent_downloads, 1);
+    assert_eq!(cfg.segments_per_download, 8);
+    assert_eq!(cfg.mini_opacity_pct, 35);
+    assert_eq!(cfg.custom_accent_hex.as_deref(), Some("#AABBCC"));
+    assert_eq!(
+        cfg.main_window_size,
+        Some(MainWindowSize {
+            width: MainWindowSize::MAX_WIDTH,
+            height: MainWindowSize::MIN_HEIGHT,
+        })
+    );
+
+    // LG-R18-007 speed bound: 0 (unlimited) and in-range values pass
+    // through; below the floor rises, above the cap (1_000_000 MB/s in
+    // bps, mirroring the UI) caps.
+    for (input, expected) in [
+        (0, 0),
+        (1, MIN_GLOBAL_SPEED_LIMIT_BPS),
+        (MIN_GLOBAL_SPEED_LIMIT_BPS - 1, MIN_GLOBAL_SPEED_LIMIT_BPS),
+        (MIN_GLOBAL_SPEED_LIMIT_BPS, MIN_GLOBAL_SPEED_LIMIT_BPS),
+        (5_000_000, 5_000_000),
+        (MAX_GLOBAL_SPEED_LIMIT_BPS, MAX_GLOBAL_SPEED_LIMIT_BPS),
+        (MAX_GLOBAL_SPEED_LIMIT_BPS + 1, MAX_GLOBAL_SPEED_LIMIT_BPS),
+        (u64::MAX, MAX_GLOBAL_SPEED_LIMIT_BPS),
+    ] {
+        let mut cfg = Config {
+            global_speed_limit_bps: input,
+            ..Config::default()
+        };
+        cfg.normalize();
+        assert_eq!(cfg.global_speed_limit_bps, expected, "input {input}");
+    }
+}
+
+#[test]
 fn proxy_url_is_normalized_on_load_and_invalid_values_are_kept() {
     assert_eq!(
         normalize_proxy_url(" 127.0.0.1:8080 ").expect("normalizable"),
@@ -1201,10 +1743,239 @@ fn proxy_credentials_are_sealed_at_rest_and_restored_on_load() {
     plain.save_to(&path).expect("save plain config");
     let stored_plain = fs::read_to_string(&path).expect("stored plain config");
     assert!(!stored_plain.contains("dpapi1:"), "{stored_plain}");
+    assert!(
+        stored_plain.contains("sealed_v1 = true"),
+        "save stamps the LG-R17-004 marker even without a credentialed proxy: {stored_plain}"
+    );
     assert_eq!(
         Config::load_from(&path).proxy_url.as_deref(),
         Some("http://127.0.0.1:8080/")
     );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn proxy_unseal_sentinel_and_sealed_blob_survive_unrelated_save() {
+    // LG-R17-001: a proxy sealed for another user/machine must not vanish
+    // (sentinel + blob) on the next unrelated save, which previously
+    // persisted `proxy_url = None` with no flag — the following start then
+    // silently connected directly, bypassing the intended proxy.
+    let dir = std::env::temp_dir().join(format!(
+        "leanget-proxy-unseal-sentinel-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("temp dir");
+    let path = dir.join("config.toml");
+
+    // Corrupt/other-user sealed blob: invalid base64 after `dpapi1:` fails
+    // unseal on every platform (same fixture style as the dpapi tests).
+    let blob = "dpapi1:!!!not-valid-base64!!!";
+    fs::write(&path, format!("proxy_url = \"{blob}\"\n")).expect("write fixture");
+
+    let loaded = Config::load_from(&path);
+    assert_eq!(loaded.proxy_url, None, "unsealed-proxy value is dropped");
+    assert!(loaded.proxy_unseal_failed, "sentinel set at load");
+    assert_eq!(
+        loaded.proxy_sealed_blob_backup.as_deref(),
+        Some(blob),
+        "sealed blob kept for verbatim write-back"
+    );
+
+    // An unrelated change saved through the normal path must preserve both.
+    let mut mutated = loaded;
+    mutated.max_concurrent_downloads = 5;
+    mutated.save_to(&path).expect("save config");
+
+    let stored = fs::read_to_string(&path).expect("stored config");
+    assert!(
+        stored.contains(blob),
+        "blob written back verbatim: {stored}"
+    );
+    assert!(
+        stored.contains("proxy_unseal_failed = true"),
+        "sentinel persisted: {stored}"
+    );
+    assert!(!stored.contains("proxy_sealed_blob_backup"), "{stored}");
+
+    let reloaded = Config::load_from(&path);
+    assert_eq!(reloaded.max_concurrent_downloads, 5);
+    assert_eq!(reloaded.proxy_url, None);
+    assert!(
+        reloaded.proxy_unseal_failed,
+        "sentinel survives save+reload"
+    );
+    assert_eq!(reloaded.proxy_sealed_blob_backup.as_deref(), Some(blob));
+
+    // Sentinel-only fallback: with no backup left (blob lost before this
+    // change), the persisted flag alone still blocks direct connections.
+    let sentinel_only = Config {
+        proxy_unseal_failed: true,
+        ..Config::default()
+    };
+    sentinel_only
+        .save_to(&path)
+        .expect("save sentinel-only config");
+    let stored = fs::read_to_string(&path).expect("stored config");
+    assert!(stored.contains("proxy_unseal_failed = true"), "{stored}");
+    let reloaded = Config::load_from(&path);
+    assert!(reloaded.proxy_unseal_failed);
+    assert_eq!(reloaded.proxy_url, None);
+    assert_eq!(reloaded.proxy_sealed_blob_backup, None);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn post_marker_plaintext_credentialed_proxy_is_blocked() {
+    // LG-R17-004: marker set + plaintext credentialed proxy (hand-downgraded
+    // config) must hit the existing unseal-failure path: dropped + sentinel.
+    let dir = fresh_dir("r17_marker_proxy_block");
+    let path = dir.join("config.toml");
+    let cfg = Config {
+        sealed_v1: true,
+        proxy_url: Some("http://user:SECRET@127.0.0.1:8080".to_string()),
+        ..Config::default()
+    };
+    // Serialize directly, bypassing save_to's sealing (the downgrade shape).
+    fs::write(&path, toml::to_string_pretty(&cfg).expect("serialize")).expect("write");
+
+    let loaded = Config::load_from(&path);
+    assert_eq!(loaded.proxy_url, None, "downgraded plaintext proxy dropped");
+    assert!(
+        loaded.proxy_unseal_failed,
+        "sentinel set (serde-skip, this base)"
+    );
+    assert!(loaded.sealed_v1);
+
+    // A proxy without userinfo carries no credentials: post-marker plaintext
+    // stays acceptable by design (LG-009).
+    let plain = Config {
+        sealed_v1: true,
+        proxy_url: Some("http://127.0.0.1:8080".to_string()),
+        ..Config::default()
+    };
+    fs::write(&path, toml::to_string_pretty(&plain).expect("serialize")).expect("write");
+    let loaded = Config::load_from(&path);
+    assert_eq!(loaded.proxy_url.as_deref(), Some("http://127.0.0.1:8080/"));
+    assert!(!loaded.proxy_unseal_failed);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn proxy_unseal_sentinel_clears_only_on_explicit_reconfigure() {
+    // LG-R17-001: the Settings apply/clear path (settings_view.rs) sets the
+    // new proxy and clears sentinel + backup together; that persisted
+    // state must reload unblocked. Config-level mirror of that closure.
+    let dir =
+        std::env::temp_dir().join(format!("leanget-proxy-unseal-clear-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("temp dir");
+    let path = dir.join("config.toml");
+
+    fs::write(&path, "proxy_url = \"dpapi1:!!!not-valid-base64!!!\"\n").expect("write fixture");
+    let mut cfg = Config::load_from(&path);
+    assert!(cfg.proxy_unseal_failed);
+
+    // Explicit apply of a new proxy (what apply_proxy_input does on success).
+    cfg.proxy_url = Some("http://127.0.0.1:8080".to_string());
+    cfg.proxy_unseal_failed = false;
+    cfg.proxy_sealed_blob_backup = None;
+    cfg.save_to(&path).expect("save config");
+
+    let stored = fs::read_to_string(&path).expect("stored config");
+    assert!(!stored.contains("dpapi1:"), "stale blob gone: {stored}");
+    assert!(stored.contains("proxy_unseal_failed = false"), "{stored}");
+    let reloaded = Config::load_from(&path);
+    assert!(!reloaded.proxy_unseal_failed);
+    assert_eq!(reloaded.proxy_sealed_blob_backup, None);
+    assert_eq!(
+        reloaded.proxy_url.as_deref(),
+        Some("http://127.0.0.1:8080/")
+    );
+
+    // Explicit clear (empty input in Settings) likewise stays cleared.
+    let mut reloaded = reloaded;
+    reloaded.proxy_url = None;
+    reloaded.proxy_unseal_failed = false;
+    reloaded.proxy_sealed_blob_backup = None;
+    reloaded.save_to(&path).expect("save cleared config");
+    let reloaded = Config::load_from(&path);
+    assert!(!reloaded.proxy_unseal_failed);
+    assert_eq!(reloaded.proxy_url, None);
+
+    // Old files predating the persisted sentinel default to `false`.
+    fs::write(&path, "theme = \"dark\"\n").expect("write legacy fixture");
+    let legacy = Config::load_from(&path);
+    assert!(!legacy.proxy_unseal_failed, "missing key defaults to false");
+    assert_eq!(legacy.proxy_sealed_blob_backup, None);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn legacy_plaintext_credentialed_proxy_loads_and_next_save_seals_with_marker() {
+    // LG-R17-004 migration (real DPAPI, like the LG-009 proxy test):
+    // pre-marker plaintext credentialed proxy is accepted, next save seals
+    // it and stamps the marker.
+    let dir = fresh_dir("r17_marker_proxy_legacy");
+    let path = dir.join("config.toml");
+    let cfg = Config {
+        proxy_url: Some("http://user:SECRET@127.0.0.1:8080".to_string()),
+        ..Config::default()
+    };
+    fs::write(&path, toml::to_string_pretty(&cfg).expect("serialize")).expect("write");
+
+    let loaded = Config::load_from(&path);
+    assert!(!loaded.sealed_v1, "legacy file has no marker");
+    assert!(!loaded.proxy_unseal_failed);
+    assert_eq!(
+        loaded.proxy_url.as_deref(),
+        Some("http://user:SECRET@127.0.0.1:8080/")
+    );
+
+    loaded.save_to(&path).expect("save migrated");
+    let stored = fs::read_to_string(&path).expect("stored config");
+    assert!(stored.contains("dpapi1:"), "{stored}");
+    assert!(stored.contains("sealed_v1 = true"), "{stored}");
+    assert!(!stored.contains("SECRET"), "{stored}");
+
+    let reloaded = Config::load_from(&path);
+    assert!(reloaded.sealed_v1);
+    assert_eq!(
+        reloaded.proxy_url.as_deref(),
+        Some("http://user:SECRET@127.0.0.1:8080/")
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn fresh_install_save_stamps_sealed_v1_marker() {
+    // LG-R17-004: a first save (no credentialed fields present) stamps the
+    // marker and loads back clean — fresh installs are unaffected besides
+    // the flag itself.
+    let dir = fresh_dir("r17_marker_fresh");
+    let cfg_path = dir.join("config.toml");
+    Config::default().save_to(&cfg_path).expect("save config");
+    let stored = fs::read_to_string(&cfg_path).expect("stored config");
+    assert!(stored.contains("sealed_v1 = true"), "{stored}");
+    let loaded_cfg = Config::load_from(&cfg_path);
+    assert!(loaded_cfg.sealed_v1);
+    assert_eq!(loaded_cfg.proxy_url, None);
+    assert!(!loaded_cfg.proxy_unseal_failed);
+
+    let state_path = dir.join("state.toml");
+    PersistedState::default()
+        .save_to(&state_path)
+        .expect("save state");
+    let stored = fs::read_to_string(&state_path).expect("stored state");
+    assert!(stored.contains("sealed_v1 = true"), "{stored}");
+    let loaded_state = PersistedState::load_from(&state_path);
+    assert!(loaded_state.sealed_v1);
+    assert!(loaded_state.items.is_empty());
+
     let _ = fs::remove_dir_all(&dir);
 }
 

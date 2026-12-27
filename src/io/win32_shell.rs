@@ -268,6 +268,27 @@ fn encode_double_nul_utf16(path: &Path) -> Vec<u16> {
     wide
 }
 
+/// Returns the first component of `path` (the final component first, then
+/// each ancestor) that is a symlink or NTFS reparse point, judged by
+/// `symlink_metadata` so the component itself is described, not its target.
+/// `SHFileOperationW` follows junctions/symlinks, so a swapped-in link in
+/// `target` or anywhere above it must stop a recycle before the shell runs.
+fn reparse_component(path: &Path) -> Option<PathBuf> {
+    path.ancestors()
+        .find(|&component| !component.as_os_str().is_empty() && path_is_reparse(component))
+        .map(Path::to_path_buf)
+}
+
+fn path_is_reparse(component: &Path) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+    let Ok(meta) = component.symlink_metadata() else {
+        return false;
+    };
+    meta.file_type().is_symlink() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+}
+
+/// Moves `target` to the Windows Recycle Bin (`FO_DELETE` + `FOF_ALLOWUNDO`).
 /// Moves `target` to the Windows Recycle Bin via `IFileOperation` (LG-014).
 ///
 /// `FOFX_RECYCLEONDELETE` is the safety-critical flag: the operation only
@@ -282,6 +303,23 @@ fn encode_double_nul_utf16(path: &Path) -> Vec<u16> {
 pub fn recycle_file(target: &Path) -> Result<(), ShellError> {
     if !target.exists() {
         return Ok(());
+    }
+    // P2-3: refuse before the shell sees the path when the final component
+    // or any ancestor is a symlink/reparse point (e.g. a junction swapped
+    // into the download folder): SHFileOperationW would act on the link
+    // target instead of the file LeanGet means to recycle. The file is
+    // kept and the refusal logged; the caller logs the returned error too.
+    if let Some(component) = reparse_component(target) {
+        crate::io::diag::note(&format!(
+            "refusing to recycle {}: path component {} is a symlink or reparse point; keeping the file",
+            target.display(),
+            component.display()
+        ));
+        return Err(ShellError::OpenFolder(format!(
+            "refusing to recycle {}: path component {} is a symlink or reparse point",
+            target.display(),
+            component.display()
+        )));
     }
     let _com = ComStaGuard::init()?;
     let wide = encode_double_nul_utf16(&shell_path(target));
@@ -392,5 +430,68 @@ mod tests {
             Ok(true),
             "shell action must not run on the GPUI thread"
         );
+    }
+
+    // P2-3: a planted final-component symlink must make recycle_file refuse
+    // before SHFileOperationW runs, leaving link and target untouched. The
+    // refusal path never initializes COM, so this is testable without shell.
+    #[test]
+    fn recycle_file_refuses_a_symlink_final_component_and_keeps_both() {
+        let dir = std::env::temp_dir().join(format!("leanget_recycle_link_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let victim = dir.join("victim.bin");
+        std::fs::write(&victim, b"victim").expect("seed victim");
+        let link = dir.join("download.bin");
+        std::os::windows::fs::symlink_file(&victim, &link).expect("plant symlink");
+
+        let result = recycle_file(&link);
+        assert!(
+            result.is_err(),
+            "recycle must refuse a reparse target: {result:?}"
+        );
+        assert_eq!(reparse_component(&link), Some(link.clone()));
+        assert!(
+            std::fs::symlink_metadata(&link).is_ok_and(|m| m.file_type().is_symlink()),
+            "the symlink itself must survive a refused recycle"
+        );
+        assert_eq!(
+            std::fs::read(&victim).expect("read victim"),
+            b"victim",
+            "the symlink target must not be recycled"
+        );
+
+        let _ = std::fs::remove_file(&link);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // P2-3: an ancestor symlink (junction-style swap of the containing
+    // folder) must likewise refuse, even though the final file is regular.
+    #[test]
+    fn recycle_file_refuses_a_path_under_a_symlinked_ancestor() {
+        let dir =
+            std::env::temp_dir().join(format!("leanget_recycle_linkdir_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let real = dir.join("real");
+        std::fs::create_dir_all(&real).expect("mkdir");
+        let victim = real.join("download.bin");
+        std::fs::write(&victim, b"victim").expect("seed victim");
+        let link_dir = dir.join("linkdir");
+        std::os::windows::fs::symlink_dir(&real, &link_dir).expect("plant dir symlink");
+        let through_link = link_dir.join("download.bin");
+
+        let result = recycle_file(&through_link);
+        assert!(
+            result.is_err(),
+            "recycle must refuse a path under a reparse ancestor: {result:?}"
+        );
+        assert_eq!(
+            std::fs::read(&victim).expect("read victim"),
+            b"victim",
+            "the file behind the ancestor link must not be recycled"
+        );
+
+        let _ = std::fs::remove_dir(&link_dir);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

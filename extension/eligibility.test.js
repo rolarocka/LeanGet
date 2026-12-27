@@ -2,13 +2,7 @@
 
 // Node test for the pause-before-eligibility decision. Run: node extension/eligibility.test.js
 const assert = require("node:assert");
-const {
-  normalizeHost,
-  isLocalOrPrivateHost,
-  shouldIntercept,
-  isSameSite,
-  filterSendableCookies,
-} = require("./eligibility.js");
+const { normalizeHost, isLocalOrPrivateHost, shouldIntercept, denyReason, denyReasonText, parseMinSizeMB, DEFAULT_MIN_SIZE_MB, MAX_MIN_SIZE_MB, isSameSite, filterSendableCookies } = require("./eligibility.js");
 
 const settings = { enabled: true, minSizeMB: 1, disabledSites: [] };
 
@@ -209,6 +203,67 @@ assert.strictEqual(
 );
 assert.strictEqual(isLocalOrPrivateHost("not a url"), false);
 
+// UX-012 deny reasons: only site-paused / RB-35 (private-target) get popup text;
+// global-off, below-min-size and alt-bypass stay silent.
+assert.strictEqual(denyReason({ settings, targetUrl: "https://example.com/a.zip", totalBytes: 2 * 1024 * 1024, now: 1, altBypass: null }), null);
+assert.strictEqual(
+  denyReason({ settings: { ...settings, disabledSites: ["example.com"] }, targetUrl: "https://example.com/a.zip", totalBytes: 0, now: 1, altBypass: null }),
+  "site-paused"
+);
+assert.strictEqual(
+  denyReason({ settings, targetUrl: "http://192.168.1.10/a.zip", referrer: "https://public.example/", totalBytes: 0, now: 1, altBypass: null }),
+  "private-target"
+);
+assert.strictEqual(
+  denyReason({ settings: { ...settings, enabled: false }, targetUrl: "https://example.com/a.zip", totalBytes: 0, now: 1, altBypass: null }),
+  "global-off"
+);
+assert.strictEqual(
+  denyReason({ settings, targetUrl: "https://example.com/a.bin", totalBytes: 1, now: 1, altBypass: null }),
+  "below-min-size"
+);
+assert.strictEqual(
+  denyReason({ settings, targetUrl: "https://example.com/a.zip", tabId: 7, totalBytes: 0, now: 100, altBypass: bypass }),
+  "alt-bypass"
+);
+// Cold settings: intercepted defensively, so no deny reason.
+assert.strictEqual(denyReason({ settings: null, targetUrl: "https://example.com/a.zip", totalBytes: 1, now: 1, altBypass: null }), null);
+assert.strictEqual(denyReasonText("site-paused"), "this site is paused");
+assert.strictEqual(denyReasonText("private-target"), "local/private target from a public page");
+assert.strictEqual(denyReasonText("global-off"), "");
+assert.strictEqual(denyReasonText("below-min-size"), "");
+assert.strictEqual(denyReasonText("alt-bypass"), "");
+assert.strictEqual(denyReasonText(null), "");
+
+// LG-R18-008: shared minSizeMB parser — valid values pass, everything else is null
+// (callers fall back to DEFAULT_MIN_SIZE_MB, never to silent 0).
+assert.strictEqual(DEFAULT_MIN_SIZE_MB, 1);
+assert.strictEqual(MAX_MIN_SIZE_MB, 10240);
+for (const [raw, expected] of [[0, 0], [1, 1], [2.5, 2.5], ["3", 3], [" 4 ", 4], [MAX_MIN_SIZE_MB, MAX_MIN_SIZE_MB]]) {
+  assert.strictEqual(parseMinSizeMB(raw), expected, `valid ${JSON.stringify(raw)}`);
+}
+for (const raw of ["abc", "", "  ", -1, -0.5, NaN, Infinity, -Infinity, 1e999, MAX_MIN_SIZE_MB + 1, null, undefined, true, false, {}, []]) {
+  assert.strictEqual(parseMinSizeMB(raw), null, `invalid ${JSON.stringify(raw)}`);
+}
+// Invalid stored values gate at the 1 MB default in the eligibility formula itself:
+// a 512 KiB download is below-min-size, a 2 MiB one is intercepted.
+for (const bad of ["abc", -1, 1e999, MAX_MIN_SIZE_MB + 1]) {
+  assert.strictEqual(
+    denyReason({ settings: { ...settings, minSizeMB: bad }, targetUrl: "https://example.com/a.bin", totalBytes: 512 * 1024, now: 1, altBypass: null }),
+    "below-min-size",
+    `invalid minSizeMB ${bad} falls back to default`
+  );
+  assert.strictEqual(
+    shouldIntercept({ settings: { ...settings, minSizeMB: bad }, targetUrl: "https://example.com/a.bin", totalBytes: 2 * 1024 * 1024, now: 1, altBypass: null }),
+    true,
+    `invalid minSizeMB ${bad} still intercepts above default`
+  );
+}
+// Valid 0 keeps its meaning: intercept at any known size.
+assert.strictEqual(
+  shouldIntercept({ settings: { ...settings, minSizeMB: 0 }, targetUrl: "https://example.com/a.bin", totalBytes: 1, now: 1, altBypass: null }),
+  true
+);
 // LG-048: fc00::/7 and fe80::/10 are range checks on the first hextet, not nibble
 // patterns — abbreviated groups outside the ranges (fc0:: = 0x0fc0, fe8:: = 0x0fe8)
 // are NOT private, while the exact range edges are.

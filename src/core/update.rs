@@ -92,39 +92,17 @@ struct GitHubRelease {
     html_url: String,
 }
 
-/// A parsed version: `(major, minor, patch, prerelease)`. Missing minor or
-/// patch components default to `0`, but a present-but-malformed component
-/// (or a fourth component) fails the whole parse (LG-035) instead of
-/// silently mapping to `0`, which could invent a newer version.
+/// A parsed version: (major, minor, patch, prerelease); strict triplet only.
 fn parse_semver_triplet(raw: &str) -> Option<(u64, u64, u64, Option<String>)> {
     let trimmed = raw.trim();
     let trimmed = trimmed.strip_prefix(['v', 'V']).unwrap_or(trimmed).trim();
+    let (major, minor, patch) = crate::core::app_update::parse_version_tuple(trimmed)?;
     let without_build = trimmed.split('+').next()?;
-    let (core, prerelease) = match without_build.split_once('-') {
-        Some((core, pre)) => {
-            if pre.is_empty() {
-                return None;
-            }
-            (core, Some(pre.to_string()))
-        }
-        None => (without_build, None),
-    };
-    let mut parts = core.split('.');
-    let major = parts.next()?.parse::<u64>().ok()?;
-    let minor = match parts.next() {
-        Some(part) => part.parse::<u64>().ok()?,
-        None => 0,
-    };
-    let patch = match parts.next() {
-        Some(part) => part.parse::<u64>().ok()?,
-        None => 0,
-    };
-    if parts.next().is_some() {
-        return None;
-    }
+    let prerelease = without_build
+        .split_once('-')
+        .map(|(_, pre)| pre.to_string());
     Some((major, minor, patch, prerelease))
 }
-
 /// Semver precedence: core first; a release outranks each of its
 /// prereleases; prerelease identifiers compare numerically when both are
 /// numeric, numeric identifiers rank below alphanumeric ones, and a longer
@@ -167,6 +145,25 @@ fn compare_semver(
     }
 }
 
+/// result at 64 characters so a hostile tag cannot blow out the chip layout
+/// or spoof the displayed version via directional overrides.
+pub(crate) fn sanitized_tag_for_display(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| {
+            !c.is_control()
+                && !matches!(
+                    c,
+                    '\u{061C}'
+                        | '\u{200B}'..='\u{200F}'
+                        | '\u{202A}'..='\u{202E}'
+                        | '\u{2066}'..='\u{2069}'
+                        | '\u{FEFF}'
+                )
+        })
+        .take(64)
+        .collect()
+}
+
 /// Returns true if `latest_tag` parses to a strictly higher version than `current`.
 pub fn is_newer_version(current: &str, latest_tag: &str) -> bool {
     match (
@@ -198,6 +195,7 @@ async fn check_latest_release_at(
     // The guarded-redirect loop does not carry the builder timeout onto
     // later hops, so send + body read share one explicit budget (LG-008):
     // prompt headers followed by a stalled body cannot hang unbounded.
+    let expected_origin = url::Url::parse(api_url).map(|u| u.origin()).ok();
     let body = tokio::time::timeout(std::time::Duration::from_secs(10), async {
         let resp = crate::core::http::send_with_origin_guarded_redirects(
             client,
@@ -205,6 +203,26 @@ async fn check_latest_release_at(
         )
         .await
         .map_err(|e| format!("Update check failed: {}", redact_log_text(&e.to_string())))?;
+        // LG-R20-006: the guarded-redirect loop follows same-scheme hops to
+        // ANY origin; release metadata is only trustworthy from the origin
+        // that was asked. A redirect chain ending on a foreign origin
+        // (different scheme/host/port) is rejected before the body is read,
+        // so a hostile redirector cannot feed a forged "latest release".
+        let actual_origin = resp.url().origin();
+        if expected_origin.as_ref() != Some(&actual_origin) {
+            crate::io::diag::note(&format!(
+                "update check: release metadata redirected to a different origin (expected {}, got {})",
+                expected_origin
+                    .as_ref()
+                    .map(|o| o.ascii_serialization())
+                    .unwrap_or_else(|| "<invalid api url>".to_string()),
+                actual_origin.ascii_serialization()
+            ));
+            return Err(
+                "Update check failed: release metadata redirected to a different origin"
+                    .to_string(),
+            );
+        }
         if !resp.status().is_success() {
             return Err(format!(
                 "GitHub returned HTTP {}{}",
@@ -300,6 +318,119 @@ mod tests {
     }
 
     #[test]
+    fn strict_triplet_rejects_missing_and_extra_parts() {
+        // Non-strict tags must never prompt, however large the leading
+        // number looks under the old lenient default-to-zero parse.
+        for tag in [
+            "v1",
+            "v1.2",
+            "1.2",
+            "1",
+            "",
+            "v",
+            "1.2.3.4",
+            "v1.2.3.4",
+            "9.9.9.9",
+            "vv9.9.9",
+            "v9.9.x",
+            "v9..9",
+            "v9.9.9-",
+            "v9.9.9-beta..1",
+        ] {
+            assert!(
+                !is_newer_version("0.1.0", tag),
+                "{tag:?} is not a strict MAJOR.MINOR.PATCH and must not prompt"
+            );
+        }
+        // A full strict triplet with a single v/V prefix still prompts.
+        assert!(is_newer_version("0.1.0", "v0.2.0"));
+        assert!(is_newer_version("0.1.0", "V0.2.0"));
+        assert!(is_newer_version("0.1.0", "0.2.0"));
+        // A non-strict *current* version never prompts either.
+        assert!(!is_newer_version("0.1", "v9.9.9"));
+        assert!(!is_newer_version("v0.1.0.1", "v9.9.9"));
+    }
+
+    #[test]
+    fn prerelease_suffix_follows_valid_release_version_semantics() {
+        // `app_update::valid_release_version` accepts a validated suffix and
+        // `parse_version_tuple` strips it for the compare: `v0.6.0-beta`
+        // compares as triplet (0, 6, 0).
+        assert!(is_newer_version("0.5.1", "v0.6.0-beta"));
+        assert!(is_newer_version("0.5.1", "v0.6.0-beta.1+build5"));
+        assert!(!is_newer_version("0.6.0", "v0.6.0-beta"));
+        assert!(!is_newer_version("0.6.1", "v0.6.0-beta"));
+        // Malformed suffixes are rejected by the same validator.
+        for tag in ["v0.6.0-", "v0.6.0-beta..1", "v0.6.0-beta/../x"] {
+            assert!(
+                !is_newer_version("0.5.1", tag),
+                "{tag:?} has an invalid suffix and must not prompt"
+            );
+        }
+    }
+
+    #[test]
+    fn sanitized_tag_strips_bidi_and_controls_and_caps_at_64_chars() {
+        assert_eq!(
+            sanitized_tag_for_display("v0.6.0-beta.1+build5"),
+            "v0.6.0-beta.1+build5"
+        );
+        // Directional-override / zero-width spoofing chars are removed.
+        assert_eq!(
+            sanitized_tag_for_display("v1\u{202E}2\u{200B}3\u{2066}\u{061C}\u{FEFF}"),
+            "v123"
+        );
+        // C0/C1 controls are removed, not rendered.
+        assert_eq!(
+            sanitized_tag_for_display("v1\u{0}\u{1F}\u{7F}\u{85}2"),
+            "v12"
+        );
+        // Length cap counts characters (multibyte-safe), applied after stripping.
+        let long = format!("{}\u{202E}{}", "a".repeat(80), "é".repeat(80));
+        let cleaned = sanitized_tag_for_display(&long);
+        assert_eq!(cleaned.chars().count(), 64);
+        assert_eq!(cleaned, "a".repeat(64));
+    }
+
+    #[tokio::test]
+    async fn not_newer_feed_tag_is_not_newer_so_current_version_is_displayed() {
+        // Display contract (LG-R16-004): the portable UpToDate branch in
+        // `settings_view` shows the binary's own version
+        // (`env!("CARGO_PKG_VERSION")`), never the feed tag. The gate for
+        // that branch is `is_newer` from this feed parse: an older feed tag
+        // must report not-newer (while its raw tag stays available only for
+        // the Release prompt, where it is sanitized before display).
+        use crate::core::http::build_redirectless_http_client;
+        use crate::core::test_support::{Handler, ParsedReq, Step, head_ok, spawn_script_server};
+        use std::sync::Arc;
+
+        let body: Vec<u8> =
+            br#"{"tag_name":"v0.0.1","html_url":"https://github.com/rolarocka/LeanGet/releases/tag/v0.0.1"}"#
+                .to_vec();
+        let (url, _log, server) = spawn_script_server(Arc::new(move |_req: &ParsedReq| {
+            vec![
+                Step::Write(head_ok(body.len(), "")),
+                Step::Write(body.clone()),
+            ]
+        }) as Handler)
+        .await;
+        let client = build_redirectless_http_client(None).expect("client");
+        let info = check_latest_release_at(&client, &url, "0.1.0")
+            .await
+            .expect("older release JSON must be accepted");
+        server.abort();
+        assert_eq!(info.latest_tag, "v0.0.1");
+        assert!(
+            !info.is_newer,
+            "older feed tag must take the UpToDate branch"
+        );
+        // The binary's own version is a strict triplet and is what that
+        // branch displays; it is never the (here older) feed tag.
+        assert!(parse_semver_triplet(env!("CARGO_PKG_VERSION")).is_some());
+        assert_ne!(info.latest_tag, env!("CARGO_PKG_VERSION"));
+    }
+
+    #[test]
     fn release_urls_are_pinned_to_this_repository() {
         // Genuine tag pages pass through unchanged (query/fragment included).
         assert_eq!(
@@ -345,6 +476,48 @@ mod tests {
             " (release assets must be public)"
         );
         assert_eq!(status_hint(reqwest::StatusCode::INTERNAL_SERVER_ERROR), "");
+    }
+
+    // LG-R20-006: a redirect chain that ends on a different origin (here a
+    // second loopback port) is rejected before the body is read — even when
+    // the foreign origin serves perfectly valid strict v9.9.9 JSON, no
+    // UpdateInfo (and therefore no prompt) may come out of it. The existing
+    // same-origin redirect test above covers the still-accepted path.
+    #[tokio::test]
+    async fn update_check_rejects_redirect_to_a_different_origin() {
+        use crate::core::http::build_redirectless_http_client;
+        use crate::core::test_support::{Handler, ParsedReq, Step, head_ok, spawn_script_server};
+        use std::sync::Arc;
+
+        let body: Vec<u8> =
+            br#"{"tag_name":"v9.9.9","html_url":"https://github.com/rolarocka/LeanGet/releases/tag/v9.9.9"}"#
+                .to_vec();
+        let foreign_body = body.clone();
+        let (foreign_url, _log2, foreign_server) =
+            spawn_script_server(Arc::new(move |_req: &ParsedReq| {
+                vec![
+                    Step::Write(head_ok(foreign_body.len(), "")),
+                    Step::Write(foreign_body.clone()),
+                ]
+            }) as Handler)
+            .await;
+
+        let redirect = format!(
+            "HTTP/1.1 302 Found\r\nLocation: {foreign_url}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        )
+        .into_bytes();
+        let (url, _log, server) = spawn_script_server(Arc::new(move |_req: &ParsedReq| {
+            vec![Step::Write(redirect.clone())]
+        }) as Handler)
+        .await;
+
+        let client = build_redirectless_http_client(None).expect("client");
+        let err = check_latest_release_at(&client, &url, "0.1.0")
+            .await
+            .expect_err("cross-origin redirect must be rejected despite valid v9.9.9 JSON");
+        assert!(err.contains("different origin"), "unexpected error: {err}");
+        server.abort();
+        foreign_server.abort();
     }
 
     #[test]

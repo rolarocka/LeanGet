@@ -208,6 +208,14 @@ const MAX_SWEPT_TARGETS: usize = 256;
 const MAX_SWEEP_DIR_ENTRIES: usize = 2048;
 static SWEPT_TARGETS: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
 
+/// `true` when `meta` (from `symlink_metadata`, so the final component itself
+/// is described, not its target) is a symlink or any NTFS reparse point.
+fn is_reparse_metadata(meta: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+    meta.file_type().is_symlink() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+}
+
 /// Best-effort, once per target (bounded): removes `<file_name>.tmp.*` siblings that a crashed
 /// earlier run left behind. Only files older than [`STALE_TMP_AGE`] are touched.
 fn sweep_stale_tmp_files(path: &Path, file_name: &str) {
@@ -249,12 +257,18 @@ fn sweep_stale_tmp_files(path: &Path, file_name: &str) {
         if parts.next().is_some() || pid.parse::<u32>().is_err() || seq.parse::<u64>().is_err() {
             continue;
         }
-        // LG-040: judge staleness by the link itself, never its target, and
-        // leave link candidates alone entirely.
+        // P3-1: describe the candidate itself, never its target. A planted
+        // symlink/junction under our tmp name must survive the sweep (and be
+        // logged) instead of having its age judged by the target's mtime and
+        // the name unlinked on that basis.
         let Ok(link_meta) = fs::symlink_metadata(entry.path()) else {
             continue;
         };
-        if link_meta.file_type().is_symlink() {
+        if is_reparse_metadata(&link_meta) {
+            crate::io::diag::note(&format!(
+                "skipping stale-tmp sweep for reparse candidate {}; keeping it",
+                entry.path().display()
+            ));
             continue;
         }
         let is_stale = link_meta
@@ -421,18 +435,30 @@ fn file_id_of(handle: windows::Win32::Foundation::HANDLE) -> std::io::Result<(u3
 /// re-open from reopening the symlink-swap window (LG-010 part 2).
 /// Callers keep their cheap `symlink_metadata` pre-check as defense in depth.
 pub(crate) fn open_no_reparse(path: &Path, read: bool, truncate: bool) -> std::io::Result<File> {
-    open_verified_no_reparse(path, read, true, truncate)
+    open_verified_no_reparse(path, read, false, true, truncate)
 }
 
 /// RB-11: opens an existing file for the Mark-of-the-Web writer without following
 /// symlinks/junctions; never creates or truncates.
 fn open_existing_no_reparse(path: &Path) -> std::io::Result<File> {
-    open_verified_no_reparse(path, true, false, false)
+    open_verified_no_reparse(path, true, false, false, false)
+}
+
+/// LG-R18-008: append handle for the diagnostic log, mirroring
+/// [`open_no_reparse`] — `FILE_FLAG_OPEN_REPARSE_POINT` plus the same
+/// handle-bound symlink/mount-point refusal and identity-verified cloud
+/// re-open — but with append access (`FILE_APPEND_DATA`, on top of generic
+/// write) instead of write/truncate, so writes always land at end-of-file
+/// under the diag locks. Sharing read/write/delete lets a log viewer read
+/// the file and lets a peer process rotate it while this handle is open.
+pub(crate) fn open_append_no_reparse(path: &Path) -> std::io::Result<File> {
+    open_verified_no_reparse(path, false, true, true, false)
 }
 
 fn open_verified_no_reparse(
     path: &Path,
     read: bool,
+    append: bool,
     create: bool,
     truncate: bool,
 ) -> std::io::Result<File> {
@@ -452,7 +478,19 @@ fn open_verified_no_reparse(
     };
     let build_opts = |open_reparse: bool, truncate: bool| {
         let mut opts = OpenOptions::new();
-        opts.write(true).create(create).truncate(truncate);
+        if append {
+            use windows::Win32::Storage::FileSystem::{
+                FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+            };
+            // Generic write plus append access (LG-R18-008); std seeks to
+            // end-of-file before each write, so a line appended through this
+            // handle cannot land mid-file even if a peer grew the log.
+            opts.write(true).append(true);
+            opts.share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0 | FILE_SHARE_DELETE.0);
+        } else {
+            opts.write(true).truncate(truncate);
+        }
+        opts.create(create);
         if read {
             opts.read(true);
         }
@@ -1315,6 +1353,63 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    // P3-1: a planted symlink under our `<name>.tmp.<pid>.<seq>` shape must
+    // survive the stale-tmp sweep (age judged on the link itself, not its
+    // target), while a genuinely stale regular tmp next to it is still swept.
+    #[test]
+    fn write_atomic_keeps_a_planted_symlink_tmp_candidate_and_its_target() {
+        let dir =
+            std::env::temp_dir().join(format!("leanget_atomic_stale_link_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        let target = dir.join("state.toml");
+
+        let victim = dir.join("victim.bin");
+        fs::write(&victim, b"victim").expect("seed victim");
+        set_age(&victim, Duration::from_secs(3 * 3600));
+        let link = dir.join("state.toml.tmp.99997.3");
+        std::os::windows::fs::symlink_file(&victim, &link).expect("plant symlink");
+        // R12: age the link itself (nofollow — plain `set_age` would follow to
+        // the victim), so the link's survival can only be attributed to the
+        // reparse guard, not to its mtime still being fresh.
+        fs::set_times_nofollow(
+            &link,
+            fs::FileTimes::new().set_modified(SystemTime::now() - Duration::from_secs(3 * 3600)),
+        )
+        .expect("age planted link");
+        let link_age = SystemTime::now()
+            .duration_since(
+                fs::symlink_metadata(&link)
+                    .and_then(|m| m.modified())
+                    .expect("link mtime"),
+            )
+            .expect("link mtime in the past");
+        assert!(
+            link_age >= STALE_TMP_AGE,
+            "planted link itself must be aged past the sweep threshold (aged {link_age:?})"
+        );
+        let stale = dir.join("state.toml.tmp.99996.4");
+        fs::write(&stale, b"partial").expect("seed tmp");
+        set_age(&stale, Duration::from_secs(3 * 3600));
+
+        write_atomic(&target, b"x = 1\n").expect("write");
+
+        assert!(
+            fs::symlink_metadata(&link).is_ok_and(|m| m.file_type().is_symlink()),
+            "the planted symlink candidate must survive the sweep"
+        );
+        assert_eq!(
+            fs::read(&victim).expect("read victim"),
+            b"victim",
+            "the symlink target must be untouched"
+        );
+        assert!(!stale.exists(), "a stale regular tmp must still be swept");
+        assert_eq!(fs::read(&target).expect("read"), b"x = 1\n");
+
+        let _ = fs::remove_file(&link);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn write_zone_identifier_redacts_tokens_on_ntfs() {
         let dir = std::env::temp_dir().join(format!("leanget_motw_test_{}", std::process::id()));
@@ -1323,19 +1418,19 @@ mod tests {
         let file = dir.join("sample.bin");
         fs::write(&file, b"hello").expect("write");
 
-        let _ = write_zone_identifier(
+        write_zone_identifier(
             &file,
             Some("https://example.com/page?token=SECRET123"),
             Some("https://cdn.example.com/file.bin?sig=XYZ999"),
-        );
+        )
+        .expect("write Zone.Identifier");
 
         let mut ads = OsString::from(file.as_os_str());
         ads.push(":Zone.Identifier");
-        if let Ok(text) = fs::read_to_string(PathBuf::from(ads)) {
-            assert!(text.contains("ZoneId=3"), "{text}");
-            assert!(!text.contains("SECRET123"), "{text}");
-            assert!(!text.contains("XYZ999"), "{text}");
-        }
+        let text = fs::read_to_string(PathBuf::from(ads)).expect("read Zone.Identifier stream");
+        assert!(text.contains("ZoneId=3"), "{text}");
+        assert!(!text.contains("SECRET123"), "{text}");
+        assert!(!text.contains("XYZ999"), "{text}");
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1360,50 +1455,50 @@ mod tests {
         let file = dir.join("sample.bin");
         fs::write(&file, b"hello").expect("write");
 
-        let _ = write_zone_identifier(
+        write_zone_identifier(
             &file,
             Some("https://example.com/page\r\nZoneId=0\r\nHostUrl=evil\0suffix"),
             None,
-        );
+        )
+        .expect("write Zone.Identifier");
 
         let mut ads = OsString::from(file.as_os_str());
         ads.push(":Zone.Identifier");
-        if let Ok(text) = fs::read_to_string(PathBuf::from(ads)) {
-            // CR/LF/NUL must not survive inside the written value, so no injected header line
-            // (`ZoneId=0`, `HostUrl=evil`) can appear.
-            assert!(!text.contains('\0'), "{text}");
-            let lines: Vec<&str> = text.split("\r\n").filter(|line| !line.is_empty()).collect();
-            assert_eq!(
-                lines
-                    .iter()
-                    .filter(|line| line.starts_with("ZoneId="))
-                    .count(),
-                1,
-                "{text}"
-            );
-            assert_eq!(
-                lines
-                    .iter()
-                    .filter(|line| line.starts_with("ReferrerUrl="))
-                    .count(),
-                1,
-                "{text}"
-            );
-            assert_eq!(
-                lines
-                    .iter()
-                    .filter(|line| line.starts_with("HostUrl="))
-                    .count(),
-                0,
-                "{text}"
-            );
-            assert!(
-                lines
-                    .iter()
-                    .all(|line| !line.chars().any(|c| c.is_control())),
-                "{text}"
-            );
-        }
+        let text = fs::read_to_string(PathBuf::from(ads)).expect("read Zone.Identifier stream");
+        // CR/LF/NUL must not survive inside the written value, so no injected header line
+        // (`ZoneId=0`, `HostUrl=evil`) can appear.
+        assert!(!text.contains('\0'), "{text}");
+        let lines: Vec<&str> = text.split("\r\n").filter(|line| !line.is_empty()).collect();
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|line| line.starts_with("ZoneId="))
+                .count(),
+            1,
+            "{text}"
+        );
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|line| line.starts_with("ReferrerUrl="))
+                .count(),
+            1,
+            "{text}"
+        );
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|line| line.starts_with("HostUrl="))
+                .count(),
+            0,
+            "{text}"
+        );
+        assert!(
+            lines
+                .iter()
+                .all(|line| !line.chars().any(|c| c.is_control())),
+            "{text}"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -19,6 +19,48 @@ const DEFAULT_SETTINGS = {
 };
 
 let altBypass = null; // { tabId, url, until } from the Alt+Clicked link
+// LG-R17-005: the bypass also lives in session storage so it survives an MV3
+// service-worker restart inside its 3 s window; eligibility.js re-checks
+// tab/url/expiry on every decision, so a stale record can never widen it.
+const ALT_BYPASS_KEY = "altBypass";
+
+function validAltBypassRecord(value) {
+  return (
+    !!value &&
+    typeof value === "object" &&
+    typeof value.tabId === "number" &&
+    value.tabId >= 0 &&
+    typeof value.url === "string" &&
+    isHttpUrl(value.url) &&
+    typeof value.until === "number" &&
+    Number.isFinite(value.until)
+  );
+}
+
+// RAM first; on a cold worker reload the persisted record (when shape-valid).
+// An expired record is dropped from storage; a tab/url mismatch is NOT dropped
+// here — eligibility decides per download, exactly as for the RAM record.
+async function loadPersistedAltBypass() {
+  if (altBypass) return altBypass;
+  try {
+    const stored = await chrome.storage.session.get({ [ALT_BYPASS_KEY]: null });
+    const record = stored ? stored[ALT_BYPASS_KEY] : null;
+    if (validAltBypassRecord(record)) {
+      if (record.until <= Date.now()) {
+        try {
+          await chrome.storage.session.remove(ALT_BYPASS_KEY);
+        } catch {
+          // Session storage unavailable: the expired record simply stays inert.
+        }
+        return null;
+      }
+      altBypass = record;
+    }
+  } catch {
+    // Session storage unavailable: proceed without the persisted bypass.
+  }
+  return altBypass;
+}
 // Last loaded settings; `null` until the first async load completes (cold worker wake).
 let cachedSettings = null;
 // Monotonic counter so an older async `getSettings()` resolution never clobbers a newer
@@ -36,7 +78,8 @@ async function getSettings() {
       stored.badgeFeedback === undefined
         ? DEFAULT_SETTINGS.badgeFeedback
         : Boolean(stored.badgeFeedback),
-    minSizeMB: Number.isFinite(Number(stored.minSizeMB)) ? Math.max(0, Number(stored.minSizeMB)) : 1,
+    // LG-R18-008: shared parser/fallback with the popup (invalid stored value -> default 1 MB).
+    minSizeMB: LeanGetEligibility.parseMinSizeMB(stored.minSizeMB) ?? LeanGetEligibility.DEFAULT_MIN_SIZE_MB,
     disabledSites,
   };
 }
@@ -51,6 +94,36 @@ async function refreshCachedSettings() {
   } catch {
     // Keep the previous cache (or null) so the next download retries the load.
   }
+}
+
+// LG-R17-006: a direct (non-refresh) settings read still goes through the
+// version bump, so its result is cached and guarded like every other load
+// instead of living only in a caller's local variable. If a newer load/update
+// won the race meanwhile, the cache is newer than `loaded` and wins; if the
+// cache is still empty, one refresh retry replaces the raced snapshot.
+async function readSettingsThroughVersionGuard() {
+  const version = ++settingsVersion;
+  const loaded = await getSettings();
+  if (version === settingsVersion) {
+    cachedSettings = loaded;
+    return loaded;
+  }
+  if (cachedSettings) return cachedSettings;
+  await refreshCachedSettings();
+  return cachedSettings ?? loaded;
+}
+
+// LG-R17-006: settings for the post-pause decision. `versionBeforePause` was
+// captured before the pre-pause decision; a moved version (popup toggle /
+// storage change landed while the download was being paused) or a cache that
+// was still a cold fallback (`null` at the first decision) forces a fresh
+// `refreshCachedSettings()` instead of deciding from the pre-pause snapshot.
+async function settingsForPostPauseDecision(versionBeforePause) {
+  if (!cachedSettings || settingsVersion !== versionBeforePause) {
+    await refreshCachedSettings();
+  }
+  if (cachedSettings) return cachedSettings;
+  return readSettingsThroughVersionGuard();
 }
 
 void refreshCachedSettings();
@@ -86,8 +159,10 @@ chrome.storage.onChanged.addListener((changes, area) => {
         : Boolean(changes.badgeFeedback.newValue);
   }
   if ("minSizeMB" in changes) {
-    const value = Number(changes.minSizeMB.newValue);
-    next.minSizeMB = Number.isFinite(value) ? Math.max(0, value) : 1;
+    // LG-R18-008: same shared fallback as getSettings() (removed/invalid -> default).
+    next.minSizeMB =
+      LeanGetEligibility.parseMinSizeMB(changes.minSizeMB.newValue) ??
+      LeanGetEligibility.DEFAULT_MIN_SIZE_MB;
   }
   if ("disabledSites" in changes) {
     const list = changes.disabledSites.newValue;
@@ -193,8 +268,18 @@ async function sendNative(payload, timeoutMs = NATIVE_TIMEOUT_MS) {
   let timer;
   try {
     // A wedged host/app must not leave callers (and a paused browser download) waiting forever.
+    // Only THIS timer expiry is tagged ambiguous: by then the host process was started and
+    // the request may have crossed the pipe exchange (LeanGet may have queued it), whereas
+    // a `sendNativeMessage` rejection (host not found / disconnected) is a connect/discovery
+    // failure where nothing was dispatched. Callers must not treat the two alike
+    // (see `LeanGetProtocol.shouldResumePausedDownload`).
     const timeout = new Promise((_, reject) => {
-      timer = setTimeout(() => reject(new Error("Timed out waiting for LeanGet")), timeoutMs);
+      timer = setTimeout(() => {
+        const err = new Error("Timed out waiting for LeanGet");
+        err.exchangeTimeout = true;
+        err.ambiguous = true;
+        reject(err);
+      }, timeoutMs);
     });
     const response = await Promise.race([
       chrome.runtime.sendNativeMessage(NATIVE_HOST_NAME, LeanGetProtocol.withVersion(payload)),
@@ -212,9 +297,11 @@ async function sendNative(payload, timeoutMs = NATIVE_TIMEOUT_MS) {
     }
     return response ?? { ok: false, error: "Empty response from native host" };
   } catch (err) {
+    const ambiguous = !!(err && (err.exchangeTimeout === true || err.ambiguous === true));
     return {
       ok: false,
       error: err instanceof Error ? err.message : String(err),
+      ...(ambiguous ? { ambiguous: true, exchangeTimeout: true } : {}),
     };
   } finally {
     clearTimeout(timer);
@@ -232,13 +319,22 @@ const BADGE_ERROR_COLOR = "#dc2626";
 const BADGE_DEFAULT_TITLE = "LeanGet";
 let badgeOperationChain = Promise.resolve();
 
-function withBadgeOperation(operation) {
+// LG-R17-009: one shared session-operation chain serializes every
+// session-storage read-modify-write (badge counter AND last-deny-reason), so
+// the latest outcome in call order always wins and no write can resurrect a
+// value a later operation already superseded. Callers inside an operation
+// must use the `*Unlocked` bodies, never these wrapped forms (deadlock).
+function withSessionOperation(operation) {
   const run = badgeOperationChain.then(operation, operation);
   badgeOperationChain = run.then(
     () => undefined,
     () => undefined
   );
   return run;
+}
+
+function withBadgeOperation(operation) {
+  return withSessionOperation(operation);
 }
 
 function formatBadgeCount(count) {
@@ -293,10 +389,19 @@ async function clearBadgeUnlocked() {
 async function isBadgeFeedbackEnabled() {
   if (cachedSettings) return cachedSettings.badgeFeedback !== false;
   await refreshCachedSettings();
-  return cachedSettings ? cachedSettings.badgeFeedback !== false : true;
+  if (cachedSettings) return cachedSettings.badgeFeedback !== false;
+  // LG-R17-006: the refresh failed or lost its version race but storage may
+  // still answer — a guarded direct read (which also populates the cache)
+  // beats defaulting to true when a stored `false` is detectable this way.
+  try {
+    const settings = await readSettingsThroughVersionGuard();
+    return !settings || settings.badgeFeedback !== false;
+  } catch {
+    return true;
+  }
 }
 
-async function flashBadgeUnlocked(text, color, acceptedCount) {
+async function flashBadgeUnlocked(text, color, acceptedCount, title) {
   if (!(await isBadgeFeedbackEnabled())) {
     await clearBadgeUnlocked();
     return;
@@ -305,6 +410,13 @@ async function flashBadgeUnlocked(text, color, acceptedCount) {
     Number.isFinite(acceptedCount) && acceptedCount > 0 ? Math.floor(acceptedCount) : 0;
   const count = delta > 0 ? await addToBadgeCount(delta) : await readBadgeCount();
   const isError = text === "ERR";
+  // Schedule the restore alarm first, in its own try, so a throwing action call
+  // below can never strand the flash (no alarm => ERR badge never restored).
+  try {
+    await chrome.alarms.create(CLEAR_BADGE_ALARM, { delayInMinutes: CLEAR_BADGE_DELAY_MINUTES });
+  } catch {
+    // Ignore alarm errors if alarms are unavailable.
+  }
   try {
     await chrome.action.setBadgeBackgroundColor({
       color: isError ? BADGE_ERROR_COLOR : color,
@@ -312,10 +424,15 @@ async function flashBadgeUnlocked(text, color, acceptedCount) {
     await chrome.action.setBadgeText({
       text: isError ? text : formatBadgeCount(count) || text,
     });
-    if (delta > 0) {
+    // A caller-supplied title (host-failure reason) is set here, inside the
+    // serialized badge operation, so a racing restore/clear cannot land after
+    // it and silently drop the reason. Without one, a counted flash keeps the
+    // queued-count title as before.
+    if (typeof title === "string" && title !== "") {
+      await chrome.action.setTitle({ title });
+    } else if (delta > 0) {
       await chrome.action.setTitle({ title: badgeTitleForCount(count) });
     }
-    await chrome.alarms.create(CLEAR_BADGE_ALARM, { delayInMinutes: CLEAR_BADGE_DELAY_MINUTES });
   } catch {
     // Ignore badge errors if action is unavailable.
   }
@@ -323,8 +440,67 @@ async function flashBadgeUnlocked(text, color, acceptedCount) {
 
 // `acceptedCount` is how many downloads this flash hands to LeanGet (0 for a pure error):
 // a partial batch increments by the accepted part but still shows the error flash.
-async function flashBadge(text, color, acceptedCount = 0) {
-  return withBadgeOperation(() => flashBadgeUnlocked(text, color, acceptedCount));
+// `title`, when given, is applied inside the same badge operation (see above).
+async function flashBadge(text, color, acceptedCount = 0, title) {
+  return withBadgeOperation(() => flashBadgeUnlocked(text, color, acceptedCount, title));
+}
+
+// UX-012: a bare "ERR" badge cannot say WHY the host send failed. The badge text stays
+// short, but the action title carries the protocol.js host text ("Update LeanGet" /
+// "Host offline") until the next popup open / successful flash resets it. The title is
+// passed INTO `flashBadge` so it is set inside the serialized badge operation, not raced
+// after it. An ambiguous exchange timeout gets the "check LeanGet" title instead: the
+// download may already be queued there, so nothing may claim the host is simply offline.
+async function flashHostFailure(resp) {
+  let title;
+  if (LeanGetProtocol.isAmbiguousExchangeTimeout(resp)) {
+    title = "LeanGet – check LeanGet";
+  } else {
+    const hostState = LeanGetProtocol.describeHost(resp);
+    if (hostState && hostState.text) {
+      title = `LeanGet – ${hostState.text}`;
+    }
+  }
+  await flashBadge("ERR", "#dc2626", 0, title);
+}
+
+const LAST_DENY_REASON_KEY = "lastDenyReason";
+
+// UX-012: remember only the two user-actionable eligibility denials (site paused,
+// RB-35 private target) in session storage for the popup's one-line notice.
+// Global-off / below-min-size / Alt-bypass denials stay silent by design.
+// LG-R17-009: remember/clear run as `*Unlocked` bodies on the shared
+// session-operation chain (see `withSessionOperation`), so a clear queued
+// after a remember cannot be overwritten by that remember's late write.
+async function rememberDenyReasonUnlocked(decisionArgs) {
+  try {
+    const code = LeanGetEligibility.denyReason(decisionArgs);
+    if (code !== "site-paused" && code !== "private-target") return;
+    const text = LeanGetEligibility.denyReasonText(code);
+    if (text) {
+      await chrome.storage.session.set({ [LAST_DENY_REASON_KEY]: text });
+    }
+  } catch {
+    // Session storage unavailable: the download simply proceeds without the notice.
+  }
+}
+
+function rememberDenyReason(decisionArgs) {
+  return withSessionOperation(() => rememberDenyReasonUnlocked(decisionArgs));
+}
+
+// A successful handoff supersedes the last denial: the popup must not keep
+// telling the user a download was "not taken" after downloads flow again.
+async function clearLastDenyReasonUnlocked() {
+  try {
+    await chrome.storage.session.remove(LAST_DENY_REASON_KEY);
+  } catch {
+    // Session storage unavailable: the stale notice simply survives this session.
+  }
+}
+
+function clearLastDenyReason() {
+  return withSessionOperation(clearLastDenyReasonUnlocked);
 }
 
 async function restoreBadgeUnlocked() {
@@ -340,6 +516,11 @@ async function restoreBadgeUnlocked() {
       await chrome.action.setTitle({ title: badgeTitleForCount(count) });
     } else {
       await chrome.action.setBadgeText({ text: "" });
+      // Also drop any error/count title a flash left behind. The manifest has
+      // no `default_title`, so set the explicit default title: "LeanGet" is
+      // correct whether Chrome renders "" as an empty tooltip or ignores it
+      // (which would leave the stale error title alive).
+      await chrome.action.setTitle({ title: BADGE_DEFAULT_TITLE });
     }
   } catch {
     // Ignore badge errors if action is unavailable.
@@ -358,7 +539,7 @@ chrome.runtime.onInstalled.addListener(async () => {
   if (
     typeof current.enabled !== "boolean" ||
     typeof current.badgeFeedback !== "boolean" ||
-    typeof current.minSizeMB !== "number"
+    LeanGetEligibility.parseMinSizeMB(current.minSizeMB) === null
   ) {
     await chrome.storage.local.set({
       enabled: typeof current.enabled === "boolean" ? current.enabled : DEFAULT_SETTINGS.enabled,
@@ -366,7 +547,10 @@ chrome.runtime.onInstalled.addListener(async () => {
         typeof current.badgeFeedback === "boolean"
           ? current.badgeFeedback
           : DEFAULT_SETTINGS.badgeFeedback,
-      minSizeMB: typeof current.minSizeMB === "number" ? current.minSizeMB : DEFAULT_SETTINGS.minSizeMB,
+      // LG-R18-008: also reject NaN/Infinity/negative/over-cap stored numbers here.
+      minSizeMB:
+        LeanGetEligibility.parseMinSizeMB(current.minSizeMB) ??
+        LeanGetEligibility.DEFAULT_MIN_SIZE_MB,
     });
   }
 
@@ -405,7 +589,13 @@ chrome.downloads.onCreated.addListener(async (item) => {
 
   // Decide before pausing: pausing and resuming a download that LeanGet ignores can break
   // non-resumable transfers (single-use tokens) even though Chrome never hands it to us.
-  const eligibleBeforePause = LeanGetEligibility.shouldIntercept({
+  // LG-R17-006: capture the settings version before this first decision so a
+  // change landing during the pause below is detected before the second one.
+  // LG-R17-005: on a cold worker the RAM bypass is null — load the persisted
+  // record first (eligibility still applies its tab/url/expiry checks).
+  const versionBeforePause = settingsVersion;
+  const effectiveAltBypass = await loadPersistedAltBypass();
+  const decisionBeforePause = {
     settings: cachedSettings,
     targetUrl,
     referrer: item.referrer,
@@ -413,9 +603,11 @@ chrome.downloads.onCreated.addListener(async (item) => {
     downloadUrl: item.url,
     tabId: item.tabId,
     now: Date.now(),
-    altBypass,
-  });
+    altBypass: effectiveAltBypass,
+  };
+  const eligibleBeforePause = LeanGetEligibility.shouldIntercept(decisionBeforePause);
   if (!eligibleBeforePause) {
+    void rememberDenyReason(decisionBeforePause);
     return;
   }
 
@@ -444,24 +636,16 @@ chrome.downloads.onCreated.addListener(async (item) => {
   }
 
   let handedOff = false;
+  // Kept outside the try so the finally below can classify the outcome: an
+  // ambiguous exchange timeout (`ambiguous`/`exchangeTimeout` tag from
+  // `sendNative`) must NOT resume Chrome's copy (LeanGet may have queued it).
+  let nativeResp = null;
   try {
-    let settings = cachedSettings;
-    if (!settings) {
-      const version = ++settingsVersion;
-      const loaded = await getSettings();
-      if (version === settingsVersion) {
-        cachedSettings = loaded;
-        settings = loaded;
-      } else if (cachedSettings) {
-        settings = cachedSettings;
-      } else {
-        // The version raced (a newer refresh/`onChanged` won) but the cache is still
-        // null, so `loaded` is a pre-change snapshot: re-read once, fresh, instead of
-        // deciding eligibility from the stale load.
-        settings = await getSettings();
-      }
-    }
-    const eligible = LeanGetEligibility.shouldIntercept({
+    // LG-R17-006: refresh first when the version moved during the pause or the
+    // first decision used the cold (`null`) fallback cache; a still-empty
+    // cache goes through the version-guarded read that also populates it.
+    const settings = await settingsForPostPauseDecision(versionBeforePause);
+    const decision = {
       settings,
       targetUrl,
       referrer: item.referrer,
@@ -470,8 +654,10 @@ chrome.downloads.onCreated.addListener(async (item) => {
       tabId: item.tabId,
       now: Date.now(),
       altBypass,
-    });
+    };
+    const eligible = LeanGetEligibility.shouldIntercept(decision);
     if (!eligible) {
+      await rememberDenyReason(decision);
       return;
     }
 
@@ -494,16 +680,30 @@ chrome.downloads.onCreated.addListener(async (item) => {
     };
 
     const resp = await sendNative(payload);
+    nativeResp = resp;
     if (resp && resp.ok === true) {
       handedOff = true;
+      await clearLastDenyReason();
       await dropBrowserDownload(item.id);
-      await flashBadge("↓", "#16a34a", 1);
+      // LG-R15-006: LeanGet already had this queued — the Chrome copy is
+      // still dropped, but no green new-download badge/counter bump.
+      if (resp.already_queued === true || resp.alreadyQueued === true) {
+        await flashBadge("=", "#64748b", 0);
+      } else {
+        await flashBadge("↓", "#16a34a", 1);
+      }
     } else {
-      await flashBadge("ERR", "#dc2626");
+      await flashHostFailure(resp);
     }
   } finally {
-    if (pausedByUs && !handedOff) {
-      // Native host unavailable, disabled, below threshold, or settings read failed: resume Chrome.
+    // Resume Chrome's copy only on a definitive outcome (nothing dispatched:
+    // host unreachable, ineligible, settings read failed). On an ambiguous
+    // exchange timeout the download stays paused — LeanGet may already have
+    // queued it — and `flashHostFailure` has flashed ERR / "check LeanGet".
+    if (
+      pausedByUs &&
+      LeanGetProtocol.shouldResumePausedDownload(nativeResp, handedOff)
+    ) {
       try {
         await chrome.downloads.resume(item.id);
       } catch {}
@@ -533,9 +733,15 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
   });
 
   if (resp && resp.ok === true) {
-    await flashBadge("↓", "#16a34a", 1);
+    await clearLastDenyReason();
+    // LG-R15-006: deduped adds flash neutral, without the new-download bump.
+    if (resp.already_queued === true || resp.alreadyQueued === true) {
+      await flashBadge("=", "#64748b", 0);
+    } else {
+      await flashBadge("↓", "#16a34a", 1);
+    }
   } else {
-    await flashBadge("ERR", "#dc2626");
+    await flashHostFailure(resp);
   }
 });
 
@@ -551,10 +757,35 @@ const messageRouter = LeanGetRouter.createRouter({
   flashBadge,
   setAltBypass: (value) => {
     altBypass = value;
+    // LG-R17-005: persist alongside RAM so an SW restart inside the 3 s
+    // window still honors the bypass (`loadPersistedAltBypass`).
+    try {
+      void Promise.resolve(
+        chrome.storage.session.set({ [ALT_BYPASS_KEY]: value })
+      ).catch(() => {
+        // Session storage unavailable: the RAM bypass still applies.
+      });
+    } catch {
+      // Session storage unavailable: the RAM bypass still applies.
+    }
   },
+  // LG-R17-007: the popup badge reset lands on the same serialized chain as
+  // flashes, so a reset arriving mid-flash cannot be resurrected by it.
+  resetBadge: () => withBadgeOperation(clearBadgeUnlocked),
   pingTimeoutMs: PING_TIMEOUT_MS,
   userAgent: navigator.userAgent || null,
   now: () => Date.now(),
   batchApi: LeanGetBatch,
+  // A fully successful batch supersedes the last recorded denial (popup notice).
+  clearDenyReason: clearLastDenyReason,
+  // SEC-003: RB-35 locality comes from the live tab URL, not popup-supplied state.
+  getTabUrl: async (tabId) => {
+    try {
+      const tab = await chrome.tabs.get(tabId);
+      return tab && typeof tab.url === "string" ? tab.url : null;
+    } catch {
+      return null;
+    }
+  },
 });
 chrome.runtime.onMessage.addListener(messageRouter);

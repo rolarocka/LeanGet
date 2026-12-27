@@ -107,15 +107,42 @@
     return sameUrl(altBypass.url, targetUrl) || sameUrl(altBypass.url, downloadUrl);
   }
 
-  function shouldIntercept({ settings, targetUrl, downloadUrl, referrer, totalBytes, now, altBypass, tabId }) {
+  // LG-R18-008: single minSizeMB parser shared by the popup (input validation) and
+  // the worker (stored-value fallback) so the two never drift apart again. The popup
+  // default and the worker default are both DEFAULT_MIN_SIZE_MB (1 MB); an invalid
+  // stored value falls back to it, never to silent 0 (which intercepts everything).
+  // MAX_MIN_SIZE_MB (10 GiB) is the sane cap: a threshold above it would make every
+  // known-size download "below-min-size" forever, so over-cap input is rejected
+  // (keeping the previous valid value) instead of being stored.
+  const DEFAULT_MIN_SIZE_MB = 1;
+  const MAX_MIN_SIZE_MB = 10240;
+
+  // Returns the parsed MB number (0..=MAX, fractions allowed), or `null` when the
+  // value is not a finite, non-negative number within the cap. Accepts numbers and
+  // numeric strings (the popup input reads as a string); everything else — null,
+  // undefined, booleans, objects, "", "abc", NaN, ±Infinity (incl. 1e999), negatives,
+  // over-cap — is invalid. 0 is valid and means "intercept at any known size".
+  function parseMinSizeMB(value) {
+    if (typeof value !== "number" && typeof value !== "string") return null;
+    if (typeof value === "string" && value.trim() === "") return null;
+    const n = Number(value);
+    if (!Number.isFinite(n) || n < 0 || n > MAX_MIN_SIZE_MB) return null;
+    return n;
+  }
+
+  // Why a download is NOT intercepted, or `null` when it is. `shouldIntercept` is exactly
+  // `denyReason(...) === null`; the code lets the worker surface the two user-actionable
+  // denials (site paused, RB-35 private target) without inventing reasons for the silent
+  // ones (global off, below min size, Alt bypass). Order matters and matches the old chain.
+  function denyReason({ settings, targetUrl, downloadUrl, referrer, totalBytes, now, altBypass, tabId }) {
     if (altBypassApplies({ altBypass, tabId, targetUrl, downloadUrl, now })) {
-      return false;
+      return "alt-bypass";
     }
     if (settings === null || settings === undefined) {
-      return true;
+      return null;
     }
     if (!settings.enabled) {
-      return false;
+      return "global-off";
     }
     const disabledSites = Array.isArray(settings.disabledSites) ? settings.disabledSites : [];
     const referrerHost = normalizeHost(referrer || "");
@@ -124,21 +151,38 @@
       (referrerHost && disabledSites.includes(referrerHost)) ||
       (targetHost && disabledSites.includes(targetHost))
     ) {
-      return false;
+      return "site-paused";
     }
     // RB-35: a public page (or a download with no usable initiator) must not route a
     // loopback/LAN request through the native helper, which bypasses Chrome's own Private
     // Network Access policy. Leave those downloads to Chrome; explicit context-menu downloads
     // and same-zone (private -> private) downloads stay intercepted.
     if (isLocalOrPrivateHost(targetUrl || "") && !isLocalOrPrivateHost(referrer || "")) {
-      return false;
+      return "private-target";
     }
-    const minBytes = Math.max(0, Number(settings.minSizeMB) || 0) * 1024 * 1024;
+    // LG-R18-008: an invalid stored minSizeMB falls back to the shared default
+    // (1 MB), not to 0 — same rule the popup and worker settings loads apply.
+    const minBytes = (parseMinSizeMB(settings.minSizeMB) ?? DEFAULT_MIN_SIZE_MB) * 1024 * 1024;
     // Unknown size (-1 in Chromium, or 0 in tests/fallbacks) is intercepted; only known-small downloads are skipped.
     if (typeof totalBytes === "number" && totalBytes > 0 && totalBytes < minBytes) {
-      return false;
+      return "below-min-size";
     }
-    return true;
+    return null;
+  }
+
+  function shouldIntercept(args) {
+    return denyReason(args) === null;
+  }
+
+  // Human text for the only two denials the popup surfaces ("Last download not taken: …").
+  // Every other code stays silent ("") so global-off/min-size denials never nag.
+  const DENY_REASON_TEXT = {
+    "site-paused": "this site is paused",
+    "private-target": "local/private target from a public page",
+  };
+
+  function denyReasonText(code) {
+    return DENY_REASON_TEXT[code] || "";
   }
 
   // Same-site relation between the initiating page (referrer) and the download target
@@ -195,14 +239,7 @@
     });
   }
 
-  const api = {
-    normalizeHost,
-    isLocalOrPrivateHost,
-    shouldIntercept,
-    altBypassApplies,
-    isSameSite,
-    filterSendableCookies,
-  };
+  const api = { normalizeHost, isLocalOrPrivateHost, shouldIntercept, altBypassApplies, denyReason, denyReasonText, parseMinSizeMB, DEFAULT_MIN_SIZE_MB, MAX_MIN_SIZE_MB, isSameSite, filterSendableCookies };
   root.LeanGetEligibility = api;
   if (typeof module !== "undefined" && module.exports) {
     module.exports = api;

@@ -5,7 +5,8 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     App, ClipboardItem, Context, Entity, ExternalPaths, FocusHandle, Focusable, KeyBinding,
-    SharedString, Window, actions, div, prelude::*, px, uniform_list,
+    ScrollStrategy, SharedString, UniformListScrollHandle, Window, actions, div, prelude::*, px,
+    uniform_list,
 };
 
 use crate::config::{AfterCompletionAction, CloseBehavior, MainWindowSize};
@@ -15,6 +16,7 @@ use crate::core::hash::{compute_sha256_hex, extract_sha256_from_text};
 use crate::core::model::{
     AddDownloadRequest, DownloadId, DownloadItem, DownloadStatus, EngineSnapshot,
 };
+use crate::core::remote_zip::{RemoteZipIndex, extraction_success_notice, preview_entry_infos};
 use crate::io::win32_window::{
     TaskbarProgress, TaskbarProgressState, apply_window_backdrop, extend_frame_into_client_area,
     flash_taskbar_icon, is_window_minimized, set_immersive_dark_mode,
@@ -23,10 +25,10 @@ use crate::ui::settings_view::{SettingsBack, SettingsView};
 use crate::ui::shell;
 use crate::ui::text_input::TextInput;
 use crate::ui::theme::{ThemeCache, ThemeTokens, metrics};
-use crate::ui::zip_preview::ZipPreviewController;
+use crate::ui::zip_preview::{ZipPreviewController, zip_preview_headers_hash};
 use crate::ui::{
-    AppMode, FOCUS_MODE_BPS, SharedAppContext, SpeedDisplay, detect_direct_download_url,
-    extract_http_urls, extract_urls_from_external_paths, format_speed, hwnd_from_window,
+    AppMode, SharedAppContext, SpeedDisplay, detect_direct_download_url, extract_http_urls,
+    extract_urls_from_external_paths, format_speed, hwnd_from_window, push_format_speed,
     text_tooltip, tnum, unix_now_secs,
 };
 
@@ -118,6 +120,11 @@ pub struct MainView {
     snapshot: EngineSnapshot,
     status_filter: StatusFilter,
     show_settings: bool,
+    /// Last snapshot-spawn `cx.notify()` (LG-R19-101): while Settings is open the
+    /// snapshot spawn is throttled to ≤1 Hz against this instant (see
+    /// `settings_notify_allowed` in helpers). Settings interactions notify via
+    /// `cx.observe(settings_view)` and do not touch this field.
+    last_snapshot_notify: Option<Instant>,
     show_speed_menu: bool,
     speed_menu_was_open: bool,
     status_error: Option<String>,
@@ -168,6 +175,17 @@ pub struct MainView {
     clipboard_candidate: Option<(String, String)>,
     /// Cached `clipboard_url_is_listed` result keyed by `(fingerprint, ids_revision)` (P-10).
     clipboard_listed_cache: ClipboardListedCache,
+    /// Cached `RowIndexMap` keyed by `(query, filter, content_revision)`: the revision
+    /// bumps on every status/filename/membership change, so a hit is never stale and
+    /// the O(N) scan runs only when one of those inputs actually changed.
+    row_index_cache: Option<(RowIndexCacheKey, RowIndexMap)>,
+    /// LG-R20-002: cached footer speed-limit label keyed by
+    /// `(speed_limit_bps, focus_active)`; both change rarely, so the
+    /// `format_speed` allocation runs only on an actual change.
+    speed_label_cache: Option<((u64, bool), SharedString)>,
+    /// LG-R20-002: cached filter hit-count text keyed by `(visible, total)`;
+    /// avoids a `format!` + clone + convert on every frame.
+    hit_count_cache: Option<((usize, usize), SharedString)>,
     /// Digest LeanGet last put on the clipboard via the explicit Copy action.
     last_copied_hash: Option<String>,
     speed_input_error: Option<String>,
@@ -182,7 +200,7 @@ pub struct MainView {
     size_save_epoch: u64,
     /// Bumped on every URL-bar submit; a slower earlier duplicate probe must not add or prompt.
     url_submit_epoch: u64,
-    duplicate_prompt: Option<(DownloadItem, String)>,
+    duplicate_prompt: Option<(Arc<DownloadItem>, String)>,
     seen_completed: HashSet<DownloadId>,
     power_countdown: Option<(AfterCompletionAction, u8)>,
     /// Stable focus handles for toolbar/footer/global controls (tab navigation). Per-row
@@ -190,6 +208,17 @@ pub struct MainView {
     focus_handles: HashMap<SharedString, FocusHandle>,
     /// Invoker handle to refocus when the ZIP preview closes.
     zip_return_focus: Option<FocusHandle>,
+    /// Row that opened the ZIP preview, revealed in the list when it closes.
+    zip_return_id: Option<DownloadId>,
+    /// Scroll handle for the download `uniform_list` (mirrors the ZIP preview's).
+    list_scroll: UniformListScrollHandle,
+    /// Reveal this row at the next render that can see it (own add / overlay-close
+    /// focus restore). Kept while the row is absent from this view's snapshot (the
+    /// watcher may lag the engine snapshot the id came from); ids are never reused
+    /// in-session, so a removed row's pending reveal can never fire on a wrong row.
+    pending_scroll_id: Option<DownloadId>,
+    /// Whether the filename query was non-empty at the previous render.
+    query_was_nonempty: bool,
     /// Settings invoker handle to refocus when the panel closes.
     settings_return_focus: Option<FocusHandle>,
     /// Handle to focus at the next render (consumed once).
@@ -332,7 +361,8 @@ impl MainView {
             while rx.changed().await.is_ok() {
                 let next_snap = rx.borrow().clone();
                 let updated = weak_self.update(cx, |this, cx| {
-                    let speed_changed = this.speed_display.ingest(Instant::now(), &next_snap);
+                    let now = Instant::now();
+                    let speed_changed = this.speed_display.ingest(now, &next_snap);
                     if speed_changed {
                         let shown = this.speed_display.total();
                         this.push_speed_sample(shown);
@@ -377,12 +407,23 @@ impl MainView {
                     }
                     let structural =
                         membership_changed || newly_completed || this.power_countdown.is_some();
+                    // LG-R19-101: while Settings is open every notify re-renders the
+                    // whole panel (all cards) at up to 20 Hz under download; throttle
+                    // snapshot-driven notifies to ≤1 Hz. Tradeoff: the updates hint
+                    // and taskbar progress then refresh at ≤1 Hz while Settings is
+                    // open. Settings' own interactions still notify promptly via
+                    // `cx.observe(settings_view)`, and with Settings closed
+                    // `settings_notify_allowed` always passes (no behavior change).
                     let should_notify = main_snapshot_should_notify(
                         &this.snapshot,
                         &next_snap,
                         speed_changed,
                         structural,
                         this.window_active,
+                    ) && settings_notify_allowed(
+                        this.show_settings,
+                        this.last_snapshot_notify,
+                        now,
                     );
                     this.snapshot = next_snap;
                     if this.snapshot.ids_revision != this.pruned_ids_revision {
@@ -390,6 +431,7 @@ impl MainView {
                         this.pruned_ids_revision = this.snapshot.ids_revision;
                     }
                     if should_notify {
+                        this.last_snapshot_notify = Some(now);
                         cx.notify();
                     }
                 });
@@ -492,6 +534,7 @@ impl MainView {
             snapshot,
             status_filter: StatusFilter::All,
             show_settings: false,
+            last_snapshot_notify: None,
             show_speed_menu: false,
             speed_menu_was_open: false,
             status_error: None,
@@ -518,6 +561,9 @@ impl MainView {
             last_clipboard_hash: None,
             clipboard_candidate: None,
             clipboard_listed_cache: None,
+            row_index_cache: None,
+            speed_label_cache: None,
+            hit_count_cache: None,
             last_copied_hash: None,
             speed_input_error: None,
             armed_delete: None,
@@ -531,6 +577,10 @@ impl MainView {
             power_countdown: None,
             focus_handles: HashMap::new(),
             zip_return_focus: None,
+            zip_return_id: None,
+            list_scroll: UniformListScrollHandle::new(),
+            pending_scroll_id: None,
+            query_was_nonempty: false,
             settings_return_focus: None,
             pending_focus_restore: None,
             context_menu: None,
@@ -737,7 +787,30 @@ impl MainView {
             return;
         }
         match parse_speed_limit_mb(raw) {
-            Ok(bps) => self.apply_speed_limit(bps, cx),
+            Ok(bps) => {
+                // LG-R18-007: a tiny positive value is silently raised to
+                // MIN_CUSTOM_LIMIT_BPS by the parser; surface that on the
+                // speed error/notice line instead. That line only renders
+                // inside the open speed menu, which `apply_speed_limit`
+                // closes — so for the raised case keep the menu open with
+                // the notice (the floored limit is already applied) and
+                // leave focus on the input rather than restoring the pill.
+                let raised = raw
+                    .trim()
+                    .replace(',', ".")
+                    .parse::<f64>()
+                    .is_ok_and(|mb_s| {
+                        mb_s > 0.0
+                            && ((mb_s * 1024.0 * 1024.0).round() as u64) < MIN_CUSTOM_LIMIT_BPS
+                    });
+                self.apply_speed_limit(bps, cx);
+                if raised {
+                    self.show_speed_menu = true;
+                    self.speed_input_error = Some("Minimum speed limit is 10 KiB/s".to_string());
+                    self.pending_focus_restore = None;
+                    cx.notify();
+                }
+            }
             Err(msg) => {
                 self.speed_input_error = Some(msg);
                 cx.notify();
@@ -980,27 +1053,104 @@ impl MainView {
             })
             .collect();
         let submitted = update_input.then_some(text);
+        // Reveal-on-add baseline: a changed engine `ids_revision` after the batch
+        // proves a row was inserted (an absorbed duplicate add changes nothing and
+        // deliberately does not scroll). One snapshot here is O(N) per submit.
+        let baseline_ids_revision = self.shared.engine.snapshot().ids_revision;
+        let engine_for_reveal = Arc::clone(&self.shared.engine);
         cx.spawn(async move |weak, cx| {
             let results = cx
                 .background_executor()
                 .spawn(async move { engine.add_downloads_batch_detailed(requests) })
                 .await;
-            let failed: Vec<(String, String)> = results
-                .into_iter()
-                .filter_map(|(url, result)| result.err().map(|err| (url, err.to_string())))
-                .collect();
+            // `any_success` (reveal-on-add baseline) tracks any Ok outcome;
+            // the ids_revision gate below still prevents a scroll when an
+            // absorbed duplicate inserted nothing. `created`/`deduped_ids`
+            // carry the LG-R15-006 split for the status text.
+            let mut any_success = false;
+            let mut failed: Vec<(String, String)> = Vec::new();
+            let mut deduped_ids: Vec<crate::core::model::DownloadId> = Vec::new();
+            let mut created = 0usize;
+            for (url, result) in results {
+                match result {
+                    Ok(outcome) if outcome.is_already_queued() => {
+                        any_success = true;
+                        deduped_ids.push(outcome.id());
+                    }
+                    Ok(_) => {
+                        any_success = true;
+                        created += 1;
+                    }
+                    Err(err) => failed.push((url, err.to_string())),
+                }
+            }
             let _ = weak.update(cx, |this, cx| {
                 if update_input && this.url_submit_epoch != epoch {
                     return;
                 }
+                // LG-R15-006: name the already-queued row(s) instead of
+                // clearing the URL bar silently; a paused row gets a resume
+                // hint (text only — resume stays the row's own action).
+                let deduped_status: Option<String> = if deduped_ids.is_empty() {
+                    None
+                } else {
+                    let snapshot = this.shared.engine.snapshot();
+                    let describe = |id: crate::core::model::DownloadId| {
+                        snapshot
+                            .items
+                            .iter()
+                            .find(|item| item.id == id)
+                            .map(|item| {
+                                if matches!(item.status, crate::core::model::DownloadStatus::Paused)
+                                {
+                                    format!(
+                                        "Already queued (paused): {} — resume it from the list to continue.",
+                                        item.filename
+                                    )
+                                } else {
+                                    format!("Already downloading: {}", item.filename)
+                                }
+                            })
+                    };
+                    let first = deduped_ids.first().and_then(|id| describe(*id));
+                    match (first, deduped_ids.len()) {
+                        (Some(text), 1) => Some(text),
+                        (Some(text), n) => {
+                            Some(format!("{text} (+{} more already queued)", n - 1))
+                        }
+                        _ => Some(format!("{} already queued", deduped_ids.len())),
+                    }
+                };
                 this.status_error = match failed.as_slice() {
-                    [] => None,
+                    [] => {
+                        if created == 0 {
+                            deduped_status.clone()
+                        } else if !deduped_ids.is_empty() {
+                            Some(format!(
+                                "{created} queued ({} already queued)",
+                                deduped_ids.len()
+                            ))
+                        } else {
+                            None
+                        }
+                    }
                     [(_, err)] => Some(err.clone()),
                     [(_, err), rest @ ..] => Some(format!("{err} (+{} more failed)", rest.len())),
                 };
                 if let Some(submitted) = submitted.as_deref() {
                     let failed_urls = failed.iter().map(|(url, _)| url.clone()).collect();
                     this.apply_submit_outcome(submitted, failed_urls, cx);
+                }
+                // Own-add reveal: the fresh engine snapshot's front row is the last
+                // inserted one (`push_front` per batch item). Arm only when the
+                // membership revision actually moved.
+                if any_success {
+                    let fresh = engine_for_reveal.snapshot();
+                    if fresh.ids_revision != baseline_ids_revision
+                        && let Some(front) = fresh.items.front()
+                    {
+                        this.pending_scroll_id = Some(front.id);
+                    }
                 }
                 cx.notify();
             });
@@ -1064,6 +1214,7 @@ impl MainView {
         } else if let Some(menu) = self.context_menu.take() {
             self.context_menu_was_open = false;
             self.last_context_menu_id = None;
+            self.pending_scroll_id = Some(menu.id);
             if let Some(handle) = self.row_caches.get(&menu.id).and_then(|cache| {
                 cache
                     .open_handle
@@ -1116,7 +1267,7 @@ impl MainView {
     /// preview takes precedence — opening it clears the context menu.
     fn trap_focus_in_modal(&mut self, window: &mut Window, forward: bool) {
         if let Some(state) = self.zip_preview.current() {
-            let entry_count = state.entries.len();
+            let entry_count = state.entries().len();
             let focused_in_zip = [
                 "zip-close-btn",
                 "zip-all-btn",
@@ -1224,6 +1375,40 @@ impl MainView {
         cx.notify();
     }
 
+    /// Destination root for remote-ZIP extraction of `display_name`: the trusted
+    /// download folder plus the sanitized archive stem (LG-R20-001/003). The one
+    /// composition both the preview length accounting and extraction use.
+    fn remote_zip_dest_root(download_dir: &std::path::Path, display_name: &str) -> PathBuf {
+        let zip_name = if display_name.trim().is_empty() {
+            "archive.zip"
+        } else {
+            display_name
+        };
+        let stem = std::path::Path::new(zip_name)
+            .file_stem()
+            .map(|stem| sanitize_windows_filename(&stem.to_string_lossy()))
+            .filter(|stem| !stem.is_empty())
+            .unwrap_or_else(|| "archive".to_string());
+        download_dir.join(stem)
+    }
+
+    /// LG-R21-001: full extraction destination root — `remote_zip_dest_root`
+    /// plus the matching site rule's subfolder when one applies. The single
+    /// pure composition `open_zip_preview` snapshots into the preview (and
+    /// derives the prefix length from); extraction reuses that snapshot
+    /// verbatim, so a later config/rule change cannot move the target.
+    fn remote_zip_dest_root_for(
+        download_dir: &std::path::Path,
+        display_name: &str,
+        subfolder: Option<&std::path::Path>,
+    ) -> PathBuf {
+        let base = Self::remote_zip_dest_root(download_dir, display_name);
+        match subfolder {
+            Some(subfolder) => base.join(subfolder),
+            None => base,
+        }
+    }
+
     /// Opens the Remote-ZIP picker and inspects `item` on the engine runtime.
     fn open_zip_preview(
         &mut self,
@@ -1234,16 +1419,42 @@ impl MainView {
         let url = item.url.clone();
         let display_name = item.filename.clone();
         let headers = remote_zip_headers(&item, &url);
+        // LG-R20-003: real destination-root prefix length (mirrors the extraction
+        // composition in `extract_selected_zip_entries`) so preview length caps
+        // match the extraction caps.
+        // LG-R21-001: the composed root (and its download-dir base) are
+        // snapshotted into the preview below, before the spawn; extraction
+        // uses the snapshot verbatim instead of recomputing from live config.
+        let download_dir_snapshot = self.shared.config_snapshot().download_dir.clone();
+        let rule_subfolder = self.shared.engine.matching_rule_subfolder(&url);
+        let preview_dest_root = Self::remote_zip_dest_root_for(
+            &download_dir_snapshot,
+            &display_name,
+            rule_subfolder.as_deref(),
+        );
+        let dest_root_prefix_len = crate::core::archive::path_utf16_len(&preview_dest_root);
         // Prune before open() replaces the preview (afterwards the old
         // entry count is gone and the prune would remove nothing).
         self.prune_zip_handles();
+        // PREVCACHE-001: a matching, fresh, verifiable cached index is revalidated
+        // with one tail fetch in the spawn below instead of a full re-inspection.
+        let headers_hash = zip_preview_headers_hash(&url, &headers);
+        let cached_index = self.zip_preview.cached_index(&url, headers_hash);
+        let cache_url = url.clone();
         let (request_id, cancel_rx) =
             self.zip_preview
                 .open(url.clone(), display_name, headers.clone());
+        // LG-R21-001: stamp the open-time destination snapshot (incl. the
+        // cache-reuse path — this runs before the spawn either way).
+        if let Some(state) = self.zip_preview.current_mut() {
+            state.dest_root = preview_dest_root.clone();
+            state.download_dir = download_dir_snapshot.clone();
+        }
         self.context_menu = None;
         self.context_menu_was_open = false;
         self.last_context_menu_id = None;
         self.pending_focus_restore = None;
+        self.zip_return_id = Some(item.id);
         self.zip_return_focus = self.row_caches.get(&item.id).and_then(|cache| {
             cache
                 .open_handle
@@ -1260,8 +1471,58 @@ impl MainView {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    rt.block_on(async move {
-                        engine.inspect_remote_zip(&url, &headers, &cancel_rx).await
+                    let inspected = rt.block_on(async move {
+                        // PREVCACHE-001: reuse the cached index only after one tail
+                        // range fetch confirms the archive is unchanged; any probe
+                        // failure (changed, unreachable, cancelled) falls through to
+                        // the full inspection below — a cancelled preview's closed
+                        // watch aborts that inspection at once, so nothing leaks.
+                        let mut reused = None;
+                        if let Some(cached) = cached_index
+                            && let Ok((validator, total_bytes)) = engine
+                                .revalidate_remote_zip(
+                                    &url,
+                                    &headers,
+                                    &cancel_rx,
+                                    cached.validator.as_deref(),
+                                    cached.total_bytes,
+                                )
+                                .await
+                        {
+                            // LG-R20-005: `cached` is the cache's shared Arc.
+                            // Reuse it as-is when revalidation confirms the
+                            // same identity; only a changed identity pays for
+                            // a fresh Arc (the cached entry keeps its own).
+                            reused = Some(
+                                if validator == cached.validator
+                                    && total_bytes == cached.total_bytes
+                                {
+                                    cached
+                                } else {
+                                    Arc::new(RemoteZipIndex {
+                                        entries: cached.entries.clone(),
+                                        validator,
+                                        total_bytes,
+                                    })
+                                },
+                            );
+                        }
+                        match reused {
+                            Some(index) => Ok(index),
+                            None => engine
+                                .inspect_remote_zip(&url, &headers, &cancel_rx)
+                                .await
+                                .map(Arc::new),
+                        }
+                    });
+                    // LG-R15-003: compute the preview fates here, on the background
+                    // executor, so the UI-thread callback below only assigns them.
+                    // The inspected index arrives as a shared `Arc` (LG-R20-005);
+                    // borrowing its entries for the fates costs no entry clone.
+                    inspected.map(|index| {
+                        let preview_infos =
+                            preview_entry_infos(&index.entries, dest_root_prefix_len);
+                        (index, preview_infos)
                     })
                 })
                 .await;
@@ -1269,26 +1530,44 @@ impl MainView {
                 if !this.zip_preview.is_current(request_id) {
                     return;
                 }
-                if let Some(state) = this.zip_preview.current_mut() {
-                    state.loading = false;
-                    match result {
-                        Ok(index) => {
-                            state.selected = index
-                                .entries
-                                .iter()
-                                .enumerate()
-                                .filter(|(_, entry)| entry.is_selectable())
-                                .map(|(index, _)| index)
-                                .collect();
-                            state.entries = index.entries;
-                            state.validator = index.validator;
+                match result {
+                    Ok((index, preview_infos)) => {
+                        // PREVCACHE-001: remember this index for the next open of the
+                        // same URL+headers (stored before `current_mut()` below, which
+                        // would borrow the controller).
+                        // LG-R20-005: both the cache and the preview hold the same
+                        // `Arc<RemoteZipIndex>` — refcount clones, no deep copy.
+                        this.zip_preview.store_cache(
+                            cache_url.clone(),
+                            headers_hash,
+                            Arc::clone(&index),
+                        );
+                        if let Some(state) = this.zip_preview.current_mut() {
+                            state.loading = false;
+                            // LG-R13-007/008 + LG-R15-003: the preview fates (unsafe
+                            // target, sanitized deduped names; the budget is dynamic
+                            // selection state, LG-R20-001) were computed in the
+                            // background spawn above; assigning them here keeps this
+                            // UI-thread callback free of that work. Validator/total
+                            // ride along inside the shared index. Then preselect
+                            // everything selectable.
+                            state.set_entries_precomputed(index, preview_infos);
+                            state.select_all();
                         }
-                        Err(err) => state.error = Some(err),
+                    }
+                    Err(err) => {
+                        if let Some(state) = this.zip_preview.current_mut() {
+                            state.loading = false;
+                            state.error = Some(err);
+                        }
                     }
                 }
                 cx.notify();
             });
         });
+        // PREVCACHE-002: the outer task handle lives in the preview state, so
+        // close/replace (dropping the preview) drops — and thereby cancels — it;
+        // the inner background spawn observes the same cancel watch.
         if let Some(state) = self.zip_preview.current_mut() {
             state.inspect_task = Some(task);
         }
@@ -1311,7 +1590,7 @@ impl MainView {
 
     fn select_no_zip_entries(&mut self, cx: &mut Context<Self>) {
         if let Some(state) = self.zip_preview.current_mut() {
-            state.selected.clear();
+            state.clear_selection();
         }
         cx.notify();
     }
@@ -1329,31 +1608,50 @@ impl MainView {
             cx.notify();
             return;
         }
+        // LG-R20-002: the selected total travels with the outcome so a partial
+        // extraction can name "X of Y" on the main status line after close.
+        let selected_count = entries.len();
 
         let url = state.url.clone();
         let headers = state.headers.clone();
-        let validator = state.validator.clone();
+        let validator = state.validator().map(str::to_string);
+        let total_bytes = state.total_bytes();
         let request_id = state.request_id;
         let cancel_rx = state.cancel_receiver();
-        let zip_name = if state.display_name.trim().is_empty() {
-            "archive.zip".to_string()
-        } else {
-            state.display_name.clone()
-        };
         state.extracting = true;
         state.error = None;
         state.result = None;
 
-        let stem = std::path::Path::new(&zip_name)
-            .file_stem()
-            .map(|stem| sanitize_windows_filename(&stem.to_string_lossy()))
-            .filter(|stem| !stem.is_empty())
-            .unwrap_or_else(|| "archive".to_string());
-        let dest_root = self.shared.config_snapshot().download_dir.join(stem);
+        // LG-R20-001: thread the trusted download folder (never itself checked)
+        // alongside the destination root built below it; the stem+subfolder
+        // components below it are reparse-checked before anything is written.
+        // LG-R21-001: both come from the open-time snapshot in the preview —
+        // the same composition the preview prefix length was derived from —
+        // never recomputed from live config (which may have changed, incl.
+        // its site-rule subfolders, while the preview was open). The empty
+        // fallback only fires for previews never opened via
+        // `open_zip_preview`; the production path always stamps a snapshot.
+        let (download_dir, dest_root) = if state.dest_root.as_os_str().is_empty() {
+            let live_dir = self.shared.config_snapshot().download_dir.clone();
+            let live_root = Self::remote_zip_dest_root_for(
+                &live_dir,
+                &state.display_name,
+                self.shared.engine.matching_rule_subfolder(&url).as_deref(),
+            );
+            (live_dir, live_root)
+        } else {
+            (state.download_dir.clone(), state.dest_root.clone())
+        };
 
         let engine = Arc::clone(&self.shared.engine);
         let rt = engine.runtime_handle();
-        let task = cx.spawn(async move |weak, cx| {
+        // LG-R20-002: detached on purpose — unlike the inspect task, this
+        // task's handle must NOT live in the preview state. Dropping the
+        // preview (close/replace) would cancel the GPUI task before its
+        // completion callback could surface a partial extraction; detached,
+        // the callback still runs and the inner work observes the preview's
+        // cancel watch instead.
+        cx.spawn(async move |weak, cx| {
             let dest_for_result = dest_root.clone();
             let result = cx
                 .background_executor()
@@ -1366,41 +1664,63 @@ impl MainView {
                                 &cancel_rx,
                                 &entries,
                                 validator.as_deref(),
+                                total_bytes,
                                 dest_root,
+                                download_dir,
                             )
                             .await
                     })
                 })
                 .await;
             let _ = weak.update(cx, |this, cx| {
-                if !this.zip_preview.is_current(request_id) {
-                    return;
-                }
-                if let Some(state) = this.zip_preview.current_mut() {
-                    state.extracting = false;
-                    match result {
-                        Ok(paths) => {
-                            state.result = Some(format!(
-                                "Extracted {} file(s) to {}",
-                                paths.len(),
-                                dest_for_result.display()
-                            ));
-                        }
-                        Err(err) => state.error = Some(err),
+                // LG-R20-002: capture the main-view notice BEFORE the currency
+                // check — closing/replacing the preview mid-extraction drops
+                // its error/result state, but the outcome itself must survive
+                // on the main status line (`status_error`, rendered in the
+                // main layout and kept until the next action replaces it).
+                let main_notice = match &result {
+                    Ok(outcome) if !outcome.written.is_empty() || outcome.skipped_existing > 0 => {
+                        Some(extraction_success_notice(
+                            outcome.written.len(),
+                            outcome.skipped_existing,
+                            &dest_for_result,
+                        ))
                     }
+                    Err(err) => err.main_notice(selected_count),
+                    Ok(_) => None,
+                };
+                if this.zip_preview.is_current(request_id) {
+                    if let Some(state) = this.zip_preview.current_mut() {
+                        state.extracting = false;
+                        match result {
+                            Ok(outcome) => {
+                                state.result = Some(extraction_success_notice(
+                                    outcome.written.len(),
+                                    outcome.skipped_existing,
+                                    &dest_for_result,
+                                ));
+                            }
+                            Err(err) => {
+                                state.error = Some(err.preview_text(selected_count));
+                            }
+                        }
+                    }
+                } else if let Some(notice) = main_notice {
+                    this.status_error = Some(notice);
                 }
                 cx.notify();
             });
-        });
-        if let Some(state) = self.zip_preview.current_mut() {
-            state.extract_task = Some(task);
-        }
+        })
+        .detach();
         cx.notify();
     }
 
     fn close_zip_preview(&mut self, cx: &mut Context<Self>) {
         self.prune_zip_handles();
         self.zip_preview.close();
+        if let Some(id) = self.zip_return_id.take() {
+            self.pending_scroll_id = Some(id);
+        }
         let handle = self
             .zip_return_focus
             .take()
@@ -1536,7 +1856,7 @@ impl MainView {
     #[cfg(feature = "chaos-hook")]
     fn chaos_focus_inside_modal(&self, window: &Window) -> Option<bool> {
         if let Some(state) = self.zip_preview.current() {
-            let entry_count = state.entries.len();
+            let entry_count = state.entries().len();
             let inside = [
                 "zip-close-btn",
                 "zip-all-btn",
@@ -1615,7 +1935,7 @@ impl MainView {
             zip_preview_open: zip_state.is_some(),
             zip_preview_loading: zip_state.is_some_and(|s| s.loading),
             zip_preview_extracting: zip_state.is_some_and(|s| s.extracting),
-            zip_preview_entry_count: zip_state.map_or(0, |s| s.entries.len()),
+            zip_preview_entry_count: zip_state.map_or(0, |s| s.entries().len()),
             zip_preview_selected_count: zip_state.map_or(0, |s| s.selected.len()),
             show_speed_menu: self.show_speed_menu,
             duplicate_prompt_open: self.duplicate_prompt.is_some(),
@@ -1676,6 +1996,7 @@ impl Render for MainView {
                 })
             {
                 self.pending_focus_restore = Some(handle);
+                self.pending_scroll_id = Some(id);
             }
         } else if self.context_menu.is_some() {
             self.context_menu_was_open = true;
@@ -1787,9 +2108,85 @@ impl Render for MainView {
         // Map visible positions to row indices instead of cloning every item: the row data
         // stays behind the snapshot `Arc` and only the visible rows are borrowed in the
         // list processor below. The unfiltered case needs no Vec at all (see RowIndexMap).
-        let list_indices =
-            RowIndexMap::build(&self.snapshot.items, self.status_filter, search_query);
+        let mut list_indices = self
+            .row_index_cache
+            .as_ref()
+            .filter(|(key, _)| {
+                row_index_cache_hit(
+                    key,
+                    search_query,
+                    self.status_filter,
+                    self.snapshot.content_revision,
+                )
+            })
+            .map(|(_, map)| map.clone());
+        if list_indices.is_none() {
+            let map = RowIndexMap::build(&self.snapshot.items, self.status_filter, search_query);
+            self.row_index_cache = Some((
+                (
+                    search_query.to_string(),
+                    self.status_filter,
+                    self.snapshot.content_revision,
+                ),
+                map.clone(),
+            ));
+            list_indices = Some(map);
+        }
+        let list_indices = list_indices.unwrap_or_else(|| panic!("cache hit or just built"));
         let has_rows = !list_indices.is_empty();
+        // LG-R20-002: cached by (visible, total) — hit ~every frame.
+        let hit_count_key = (list_indices.len(), self.snapshot.items.len());
+        let hit_count_hit =
+            matches!(&self.hit_count_cache, Some((key, _)) if *key == hit_count_key);
+        let hit_count_text: SharedString = if hit_count_hit {
+            self.hit_count_cache
+                .as_ref()
+                .unwrap_or_else(|| panic!("cache hit"))
+                .1
+                .clone()
+        } else {
+            let label = SharedString::from(filter_hit_count_text(hit_count_key.0, hit_count_key.1));
+            self.hit_count_cache = Some((hit_count_key, label.clone()));
+            label
+        };
+        // R15 P3: only count status-hidden filename matches when the empty state can
+        // actually show the message (non-empty query, no visible rows).
+        let hidden_by_status = if !search_query.is_empty() && !has_rows {
+            filename_matches_hidden_by_status_filter(
+                &self.snapshot.items,
+                self.status_filter,
+                search_query,
+            )
+        } else {
+            0
+        };
+        let no_match_text =
+            (!search_query.is_empty()).then(|| no_match_message(search_query, hidden_by_status));
+        // `list_indices` above is cached by `(query, filter, content_revision)`: the
+        // engine bumps `content_revision` at every status/filename/membership
+        // mutation, so unlike an `ids_revision` key this can never serve a stale
+        // filtered list after a status-only change (pause/resume/complete, relink
+        // rename). The clipboard cache below stays on `ids_revision` because its
+        // predicate is URL membership alone.
+        if let Some(id) = self.pending_scroll_id {
+            match visible_index_of_id(&list_indices, &self.snapshot.items, id) {
+                Some(ix) => {
+                    self.list_scroll.scroll_to_item(ix, ScrollStrategy::Top);
+                    self.pending_scroll_id = None;
+                }
+                // Present but filtered out: nothing to reveal without changing the filter.
+                None if self.snapshot.items.iter().any(|item| item.id == id) => {
+                    self.pending_scroll_id = None;
+                }
+                // Absent: this view's snapshot may lag the engine's; stay armed.
+                None => {}
+            }
+        }
+        let query_nonempty = !search_query.is_empty();
+        if query_became_nonempty(self.query_was_nonempty, query_nonempty, list_indices.len()) {
+            self.list_scroll.scroll_to_item(0, ScrollStrategy::Top);
+        }
+        self.query_was_nonempty = query_nonempty;
         // Reuse the theme and config already resolved for this frame instead of rebuilding them
         // inside the list processor on every paint.
         let row_theme = theme;
@@ -1834,6 +2231,7 @@ impl Render for MainView {
                     .collect::<Vec<_>>()
             }),
         )
+        .track_scroll(self.list_scroll.clone())
         .size_full();
         #[cfg(feature = "chaos-hook")]
         let download_list = download_list.track_scroll(self.chaos_scroll_handle.clone());
@@ -1896,19 +2294,37 @@ impl Render for MainView {
             })
             .collect();
 
-        let focus_active = self.snapshot.speed_limit_bps == FOCUS_MODE_BPS;
+        let focus_active = self.shared.focus_active();
         let has_completed = self.snapshot.has_completed;
         let clear_completed_label = if self.armed_clear_completed {
             "Confirm clear"
         } else {
             "Clear completed"
         };
-        let speed_label = if self.snapshot.speed_limit_bps == 0 {
-            "Unlimited".to_string()
-        } else if focus_active {
-            format!("Focus · {}", format_speed(self.snapshot.speed_limit_bps))
+        // LG-R20-002: cached by (speed_limit_bps, focus_active) — hit
+        // ~always; the miss path builds one buffer via `push_format_speed`.
+        let speed_label_key = (self.snapshot.speed_limit_bps, focus_active);
+        let speed_label_hit =
+            matches!(&self.speed_label_cache, Some((key, _)) if *key == speed_label_key);
+        let speed_label: SharedString = if speed_label_hit {
+            self.speed_label_cache
+                .as_ref()
+                .unwrap_or_else(|| panic!("cache hit"))
+                .1
+                .clone()
         } else {
-            format_speed(self.snapshot.speed_limit_bps)
+            let mut buf = String::new();
+            if self.snapshot.speed_limit_bps == 0 {
+                buf.push_str("Unlimited");
+            } else {
+                if focus_active {
+                    buf.push_str("Focus · ");
+                }
+                push_format_speed(&mut buf, self.snapshot.speed_limit_bps);
+            }
+            let label = SharedString::from(buf);
+            self.speed_label_cache = Some((speed_label_key, label.clone()));
+            label
         };
 
         let root = div()
@@ -2093,6 +2509,12 @@ impl Render for MainView {
                                                         })),
                                                     )
                                                 }),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(metrics::TEXT_CAPTION)
+                                                .text_color(theme.text_muted)
+                                                .child(hit_count_text.clone()),
                                         )
                                         .child(
                                             div().w(px(180.0)).child(self.search_input.clone()),
@@ -2330,8 +2752,11 @@ impl Render for MainView {
                         let list_empty = self.snapshot.items.is_empty();
                         let empty_msg = if list_empty {
                             "Paste a URL (Ctrl+V), drop a link, or start a download in Chrome."
+                                .to_string()
+                        } else if let Some(msg) = &no_match_text {
+                            msg.clone()
                         } else {
-                            "No downloads match the current filter."
+                            "No downloads match the current filter.".to_string()
                         };
                         let (action_label, action_id) = if list_empty {
                             ("Paste from clipboard", "empty-paste")
@@ -2453,7 +2878,7 @@ impl Render for MainView {
                             })
                             .child(
                                 tnum(
-                                    status_button(theme, "speed-pill", "icons/gauge.svg", SharedString::from(speed_label))
+                                    status_button(theme, "speed-pill", "icons/gauge.svg", speed_label)
                                         .tooltip(text_tooltip(theme, "Speed limit"))
                                         .when(speed_handle.is_focused(window), |el| {
                                             el.border_color(theme.text_primary)

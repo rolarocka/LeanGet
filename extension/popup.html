@@ -140,6 +140,8 @@
     <span id="host-status" class="status">Checking…</span>
   </div>
 
+  <div id="last-deny-status" class="status warn" style="display:none;margin-bottom:8px;"></div>
+
   <div class="card">
     <div class="row">
       <label for="enabled">Intercept downloads</label>
@@ -151,8 +153,9 @@
     </div>
     <div class="row">
       <label for="min-size">Min size (MB)</label>
-      <input id="min-size" type="number" min="0" step="1" />
+      <input id="min-size" type="number" min="0" max="10240" step="1" />
     </div>
+    <div id="min-size-hint" class="status warn" style="display:none;margin-top:4px;" role="alert"></div>
     <div id="site-row" class="row" style="display:none;">
       <label id="site-label" for="site-disabled">Pause on this site</label>
       <input id="site-disabled" type="checkbox" />
@@ -194,6 +197,7 @@
   </div>
 
   <script src="protocol.js"></script>
+  <script src="eligibility.js"></script>
   <script src="popup.js"></script>
 </body>
 </html>

@@ -136,6 +136,63 @@ pub struct BrowserIntakeNotice {
     pub at: Instant,
 }
 
+/// Which on-disk file a corrupt-backup notice refers to (LG-R15-008).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CorruptFileKind {
+    Config,
+    State,
+}
+
+impl CorruptFileKind {
+    pub fn file_label(self) -> &'static str {
+        match self {
+            Self::Config => "config.toml",
+            Self::State => "state.toml",
+        }
+    }
+
+    /// Parses the persisted `kind` string of a staged notice.
+    pub fn from_persisted(kind: &str) -> Option<Self> {
+        match kind {
+            "config" => Some(Self::Config),
+            "state" => Some(Self::State),
+            _ => None,
+        }
+    }
+
+    pub fn as_persisted(self) -> &'static str {
+        match self {
+            Self::Config => "config",
+            Self::State => "state",
+        }
+    }
+}
+
+/// A corrupt config/state file was backed up as `.corrupt` at load and
+/// defaults were loaded instead (LG-R15-008). Queued in `SharedAppContext`
+/// (same slot pattern as [`BrowserIntakeNotice`]) so the GUI can surface it
+/// via a tray balloon and a persistent Settings line; the load-time
+/// diag/stderr lines stay as the always-on record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CorruptBackupNotice {
+    pub kind: CorruptFileKind,
+    pub backup_path: PathBuf,
+}
+
+impl CorruptBackupNotice {
+    /// The exact dismissal key persisted in `Config::dismissed_corrupt_backups`.
+    pub fn backup_key(&self) -> String {
+        self.backup_path.display().to_string()
+    }
+}
+
+/// Pure visibility predicate (LG-R15-008): a notice shows only when its exact
+/// backup path is not in the user's dismissed list.
+pub fn corrupt_notice_is_visible(notice: &CorruptBackupNotice, dismissed: &[String]) -> bool {
+    let key = notice.backup_key();
+    !dismissed.iter().any(|d| d == &key)
+}
+
 pub struct SharedAppContext {
     pub engine: Arc<DownloadEngine>,
     pub config: Arc<Mutex<Config>>,
@@ -145,6 +202,10 @@ pub struct SharedAppContext {
     pub config_persister: ConfigPersister,
     pub mode_tx: watch::Sender<AppMode>,
     pub intake_notice: Mutex<Option<BrowserIntakeNotice>>,
+    /// Corrupt config/state backup notices queued at startup (LG-R15-008),
+    /// following the `intake_notice` slot pattern; dismissal removes the
+    /// entry and persists its path in the config.
+    pub corrupt_notices: Mutex<Vec<CorruptBackupNotice>>,
     pub after_completion: Mutex<AfterCompletionAction>,
     /// Armed by a completion monitor; executed by the tray monitor. Access only through the
     /// methods below so the single-slot invariant holds.
@@ -208,6 +269,37 @@ impl SharedAppContext {
                 at: Instant::now(),
             });
         }
+    }
+
+    /// Queues a corrupt-backup notice (LG-R15-008); duplicate paths are kept
+    /// once so a config+pending double-delivery shows a single notice.
+    pub fn notify_corrupt_backup(&self, kind: CorruptFileKind, backup_path: PathBuf) {
+        let mut guard = lock_recover(&self.corrupt_notices);
+        if !guard
+            .iter()
+            .any(|n| n.kind == kind && n.backup_path == backup_path)
+        {
+            guard.push(CorruptBackupNotice { kind, backup_path });
+        }
+    }
+
+    /// Queued corrupt-backup notices not yet dismissed (LG-R15-008).
+    pub fn visible_corrupt_notices(&self) -> Vec<CorruptBackupNotice> {
+        let cfg = self.config_arc();
+        let dismissed = &cfg.dismissed_corrupt_backups;
+        lock_recover(&self.corrupt_notices)
+            .iter()
+            .filter(|n| corrupt_notice_is_visible(n, dismissed))
+            .cloned()
+            .collect()
+    }
+
+    /// Dismisses a notice (LG-R15-008): persists its backup path in the
+    /// config (per-path, so a future corruption elsewhere still surfaces)
+    /// and drops it from the queue so the Settings line disappears at once.
+    pub fn dismiss_corrupt_notice(&self, notice: &CorruptBackupNotice) {
+        self.update_config(|cfg| cfg.dismiss_corrupt_backup(&notice.backup_path));
+        lock_recover(&self.corrupt_notices).retain(|n| n.backup_path != notice.backup_path);
     }
 
     pub fn active_browser_intake(&self) -> Option<String> {
@@ -318,21 +410,45 @@ impl SharedAppContext {
     pub fn toggle_focus_mode(&self) -> u64 {
         let mut applied = 0;
         self.update_config(|cfg| {
-            let change = toggle_focus(cfg.global_speed_limit_bps, cfg.pre_focus_limit_bps);
+            let change = toggle_focus(
+                cfg.global_speed_limit_bps,
+                cfg.pre_focus_limit_bps,
+                effective_focus_active(cfg),
+            );
             cfg.global_speed_limit_bps = change.limit_bps;
             cfg.pre_focus_limit_bps = change.pre_focus_limit_bps;
+            cfg.focus_active = Some(change.focus_active);
             applied = change.limit_bps;
         });
         self.engine.set_speed_limit(applied);
         applied
     }
 
-    /// Applies a speed limit the user picked directly (preset, custom box or settings). It also
-    /// ends Focus mode unless the value is the Focus limit itself (see
-    /// [`pre_focus_after_manual_limit`]).
+    /// Whether Focus mode is effectively on (single source of truth, see
+    /// [`effective_focus_active`]); never derived from the limit value alone.
+    pub fn focus_active(&self) -> bool {
+        effective_focus_active(&self.config_arc())
+    }
+
+    /// Limit Focus mode restores when left (`pre_focus_limit_bps`, or 0 = Unlimited when none was
+    /// stored). Only meaningful while [`Self::focus_active`] is true; returns 0 otherwise.
+    pub fn focus_restore_limit_bps(&self) -> u64 {
+        let cfg = self.config_arc();
+        if effective_focus_active(&cfg) {
+            cfg.pre_focus_limit_bps.unwrap_or(0)
+        } else {
+            0
+        }
+    }
+
+    /// Applies a speed limit the user picked directly (preset, custom box or settings). Picking
+    /// the Focus limit itself sets only the limit and leaves the Focus flag untouched, so a
+    /// manual 2 MB/s pick never enters Focus; any other value ends Focus (see
+    /// [`pre_focus_after_manual_limit`] and [`focus_active_after_manual_limit`]).
     pub fn set_manual_speed_limit(&self, bps: u64) {
         self.update_config(|cfg| {
             cfg.pre_focus_limit_bps = pre_focus_after_manual_limit(bps, cfg.pre_focus_limit_bps);
+            cfg.focus_active = focus_active_after_manual_limit(bps, cfg.focus_active);
             cfg.global_speed_limit_bps = bps;
         });
         self.engine.set_speed_limit(bps);
@@ -485,6 +601,34 @@ pub(crate) fn push_format_bytes(out: &mut String, bytes: u64) {
     }
 }
 
+/// Display-tier key for [`push_format_bytes`]: two byte counts share a key iff they format to
+/// the same string. Tier 0 is raw bytes (`B`), 1 is rounded KiB (`KB`), 2 is tenths of MiB
+/// (`MB`), and 3 is hundredths of GiB (`GB`, matching `{:.2}`), with the same round-then-pick-unit
+/// carries as the formatter (e.g. 1 MiB - 1 already keys as `"1.0 MB"`). Row status caches key
+/// their downloaded/total inputs on this so sub-display byte ticks reuse the cached text.
+pub(crate) fn display_bytes_key(bytes: u64) -> (u8, u64) {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+
+    let b = bytes as f64;
+    let mb_tenths = (b / MIB * 10.0).round() as u64;
+    let kb = (b / KIB).round() as u64;
+    if b >= GIB || mb_tenths >= 10_240 {
+        // `{:.2}` rounds ties to even, so the GB key must too: `.round()` (ties away
+        // from zero) would key 1.125 GiB (112.5 hundredths) as 113 while the formatter
+        // renders "1.12 GB" — a stale-cache window. `round_ties_even` is stable since
+        // Rust 1.77 and this crate is edition 2024 (requires >= 1.85), so it is safe.
+        (3, (b / GIB * 100.0).round_ties_even() as u64)
+    } else if b >= MIB || kb >= 1024 {
+        (2, mb_tenths)
+    } else if b >= KIB {
+        (1, kb)
+    } else {
+        (0, bytes)
+    }
+}
+
 pub fn format_bytes(bytes: u64) -> String {
     let mut out = String::new();
     push_format_bytes(&mut out, bytes);
@@ -510,33 +654,72 @@ pub fn format_speed(bps: u64) -> String {
 /// Speed limit applied by the "Focus 2M" button and the tray's Focus toggle.
 pub const FOCUS_MODE_BPS: u64 = 2 * 1024 * 1024;
 
-/// Result of a Focus toggle: the limit to apply and the limit to remember for leaving Focus.
+/// Effective Focus state: the single source of truth for every Focus read (UI, tray, monitor).
+///
+/// An explicit `focus_active` flag always wins. Only legacy configs (`None`, written before the
+/// flag existed) are derived, exactly as the old persisted toggle wrote them: entering Focus via
+/// the toggle stored the then-current limit in `pre_focus_limit_bps`, and because the old toggle
+/// took its *leave* branch whenever the limit already equalled [`FOCUS_MODE_BPS`], a genuine
+/// Focus session persists `limit == FOCUS_MODE_BPS` with `pre_focus == Some(previous != FOCUS)`.
+///
+/// Migration choice for the ambiguous legacy case `limit == FOCUS_MODE_BPS` with no usable stored
+/// pre-Focus limit (`None`, or hand-edited `Some(FOCUS_MODE_BPS)`): derive **off**. The manual
+/// path never created a stored value, so this shape is a hand-picked 2 MB/s limit (or a hand
+/// edit), not a toggle-entered Focus session; the old code displayed it as Focus and toggling it
+/// off silently dropped to unlimited, discarding the limit the user had actually picked. The one
+/// genuine-Focus sub-case it also maps to off — Focus entered, then the stored value lost by hand
+/// — has no restore target to preserve anyway. A stale stored value surviving alongside an
+/// explicit `Some(false)` is likewise ignored: only a real (effective) Focus session restores it.
+pub fn effective_focus_active(cfg: &Config) -> bool {
+    match cfg.focus_active {
+        Some(active) => active,
+        None => {
+            cfg.global_speed_limit_bps == FOCUS_MODE_BPS
+                && matches!(
+                    cfg.pre_focus_limit_bps,
+                    Some(pre) if pre != FOCUS_MODE_BPS
+                )
+        }
+    }
+}
+
+/// Result of a Focus toggle: the limit to apply, the limit to remember for leaving Focus, and
+/// the explicit Focus flag to persist alongside them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FocusChange {
     pub limit_bps: u64,
     pub pre_focus_limit_bps: Option<u64>,
+    pub focus_active: bool,
 }
 
-/// Focus is "on" exactly when the limit equals [`FOCUS_MODE_BPS`]. Entering stores the limit that
-/// was active; leaving restores it (0 = unlimited when nothing usable is stored).
-pub fn toggle_focus(current_limit_bps: u64, stored_pre_focus: Option<u64>) -> FocusChange {
-    if current_limit_bps == FOCUS_MODE_BPS {
+/// Toggles Focus based on the *effective* state, not on the limit value. Entering stores the
+/// limit that was active (which may itself be a manually picked [`FOCUS_MODE_BPS`]); leaving a
+/// real Focus session restores it verbatim (0 = unlimited when nothing is stored). No
+/// `!= FOCUS_MODE_BPS` filter is needed any more: the explicit flag, not the value, decides
+/// whether the next toggle leaves, so restoring a stored Focus-sized limit cannot trap the user.
+pub fn toggle_focus(
+    current_limit_bps: u64,
+    stored_pre_focus: Option<u64>,
+    focus_active: bool,
+) -> FocusChange {
+    if focus_active {
         FocusChange {
-            limit_bps: stored_pre_focus
-                .filter(|&bps| bps != FOCUS_MODE_BPS)
-                .unwrap_or(0),
+            limit_bps: stored_pre_focus.unwrap_or(0),
             pre_focus_limit_bps: None,
+            focus_active: false,
         }
     } else {
         FocusChange {
             limit_bps: FOCUS_MODE_BPS,
             pre_focus_limit_bps: Some(current_limit_bps),
+            focus_active: true,
         }
     }
 }
 
 /// What to remember after the user picks `new_limit_bps` by hand. Any other limit ends Focus, so
-/// the stored value is dropped; re-picking the Focus limit itself (the "2 MB/s" preset) keeps it.
+/// the stored value is dropped; re-picking the Focus limit itself (the "2 MB/s" preset) keeps it,
+/// so leaving a genuine Focus session afterwards still restores the pre-Focus limit.
 pub fn pre_focus_after_manual_limit(
     new_limit_bps: u64,
     stored_pre_focus: Option<u64>,
@@ -545,6 +728,20 @@ pub fn pre_focus_after_manual_limit(
         stored_pre_focus
     } else {
         None
+    }
+}
+
+/// Focus flag after the user picks `new_limit_bps` by hand. Picking the Focus limit itself sets
+/// only the limit: a manual 2 MB/s pick never enters Focus, and re-picking it during a genuine
+/// Focus session leaves that session untouched. Any other manual limit ends Focus explicitly.
+pub fn focus_active_after_manual_limit(
+    new_limit_bps: u64,
+    stored_focus_active: Option<bool>,
+) -> Option<bool> {
+    if new_limit_bps == FOCUS_MODE_BPS {
+        stored_focus_active
+    } else {
+        Some(false)
     }
 }
 
@@ -788,6 +985,40 @@ mod tests {
     }
 
     #[test]
+    fn corrupt_notice_visible_only_when_backup_path_not_dismissed() {
+        // LG-R15-008: dismissal is per exact backup path; a different
+        // backup (even of the same kind) still surfaces.
+        let notice = CorruptBackupNotice {
+            kind: CorruptFileKind::Config,
+            backup_path: PathBuf::from("config.toml.corrupt"),
+        };
+        let other = CorruptBackupNotice {
+            kind: CorruptFileKind::State,
+            backup_path: PathBuf::from("state.toml.corrupt"),
+        };
+        assert!(corrupt_notice_is_visible(&notice, &[]));
+        assert!(!corrupt_notice_is_visible(
+            &notice,
+            &["config.toml.corrupt".to_string()]
+        ));
+        assert!(corrupt_notice_is_visible(
+            &notice,
+            &["state.toml.corrupt".to_string()]
+        ));
+        assert!(!corrupt_notice_is_visible(
+            &other,
+            &["state.toml.corrupt".to_string()]
+        ));
+        assert_eq!(CorruptFileKind::Config.file_label(), "config.toml");
+        assert_eq!(CorruptFileKind::State.file_label(), "state.toml");
+        assert_eq!(
+            CorruptFileKind::from_persisted(CorruptFileKind::State.as_persisted()),
+            Some(CorruptFileKind::State)
+        );
+        assert_eq!(CorruptFileKind::from_persisted("bogus"), None);
+    }
+
+    #[test]
     fn power_countdown_rounds_up_and_reports_expiry() {
         let mut countdown = PowerCountdown {
             action: AfterCompletionAction::Shutdown,
@@ -825,6 +1056,64 @@ mod tests {
         assert_eq!(format_bytes(1_073_741_823), "1.00 GB");
         assert_eq!(format_bytes(1_073_741_824), "1.00 GB");
         assert_eq!(format_bytes(u64::MAX), "17179869184.00 GB");
+    }
+
+    #[test]
+    fn display_bytes_key_agrees_with_push_format_bytes_output() {
+        // Boundary values around every tier edge plus the rounding carries, including
+        // the GB ties-to-even points (`9 * 2^27` = 1.125 GiB renders "1.12 GB", not
+        // "1.13 GB"). Equivalence is asserted over this listed set only — a
+        // list-bounded check against the formatter oracle, not a proof for every u64.
+        const TIE_9: u64 = 9 * (1 << 27);
+        const TIE_25: u64 = 25 * (1 << 27);
+        let values = [
+            0u64,
+            1,
+            512,
+            1023,
+            1024,
+            1025,
+            1536,
+            2047,
+            2048,
+            1023 * 1024,
+            1023 * 1024 + 511,
+            1023 * 1024 + 512,
+            1_048_575,
+            1_048_576,
+            1_048_577,
+            5 * 1_048_576,
+            1023 * 1_048_576 + 943_718,
+            1023 * 1_048_576 + 996_148,
+            1_073_741_823,
+            1_073_741_824,
+            1_073_741_825,
+            1_073_741_824 + 5 * 1_048_576,
+            2 * 1_073_741_824,
+            TIE_9 - 1,
+            TIE_9,
+            TIE_9 + 1,
+            TIE_9 + 1_048_576,
+            TIE_25 - 1,
+            TIE_25,
+            TIE_25 + 1,
+            TIE_25 + 1_048_576,
+            u64::MAX,
+        ];
+        let rendered = |bytes: u64| {
+            let mut out = String::new();
+            push_format_bytes(&mut out, bytes);
+            out
+        };
+        for &a in &values {
+            for &b in &values {
+                assert_eq!(
+                    display_bytes_key(a) == display_bytes_key(b),
+                    rendered(a) == rendered(b),
+                    "key/output parity for {a} vs {b}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -877,11 +1166,11 @@ mod tests {
     fn persist_config_writes_latest_state_after_sequential_updates() {
         let path = temp_config_path("persist");
         let config = Mutex::new(Config::default());
-        apply_config_update(&config, |c| c.global_speed_limit_bps = 111);
-        apply_config_update(&config, |c| c.global_speed_limit_bps = 222);
+        apply_config_update(&config, |c| c.global_speed_limit_bps = 10_351);
+        apply_config_update(&config, |c| c.global_speed_limit_bps = 10_462);
         // Saving after both updates must persist the newest value, never an older snapshot.
         persist_config(&config, &path).expect("save");
-        assert_eq!(Config::load_from(&path).global_speed_limit_bps, 222);
+        assert_eq!(Config::load_from(&path).global_speed_limit_bps, 10_462);
     }
 
     #[test]
@@ -899,10 +1188,10 @@ mod tests {
             "lock must be poisoned for this test"
         );
 
-        apply_config_update(&config, |c| c.global_speed_limit_bps = 777);
+        apply_config_update(&config, |c| c.global_speed_limit_bps = 11_017);
         persist_config(&config, &path).expect("save");
-        assert_eq!(lock_recover(&config).global_speed_limit_bps, 777);
-        assert_eq!(Config::load_from(&path).global_speed_limit_bps, 777);
+        assert_eq!(lock_recover(&config).global_speed_limit_bps, 11_017);
+        assert_eq!(Config::load_from(&path).global_speed_limit_bps, 11_017);
     }
 
     #[test]
@@ -1007,51 +1296,70 @@ mod tests {
     #[test]
     fn focus_enter_remembers_the_previous_limit() {
         assert_eq!(
-            toggle_focus(0, None),
+            toggle_focus(0, None, false),
             FocusChange {
                 limit_bps: FOCUS_MODE_BPS,
-                pre_focus_limit_bps: Some(0)
+                pre_focus_limit_bps: Some(0),
+                focus_active: true,
             }
         );
         assert_eq!(
-            toggle_focus(5 * MIB, None),
+            toggle_focus(5 * MIB, None, false),
             FocusChange {
                 limit_bps: FOCUS_MODE_BPS,
-                pre_focus_limit_bps: Some(5 * MIB)
+                pre_focus_limit_bps: Some(5 * MIB),
+                focus_active: true,
             }
         );
         // A stale stored value never survives entering Focus.
         assert_eq!(
-            toggle_focus(10 * MIB, Some(MIB)).pre_focus_limit_bps,
+            toggle_focus(10 * MIB, Some(MIB), false).pre_focus_limit_bps,
             Some(10 * MIB)
+        );
+        // Toggling Focus on while a manual 2 MB/s limit is set enters Focus and remembers that
+        // very limit; leaving (below) restores it instead of dropping to unlimited.
+        assert_eq!(
+            toggle_focus(FOCUS_MODE_BPS, None, false),
+            FocusChange {
+                limit_bps: FOCUS_MODE_BPS,
+                pre_focus_limit_bps: Some(FOCUS_MODE_BPS),
+                focus_active: true,
+            }
         );
     }
 
     #[test]
     fn focus_leave_restores_stored_limit_or_falls_back_to_unlimited() {
         for before in [0, 300_000, 5 * MIB, 10 * MIB] {
-            let on = toggle_focus(before, None);
-            let off = toggle_focus(on.limit_bps, on.pre_focus_limit_bps);
+            let on = toggle_focus(before, None, false);
+            let off = toggle_focus(on.limit_bps, on.pre_focus_limit_bps, on.focus_active);
             assert_eq!(
                 off,
                 FocusChange {
                     limit_bps: before,
-                    pre_focus_limit_bps: None
+                    pre_focus_limit_bps: None,
+                    focus_active: false,
                 }
             );
         }
-        // Focus active (e.g. the 2 MB/s preset or the tray) with nothing stored: unlimited.
+        // Real Focus with nothing stored (hand-cleared): unlimited.
         assert_eq!(
-            toggle_focus(FOCUS_MODE_BPS, None),
+            toggle_focus(FOCUS_MODE_BPS, None, true),
             FocusChange {
                 limit_bps: 0,
-                pre_focus_limit_bps: None
+                pre_focus_limit_bps: None,
+                focus_active: false,
             }
         );
-        // A hand-edited config storing the Focus limit itself must not trap the user in Focus.
+        // Focus entered from a manual 2 MB/s limit restores that limit verbatim; the explicit
+        // flag (now false) is what keeps this from trapping the user, not a value filter.
         assert_eq!(
-            toggle_focus(FOCUS_MODE_BPS, Some(FOCUS_MODE_BPS)).limit_bps,
-            0
+            toggle_focus(FOCUS_MODE_BPS, Some(FOCUS_MODE_BPS), true),
+            FocusChange {
+                limit_bps: FOCUS_MODE_BPS,
+                pre_focus_limit_bps: None,
+                focus_active: false,
+            }
         );
     }
 
@@ -1066,6 +1374,65 @@ mod tests {
             Some(5 * MIB)
         );
         assert_eq!(pre_focus_after_manual_limit(FOCUS_MODE_BPS, None), None);
+    }
+
+    #[test]
+    fn manual_two_mb_pick_never_sets_the_focus_flag() {
+        // Manual 2 MB/s from a non-Focus state: flag untouched, so it stays not-Focus.
+        assert_eq!(focus_active_after_manual_limit(FOCUS_MODE_BPS, None), None);
+        assert_eq!(
+            focus_active_after_manual_limit(FOCUS_MODE_BPS, Some(false)),
+            Some(false)
+        );
+        // Re-picking 2 MB/s during a genuine Focus session leaves that session untouched.
+        assert_eq!(
+            focus_active_after_manual_limit(FOCUS_MODE_BPS, Some(true)),
+            Some(true)
+        );
+        // Any other manual limit ends Focus explicitly, legacy state included.
+        assert_eq!(
+            focus_active_after_manual_limit(10 * MIB, Some(true)),
+            Some(false)
+        );
+        assert_eq!(focus_active_after_manual_limit(0, None), Some(false));
+    }
+
+    #[test]
+    fn effective_focus_prefers_the_explicit_flag_and_derives_legacy_state() {
+        let cfg = |limit: u64, pre: Option<u64>, flag: Option<bool>| Config {
+            global_speed_limit_bps: limit,
+            pre_focus_limit_bps: pre,
+            focus_active: flag,
+            ..Config::default()
+        };
+        // Explicit flag wins both ways, even over a stale stored pre-Focus limit.
+        assert!(!effective_focus_active(&cfg(
+            FOCUS_MODE_BPS,
+            Some(5 * MIB),
+            Some(false)
+        )));
+        assert!(effective_focus_active(&cfg(
+            FOCUS_MODE_BPS,
+            Some(5 * MIB),
+            Some(true)
+        )));
+        // Legacy (None): a toggle-entered Focus session derives on.
+        assert!(effective_focus_active(&cfg(FOCUS_MODE_BPS, Some(0), None)));
+        assert!(effective_focus_active(&cfg(
+            FOCUS_MODE_BPS,
+            Some(5 * MIB),
+            None
+        )));
+        // Legacy manual 2 MB/s pick (nothing stored) derives off, as does a hand-edited
+        // stored Focus-sized limit; neither has a usable restore target.
+        assert!(!effective_focus_active(&cfg(FOCUS_MODE_BPS, None, None)));
+        assert!(!effective_focus_active(&cfg(
+            FOCUS_MODE_BPS,
+            Some(FOCUS_MODE_BPS),
+            None
+        )));
+        assert!(!effective_focus_active(&cfg(5 * MIB, Some(5 * MIB), None)));
+        assert!(!effective_focus_active(&cfg(0, None, None)));
     }
 
     fn feed(s: &mut SpeedSmoother, t0: Instant, from_ms: u64, to_ms: u64, bps: u64) {

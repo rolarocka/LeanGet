@@ -1,4 +1,5 @@
-//! In-app updates for installed copies (Velopack, docs/INSTALLER-PLAN.md step 5).
+//! In-app updates for installed copies (Velopack; docs/RUNBOOK.md section 10 — the original
+//! INSTALLER-PLAN.md step 5 was removed in the Dec 2026 cleanup and is preserved in git history).
 //!
 //! Only the installer build can update itself: `UpdateManager::new` fails for the portable ZIP and
 //! for development builds, which keep the release-page link from [`crate::core::update`].
@@ -15,11 +16,11 @@
 //! Every function here blocks: call them from a background thread, never from a Tokio worker
 //! (`Handle::block_on` panics there) or the UI thread.
 
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use futures_util::StreamExt;
 use reqwest::Client;
@@ -27,7 +28,7 @@ use reqwest::header::USER_AGENT;
 use tokio::runtime::Handle;
 
 use crate::core::log_redact::redact_log_text;
-use velopack::bundle::Manifest;
+use velopack::bundle::{Manifest, parse_package_file_path, read_manifest_from_string};
 use velopack::sources::{NoneSource, UpdateSource};
 use velopack::{UpdateCheck, UpdateManager, VelopackAsset, VelopackAssetFeed};
 
@@ -56,6 +57,9 @@ const FEED_TIMEOUT: Duration = Duration::from_secs(15);
 /// Whole-file budget for a package download (a full package is about 3 MB).
 const PACKAGE_TIMEOUT: Duration = Duration::from_secs(600);
 const MAX_PACKAGE_BYTES: u64 = 128 * 1024 * 1024;
+/// A '.nupkg.download' temp younger than this may still belong to a crashed
+/// or running download; the orphan sweep (LG-R18-006) only deletes older ones.
+const STALE_DOWNLOAD_TEMP_AGE: Duration = Duration::from_secs(60 * 60);
 
 /// Set once an updater was told to apply a package when LeanGet exits, so a later
 /// [`apply_pending_on_exit`] does not start a second one.
@@ -138,12 +142,24 @@ impl Drop for DownloadInFlight {
     }
 }
 
-fn parse_version_tuple(raw: &str) -> Option<(u64, u64, u64)> {
-    let core = raw
-        .trim()
-        .trim_start_matches('v')
-        .split(['-', '+'])
-        .next()?;
+/// Strict triplet parser for the monotonic (replay) check (LG-R13-009):
+/// exactly `MAJOR.MINOR.PATCH` (all three parts present, digits only, no
+/// extra components, no leading `v`, no missing minor/patch defaulting to
+/// 0) with an optional `-prerelease`/`+build` suffix validated by
+/// [`valid_release_version`]. The suffix is stripped for the compare only:
+/// `0.6.0-beta` compares as triplet `(0, 6, 0)` and the persisted floor is
+/// that triplet, so a prerelease can never lower the stored floor below
+/// its triplet and suffix ordering is deliberately not distinguished here
+/// (keep `max(stored, triplet)` semantics in [`enforce_feed_monotonic_at`]).
+/// `pub(crate)` so the portable GitHub-release check in `crate::core::update`
+/// can delegate to this one strict rule (it strips a single optional `v`/`V`
+/// tag prefix first); no behaviour change for the Velopack path.
+pub(crate) fn parse_version_tuple(raw: &str) -> Option<(u64, u64, u64)> {
+    let trimmed = raw.trim();
+    if !valid_release_version(trimmed) {
+        return None;
+    }
+    let core = trimmed.split(['-', '+']).next()?;
     let mut parts = core.split('.');
     let major = parts.next()?.parse().ok()?;
     let minor = parts.next().unwrap_or("0").parse().ok()?;
@@ -155,11 +171,21 @@ fn parse_version_tuple(raw: &str) -> Option<(u64, u64, u64)> {
     Some((major, minor, patch))
 }
 
-fn feed_highest_version(feed: &VelopackAssetFeed) -> Option<(u64, u64, u64)> {
-    feed.Assets
-        .iter()
-        .filter_map(|asset| parse_version_tuple(&asset.Version))
-        .max()
+/// Highest strict triplet in the feed. Any asset whose version is not a
+/// strict triplet (e.g. `1.2.3.4`, `1.2`, `v1.2.3`) refuses the whole feed
+/// instead of being silently skipped by a lenient `filter_map`.
+fn feed_highest_version(feed: &VelopackAssetFeed) -> Result<Option<(u64, u64, u64)>, String> {
+    let mut highest: Option<(u64, u64, u64)> = None;
+    for asset in &feed.Assets {
+        let parsed = parse_version_tuple(&asset.Version).ok_or_else(|| {
+            format!(
+                "update feed refused: asset version {:?} is not a strict MAJOR.MINOR.PATCH version",
+                asset.Version
+            )
+        })?;
+        highest = Some(highest.map_or(parsed, |prev| prev.max(parsed)));
+    }
+    Ok(highest)
 }
 
 /// Pure replay rule: a feed whose newest asset is older than the newest
@@ -181,22 +207,91 @@ fn check_feed_monotonic(
 
 const FEED_HIGHEST_VERSION_FILE: &str = "feed_highest_version.txt";
 
+/// Reads the stored floor. `Ok(None)` means the file does not exist yet
+/// (first seen — accepted, see [`enforce_feed_monotonic_at`]). A file that
+/// EXISTS but is unreadable, non-UTF-8, oversized or unparseable by the
+/// strict parser is fail-closed (`Err`): the old code collapsed all of
+/// those to `stored = None` and then accepted any signed old feed.
+fn read_stored_feed_highest(path: &Path) -> Result<Option<(u64, u64, u64)>, String> {
+    match path.symlink_metadata() {
+        // NotADirectory (a parent component is a regular file) also means
+        // "no stored file can exist there" — treat as missing so the
+        // persist attempt below is what fails loudly (LG-R13-009(c)).
+        Err(err)
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            return Ok(None);
+        }
+        Err(err) => {
+            return Err(format!(
+                "update feed replay guard: stored highest-version file {} could not be inspected ({err}); refusing the feed",
+                path.display()
+            ));
+        }
+        Ok(_) => {}
+    }
+    let raw = crate::io::atomic_fs::read_capped(path, 128).ok_or_else(|| {
+        format!(
+            "update feed replay guard: stored highest-version file {} exists but could not be read; refusing the feed",
+            path.display()
+        )
+    })?;
+    let text = String::from_utf8(raw).map_err(|_| {
+        format!(
+            "update feed replay guard: stored highest-version file {} is not valid UTF-8; refusing the feed",
+            path.display()
+        )
+    })?;
+    parse_version_tuple(text.trim()).map(Some).ok_or_else(|| {
+        format!(
+            "update feed replay guard: stored highest-version file {} is corrupt ({:?}); refusing the feed",
+            path.display(),
+            text.trim()
+        )
+    })
+}
+
 fn enforce_feed_monotonic(feed: &VelopackAssetFeed) -> Result<(), String> {
-    let highest = feed_highest_version(feed);
     let path = crate::config::app_data_dir().join(FEED_HIGHEST_VERSION_FILE);
-    let stored = crate::io::atomic_fs::read_capped(&path, 128)
-        .and_then(|raw| String::from_utf8(raw).ok())
-        .and_then(|text| parse_version_tuple(text.trim()));
+    enforce_feed_monotonic_at(feed, &path)
+}
+
+/// Replay guard with an explicit stored-path seam (tests).
+///
+/// * Invalid asset version (strict parser) -> feed refused.
+/// * Stored file exists but unreadable/corrupt -> fail-closed refuse.
+/// * Stored file missing (first seen) -> accept and persist. Documented
+///   residual (LG-R13-009): a *deleted* stored file is indistinguishable
+///   from first-seen, so a replayed old signed feed is accepted in that
+///   case; closing it needs an embedded floor/version in the binary,
+///   which is out of scope here.
+/// * Prerelease feed versions compare/persist as their triplet only and
+///   never lower the floor: persist only `highest > stored`.
+/// * Persist failure after a new highest was accepted -> refuse this run
+///   (`Err`, so `get_release_feed` offers/applies nothing) instead of the
+///   old diag-only continue that offered an update whose floor was never
+///   recorded.
+fn enforce_feed_monotonic_at(feed: &VelopackAssetFeed, path: &Path) -> Result<(), String> {
+    let highest = feed_highest_version(feed)?;
+    let stored = read_stored_feed_highest(path)?;
     check_feed_monotonic(highest, stored)?;
     if let Some(highest) = highest
         && stored.is_none_or(|stored| highest > stored)
     {
-        let text = format!("{}.{}.{}", highest.0, highest.1, highest.2);
-        if let Err(err) = crate::io::atomic_fs::write_atomic(&path, text.as_bytes()) {
+        let floor = stored.map_or(highest, |stored| stored.max(highest));
+        let text = format!("{}.{}.{}", floor.0, floor.1, floor.2);
+        crate::io::atomic_fs::write_atomic(path, text.as_bytes()).map_err(|err| {
             crate::io::diag::note(&format!(
                 "could not persist highest update-feed version: {err}"
             ));
-        }
+            format!(
+                "update feed replay guard: could not persist the new highest feed version {}.{}.{} ({err}); refusing to offer or apply an update this run",
+                floor.0, floor.1, floor.2
+            )
+        })?;
     }
     Ok(())
 }
@@ -498,6 +593,151 @@ fn is_plain_asset_name(file_name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'+'))
 }
 
+/// The only way update code may build a path inside the Velopack packages
+/// directory (LG-R18-005): `file_name` must be a plain asset name (so a
+/// crafted feed or staged manifest cannot aim a read/delete/rename outside
+/// the packages dir with `../`, an absolute path or a separator) and the
+/// packages dir's final component itself must not be a symlink or reparse
+/// point (a junctioned packages dir would silently redirect every join).
+fn checked_package_path(packages_dir: &Path, file_name: &str) -> Result<PathBuf, String> {
+    if !is_plain_asset_name(file_name) {
+        return Err(format!(
+            "invalid package name {file_name:?} in the update feed; refusing to use it as a package path"
+        ));
+    }
+    if crate::core::archive::is_reparse_or_symlink(packages_dir) {
+        return Err(format!(
+            "update packages directory {} is a symlink or reparse point; refusing to follow it",
+            packages_dir.display()
+        ));
+    }
+    Ok(packages_dir.join(file_name))
+}
+
+/// Deletes one quarantined package/record file. `false` only for a real
+/// failure: an already-missing file has reached the goal state and counts
+/// as removed, so a raced-cleanup `NotFound` is not a failure (LG-R18-006).
+fn remove_quarantine_file(path: &Path) -> bool {
+    match std::fs::remove_file(path) {
+        Ok(()) => true,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => true,
+        Err(_) => false,
+    }
+}
+
+/// Surfaces a counted quarantine-delete failure instead of the old silent
+/// `let _ =` (LG-R18-006): the apply/download is still refused, but the
+/// leftover on disk is visible in the diagnostics.
+fn note_quarantine_delete_failures(context: &str, failures: usize) {
+    if failures > 0 {
+        crate::io::diag::note(&format!(
+            "quarantine cleanup for {context}: {failures} file(s) could not be deleted; leaving them in place (they must not be applied)"
+        ));
+    }
+}
+
+/// Orphan sweep at check/download start (LG-R18-006): deletes every
+/// `*.nupkg.quarantined` leftover in the packages dir (by definition failed
+/// quarantines; there is no cap — the count is logged) and every stale
+/// (`> [`STALE_DOWNLOAD_TEMP_AGE`]`) `*.nupkg.download` temp that is not the
+/// in-flight download's own temp name. A candidate whose final component is
+/// a symlink/reparse point is skipped and logged, never unlinked through
+/// the link, and the whole sweep is skipped when the packages dir itself
+/// is a reparse point. Returns `(quarantined_deleted, stale_temps_deleted)`.
+fn sweep_orphan_update_artifacts(
+    packages_dir: &Path,
+    in_flight_file_name: Option<&str>,
+    now: SystemTime,
+) -> (usize, usize) {
+    if crate::core::archive::is_reparse_or_symlink(packages_dir) {
+        crate::io::diag::note(&format!(
+            "orphan update sweep skipped: packages directory {} is a symlink or reparse point",
+            packages_dir.display()
+        ));
+        return (0, 0);
+    }
+    let Ok(entries) = std::fs::read_dir(packages_dir) else {
+        return (0, 0);
+    };
+    let in_flight_temp = in_flight_file_name.and_then(|name| {
+        Path::new(name)
+            .with_extension("nupkg.download")
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+    });
+    let mut quarantined_deleted = 0usize;
+    let mut stale_temps_deleted = 0usize;
+    let mut failures = 0usize;
+    for entry in entries.flatten() {
+        let file_name = entry.file_name().to_string_lossy().into_owned();
+        let is_quarantined = file_name.ends_with(".nupkg.quarantined");
+        let is_download_temp = file_name.ends_with(".nupkg.download");
+        if !is_quarantined && !is_download_temp {
+            continue;
+        }
+        let path = entry.path();
+        if crate::core::archive::is_reparse_or_symlink(&path) {
+            crate::io::diag::note(&format!(
+                "orphan update sweep skipping reparse candidate {}; keeping it",
+                path.display()
+            ));
+            continue;
+        }
+        if is_quarantined {
+            if remove_quarantine_file(&path) {
+                quarantined_deleted += 1;
+            } else {
+                failures += 1;
+            }
+            continue;
+        }
+        // '.nupkg.download': the current download's own temp (by name) and
+        // any fresh temp (age guard, maybe another crashed-but-recent run)
+        // are spared; only an older, unrelated temp is an orphan.
+        if in_flight_temp.as_deref() == Some(file_name.as_str()) {
+            continue;
+        }
+        let is_stale = entry
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .ok()
+            .and_then(|modified| now.duration_since(modified).ok())
+            .is_some_and(|age| age >= STALE_DOWNLOAD_TEMP_AGE);
+        if is_stale {
+            if remove_quarantine_file(&path) {
+                stale_temps_deleted += 1;
+            } else {
+                failures += 1;
+            }
+        }
+    }
+    if quarantined_deleted > 0 || stale_temps_deleted > 0 || failures > 0 {
+        crate::io::diag::note(&format!(
+            "orphan update sweep: deleted {quarantined_deleted} quarantined package(s) and {stale_temps_deleted} stale download temp(s); {failures} delete(s) failed"
+        ));
+    }
+    (quarantined_deleted, stale_temps_deleted)
+}
+
+/// Best-effort sweep against the installed copy's packages dir, locating it
+/// the same way the verify/measure paths do. Never fails the caller: a
+/// missing install or unreadable dir just leaves the orphans for next time.
+fn sweep_orphans_at_install(in_flight_file_name: Option<&str>) {
+    match velopack::locator::auto_locate_app_manifest(
+        velopack::locator::LocationContext::FromCurrentExe,
+    ) {
+        Ok(locator) => {
+            let packages_dir = locator.get_packages_dir();
+            sweep_orphan_update_artifacts(&packages_dir, in_flight_file_name, SystemTime::now());
+        }
+        Err(err) => {
+            crate::io::diag::note(&format!(
+                "orphan update sweep skipped: could not locate the Velopack install: {err}"
+            ));
+        }
+    }
+}
+
 fn asset_url(asset: &VelopackAsset) -> Result<String, velopack::Error> {
     let file_name = &asset.FileName;
     let valid = is_plain_asset_name(file_name);
@@ -641,6 +881,9 @@ fn pending_has_matching_record(pending: &VelopackAsset) -> bool {
 /// Checks the feed. A package that was downloaded earlier (and not applied yet) wins, so the user
 /// is not asked to download it again.
 pub fn check(manager: &UpdateManager) -> Result<InstalledCheck, String> {
+    // LG-R18-006: clear failed-quarantine and crashed-download leftovers
+    // before they pile up; no download is in flight under this call.
+    sweep_orphans_at_install(None);
     if let Some(pending) = manager.get_update_pending_restart()
         && pending_has_matching_record(&pending)
     {
@@ -672,12 +915,23 @@ pub fn download(
     progress: Sender<i16>,
 ) -> Result<(), String> {
     let _in_flight = DownloadInFlight::enter()?;
+    // LG-R18-006: sweep orphans first, sparing this download's own temp name.
+    sweep_orphans_at_install(Some(&update.TargetFullRelease.FileName));
     if staged_package_for(update).is_none() {
         return Err(
             "Update feed carries no valid SHA-256 for the package; refusing to download an update that could not be verified before applying."
                 .to_string(),
         );
     }
+    // LG-R21-002 (DELTAFIX item 1): a package left at the final path from an
+    // earlier run must not be trusted by `download_updates` sight-unseen.
+    // Velopack may skip/reuse an existing full package, and for a delta it
+    // patches the installed base — a stale or planted file at the target
+    // name would then be measured/recorded as if this download produced it.
+    // Hash any pre-existing file through the locked staged-package handle:
+    // a match with the signed feed stays (idempotent), a mismatch is
+    // quarantined so the real download/patch below produces the bytes.
+    guard_preexisting_package(update)?;
     manager
         .download_updates(update, Some(progress))
         .map_err(|err| format!("Update download failed: {err}"))?;
@@ -692,18 +946,52 @@ pub fn download(
             // next check short-circuit to Ready and apply it without the digest
             // record this download failed to persist. Removal is verified;
             // if it fails, rename aside so the final path is never Ready.
-            if let Ok(locator) = velopack::locator::auto_locate_app_manifest(
+            match velopack::locator::auto_locate_app_manifest(
                 velopack::locator::LocationContext::FromCurrentExe,
             ) {
-                let pkg = locator
-                    .get_packages_dir()
-                    .join(&update.TargetFullRelease.FileName);
-                if std::fs::remove_file(&pkg).is_err() {
-                    let aside = pkg.with_extension("nupkg.quarantined");
-                    let _ = std::fs::rename(&pkg, &aside);
+                Ok(locator) => {
+                    let packages_dir = locator.get_packages_dir();
+                    // LG-R18-005: the quarantine delete/rename goes through
+                    // the same checked join as measure/verify — a crafted
+                    // file name or a junctioned packages dir must not aim
+                    // the delete outside the packages dir.
+                    match checked_package_path(&packages_dir, &update.TargetFullRelease.FileName) {
+                        Ok(pkg) => {
+                            if std::fs::remove_file(&pkg)
+                                .is_err_and(|err| err.kind() != std::io::ErrorKind::NotFound)
+                            {
+                                let aside = pkg.with_extension("nupkg.quarantined");
+                                // LG-R18-006: keep the rename-aside behaviour
+                                // (never remove the destination first), but
+                                // surface a failed rename loudly — e.g. when
+                                // the aside name already exists — instead of
+                                // silently leaving the unverified package at
+                                // its final path.
+                                if let Err(rename_err) = std::fs::rename(&pkg, &aside) {
+                                    crate::io::diag::note(&format!(
+                                        "update quarantine rename-aside failed for {} -> {}: {rename_err}; the unverified package was left at its final path and must not be applied",
+                                        pkg.display(),
+                                        aside.display()
+                                    ));
+                                }
+                            }
+                        }
+                        Err(check_err) => {
+                            crate::io::diag::note(&format!(
+                                "update quarantine skipped: {check_err}"
+                            ));
+                        }
+                    }
+                }
+                Err(locator_err) => {
+                    crate::io::diag::note(&format!(
+                        "update quarantine skipped: could not locate the Velopack install: {locator_err}"
+                    ));
                 }
             }
-            let _ = std::fs::remove_file(staged_package_path());
+            if !remove_quarantine_file(&staged_package_path()) {
+                note_quarantine_delete_failures("failed download", 1);
+            }
             Err(err)
         }
     }
@@ -774,6 +1062,103 @@ fn staged_package_for(update: &PackageUpdate) -> Option<StagedPackage> {
     })
 }
 
+/// Pure pre-existence decision (DELTAFIX item 1): the bytes already at the
+/// staged path may stay only when their digest equals the signed-feed digest
+/// (compared case-insensitively, never on an empty feed digest).
+fn preexisting_package_matches_feed(existing_sha256: &str, feed_sha256: &str) -> bool {
+    package_hash_matches(feed_sha256, existing_sha256)
+}
+
+/// Quarantine-delete verified-or-log (DELTAFIX item 1): removal is attempted
+/// first; a failure other than already-missing tries the rename-aside used by
+/// the download error quarantine, and any remaining failure is logged instead
+/// of silently leaving the stale file looking staged.
+fn remove_preexisting_package(path: &Path) {
+    match std::fs::remove_file(path) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            let aside = path.with_extension("nupkg.quarantined");
+            match std::fs::rename(path, &aside) {
+                Ok(()) => crate::io::diag::note(&format!(
+                    "pre-existing staged update package {} did not match the signed feed and was quarantined aside to {} (remove failed: {err})",
+                    path.display(),
+                    aside.display()
+                )),
+                Err(rename_err) => crate::io::diag::note(&format!(
+                    "pre-existing staged update package {} could not be quarantined (remove: {err}; rename-aside: {rename_err}); it was left in place and must not be applied",
+                    path.display()
+                )),
+            }
+        }
+    }
+}
+
+/// Pre-existence guard run before `download_updates` (DELTAFIX item 1,
+/// LG-R21-002): if a package already sits at the checked target path, hash it
+/// through the locked staged-package handle. Matching the signed feed leaves
+/// it (idempotent); mismatching quarantines it via
+/// [`remove_preexisting_package`] and proceeds so the download/patch below
+/// produces the bytes. A checked-path error (traversal in the feed file name
+/// or a reparse/symlink packages dir), an unreadable existing file, or a
+/// locator failure aborts the download fail-closed.
+fn guard_preexisting_package(update: &PackageUpdate) -> Result<(), String> {
+    let Some(feed) = staged_package_for(update) else {
+        return Err(
+            "Update feed carries no valid SHA-256 for the package; refusing to download an update that could not be verified before applying."
+                .to_string(),
+        );
+    };
+    let locator = velopack::locator::auto_locate_app_manifest(
+        velopack::locator::LocationContext::FromCurrentExe,
+    )
+    .map_err(|err| format!("could not locate the Velopack install: {err}"))?;
+    let package =
+        checked_package_path(&locator.get_packages_dir(), &feed.file_name).map_err(|err| {
+            crate::io::diag::note(&format!("update download refused before starting: {err}"));
+            err
+        })?;
+    match package.symlink_metadata() {
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => {
+            let message = format!(
+                "could not inspect a pre-existing update package at {} before downloading ({err}); refusing to download over it",
+                package.display()
+            );
+            crate::io::diag::note(&message);
+            return Err(message);
+        }
+    }
+    let mut file = open_staged_package(&package).map_err(|err| {
+        let message = format!(
+            "could not read the pre-existing update package {} before downloading ({err}); refusing to download over it",
+            package.display()
+        );
+        crate::io::diag::note(&message);
+        message
+    })?;
+    let (existing_sha256, _size) =
+        crate::core::hash::compute_sha256_hex_from_reader(&mut file).map_err(|err| {
+            let message = format!(
+                "could not hash the pre-existing update package {} before downloading ({err}); refusing to download over it",
+                package.display()
+            );
+            crate::io::diag::note(&message);
+            message
+        })?;
+    if preexisting_package_matches_feed(&existing_sha256, &feed.sha256) {
+        return Ok(());
+    }
+    crate::io::diag::note(&format!(
+        "pre-existing staged update package {} does not match the signed feed SHA-256 {}; quarantining it before download",
+        package.display(),
+        feed.sha256
+    ));
+    remove_preexisting_package(&package);
+    Ok(())
+}
+
 /// Opens the staged package exactly once for measuring or verifying it (P1-1): read-only
 /// with `FILE_SHARE_READ` as the only sharing, so no other process can open the file for
 /// writing or delete/replace it while the handle lives. `FILE_FLAG_OPEN_REPARSE_POINT`
@@ -809,16 +1194,13 @@ fn open_staged_package(path: &Path) -> std::io::Result<std::fs::File> {
 /// and turns it into the record the apply step re-checks against.
 fn measure_staged_package(update: &PackageUpdate) -> Result<StagedPackage, String> {
     let name = &update.TargetFullRelease.FileName;
-    if !is_plain_asset_name(name) {
-        return Err(format!(
-            "invalid package name {name:?} in the update feed; refusing to stage it"
-        ));
-    }
     let locator = velopack::locator::auto_locate_app_manifest(
         velopack::locator::LocationContext::FromCurrentExe,
     )
     .map_err(|err| format!("could not locate the Velopack install: {err}"))?;
-    let package = locator.get_packages_dir().join(name);
+    // LG-R18-005: plain-name + non-reparse packages-dir check before joining.
+    let packages_dir = locator.get_packages_dir();
+    let package = checked_package_path(&packages_dir, name)?;
     // One locked handle for digest and size (P1-1): the size is the hashed byte count
     // from the same locked-handle pass, so digest and size cannot be desynchronised by
     // a path swap or a mid-read rewrite, and there is no path TOCTOU between them.
@@ -826,7 +1208,149 @@ fn measure_staged_package(update: &PackageUpdate) -> Result<StagedPackage, Strin
         .map_err(|err| format!("could not hash the downloaded update package {name}: {err}"))?;
     let (sha256, size) = crate::core::hash::compute_sha256_hex_from_reader(&mut file)
         .map_err(|err| format!("could not hash the downloaded update package {name}: {err}"))?;
+    // DELTAFIX item 2 (LG-R21-002): on the delta branch the recorded digest is
+    // the *measured* digest of whatever bytes Velopack re-packed, which the
+    // signed feed never describes. Before trusting those bytes, bind them to
+    // the signed-feed target by their own nuspec identity (id + version) and
+    // the full-package file name. A mismatch returns `Err` here, and the
+    // caller (`download`) quarantines the staged package + record on any
+    // measure error, so a foreign package swapped in before the locked open
+    // cannot be recorded as the update. `mainExe` is deliberately NOT pinned
+    // yet: the real-fixture shape is a PC gate (see the commit report).
+    if delta_reconstruction_measured(update, &sha256, size) {
+        let manifest = read_staged_nuspec_manifest(&mut file)?;
+        let feed = &update.TargetFullRelease;
+        if !manifest_identity_matches(
+            &manifest.id,
+            &manifest.version.to_string(),
+            &feed.FileName,
+            &feed.PackageId,
+            &feed.Version,
+        ) {
+            return Err(format!(
+                "delta-reconstructed update package manifest (id {:?}, version {}) does not match the signed feed target (id {:?}, version {}, file {:?}); refusing to stage it",
+                manifest.id, manifest.version, feed.PackageId, feed.Version, feed.FileName
+            ));
+        }
+    }
     staged_record_from_download(update, &sha256, size)
+}
+
+/// Whether the measured bytes take the delta branch of
+/// [`staged_record_from_download`]: they do not match the signed feed's full
+/// digest/size, and the update carries a base plus deltas to the target.
+/// Pure mirror of that branch condition so the manifest check in
+/// `measure_staged_package` fires exactly when the measured (not feed)
+/// digest is about to be recorded.
+fn delta_reconstruction_measured(
+    update: &PackageUpdate,
+    measured_sha256: &str,
+    measured_size: u64,
+) -> bool {
+    let Some(feed) = staged_package_for(update) else {
+        return false;
+    };
+    let full_matches = package_hash_matches(&feed.sha256, measured_sha256)
+        && (feed.size == 0 || feed.size == measured_size);
+    !full_matches && update.BaseRelease.is_some() && !update.DeltasToTarget.is_empty()
+}
+
+/// Pure nuspec-identity rule for a delta-reconstructed package (DELTAFIX
+/// item 2): the manifest id must equal both the signed feed's package id and
+/// LeanGet's pinned pack id (case-insensitively), the manifest version must
+/// parse (strict triplet) to the feed version's triplet, and the target file
+/// name must parse as a *full* (not delta) package of that same version.
+/// `parse_package_file_name` is private in vendored velopack 1.2.161, so the
+/// public `parse_package_file_path` seam is used. No plumbing (zip/network)
+/// lives here, so the whole matrix is unit-testable.
+fn manifest_identity_matches(
+    manifest_id: &str,
+    manifest_version_str: &str,
+    file_name: &str,
+    feed_package_id: &str,
+    feed_version: &str,
+) -> bool {
+    if manifest_id.is_empty()
+        || !manifest_id.eq_ignore_ascii_case(feed_package_id)
+        || !manifest_id.eq_ignore_ascii_case(crate::io::velopack_hooks::PACK_ID)
+    {
+        return false;
+    }
+    let Some(feed_tuple) = parse_version_tuple(feed_version) else {
+        return false;
+    };
+    if parse_version_tuple(manifest_version_str) != Some(feed_tuple) {
+        return false;
+    }
+    let Some(entry) = parse_package_file_path(Path::new(file_name)) else {
+        return false;
+    };
+    !entry.is_delta && parse_version_tuple(&entry.version.to_string()) == Some(feed_tuple)
+}
+
+/// Reads and parses the `*.nuspec` entry of the staged package through the
+/// same locked handle that was just hashed (rewound to the start), capped at
+/// 64 KiB like the digest-record read. The first `.nuspec` entry wins; a
+/// bundle without one, an oversized entry, non-UTF-8 bytes, or an unparsable
+/// manifest is an `Err` (fail-closed: the caller quarantines the package).
+/// `mainExe` is intentionally not pinned here (PC fixture pending).
+fn read_staged_nuspec_manifest(file: &mut std::fs::File) -> Result<Manifest, String> {
+    const MAX_NUSPEC_BYTES: u64 = 64 * 1024;
+    file.seek(SeekFrom::Start(0)).map_err(|err| {
+        format!("could not rewind the downloaded update package to read its manifest: {err}")
+    })?;
+    let mut archive = zip::ZipArchive::new(&mut *file)
+        .map_err(|err| format!("downloaded update package is not a readable zip bundle: {err}"))?;
+    let mut nuspec_index = None;
+    for idx in 0..archive.len() {
+        let Ok(entry) = archive.by_index(idx) else {
+            continue;
+        };
+        if entry.is_dir() {
+            continue;
+        }
+        let Ok(name) = entry.name() else {
+            continue;
+        };
+        if name.to_ascii_lowercase().ends_with(".nuspec") {
+            nuspec_index = Some(idx);
+            break;
+        }
+    }
+    let Some(idx) = nuspec_index else {
+        return Err(
+            "delta-reconstructed update package carries no .nuspec manifest; refusing to stage it"
+                .to_string(),
+        );
+    };
+    let entry = archive.by_index(idx).map_err(|err| {
+        format!("could not open the .nuspec entry of the downloaded update package: {err}")
+    })?;
+    if entry.size() > MAX_NUSPEC_BYTES {
+        return Err(format!(
+            ".nuspec entry of the downloaded update package is {} bytes, over the {MAX_NUSPEC_BYTES}-byte cap; refusing to stage it",
+            entry.size()
+        ));
+    }
+    let mut bytes = Vec::new();
+    entry
+        .take(MAX_NUSPEC_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|err| {
+            format!("could not read the .nuspec entry of the downloaded update package: {err}")
+        })?;
+    if bytes.len() as u64 > MAX_NUSPEC_BYTES {
+        return Err(format!(
+            ".nuspec entry of the downloaded update package exceeds the {MAX_NUSPEC_BYTES}-byte cap; refusing to stage it"
+        ));
+    }
+    let xml = String::from_utf8(bytes).map_err(|_| {
+        "the .nuspec entry of the downloaded update package is not valid UTF-8; refusing to stage it"
+            .to_string()
+    })?;
+    read_manifest_from_string(&xml).map_err(|err| {
+        format!("the .nuspec manifest of the downloaded update package could not be parsed ({err}); refusing to stage it")
+    })
 }
 
 /// Digest record for a package Velopack just staged, built from the bytes on disk.
@@ -863,10 +1387,18 @@ fn staged_record_from_download(
         // one locked-handle pass (deny-write/delete sharing, reparse points refused), so a
         // swap during the read cannot desynchronise them and there is no path TOCTOU
         // between hash and size. A
-        // swap before that locked open is still possible: the measured bytes would then be
-        // the swapped bytes, recorded faithfully. The lock binds digest and size to one
-        // file object; it does not authenticate which package Velopack staged, and no
-        // manifest validation is invented here to close that pre-open window.
+        // swap before that handled open is still possible, but since DELTAFIX
+        // item 2 `measure_staged_package` additionally requires the staged
+        // bytes' nuspec identity (id + version + full file name) to match the
+        // signed-feed target before this branch can record them; a swapped-in
+        // foreign package fails that check and is quarantined by the caller.
+        // The lock binds digest, size and manifest to one file object.
+        // Accepted residual (LG-R18-004): this delta digest is self-attested
+        // from the measured repacked bytes -- the trust chain ends at
+        // Velopack's internal delta checksum, not at an independently signed
+        // full-package digest. The manifest check binds which package was
+        // staged, not the delta content itself. The same-user packages-dir
+        // write boundary is trusted (anti-corruption, not anti-malware).
         return Ok(StagedPackage {
             version: feed.version,
             file_name: feed.file_name,
@@ -922,6 +1454,14 @@ fn expected_staged_digest(
         && record.version == pending.Version
         && record.file_name == pending.FileName
         && !record.sha256.trim().is_empty()
+        // DELTAFIX item 3: bind the apply too. Velopack rebuilds the pending
+        // asset from the staged package's own manifest
+        // (`local_path_to_asset` copies `manifest.id` into `PackageId`), so a
+        // package claiming another app's identity must not be applied on the
+        // strength of a digest record that happens to match version/name.
+        && pending
+            .PackageId
+            .eq_ignore_ascii_case(crate::io::velopack_hooks::PACK_ID)
     {
         return Some(record.clone());
     }
@@ -998,20 +1538,16 @@ fn remove_or_quarantine(path: &Path) {
 }
 
 fn verify_pending_package(pending: &VelopackAsset) -> Result<(), String> {
-    // Re-validate before joining: a crafted staged manifest must never aim
-    // the hash read (or the quarantine deletes below) outside the packages dir.
-    if !is_plain_asset_name(&pending.FileName) {
-        return Err(format!(
-            "invalid package name {:?} in the staged update",
-            pending.FileName
-        ));
-    }
     // Same public locator Velopack's own manager builds from the current exe.
     let locator = velopack::locator::auto_locate_app_manifest(
         velopack::locator::LocationContext::FromCurrentExe,
     )
     .map_err(|err| format!("could not locate the Velopack install: {err}"))?;
-    let path = locator.get_packages_dir().join(&pending.FileName);
+    // LG-R18-005: re-validate before joining — a crafted staged manifest must
+    // never aim the hash read (or the quarantine deletes below) outside the
+    // packages dir, and a junctioned packages dir must not redirect them.
+    let packages_dir = locator.get_packages_dir();
+    let path = checked_package_path(&packages_dir, &pending.FileName)?;
     let record = match read_staged_package_strict() {
         Ok(record) => record,
         Err(err) => {

@@ -53,7 +53,7 @@ Mitigations already in the extension and app:
 
 Residual risk: any compromise of the extension context (a compromised unpacked copy, a future popup/worker injection bug) can read cookies for every site the user is logged in to. That blast radius is accepted rather than mitigated by a permission split.
 
-Revisit trigger: before a public store listing, if Chromium review requires narrower permissions, or on any concrete XSS/injection finding in the extension. A revisit means moving `cookies` and the host permissions to `optional_permissions`/`optional_host_permissions` with a per-site opt-in at first intercept, then re-running the ten Node suites (eight extension suites plus the feed-signing and license-generator suites).
+Revisit trigger: before a public store listing, if Chromium review requires narrower permissions, or on any concrete XSS/injection finding in the extension. A revisit means moving `cookies` and the host permissions to `optional_permissions`/`optional_host_permissions` with a per-site opt-in at first intercept, then re-running every Node suite (`extension\*.test.js` plus `packaging\sign-release-feed.test.js` and `packaging\gen-third-party-licenses.test.js`).
 
 ## 4. Credential & Token Hygiene
 

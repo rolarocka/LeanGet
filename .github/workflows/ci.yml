@@ -72,6 +72,17 @@ jobs:
         run: |
           $extensionTests = @(Get-ChildItem extension\*.test.js -ErrorAction SilentlyContinue)
           if ($extensionTests.Count -eq 0) { throw "no extension test files found (extension\*.test.js)" }
+          # R11: pin the expected suite filename SET in addition to the glob, so a
+          # missing or renamed suite fails loudly instead of silently dropping a gate.
+          $expectedExtensionTests = @('badge.test.js', 'batch.test.js', 'content.test.js', 'eligibility.test.js', 'popup.test.js', 'protocol.test.js', 'router.test.js', 'sender.test.js', 'timeout.test.js')
+          $actualExtensionTests = @($extensionTests.Name | Sort-Object)
+          $expectedExtensionSorted = @($expectedExtensionTests | Sort-Object)
+          if (($actualExtensionTests -join ',') -ne ($expectedExtensionSorted -join ',')) { throw "extension test suite set mismatch (missing/renamed/extra suite?): expected [$($expectedExtensionSorted -join ', ')], found [$($actualExtensionTests -join ', ')]" }
+          $packagingTests = @(Get-ChildItem packaging\*.test.js -ErrorAction SilentlyContinue)
+          $expectedPackagingTests = @('gen-third-party-licenses.test.js', 'sign-release-feed.test.js')
+          $actualPackagingTests = @($packagingTests.Name | Sort-Object)
+          $expectedPackagingSorted = @($expectedPackagingTests | Sort-Object)
+          if (($actualPackagingTests -join ',') -ne ($expectedPackagingSorted -join ',')) { throw "packaging test suite set mismatch (missing/renamed/extra suite?): expected [$($expectedPackagingSorted -join ', ')], found [$($actualPackagingTests -join ', ')]" }
           $extensionTests | ForEach-Object {
             node $_.FullName
             if ($LASTEXITCODE) { throw "$($_.Name) failed" }

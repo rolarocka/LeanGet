@@ -8,6 +8,27 @@ use serde::{Deserialize, Serialize};
 #[serde(transparent)]
 pub struct DownloadId(pub u64);
 
+/// LG-R15-006: outcome of an add that may have been absorbed by URL dedup
+/// (LG-R13-005). `AlreadyQueued` carries the pre-existing row's id — callers
+/// must not present it as a newly started download.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AddOutcome {
+    Created(DownloadId),
+    AlreadyQueued(DownloadId),
+}
+
+impl AddOutcome {
+    pub fn id(self) -> DownloadId {
+        match self {
+            Self::Created(id) | Self::AlreadyQueued(id) => id,
+        }
+    }
+
+    pub fn is_already_queued(self) -> bool {
+        matches!(self, Self::AlreadyQueued(_))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DownloadStatus {
     Queued,
@@ -259,9 +280,15 @@ pub struct EngineSnapshot {
     /// queued waiting for it (LG-011), plus the window's start hour for the row label.
     pub schedule_waiting: bool,
     pub schedule_start_hour: u8,
-    /// Monotonic counter bumped only when rows are inserted or removed, so consumers can skip
-    /// rebuilding id sets while the membership is unchanged.
+    /// Monotonic counter bumped when rows are inserted or removed and on every relink URL
+    /// rewrite (the initial write and both rollbacks in `replace_url_and_cookies`), so
+    /// consumers can skip rebuilding id sets while the membership and every row's canonical
+    /// URL are unchanged.
     pub ids_revision: u64,
+    /// Monotonic counter bumped on every change `RowIndexMap::build` depends on (row
+    /// membership, row status, row filename), so the UI can cache the filtered row
+    /// indices keyed by `(query, filter, content_revision)` instead of rescanning per frame.
+    pub content_revision: u64,
     pub stats: PersistedStats,
 }
 

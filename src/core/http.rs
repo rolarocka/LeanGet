@@ -74,6 +74,12 @@ fn build_http_client_with_redirects(
             EngineError::ClientInit(crate::core::log_redact::redact_log_text(&e.to_string()))
         })?;
         builder = builder.proxy(proxy);
+    } else {
+        // LG-R15-001: no configured proxy means direct connections only. Without this,
+        // reqwest's default `auto_sys_proxy` would silently honour ambient `HTTP_PROXY` /
+        // `HTTPS_PROXY` environment variables, routing downloads (signed URLs included)
+        // through a proxy the user never configured in LeanGet.
+        builder = builder.no_proxy();
     }
     builder.build().map_err(|e| {
         EngineError::ClientInit(crate::core::log_redact::redact_log_text(&e.to_string()))
@@ -531,6 +537,13 @@ pub(in crate::core) fn strip_url_userinfo(parsed: &mut Url) -> Option<String> {
 /// compare through this one canonicalization (AIO P3-7). Unparseable input is returned unchanged
 /// with no header.
 pub(crate) fn sanitize_stored_url(raw: &str) -> (String, Option<String>) {
+    // LG-R16-006: already-canonical input serializes to itself under
+    // `Url::parse` (no userinfo to strip, no fragment to drop), so return it
+    // byte-identical without paying for a parse. Anything doubtful falls
+    // through to the full parse below.
+    if is_already_canonical_stored_url(raw) {
+        return (raw.to_string(), None);
+    }
     match Url::parse(raw) {
         Ok(mut parsed) => {
             let auth = strip_url_userinfo(&mut parsed);
@@ -539,6 +552,138 @@ pub(crate) fn sanitize_stored_url(raw: &str) -> (String, Option<String>) {
         }
         Err(_) => (redact_url_userinfo_fallback(raw), None),
     }
+}
+
+/// Byte-scan proof (LG-R16-006) that `Url::parse(raw)` followed by userinfo
+/// stripping, fragment removal and serialization would reproduce `raw`
+/// exactly. Conservative: only plain `http://`/`https://` URLs (lowercase
+/// scheme and host, no userinfo/`@` in the authority segment, no explicit
+/// default port, non-empty `/`-rooted path with no dot segments) over plain
+/// ASCII with no characters the URL parser would percent-encode, strip or
+/// treat specially qualify. Any doubt — IPv6 literals, non-ASCII/IDNA hosts,
+/// leading-zero or oversized ports, `%2e` dot segments, backslashes, empty
+/// path (the parser serializes it as `/`), trailing `?`, … — returns `false`
+/// and the caller takes the full parse path. An `@` in the path or query is
+/// fine: userinfo lives only in the authority segment.
+fn is_already_canonical_stored_url(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    if bytes.is_empty() || bytes.contains(&b'#') {
+        return false;
+    }
+    // Control/space/non-ASCII bytes are stripped, encoded or IDNA-folded by
+    // the parser; `" < > ` ^ { | } \` are percent-encoded or delimiters in
+    // special-scheme URLs. None can appear in a byte-identical serialization.
+    if bytes.iter().any(|&b| {
+        b <= 0x20
+            || b == 0x7f
+            || b >= 0x80
+            || matches!(
+                b,
+                b'"' | b'\'' | b'<' | b'>' | b'`' | b'^' | b'{' | b'}' | b'|' | b'\\'
+            )
+    }) {
+        return false;
+    }
+    let (scheme, rest) = if let Some(rest) = raw.strip_prefix("https://") {
+        ("https", rest)
+    } else if let Some(rest) = raw.strip_prefix("http://") {
+        ("http", rest)
+    } else {
+        return false;
+    };
+    // Authority segment: up to the first `/` or `?` after `scheme://`.
+    let authority_end = rest.find(['/', '?']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    if authority.is_empty() || authority.contains('@') || authority.contains(['[', ']', '%', '_']) {
+        return false;
+    }
+    // The parser serializes an empty path as `/`, so the fast path requires
+    // an explicit `/`-rooted path (also excludes `?query`-only forms).
+    if authority_end >= rest.len() || !rest[authority_end..].starts_with('/') {
+        return false;
+    }
+    let (host, port) = match authority.split_once(':') {
+        None => (authority, None),
+        Some((host, port_raw)) => {
+            if port_raw.is_empty()
+                || port_raw.contains(':')
+                || !port_raw.bytes().all(|b| b.is_ascii_digit())
+                // Leading zeros serialize without them (and may collapse
+                // onto the scheme default below).
+                || (port_raw.len() > 1 && port_raw.starts_with('0'))
+            {
+                return false;
+            }
+            let Ok(port) = port_raw.parse::<u32>() else {
+                return false;
+            };
+            if port > 65_535
+                || (scheme == "http" && port == 80)
+                || (scheme == "https" && port == 443)
+            {
+                return false;
+            }
+            (host, Some(port))
+        }
+    };
+    let _ = port;
+    if host.is_empty()
+        || host.starts_with('.')
+        || host.ends_with('.')
+        || host.contains("..")
+        // Hyphen-edged labels are left to IDNA handling in the parser.
+        || host
+            .split('.')
+            .any(|label| label.starts_with('-') || label.ends_with('-'))
+        || !host
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.')
+    {
+        return false;
+    }
+    // IPv4-shaped hosts must already be in canonical dotted-quad form (no
+    // leading zeros, octets ≤ 255); anything else is folded by the parser.
+    if host.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+        let mut octets = host.split('.');
+        for _ in 0..4 {
+            let Some(octet) = octets.next() else {
+                return false;
+            };
+            let Ok(value) = octet.parse::<u32>() else {
+                return false;
+            };
+            if octet.is_empty() || (octet.len() > 1 && octet.starts_with('0')) || value > 255 {
+                return false;
+            }
+        }
+        if octets.next().is_some() {
+            return false;
+        }
+    }
+    // Hosts the parser may read as (hex/octal/decimal) IPv4 numbers — a digit
+    // at the start of the host or of its last label — go through the parser,
+    // which folds them to canonical dotted-quad form (or rejects them).
+    if !host.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+        && (host.as_bytes()[0].is_ascii_digit()
+            || host
+                .rsplit('.')
+                .next()
+                .is_some_and(|label| label.as_bytes()[0].is_ascii_digit()))
+    {
+        return false;
+    }
+    // Dot segments (including `%2e` spellings) are normalized away by the parser.
+    let after_authority = &rest[authority_end..];
+    let path_end = after_authority.find('?').unwrap_or(after_authority.len());
+    let path = &after_authority[..path_end];
+    if path.contains("/.") || path.contains("%2e") || path.contains("%2E") {
+        return false;
+    }
+    // An empty query is left to the parser rather than guessed at.
+    if raw.ends_with('?') {
+        return false;
+    }
+    true
 }
 
 /// Fallback for URLs the parser rejects: still mask any `user[:pass]@` authority
@@ -747,6 +892,30 @@ pub(in crate::core) fn rate_limit_delay(
     })
 }
 
+/// True when a probe failure message reports an HTTP 429/503 throttle. `describe_status`
+/// prefixes every status message with `HTTP <code>`, so the prefix check is stable within
+/// this module; transport errors never carry it (LG-R13-002).
+fn is_rate_limited_probe_error(msg: &str) -> bool {
+    msg.starts_with("HTTP 429") || msg.starts_with("HTTP 503")
+}
+
+/// Merges a HEAD result with a non-segmented range-probe result (LG-R13-002). The probe ran
+/// after HEAD, so a total it carries (GET `Content-Length` on a 200, `Content-Range` total
+/// on a 206) is fresher than the HEAD `Content-Length` and wins; validators keep preferring
+/// HEAD, which carried the original response's identity.
+fn merge_probe_results(head: ProbeResult, probe: ProbeResult) -> ProbeResult {
+    ProbeResult {
+        final_url: probe.final_url,
+        total_bytes: probe.total_bytes.or(head.total_bytes),
+        supports_ranges: false,
+        etag: head.etag.or(probe.etag),
+        last_modified: head.last_modified.or(probe.last_modified),
+        date: head.date.or(probe.date),
+        content_disposition: probe.content_disposition.or(head.content_disposition),
+        content_type: probe.content_type.or(head.content_type),
+    }
+}
+
 impl DownloadEngine {
     /// Sends a request while enforcing the header timeout and reacting to pause/removal. Redirects
     /// are followed manually so the full same-origin referrer and cookies are stripped before a
@@ -812,7 +981,8 @@ impl DownloadEngine {
             let headers = head_resp.headers();
             let cd = header_str(headers, CONTENT_DISPOSITION);
             let ct = header_str(headers, CONTENT_TYPE);
-            let effective_name = resolve_filename(cd.as_deref(), &final_url, Some(&item.filename));
+            let effective_name =
+                resolve_filename(cd.as_deref(), Some(head_resp.url()), Some(&item.filename));
             let has_attachment = cd.as_deref().is_some_and(is_attachment_disposition);
             if !has_attachment && is_html_interstitial(ct.as_deref(), &effective_name) {
                 return Err(TaskAbort::Failed(WEB_PAGE_INSTEAD_OF_FILE.to_string()));
@@ -839,29 +1009,52 @@ impl DownloadEngine {
             // RB-22: many servers honour Range requests but omit `Accept-Ranges` on HEAD.
             // Confirm with a one-byte Range GET before falling back to single-stream; the 206
             // Content-Range total is also fresher than the HEAD Content-Length (RB-20).
-            if !advertises_ranges
-                && head_probe
+            // LG-R13-001: also probe when HEAD advertises ranges but carries no usable size
+            // (missing Content-Length, or below the segment threshold) — such servers were
+            // previously settled as `supports_ranges = false` without ever being asked.
+            let total_unknown_or_segmentable = head_probe.total_bytes.is_none()
+                || advertises_ranges
+                || head_probe
                     .total_bytes
-                    .is_some_and(|n| n >= MULTI_SEGMENT_MIN_BYTES)
-            {
+                    .is_some_and(|n| n >= MULTI_SEGMENT_MIN_BYTES);
+            if !head_probe.supports_ranges && total_unknown_or_segmentable {
                 match self
                     .range_probe(item, Some(&head_probe.final_url), cancel_rx)
                     .await
                 {
                     Ok(probe) if probe.supports_ranges => return Ok(probe),
-                    Ok(probe) => {
-                        return Ok(ProbeResult {
-                            final_url: probe.final_url,
-                            total_bytes: head_probe.total_bytes.or(probe.total_bytes),
-                            supports_ranges: false,
-                            etag: head_probe.etag.or(probe.etag),
-                            last_modified: head_probe.last_modified.or(probe.last_modified),
-                            date: head_probe.date.or(probe.date),
-                            content_disposition: probe
-                                .content_disposition
-                                .or(head_probe.content_disposition),
-                            content_type: probe.content_type.or(head_probe.content_type),
-                        });
+                    Ok(probe) => return Ok(merge_probe_results(head_probe, probe)),
+                    Err(TaskAbort::Failed(msg)) if is_rate_limited_probe_error(&msg) => {
+                        // LG-R13-002: a 429/503 on the confirmation probe must not fall
+                        // through to an instant body GET against a throttling host. Wait
+                        // one `rate_limit_delay` backoff (cancellable, mirroring the
+                        // single-stream retry in `task.rs`) and probe once more; only a
+                        // second failure keeps the HEAD result.
+                        self.record_host_throttle(&head_probe.final_url, 1);
+                        let mut cancel = cancel_rx.clone();
+                        tokio::select! {
+                            biased;
+                            _ = cancel.changed() => match *cancel.borrow() {
+                                StopReason::Pause => return Err(TaskAbort::Paused),
+                                StopReason::CancelRemove => return Err(TaskAbort::Removed),
+                                StopReason::Running | StopReason::CancelPostProcessing => {
+                                    return Err(TaskAbort::Failed(
+                                        "download stop state changed unexpectedly".to_string(),
+                                    ));
+                                }
+                            },
+                            _ = tokio::time::sleep(rate_limit_delay(None, 0)) => {}
+                        }
+                        match self
+                            .range_probe(item, Some(&head_probe.final_url), cancel_rx)
+                            .await
+                        {
+                            Ok(probe) if probe.supports_ranges => return Ok(probe),
+                            Ok(probe) => return Ok(merge_probe_results(head_probe, probe)),
+                            // HEAD already succeeded; a failed confirmation keeps it.
+                            Err(TaskAbort::Failed(_)) => {}
+                            Err(abort) => return Err(abort),
+                        }
                     }
                     // HEAD already succeeded; a failed confirmation keeps the HEAD result.
                     Err(TaskAbort::Failed(_)) => {}
@@ -926,7 +1119,8 @@ impl DownloadEngine {
         }
         let cd = header_str(headers, CONTENT_DISPOSITION);
         let ct = header_str(headers, CONTENT_TYPE);
-        let effective_name = resolve_filename(cd.as_deref(), &final_url, Some(&item.filename));
+        let effective_name =
+            resolve_filename(cd.as_deref(), Some(get_resp.url()), Some(&item.filename));
         let has_attachment = cd.as_deref().is_some_and(is_attachment_disposition);
         if !has_attachment && is_html_interstitial(ct.as_deref(), &effective_name) {
             return Err(TaskAbort::Failed(WEB_PAGE_INSTEAD_OF_FILE.to_string()));

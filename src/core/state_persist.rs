@@ -31,15 +31,29 @@ pub(in crate::core) struct StatePersister {
 }
 
 impl StatePersister {
+    #[allow(dead_code)]
     pub(in crate::core) fn new(
         state: Arc<Mutex<EngineState>>,
         path: PathBuf,
         save_lock: Arc<Mutex<()>>,
     ) -> Result<Self, std::io::Error> {
+        Self::new_with_seal_seed(state, path, save_lock, HashMap::new())
+    }
+
+    /// Like [`new`](Self::new), but starts with `seal_seed` (plaintext referrer ->
+    /// the `dpapi1:` blob it was loaded from; LG-R15-003b) pre-populating the seal
+    /// cache, so the session's first save reuses the loaded ciphertexts instead of
+    /// re-sealing every historical referrer.
+    pub(in crate::core) fn new_with_seal_seed(
+        state: Arc<Mutex<EngineState>>,
+        path: PathBuf,
+        save_lock: Arc<Mutex<()>>,
+        seal_seed: HashMap<String, String>,
+    ) -> Result<Self, std::io::Error> {
         let worker_state = Arc::clone(&state);
         let worker_path = path.clone();
         let worker_lock = Arc::clone(&save_lock);
-        let seal_cache = Arc::new(Mutex::new(HashMap::new()));
+        let seal_cache = Arc::new(Mutex::new(seal_seed));
         let worker_cache = Arc::clone(&seal_cache);
         Ok(Self {
             state,
@@ -86,6 +100,22 @@ impl StatePersister {
     /// Snapshot and fsync immediately.
     pub(in crate::core) fn persist_now(&self) -> Result<(), String> {
         persist_snapshot(&self.state, &self.path, &self.save_lock, &self.seal_cache)
+    }
+
+    /// Repeatable synchronous persist callback (LG-R19-002): snapshots and
+    /// fsyncs the CURRENT engine state on the calling thread, under the same
+    /// `save_lock` serialization as every other write. Handed into the blocking
+    /// finalize so a deduped claim target can be persisted BEFORE the rename
+    /// publishes it — the callback itself re-locks state for its snapshot, so
+    /// callers must not hold the state lock while invoking it.
+    pub(in crate::core) fn persist_callback(&self) -> Arc<dyn Fn() + Send + Sync> {
+        let state = Arc::clone(&self.state);
+        let path = self.path.clone();
+        let save_lock = Arc::clone(&self.save_lock);
+        let seal_cache = Arc::clone(&self.seal_cache);
+        Arc::new(move || {
+            let _ = persist_snapshot(&state, &path, &save_lock, &seal_cache);
+        })
     }
 
     /// The same write as [`Self::persist_now`], detached so async code can run it on the
@@ -139,6 +169,9 @@ fn persist_snapshot(
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         PersistedState {
+            // LG-R17-004: snapshot does not carry the marker; the save path
+            // stamps it on the stored clone.
+            sealed_v1: false,
             // Persisted format stays owned rows; this deep clone runs on the
             // debounced persist path only, never on the 20 Hz ticker (LG-005).
             items: guard.items.iter().map(|i| (**i).clone()).collect(),

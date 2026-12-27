@@ -76,9 +76,9 @@ fn a_hash_mismatch_is_a_verdict_not_an_error() {
 }
 
 // P2 spec-gate: auto-extraction (and the recycle that follows it) may only proceed when
-// no hash was requested or the requested hash verified; a settled negative verdict blocks.
+// no hash was requested or the requested hash verified; mismatch, error, and pending block.
 #[test]
-fn auto_extract_gate_blocks_only_a_settled_failed_verdict() {
+fn auto_extract_gate_requires_a_verified_match_when_hash_was_requested() {
     // No expected hash requested: nothing to gate on, proceeds exactly as before.
     assert!(allow_auto_extract(None, None, None));
     // Verified match proceeds.
@@ -91,9 +91,9 @@ fn auto_extract_gate_blocks_only_a_settled_failed_verdict() {
         None,
         Some("access denied")
     ));
-    // Still pending (the hash step settles the verdict before the extract step in the
-    // pipeline) is not treated as blocked by the gate itself.
-    assert!(allow_auto_extract(Some("abcd"), None, None));
+    // Still pending blocks too: the predicate must require the verified verdict itself,
+    // not rely on the hash step having settled it before the extract step.
+    assert!(!allow_auto_extract(Some("abcd"), None, None));
 }
 
 // LG-006: a gate claimed while the finalization rename backs off on a
@@ -149,6 +149,7 @@ async fn finalize_abort_during_rename_backoff_returns_paused_and_keeps_part() {
     while !ready.load(Ordering::SeqCst) {
         std::thread::sleep(Duration::from_millis(1));
     }
+    let (_tx, running_rx) = watch::channel(StopReason::Running);
     let (_returned, result) = finalize_on_disk(
         &engine.state,
         item,
@@ -156,6 +157,8 @@ async fn finalize_abort_during_rename_backoff_returns_paused_and_keeps_part() {
         &shutting_down,
         &power_firing,
         &final_flush_done,
+        &running_rx,
+        &|| {},
     );
     release_holder.store(true, Ordering::SeqCst);
     holder.join().expect("holder thread");
@@ -283,6 +286,101 @@ fn startup_sweep_removes_only_stale_claim_and_remote_zip_temp_files() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+// P3-1: a symlink planted under the claim name (or as the claim's 0-byte
+// placeholder) must survive the startup sweep together with its target,
+// even when the target is stale and carries the magic body / zero length.
+#[test]
+fn startup_sweep_keeps_planted_symlink_claim_and_placeholder_targets() {
+    let dir = fresh_dir("sweep_reparse");
+    let old = STALE_DOWNLOAD_ARTIFACT_AGE + Duration::from_secs(60);
+
+    let victim_claim = dir.join("victim-claim.bin");
+    fs::write(
+        &victim_claim,
+        format!("{CLAIM_MARKER_MAGIC}\nid=1\nname=a.bin\n"),
+    )
+    .expect("seed victim claim");
+    set_age(&victim_claim, old);
+    let link_claim = dir.join("a.bin.leanget.claim");
+    std::os::windows::fs::symlink_file(&victim_claim, &link_claim).expect("plant claim symlink");
+    // R12: age the links themselves (nofollow — `set_age` above only aged the
+    // targets), so their survival can only be attributed to the reparse
+    // guard, not to a still-fresh link mtime.
+    fs::set_times_nofollow(
+        &link_claim,
+        fs::FileTimes::new().set_modified(SystemTime::now() - old),
+    )
+    .expect("age planted claim link");
+    let link_age = SystemTime::now()
+        .duration_since(
+            fs::symlink_metadata(&link_claim)
+                .and_then(|m| m.modified())
+                .expect("link mtime"),
+        )
+        .expect("link mtime in the past");
+    assert!(
+        link_age >= STALE_DOWNLOAD_ARTIFACT_AGE,
+        "planted link itself must be aged past the sweep threshold (aged {link_age:?})"
+    );
+
+    let real_claim = dir.join("b.bin.leanget.claim");
+    fs::write(
+        &real_claim,
+        format!("{CLAIM_MARKER_MAGIC}\nid=2\nname=b.bin\n"),
+    )
+    .expect("seed claim");
+    set_age(&real_claim, old);
+    let victim_placeholder = dir.join("victim-placeholder.bin");
+    fs::write(&victim_placeholder, b"").expect("seed victim placeholder");
+    set_age(&victim_placeholder, old);
+    let link_placeholder = dir.join("b.bin");
+    std::os::windows::fs::symlink_file(&victim_placeholder, &link_placeholder)
+        .expect("plant placeholder symlink");
+    fs::set_times_nofollow(
+        &link_placeholder,
+        fs::FileTimes::new().set_modified(SystemTime::now() - old),
+    )
+    .expect("age planted placeholder link");
+    let placeholder_link_age = SystemTime::now()
+        .duration_since(
+            fs::symlink_metadata(&link_placeholder)
+                .and_then(|m| m.modified())
+                .expect("link mtime"),
+        )
+        .expect("link mtime in the past");
+    assert!(
+        placeholder_link_age >= STALE_DOWNLOAD_ARTIFACT_AGE,
+        "planted placeholder link itself must be aged past the sweep threshold (aged {placeholder_link_age:?})"
+    );
+
+    sweep_stale_download_artifacts(&dir);
+
+    assert!(
+        fs::symlink_metadata(&link_claim).is_ok_and(|m| m.file_type().is_symlink()),
+        "a planted symlink claim must survive the sweep"
+    );
+    assert!(
+        victim_claim.exists(),
+        "the claim symlink target must be kept"
+    );
+    assert!(
+        !real_claim.exists(),
+        "the regular stale magic claim beside them must still be swept"
+    );
+    assert!(
+        fs::symlink_metadata(&link_placeholder).is_ok_and(|m| m.file_type().is_symlink()),
+        "a symlink placeholder must survive the sweep"
+    );
+    assert!(
+        victim_placeholder.exists(),
+        "the placeholder symlink target must be kept"
+    );
+
+    let _ = fs::remove_file(&link_claim);
+    let _ = fs::remove_file(&link_placeholder);
+    let _ = fs::remove_dir_all(&dir);
+}
+
 #[tokio::test]
 async fn concurrent_same_filename_deduplicates_in_memory() {
     let dir = std::env::temp_dir().join(format!("leanget_eng_dedup_{}", std::process::id()));
@@ -309,6 +407,8 @@ async fn concurrent_same_filename_deduplicates_in_memory() {
         .add_download(AddDownloadRequest {
             url: "https://127.0.0.1:1/same.zip".to_string(),
             filename: Some("same.zip".to_string()),
+            // Deliberate same-URL fixture (LG-R13-005): filename dedup is under test here.
+            force_duplicate: true,
             ..Default::default()
         })
         .expect("add 2");
@@ -442,6 +542,8 @@ async fn content_disposition_renames_reserve_unique_targets() {
                 .add_download(AddDownloadRequest {
                     url: url.clone(),
                     filename: Some(format!("f{i}.bin")),
+                    // Deliberate same-URL fixture (LG-R13-005): CD renames are under test.
+                    force_duplicate: true,
                     ..Default::default()
                 })
                 .expect("add")
@@ -577,7 +679,7 @@ async fn single_stream_rate_limit_caps_the_host() {
     let (done, engine, dir) = single_stream_outcome(
         "single_429",
         "archive.zip",
-        "429 Too Many Requests\r\n",
+        "429 Too Many Requests\r\nRetry-After: 0\r\n",
         b"slow down",
     )
     .await;
@@ -1269,6 +1371,122 @@ async fn extraction_success_is_persisted_before_completion_and_not_repeated_afte
     let _ = fs::remove_dir_all(&dir);
 }
 
+// LG-R13 rehash: a row persisted with `sha256_verified = Some(true)` and extraction
+// still pending must be re-hashed on resume when no handle proves the verdict is
+// fresh (cross-run resume). A same-size valid archive swapped in between runs then
+// settles via the existing mismatch path (no extraction, archive kept), while the
+// untouched control file still re-verifies and extracts.
+#[tokio::test]
+async fn a_resumed_verified_row_rehashes_and_blocks_a_swapped_archive() {
+    fn stored_zip(payload: &[u8], comment_len: usize) -> Vec<u8> {
+        use std::io::{Cursor, Write as _};
+        let mut buf = Cursor::new(Vec::new());
+        {
+            let mut writer = zip::ZipWriter::new(&mut buf);
+            let options = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            writer.start_file("inner.txt", options).expect("zip entry");
+            writer.write_all(payload).expect("zip write");
+            if comment_len > 0 {
+                writer
+                    .set_comment("x".repeat(comment_len))
+                    .expect("zip comment");
+            }
+            let _ = writer.finish().expect("zip finish");
+        }
+        buf.into_inner()
+    }
+
+    let (dir, held, body) = interrupted_in_post_processing("resume_rehash_swap", true).await;
+    let mut persisted = PersistedState::load_from(&dir.join("state.toml"));
+    assert_eq!(persisted.post_processing.len(), 1);
+    persisted.items[0].sha256_verified = Some(true);
+    assert!(!persisted.items[0].post_extract_done);
+    let target = persisted.items[0].target_path.clone();
+
+    // Same-size valid ZIP with different content: stored bytes shrink 1:1 with the
+    // payload, and any shortfall is padded into the archive comment.
+    let mut swapped_payload = b"other payload".to_vec();
+    let mut swapped = stored_zip(&swapped_payload, 0);
+    while swapped.len() > body.len() {
+        swapped_payload.pop().expect("payload to shrink");
+        swapped = stored_zip(&swapped_payload, 0);
+    }
+    if swapped.len() < body.len() {
+        swapped = stored_zip(&swapped_payload, body.len() - swapped.len());
+    }
+    assert_eq!(swapped.len(), body.len(), "swap must be same-size");
+    assert_ne!(swapped, body, "swap must differ from the verified archive");
+    fs::write(&target, &swapped).expect("swap target");
+
+    let engine = restart(&dir, persisted);
+    let mut rx = engine.subscribe();
+    let id = engine.snapshot().items[0].id;
+    assert_eq!(engine.resume_interrupted_post_processing(), 0);
+    let done = wait_for_item_within(
+        &mut rx,
+        id,
+        |item| {
+            item.status == DownloadStatus::Completed
+                && item.sha256_verified.is_some()
+                && item.post_extract_done
+        },
+        10,
+    )
+    .await
+    .expect("rehash settles the resumed row");
+    assert_eq!(done.sha256_verified, Some(false));
+    assert_eq!(
+        done.extract_error.as_deref(),
+        Some("skipped: SHA-256 verification failed")
+    );
+    assert!(done.post_extract_done);
+    assert!(
+        !dir.join("bundle").exists(),
+        "swapped archive must not be extracted"
+    );
+    assert_eq!(
+        fs::read(&target).expect("archive kept"),
+        swapped,
+        "swapped archive must stay on disk unextracted and unrecycled"
+    );
+    drop(held);
+    let _ = fs::remove_dir_all(&dir);
+
+    // Control: the untouched file still re-verifies and extracts on resume.
+    let (dir, held, body) = interrupted_in_post_processing("resume_rehash_control", true).await;
+    let mut persisted = PersistedState::load_from(&dir.join("state.toml"));
+    assert_eq!(persisted.post_processing.len(), 1);
+    persisted.items[0].sha256_verified = Some(true);
+    assert!(!persisted.items[0].post_extract_done);
+
+    let engine = restart(&dir, persisted);
+    let mut rx = engine.subscribe();
+    let id = engine.snapshot().items[0].id;
+    assert_eq!(engine.resume_interrupted_post_processing(), 0);
+    let done = wait_for_item_within(
+        &mut rx,
+        id,
+        |item| item.status == DownloadStatus::Completed && item.post_extract_done,
+        10,
+    )
+    .await
+    .expect("control resume finishes");
+    assert_eq!(done.sha256_verified, Some(true));
+    assert_eq!(done.extract_error, None);
+    assert_eq!(
+        fs::read(dir.join("bundle").join("inner.txt")).expect("extracted"),
+        b"inner payload"
+    );
+    assert_eq!(
+        fs::read(&done.target_path).expect("archive kept"),
+        body,
+        "untouched archive must survive the control resume"
+    );
+    drop(held);
+    let _ = fs::remove_dir_all(&dir);
+}
+
 // RB-16: giving up on interrupted post-processing must be visible on the row (hash/
 // extraction were requested but abandoned), not just in the log.
 #[tokio::test]
@@ -1698,6 +1916,7 @@ async fn finalize_on_disk_keeps_meta_on_metadata_error() {
     let shutting_down = Arc::new(AtomicBool::new(false));
     let power_firing = Arc::new(AtomicBool::new(false));
     let final_flush_done = Arc::new(AtomicBool::new(false));
+    let (_tx, running_rx) = watch::channel(StopReason::Running);
     let (_returned, result) = finalize_on_disk(
         &engine.state,
         item,
@@ -1705,6 +1924,8 @@ async fn finalize_on_disk_keeps_meta_on_metadata_error() {
         &shutting_down,
         &power_firing,
         &final_flush_done,
+        &running_rx,
+        &|| {},
     );
     match result {
         Err(TaskAbort::Failed(msg)) => assert!(
@@ -1717,5 +1938,365 @@ async fn finalize_on_disk_keeps_meta_on_metadata_error() {
         meta_path.exists(),
         ".meta must not be deleted on metadata() error"
     );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// LG-R16-001: the resume decision must use the `.part` length re-stat'ed
+// after the probe, not the snapshot taken before it. A `.part` that shrinks
+// or disappears between the original stat and the decision fails the gate
+// (fresh-start arm discards meta + part) instead of resuming into
+// zero-filled gaps.
+#[tokio::test]
+async fn resume_gate_uses_fresh_part_len_not_the_pre_probe_snapshot() {
+    let dir = fresh_dir("resume_restat");
+    let part_path = dir.join("payload.bin.leanget.part");
+    fs::write(&part_path, b"0123456789").expect("write part");
+    let meta = PartMeta {
+        url: "https://example.com/payload.bin".to_string(),
+        etag: None,
+        last_modified: None,
+        total_bytes: Some(10),
+        supports_ranges: true,
+        segments: Vec::new(),
+    };
+    assert!(
+        resume_meta_matches_part_len(&meta, fresh_part_len_of(part_path.clone()).await),
+        "untouched .part of meta length resumes"
+    );
+    fs::write(&part_path, b"four").expect("truncate part");
+    assert!(
+        !resume_meta_matches_part_len(&meta, fresh_part_len_of(part_path.clone()).await),
+        "shrunk .part must not resume against the stale length"
+    );
+    fs::remove_file(&part_path).expect("delete part");
+    assert!(
+        !resume_meta_matches_part_len(&meta, fresh_part_len_of(part_path.clone()).await),
+        "deleted .part must not resume"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// LG-R16-003: the hash/extract cancel watcher must also fire on a
+// shutdown/flush gate (polled, since gates are plain atomics), while a plain
+// Pause still never sets the flag (LG-001) and a later explicit cancel does.
+#[tokio::test]
+async fn cancel_watcher_fires_on_gate_but_not_on_pause() {
+    async fn flag_within(flag: &AtomicBool, timeout: Duration) -> bool {
+        let deadline = std::time::Instant::now() + timeout;
+        while std::time::Instant::now() < deadline {
+            if flag.load(Ordering::SeqCst) {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        flag.load(Ordering::SeqCst)
+    }
+
+    let (tx, rx) = watch::channel(StopReason::Running);
+    let flag = Arc::new(AtomicBool::new(false));
+    let gate = Arc::new(AtomicBool::new(false));
+    let watcher = spawn_cancel_watcher(&rx, Arc::clone(&flag), vec![Arc::clone(&gate)]);
+    tx.send(StopReason::Pause).expect("send Pause");
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    assert!(
+        !flag.load(Ordering::SeqCst),
+        "Pause must never cancel post-processing (LG-001)"
+    );
+    gate.store(true, Ordering::SeqCst);
+    assert!(
+        flag_within(&flag, Duration::from_secs(2)).await,
+        "a fired gate must set the cancel flag within a poll tick"
+    );
+    let _ = tokio::time::timeout(Duration::from_secs(2), watcher).await;
+
+    let (tx, rx) = watch::channel(StopReason::Running);
+    let flag = Arc::new(AtomicBool::new(false));
+    let watcher = spawn_cancel_watcher(&rx, Arc::clone(&flag), Vec::new());
+    tx.send(StopReason::Pause).expect("send Pause");
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert!(
+        !flag.load(Ordering::SeqCst),
+        "Pause alone must not set the flag"
+    );
+    tx.send(StopReason::CancelPostProcessing)
+        .expect("send explicit cancel");
+    assert!(
+        flag_within(&flag, Duration::from_secs(2)).await,
+        "an explicit cancel after a Pause must still set the flag"
+    );
+    let _ = tokio::time::timeout(Duration::from_secs(2), watcher).await;
+}
+
+// LG-R16-004: a Pause claimed before finalize must publish nothing, remove
+// any claim placeholder/marker, and leave .part/.meta intact.
+#[tokio::test]
+async fn finalize_with_pause_claimed_publishes_nothing_and_keeps_part() {
+    let dir = fresh_dir("finalize_pause");
+    let engine = engine_for(&dir, |_| {});
+    let mut item = item_for_hash("payload.bin");
+    item.target_path = dir.join("payload.bin");
+    item.part_path = dir.join("payload.bin.leanget.part");
+    item.meta_path = dir.join("payload.bin.leanget.meta");
+    item.total_bytes = Some(16);
+    let target_path = item.target_path.clone();
+    let part_path = item.part_path.clone();
+    let meta_path = item.meta_path.clone();
+    let marker = DownloadEngine::claim_marker_for(&target_path);
+    fs::write(&part_path, b"complete payload").expect("write part");
+    fs::write(&meta_path, b"meta").expect("write meta");
+
+    let shutting_down = Arc::new(AtomicBool::new(false));
+    let power_firing = Arc::new(AtomicBool::new(false));
+    let final_flush_done = Arc::new(AtomicBool::new(false));
+    let (_tx, pause_rx) = watch::channel(StopReason::Pause);
+    let (_returned, result) = finalize_on_disk(
+        &engine.state,
+        item,
+        false,
+        &shutting_down,
+        &power_firing,
+        &final_flush_done,
+        &pause_rx,
+        &|| {},
+    );
+    assert!(
+        matches!(result, Err(TaskAbort::Paused)),
+        "pause during finalize must surface as Paused"
+    );
+    assert_eq!(
+        fs::read(&part_path).expect("part read"),
+        b"complete payload",
+        ".part must stay intact"
+    );
+    assert!(meta_path.exists(), ".meta must stay intact");
+    assert!(!target_path.exists(), "nothing may be published");
+    assert!(!marker.exists(), "no claim marker may linger");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// LG-R17-003 (RACER verifier gap): a Pause claimed after the claim (post-claim
+// checkpoint, before the MOTW write) must publish nothing, remove the claim
+// placeholder + marker it just created, and leave .part/.meta intact. The
+// mid-claim hold needs no production hook: with a foreign file already at the
+// target, the claim's dedup branch blocks in `reserved_target_names_in` on the
+// state lock, which this test holds on the main thread while a second thread
+// runs `finalize_on_disk`; the Pause lands before that lock is released, so the
+// finalize thread can only resume into the post-claim checkpoint.
+#[tokio::test]
+async fn finalize_pause_claimed_after_claim_publishes_nothing_and_keeps_part() {
+    let dir = fresh_dir("finalize_pause_after_claim");
+    let engine = engine_for(&dir, |_| {});
+    let mut item = item_for_hash("payload.bin");
+    item.target_path = dir.join("payload.bin");
+    item.part_path = dir.join("payload.bin.leanget.part");
+    item.meta_path = dir.join("payload.bin.leanget.meta");
+    item.total_bytes = Some(16);
+    let target_path = item.target_path.clone();
+    let part_path = item.part_path.clone();
+    let meta_path = item.meta_path.clone();
+    // Foreign file at the target: `create_new` fails, no claim marker matches,
+    // and the claim must deduplicate through the state lock held below.
+    fs::write(&target_path, b"foreign").expect("write foreign target");
+    fs::write(&part_path, b"complete payload").expect("write part");
+    fs::write(&meta_path, b"meta").expect("write meta");
+    let deduped_path = dir.join("payload (1).bin");
+    let deduped_marker = DownloadEngine::claim_marker_for(&deduped_path);
+    let target_marker = DownloadEngine::claim_marker_for(&target_path);
+
+    let shutting_down = Arc::new(AtomicBool::new(false));
+    let power_firing = Arc::new(AtomicBool::new(false));
+    let final_flush_done = Arc::new(AtomicBool::new(false));
+    let (pause_tx, pause_rx) = watch::channel(StopReason::Running);
+    let state = Arc::clone(&engine.state);
+    let state_guard = engine.state.lock().expect("hold state lock");
+    let finalize = std::thread::spawn(move || {
+        finalize_on_disk(
+            &state,
+            item,
+            false,
+            &shutting_down,
+            &power_firing,
+            &final_flush_done,
+            &pause_rx,
+            &|| {},
+        )
+    });
+    // Give the finalize thread ample time to pass the initial checkpoint and
+    // block inside the claim on the held state lock, then claim the Pause.
+    std::thread::sleep(Duration::from_millis(500));
+    pause_tx.send(StopReason::Pause).expect("send Pause");
+    drop(state_guard);
+    let (returned, result) = finalize.join().expect("finalize thread");
+
+    assert!(
+        matches!(result, Err(TaskAbort::Paused)),
+        "pause after the claim must surface as Paused"
+    );
+    assert_eq!(
+        returned.target_path, target_path,
+        "the post-claim abort must return the pre-claim item, not the deduped claim"
+    );
+    assert_eq!(
+        fs::read(&part_path).expect("part read"),
+        b"complete payload",
+        ".part must stay intact"
+    );
+    assert!(meta_path.exists(), ".meta must stay intact");
+    assert_eq!(
+        fs::read(&target_path).expect("target read"),
+        b"foreign",
+        "the foreign file at the target must stay untouched"
+    );
+    assert!(
+        !deduped_path.exists(),
+        "the claim placeholder for the deduped name must be removed"
+    );
+    assert!(
+        !deduped_marker.exists(),
+        "the claim marker for the deduped name must be removed"
+    );
+    assert!(!target_marker.exists(), "no claim marker may linger");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// LG-R19-002: when the claim dedupes (foreign file at the target), the deduped
+// target must be persisted to state.toml BEFORE the rename publishes it —
+// the persist hook must observe .part/.meta still present and the deduped
+// target still a 0-byte placeholder, and the snapshot it writes must already
+// name the deduped target. A crash after that hook (rename/meta-delete window)
+// then resurrects the deduped mapping, not the pre-claim one.
+#[tokio::test]
+async fn finalize_persists_deduped_target_before_rename() {
+    let dir = fresh_dir("finalize_claim_persist");
+    let engine = engine_for(&dir, |_| {});
+    let mut item = item_for_hash("payload.bin");
+    item.target_path = dir.join("payload.bin");
+    item.part_path = dir.join("payload.bin.leanget.part");
+    item.meta_path = dir.join("payload.bin.leanget.meta");
+    item.total_bytes = Some(16);
+    let target_path = item.target_path.clone();
+    let part_path = item.part_path.clone();
+    let meta_path = item.meta_path.clone();
+    let deduped_path = dir.join("payload (1).bin");
+    fs::write(&target_path, b"foreign").expect("write foreign target");
+    fs::write(&part_path, b"complete payload").expect("write part");
+    fs::write(&meta_path, b"meta").expect("write meta");
+    // Register the row the way intake would (engine_for starts empty), so the
+    // persist snapshot has a row whose target the claim can rewrite.
+    {
+        let mut guard = engine.state.lock().expect("state lock");
+        Arc::make_mut(&mut guard.items).push_front(Arc::new(item.clone()));
+    }
+
+    let before_rename = Arc::new(AtomicBool::new(false));
+    let snapshot_names_deduped = Arc::new(AtomicBool::new(false));
+    let real_persist = engine.state_persister.persist_callback();
+    let hook = {
+        let before_rename = Arc::clone(&before_rename);
+        let snapshot_names_deduped = Arc::clone(&snapshot_names_deduped);
+        let part_path = part_path.clone();
+        let meta_path = meta_path.clone();
+        let deduped_path = deduped_path.clone();
+        let state_file = dir.join("state.toml");
+        move || {
+            before_rename.store(
+                part_path.exists()
+                    && meta_path.exists()
+                    && fs::metadata(&deduped_path).is_ok_and(|m| m.is_file() && m.len() == 0),
+                Ordering::SeqCst,
+            );
+            real_persist();
+            snapshot_names_deduped.store(
+                fs::read_to_string(&state_file).is_ok_and(|text| text.contains("payload (1).bin")),
+                Ordering::SeqCst,
+            );
+        }
+    };
+
+    let shutting_down = Arc::new(AtomicBool::new(false));
+    let power_firing = Arc::new(AtomicBool::new(false));
+    let final_flush_done = Arc::new(AtomicBool::new(false));
+    let (_tx, running_rx) = watch::channel(StopReason::Running);
+    let (returned, result) = finalize_on_disk(
+        &engine.state,
+        item,
+        false,
+        &shutting_down,
+        &power_firing,
+        &final_flush_done,
+        &running_rx,
+        &hook,
+    );
+    assert!(result.is_ok(), "finalize must succeed");
+    assert_eq!(returned.target_path, deduped_path);
+    assert!(
+        before_rename.load(Ordering::SeqCst),
+        "persist hook must run before the rename (part/meta intact, placeholder only)"
+    );
+    assert!(
+        snapshot_names_deduped.load(Ordering::SeqCst),
+        "the pre-rename snapshot must already name the deduped target"
+    );
+    assert_eq!(
+        fs::read(&deduped_path).expect("deduped read"),
+        b"complete payload"
+    );
+    assert_eq!(
+        fs::read(&target_path).expect("foreign read"),
+        b"foreign",
+        "the foreign file at the original target must stay untouched"
+    );
+    drop(engine);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// LG-R16-002: `recycle_after_extract` is computed before the extraction
+// persist; a cancel claimed while held at the post-extract gate (watcher
+// already aborted) must still keep the archive on disk.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recycle_is_skipped_when_cancelled_after_extract_persist() {
+    let dir = fresh_dir("recycle_cancel_after_extract");
+    let source = dir.join("source.bin");
+    write_test_zip(&source, &[("inner.txt", b"inner payload")], &[]);
+    let body = fs::read(&source).expect("zip bytes");
+    let digest = crate::core::hash::compute_sha256_hex(&source).expect("digest");
+    let (url, _log, _server) = spawn_script_server(ranged_handler(body.clone(), "")).await;
+    let engine = engine_for(&dir, |cfg| {
+        cfg.auto_extract_zip = true;
+        cfg.recycle_archive_after_extract = true;
+    });
+    let gate = Arc::new(PostProcessingGate::default());
+    *engine.post_extract_gate.lock().expect("gate") = Some(Arc::clone(&gate));
+    engine
+        .add_download(AddDownloadRequest {
+            url,
+            filename: Some("bundle.zip".to_string()),
+            expected_sha256: Some(digest),
+            ..Default::default()
+        })
+        .expect("add");
+    tokio::time::timeout(Duration::from_secs(10), gate.reached.notified())
+        .await
+        .expect("extraction outcome persisted");
+
+    let id = engine.snapshot().items[0].id;
+    engine.cancel_post_processing(id);
+    gate.release.notify_one();
+    {
+        let engine = Arc::clone(&engine);
+        tokio::task::spawn_blocking(move || engine.wait_for_active_tasks(Duration::from_secs(10)))
+            .await
+            .expect("waiter");
+    }
+
+    assert!(
+        dir.join("bundle").join("inner.txt").is_file(),
+        "extraction itself completed before the cancel"
+    );
+    assert!(
+        dir.join("bundle.zip").exists(),
+        "archive must be kept when the cancel lands before the recycle"
+    );
+    drop(engine);
     let _ = fs::remove_dir_all(&dir);
 }

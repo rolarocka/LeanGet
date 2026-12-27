@@ -2,7 +2,7 @@
 
 // Node test for the Batch Grabber size splitter. Run: node extension/batch.test.js
 const assert = require("node:assert");
-const { splitBatchBySize, sendBatches, BATCH_BUDGET_BYTES } = require("./batch.js");
+const { splitBatchBySize, sendBatches, BATCH_BUDGET_BYTES, MAX_BATCH_ITEMS } = require("./batch.js");
 
 const NATIVE_CAP_BYTES = 256 * 1024;
 const cookie = "session=" + "a".repeat(2000);
@@ -47,6 +47,24 @@ assert.strictEqual(
 );
 assert.deepStrictEqual(withHuge.skippedUrls, ["https://example.com/huge.bin"]);
 
+// LG-R19-003: the per-batch count cap lives inside the splitter, so even tiny
+// items can never produce a batch over MAX_BATCH_ITEMS (200).
+{
+  assert.strictEqual(MAX_BATCH_ITEMS, 200);
+  const tiny = Array.from({ length: 250 }, (_, i) => ({
+    url: `https://example.com/tiny-${i}.bin`,
+  }));
+  const tinyBatches = splitBatchBySize(tiny, BATCH_BUDGET_BYTES);
+  assert.ok(tinyBatches.length >= 2, "250 tiny items must split into >=2 batches");
+  for (const batch of tinyBatches) {
+    assert.ok(batch.length <= MAX_BATCH_ITEMS, `batch of ${batch.length} exceeds count cap`);
+  }
+  assert.strictEqual(
+    tinyBatches.reduce((count, batch) => count + batch.length, 0),
+    tiny.length,
+    "count-cap splitting must not drop or duplicate items"
+  );
+}
 // Multi-byte UTF-8 (LG-049): sizes are UTF-8 bytes, not JS string length. This item
 // is ~90k code units (under the budget as characters) but ~180k UTF-8 bytes (over
 // it), so byte-accurate splitting must skip it where char-counting would keep it.
@@ -78,6 +96,7 @@ assert.deepStrictEqual(unicodeSplit.skippedUrls, ["https://example.com/unicode.b
     ok: false,
     error: "pipe busy",
     accepted: 3,
+        alreadyQueuedCount: 0,
     queuedUrls: ["https://a/1", "https://a/2", "https://a/4"],
   });
   const all = await sendBatches(parts, async () => ({ ok: true }));
@@ -106,6 +125,7 @@ assert.deepStrictEqual(unicodeSplit.skippedUrls, ["https://example.com/unicode.b
     ok: false,
     error: "queued 2 of 3 downloads (1 failed: bad url)",
     accepted: 2,
+        alreadyQueuedCount: 0,
     queuedUrls: ["https://a/1", "https://a/2"],
   });
   assert.strictEqual(serverPartial.accepted, serverPartial.queuedUrls.length);
@@ -118,6 +138,7 @@ assert.deepStrictEqual(unicodeSplit.skippedUrls, ["https://example.com/unicode.b
     ok: false,
     error: "1 item(s) could not be queued",
     accepted: 1,
+        alreadyQueuedCount: 0,
     queuedUrls: ["https://a/1"],
   });
   assert.strictEqual(okWithFailed.accepted, okWithFailed.queuedUrls.length);
@@ -136,6 +157,7 @@ assert.deepStrictEqual(unicodeSplit.skippedUrls, ["https://example.com/unicode.b
     ok: false,
     error: "queued 2 of 3 downloads (1 failed: bad url)",
     accepted: 2,
+        alreadyQueuedCount: 0,
     queuedUrls: [],
   });
   // The snake_case wire spelling is accepted too.
@@ -154,6 +176,7 @@ assert.deepStrictEqual(unicodeSplit.skippedUrls, ["https://example.com/unicode.b
     ok: true,
     error: null,
     accepted: 2,
+        alreadyQueuedCount: 0,
     queuedUrls: ["https://a/1", "https://a/2"],
   });
   // Hostile list: a foreign URL and an over-count duplicate are dropped by
@@ -172,6 +195,7 @@ assert.deepStrictEqual(unicodeSplit.skippedUrls, ["https://example.com/unicode.b
     ok: false,
     error: "1 item(s) could not be queued",
     accepted: 1,
+        alreadyQueuedCount: 0,
     queuedUrls: ["https://a/1"],
   });
   assert.strictEqual(hostile.accepted, hostile.queuedUrls.length);
@@ -204,8 +228,38 @@ assert.deepStrictEqual(unicodeSplit.skippedUrls, ["https://example.com/unicode.b
     ok: false,
     error: "queued 1 of 3 downloads (2 failed)",
     accepted: 1,
+        alreadyQueuedCount: 0,
     queuedUrls: [],
   });
+  // LG-R15-006: newer host splits added (created) from already_queued_count
+  // (deduped). accepted stays the confirmed-queued total and queuedUrls
+  // still names every landed URL, but the dedup share is reported apart.
+  const dedupedBatch = await sendBatches(
+    [[{ url: "https://a/1" }, { url: "https://a/2" }, { url: "https://a/3" }]],
+    async () => ({
+      ok: true,
+      added: 1,
+      already_queued_count: 2,
+      failed: 0,
+      queuedUrls: ["https://a/1", "https://a/2", "https://a/3"],
+    })
+  );
+  assert.deepStrictEqual(dedupedBatch, {
+    ok: true,
+    error: null,
+    accepted: 3,
+    alreadyQueuedCount: 2,
+    queuedUrls: ["https://a/1", "https://a/2", "https://a/3"],
+  });
+  // Counts-only dedup reply (no URL list): accepted is added+already, and an
+  // all-duplicates batch is still a full success.
+  const dedupOnly = await sendBatches(
+    [[{ url: "https://a/1" }]],
+    async () => ({ ok: true, added: 0, alreadyQueuedCount: 1, failed: 0 })
+  );
+  assert.strictEqual(dedupOnly.ok, true);
+  assert.strictEqual(dedupOnly.accepted, 1);
+  assert.strictEqual(dedupOnly.alreadyQueuedCount, 1);
   console.log("batch send test PASS");
 })().catch((err) => {
   console.error(err);

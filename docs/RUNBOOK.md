@@ -5,14 +5,14 @@ checked for personal data, what went wrong before, and what is still open. Read 
 [AGENTS.md](../AGENTS.md) (coding rules) and [INDEX.md](../INDEX.md) (file map). Keep this file
 current: when you change a process or learn a trap, update it in the same commit.
 
-_Last updated: 2026-12-26 (v0.5.4 published on GitHub Actions run `51860038313` from `e5efa3c`: duplicate keyboard activation fix across UI controls, opt-in `chaos-hook` test harness added on `main`; Cloudflare Pages deployed to `leanget.pages.dev` as `d127595a-8d4a-43f3-b5f2-4979fb0b6f78`, live byte-match verified).
+_Last updated: 2026-12-27 (v1.0.0 landing: the R10-R21 integration branch is merged to `main` with the 1.0.0 version bump; merged-tree gates green before landing, see `docs/HANDOFF-PC-R21.md` section 7. Previous: 2026-12-26 (v0.5.4 published on GitHub Actions run `51860038313` from `e5efa3c`: duplicate keyboard activation fix across UI controls, opt-in `chaos-hook` test harness added on `main`; Cloudflare Pages deployed to `leanget.pages.dev` as `d127595a-8d4a-43f3-b5f2-4979fb0b6f78`, live byte-match verified).
 Previous: 2026-12-23 (v0.5.3 published on GitHub Actions run `51282381446` from `ef1f1f2`)._
 
 ## 1. Status snapshot
 
 | Item | State |
 |---|---|
-| Version | `main` is at **0.5.4**; GitHub Release **v0.5.4** is published 2026-12-25 (annotated tag `v0.5.4` -> `e5efa3c`, GitHub Actions run `51860038313`), marked *Latest*: Setup SHA-256 `5fd16c53…`, portable ZIP `413af0d3…`, full nupkg `e341dcec…`, delta 0.5.3->0.5.4 `dfab7984…`, all 9 digests verified against `SHA256SUMS.txt` (0 mismatches), `releases.win.json.sig` verified offline against the pinned Ed25519 key in `src/core/app_update.rs`. Earlier releases: **v0.5.3** (2026-12-23, tag `v0.5.3` -> `ef1f1f2`, run `51282381446`, Setup `4661bcba…`, portable ZIP `fa639bb1…` (smoke exit `0`), full nupkg `269fc88f…`, delta 0.5.2->0.5.3 `435b0b99…`, interactive in-app delta update 0.5.2->0.5.3 confirmed working by owner 2026-12-23), **v0.5.2** (2026-12-21, tag `v0.5.2` -> `c35f4d2`, run `50820649819`, Setup `327d1a11…`, portable ZIP `23ff5dce…`, full nupkg `71a75783…`, delta 0.5.1->0.5.2 `80caa148…`), **v0.5.1** (2026-12-20, tag `v0.5.1` -> `ce542a6`, run `50671916247`, Setup `bd3e3feb…`, portable ZIP `7fc9a743…`, full nupkg `36276d1c…`, delta 0.5.0->0.5.1 `cbe775ac…`), **v0.5.0** (2026-12-19, tag `v0.5.0` -> `af40f3c`, run `50471774156`, Setup `cfbe87e0…`, portable ZIP `54497c7f…`, full nupkg `b1a58f16…`, delta 0.1.14->0.5.0 `86672083…`), **v0.1.14** (2026-12-18, tag `v0.1.14` -> `c5bbb08`, run `50190838425`, Setup `b2a858d9…`, section 102; Winget PR #510225 points here), **v0.1.13** (2026-12-16, tag `v0.1.13` -> `edf7181`, section 100), **v0.1.12** (2026-12-16, tag `v0.1.12` -> `72bb0ff`, section 99), **v0.1.11** (2026-12-16, tag `v0.1.11` -> `9861c0b`, section 98), **v0.1.10** (2026-12-15, tag `v0.1.10` -> `a9a06ec`, section 96; contains 0.1.8 and 0.1.9), **v0.1.7** (2026-12-06, tag `v0.1.7` -> `a29451e`, section 23; contains 0.1.5 and 0.1.6), `v0.1.4` (2026-12-02, `45a6bb2`, Setup `959a4117.e11baf`) and `v0.1.0`-`v0.1.3` (0.1.0-0.1.2 need the VC++ runtime, section 10). Version sites: `Cargo.toml`, `Cargo.lock`, extension `manifest.json`, `website/index.html`. |
+| Version | `main` is at **1.0.0** (2026-12-27 landing of the R10-R21 integration branch; earlier line: **0.5.4**; GitHub Release **v0.5.4** is published 2026-12-25 (annotated tag `v0.5.4` -> `e5efa3c`, GitHub Actions run `51860038313`), marked *Latest*: Setup SHA-256 `5fd16c53…`, portable ZIP `413af0d3…`, full nupkg `e341dcec…`, delta 0.5.3->0.5.4 `dfab7984…`, all 9 digests verified against `SHA256SUMS.txt` (0 mismatches), `releases.win.json.sig` verified offline against the pinned Ed25519 key in `src/core/app_update.rs`. Earlier releases: **v0.5.3** (2026-12-23, tag `v0.5.3` -> `ef1f1f2`, run `51282381446`, Setup `4661bcba…`, portable ZIP `fa639bb1…` (smoke exit `0`), full nupkg `269fc88f…`, delta 0.5.2->0.5.3 `435b0b99…`, interactive in-app delta update 0.5.2->0.5.3 confirmed working by owner 2026-12-23), **v0.5.2** (2026-12-21, tag `v0.5.2` -> `c35f4d2`, run `50820649819`, Setup `327d1a11…`, portable ZIP `23ff5dce…`, full nupkg `71a75783…`, delta 0.5.1->0.5.2 `80caa148…`), **v0.5.1** (2026-12-20, tag `v0.5.1` -> `ce542a6`, run `50671916247`, Setup `bd3e3feb…`, portable ZIP `7fc9a743…`, full nupkg `36276d1c…`, delta 0.5.0->0.5.1 `cbe775ac…`), **v0.5.0** (2026-12-19, tag `v0.5.0` -> `af40f3c`, run `50471774156`, Setup `cfbe87e0…`, portable ZIP `54497c7f…`, full nupkg `b1a58f16…`, delta 0.1.14->0.5.0 `86672083…`), **v0.1.14** (2026-12-18, tag `v0.1.14` -> `c5bbb08`, run `50190838425`, Setup `b2a858d9…`, section 102; Winget PR #510225 points here), **v0.1.13** (2026-12-16, tag `v0.1.13` -> `edf7181`, section 100), **v0.1.12** (2026-12-16, tag `v0.1.12` -> `72bb0ff`, section 99), **v0.1.11** (2026-12-16, tag `v0.1.11` -> `9861c0b`, section 98), **v0.1.10** (2026-12-15, tag `v0.1.10` -> `a9a06ec`, section 96; contains 0.1.8 and 0.1.9), **v0.1.7** (2026-12-06, tag `v0.1.7` -> `a29451e`, section 23; contains 0.1.5 and 0.1.6), `v0.1.4` (2026-12-02, `45a6bb2`, Setup `959a4117.e11baf`) and `v0.1.0`-`v0.1.3` (0.1.0-0.1.2 need the VC++ runtime, section 10). Version sites: `Cargo.toml`, `Cargo.lock`, extension `manifest.json`, `website/index.html`. |
 | Repository | GitHub `rolarocka/LeanGet`, public 2026-12-15..2026-12-17 (Gate 1, section 96), private 2026-12-17..2026-12-18 (section 101), **public again since 2026-12-18**: anonymous `releases/latest/download/…` answers 302 and `api.github.com/repos/rolarocka/LeanGet/releases/latest` 200 (verified 2026-12-18), so the in-app update check reaches the live feed and store submission is no longer blocked on a public privacy URL. Rulesets: `Protect main` (`id: 29827124`, `deletion` + `non_fast_forward`, active) and `Protect release tags` (`id: 30303384`, `refs/tags/v*`, `deletion` + `non_fast_forward`, active). Only `main` exists; work lands there directly (section 2). |
 | GitHub Actions | **Working (CI + Release).** `.github/workflows/ci.yml` runs lightweight verification (`fmt`, whitespace, `clippy`, `cargo test`, 10 Node suites) on every push to `main` and PR (`actions/checkout@v7.0.1` on Node 24, verified green with 0 annotations in run `50470679619`). `.github/workflows/release.yml` runs on `v*` tags (plus dry-run `workflow_dispatch`): refuses to replace already-published release assets (AIO P2-2), records the source commit in `SHA256SUMS.txt`, signs the Velopack feed with `LEANGET_FEED_SIGNING_KEY`, and isolates `contents: write` in `publish-windows` (verified on `v0.1.14`, run `50190838425`, `docs/history/2026.md` section 102). |
 | Release assets | `LeanGet.App-win-Setup.exe`, `LeanGet.App-<version>-full.nupkg` (plus `-delta.nupkg` when the previous Velopack release could be downloaded), `releases.win.json`, `assets.win.json`, `RELEASES`, `LeanGet-v<version>-win64-portable.zip`, `SHA256SUMS.txt`, built by `packaging/release-local.ps1`. The standalone exe is no longer published (decided 2026-12-01). |
@@ -131,7 +131,7 @@ If `leanget.exe` is running (tray), `cargo build --release` fails with `os error
 `target\` grows without bound (about 40 GB on 2026-12-02, most of it `target\debug`). Deleting it,
 or running `cargo clean`, is safe; the next build compiles everything again.
 
-## 4. Release process (local, while Actions is unavailable)
+## 4. Release process (CI on version tags; the local script is a fallback mirror)
 
 > **In-app updates need a public feed.** The repository is public again since 2026-12-18:
 > anonymous `releases/latest/download/…` (302) and `api.github.com/…/releases/latest` (200)
@@ -149,7 +149,26 @@ or running `cargo clean`, is safe; the next build compiles everything again.
    `extension/manifest.json` (a mismatch was shipped once, section 21),
    rename the `CHANGELOG.md` `[Unreleased]` section to the new version, refresh the section 1
    status snapshot, commit and push `main`.
-2. Build and package:
+2. **Release via CI (the release path).** Tag the built commit (annotated tag, `v` + `Cargo.toml`
+   version) and push it:
+   ```powershell
+   git tag -a v0.1.1 -m "LeanGet 0.1.1" <commit>; git push origin v0.1.1
+   ```
+   `.github/workflows/release.yml` then builds, tests (clippy, `cargo test`, every Node suite),
+   checks license freshness, builds release binaries, scans for static-C-runtime imports, runs the
+   portable and tray smokes, packs the portable ZIP and Velopack installer, signs the feed, verifies
+   it (`packaging\verify-release-feed.ps1`), checksums everything and publishes. It fails up front
+   when the tag, `Cargo.toml`, `extension/manifest.json`, the `CHANGELOG.md` section or the Velopack
+   pin disagree. Published assets are immutable **in the workflow itself**: a step refuses a tag whose
+   release already has assets, and the publish step uploads with `overwrite_files: false` — a re-push
+   can never replace same-name assets. So never publish the same tag twice from two paths: CI *or*
+   the local fallback (step 3/4), once. If Actions is blocked (e.g. "recent account payments have
+   failed or your spending limit needs to be increased"), use the local fallback below and do not
+   push the tag until the local publish is done; if the tag is already pushed, cancel the CI run
+   before its publish job or let its refuse-existing-assets gate stop it.
+3. **Fallback only — local mirror build.** `packaging\release-local.ps1` mirrors `release.yml`
+   locally for when Actions is unavailable; it is not a second release path for a tag CI already
+   published:
    ```powershell
    pwsh -File packaging\release-local.ps1            # lint, tests, clean build, scan, portable ZIP, Velopack Setup, checksums, smoke test
    ```
@@ -199,8 +218,9 @@ or running `cargo clean`, is safe; the next build compiles everything again.
 
 What the user sees on GitHub: no setting is needed. The newest published, non-draft,
 non-prerelease release gets the "Latest" label in the repository sidebar. Keep the tag equal to the
-`Cargo.toml` version because the in-app update check compares the two. A CI step that fails when
-the tag and `Cargo.toml` disagree would be a sensible addition to `release.yml`.
+`Cargo.toml` version because the in-app update check compares the two — CI enforces this (the
+"Tag must match Cargo.toml version" step in `release.yml` fails the run when tag, `Cargo.toml`,
+manifest, changelog section or Velopack pin disagree).
 
 ## 5. Personal-data audit (run before making the repository public, and after big changes)
 
@@ -354,17 +374,24 @@ attempt's error is kept in the log only (`a_successful_window_retry_is_not_repor
 > mirrors GPUI's calls is in `%TEMP%\dxprobe` (`dxprobe.exe`); run it inside the sandbox to see
 > which single call fails.
 
+**No screen-reader names in GPUI 0.2.2 (checked 2026-12-27, R11 slice D).** The vendored
+gpui-0.2.2 sources expose no accessibility surface: no role/name/label setters on elements
+(`div`, `Stateful<Div>`, icon buttons), and no UIA/MSAA/AT-SPI/AccessKit bridge in the
+platform layer (the only "msaa" hits are MSAA antialiasing textures). `.tooltip(...)` is a
+visual hover aid, not announced by assistive tech, and `EntityInputHandler` is text-input
+plumbing, not a11y. Icon-only controls (mini pause/expand/hide, row delete via
+`row_icon_button`) therefore have no accessible name at runtime; they rely on their hover
+tooltip plus the keyboard focus ring. Revisit when GPUI ships an a11y API - do not fake
+names with invisible text, which screen readers in this stack cannot reach either.
+
 ## 10. Decisions and open items
 
 - UI review (2026-11-28) was applied except: the "two blues" finding was withdrawn (primary button
   and accent are one family at two tonal steps, by design); the sparkline in the status bar was kept.
 - Version history in `CHANGELOG.md`: `0.1.0-dev` is the first internal build, `0.1.0` is the first
   published release.
-- Possible next steps: re-run the release through Actions once the quota is back (the workflow
-  packs the same files as `release-local.ps1`; the tag/version check is now in `release.yml`);
-  make the repository public when the owner says so (run section 5
-  again first); after that, verify the in-app update check finds the newest release.
-- **Resolved by the 0.1.5 hardening pass (section 21), not yet verified live:** the persister-hang
+- Landing record (2026-12-27): `origin/main` (0.5.4) merged into `rolarocka/leanget-integration-r10`, gates fixed up (CI clippy 1.100.1 + elevated-runner DACL tests + unreachable zbus advisory documented in `.cargo/audit.toml`), version bumped to 1.0.0 (Cargo/manifest/website/CHANGELOG), full `.\scripts\verify.ps1` green on the bumped tree, then merged to `main` and tagged `v1.0.0`. Section-4 manual checks (elevated DACL, live junction plants, tray/FUS, Velopack delta fixture) remain UNVERIFIED-BLOCKED - see `docs/WINDOWS-VERIFICATION.md` section 10. Record-sealing extension stays a documented R22 follow-up; `mainExe` pinning waits for a real fixture manifest.
+- **Resolved by the 0.1.5 hardening pass (section 21), unit-tested and covered by the 2026-12-27 merged-tree gates, but not yet verified live:** the persister-hang
   item from section 13 (shutdown now detaches a wedged fsync after the flush timeout) and the
   "Remote ZIP buffers one entry" item from section 18 (entries stream through a bounded channel;
   per-entry size cap unchanged).
@@ -374,7 +401,7 @@ attempt's error is kept in the log only (`a_successful_window_retry_is_not_repor
   former `INSTALLER-PLAN.md` was removed in the Dec 2026 cleanup and survives in git history). The
   0.1.12 -> 0.1.13 delta package was applied through LeanGet's real exit path in Windows Sandbox
   on 2026-12-16 (section 1); the Settings -> Updates click path (Check / Download / Restart to
-  update) is still UNVERIFIED. Releases ship the Setup
+  update) was confirmed working by the owner on 2026-12-23 (section 1). Releases ship the Setup
   and the portable ZIP; the standalone exe was dropped on 2026-12-01. Velopack spike passed in
   Windows Sandbox on 2026-11-29.
 - **Fixed in 0.1.3: exes needed the VC++ runtime.** `leanget.exe` and

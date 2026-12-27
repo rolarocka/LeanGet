@@ -148,7 +148,9 @@ fn check_updates_blocking(engine: &DownloadEngine) -> UpdateUi {
             let checked = engine.runtime_handle().block_on(engine.check_for_updates());
             match checked {
                 Ok(info) if info.is_newer => UpdateUi::Release(info),
-                Ok(info) => UpdateUi::UpToDate(info.latest_tag),
+                // Up to date: show this binary's own version, never the feed
+                // tag (untrusted display text, here older or non-strict).
+                Ok(_info) => UpdateUi::UpToDate(env!("CARGO_PKG_VERSION").to_string()),
                 Err(err) => UpdateUi::Failed(err),
             }
         }
@@ -593,16 +595,16 @@ impl SettingsView {
             cx.notify();
             return;
         };
-        if start_h > 23 || end_h > 23 {
-            self.schedule_error = Some("Hours must be between 0 and 23".to_string());
+        // Out-of-range hours (e.g. 25) are rejected here, never wrapped % 24;
+        // `try_set_hours` is the single validation point shared with config load.
+        let mut sched = self.shared.config_snapshot().schedule;
+        if let Err(message) = sched.try_set_hours(start_h, end_h) {
+            self.schedule_error = Some(message);
             cx.notify();
             return;
         }
         self.schedule_error = None;
-        self.shared.update_config(|c| {
-            c.schedule.start_hour = start_h;
-            c.schedule.end_hour = end_h;
-        });
+        self.shared.update_config(|c| c.schedule = sched);
         let sched = self.shared.config_arc().schedule;
         self.shared.engine.set_schedule(sched);
         cx.notify();
@@ -921,7 +923,14 @@ impl SettingsView {
                 .spawn(async move {
                     let applied = shared.engine.set_proxy(next.as_deref());
                     if applied.is_ok() {
-                        shared.update_config(|c| c.proxy_url = next_for_config);
+                        // LG-R17-001: an explicit apply/clear is the only
+                        // user action that clears the unseal sentinel (and
+                        // its sealed-blob backup); unrelated saves keep both.
+                        shared.update_config(|c| {
+                            c.proxy_url = next_for_config;
+                            c.proxy_unseal_failed = false;
+                            c.proxy_sealed_blob_backup = None;
+                        });
                     }
                     applied
                 })
@@ -1349,6 +1358,69 @@ impl SettingsView {
         let save_error = SharedAppContext::last_config_error();
         let on_back: BackHandler = std::rc::Rc::new(on_back);
 
+        // LG-R15-008: persistent corrupt-backup recovery lines (the tray
+        // balloon is one-shot; this stays until dismissed, and dismissal
+        // persists per backup path in the config).
+        // Collect first: `focusable_chip` needs `&mut self`, so no `self.shared` borrow may
+        // live across the loop that builds the dismiss chips.
+        let corrupt_notices = self.shared.visible_corrupt_notices();
+        let mut corrupt_notice_els: Vec<gpui::Stateful<gpui::Div>> = Vec::new();
+        for (ix, notice) in corrupt_notices.into_iter().enumerate() {
+            let label = notice.kind.file_label();
+            let path = notice.backup_path.display().to_string();
+            let dismiss_notice = notice.clone();
+            let dismiss_chip = self.focusable_chip(
+                format!("corrupt-dismiss-{ix}"),
+                div()
+                    .id(SharedString::from(format!("corrupt-dismiss-{ix}")))
+                    .flex_none()
+                    .px_3()
+                    .py_1()
+                    .rounded_sm()
+                    .bg(theme.surface)
+                    .border_1()
+                    .border_color(theme.control_border)
+                    .text_size(px(13.0))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme.surface_hover))
+                    .active(|s| s.bg(theme.surface_hover).border_color(theme.accent))
+                    .child("Dismiss"),
+                false,
+                theme,
+                window,
+                cx,
+                move |this, window, cx| {
+                    this.shared.dismiss_corrupt_notice(&dismiss_notice);
+                    window.focus(&this.focus_handle);
+                    cx.notify();
+                },
+            );
+            corrupt_notice_els.push(
+                div()
+                    .id(SharedString::from(format!("corrupt-notice-{ix}")))
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .p_3()
+                    .rounded_sm()
+                    .bg(theme.surface_alt)
+                    .border_1()
+                    .border_color(theme.warning)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(13.0))
+                            .text_color(theme.text_primary)
+                            .child(format!(
+                                "{label} was corrupt and backed up to {path} \u{2014} \
+                                 defaults loaded; the next save writes a fresh {label}."
+                            )),
+                    )
+                    .child(dismiss_chip),
+            );
+        }
+
         div()
             .flex()
             .flex_col()
@@ -1464,6 +1536,7 @@ impl SettingsView {
                                         .child(format!("Could not save settings: {err}")),
                                 )
                             })
+                            .children(corrupt_notice_els)
                             .child(self.card_download(theme, &cfg, window, cx))
                             .child(self.card_speed_limit(theme, &cfg, window, cx))
                             .child(self.card_concurrency(theme, &cfg, window, cx))

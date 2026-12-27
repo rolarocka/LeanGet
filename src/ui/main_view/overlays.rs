@@ -8,6 +8,10 @@ use gpui::{
 use crate::core::model::{DownloadItem, DownloadStatus};
 use crate::ui::shell;
 use crate::ui::theme::{ThemeTokens, metrics};
+use crate::ui::zip_preview::{
+    ZIP_IDENTITY_UNVERIFIED_WARNING, ZipPreviewRowProjection, archive_identity_unverified,
+    unselectable_reason_suffix,
+};
 use crate::ui::{format_bytes, text_tooltip};
 
 use super::helpers::{HashVerifyState, ToggleAction, looks_like_zip_url, toggle_action};
@@ -24,6 +28,12 @@ impl MainView {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let focus_label = if focus_active {
+            crate::io::win32_tray::focus_menu_label(true, self.shared.focus_restore_limit_bps())
+        } else {
+            "Focus mode".to_string()
+        };
+        let current_bps = self.snapshot.speed_limit_bps;
         div()
                         .flex()
                         .flex_wrap()
@@ -36,7 +46,7 @@ impl MainView {
                         .border_t_1()
                         .border_color(theme.hairline)
                         .child(
-                            row_button(theme, "focus-mode-btn", "Focus mode")
+                            row_button(theme, "focus-mode-btn", focus_label)
                                 .when(focus_active, |el| {
                                     el.bg(theme.selection_bg)
                                         .border_color(theme.accent)
@@ -57,7 +67,19 @@ impl MainView {
                             |(ix, (pill_id, label, bps))| {
                             let pill_handle = pill_handles[ix].clone();
                             let pill_focused = pill_handle.is_focused(window);
-                            row_button(theme, SharedString::from(pill_id), label)
+                            let is_current = bps == current_bps;
+                            let pill_label =
+                                if is_current && !focus_active && bps == crate::ui::FOCUS_MODE_BPS {
+                                    format!("{label} \u{00B7} manual")
+                                } else {
+                                    label.to_string()
+                                };
+                            row_button(theme, SharedString::from(pill_id), pill_label)
+                                .when(is_current, |el| {
+                                    el.bg(theme.selection_bg)
+                                        .border_color(theme.accent)
+                                        .text_color(theme.accent_text)
+                                })
                                 .when(pill_focused, |el| el.border_color(theme.text_primary))
                                 .track_focus(&pill_handle)
                                 .tab_stop(true)
@@ -399,10 +421,15 @@ impl MainView {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let state = self.zip_preview.current()?;
-        let entry_count = state.entries.len();
+        let entry_count = state.entries().len();
         let loading = state.loading;
         let extracting = state.extracting;
         let is_error = state.error.is_some();
+        // PREVCACHE-003: only once inspection settled (not while both identity
+        // fields are still at their loading-time `None` defaults).
+        let identity_unverified = !loading
+            && !is_error
+            && archive_identity_unverified(state.validator(), state.total_bytes());
         // One owned copy each, borrowed from the preview state: the
         // old String clones added a second copy when converting to
         // SharedString, and the tooltip clones below are refcounts.
@@ -422,6 +449,9 @@ impl MainView {
         let card_h = px(520.0).min((viewport.height - px(48.0)).max(px(240.0)));
 
         let scroll = state.scroll.clone();
+        // Same underlying handle for the row processor (LG-R15-004b keyboard
+        // scroll-follow); `scroll` itself is consumed by `track_scroll` below.
+        let processor_scroll = scroll.clone();
         let zip_rows = uniform_list(
             "zip-preview-rows",
             entry_count,
@@ -430,21 +460,34 @@ impl MainView {
                     return Vec::new();
                 };
                 let mut zip_row_elements = Vec::new();
-                // Clone the visible range up front: `state` borrows `this`,
-                // and `control_handle` below needs `&mut this`.
-                let range_entries: Vec<(usize, crate::core::remote_zip::RemoteZipEntry, bool)> =
-                    range
-                        .filter_map(|index| {
-                            let entry = state.entries.get(index)?;
-                            Some((index, entry.clone(), state.selected.contains(&index)))
-                        })
-                        .collect();
-                for (index, entry, checked) in range_entries {
-                    let selectable = entry.is_selectable();
-                    let name = entry.name.clone();
-                    let size = format_bytes(entry.uncompressed_size);
+                // Project the visible range up front: `state` borrows `this`,
+                // and `control_handle` below needs `&mut this`, so the borrow
+                // must end before the render loop. The projection carries only
+                // Copy scalars plus an `Arc<str>` display-name refcount per row
+                // (LG-R16-010) -- never a cloned `RemoteZipEntry`.
+                // LG-R13-007/008: rows show the sanitized, deduped final relative path
+                // and follow the preview fate (unsafe/over-budget entries unselectable),
+                // not the raw archive name or the inherent check alone.
+                let range_entries = state.row_projections(range);
+                for ZipPreviewRowProjection {
+                    index,
+                    uncompressed_size,
+                    checked,
+                    selectable,
+                    display_name,
+                    unselectable_reason,
+                } in range_entries
+                {
+                    let size = format_bytes(uncompressed_size);
+                    let name = SharedString::new(display_name.clone());
                     let handle = this.control_handle(format!("zip-entry-{index}"), cx);
                     let focused = handle.is_focused(window);
+                    // LG-R15-004b: keep a tab-focused selectable row scrolled into
+                    // view. Non-strict `scroll_to_item` is a no-op when the row is
+                    // already visible, so this never jumps for visible rows.
+                    if focused && selectable && index < entry_count {
+                        processor_scroll.scroll_to_item(index, gpui::ScrollStrategy::Center);
+                    }
                     zip_row_elements.push(
                         div()
                             .id(("zip-row", index))
@@ -488,9 +531,28 @@ impl MainView {
                                     .line_clamp(1)
                                     .text_ellipsis()
                                     .id(("zip-entry-name", index))
-                                    .tooltip(text_tooltip(theme, name.clone()))
+                                    .tooltip(text_tooltip(
+                                        theme,
+                                        match unselectable_reason {
+                                            Some(reason) => SharedString::from(format!(
+                                                "{display_name} ({reason})"
+                                            )),
+                                            None => name.clone(),
+                                        },
+                                    ))
                                     .child(name),
                             )
+                            // LG-R15-004a: show the unselectable reason inline, not
+                            // only in the (hover-only) tooltip above.
+                            .when(unselectable_reason.is_some(), |d| {
+                                d.child(
+                                    div()
+                                        .flex_none()
+                                        .text_size(metrics::TEXT_CAPTION)
+                                        .text_color(theme.text_muted)
+                                        .child(unselectable_reason_suffix(unselectable_reason)),
+                                )
+                            })
                             .child(
                                 div()
                                     .flex_none()
@@ -566,7 +628,24 @@ impl MainView {
                                                 .child(format!(
                                                     "{entry_count} entries · remote ZIP preview"
                                                 )),
-                                        ),
+                                        )
+                                        .when(identity_unverified, |d| {
+                                            d.child(
+                                                div()
+                                                    .text_size(metrics::TEXT_CAPTION)
+                                                    .text_color(theme.warning)
+                                                    .line_clamp(1)
+                                                    .text_ellipsis()
+                                                    .id("zip-identity-warning")
+                                                    .tooltip(text_tooltip(
+                                                        theme,
+                                                        SharedString::new(
+                                                            ZIP_IDENTITY_UNVERIFIED_WARNING,
+                                                        ),
+                                                    ))
+                                                    .child(ZIP_IDENTITY_UNVERIFIED_WARNING),
+                                            )
+                                        }),
                                 )
                                 .child(
                                     focus_button(

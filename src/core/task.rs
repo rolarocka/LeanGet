@@ -1,7 +1,7 @@
 //! One download task: probe, target claiming, transfer orchestration and post-processing.
 
 use std::collections::HashSet;
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -10,17 +10,18 @@ use std::time::{Duration, SystemTime};
 use reqwest::StatusCode;
 use reqwest::header::{ACCEPT_ENCODING, CONTENT_DISPOSITION, CONTENT_TYPE};
 use tokio::sync::watch;
+use url::Url;
 
 use crate::core::archive::{
-    ZoneMark, apply_motw_with_retry, extract_archive_safely_cancellable, is_reparse_or_symlink,
-    is_supported_archive,
+    ZoneMark, apply_motw_with_retry, extract_archive_safely_cancellable_from_file,
+    is_reparse_or_symlink, is_supported_archive, open_downloaded_archive_handle,
 };
 use crate::core::engine::*;
 use crate::core::filename::{
     deduplicate_path_avoiding, meta_path_for, part_path_for, resolve_filename,
     sanitize_windows_filename,
 };
-use crate::core::hash::compute_sha256_hex_cancellable;
+use crate::core::hash::compute_sha256_hex_from_reader;
 use crate::core::http::*;
 use crate::core::log_redact::redact_log_text;
 use crate::core::model::{DownloadId, DownloadItem, DownloadStatus, PartMeta, PostPhase};
@@ -81,6 +82,7 @@ impl Drop for TaskPanicGuard {
                 entry.speed_bps = 0;
                 entry.eta_secs = None;
             }
+            guard.bump_content_revision();
         }
         self.engine.request_persist_state();
         self.engine.publish_snapshot();
@@ -88,37 +90,93 @@ impl Drop for TaskPanicGuard {
     }
 }
 
+/// Current `.part` length, stat'ed off the Tokio worker (LG-007) so the
+/// resume gate never trusts a snapshot taken before the probe round-trip.
+async fn fresh_part_len_of(part_path: PathBuf) -> Option<u64> {
+    tokio::task::spawn_blocking(move || fs::metadata(&part_path).ok().map(|md| md.len()))
+        .await
+        .unwrap_or(None)
+}
+
+/// LG-R16-001: a persisted meta may only resume when the `.part` length
+/// re-stat'ed immediately before the resume decision still equals the meta's
+/// claimed total. A shrunk/deleted `.part` (fresh length `None` or mismatched)
+/// fails closed into the fresh-start path, which discards meta and `.part`.
+fn resume_meta_matches_part_len(meta: &PartMeta, fresh_len: Option<u64>) -> bool {
+    fresh_len.is_some_and(|len| meta.total_bytes == Some(len))
+}
+
+/// How often the cancel watcher re-reads the gate atomics. The shutdown /
+/// power / final-flush gates are plain `Arc<AtomicBool>`s polled everywhere in
+/// the engine — there is no watch/notify wakeup to select on — so the watcher
+/// polls them on this tick alongside (not instead of) the stop-reason watch.
+const CANCEL_WATCHER_GATE_POLL: Duration = Duration::from_millis(200);
+
 /// Sets `flag` as soon as the task's post-processing is explicitly cancelled
-/// (`CancelPostProcessing`/`CancelRemove`): the blocking hash/extract workers poll it
-/// between chunks. `Pause` deliberately does not set the flag (LG-001): quitting or
-/// pausing everything must let a running hash/extract finish instead of silently
-/// skipping it. A stop already signalled before the watcher starts is caught by the
-/// initial borrow check.
+/// (`CancelPostProcessing`/`CancelRemove`) or a shutdown/final-flush/power
+/// gate fires: the blocking hash/extract workers poll it between chunks.
+/// `Pause` deliberately does not set the flag (LG-001): quitting or pausing
+/// everything must let a running hash/extract finish instead of silently
+/// skipping it — the gate poll must therefore never treat `Pause` as a cancel.
+/// A stop or gate already signalled before the watcher starts is caught by the
+/// initial check. LG-R16-003: without the gate poll, quitting mid-extract
+/// still published the extraction (or orphaned its staging) after the final
+/// flush because the watcher only ever observed the watch channel.
 fn spawn_cancel_watcher(
     cancel_rx: &watch::Receiver<StopReason>,
     flag: Arc<AtomicBool>,
+    gates: Vec<Arc<AtomicBool>>,
 ) -> tokio::task::JoinHandle<()> {
     let mut rx = cancel_rx.clone();
     tokio::spawn(async move {
-        let stopped = |rx: &watch::Receiver<StopReason>| {
+        let explicit_cancel = |rx: &watch::Receiver<StopReason>| {
             matches!(
                 *rx.borrow(),
                 StopReason::CancelPostProcessing | StopReason::CancelRemove
             )
         };
-        // Loop until an explicit cancel: a plain Pause (quit / pause-all) is
-        // seen first and must not end the watch, or a later explicit cancel of
-        // the still-running hash/extract would never set the flag.
+        let gate_fired =
+            |gates: &[Arc<AtomicBool>]| gates.iter().any(|gate| gate.load(Ordering::SeqCst));
+        // Loop until an explicit cancel or a fired gate: a plain Pause
+        // (quit / pause-all) is seen first and must not end the watch, or a
+        // later explicit cancel of the still-running hash/extract would never
+        // set the flag.
         loop {
-            if stopped(&rx) {
+            if explicit_cancel(&rx) || gate_fired(&gates) {
                 flag.store(true, Ordering::SeqCst);
                 return;
             }
-            if rx.changed().await.is_err() {
-                return;
+            tokio::select! {
+                changed = rx.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                }
+                _ = tokio::time::sleep(CANCEL_WATCHER_GATE_POLL) => {}
             }
         }
     })
+}
+
+/// Reader wrapper for the post-processing hash (R10 P2-1): `compute_sha256_hex_from_reader`
+/// takes no cancel flag, so the polling lives here — each read checks the flag first and
+/// fails with `Interrupted` ("hashing cancelled", the same error the path-based
+/// cancellable hash produced) to keep LG-011 responsiveness on multi-gigabyte archives.
+struct HashCancelGuard<'a> {
+    inner: &'a mut File,
+    cancelled: &'a AtomicBool,
+}
+
+impl std::io::Read for HashCancelGuard<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.cancelled.load(Ordering::Relaxed) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "hashing cancelled",
+            ));
+        }
+        std::io::Read::read(&mut *self.inner, buf)
+    }
 }
 
 impl DownloadEngine {
@@ -185,6 +243,7 @@ impl DownloadEngine {
                 let items = Arc::make_mut(&mut guard.items);
                 items.retain(|i| i.id != item.id);
                 guard.ids_revision = guard.ids_revision.wrapping_add(1);
+                guard.bump_content_revision();
             } else if let Some(entry) = guard.item_mut(item.id) {
                 // The 20 Hz ticker owns the live counters on the shared row; the
                 // task's clone never sees those writes. Preserve them across the
@@ -242,6 +301,7 @@ impl DownloadEngine {
                         entry.eta_secs = None;
                     }
                 }
+                guard.bump_content_revision();
             }
             (is_removed, finished_ok, delete_target)
         };
@@ -269,7 +329,7 @@ impl DownloadEngine {
     pub(in crate::core) async fn execute_download(
         &self,
         item: &mut DownloadItem,
-        max_segments: u8,
+        mut max_segments: u8,
         cancel_rx: &watch::Receiver<StopReason>,
         live_bytes: &Arc<AtomicU64>,
     ) -> Result<(), TaskAbort> {
@@ -299,12 +359,7 @@ impl DownloadEngine {
 
         // One blocking probe serves both questions (exists + length): no
         // synchronous metadata call on the Tokio worker (LG-007).
-        let part_len: Option<u64> = {
-            let part_path = item.part_path.clone();
-            tokio::task::spawn_blocking(move || fs::metadata(&part_path).ok().map(|md| md.len()))
-                .await
-                .unwrap_or(None)
-        };
+        let part_len: Option<u64> = fresh_part_len_of(item.part_path.clone()).await;
         let existing_meta = load_part_meta_async(item.meta_path.clone())
             .await
             .filter(|m| m.url == item.url && part_len.is_some());
@@ -322,13 +377,60 @@ impl DownloadEngine {
             StopReason::Running | StopReason::CancelPostProcessing => {}
         }
 
+        // LG-R18-004: the transfer is served by the probe's `final_url`
+        // (redirect target), not necessarily by the queued URL activation
+        // matched rules against. Re-match site rules on `final_url` now —
+        // before the fresh/resume segment decision below consumes
+        // `max_segments` — so the final host's rule caps segments (final
+        // rule wins over the original-URL rule; see
+        // `segment_cap_after_probe`). The intake-chosen subfolder stays:
+        // a differing final-rule subfolder is warn-only via `diag::note`
+        // (host only, never the possibly signed URL).
+        if let (Ok(original_parsed), Ok(final_parsed)) =
+            (Url::parse(&item.url), Url::parse(&probe.final_url))
+            && let Ok(guard) = self.state.lock()
+        {
+            let final_throttle_cap = normalized_host(&final_parsed).and_then(|host| {
+                self.host_caps.lock().ok().and_then(|caps| {
+                    caps.get(&host)
+                        .filter(|(_, expiry)| *expiry > std::time::Instant::now())
+                        .map(|(cap, _)| *cap)
+                })
+            });
+            let decision = segment_cap_after_probe(
+                guard.segments_per_download,
+                &guard.site_rules,
+                &original_parsed,
+                &final_parsed,
+                final_throttle_cap,
+            );
+            max_segments = decision.cap;
+            if decision.final_subfolder_differs {
+                crate::io::diag::note(&format!(
+                    "site rule for redirect target host {:?} sets a different subfolder than the rule matched at queue time; keeping the subfolder chosen at queue time for download {:?}",
+                    final_parsed.host_str().unwrap_or_default(),
+                    item.id
+                ));
+            }
+        }
+
+        // LG-R16-001: `part_len` predates the probe round-trip, during which
+        // the `.part` may have shrunk or vanished. Re-stat immediately before
+        // the resume decision (and the `set_len` reserve below, which is only
+        // reached on the resume arm) and re-filter the meta against the fresh
+        // length: a mismatch discards the meta into the fresh-start arm
+        // exactly like a stale meta already does. The stale snapshot must
+        // never justify resuming into zero-filled gaps.
+        let fresh_len = fresh_part_len_of(item.part_path.clone()).await;
+        let existing_meta = existing_meta.filter(|m| resume_meta_matches_part_len(m, fresh_len));
+
         // Update filename from Content-Disposition only if starting fresh (no existing .part).
         if existing_meta.is_none()
             && let Some(cd) = probe.content_disposition.as_deref()
         {
             let previous_part_path = item.part_path.clone();
             let previous_meta_path = item.meta_path.clone();
-            let resolved = resolve_filename(Some(cd), &item.url, None);
+            let resolved = resolve_filename(Some(cd), Url::parse(&item.url).ok().as_ref(), None);
             let sanitized = sanitize_windows_filename(&resolved);
             if sanitized != item.filename
                 && let Some(parent) = item.target_path.parent().map(Path::to_path_buf)
@@ -361,11 +463,16 @@ impl DownloadEngine {
                                 .file_name()
                                 .map(|n| n.to_string_lossy().into_owned())
                                 .unwrap_or_else(|| sanitized.clone());
+                            let mut renamed = false;
                             if let Some(entry) = guard.item_mut(item.id) {
                                 entry.filename = new_name;
                                 entry.part_path = part_path_for(&candidate);
                                 entry.meta_path = meta_path_for(&candidate);
                                 entry.target_path = candidate.clone();
+                                renamed = true;
+                            }
+                            if renamed {
+                                guard.bump_content_revision();
                             }
                             break Some(candidate);
                         }
@@ -397,7 +504,7 @@ impl DownloadEngine {
             Some(m)
                 if can_resume_meta(&m, &probe)
                     && m.segments_form_partition()
-                    && part_len == m.total_bytes
+                    && resume_meta_matches_part_len(&m, fresh_len)
                     && Self::validate_relink_probe(&probe, m.total_bytes).is_ok() =>
             {
                 m
@@ -544,7 +651,7 @@ impl DownloadEngine {
                     self.run_single_stream_from_response(item, *resp, cancel_rx, live_bytes)
                         .await?;
                 }
-                Err(RangedOutcome::RestartSingleStream) => {
+                Err(RangedOutcome::RestartSingleStream { final_url }) => {
                     // RB-20: the 206 total disagreed with the HEAD probe on a fresh start with
                     // no saved progress. Retry once as a rangeless GET; the segment offsets built
                     // from the stale total (and any bytes already written) are discarded.
@@ -568,7 +675,13 @@ impl DownloadEngine {
                     item.total_bytes = None;
                     item.supports_ranges = false;
                     self.sync_item_metadata(item);
-                    self.run_single_stream_fallback(item, &probe.final_url, cancel_rx, live_bytes)
+                    // LG-R19 rider: `final_url` is now `Option<Arc<str>>` from the
+                    // redirect cell; materialize a `String` only at this fallback
+                    // boundary (the common path stays refcount-cheap).
+                    let fallback_url = final_url
+                        .map(|url| url.to_string())
+                        .unwrap_or_else(|| probe.final_url.clone());
+                    self.run_single_stream_fallback(item, &fallback_url, cancel_rx, live_bytes)
                         .await?;
                 }
                 Err(RangedOutcome::Abort {
@@ -612,6 +725,15 @@ impl DownloadEngine {
         let shutdown_flag = Arc::clone(&self.shutting_down);
         let power_flag = Arc::clone(&self.power_firing);
         let flush_flag = Arc::clone(&self.final_flush_done);
+        // LG-R16-004: the blocking finalize must also observe user
+        // Pause/CancelRemove, not only the quit/power/flush gates — a pause
+        // claimed while the claim/MOTW/rename checkpoints run previously
+        // still published the file.
+        let finalize_cancel_rx = cancel_rx.clone();
+        // LG-R19-002: synchronous persist callback for the blocking finalize,
+        // so a deduped claim target reaches state.toml BEFORE the rename
+        // publishes it (a crash in that window previously lost the mapping).
+        let persist_claimed = self.state_persister.persist_callback();
         let (finalized, outcome) = tokio::task::spawn_blocking(move || {
             finalize_on_disk(
                 &state,
@@ -620,6 +742,8 @@ impl DownloadEngine {
                 &shutdown_flag,
                 &power_flag,
                 &flush_flag,
+                &finalize_cancel_rx,
+                &*persist_claimed,
             )
         })
         .await
@@ -661,22 +785,66 @@ impl DownloadEngine {
         remove_file_async(item.meta_path.clone()).await;
         item.downloaded_bytes = 0;
         live_bytes.store(0, Ordering::Relaxed);
-        let request = self
-            .build_get_request_url(final_url, item)
-            .header(ACCEPT_ENCODING, "identity");
-        let resp = self
-            .send_with_cancel_redirectless(request, cancel_rx)
-            .await?;
-        let status = resp.status();
-        if !status.is_success() {
-            if matches!(
+        // LG-R12-003: mirror the ranged path for rate limits — record the per-host cap and
+        // wait `rate_limit_delay(Retry-After, ..)` (cancellable) before retrying, bounded by
+        // the same retry budget, instead of failing on the first 429/503.
+        let mut consecutive_failures = 0u32;
+        let resp = loop {
+            let request = self
+                .build_get_request_url(final_url, item)
+                .header(ACCEPT_ENCODING, "identity");
+            let resp = self
+                .send_with_cancel_redirectless(request, cancel_rx)
+                .await?;
+            let status = resp.status();
+            if status.is_success() {
+                break resp;
+            }
+            let rate_limited = matches!(
                 status,
                 StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE
-            ) {
+            );
+            if rate_limited {
                 self.record_host_throttle(final_url, 1);
             }
-            return Err(TaskAbort::Failed(describe_status(status, resp.headers())));
-        }
+            if !rate_limited || consecutive_failures >= MAX_SEGMENT_RETRIES {
+                return Err(TaskAbort::Failed(describe_status(status, resp.headers())));
+            }
+            let delay = rate_limit_delay(parse_retry_after(resp.headers()), consecutive_failures);
+            consecutive_failures += 1;
+            let mut cancel = cancel_rx.clone();
+            // LG-R14-P3: mirror the ranged precedent (ranged.rs retry wait), where `Running`
+            // on the cancel watch is a no-op rather than a failure. Re-enter the sleep-select
+            // with the remaining budget; `CancelPostProcessing` keeps failing closed.
+            let deadline = tokio::time::Instant::now() + delay;
+            loop {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                tokio::select! {
+                    biased;
+                    changed = cancel.changed() => {
+                        if changed.is_err() {
+                            // Sender gone: no stop can arrive any more; sleep out the rest.
+                            tokio::time::sleep(remaining).await;
+                            break;
+                        }
+                        match *cancel.borrow() {
+                            StopReason::Pause => return Err(TaskAbort::Paused),
+                            StopReason::CancelRemove => return Err(TaskAbort::Removed),
+                            StopReason::Running => continue,
+                            StopReason::CancelPostProcessing => {
+                                return Err(TaskAbort::Failed(
+                                    "download stop state changed unexpectedly".to_string(),
+                                ));
+                            }
+                        }
+                    },
+                    _ = tokio::time::sleep(remaining) => break,
+                }
+            }
+        };
         let has_attachment = header_str(resp.headers(), CONTENT_DISPOSITION)
             .as_deref()
             .is_some_and(is_attachment_disposition);
@@ -697,6 +865,18 @@ impl DownloadEngine {
         item.supports_ranges = false;
         self.run_single_stream_from_response(item, resp, cancel_rx, live_bytes)
             .await
+    }
+
+    /// The gate atomics the cancel watchers poll (LG-R16-003): final flush,
+    /// shutdown and a firing power action all abort a running hash/extract
+    /// cooperatively so the row stays Finalizing instead of publishing
+    /// post-processing work after the quit/flush boundary.
+    fn cancelling_gates(&self) -> Vec<Arc<AtomicBool>> {
+        vec![
+            Arc::clone(&self.final_flush_done),
+            Arc::clone(&self.shutting_down),
+            Arc::clone(&self.power_firing),
+        ]
     }
 
     /// SHA-256 verification and auto-extraction of a finished file. Failures are reported on the
@@ -761,6 +941,30 @@ impl DownloadEngine {
             return !gate_cancelled();
         }
 
+        // R10 P2-1: the archive is opened once (no-reparse, deny-write/delete sharing)
+        // and that same handle is hashed here and handed to extraction below, so a swap
+        // of `target_path` between the verdict and extraction cannot substitute bytes.
+        // Extraction rewinds the handle itself; every other outcome drops it unused.
+        let mut archive_handle: Option<File> = None;
+
+        // LG-R13 rehash (cross-run resume only): a persisted `Some(true)` verdict
+        // from an earlier run says nothing about the bytes now at `target_path` —
+        // a same-size swap between runs would otherwise reuse the stale verdict,
+        // pass `allow_auto_extract`, and extract unverified content. A handle can
+        // never persist across runs, so `archive_handle.is_none()` here means no
+        // verdict was computed through a handle in this run; clear only `Some(true)`
+        // (with an expected hash) so the guard below re-hashes the current bytes.
+        // `Some(false)`/`sha256_error` rows are left untouched and keep failing
+        // closed without a rehash. In-run, the hash step sets `archive_handle`
+        // when it records its fresh verdict and extraction reuses that handle, so
+        // a fresh verdict is never cleared here (this point precedes the guard).
+        if item.expected_sha256.is_some()
+            && item.sha256_verified == Some(true)
+            && archive_handle.is_none()
+        {
+            item.sha256_verified = None;
+        }
+
         if let Some(expected) = item.expected_sha256.clone()
             && item.sha256_verified.is_none()
             && item.sha256_error.is_none()
@@ -772,10 +976,40 @@ impl DownloadEngine {
             self.sync_item_metadata(item);
             let verify_path = item.target_path.clone();
             let flag = Arc::new(AtomicBool::new(false));
-            let watcher = spawn_cancel_watcher(cancel_rx, Arc::clone(&flag));
+            let watcher =
+                spawn_cancel_watcher(cancel_rx, Arc::clone(&flag), self.cancelling_gates());
             let hash_flag = Arc::clone(&flag);
             let hashed = tokio::task::spawn_blocking(move || {
-                compute_sha256_hex_cancellable(&verify_path, &hash_flag)
+                // Open once through the verified handle and hash through it; the handle
+                // comes back so extraction below reads the identical file object. The
+                // reader's byte count is sanity-checked against the handle's metadata
+                // length: a size change while hashing (concurrent truncation/growth)
+                // fails the verdict instead of hashing a moving target.
+                match open_downloaded_archive_handle(&verify_path) {
+                    Ok(mut file) => {
+                        let result = {
+                            let expected_len = file.metadata().map(|meta| meta.len());
+                            let mut guarded = HashCancelGuard {
+                                inner: &mut file,
+                                cancelled: &hash_flag,
+                            };
+                            compute_sha256_hex_from_reader(&mut guarded).and_then(
+                                |(hex, bytes)| match expected_len {
+                                    Ok(len) if len == bytes => Ok(hex),
+                                    Ok(len) => Err(std::io::Error::new(
+                                        std::io::ErrorKind::InvalidData,
+                                        format!(
+                                            "archive changed size while hashing: expected {len} bytes, read {bytes}"
+                                        ),
+                                    )),
+                                    Err(err) => Err(err),
+                                },
+                            )
+                        };
+                        (Some(file), result)
+                    }
+                    Err(err) => (None, Err(err)),
+                }
             })
             .await;
             watcher.abort();
@@ -783,8 +1017,11 @@ impl DownloadEngine {
                 return !gate_cancelled();
             }
             let outcome = match hashed {
-                Ok(Ok(actual)) => Ok(actual),
-                Ok(Err(err)) => Err(err.to_string()),
+                Ok((handle, Ok(actual))) => {
+                    archive_handle = handle;
+                    Ok(actual)
+                }
+                Ok((_, Err(err))) => Err(err.to_string()),
                 Err(err) => Err(format!("hash task failed: {err}")),
             };
             if let Some(message) = apply_expected_hash(item, &expected, outcome) {
@@ -830,11 +1067,26 @@ impl DownloadEngine {
                 host_url: Some(item.url.clone()),
             });
             let flag = Arc::new(AtomicBool::new(false));
-            let watcher = spawn_cancel_watcher(cancel_rx, Arc::clone(&flag));
+            let watcher =
+                spawn_cancel_watcher(cancel_rx, Arc::clone(&flag), self.cancelling_gates());
             let extract_flag = Arc::clone(&flag);
             let extract_path = archive_path.clone();
+            // Reuse the handle the hash verdict was computed through; only a resumed
+            // item whose hash step finished in an earlier run opens (once) here.
+            let handle_for_extract = archive_handle.take();
             let outcome = tokio::task::spawn_blocking(move || {
-                extract_archive_safely_cancellable(&extract_path, zone.as_ref(), &extract_flag)
+                let file = match handle_for_extract {
+                    Some(file) => file,
+                    None => {
+                        open_downloaded_archive_handle(&extract_path).map_err(|e| e.to_string())?
+                    }
+                };
+                extract_archive_safely_cancellable_from_file(
+                    &extract_path,
+                    file,
+                    zone.as_ref(),
+                    &extract_flag,
+                )
             })
             .await;
             watcher.abort();
@@ -912,9 +1164,27 @@ impl DownloadEngine {
                     gate.release.notified().await;
                 }
             }
-            if recycle_after_extract {
-                // IFileOperation is synchronous shell work; keep it off the
-                // clamped-worker runtime like the hash/extract steps above.
+            // LG-R16-002: `recycle_after_extract` was computed before the
+            // persist await above (and the test gate), while the watcher was
+            // aborted after extraction — a cancel/gate claimed in that window
+            // must still win. Recheck immediately before spawning the recycle;
+            // when fired, the archive stays on disk for inspection.
+            if recycle_after_extract && is_cancelled() {
+                crate::io::diag::note(&format!(
+                    "recycle after extract skipped for {}: cancelled before recycle; archive kept",
+                    archive_path.display()
+                ));
+            } else if recycle_after_extract {
+                // SHFileOperationW is synchronous shell work; keep it off the
+                // 2-worker runtime like the hash/extract steps above.
+                // LG-R13-002 accepted residual: between the extraction handle's
+                // drop (above) and this `recycle_file(&archive_path)` there is a
+                // window in which a same-user process could swap the path, so the
+                // file recycled might not be the bytes that were extracted.
+                // Accepted: the precondition is same-user code execution, the
+                // recycle is undoable via the Recycle Bin (never a permanent
+                // delete), and anchoring the path/handle would buy nothing
+                // against an actor who can already rewrite the persisted state.
                 let recycle_path = archive_path.clone();
                 match tokio::task::spawn_blocking(move || win32_shell::recycle_file(&recycle_path))
                     .await
@@ -979,30 +1249,39 @@ impl DownloadEngine {
     }
 
     pub(in crate::core) fn sync_item_metadata(&self, item: &DownloadItem) {
-        if let Ok(mut guard) = self.state.lock()
-            && let Some(entry) = guard.item_mut(item.id)
-        {
-            entry.filename = item.filename.clone();
-            entry.target_path = item.target_path.clone();
-            entry.part_path = item.part_path.clone();
-            entry.meta_path = item.meta_path.clone();
-            entry.total_bytes = item.total_bytes;
-            entry.supports_ranges = item.supports_ranges;
-            entry.etag = item.etag.clone();
-            entry.last_modified = item.last_modified.clone();
-            entry.status = item.status.clone();
-            entry.downloaded_bytes = item.downloaded_bytes;
-            entry.post_phase = item.post_phase;
-            entry.post_started_unix = item.post_started_unix;
-            entry.sha256_verified = item.sha256_verified;
-            entry.sha256_error = item.sha256_error.clone();
-            entry.extract_error = item.extract_error.clone();
-            entry.post_extract_done = item.post_extract_done;
-            if matches!(entry.status, DownloadStatus::Finalizing) {
-                entry.speed_bps = 0;
-                entry.eta_secs = Some(0);
-                // The ticker skips this row from now on, so its last sample must not stick.
-                entry.segment_progress.fill(1.0);
+        if let Ok(mut guard) = self.state.lock() {
+            let mut content_changed = false;
+            if let Some(entry) = guard.item_mut(item.id) {
+                // Funnel for every local-clone status/filename change (task start,
+                // finalizing, claim rename, post-processing): bump only when the
+                // RowIndexMap inputs actually change, so progress-only syncs keep
+                // the UI cache valid.
+                content_changed = entry.status != item.status || entry.filename != item.filename;
+                entry.filename = item.filename.clone();
+                entry.target_path = item.target_path.clone();
+                entry.part_path = item.part_path.clone();
+                entry.meta_path = item.meta_path.clone();
+                entry.total_bytes = item.total_bytes;
+                entry.supports_ranges = item.supports_ranges;
+                entry.etag = item.etag.clone();
+                entry.last_modified = item.last_modified.clone();
+                entry.status = item.status.clone();
+                entry.downloaded_bytes = item.downloaded_bytes;
+                entry.post_phase = item.post_phase;
+                entry.post_started_unix = item.post_started_unix;
+                entry.sha256_verified = item.sha256_verified;
+                entry.sha256_error = item.sha256_error.clone();
+                entry.extract_error = item.extract_error.clone();
+                entry.post_extract_done = item.post_extract_done;
+                if matches!(entry.status, DownloadStatus::Finalizing) {
+                    entry.speed_bps = 0;
+                    entry.eta_secs = Some(0);
+                    // The ticker skips this row from now on, so its last sample must not stick.
+                    entry.segment_progress.fill(1.0);
+                }
+            }
+            if content_changed {
+                guard.bump_content_revision();
             }
         }
         self.publish_snapshot();
@@ -1032,6 +1311,16 @@ pub(in crate::core) fn sweep_stale_download_artifacts(dir: &Path) {
         if !file_name.ends_with(".leanget.claim") {
             continue;
         }
+        // P3-1 (same pattern as the tmp sweep): never judge a candidate by
+        // its target's age or unlink a name whose final component is a
+        // symlink/reparse point planted under the claim name.
+        if is_reparse_or_symlink(&entry.path()) {
+            crate::io::diag::note(&format!(
+                "skipping stale-claim sweep for reparse candidate {}; keeping it",
+                entry.path().display()
+            ));
+            continue;
+        }
         let is_stale = entry
             .metadata()
             .and_then(|m| m.modified())
@@ -1045,7 +1334,11 @@ pub(in crate::core) fn sweep_stale_download_artifacts(dir: &Path) {
             // is removed; a real user file is never touched.
             if let Some(target_name) = file_name.strip_suffix(".leanget.claim") {
                 let target = entry.path().with_file_name(target_name);
-                if fs::metadata(&target).is_ok_and(|m| m.is_file() && m.len() == 0) {
+                // Describe the placeholder itself: a symlink/junction target
+                // (even to a 0-byte file) is not our crash placeholder.
+                if !is_reparse_or_symlink(&target)
+                    && fs::symlink_metadata(&target).is_ok_and(|m| m.is_file() && m.len() == 0)
+                {
                     let _ = fs::remove_file(&target);
                 }
             }
@@ -1070,19 +1363,18 @@ fn skipped_entries_message(skipped: usize) -> String {
 }
 
 /// Whether auto-extraction may proceed for a row with this hash state. No requested
-/// verification means nothing to gate on; a verified match proceeds as before. A settled
-/// negative verdict — mismatch (`Some(false)`) or a hash step that could not run
-/// (`sha256_error`) — blocks extraction (and with it, the recycle) so the unverified
-/// archive stays on disk for inspection. A still-pending verdict cannot reach the extract
-/// step: the hash step above settles it first, so it is not treated as blocked here.
+/// verification means nothing to gate on; a verified match proceeds as before. Anything
+/// else blocks extraction (and with it, the recycle) so the unverified archive stays on
+/// disk for inspection: a settled negative verdict — mismatch (`Some(false)`) or a hash
+/// step that could not run (`sha256_error`) — and, defensively, a still-pending verdict
+/// (`None`/`None`). Pending cannot reach the extract step today (the hash step above
+/// settles it first), but the predicate must not rely on that ordering.
 fn allow_auto_extract(
     expected_sha256: Option<&str>,
     sha256_verified: Option<bool>,
-    sha256_error: Option<&str>,
+    _sha256_error: Option<&str>,
 ) -> bool {
-    expected_sha256.is_none()
-        || sha256_verified == Some(true)
-        || (sha256_verified.is_none() && sha256_error.is_none())
+    expected_sha256.is_none() || sha256_verified == Some(true)
 }
 
 /// Records the requested SHA-256 verdict, or a redacted failure reason when the check could not
@@ -1111,9 +1403,36 @@ fn apply_expected_hash(
     }
 }
 
+/// LG-R19-002: when the claim deduped the target, fold the deduped
+/// filename/target_path into the engine-state row and invoke `persist_claimed`
+/// (a synchronous state.toml snapshot) BEFORE the rename publishes the file.
+/// No-op when the claim kept the pre-claim target — the post-finalize sync in
+/// `run_download_task` already persists that case. Deadlock discipline: the
+/// state lock is released BEFORE `persist_claimed` runs, because the persist
+/// snapshot re-locks state internally. Only filename/target_path are touched,
+/// never the task-local clone's status/counters (the row may be fresher).
+fn persist_claimed_target(
+    state: &Mutex<EngineState>,
+    pre_claim: &DownloadItem,
+    claimed: &DownloadItem,
+    persist_claimed: &(dyn Fn() + Send + Sync),
+) {
+    if claimed.target_path == pre_claim.target_path && claimed.filename == pre_claim.filename {
+        return;
+    }
+    if let Ok(mut guard) = state.lock()
+        && let Some(entry) = guard.item_mut(claimed.id)
+    {
+        entry.filename = claimed.filename.clone();
+        entry.target_path = claimed.target_path.clone();
+    }
+    persist_claimed();
+}
+
 /// Claims the target, writes the Mark-of-the-Web onto the `.part` file (the stream moves with
 /// the rename) and publishes it. The item is returned in every case because claiming may have
 /// moved it to another name.
+#[allow(clippy::too_many_arguments)]
 fn finalize_on_disk(
     state: &Mutex<EngineState>,
     item: DownloadItem,
@@ -1121,14 +1440,25 @@ fn finalize_on_disk(
     shutting_down: &AtomicBool,
     power_firing: &AtomicBool,
     final_flush_done: &AtomicBool,
+    cancel_rx: &watch::Receiver<StopReason>,
+    persist_claimed: &(dyn Fn() + Send + Sync),
 ) -> (DownloadItem, Result<(), TaskAbort>) {
     // Quit, a firing power action, or the completed final flush all mean
     // "do not publish now": the .part + meta stay on disk and the next
-    // start re-finalizes from the persisted Finalizing state.
+    // start re-finalizes from the persisted Finalizing state. LG-R16-004:
+    // a user Pause/CancelRemove folds into the same checkpoints — finalize
+    // itself removes only the claim placeholder + marker and publishes
+    // nothing; a CancelRemove still surfaces as Paused here because
+    // `run_download_task` re-reads the stop reason under the state lock and
+    // removes the row (and, by its own cleanup, part/meta) itself.
     let aborted = || {
         shutting_down.load(Ordering::SeqCst)
             || power_firing.load(Ordering::SeqCst)
             || final_flush_done.load(Ordering::SeqCst)
+            || matches!(
+                *cancel_rx.borrow(),
+                StopReason::Pause | StopReason::CancelRemove
+            )
     };
     if aborted() {
         return (item, Err(TaskAbort::Paused));
@@ -1174,6 +1504,26 @@ fn finalize_on_disk(
         Ok(claimed) => claimed,
         Err(abort) => return (item, Err(abort)),
     };
+    // LG-R13-013: surface (do not change outcome) an overlong final target
+    // while long paths are disabled; shortening is an R15+ decision.
+    crate::io::long_path::note_if_overlong_path(&item.target_path);
+    // LG-R16-004: a pause/cancel/gate claimed during the claim above must
+    // stop before the MOTW write: drop only our placeholder + marker and
+    // leave .part/.meta untouched for the next start.
+    if aborted() {
+        let marker = DownloadEngine::claim_marker_for(&item.target_path);
+        let _ = fs::remove_file(&item.target_path);
+        let _ = fs::remove_file(&marker);
+        return (pre_claim_item, Err(TaskAbort::Paused));
+    }
+    // LG-R19-002: the claim may have deduped the target (foreign file present).
+    // Persist that mapping NOW — synced to state.toml before the MOTW write and
+    // rename below publish it — so a crash in the rename/meta-delete window
+    // cannot resurrect the pre-claim target for a file that now lives at the
+    // deduped name. The marker already binds this id to the deduped name, and
+    // re-finalization from the persisted deduped target is idempotent (claim
+    // reuses its own placeholder or dedups again around foreign files).
+    persist_claimed_target(state, &pre_claim_item, &item, persist_claimed);
     if write_motw {
         // LG-022: one retry (after 100 ms) for a transient AV/indexer lock on
         // the ADS, then a visible log line. Non-NTFS targets keep working;

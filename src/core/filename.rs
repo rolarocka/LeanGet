@@ -48,13 +48,13 @@ const MAX_FILENAME_UNITS: usize = 200;
 /// then `filename=`), an optional caller hint, or the URL path, then sanitizes it for Windows.
 pub fn resolve_filename(
     content_disposition: Option<&str>,
-    raw_url: &str,
+    parsed_url: Option<&Url>,
     hint: Option<&str>,
 ) -> String {
     if let Some(cd) = content_disposition
-        && let Some(parsed) = parse_content_disposition(cd)
+        && let Some(parsed_cd) = parse_content_disposition(cd)
     {
-        return sanitize_windows_filename(&parsed);
+        return sanitize_windows_filename(&parsed_cd);
     }
 
     if let Some(h) = hint {
@@ -64,7 +64,7 @@ pub fn resolve_filename(
         }
     }
 
-    if let Ok(parsed) = Url::parse(raw_url)
+    if let Some(parsed) = parsed_url
         && let Some(segments) = parsed.path_segments()
         && let Some(last) = segments.rev().find(|s| !s.is_empty())
     {
@@ -291,6 +291,12 @@ fn hex_val(b: u8) -> Option<u8> {
 /// - Trims trailing dots and spaces
 /// - Prefixes `_` if the stem matches a reserved Windows device name (`CON`, `NUL`, `COM1`..`9`, etc.)
 pub fn sanitize_windows_filename(raw: &str) -> String {
+    // LG-R19 rider: fast path - `filename_needs_sanitize` is proven identity
+    // (LG-R16-007), so predicate-clean names return unchanged without the
+    // allocating sanitize pass; every other name takes the full path below.
+    if !filename_needs_sanitize(raw) {
+        return raw.to_string();
+    }
     let leaf = raw.rsplit(['/', '\\']).next().unwrap_or(raw).trim();
 
     let mut cleaned = String::with_capacity(leaf.len());
@@ -326,12 +332,68 @@ pub fn sanitize_windows_filename(raw: &str) -> String {
     }
 }
 
+/// Fast check (LG-R16-007): returns `false` only when `sanitize_windows_filename(raw)`
+/// is provably the identity for `raw`, so callers can skip the allocating sanitize
+/// pass. Conservative by construction — any doubt (separators, leading/trailing
+/// whitespace trim, control/bidi/invalid chars, trailing dot/space, >200 UTF-16
+/// units, reserved-device stem, or empty) returns `true` and the caller runs the
+/// full sanitizer. The predicate mirrors `sanitize_windows_filename` step for step:
+/// leaf extraction (a separator makes the leaf a proper suffix), `trim`,
+/// char replacement, `trim_name_end`, the UTF-16 length cap, and the reserved
+/// check on the trimmed stem before the first `.`.
+pub(crate) fn filename_needs_sanitize(raw: &str) -> bool {
+    if raw.is_empty() {
+        return true;
+    }
+    // Leaf extraction: any separator means the sanitized leaf is a proper
+    // suffix of `raw`, never `raw` itself. (`/` and `\` are also replaced
+    // characters, but the leaf step runs first.)
+    if raw.contains(['/', '\\']) {
+        return true;
+    }
+    // Leading/trailing whitespace removed by `trim` inside the sanitizer.
+    if raw.trim() != raw {
+        return true;
+    }
+    // Characters the sanitizer would replace with `_`.
+    if raw.chars().any(|ch| {
+        ch.is_control()
+            || is_bidi_control(ch)
+            || matches!(ch, '<' | '>' | ':' | '"' | '|' | '?' | '*')
+    }) {
+        return true;
+    }
+    // Trailing dots/spaces removed by `trim_name_end` (covers all-dots names,
+    // whose sanitized form falls back to the default name).
+    if matches!(raw.chars().last(), Some(c) if c == '.' || c.is_whitespace()) {
+        return true;
+    }
+    // Length cap: above the limit the sanitizer truncates (with extension kept).
+    if utf16_len(raw) > MAX_FILENAME_UNITS {
+        return true;
+    }
+    // Reserved device stem: `to_ascii_uppercase` in the sanitizer leaves
+    // non-ASCII untouched, exactly like `eq_ignore_ascii_case` against the
+    // ASCII/superscript reserved list, so no allocation is needed here.
+    let stem = trim_name_end(raw.split('.').next().unwrap_or(raw));
+    RESERVED_WINDOWS_NAMES
+        .iter()
+        .any(|reserved| stem.eq_ignore_ascii_case(reserved))
+}
+
 /// Unicode bidirectional controls. A server-chosen name such as `invoice<U+202E>fdp.exe` would
 /// otherwise be shown as `invoiceexe.pdf` in the list and in Explorer (extension spoofing).
 fn is_bidi_control(ch: char) -> bool {
     matches!(
         ch,
-        '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+        '\u{061C}'
+            | '\u{200B}'
+            | '\u{200E}'
+            | '\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
     )
 }
 
@@ -386,10 +448,47 @@ pub fn deduplicate_path_avoiding(
     filename: &str,
     reserved_lower: &HashSet<String>,
 ) -> PathBuf {
+    deduplicate_path_avoiding_snapshot(dir, filename, reserved_lower, None)
+}
+
+/// LG-R20-001: like [`deduplicate_path_avoiding`], but when `disk_snapshot`
+/// is present it replaces the per-candidate `exists()` probes: the snapshot
+/// holds the lowercased file names present in `dir` when it was built, so
+/// taken-ness is two hash lookups (name, name + `.leanget.part`) instead of
+/// two filesystem stats per candidate. `None` keeps the original probe
+/// behavior exactly (single-add and task finalize callers). The snapshot is
+/// advisory only — the finalize `create_new` claim in `task.rs` stays the
+/// authoritative collision check.
+pub fn deduplicate_path_avoiding_snapshot(
+    dir: &Path,
+    filename: &str,
+    reserved_lower: &HashSet<String>,
+    disk_snapshot: Option<&HashSet<String>>,
+) -> PathBuf {
     let safe_name = sanitize_windows_filename(filename);
     dedup_with(dir, &safe_name, |p| {
-        path_or_part_exists(p) || reserved_lower.contains(&p.to_string_lossy().to_lowercase())
+        let reserved_taken = || reserved_lower.contains(&p.to_string_lossy().to_lowercase());
+        match disk_snapshot {
+            Some(snapshot) => {
+                reserved_taken()
+                    || match p.file_name() {
+                        Some(name) => snapshot_name_taken(snapshot, &name.to_string_lossy()),
+                        None => path_or_part_exists(p),
+                    }
+            }
+            None => path_or_part_exists(p) || reserved_taken(),
+        }
     })
+}
+
+/// LG-R20-001: snapshot taken-ness for one candidate file name. The part
+/// check mirrors `part_path_for` (single `.leanget.part` OsString suffix push
+/// on the NAME): `lower(name + ".leanget.part")` equals
+/// `lower(name) + ".leanget.part"` because the suffix is already lowercase
+/// ASCII. Pure, so it is unit-testable without a filesystem.
+fn snapshot_name_taken(snapshot: &HashSet<String>, file_name: &str) -> bool {
+    let lower = file_name.to_lowercase();
+    snapshot.contains(&lower) || snapshot.contains(&format!("{lower}.leanget.part"))
 }
 
 fn dedup_with(dir: &Path, safe_name: &str, is_taken: impl Fn(&Path) -> bool) -> PathBuf {
@@ -454,19 +553,30 @@ fn split_existing_suffix(stem: &str) -> (&str, u32) {
 }
 
 pub fn part_path_for(target: &Path) -> PathBuf {
-    let name = target
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| DEFAULT_FILENAME.to_string());
-    target.with_file_name(format!("{name}.leanget.part"))
+    // LG-R16-011a (intake) via LG-R16-007 (startup): `with_derived_suffix`
+    // performs the same single OsString suffix push, preserving non-UTF-8
+    // file names byte-exact instead of lossy-replacing them.
+    with_derived_suffix(target, ".leanget.part")
 }
 
 pub fn meta_path_for(target: &Path) -> PathBuf {
-    let name = target
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| DEFAULT_FILENAME.to_string());
-    target.with_file_name(format!("{name}.leanget.meta"))
+    with_derived_suffix(target, ".leanget.meta")
+}
+
+/// Appends `suffix` to the target's file name as an `OsString` (LG-R16-007):
+/// no lossy UTF-8 conversion and no `format!`, so non-UTF-8 names survive
+/// byte-exact. For valid UTF-8 names the result is identical to the former
+/// `format!("{}.leanget.part", name.to_string_lossy())` form. Targets without
+/// a file name keep the former default-name fallback.
+fn with_derived_suffix(target: &Path, suffix: &str) -> PathBuf {
+    match target.file_name() {
+        Some(name) => {
+            let mut derived = name.to_os_string();
+            derived.push(suffix);
+            target.with_file_name(derived)
+        }
+        None => target.with_file_name(format!("{}{suffix}", DEFAULT_FILENAME)),
+    }
 }
 
 fn path_or_part_exists(target: &Path) -> bool {
@@ -496,12 +606,20 @@ mod tests {
     use super::*;
     use std::fs;
 
+    fn resolve_for_test(
+        content_disposition: Option<&str>,
+        raw_url: &str,
+        hint: Option<&str>,
+    ) -> String {
+        resolve_filename(content_disposition, Url::parse(raw_url).ok().as_ref(), hint)
+    }
+
     #[test]
     fn rfc5987_priority_and_utf8() {
         let cd =
             r#"attachment; filename="fallback.bin"; filename*=UTF-8''%C3%9Cber%20Datei%20v1.zip"#;
         assert_eq!(
-            resolve_filename(Some(cd), "https://example.com/a/b", None),
+            resolve_for_test(Some(cd), "https://example.com/a/b", None),
             "Über Datei v1.zip"
         );
     }
@@ -510,17 +628,17 @@ mod tests {
     fn rfc5987_charsets_iso8859_windows1252_and_unknown_fallback() {
         let latin = r#"attachment; filename="fallback.bin"; filename*=ISO-8859-1''%E9t%E9.zip"#;
         assert_eq!(
-            resolve_filename(Some(latin), "https://example.com/a/b", None),
+            resolve_for_test(Some(latin), "https://example.com/a/b", None),
             "\u{e9}t\u{e9}.zip"
         );
         let win = r#"attachment; filename*=windows-1252''%93Report%94.zip"#;
         assert_eq!(
-            resolve_filename(Some(win), "https://example.com/a/b", None),
+            resolve_for_test(Some(win), "https://example.com/a/b", None),
             "\u{201c}Report\u{201d}.zip"
         );
         let unknown = r#"attachment; filename="plain.zip"; filename*=KOI8-R''%E9.zip"#;
         assert_eq!(
-            resolve_filename(Some(unknown), "https://example.com/a/b", None),
+            resolve_for_test(Some(unknown), "https://example.com/a/b", None),
             "plain.zip"
         );
     }
@@ -529,7 +647,7 @@ mod tests {
     fn content_disposition_quoted_fallback() {
         let cd = r#"attachment; filename="installer-setup.exe""#;
         assert_eq!(
-            resolve_filename(Some(cd), "https://example.com/dl?id=1", None),
+            resolve_for_test(Some(cd), "https://example.com/dl?id=1", None),
             "installer-setup.exe"
         );
     }
@@ -550,7 +668,7 @@ mod tests {
     #[test]
     fn url_path_and_default_fallbacks() {
         assert_eq!(
-            resolve_filename(
+            resolve_for_test(
                 None,
                 "https://example.com/files/my%20archive.tar.gz?t=1",
                 None
@@ -558,7 +676,7 @@ mod tests {
             "my archive.tar.gz"
         );
         assert_eq!(
-            resolve_filename(None, "https://example.com/", None),
+            resolve_for_test(None, "https://example.com/", None),
             "download.bin"
         );
     }
@@ -634,7 +752,7 @@ mod tests {
             "a_b_.txt"
         );
         assert_eq!(
-            resolve_filename(
+            resolve_for_test(
                 Some("attachment; filename*=UTF-8''report%E2%80%AEfdp.exe"),
                 "https://example.com/dl",
                 None,
@@ -645,6 +763,24 @@ mod tests {
         assert_eq!(
             sanitize_windows_filename("\u{05E9}\u{05DC}\u{05D5}\u{05DD}.pdf"),
             "\u{05E9}\u{05DC}\u{05D5}\u{05DD}.pdf"
+        );
+    }
+
+    // LG-R19-004: U+200B / U+2060 / U+FEFF join the bidi-control set (replaced
+    // with `_`), while U+200C (ZWNJ) and U+200D (ZWJ) stay legitimate in
+    // Arabic/Persian/Indic names and pass through unchanged.
+    #[test]
+    fn zero_width_controls_replaced_but_zwnj_kept() {
+        assert_eq!(sanitize_windows_filename("a\u{200B}b.txt"), "a_b.txt");
+        assert_eq!(sanitize_windows_filename("a\u{2060}b.txt"), "a_b.txt");
+        assert_eq!(sanitize_windows_filename("a\u{FEFF}b.txt"), "a_b.txt");
+        assert_eq!(
+            sanitize_windows_filename("a\u{200C}b.txt"),
+            "a\u{200C}b.txt"
+        );
+        assert_eq!(
+            sanitize_windows_filename("a\u{200D}b.txt"),
+            "a\u{200D}b.txt"
         );
     }
 
@@ -733,6 +869,47 @@ mod tests {
         assert_eq!(found, dir.join(format!("x.zip.{pid}")));
     }
 
+    // LG-R20-001: snapshot taken-ness is by lowercased name or its
+    // `.leanget.part` sibling (mirroring `part_path_for`); a miss is not
+    // taken, which is exactly the probe-fallback signal for the caller.
+    #[test]
+    fn snapshot_name_taken_by_name_part_and_miss() {
+        let snapshot: HashSet<String> = [
+            "report.zip".to_string(),
+            "data.bin.leanget.part".to_string(),
+        ]
+        .into_iter()
+        .collect();
+        assert!(snapshot_name_taken(&snapshot, "report.zip"));
+        assert!(snapshot_name_taken(&snapshot, "REPORT.ZIP"));
+        assert!(snapshot_name_taken(&snapshot, "data.bin"));
+        assert!(snapshot_name_taken(&snapshot, "Data.BIN"));
+        assert!(!snapshot_name_taken(&snapshot, "other.zip"));
+        assert!(!snapshot_name_taken(&snapshot, "report.zip.leanget.part"));
+    }
+
+    // LG-R20-001: with a snapshot present, dedup never touches the disk (the
+    // dir does not exist), so a snapshot hit advances to ` (1)`; without one
+    // the original probes run and the nonexistent dir yields the plain name.
+    #[test]
+    fn snapshot_dedup_uses_snapshot_instead_of_probes() {
+        let dir = Path::new("C:\\leanget_nonexistent_snapshot_dir");
+        let snapshot: HashSet<String> = ["x.zip".to_string()].into_iter().collect();
+        assert_eq!(
+            deduplicate_path_avoiding_snapshot(dir, "x.zip", &HashSet::new(), Some(&snapshot)),
+            dir.join("x (1).zip")
+        );
+        let part_only: HashSet<String> = ["x.zip.leanget.part".to_string()].into_iter().collect();
+        assert_eq!(
+            deduplicate_path_avoiding_snapshot(dir, "x.zip", &HashSet::new(), Some(&part_only)),
+            dir.join("x (1).zip")
+        );
+        assert_eq!(
+            deduplicate_path_avoiding(dir, "x.zip", &HashSet::new()),
+            dir.join("x.zip")
+        );
+    }
+
     // R-06: re-dedup continues an existing ` (n)` counter instead of nesting a new one.
     #[test]
     fn re_dedup_continues_existing_counter() {
@@ -782,20 +959,133 @@ mod tests {
     fn content_disposition_keeps_semicolon_inside_quoted_name() {
         let cd = r#"attachment; filename="a;b.zip""#;
         assert_eq!(
-            resolve_filename(Some(cd), "https://example.com/x", None),
+            resolve_for_test(Some(cd), "https://example.com/x", None),
             "a;b.zip"
         );
         let cd = r#"attachment; filename="rep;ort; v2.pdf"; size=10"#;
         assert_eq!(
-            resolve_filename(Some(cd), "https://example.com/x", None),
+            resolve_for_test(Some(cd), "https://example.com/x", None),
             "rep;ort; v2.pdf"
         );
         // Valid use: unquoted parameters still split on ';'.
         let cd = "attachment; filename=plain.bin; size=10";
         assert_eq!(
-            resolve_filename(Some(cd), "https://example.com/x", None),
+            resolve_for_test(Some(cd), "https://example.com/x", None),
             "plain.bin"
         );
+    }
+
+    // LG-R16-007: the fast check may only skip sanitizing when sanitizing is
+    // provably the identity; every dirty spelling must be flagged (and the
+    // flagged cases really do change under the full sanitizer).
+    #[test]
+    fn needs_sanitize_fast_check_is_exact_on_clean_and_dirty_names() {
+        let exact_200 = "a".repeat(200);
+        for clean in [
+            "file.zip",
+            "file (1).zip",
+            "\u{dc}ber Datei v1.zip",
+            "a@b.txt",
+            ".hidden",
+            "_CON.txt",
+            "CONSOLE .txt",
+            "COM\u{2074}.txt",
+            "a.b\u{a0}c",
+            exact_200.as_str(),
+        ] {
+            assert!(!filename_needs_sanitize(clean), "clean: {clean:?}");
+            assert_eq!(sanitize_windows_filename(clean), clean, "{clean:?}");
+        }
+        for dirty in [
+            "",
+            " ",
+            "...",
+            "../../evil/path/fi:le*?.exe. ",
+            "CON",
+            "CON.txt",
+            "CON .txt",
+            "nul  .tar.gz",
+            "COM\u{b9}.txt",
+            "a:stream.exe",
+            "file.",
+            "file ",
+            "a/b.zip",
+            "invoice\u{202E}fdp.exe",
+            "a\u{2066}b\u{2069}.txt",
+            "na\tme.zip",
+            "a.\u{a0}",
+        ] {
+            assert!(filename_needs_sanitize(dirty), "dirty: {dirty:?}");
+            assert_ne!(
+                sanitize_windows_filename(dirty),
+                dirty,
+                "flagged but unchanged: {dirty:?}"
+            );
+        }
+        // Over the 200 UTF-16-unit cap (150 astral chars = 300 units).
+        let long = format!("{}.zip", "\u{1F600}".repeat(150));
+        assert!(filename_needs_sanitize(&long));
+        assert_ne!(sanitize_windows_filename(&long), long);
+    }
+
+    // LG-R19 rider: the fast path in `sanitize_windows_filename` must be a
+    // pure identity for every predicate-clean sample (dirty paths are covered
+    // by the tests above and by `needs_sanitize_fast_check_is_exact_...`).
+    #[test]
+    fn sanitize_fast_path_is_identity_for_predicate_clean_samples() {
+        for clean in [
+            "report-2026.pdf",
+            "archive.tar.gz",
+            "My File (final) v2.zip",
+            ".gitignore",
+            "_hidden.txt",
+            "a@b-c_d.txt",
+        ] {
+            assert!(!filename_needs_sanitize(clean), "clean: {clean:?}");
+            assert_eq!(
+                sanitize_windows_filename(clean),
+                clean,
+                "fast path must not alter predicate-clean name: {clean:?}"
+            );
+        }
+    }
+
+    // LG-R16-007: OsString suffix derivation preserves the former outputs for
+    // ordinary names (and the default-name fallback when there is no file name).
+    #[test]
+    fn part_and_meta_paths_append_suffix_to_the_file_name() {
+        let target = Path::new(r"C:\Dl\file (1).zip");
+        assert_eq!(
+            part_path_for(target),
+            Path::new(r"C:\Dl\file (1).zip.leanget.part")
+        );
+        assert_eq!(
+            meta_path_for(target),
+            Path::new(r"C:\Dl\file (1).zip.leanget.meta")
+        );
+        #[cfg(windows)]
+        {
+            let root = Path::new(r"C:\");
+            assert_eq!(
+                part_path_for(root)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned()),
+                Some("download.bin.leanget.part".to_string())
+            );
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let target = Path::new("/tmp").join(std::ffi::OsStr::from_bytes(b"bad\xff.zip"));
+            assert_eq!(
+                part_path_for(&target).file_name().unwrap().as_bytes(),
+                b"bad\xff.zip.leanget.part"
+            );
+            assert_eq!(
+                meta_path_for(&target).file_name().unwrap().as_bytes(),
+                b"bad\xff.zip.leanget.meta"
+            );
+        }
     }
 
     #[test]

@@ -4,8 +4,9 @@
   without GitHub Actions.
 
 .DESCRIPTION
-  Mirrors .github/workflows/release.yml for the case that Actions is unavailable (for example the
-  account's Actions quota is used up). Steps: lint + test (unless -SkipChecks), release build with
+  Fallback mirror of .github/workflows/release.yml for the case that Actions is unavailable (for
+  example the account's Actions quota is used up); the CI workflow on version tags is the release
+  path, this script only mirrors it locally. Steps: lint + test (unless -SkipChecks), release build with
   the home directory remapped out of every embedded path, a scan of both executables for the
   build machine's user profile path and computer name, packaging (portable ZIP plus Velopack
   installer and update feed), checksums and a smoke test.
@@ -86,8 +87,7 @@ if (-not $SkipChecks) {
     if ($LASTEXITCODE -ne 0) { throw 'clippy failed' }
     cargo test --locked
     if ($LASTEXITCODE -ne 0) { throw 'tests failed' }
-    # LG-024a: all 10 Node suites, like release.yml (8 extension + 2 packaging).
-    foreach ($jsTest in @(Get-ChildItem 'extension\*.test.js') + @(Get-ChildItem 'packaging\sign-release-feed.test.js', 'packaging\gen-third-party-licenses.test.js')) {
+    foreach ($jsTest in @(Get-ChildItem 'extension\*.test.js') + @(Get-ChildItem 'packaging\sign-release-feed.test.js') + @(Get-ChildItem 'packaging\gen-third-party-licenses.test.js')) {
         node $jsTest.FullName
         if ($LASTEXITCODE -ne 0) { throw "$($jsTest.Name) failed" }
     }

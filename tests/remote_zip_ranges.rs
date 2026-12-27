@@ -7,7 +7,8 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 
 use leanget::core::remote_zip::{
-    ExtractDestination, RemoteZipError, ZoneMark, extract_entries, inspect_remote_zip,
+    ExtractDestination, RemoteZipError, ZoneMark, extract_entries,
+    extract_entries_with_display_paths, inspect_remote_zip, preview_entry_infos,
 };
 use reqwest::header::HeaderMap;
 use tokio::sync::watch;
@@ -32,6 +33,80 @@ fn build_zip() -> Vec<u8> {
     buf.into_inner()
 }
 
+fn build_dup_zip() -> Vec<u8> {
+    // zip 9.9 refuses duplicate names at write time, so this fixture is
+    // assembled byte-wise: two stored entries both named a.txt.
+    fn crc32(data: &[u8]) -> u32 {
+        let mut table = [0u32; 256];
+        for (i, slot) in table.iter_mut().enumerate() {
+            let mut c = i as u32;
+            for _ in 0..8 {
+                c = if c & 1 != 0 {
+                    0xEDB8_8320 ^ (c >> 1)
+                } else {
+                    c >> 1
+                };
+            }
+            *slot = c;
+        }
+        let mut crc = 0xFFFF_FFFFu32;
+        for &byte in data {
+            crc = table[((crc ^ u32::from(byte)) & 0xFF) as usize] ^ (crc >> 8);
+        }
+        crc ^ 0xFFFF_FFFF
+    }
+    let entries: [(&[u8], &[u8]); 2] = [(b"a.txt", b"first copy"), (b"a.txt", b"second copy")];
+    let mut out: Vec<u8> = Vec::new();
+    let mut central: Vec<u8> = Vec::new();
+    for (name, data) in entries {
+        let crc = crc32(data);
+        let offset = out.len() as u32;
+        let size = data.len() as u32;
+        out.extend_from_slice(&0x0403_4B50u32.to_le_bytes());
+        out.extend_from_slice(&20u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&size.to_le_bytes());
+        out.extend_from_slice(&size.to_le_bytes());
+        out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(name);
+        out.extend_from_slice(data);
+        central.extend_from_slice(&0x0201_4B50u32.to_le_bytes());
+        central.extend_from_slice(&20u16.to_le_bytes());
+        central.extend_from_slice(&20u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&crc.to_le_bytes());
+        central.extend_from_slice(&size.to_le_bytes());
+        central.extend_from_slice(&size.to_le_bytes());
+        central.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u32.to_le_bytes());
+        central.extend_from_slice(&offset.to_le_bytes());
+        central.extend_from_slice(name);
+    }
+    let cd_offset = out.len() as u32;
+    let cd_size = central.len() as u32;
+    out.extend_from_slice(&central);
+    out.extend_from_slice(&0x0605_4B50u32.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&2u16.to_le_bytes());
+    out.extend_from_slice(&2u16.to_le_bytes());
+    out.extend_from_slice(&cd_size.to_le_bytes());
+    out.extend_from_slice(&cd_offset.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out
+}
 /// Minimal HTTP/1.1 server that only answers `GET` with a single `bytes=` range.
 fn spawn_range_server(body: Arc<Vec<u8>>) -> (String, thread::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
@@ -144,14 +219,17 @@ async fn inspects_and_extracts_selected_entries_over_ranges() {
         &selected,
         ExtractDestination {
             root: &dest,
+            trusted_base: dest.parent().unwrap(),
             zone: Some(&zone),
         },
         None,
+        index.total_bytes,
         &cancel,
     )
     .await
     .expect("extract");
-    assert_eq!(written.len(), 2);
+    assert_eq!(written.written.len(), 2);
+    assert_eq!(written.skipped_existing, 0);
     assert_eq!(
         std::fs::read(dest.join("docs").join("readme.txt")).expect("readme"),
         b"Hello LeanGet Remote ZIP!"
@@ -161,7 +239,7 @@ async fn inspects_and_extracts_selected_entries_over_ranges() {
         vec![0xABu8; 4096]
     );
     // Security regression: extracted entries carry Mark-of-the-Web.
-    for path in &written {
+    for path in &written.written {
         let mut ads = path.as_os_str().to_os_string();
         ads.push(":Zone.Identifier");
         let stream = std::fs::read_to_string(PathBuf::from(ads)).expect("zone stream");
@@ -177,9 +255,11 @@ async fn inspects_and_extracts_selected_entries_over_ranges() {
         &selected[..1],
         ExtractDestination {
             root: &dest,
+            trusted_base: dest.parent().unwrap(),
             zone: None,
         },
         None,
+        index.total_bytes,
         &cancel,
     )
     .await
@@ -188,8 +268,62 @@ async fn inspects_and_extracts_selected_entries_over_ranges() {
         std::fs::read(dest.join("docs").join("readme.txt")).expect("user file"),
         b"user edit"
     );
-    assert_eq!(again[0], dest.join("docs").join("readme (1).txt"));
+    assert_eq!(again.written[0], dest.join("docs").join("readme (1).txt"));
+    assert_eq!(
+        again.skipped_existing, 0,
+        "a same-name file with different content must be fetched, not skipped (LG-R21-002)"
+    );
 
+    std::fs::remove_dir_all(&dest).ok();
+    drop(server);
+}
+
+/// LG-R19-001: with the first duplicate deselected, extracting the second must
+/// land it at its PREVIEWED name `a (1).txt` (what you see is what you get),
+/// not at the unsuffixed name a raw-name re-derivation would produce.
+#[tokio::test]
+async fn subset_extraction_lands_second_duplicate_at_previewed_name() {
+    let body = Arc::new(build_dup_zip());
+    let (url, server) = spawn_range_server(Arc::clone(&body));
+    let client = reqwest::Client::new();
+    let (_cancel_tx, cancel) = watch::channel(());
+    let index = inspect_remote_zip(&client, &url, &HeaderMap::new(), &cancel)
+        .await
+        .expect("inspect");
+    let infos = preview_entry_infos(&index.entries, 0);
+    assert_eq!(infos.len(), 2);
+    assert_eq!(&*infos[1].display_path, "a (1).txt");
+
+    // Deselect the first duplicate: only the second is extracted, paired with
+    // its preview display path exactly as `selected_entries()` hands it over.
+    let planned = vec![(index.entries[1].clone(), infos[1].display_path.clone())];
+    let dest = unique_dir("subset_dup");
+    let written = extract_entries_with_display_paths(
+        &client,
+        &url,
+        &HeaderMap::new(),
+        &planned,
+        ExtractDestination {
+            root: &dest,
+            trusted_base: dest.parent().unwrap(),
+            zone: None,
+        },
+        None,
+        index.total_bytes,
+        &cancel,
+    )
+    .await
+    .expect("extract subset");
+    assert_eq!(written.written, vec![dest.join("a (1).txt")]);
+    assert_eq!(written.skipped_existing, 0);
+    assert_eq!(
+        std::fs::read(dest.join("a (1).txt")).expect("second copy"),
+        b"second copy"
+    );
+    assert!(
+        !dest.join("a.txt").exists(),
+        "deselected first duplicate must not claim the unsuffixed name"
+    );
     std::fs::remove_dir_all(&dest).ok();
     drop(server);
 }
@@ -324,9 +458,11 @@ async fn corrupted_remote_bytes_are_rejected_and_not_written() {
         &index.entries[2..],
         ExtractDestination {
             root: &dest,
+            trusted_base: dest.parent().unwrap(),
             zone: None,
         },
         index.validator.as_deref(),
+        index.total_bytes,
         &cancel,
     )
     .await;
@@ -368,9 +504,11 @@ async fn archive_replaced_after_inspection_is_reported_and_not_written() {
         &index.entries[1..],
         ExtractDestination {
             root: &dest,
+            trusted_base: dest.parent().unwrap(),
             zone: None,
         },
         index.validator.as_deref(),
+        index.total_bytes,
         &cancel,
     )
     .await;
@@ -412,19 +550,22 @@ async fn unchanged_archive_extracts_with_its_validator_and_mark_of_the_web() {
         &index.entries[1..],
         ExtractDestination {
             root: &dest,
+            trusted_base: dest.parent().unwrap(),
             zone: Some(&zone),
         },
         index.validator.as_deref(),
+        index.total_bytes,
         &cancel,
     )
     .await
     .expect("extract");
-    assert_eq!(written.len(), 2);
+    assert_eq!(written.written.len(), 2);
+    assert_eq!(written.skipped_existing, 0);
     assert_eq!(
         std::fs::read(dest.join("bin").join("tool.bin")).expect("tool"),
         vec![0xABu8; 4096]
     );
-    for path in &written {
+    for path in &written.written {
         let mut ads = path.as_os_str().to_os_string();
         ads.push(":Zone.Identifier");
         let stream = std::fs::read_to_string(PathBuf::from(ads)).expect("zone stream");
@@ -506,9 +647,11 @@ async fn a_flipped_byte_in_a_deflated_entry_is_rejected_and_not_written() {
         &index.entries,
         ExtractDestination {
             root: &control,
+            trusted_base: control.parent().unwrap(),
             zone: None,
         },
         index.validator.as_deref(),
+        index.total_bytes,
         &cancel,
     )
     .await
@@ -536,9 +679,11 @@ async fn a_flipped_byte_in_a_deflated_entry_is_rejected_and_not_written() {
         &index.entries,
         ExtractDestination {
             root: &dest,
+            trusted_base: dest.parent().unwrap(),
             zone: None,
         },
         index.validator.as_deref(),
+        index.total_bytes,
         &cancel,
     )
     .await;
@@ -623,9 +768,11 @@ async fn a_failure_after_the_first_file_names_what_was_kept() {
         &index.entries[1..],
         ExtractDestination {
             root: &dest,
+            trusted_base: dest.parent().unwrap(),
             zone: None,
         },
         index.validator.as_deref(),
+        index.total_bytes,
         &cancel,
     )
     .await
@@ -700,9 +847,11 @@ async fn a_server_without_suffix_ranges_is_inspected_and_extracted() {
         &index.entries[1..],
         ExtractDestination {
             root: &dest,
+            trusted_base: dest.parent().unwrap(),
             zone: None,
         },
         index.validator.as_deref(),
+        index.total_bytes,
         &cancel,
     )
     .await
@@ -744,4 +893,51 @@ async fn an_archive_replaced_after_the_size_probe_is_reported() {
         matches!(result, Err(RemoteZipError::ArchiveChanged)),
         "{result:?}"
     );
+}
+
+// LG-R12-002: without any validator, a changed total on the extraction range requests is
+// the only signal that the archive was replaced after inspection.
+#[tokio::test]
+async fn a_grown_archive_without_a_validator_is_reported_on_extract() {
+    let client = reqwest::Client::new();
+    let (_cancel_tx, cancel) = watch::channel(());
+    let body = build_zip();
+    let served = Arc::new(Mutex::new(Served {
+        body: body.clone(),
+        etag: "",
+        if_range_seen: Vec::new(),
+        etag_after_first: None,
+        rejects_suffix: false,
+        grows_after_first: false,
+    }));
+    let url = spawn_mutable_server(Arc::clone(&served));
+    let index = inspect_remote_zip(&client, &url, &HeaderMap::new(), &cancel)
+        .await
+        .expect("inspect");
+    assert_eq!(index.validator, None);
+    assert_eq!(index.total_bytes, Some(body.len() as u64));
+
+    served.lock().expect("served").grows_after_first = true;
+    let dest = unique_dir("grown-no-validator");
+    let result = extract_entries(
+        &client,
+        &url,
+        &HeaderMap::new(),
+        &index.entries[1..],
+        ExtractDestination {
+            root: &dest,
+            trusted_base: dest.parent().unwrap(),
+            zone: None,
+        },
+        index.validator.as_deref(),
+        index.total_bytes,
+        &cancel,
+    )
+    .await;
+    assert!(
+        matches!(result, Err(RemoteZipError::ArchiveChanged)),
+        "grown archive: {result:?}"
+    );
+    assert!(!dest.join("docs").join("readme.txt").exists());
+    std::fs::remove_dir_all(&dest).ok();
 }

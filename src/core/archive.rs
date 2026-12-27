@@ -99,7 +99,7 @@ pub(in crate::core) fn is_reparse_or_symlink(path: &Path) -> bool {
 /// callers build targets by pushing components onto `dest_root`
 /// (`safe_archive_target`), so the normal path reaches `root` exactly, and any other
 /// termination means the path is not represented below `root` at all.
-fn ancestors_reparse_free(root: &Path, path: &Path) -> bool {
+pub(in crate::core) fn ancestors_reparse_free(root: &Path, path: &Path) -> bool {
     let Some(mut current) = path.parent().map(Path::to_path_buf) else {
         return false;
     };
@@ -115,6 +115,47 @@ fn ancestors_reparse_free(root: &Path, path: &Path) -> bool {
             _ => return false,
         }
     }
+}
+
+/// Successive paths of every component of `dest_root` strictly below `trusted_base`
+/// (inclusive of `dest_root` itself), or `None` when `dest_root` is not at-or-below
+/// `trusted_base` (including a `..`/root component in the relative part). Pure
+/// component arithmetic: no filesystem access, so preview/composition callers and
+/// tests can reason about the checked set without touching disk.
+pub(in crate::core) fn dest_root_components_below(
+    trusted_base: &Path,
+    dest_root: &Path,
+) -> Option<Vec<PathBuf>> {
+    let rel = dest_root.strip_prefix(trusted_base).ok()?;
+    let mut current = trusted_base.to_path_buf();
+    let mut out = Vec::new();
+    for comp in rel.components() {
+        let Component::Normal(part) = comp else {
+            return None;
+        };
+        current.push(part);
+        out.push(current.clone());
+    }
+    Some(out)
+}
+
+/// `true` when no component of `dest_root` strictly below the trusted base is a
+/// symbolic link or reparse point (LG-R20-001). `trusted_base` itself is trusted
+/// and never checked (it may legitimately be a junction); everything the remote
+/// extraction builds below it — the per-archive stem folder and any subfolder —
+/// is. Fails closed when `dest_root` is not below `trusted_base`. Non-existent
+/// components are not reparse points (creation below them is checked separately
+/// by [`create_dir_all_checked`]/[`ancestors_reparse_free`]).
+pub(in crate::core) fn dest_root_reparse_free(trusted_base: &Path, dest_root: &Path) -> bool {
+    match dest_root_components_below(trusted_base, dest_root) {
+        Some(components) => !components.iter().any(|path| is_reparse_or_symlink(path)),
+        None => false,
+    }
+}
+
+/// UTF-16 code-unit count of `path`, the unit of [`MAX_ARCHIVE_TARGET_UNITS`].
+pub(crate) fn path_utf16_len(path: &Path) -> usize {
+    path.to_string_lossy().encode_utf16().count()
 }
 
 /// Creates `path` exclusively, with `DELETE` access as well as write access on Windows,
@@ -159,6 +200,22 @@ pub(in crate::core) fn verify_handle_inside_root(file: &File, root: &Path) -> bo
         true
     };
     inside
+}
+
+#[cfg(windows)]
+fn verify_handle_inside_root_windows(file: &File, root: &Path) -> bool {
+    let Some(final_file) = crate::io::win32_file::final_path_of(file) else {
+        return false;
+    };
+    let Ok(final_root) = fs::canonicalize(root) else {
+        return false;
+    };
+    let root_text = final_root
+        .to_string_lossy()
+        .trim_end_matches('\\')
+        .to_lowercase();
+    let file_text = final_file.to_lowercase();
+    file_text.starts_with(&root_text) && file_text[root_text.len()..].starts_with('\\')
 }
 
 /// Creates `path` for an extracted entry and marks it before any byte is written, so a file
@@ -336,9 +393,22 @@ const MAX_ARCHIVE_TARGET_UNITS: usize = 1024;
 const MAX_ARCHIVE_TARGET_DEPTH: usize = 64;
 
 pub(in crate::core) fn safe_archive_target(dest_root: &Path, rel: &Path) -> Option<PathBuf> {
+    safe_archive_target_with_prefix_len(dest_root, rel, path_utf16_len(dest_root))
+}
+
+/// Same traversal/depth validation as [`safe_archive_target`], but the length cap
+/// starts counting at `prefix_len` UTF-16 units instead of `dest_root`'s own
+/// length (LG-R20-003). The remote-ZIP preview validates against an empty root
+/// (so display paths stay relative) while still refusing entries that would
+/// exceed the cap once the real destination root's length is counted.
+pub(in crate::core) fn safe_archive_target_with_prefix_len(
+    dest_root: &Path,
+    rel: &Path,
+    prefix_len: usize,
+) -> Option<PathBuf> {
     let clean = safe_relative_archive_path(rel)?;
     let mut out = dest_root.to_path_buf();
-    let mut units = out.to_string_lossy().encode_utf16().count();
+    let mut units = prefix_len;
     let mut depth = 0usize;
     for comp in clean.components() {
         if let Component::Normal(part) = comp {
@@ -361,24 +431,28 @@ pub(in crate::core) fn safe_archive_target(dest_root: &Path, rel: &Path) -> Opti
 
 /// Copies one archive entry into `writer`, aborting once the remaining extraction budget is
 /// exhausted. Accounting uses bytes actually written, so a lying entry header cannot bypass it.
+/// `scratch` is the caller's reused 256 KiB copy buffer (P-13 size; grown here if a caller
+/// passes a smaller one), so the extraction loops allocate it once, not once per entry.
 pub(in crate::core) fn copy_entry_bounded<R: std::io::Read, W: std::io::Write>(
     reader: R,
     writer: &mut W,
     remaining: &mut u64,
     entry_name: &str,
     cancelled: &AtomicBool,
+    scratch: &mut Vec<u8>,
 ) -> Result<(), String> {
     // Manual chunked copy (instead of `io::copy`) so a cancel request is honoured between
     // chunks instead of only after the whole entry lands (LG-011).
     let mut limited = reader.take(remaining.saturating_add(1));
     let mut written: u64 = 0;
-    // P-13: 256 KiB copy buffer (was 64 KiB on the stack); the cancel flag is a plain poll.
-    let mut buf = vec![0u8; 256 * 1024];
+    if scratch.len() < 256 * 1024 {
+        scratch.resize(256 * 1024, 0);
+    }
     loop {
         if cancelled.load(Ordering::Relaxed) {
             return Err("extraction cancelled".to_string());
         }
-        let n = limited.read(&mut buf).map_err(|e| e.to_string())?;
+        let n = limited.read(scratch).map_err(|e| e.to_string())?;
         if n == 0 {
             break;
         }
@@ -387,7 +461,9 @@ pub(in crate::core) fn copy_entry_bounded<R: std::io::Read, W: std::io::Write>(
         let budget_left = *remaining - written;
         let fits = (n as u64).min(budget_left) as usize;
         if fits > 0 {
-            writer.write_all(&buf[..fits]).map_err(|e| e.to_string())?;
+            writer
+                .write_all(&scratch[..fits])
+                .map_err(|e| e.to_string())?;
             written = written.saturating_add(fits as u64);
         }
         if (n as u64) > budget_left {
@@ -412,6 +488,8 @@ pub(in crate::core) fn extract_tar_reader<R: std::io::Read>(
     let entries = archive.entries().map_err(|e| e.to_string())?;
     let mut entry_count = 0usize;
     let mut remaining = limits.max_total_bytes;
+    // One reused copy buffer for the whole extraction (was allocated per entry).
+    let mut copy_scratch = vec![0u8; 256 * 1024];
     for entry_res in entries {
         if cancelled.load(Ordering::Relaxed) {
             return Err("extraction cancelled".to_string());
@@ -460,6 +538,7 @@ pub(in crate::core) fn extract_tar_reader<R: std::io::Read>(
                 &mut remaining,
                 &rel.to_string_lossy(),
                 cancelled,
+                &mut copy_scratch,
             )?;
             out_buf.flush().map_err(|e| e.to_string())?;
         } else {
@@ -522,12 +601,32 @@ pub(in crate::core) fn extract_archive_safely(
 /// `cancelled` is set (checked per entry and per copied chunk, LG-011). The staging
 /// folder is removed on cancel exactly like on any other extraction failure, so no
 /// half-extracted files are ever published.
+#[cfg(test)]
 pub(in crate::core) fn extract_archive_safely_cancellable(
     archive_path: &Path,
     zone: Option<&ZoneMark>,
     cancelled: &AtomicBool,
 ) -> Result<ExtractOutcome, String> {
     extract_archive_with_limits_cancellable(archive_path, DEFAULT_EXTRACT_LIMITS, zone, cancelled)
+}
+
+/// Handle-bound extraction (R10 P2-1): extracts from the already-open `archive_file` —
+/// the same handle the SHA-256 verdict was computed through — instead of reopening
+/// `archive_path`. The path only supplies the format suffix and destination derivation;
+/// every archive byte comes from the handle, rewound to the start first.
+pub(in crate::core) fn extract_archive_safely_cancellable_from_file(
+    archive_path: &Path,
+    archive_file: File,
+    zone: Option<&ZoneMark>,
+    cancelled: &AtomicBool,
+) -> Result<ExtractOutcome, String> {
+    extract_archive_from_file_with_limits(
+        archive_path,
+        archive_file,
+        DEFAULT_EXTRACT_LIMITS,
+        zone,
+        cancelled,
+    )
 }
 
 #[cfg(test)]
@@ -574,6 +673,112 @@ fn remove_staging_dir(staging: &Path) {
     }
 }
 
+/// Opens a downloaded archive once, read-only, for hashing and then extraction (R10 P2-1):
+/// the same handle must serve both steps so a path swap between the SHA-256 verdict and
+/// extraction cannot substitute different bytes. On Windows the open binds the final
+/// component with `FILE_FLAG_OPEN_REPARSE_POINT` (symlink/junction refused; cloud
+/// placeholders re-opened only after the handle proves the same volume+file-index
+/// identity, mirroring `atomic_fs::open_read_no_reparse`), requests only
+/// `FILE_SHARE_READ` (other writers/deleters are denied while the handle is held), and
+/// verifies the handle's final path stays below the archive's parent folder. The
+/// final-path check is self-contained here (same rule the extraction-target checks use)
+/// so this opener does not depend on target-verification helpers from other slices.
+/// Off Windows this is a plain read open.
+pub(in crate::core) fn open_downloaded_archive_handle(path: &Path) -> std::io::Result<File> {
+    #[cfg(windows)]
+    {
+        open_downloaded_archive_handle_windows(path)
+    }
+    #[cfg(not(windows))]
+    {
+        File::open(path)
+    }
+}
+
+#[cfg(windows)]
+fn open_downloaded_archive_handle_windows(path: &Path) -> std::io::Result<File> {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+    const IO_REPARSE_TAG_SYMLINK: u32 = 0xA000_000C;
+    const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
+    let refuse_link = || {
+        std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "archive path is a symbolic link or junction; refusing to follow it",
+        )
+    };
+    let open = |open_reparse: bool| {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true)
+            .share_mode(windows::Win32::Storage::FileSystem::FILE_SHARE_READ.0);
+        if open_reparse {
+            opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        }
+        opts.open(path)
+    };
+    let verify_inside_parent = |handle_file: &File| -> std::io::Result<()> {
+        // P21 unified with fixF (R12): one fail-closed, separator-boundary
+        // final-path check (`verify_handle_inside_root_windows`) serves both
+        // callers; here the root is the archive's parent folder (falling back
+        // to "." when the path has no non-empty parent, as the deleted
+        // `verify_archive_handle_inside_parent` duplicate did).
+        let root = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        if verify_handle_inside_root_windows(handle_file, root) {
+            Ok(())
+        } else {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "archive handle resolves outside its parent folder; refusing to use it",
+            ))
+        }
+    };
+
+    let file = open(true)?;
+    let attributes = crate::io::win32_file::file_attributes_of(&file)?;
+    if attributes & FILE_ATTRIBUTE_REPARSE_POINT == 0 {
+        verify_inside_parent(&file)?;
+        return Ok(file);
+    }
+    let tag = crate::io::win32_file::reparse_tag_of(&file)?;
+    if tag == IO_REPARSE_TAG_SYMLINK || tag == IO_REPARSE_TAG_MOUNT_POINT {
+        return Err(refuse_link());
+    }
+    if !is_cloud_archive_tag(tag) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "archive path is an unsupported reparse point; refusing to follow it",
+        ));
+    }
+    let first_id = crate::io::win32_file::file_id_of(&file)?;
+    drop(file);
+    let reopened = open(false)?;
+    if crate::io::win32_file::file_id_of(&reopened)? != first_id {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "archive path changed identity while opening; refusing to follow it",
+        ));
+    }
+    let reopened_tag = crate::io::win32_file::reparse_tag_of(&reopened)?;
+    if reopened_tag == IO_REPARSE_TAG_SYMLINK || reopened_tag == IO_REPARSE_TAG_MOUNT_POINT {
+        return Err(refuse_link());
+    }
+    verify_inside_parent(&reopened)?;
+    Ok(reopened)
+}
+
+/// Microsoft cloud-filter reparse tags (`IO_REPARSE_TAG_CLOUD*`): masking bits 12-15
+/// classifies every documented cloud tag (same rule as `atomic_fs`).
+#[cfg(windows)]
+fn is_cloud_archive_tag(tag: u32) -> bool {
+    tag & 0xFFFF_0FFF == 0x9000_001A
+}
+
+#[cfg(test)]
 fn extract_archive_with_limits_cancellable(
     archive_path: &Path,
     limits: ExtractLimits,
@@ -583,12 +788,39 @@ fn extract_archive_with_limits_cancellable(
     if !is_supported_archive(archive_path) {
         return Ok(ExtractOutcome::default());
     }
+    // Path-based entry (tests and legacy callers): open once through the verified
+    // handle helper, then extract from that handle exactly like the hash-bound path.
+    let file = open_downloaded_archive_handle(archive_path).map_err(|e| e.to_string())?;
+    extract_archive_from_file_with_limits(archive_path, file, limits, zone, cancelled)
+}
+
+fn extract_archive_from_file_with_limits(
+    archive_path: &Path,
+    mut archive_file: File,
+    limits: ExtractLimits,
+    zone: Option<&ZoneMark>,
+    cancelled: &AtomicBool,
+) -> Result<ExtractOutcome, String> {
+    if !is_supported_archive(archive_path) {
+        return Ok(ExtractOutcome::default());
+    }
+    // The verdict hash consumed the handle to EOF; extraction always starts at 0.
+    archive_file
+        .seek(SeekFrom::Start(0))
+        .map_err(|e| e.to_string())?;
 
     let dest_root = archive_dest_root(archive_path)?;
     // Exclusive creation is the ownership proof: cleanup below only ever
     // removes this freshly created folder, never a pre-existing one.
     let staging = create_extract_staging_dir(&dest_root)?;
-    let skipped_entries = match extract_into(archive_path, &staging, limits, zone, cancelled) {
+    let skipped_entries = match extract_into_file(
+        archive_path,
+        archive_file,
+        &staging,
+        limits,
+        zone,
+        cancelled,
+    ) {
         Ok(skipped) => skipped,
         Err(err) => {
             remove_staging_dir(&staging);
@@ -756,8 +988,9 @@ fn precheck_zip_eocd(file: &mut File, max_entries: usize, max_cd_bytes: u64) -> 
     Ok(())
 }
 
-fn extract_into(
+fn extract_into_file(
     archive_path: &Path,
+    mut file: File,
     dest_root: &Path,
     limits: ExtractLimits,
     zone: Option<&ZoneMark>,
@@ -780,7 +1013,6 @@ fn extract_into(
         // P-13: open the archive once, run the EOCD precheck on that handle, rewind and hand a
         // buffered reader to the zip crate (previously the file was opened twice and read
         // unbuffered).
-        let mut file = File::open(archive_path).map_err(|e| e.to_string())?;
         // Entry-count / CD-size precheck from the EOCD (and ZIP64) record
         // before the zip crate parses the whole central directory (LG-003).
         precheck_zip_eocd(&mut file, limits.max_entries, MAX_LOCAL_ZIP_CD_BYTES)?;
@@ -797,6 +1029,8 @@ fn extract_into(
         fs::create_dir_all(dest_root).map_err(|e| e.to_string())?;
         let mut remaining = limits.max_total_bytes;
         let mut skipped_entries = 0usize;
+        // One reused copy buffer for the whole extraction (was allocated per entry).
+        let mut copy_scratch = vec![0u8; 256 * 1024];
 
         for idx in 0..archive.len() {
             if cancelled.load(Ordering::Relaxed) {
@@ -836,6 +1070,7 @@ fn extract_into(
                 &mut remaining,
                 &raw_name,
                 cancelled,
+                &mut copy_scratch,
             )?;
             out_buf.flush().map_err(|e| e.to_string())?;
         }
@@ -843,7 +1078,6 @@ fn extract_into(
     }
 
     if lower.ends_with(".tar.gz") || lower.ends_with(".tgz") {
-        let file = File::open(archive_path).map_err(|e| e.to_string())?;
         fs::create_dir_all(dest_root).map_err(|e| e.to_string())?;
         // Multi-member gzip is valid gzip: a plain GzDecoder would silently
         // stop after the first member and drop later TAR entries. P-13: buffered reads.
@@ -858,7 +1092,6 @@ fn extract_into(
     }
 
     if lower.ends_with(".tar") {
-        let file = File::open(archive_path).map_err(|e| e.to_string())?;
         fs::create_dir_all(dest_root).map_err(|e| e.to_string())?;
         let buffered = BufReader::with_capacity(256 * 1024, file);
         return extract_tar_reader(buffered, dest_root, limits, zone, cancelled);
@@ -872,6 +1105,133 @@ mod tests {
     use super::*;
     use crate::core::test_support::*;
     use std::fs;
+
+    #[test]
+    fn handle_bound_extraction_reads_opened_bytes_not_swapped_path() {
+        // R10 P2-1: extraction must consume the already-open handle (the one the hash
+        // verdict described), never reopen the path. A plain open is used here because
+        // its default sharing permits the path swap on every platform; the verified
+        // opener's deny-write/delete sharing is covered by the Windows test below.
+        let dir = fresh_dir("handle_bound_extract");
+        let zip_path = dir.join("bundle.zip");
+        write_test_zip(&zip_path, &[("a.txt", b"original")], &[]);
+        let handle = File::open(&zip_path).expect("open archive");
+
+        let swapped = dir.join("swapped.zip");
+        write_test_zip(&swapped, &[("a.txt", b"swapped")], &[]);
+        fs::remove_file(&zip_path).expect("swap out original");
+        fs::rename(&swapped, &zip_path).expect("swap in replacement");
+
+        let outcome = extract_archive_safely_cancellable_from_file(
+            &zip_path,
+            handle,
+            None,
+            &AtomicBool::new(false),
+        )
+        .expect("extract via handle");
+        assert!(outcome.extracted);
+        assert_eq!(
+            fs::read(dir.join("bundle").join("a.txt")).expect("read extracted"),
+            b"original",
+            "extraction must yield the opened handle's bytes, not the swapped path's"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Measurement harness for MED-4 (R12 stretch): wall time of the sha256
+    /// verdict hash plus extraction on a synthetic zip fixture, so a PC-side
+    /// run can attribute hash-vs-extract cost before any optimization.
+    /// Patterned (highly compressible) payload: timings cover the pipeline
+    /// mechanics, not deflate's worst case.
+    /// LG-R13-001: mirrors the production handle path in `task.rs`
+    /// (`post_process`): the archive is opened once via
+    /// `open_downloaded_archive_handle`, hashed through that handle, and
+    /// extracted from the same handle (which rewinds it to 0) via
+    /// `extract_archive_safely_cancellable_from_file` — no path-based
+    /// reopen for either step.
+    /// Run with: cargo test --release --lib measure_hash_extract_cost -- --ignored --nocapture
+    #[test]
+    #[ignore = "measurement harness; run with --ignored --nocapture"]
+    fn measure_hash_extract_cost() {
+        let dir = fresh_dir("hash_extract_measure");
+        for (files, bytes_each) in [(4usize, 256 * 1024usize), (16, 1024 * 1024)] {
+            let owned: Vec<(String, Vec<u8>)> = (0..files)
+                .map(|i| {
+                    let mut data = vec![0u8; bytes_each];
+                    for (j, b) in data.iter_mut().enumerate() {
+                        *b = ((i * 31 + j * 7) % 251) as u8;
+                    }
+                    (format!("entry-{i}.bin"), data)
+                })
+                .collect();
+            let refs: Vec<(&str, &[u8])> = owned
+                .iter()
+                .map(|(name, data)| (name.as_str(), data.as_slice()))
+                .collect();
+            let zip_path = dir.join(format!("bundle-{files}x{bytes_each}.zip"));
+            write_test_zip(&zip_path, &refs, &[]);
+            let zip_bytes = fs::metadata(&zip_path).expect("zip metadata").len();
+
+            // Production path (task.rs post_process): open once, hash through
+            // the handle, then extract from the same handle (the extraction
+            // entry rewinds it to the start, as in production).
+            let hash_start = std::time::Instant::now();
+            let mut handle =
+                open_downloaded_archive_handle(&zip_path).expect("open zip once for hash");
+            let (hash, _bytes) = crate::core::hash::compute_sha256_hex_from_reader(&mut handle)
+                .expect("hash zip through handle");
+            let hash_elapsed = hash_start.elapsed();
+
+            let extract_start = std::time::Instant::now();
+            let outcome = extract_archive_safely_cancellable_from_file(
+                &zip_path,
+                handle,
+                None,
+                &AtomicBool::new(false),
+            )
+            .expect("extract zip from hash handle");
+            let extract_elapsed = extract_start.elapsed();
+
+            assert!(outcome.extracted, "synthetic zip must extract");
+            assert_eq!(hash.len(), 64, "sha256 hex digest");
+            println!(
+                "MED-4 measure: entries={files} bytes_each={bytes_each} zip_bytes={zip_bytes} \
+                 hash={hash_elapsed:?} extract={extract_elapsed:?} total={:?}",
+                hash_elapsed + extract_elapsed
+            );
+            let _ = fs::remove_file(&zip_path);
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn downloaded_archive_handle_refuses_symlink_and_denies_writers() {
+        // R10 P2-1 (Windows-only semantics; compile-verified on Windows): the verified
+        // opener refuses a symlinked archive path outright and holds the file with
+        // FILE_SHARE_READ only, so a second writer is denied while the handle lives.
+        let dir = fresh_dir("archive_handle_link");
+        let target = dir.join("real.zip");
+        write_test_zip(&target, &[("a.txt", b"real")], &[]);
+        let link = dir.join("link.zip");
+        std::os::windows::fs::symlink_file(&target, &link).expect("plant symlink");
+
+        assert!(
+            open_downloaded_archive_handle(&link).is_err(),
+            "symlinked archive path must be refused"
+        );
+
+        let handle = open_downloaded_archive_handle(&target).expect("open real archive");
+        let writer = std::fs::OpenOptions::new().write(true).open(&target);
+        assert!(
+            writer.is_err(),
+            "second writer must be denied while the archive handle is held"
+        );
+        drop(handle);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn safe_tar_gz_extraction_rejects_traversal_and_extracts_valid_files() {
@@ -936,6 +1296,55 @@ mod tests {
         assert!(safe_archive_target(dest, Path::new(&long)).is_none());
         let fits = vec!["a".repeat(200); 4].join("/");
         assert!(safe_archive_target(dest, Path::new(&fits)).is_some());
+    }
+
+    // LG-R20-001: the checked set is exactly the components strictly below the
+    // trusted base (base itself trusted/unchecked, dest_root inclusive).
+    #[test]
+    fn dest_root_components_below_trusted_base_are_exact() {
+        let base = Path::new(r"C:\downloads");
+        let root = base.join("stem").join("sub");
+        assert_eq!(
+            dest_root_components_below(base, &root),
+            Some(vec![base.join("stem"), root.clone()])
+        );
+        assert_eq!(dest_root_components_below(base, base), Some(vec![]));
+        assert!(dest_root_components_below(base, Path::new(r"C:\other\stem")).is_none());
+        assert!(dest_root_components_below(base, &base.join("..").join("stem")).is_none());
+        // Non-existent components are not reparse points; a root outside the
+        // trusted base fails closed.
+        assert!(dest_root_reparse_free(base, &root));
+        assert!(!dest_root_reparse_free(Path::new(r"C:\other"), &root));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_dest_root_component_below_the_base_is_refused() {
+        let dir = fresh_dir("ziproot_stem");
+        let base = dir.join("base");
+        let outside = dir.join("outside");
+        std::fs::create_dir_all(&base).expect("base");
+        std::fs::create_dir_all(&outside).expect("outside");
+        std::os::unix::fs::symlink(&outside, base.join("stem")).expect("stem link");
+        assert!(!dest_root_reparse_free(&base, &base.join("stem")));
+        assert!(!dest_root_reparse_free(
+            &base,
+            &base.join("stem").join("sub")
+        ));
+        assert!(dest_root_reparse_free(&base, &base.join("plain")));
+        // LG-R20-002 helper seam: a parent swapped for a link mid-stream makes
+        // the publish-phase ancestor re-check fail (file path => parent included).
+        let root = base.join("plain");
+        std::fs::create_dir_all(&root).expect("root");
+        std::os::unix::fs::symlink(&outside, root.join("linkdir")).expect("linkdir");
+        assert!(!ancestors_reparse_free(
+            &root,
+            &root.join("linkdir").join("f.txt")
+        ));
+        assert!(ancestors_reparse_free(&root, &root.join("f.txt")));
+        let _ = std::fs::remove_file(base.join("stem"));
+        let _ = std::fs::remove_file(root.join("linkdir"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1318,6 +1727,7 @@ mod tests {
             &mut remaining,
             "big.txt",
             &AtomicBool::new(false),
+            &mut Vec::new(),
         )
         .expect_err("over-budget entry must be rejected");
         assert!(err.contains("exceeds the extraction size limit"), "{err}");
@@ -1332,6 +1742,7 @@ mod tests {
             &mut remaining,
             "big.txt",
             &AtomicBool::new(false),
+            &mut Vec::new(),
         )
         .expect("in-budget copy");
         assert_eq!(written, data);

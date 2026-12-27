@@ -19,7 +19,9 @@ use crate::core::log_redact::redact_log_text;
 use crate::core::model::{
     DownloadId, DownloadItem, DownloadStatus, EngineSnapshot, PendingPostProcessing, PersistedStats,
 };
-use crate::core::remote_zip::{self, ExtractDestination, RemoteZipEntry, RemoteZipIndex};
+use crate::core::remote_zip::{
+    self, ExtractDestination, RemoteZipEntry, RemoteZipIndex, ZipExtractError, ZipExtractionOutcome,
+};
 use crate::core::state_persist::StatePersister;
 use crate::core::throttle::GlobalThrottle;
 use crate::core::update::{UpdateInfo, check_latest_release};
@@ -140,7 +142,8 @@ mod snapshot;
 #[cfg(test)]
 mod tests;
 
-use queue::{matching_site_rule, normalized_host};
+use queue::site_rule_subfolder_path;
+pub(in crate::core) use queue::{matching_site_rule, normalized_host, segment_cap_after_probe};
 use snapshot::build_snapshot;
 
 pub(in crate::core) const HOST_BACKOFF_SECS: u64 = 120;
@@ -191,8 +194,14 @@ pub(in crate::core) struct EngineState {
     /// snapshot still holds the previous list, and `Arc::make_mut` per row clones
     /// solely the actively-updated rows, so a 20 Hz sample never deep-clones history.
     pub(in crate::core) items: Arc<VecDeque<Arc<DownloadItem>>>,
-    /// Bumped only when rows are inserted or removed (not on progress updates).
+    /// Bumped when rows are inserted or removed and on every relink URL rewrite (the
+    /// initial write and both rollbacks in `replace_url_and_cookies`; not on progress
+    /// updates).
     pub(in crate::core) ids_revision: u64,
+    /// Bumped on every row status/filename/membership change (see
+    /// `EngineSnapshot::content_revision`): the single funnel every audited
+    /// status/filename mutation site must call, so no UI cache keyed on it can go stale.
+    pub(in crate::core) content_revision: u64,
     pub(in crate::core) next_id: u64,
     /// Maximum live rows kept in memory and persisted (LG-001 intake cap). Set once
     /// from `MAX_STATE_ITEMS`; tests lower it to exercise the boundary cheaply.
@@ -258,7 +267,15 @@ impl EngineState {
             .retain(|entry| !victims.contains(&entry.id));
         self.post_resumes.retain(|id, _| !victims.contains(id));
         self.ids_revision = self.ids_revision.wrapping_add(1);
+        self.bump_content_revision();
         Ok(victims.len())
+    }
+
+    /// Single funnel for content changes: every site that mutates a row's
+    /// `status` or `filename` (or inserts/removes a row) must call this under
+    /// the same state lock, so `content_revision` never lags a visible change.
+    pub(in crate::core) fn bump_content_revision(&mut self) {
+        self.content_revision = self.content_revision.wrapping_add(1);
     }
 
     /// Mutable access to one shared row: the deque spine is cloned only
@@ -391,6 +408,27 @@ impl DownloadEngine {
         Self::new_with_read_timeout(runtime, config, persisted, state_path, READ_IDLE_TIMEOUT)
     }
 
+    /// Like [`new`](Self::new), but seeds the persister's seal cache with `seal_seed`
+    /// (plaintext referrer -> loaded `dpapi1:` blob; LG-R15-003b, see
+    /// `PersistedState::load_from_with_notice_and_seal_seed`).
+    pub fn new_with_seal_seed(
+        runtime: tokio::runtime::Handle,
+        config: &Config,
+        persisted: PersistedState,
+        state_path: PathBuf,
+        seal_seed: HashMap<String, String>,
+    ) -> Result<Arc<Self>, EngineError> {
+        Self::new_with_timeouts_seeded(
+            runtime,
+            config,
+            persisted,
+            state_path,
+            READ_IDLE_TIMEOUT,
+            REQUEST_HEADER_TIMEOUT,
+            seal_seed,
+        )
+    }
+
     pub(in crate::core) fn new_with_read_timeout(
         runtime: tokio::runtime::Handle,
         config: &Config,
@@ -415,6 +453,26 @@ impl DownloadEngine {
         state_path: PathBuf,
         read_idle_timeout: Duration,
         header_timeout: Duration,
+    ) -> Result<Arc<Self>, EngineError> {
+        Self::new_with_timeouts_seeded(
+            runtime,
+            config,
+            persisted,
+            state_path,
+            read_idle_timeout,
+            header_timeout,
+            HashMap::new(),
+        )
+    }
+
+    pub(in crate::core) fn new_with_timeouts_seeded(
+        runtime: tokio::runtime::Handle,
+        config: &Config,
+        persisted: PersistedState,
+        state_path: PathBuf,
+        read_idle_timeout: Duration,
+        header_timeout: Duration,
+        seal_seed: HashMap<String, String>,
     ) -> Result<Arc<Self>, EngineError> {
         let proxy_url = config.proxy_url.as_deref();
         let (transfer_client, proxy_error) = match build_redirectless_http_client(proxy_url) {
@@ -469,6 +527,7 @@ impl DownloadEngine {
                     .collect::<std::collections::VecDeque<_>>(),
             ),
             ids_revision: 0,
+            content_revision: 0,
             next_id: max_id.saturating_add(1),
             item_cap: MAX_STATE_ITEMS,
             max_concurrent: config.max_concurrent_downloads.clamp(1, 6),
@@ -493,8 +552,12 @@ impl DownloadEngine {
         let (snapshot_tx, _) = watch::channel(initial_snapshot);
         let state = Arc::new(Mutex::new(initial_state));
         let state_save_lock = Arc::new(Mutex::new(()));
-        let state_persister =
-            StatePersister::new(Arc::clone(&state), state_path, Arc::clone(&state_save_lock))?;
+        let state_persister = StatePersister::new_with_seal_seed(
+            Arc::clone(&state),
+            state_path,
+            Arc::clone(&state_save_lock),
+            seal_seed,
+        )?;
 
         Ok(Arc::new(Self {
             runtime,
@@ -716,22 +779,25 @@ impl DownloadEngine {
             .map_err(|err| redact_log_text(&err.to_string()))
     }
 
-    /// Extracts the selected entries of a remote ZIP directly through Ranged requests.
-    pub async fn extract_remote_zip_entries(
+    /// Revalidates a cached Remote-ZIP index with one tail range fetch (PREVCACHE-001),
+    /// under the same `zip_jobs_in_flight` guard as inspection/extraction. Returns the
+    /// refreshed validator/total; any probe failure maps to the same redacted `String`
+    /// error shape as [`Self::inspect_remote_zip`] and the caller falls back to a full
+    /// inspection (which the cancel watch aborts at once when the preview was closed).
+    pub async fn revalidate_remote_zip(
         &self,
         url: &str,
         headers: &HeaderMap,
         cancel: &tokio::sync::watch::Receiver<()>,
-        entries: &[RemoteZipEntry],
-        validator: Option<&str>,
-        dest_root: PathBuf,
-    ) -> Result<Vec<PathBuf>, String> {
+        cached_validator: Option<&str>,
+        cached_total: Option<u64>,
+    ) -> Result<(Option<String>, Option<u64>), String> {
         if self.shutting_down.load(Ordering::SeqCst) || self.power_firing.load(Ordering::SeqCst) {
             return Err("shutting down".to_string());
         }
         if let Some(message) = self.proxy_config_error() {
             return Err(format!(
-                "Remote-ZIP extraction is blocked until the proxy configuration is fixed: {message}"
+                "Remote-ZIP access is blocked until the proxy configuration is fixed: {message}"
             ));
         }
         self.zip_jobs_in_flight.fetch_add(1, Ordering::SeqCst);
@@ -741,6 +807,70 @@ impl DownloadEngine {
         {
             self.zip_jobs_in_flight.fetch_sub(1, Ordering::SeqCst);
             return Err("shutting down".to_string());
+        }
+        struct ZipJobGuard(Arc<AtomicUsize>);
+        impl Drop for ZipJobGuard {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        let _zip_guard = ZipJobGuard(Arc::clone(&self.zip_jobs_in_flight));
+        let client = self.transfer_http_client();
+        remote_zip::revalidate_remote_zip(
+            &client,
+            url,
+            headers,
+            cancel,
+            cached_validator,
+            cached_total,
+        )
+        .await
+        .map_err(|err| redact_log_text(&err.to_string()))
+    }
+
+    /// Extracts the selected entries of a remote ZIP directly through Ranged requests.
+    /// Each entry carries its previewed display path (LG-R19-001) — the dedup fate
+    /// computed over ALL accepted entries — so extraction lands files at the
+    /// previewed names even for a subset selection.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn extract_remote_zip_entries(
+        &self,
+        url: &str,
+        headers: &HeaderMap,
+        cancel: &tokio::sync::watch::Receiver<()>,
+        entries: &[(RemoteZipEntry, Arc<str>)],
+        validator: Option<&str>,
+        expected_total: Option<u64>,
+        dest_root: PathBuf,
+        trusted_base: PathBuf,
+    ) -> Result<ZipExtractionOutcome, ZipExtractError> {
+        if self.shutting_down.load(Ordering::SeqCst) || self.power_firing.load(Ordering::SeqCst) {
+            return Err(ZipExtractError::Other("shutting down".to_string()));
+        }
+        if let Some(message) = self.proxy_config_error() {
+            return Err(ZipExtractError::Other(format!(
+                "Remote-ZIP extraction is blocked until the proxy configuration is fixed: {message}"
+            )));
+        }
+        // LG-R20-004: single-flight gate. The CAS claims the counter 0 -> 1
+        // atomically, so a reopen+extract during a draining job (or a second
+        // extraction racing this one) is refused with a visible busy message
+        // instead of extracting concurrently into the same destination —
+        // the claim loop would only have shifted the second batch's names.
+        // No queue: the caller retries once the counter drains back to 0.
+        if self
+            .zip_jobs_in_flight
+            .compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return Err(ZipExtractError::Busy);
+        }
+        if self.shutting_down.load(Ordering::SeqCst)
+            || self.power_firing.load(Ordering::SeqCst)
+            || self.final_flush_done.load(Ordering::SeqCst)
+        {
+            self.zip_jobs_in_flight.fetch_sub(1, Ordering::SeqCst);
+            return Err(ZipExtractError::Other("shutting down".to_string()));
         }
         struct ZipJobGuard(Arc<AtomicUsize>);
         impl Drop for ZipJobGuard {
@@ -766,30 +896,56 @@ impl DownloadEngine {
         });
         let destination = ExtractDestination {
             root: &dest_root,
+            trusted_base: &trusted_base,
             zone: zone.as_ref(),
         };
-        remote_zip::extract_entries(
+        remote_zip::extract_entries_with_display_paths(
             &client,
             url,
             headers,
             entries,
             destination,
             validator,
+            expected_total,
             cancel,
         )
         .await
-        // LG-009: see 'inspect_remote_zip'.
-        .map_err(|err| redact_log_text(&err.to_string()))
+        // LG-009: see 'inspect_remote_zip'. LG-R20-002: keep a partial
+        // extraction's kept count + folder structured (cause redacted) so the
+        // main view can surface it after the preview is gone.
+        .map_err(|err| match err {
+            remote_zip::RemoteZipError::PartialExtraction {
+                kept,
+                skipped_existing,
+                folder,
+                cause,
+            } => ZipExtractError::Partial {
+                kept,
+                skipped_existing,
+                folder,
+                cause: redact_log_text(&cause.to_string()),
+            },
+            other => ZipExtractError::Other(redact_log_text(&other.to_string())),
+        })
     }
 
     /// Returns a completed item matching `url` whose destination file still exists on disk.
-    pub fn find_existing_completed(&self, url: &str) -> Option<DownloadItem> {
-        // AIO P3-7: compare the shared canonical form so a fragment, default port or legacy
-        // non-canonical stored URL does not make the same resource look new.
+    pub fn find_existing_completed(&self, url: &str) -> Option<Arc<DownloadItem>> {
+        // AIO P3-7: compare the shared canonical form so a fragment or default
+        // port in the lookup URL does not make the same resource look new.
+        // LG-R16-004: plain equality against the stored URL suffices — every
+        // stored row already carries the canonical form (ingestion stores
+        // `parsed.to_string()` with userinfo/fragment stripped in
+        // `queue.rs`, relink stores the same form in `relink.rs`, and load
+        // rewrites every row through `sanitize_stored_url` here; see the
+        // proof at `find_unfinished_duplicate` in `queue.rs`, LG-R15-002),
+        // so per-row `canonical_url` re-parsing can never match a row the
+        // plain comparison misses. Arc clones replace deep `DownloadItem`
+        // clones (LG-005 rows are individually Arc-shared).
         let normalized = canonical_url(url)?;
         // WHY: `is_file()` is disk I/O; collect the matches under the lock and probe the
         // filesystem only after the guard is dropped (this runs on the UI thread).
-        let candidates: Vec<DownloadItem> = {
+        let candidates: Vec<Arc<DownloadItem>> = {
             let guard = self.state.lock().ok()?;
             guard
                 .items
@@ -798,10 +954,9 @@ impl DownloadEngine {
                     matches!(
                         item.status,
                         DownloadStatus::Finalizing | DownloadStatus::Completed
-                    ) && (item.url == normalized
-                        || canonical_url(&item.url).as_deref() == Some(normalized.as_str()))
+                    ) && item.url == normalized
                 })
-                .map(|i| (**i).clone())
+                .cloned()
                 .collect()
         };
         candidates
@@ -818,6 +973,19 @@ impl DownloadEngine {
             return false;
         };
         matching_site_rule(&guard.site_rules, &parsed).is_some_and(|r| r.show_mini)
+    }
+
+    /// LG-R18-005: the sanitized subfolder of the site rule matching `url`,
+    /// mirroring intake's `new_download_dir` composition (`site_rules` rule
+    /// subfolder via `site_rule_subfolder_path`). `None` when no rule matches
+    /// or the rule carries no/invalid subfolder — callers then keep their
+    /// existing default folder.
+    pub fn matching_rule_subfolder(&self, url: &str) -> Option<std::path::PathBuf> {
+        let parsed = Url::parse(url.trim()).ok()?;
+        let guard = self.state.lock().ok()?;
+        matching_site_rule(&guard.site_rules, &parsed)
+            .and_then(|r| r.subfolder.as_deref())
+            .and_then(site_rule_subfolder_path)
     }
 
     pub(in crate::core) fn record_host_throttle(&self, url: &str, cap_segments: u8) {

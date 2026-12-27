@@ -1,24 +1,29 @@
-use super::queue::{matching_site_rule, site_rule_subfolder_path};
+use super::queue::{
+    BatchIntake, matching_site_rule, segment_cap_after_probe, site_rule_subfolder_path,
+};
 use super::snapshot::{ETA_SPEED_TAU_SECS, ema_step, eta_countdown_step, stable_eta_secs};
 use super::*;
 use crate::core::filename::{meta_path_for, part_path_for};
-use crate::core::model::AddDownloadRequest;
+use crate::core::model::{AddDownloadRequest, AddOutcome};
 use crate::core::part_file::{load_part_meta, save_part_meta};
 use crate::core::test_support::*;
 use std::fs;
 use std::path::Path;
 use std::sync::atomic::AtomicUsize;
 
-/// Measurement harness (AR-038, LG-005): times one 20 Hz tick
+/// Measurement harness (AR-038, LG-005; R17/Item 137): times one 20 Hz tick
 /// (`sample_active_progress` with active rows + `publish_snapshot`) while
 /// a published snapshot is retained. Rows are `Arc`-shared, so the tick
-/// copies only the deque spine plus the few active rows.
+/// copies only the deque spine plus the few active rows. The 10_000-row
+/// variant additionally prints a spine-clone line: a fresh snapshot `Arc`
+/// is held alive across every sample, so `Arc::make_mut` on the deque spine
+/// must clone the 10k pointer spine on every tick.
 /// Run with: cargo test --release --lib measure_publish_snapshot_cost -- --ignored --nocapture
 #[tokio::test]
 #[ignore = "measurement harness; run with --ignored --nocapture"]
 async fn measure_publish_snapshot_cost() {
     let dir = fresh_dir("tick_measure");
-    for count in [100usize, 1_000, 5_000] {
+    for count in [100usize, 1_000, 5_000, 10_000] {
         let items: Vec<DownloadItem> = (0..count)
             .map(|i| DownloadItem {
                 id: DownloadId(i as u64 + 1),
@@ -97,7 +102,423 @@ async fn measure_publish_snapshot_cost() {
             elapsed / 200,
             elapsed
         );
+        if count == 10_000 {
+            // Spine-clone case: hold a fresh snapshot Arc alive across each
+            // sample (publish beforehand re-shares the current spine), so
+            // `Arc::make_mut` in the sampler cannot avoid cloning the deque
+            // spine on any tick. Same 200-tick loop, printed separately.
+            let start = std::time::Instant::now();
+            for _ in 0..200 {
+                for live in &live_handles {
+                    live.fetch_add(4_096, Ordering::Relaxed);
+                }
+                engine.publish_snapshot();
+                let _held_snapshot = engine.snapshot();
+                engine.sample_active_progress();
+                engine.publish_snapshot();
+            }
+            let elapsed = start.elapsed();
+            eprintln!(
+                "tick(sample+publish, held snapshot per tick/spine-clone) rows={count} avg={:?} per tick (200 ticks in {:?})",
+                elapsed / 200,
+                elapsed
+            );
+        }
     }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Measurement harness (R17, Item 137): times loading a synthetic
+/// 10_000-row state file via
+/// `PersistedState::load_from_with_notice_and_seal_seed` and engine
+/// construction from the loaded rows; prints load ms and rows/sec for both.
+///
+/// Fixture limitation (honest gap): the primary timed variant writes the
+/// TOML directly (`toml::to_string_pretty`, bypassing save-time sealing,
+/// like the legacy-plaintext tests in `config/tests.rs`), so its distinct
+/// referrers are plaintext and load takes the no-RPC passthrough in
+/// `unseal_from_storage`. It therefore measures TOML parse + sanitize +
+/// dedup (and the seal-seed build), NOT per-blob DPAPI unseal RPCs.
+/// Forging pre-sealed `dpapi1:` blobs without DPAPI is infeasible
+/// off-Windows, so a sealed variant is only timed when the roundtrip
+/// through `save_to` on this machine actually wrote `dpapi1:` blobs
+/// (verified in the file contents); otherwise that line prints a skip
+/// note instead of a number. On the PC gate the sealed variant is
+/// expected to appear (10_000 distinct seals/unseals dominate it).
+///
+/// R21 additions: a 0-row baseline line (empty state load + engine
+/// construction; subtracting its construct time from the 10_000-row
+/// construct line isolates per-row work from the fixed reqwest client
+/// build in `DownloadEngine::new`), and a realistic-URL variant where
+/// every row carries userinfo, a mixed-case host, explicit `:443` and a
+/// fragment — all rows miss the `sanitize_stored_url` fast path
+/// (`is_already_canonical_stored_url`), so its construct line prices the
+/// full `Url::parse` fallback per row against the primary variant's
+/// fast-path construct line. URL sanitizing runs in engine construction,
+/// not in `PersistedState` load, so compare construct lines, not load
+/// lines, for this delta.
+/// Run with: cargo test --release --lib measure_state_load_cost -- --ignored --nocapture
+#[tokio::test]
+#[ignore = "measurement harness; run with --ignored --nocapture"]
+async fn measure_state_load_cost() {
+    let dir = fresh_dir("state_load_measure");
+    // 0-row baseline: empty load + construction (fixed reqwest client
+    // build + overhead, no per-row work).
+    let empty_path = dir.join("state-empty.toml");
+    PersistedState::default()
+        .save_to(&empty_path)
+        .expect("write empty state");
+    let start = std::time::Instant::now();
+    let (loaded_empty, _notice, _seed) =
+        PersistedState::load_from_with_notice_and_seal_seed(&empty_path);
+    let baseline_load = start.elapsed();
+    assert!(loaded_empty.items.is_empty(), "baseline must load 0 rows");
+    let start = std::time::Instant::now();
+    let baseline_engine = DownloadEngine::new(
+        tokio::runtime::Handle::current(),
+        &test_config(&dir),
+        loaded_empty,
+        dir.join("state.toml"),
+    )
+    .expect("baseline engine");
+    let baseline_construct = start.elapsed();
+    eprintln!(
+        "state-load[0-row baseline] rows=0 load={baseline_load:?} construct={baseline_construct:?} \
+         (subtract construct from the 10k construct lines to isolate per-row work from the reqwest client build)"
+    );
+    drop(baseline_engine);
+    let count = 10_000usize;
+    let items: Vec<DownloadItem> = (0..count)
+        .map(|i| {
+            let mut row = capped_row(&dir, i as u64 + 1, DownloadStatus::Paused);
+            row.referrer = Some(format!("https://example.com/page-{i}?token=tok{i}"));
+            row
+        })
+        .collect();
+    let state = PersistedState {
+        items,
+        ..Default::default()
+    };
+    // Primary variant: plaintext referrers written directly (see the
+    // doc comment for what this does and does not measure).
+    let plain_path = dir.join("state-plain.toml");
+    fs::write(
+        &plain_path,
+        toml::to_string_pretty(&state).expect("serialize plaintext state"),
+    )
+    .expect("write plaintext state");
+    let start = std::time::Instant::now();
+    let (loaded, _notice, seal_seed) =
+        PersistedState::load_from_with_notice_and_seal_seed(&plain_path);
+    let load_elapsed = start.elapsed();
+    assert_eq!(loaded.items.len(), count, "all synthetic rows must load");
+    eprintln!(
+        "state-load(plaintext referrers, no DPAPI RPC) rows={count} load={:?} rows/sec={:.0} seal_seed_entries={}",
+        load_elapsed,
+        count as f64 / load_elapsed.as_secs_f64(),
+        seal_seed.len()
+    );
+    // Sealed variant, only when this machine really sealed (DPAPI/PC):
+    // a `save_to` whose sealing failed drops the referrers silently, so
+    // the file contents — not the Ok — decide whether timing is honest.
+    let sealed_path = dir.join("state-sealed.toml");
+    let mut engine_state = None;
+    match state.save_to(&sealed_path) {
+        Ok(()) => {
+            let sealed_on_disk = fs::read_to_string(&sealed_path)
+                .map(|text| text.contains("dpapi1:"))
+                .unwrap_or(false);
+            if sealed_on_disk {
+                let start = std::time::Instant::now();
+                let (loaded_sealed, _notice, seal_seed) =
+                    PersistedState::load_from_with_notice_and_seal_seed(&sealed_path);
+                let load_elapsed = start.elapsed();
+                assert_eq!(loaded_sealed.items.len(), count);
+                eprintln!(
+                    "state-load(sealed distinct referrers, DPAPI unseal per blob) rows={count} load={:?} rows/sec={:.0} seal_seed_entries={}",
+                    load_elapsed,
+                    count as f64 / load_elapsed.as_secs_f64(),
+                    seal_seed.len()
+                );
+                engine_state = Some(loaded_sealed);
+            } else {
+                eprintln!(
+                    "state-load(sealed variant) SKIPPED: save_to produced no dpapi1: blobs on this machine (no DPAPI?); only the plaintext numbers above are valid"
+                );
+            }
+        }
+        Err(err) => {
+            eprintln!("state-load(sealed variant) SKIPPED: save_to failed: {err}");
+        }
+    }
+    let start = std::time::Instant::now();
+    let engine = DownloadEngine::new(
+        tokio::runtime::Handle::current(),
+        &test_config(&dir),
+        engine_state.unwrap_or(loaded),
+        dir.join("state.toml"),
+    )
+    .expect("engine");
+    let construct_elapsed = start.elapsed();
+    eprintln!(
+        "state-load engine-construction rows={count} construct={:?} rows/sec={:.0}",
+        construct_elapsed,
+        count as f64 / construct_elapsed.as_secs_f64()
+    );
+    drop(engine);
+    // Realistic-URL variant (R21): every row misses the sanitize fast
+    // path (userinfo + mixed-case host + explicit :443 + fragment), so
+    // construction pays full Url::parse per row; compare its construct
+    // line with the canonical-URL primary variant's above.
+    let realistic_items: Vec<DownloadItem> = (0..count)
+        .map(|i| {
+            let mut row = capped_row(&dir, i as u64 + 1, DownloadStatus::Paused);
+            row.url = format!(
+                "https://user:pass@EXAMPLE.com:443/files/real-{i}.bin?token=tok{i}#frag{i}"
+            );
+            row
+        })
+        .collect();
+    let realistic_path = dir.join("state-realistic-urls.toml");
+    fs::write(
+        &realistic_path,
+        toml::to_string_pretty(&PersistedState {
+            items: realistic_items,
+            ..Default::default()
+        })
+        .expect("serialize realistic state"),
+    )
+    .expect("write realistic state");
+    let start = std::time::Instant::now();
+    let (loaded_realistic, _notice, _seed) =
+        PersistedState::load_from_with_notice_and_seal_seed(&realistic_path);
+    let realistic_load = start.elapsed();
+    assert_eq!(loaded_realistic.items.len(), count);
+    let start = std::time::Instant::now();
+    let realistic_engine = DownloadEngine::new(
+        tokio::runtime::Handle::current(),
+        &test_config(&dir),
+        loaded_realistic,
+        dir.join("state.toml"),
+    )
+    .expect("realistic engine");
+    let realistic_construct = start.elapsed();
+    assert!(
+        realistic_engine
+            .snapshot()
+            .items
+            .iter()
+            .all(|item| !item.url.contains('@')
+                && !item.url.contains('#')
+                && !item.url.contains(":443")),
+        "construction must sanitize every realistic URL"
+    );
+    eprintln!(
+        "state-load(realistic URLs, sanitize fast-path miss {count}/{count}) rows={count} load={realistic_load:?} construct={realistic_construct:?} rows/sec(construct)={:.0}",
+        count as f64 / realistic_construct.as_secs_f64()
+    );
+    drop(realistic_engine);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Measurement harness (R17, Item 137): times
+/// `add_downloads_batch_detailed` for 200 distinct URLs against a
+/// 10_000-row queue; prints total time, per-add average, and the
+/// created/error split so the PC reader can see which path dominated.
+///
+/// Variant A (as briefed): 9_900 `Completed` + 100 `Paused` at the default
+/// 10_000-row intake cap — every add prunes the oldest `Completed` row to
+/// make room, so the timing includes at-cap prune/evict work.
+/// Variant B: 10_000 `Paused` with the test-only `item_cap` raised (the
+/// `intake_cap_*` tests set it the same way), so neither pruning nor a
+/// `QueueFull` refusal occurs — pure intake-into-history cost. (At the
+/// default cap an all-`Paused` 10k queue would refuse every add, timing
+/// only the refusal path, so it is not measured as-is).
+/// Variant C (LG-R20-001): empty queue, download dir prefilled with 1000
+/// files (the 200 batch names collide, 800 filler), batch 200 — exercises
+/// the >= 32 disk snapshot (one `read_dir` per directory, then hash
+/// lookups) that replaced per-candidate `exists()` probes.
+///
+/// Variant D (R21, Item 137): the same 200 adds as single
+/// `add_download` calls (no batch map / reserved-name set), pricing the
+/// per-add path the batch path avoids. Each sub-variant prints total +
+/// per-add average + created/errors split:
+/// D1 — empty queue, local temp dir (`test_config` download_dir).
+/// D3 — 10_000-row queue (10_000 `Paused` via `capped_row`, `item_cap`
+/// raised to 20_000 exactly like variant B, so neither prune-to-cap nor
+/// `QueueFull` refusal is timed).
+/// D2 SKIP in this harness: a test cannot create/provision an SMB share
+/// as `download_dir`, so no D2 line is printed. Manual PC protocol: in a
+/// throwaway checkout (never committed), point the download dir at an
+/// SMB share (e.g. `\\localhost\<share>` on the PC gate), rerun D1's
+/// loop as D2, record total/200, then discard the edit.
+/// Gate (from the R21 hunt): only slice follow-up work if D2-D1 > ~10
+/// ms/add or D3 > ~5 ms/add; below both, single-add intake is not the
+/// bottleneck. Order note: D runs before C's 1000-file prefill so D1's
+/// temp dir stays empty.
+/// Run with: cargo test --release --lib measure_batch_intake_cost -- --ignored --nocapture
+#[tokio::test]
+#[ignore = "measurement harness; run with --ignored --nocapture"]
+async fn measure_batch_intake_cost() {
+    let dir = fresh_dir("batch_intake_measure");
+    for (variant, (label, completed, paused, raise_cap)) in [
+        (
+            "A 9900 Completed + 100 Paused @ default cap (prunes oldest Completed per add)",
+            9_900usize,
+            100usize,
+            false,
+        ),
+        (
+            "B 10000 Paused, item_cap raised (no prune/refusal)",
+            0usize,
+            10_000usize,
+            true,
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let preloaded = completed + paused;
+        let mut items = Vec::with_capacity(preloaded);
+        for i in 0..completed {
+            items.push(capped_row(&dir, i as u64 + 1, DownloadStatus::Completed));
+        }
+        for i in 0..paused {
+            items.push(capped_row(
+                &dir,
+                (completed + i) as u64 + 1,
+                DownloadStatus::Paused,
+            ));
+        }
+        let persisted = PersistedState {
+            items,
+            ..Default::default()
+        };
+        let engine = DownloadEngine::new(
+            tokio::runtime::Handle::current(),
+            &test_config(&dir),
+            persisted,
+            dir.join("state.toml"),
+        )
+        .expect("engine");
+        if raise_cap {
+            engine.state.lock().expect("state lock").item_cap = 20_000;
+        }
+        let requests: Vec<AddDownloadRequest> = (0..200)
+            .map(|i| AddDownloadRequest {
+                url: format!("http://127.0.0.1:1/intake-v{variant}-{i}.bin"),
+                filename: Some(format!("intake-v{variant}-{i}.bin")),
+                ..Default::default()
+            })
+            .collect();
+        let start = std::time::Instant::now();
+        let results = engine.add_downloads_batch_detailed(requests);
+        let elapsed = start.elapsed();
+        let created = results
+            .iter()
+            .filter(|(_, result)| matches!(result, Ok(AddOutcome::Created(_))))
+            .count();
+        let errors = results.iter().filter(|(_, result)| result.is_err()).count();
+        eprintln!(
+            "batch-intake[{label}] preloaded={preloaded} urls=200 total={:?} per-add avg={:?} created={created} errors={errors} snapshot_rows={}",
+            elapsed,
+            elapsed / 200,
+            engine.snapshot().items.len()
+        );
+    }
+    // Variant D (R21): single adds x200 via add_download (not batch).
+    // Runs before Variant C's 1000-file prefill below so D1's temp dir
+    // stays empty. D2 (SMB share) is SKIP here — see the doc comment for
+    // the manual PC protocol and the D2-D1 / D3 gate thresholds.
+    let run_single_adds = |engine: &Arc<DownloadEngine>, tag: &str| {
+        let start = std::time::Instant::now();
+        let mut created = 0usize;
+        let mut errors = 0usize;
+        for i in 0..200 {
+            match engine.add_download(AddDownloadRequest {
+                url: format!("http://127.0.0.1:1/single-{tag}-{i}.bin"),
+                filename: Some(format!("single-{tag}-{i}.bin")),
+                ..Default::default()
+            }) {
+                Ok(_) => created += 1,
+                Err(_) => errors += 1,
+            }
+        }
+        (start.elapsed(), created, errors)
+    };
+    // D1: empty queue, local temp dir.
+    let engine = DownloadEngine::new(
+        tokio::runtime::Handle::current(),
+        &test_config(&dir),
+        PersistedState::default(),
+        dir.join("state.toml"),
+    )
+    .expect("engine");
+    let (elapsed, created, errors) = run_single_adds(&engine, "d1");
+    eprintln!(
+        "batch-intake[D1 single adds, empty queue/local temp dir] preloaded=0 urls=200 total={elapsed:?} per-add avg={:?} created={created} errors={errors} snapshot_rows={}",
+        elapsed / 200,
+        engine.snapshot().items.len()
+    );
+    drop(engine);
+    // D3: 10_000-row queue, item_cap raised like variant B (no prune/refusal).
+    let items: Vec<DownloadItem> = (0..10_000)
+        .map(|i| capped_row(&dir, i as u64 + 1, DownloadStatus::Paused))
+        .collect();
+    let engine = DownloadEngine::new(
+        tokio::runtime::Handle::current(),
+        &test_config(&dir),
+        PersistedState {
+            items,
+            ..Default::default()
+        },
+        dir.join("state.toml"),
+    )
+    .expect("engine");
+    engine.state.lock().expect("state lock").item_cap = 20_000;
+    let (elapsed, created, errors) = run_single_adds(&engine, "d3");
+    eprintln!(
+        "batch-intake[D3 single adds, 10000 Paused queue item_cap raised] preloaded=10000 urls=200 total={elapsed:?} per-add avg={:?} created={created} errors={errors} snapshot_rows={}",
+        elapsed / 200,
+        engine.snapshot().items.len()
+    );
+    drop(engine);
+    // Variant C (LG-R20-001): 1000 prefilled files, batch 200 colliding names.
+    for i in 0..1000 {
+        let name = if i < 200 {
+            format!("intake-c-{i}.bin")
+        } else {
+            format!("prefill-{i}.bin")
+        };
+        fs::write(dir.join(name), b"x").expect("prefill");
+    }
+    let engine = DownloadEngine::new(
+        tokio::runtime::Handle::current(),
+        &test_config(&dir),
+        PersistedState::default(),
+        dir.join("state.toml"),
+    )
+    .expect("engine");
+    let requests: Vec<AddDownloadRequest> = (0..200)
+        .map(|i| AddDownloadRequest {
+            url: format!("http://127.0.0.1:1/intake-c-{i}.bin"),
+            filename: Some(format!("intake-c-{i}.bin")),
+            ..Default::default()
+        })
+        .collect();
+    let start = std::time::Instant::now();
+    let results = engine.add_downloads_batch_detailed(requests);
+    let elapsed = start.elapsed();
+    let created = results
+        .iter()
+        .filter(|(_, r)| matches!(r, Ok(AddOutcome::Created(_))))
+        .count();
+    let errors = results.iter().filter(|(_, r)| r.is_err()).count();
+    eprintln!(
+        "batch-intake[C 1000 prefilled files, batch 200 colliding] total={elapsed:?} per-add avg={:?} created={created} errors={errors} snapshot_rows={}",
+        elapsed / 200,
+        engine.snapshot().items.len()
+    );
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -183,6 +604,41 @@ async fn remote_zip_errors_are_redacted_before_they_reach_the_ui() {
     // The signed query value is masked, not embedded: proves redaction ran on the
     // reqwest error text (the client itself would print the raw URL).
     assert!(err.contains("token=***"), "{err}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn a_second_extract_is_refused_while_a_zip_job_is_in_flight() {
+    // LG-R20-004: with the in-flight counter preset, extraction is refused
+    // (Busy) instead of running concurrently into the same destination.
+    let dir = fresh_dir("remote_zip_busy_gate");
+    let engine = DownloadEngine::new(
+        tokio::runtime::Handle::current(),
+        &test_config(&dir),
+        PersistedState::default(),
+        dir.join("state.toml"),
+    )
+    .expect("engine");
+    engine.zip_jobs_in_flight.store(1, Ordering::SeqCst);
+    let (_tx, cancel) = tokio::sync::watch::channel(());
+    let err = engine
+        .extract_remote_zip_entries(
+            "http://127.0.0.1:1/a.zip",
+            &HeaderMap::new(),
+            &cancel,
+            &[],
+            None,
+            None,
+            dir.join("out"),
+            dir.clone(),
+        )
+        .await
+        .expect_err("in-flight ZIP job must refuse a second extraction");
+    assert!(matches!(err, ZipExtractError::Busy), "{err:?}");
+    let notice = err.main_notice(1).expect("busy message is user-visible");
+    assert!(notice.contains("already running"), "{notice}");
+    // The refusal must not touch the counter owned by the running job.
+    assert_eq!(engine.zip_jobs_in_flight.load(Ordering::SeqCst), 1);
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -559,6 +1015,8 @@ async fn start_now_bypasses_max_concurrent_limit() {
         .add_download(AddDownloadRequest {
             url,
             filename: Some("second.bin".to_string()),
+            // Deliberate same-URL fixture (LG-R13-005): the second row must exist queued.
+            force_duplicate: true,
             ..Default::default()
         })
         .expect("add 2");
@@ -675,6 +1133,10 @@ async fn a_failed_relink_meta_write_restores_the_previous_url() {
     };
     assert!(save_part_meta(&meta_path, &meta), "seed resume metadata");
 
+    // LG-R16-P2-1: the failed relink performs two URL-changing writes under
+    // the state lock (initial rewrite + rollback) and each must bump
+    // `ids_revision`, the batch-map staleness watermark.
+    let revision_before = engine.state.lock().expect("state").ids_revision;
     engine.fail_meta_save.store(true, Ordering::SeqCst);
     let err = engine.update_url(id, "https://example.com/new.bin".to_string());
     assert!(matches!(err, Err(EngineError::Io(_))), "{err:?}");
@@ -684,6 +1146,11 @@ async fn a_failed_relink_meta_write_restores_the_previous_url() {
     assert_eq!(item.url, old_url, "the row kept the unpersisted new URL");
     assert!(matches!(item.status, DownloadStatus::Paused));
     assert!(guard.relinking.is_empty(), "the row must not stay locked");
+    assert_eq!(
+        guard.ids_revision,
+        revision_before.wrapping_add(2),
+        "initial relink write and its rollback each bump ids_revision"
+    );
     drop(guard);
     assert_eq!(
         load_part_meta(&meta_path).expect("meta").url,
@@ -711,6 +1178,9 @@ async fn parallel_adds_of_one_name_get_distinct_targets() {
                         .add_download(AddDownloadRequest {
                             url: url.clone(),
                             filename: Some("same.bin".to_string()),
+                            // Deliberate same-URL fixture (LG-R13-005): this test stresses
+                            // filename reservation under parallel adds, not URL dedup.
+                            force_duplicate: true,
                             ..Default::default()
                         })
                         .expect("add");
@@ -770,6 +1240,9 @@ async fn queue_storm_respects_caps_and_never_resurrects_completed() {
                 .add_download(AddDownloadRequest {
                     url: url.clone(),
                     filename: Some(format!("storm-{i:03}.bin")),
+                    // Deliberate same-URL fixture (LG-R13-005): the storm stresses queue
+                    // caps with one shared URL; URL dedup would collapse it to one row.
+                    force_duplicate: true,
                     ..Default::default()
                 })
                 .expect("add")
@@ -1314,6 +1787,363 @@ async fn duplicate_guard_uses_the_canonical_url_without_fragments() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+// LG-R18-004 integration: the queued URL's host (`localhost`) matches no
+// rule, but the probe's redirect target (`127.0.0.1`, port-stripped by
+// `host_str`) matches a cap-1 rule — the transfer must run single-segment.
+// Distinct loopback hostnames are what make origin/final distinguishable in
+// the script-server harness (both servers bind 127.0.0.1).
+#[tokio::test]
+async fn redirect_target_rule_caps_segments_after_probe() {
+    let dir = fresh_dir("r18_redirect_rule_cap");
+    let body = payload(64 * 1024);
+    let range_gets = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&range_gets);
+    let inner = ranged_handler(body.clone(), "");
+    let (target_url, _target_log, target_server) =
+        spawn_script_server(Arc::new(move |req: &ParsedReq| {
+            if req.range().is_some() {
+                let _ = counter.fetch_add(1, Ordering::Relaxed);
+            }
+            inner(req)
+        }))
+        .await;
+
+    let location = target_url.clone();
+    let (source_url, _source_log, source_server) =
+        spawn_script_server(Arc::new(move |_req| {
+            vec![Step::Write(
+                format!(
+                    "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+                .into_bytes(),
+            )]
+        }))
+        .await;
+    let queued_url = source_url.clone(); // loopback original: LG-008 guard rejects public->private hops; the 127.0.0.1 rule cap must still govern after the probe
+
+    let engine = engine_for(&dir, |cfg| {
+        cfg.segments_per_download = 4;
+        cfg.site_rules.push(SiteRule {
+            domain: "127.0.0.1".into(),
+            subfolder: None,
+            max_connections: Some(1),
+            show_mini: false,
+        });
+    });
+    let mut rx = engine.subscribe();
+    let id = add_url(&engine, &queued_url);
+    let done = wait_within(&mut rx, id, is_final, 10)
+        .await
+        .expect("redirect download final");
+    assert!(
+        matches!(done.status, DownloadStatus::Completed),
+        "{:?}",
+        done.status
+    );
+    assert_eq!(fs::read(&done.target_path).expect("read target"), body);
+    assert_eq!(
+        range_gets.load(Ordering::Relaxed),
+        1,
+        "final-host rule cap 1 must govern the segment count after the probe"
+    );
+
+    source_server.abort();
+    target_server.abort();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// LG-R13-005: a second add of a URL that is still in flight (here Queued: the synchronous
+// body never awaits, so spawned transfer tasks do not run) returns the existing row's id
+// instead of silently downloading a second copy to `<name> (1)`. The fragment-only and
+// host-case variants canonicalize to the same URL and dedup too.
+#[tokio::test]
+async fn inflight_double_add_returns_existing_id_without_a_second_row() {
+    let dir = fresh_dir("url_dedup_inflight");
+    let engine = engine_for(&dir, |_| {});
+    let url = "https://example.com/a.bin";
+    let id = add_url(&engine, url);
+    // LG-R15-006: the first add reports Created; a double-add reports
+    // AlreadyQueued(existing) instead of looking like a new download.
+    let outcome = engine
+        .add_download_detailed(AddDownloadRequest {
+            url: url.to_string(),
+            ..Default::default()
+        })
+        .expect("double add");
+    assert_eq!(outcome, AddOutcome::AlreadyQueued(id));
+    assert!(outcome.is_already_queued());
+    assert_eq!(outcome.id(), id);
+    assert_eq!(add_url(&engine, url), id, "exact double-add must dedup");
+    assert_eq!(
+        add_url(&engine, &format!("{url}#section-2")),
+        id,
+        "a fragment-only difference must dedup"
+    );
+    assert_eq!(
+        add_url(&engine, "https://EXAMPLE.com/a.bin"),
+        id,
+        "host case must not make the same URL look new"
+    );
+    assert_eq!(
+        engine.snapshot().items.len(),
+        1,
+        "no second row may be created"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// LG-R13-005: Paused still blocks. A restart restores in-flight rows as Paused, so leaving
+// Paused out would reopen the double-download hole for every restored queue.
+#[tokio::test]
+async fn paused_existing_row_blocks_a_duplicate_add() {
+    let dir = fresh_dir("url_dedup_paused");
+    let engine = engine_for(&dir, |_| {});
+    let url = "https://example.com/paused.bin";
+    let id = add_url(&engine, url);
+    {
+        let mut guard = engine.state.lock().expect("state lock");
+        guard.item_mut(id).expect("row").status = DownloadStatus::Paused;
+    }
+    assert_eq!(add_url(&engine, url), id);
+    // LG-R15-006: a paused existing row also reports AlreadyQueued, so the UI
+    // can say "already queued (paused)" instead of a silent clear.
+    let outcome = engine
+        .add_download_detailed(AddDownloadRequest {
+            url: url.to_string(),
+            ..Default::default()
+        })
+        .expect("paused double add");
+    assert_eq!(outcome, AddOutcome::AlreadyQueued(id));
+    assert_eq!(engine.snapshot().items.len(), 1);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// LG-R13-005: deliberate re-download stays possible once the existing row is finished —
+// Completed and Failed rows do not block a new add (existing semantics unchanged).
+#[tokio::test]
+async fn completed_existing_row_allows_a_new_download() {
+    let dir = fresh_dir("url_dedup_completed");
+    let engine = engine_for(&dir, |_| {});
+    let url = "https://example.com/done.bin";
+    let id = add_url(&engine, url);
+    {
+        let mut guard = engine.state.lock().expect("state lock");
+        guard.item_mut(id).expect("row").status = DownloadStatus::Completed;
+    }
+    let again = add_url(&engine, url);
+    assert_ne!(again, id, "a completed row must not absorb a re-download");
+    assert_eq!(engine.snapshot().items.len(), 2);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn failed_existing_row_allows_a_new_download() {
+    let dir = fresh_dir("url_dedup_failed");
+    let engine = engine_for(&dir, |_| {});
+    let url = "https://example.com/failed.bin";
+    let id = add_url(&engine, url);
+    {
+        let mut guard = engine.state.lock().expect("state lock");
+        guard.item_mut(id).expect("row").status = DownloadStatus::Failed {
+            error: "boom".to_string(),
+        };
+    }
+    let again = add_url(&engine, url);
+    assert_ne!(again, id, "a failed row must not absorb a retry-by-readd");
+    assert_eq!(engine.snapshot().items.len(), 2);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// LG-R13-005: the query is part of the canonical URL, so signed URLs that differ only in
+// their query stay distinct downloads while an identical query still dedups.
+#[tokio::test]
+async fn different_query_is_a_different_download() {
+    let dir = fresh_dir("url_dedup_query");
+    let engine = engine_for(&dir, |_| {});
+    let id = add_url(&engine, "https://example.com/a.bin?token=one");
+    assert_eq!(add_url(&engine, "https://example.com/a.bin?token=one"), id);
+    let other = add_url(&engine, "https://example.com/a.bin?token=two");
+    assert_ne!(other, id, "a different query must not dedup");
+    assert_eq!(engine.snapshot().items.len(), 2);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// LG-R13-005: `force_duplicate` is the deliberate-download escape hatch (the UI duplicate
+// prompt's "Download again"); it bypasses the in-flight check even for a live row.
+#[tokio::test]
+async fn force_duplicate_bypasses_the_inflight_check() {
+    let dir = fresh_dir("url_dedup_forced");
+    let engine = engine_for(&dir, |_| {});
+    let url = "https://example.com/forced.bin";
+    let id = add_url(&engine, url);
+    let forced = engine
+        .add_download_detailed(AddDownloadRequest {
+            url: url.to_string(),
+            force_duplicate: true,
+            ..Default::default()
+        })
+        .expect("forced add");
+    assert!(
+        matches!(forced, AddOutcome::Created(_)),
+        "a forced add is a new row, never AlreadyQueued: {forced:?}"
+    );
+    let forced = forced.id();
+    assert_ne!(forced, id);
+    assert_eq!(engine.snapshot().items.len(), 2);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// LG-R13-005: batch intake dedups within the batch too — each entry is checked against
+// the rows committed by the entries before it, so only the first copy lands.
+#[tokio::test]
+async fn batch_add_dedups_within_the_batch() {
+    let dir = fresh_dir("url_dedup_batch");
+    let engine = engine_for(&dir, |_| {});
+    let requests: Vec<AddDownloadRequest> = [
+        "https://example.com/batch.bin",
+        "https://example.com/batch.bin",
+        "https://example.com/batch.bin#frag",
+        "https://example.com/other.bin",
+    ]
+    .into_iter()
+    .map(|url| AddDownloadRequest {
+        url: url.to_string(),
+        ..Default::default()
+    })
+    .collect();
+    let results = engine.add_downloads_batch_detailed(requests);
+    assert_eq!(results.len(), 4);
+    assert!(
+        results.iter().all(|(_, result)| result.is_ok()),
+        "a deduped add is a success for its URL: {results:?}"
+    );
+    // LG-R15-006: per-URL outcomes split Created vs AlreadyQueued (1 created
+    // for batch.bin + 2 absorbed + 1 created for other.bin).
+    let created = results
+        .iter()
+        .filter(|(_, r)| matches!(r, Ok(AddOutcome::Created(_))))
+        .count();
+    let deduped = results
+        .iter()
+        .filter(|(_, r)| matches!(r, Ok(AddOutcome::AlreadyQueued(_))))
+        .count();
+    assert_eq!((created, deduped), (2, 2), "batch outcomes: {results:?}");
+    let first_id = results[0].1.as_ref().expect("first batch.bin").id();
+    assert!(
+        matches!(results[1].1, Ok(AddOutcome::AlreadyQueued(id)) if id == first_id),
+        "second batch.bin must absorb into the first row: {results:?}"
+    );
+    assert_eq!(
+        engine.snapshot().items.len(),
+        2,
+        "the repeated URL must land once, plus the distinct one"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// LG-R16-P2-1: a relink rewrites a row's URL under the state lock without
+// inserting/removing a row. It must still bump `ids_revision` (the batch
+// map's staleness watermark), or a batch built before the relink would
+// trust its stale miss for the new URL at commit and create a duplicate
+// row. Interleaving is made deterministic by snapshotting the batch state
+// before the relink and feeding it to `add_download_inner` afterwards;
+// `max_concurrent = 0` keeps every row forever Queued/Paused so no task
+// status churn races the assertions.
+#[tokio::test]
+async fn relink_during_batch_still_dedups_the_new_url() {
+    let dir = fresh_dir("relink_batch_watermark");
+    let engine = engine_for(&dir, |cfg| cfg.max_concurrent_downloads = 0);
+    let id = add_url(&engine, "https://example.com/old-link.bin");
+    {
+        let mut guard = engine.state.lock().expect("state lock");
+        guard.active.remove(&id);
+        guard.item_mut(id).expect("row").status = DownloadStatus::Paused;
+    }
+    let (mut batch, revision_before) = {
+        let guard = engine.state.lock().expect("state lock");
+        (BatchIntake::snapshot_for_test(&guard), guard.ids_revision)
+    };
+
+    engine
+        .update_url(id, "https://example.com/new-link.bin".to_string())
+        .expect("relink");
+    {
+        let guard = engine.state.lock().expect("state lock");
+        assert_eq!(
+            guard.ids_revision,
+            revision_before.wrapping_add(1),
+            "the relink URL rewrite bumps ids_revision exactly once"
+        );
+        let item = guard.items.iter().find(|item| item.id == id).expect("item");
+        assert_eq!(item.url, "https://example.com/new-link.bin");
+    }
+
+    let outcome = engine
+        .add_download_inner(
+            AddDownloadRequest {
+                url: "https://example.com/new-link.bin".to_string(),
+                ..Default::default()
+            },
+            Some(&mut batch),
+        )
+        .expect("batch add of the relinked URL");
+    assert_eq!(
+        outcome,
+        AddOutcome::AlreadyQueued(id),
+        "the stale batch map must fall back to the state scan and dedup"
+    );
+    assert_eq!(engine.snapshot().items.len(), 1, "no duplicate row");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// LG-R16-P2-2: a force-duplicated URL has two unfinished rows; the batch
+// map keys the newest. When that mapped row leaves unfinished status (no
+// `ids_revision` bump), the entry check must consult state on the
+// invalidated hit so the second, still-unfinished row absorbs the add
+// instead of the stale miss creating a third row at commit.
+#[tokio::test]
+async fn batch_entry_stale_hit_finds_the_second_unfinished_row() {
+    let dir = fresh_dir("batch_entry_stale_hit");
+    let engine = engine_for(&dir, |cfg| cfg.max_concurrent_downloads = 0);
+    let url = "https://example.com/twice.bin";
+    let first = add_url(&engine, url);
+    let second = engine
+        .add_download_detailed(AddDownloadRequest {
+            url: url.to_string(),
+            force_duplicate: true,
+            ..Default::default()
+        })
+        .expect("forced second row")
+        .id();
+    assert_ne!(first, second);
+    let mut batch = {
+        let guard = engine.state.lock().expect("state lock");
+        BatchIntake::snapshot_for_test(&guard)
+    };
+    // The mapped (newest) row completes; status-only, no revision bump.
+    {
+        let mut guard = engine.state.lock().expect("state lock");
+        guard.item_mut(second).expect("row").status = DownloadStatus::Completed;
+    }
+
+    let outcome = engine
+        .add_download_inner(
+            AddDownloadRequest {
+                url: url.to_string(),
+                ..Default::default()
+            },
+            Some(&mut batch),
+        )
+        .expect("batch add after mapped row completed");
+    assert_eq!(
+        outcome,
+        AddOutcome::AlreadyQueued(first),
+        "the still-unfinished first row must absorb the add"
+    );
+    assert_eq!(engine.snapshot().items.len(), 2, "no third row");
+    let _ = fs::remove_dir_all(&dir);
+}
+
 #[tokio::test]
 async fn snapshot_rows_are_copy_on_write_and_insert_bumps_the_membership_revision() {
     let dir = fresh_dir("snapshot_cow");
@@ -1335,6 +2165,8 @@ async fn snapshot_rows_are_copy_on_write_and_insert_bumps_the_membership_revisio
         .add_download(AddDownloadRequest {
             url: url.clone(),
             filename: Some("two.bin".to_string()),
+            // Deliberate same-URL fixture (LG-R13-005): COW revision needs a second row.
+            force_duplicate: true,
             ..Default::default()
         })
         .expect("add second");
@@ -1396,6 +2228,123 @@ async fn status_transitions_do_not_bump_the_membership_revision() {
 }
 
 #[tokio::test]
+async fn content_revision_bumps_on_status_and_filename_changes_not_on_progress_syncs() {
+    let dir = fresh_dir("content_revision");
+    let row_one = capped_row(&dir, 1, DownloadStatus::Paused);
+    let row_two = capped_row(&dir, 2, DownloadStatus::Paused);
+    let id_one = row_one.id;
+    let id_two = row_two.id;
+    let persisted = PersistedState {
+        items: vec![row_one, row_two],
+        ..Default::default()
+    };
+    let engine = DownloadEngine::new(
+        tokio::runtime::Handle::current(),
+        &test_config(&dir),
+        persisted,
+        dir.join("state.toml"),
+    )
+    .expect("engine");
+    let content =
+        |engine: &Arc<DownloadEngine>| engine.state.lock().expect("state lock").content_revision;
+    let ids = |engine: &Arc<DownloadEngine>| engine.state.lock().expect("state lock").ids_revision;
+
+    let baseline = content(&engine);
+    assert_eq!(ids(&engine), 0, "fresh engine starts at ids_revision 0");
+
+    // Queue-API status transition on an inactive row (setup puts it in Queued
+    // directly, the way the existing revision tests stage rows under the lock).
+    {
+        let mut guard = engine.state.lock().expect("state lock");
+        guard.item_mut(id_two).expect("row two").status = DownloadStatus::Queued;
+    }
+    engine.pause(id_two);
+    assert_ne!(
+        content(&engine),
+        baseline,
+        "pause must bump content_revision"
+    );
+    assert_eq!(
+        ids(&engine),
+        0,
+        "a status-only change must not bump ids_revision"
+    );
+    let after_pause = content(&engine);
+
+    // resume() bumps again (schedule activation to Probing may bump further).
+    engine.resume(id_two);
+    assert_ne!(
+        content(&engine),
+        after_pause,
+        "resume must bump content_revision"
+    );
+    assert_eq!(ids(&engine), 0);
+    let after_resume = content(&engine);
+
+    // Filename rename through the sync funnel (the path task-start and claim renames take).
+    let mut renamed = {
+        let guard = engine.state.lock().expect("state lock");
+        (**guard
+            .items
+            .iter()
+            .find(|i| i.id == id_two)
+            .expect("row two"))
+        .clone()
+    };
+    renamed.filename = "renamed.bin".to_string();
+    renamed.target_path = dir.join("renamed.bin");
+    engine.sync_item_metadata(&renamed);
+    assert_ne!(
+        content(&engine),
+        after_resume,
+        "a filename rename must bump content_revision"
+    );
+    assert_eq!(
+        engine.snapshot().content_revision,
+        content(&engine),
+        "the published snapshot carries the same content_revision"
+    );
+
+    // A progress-only sync (status and filename unchanged) must NOT bump, or
+    // the UI row-index cache could never hit during an active download.
+    let before_noop = content(&engine);
+    engine.sync_item_metadata(&renamed);
+    assert_eq!(
+        content(&engine),
+        before_noop,
+        "an unchanged sync must not bump content_revision"
+    );
+
+    // Complete and fail transitions through the same funnel bump each time.
+    renamed.status = DownloadStatus::Completed;
+    engine.sync_item_metadata(&renamed);
+    assert_ne!(content(&engine), before_noop, "complete must bump");
+    let after_complete = content(&engine);
+    renamed.status = DownloadStatus::Failed {
+        error: "boom".to_string(),
+    };
+    engine.sync_item_metadata(&renamed);
+    assert_ne!(content(&engine), after_complete, "fail must bump");
+    assert_eq!(
+        ids(&engine),
+        0,
+        "status/filename syncs never touch membership"
+    );
+
+    // Removal bumps both revisions.
+    let before_remove = content(&engine);
+    engine.cancel_remove(id_one, false);
+    assert_eq!(ids(&engine), 1, "removal bumps ids_revision");
+    assert_ne!(
+        content(&engine),
+        before_remove,
+        "removal bumps content_revision"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
 async fn clear_completed_removes_only_completed_rows_and_bumps_the_revision_once() {
     let dir = fresh_dir("clear_completed_revision");
     let body = payload(2048);
@@ -1419,7 +2368,14 @@ async fn clear_completed_removes_only_completed_rows_and_bumps_the_revision_once
     wait_within(&mut rx, done_id, |s| s.is_active(), 5)
         .await
         .expect("first active");
-    let held_id = add_url(&engine, &url);
+    // Deliberate same-URL fixture (LG-R13-005): the held row must exist beside the active one.
+    let held_id = engine
+        .add_download(AddDownloadRequest {
+            url: url.clone(),
+            force_duplicate: true,
+            ..Default::default()
+        })
+        .expect("add held");
     engine.pause(held_id);
     let done = wait_within(&mut rx, done_id, is_final, 5)
         .await
@@ -1851,8 +2807,11 @@ async fn batch_intake_reports_queue_full_per_url_at_the_cap() {
 
 #[test]
 fn matching_site_rule_handles_uppercase_www_and_subdomains() {
+    // LG-R15-006: stored domains are lowercase by entry-point invariant
+    // (`normalize_site_domain` at Config load/save and in the settings UI), so
+    // `matching_site_rule` compares allocation-free; exercise the rule as stored.
     let rules = vec![SiteRule {
-        domain: "WWW.Example.COM".to_string(),
+        domain: crate::config::normalize_site_domain("WWW.Example.COM").expect("domain"),
         subfolder: None,
         max_connections: Some(2),
         show_mini: false,
@@ -1866,6 +2825,147 @@ fn matching_site_rule_handles_uppercase_www_and_subdomains() {
     assert!(matching_site_rule(&rules, &www).is_some());
     assert!(matching_site_rule(&rules, &sub).is_some());
     assert!(matching_site_rule(&rules, &other).is_none());
+}
+
+#[test]
+fn matching_site_rule_matches_unicode_domain_as_punycode() {
+    // A rule entered with a Unicode domain is stored punycoded, so it matches
+    // the xn-- host `Url::host_str()` reports for the same download URL.
+    let domain = crate::config::normalize_site_domain("www.München.DE").expect("domain");
+    let rules = vec![SiteRule {
+        domain,
+        subfolder: None,
+        max_connections: Some(2),
+        show_mini: false,
+    }];
+    let unicode_url = Url::parse("https://münchen.de/file.bin").expect("url");
+    let sub = Url::parse("https://www.münchen.de/file.bin").expect("url");
+    let punycode_url = Url::parse("https://xn--mnchen-3ya.de/file.bin").expect("url");
+    let other = Url::parse("https://munchen.de/file.bin").expect("url");
+
+    assert!(matching_site_rule(&rules, &unicode_url).is_some());
+    assert!(matching_site_rule(&rules, &sub).is_some());
+    assert!(matching_site_rule(&rules, &punycode_url).is_some());
+    assert!(matching_site_rule(&rules, &other).is_none());
+}
+
+// LG-R18-004: pure re-match decision after the probe resolves the redirect
+// target. Final-host rule wins over the queued-URL rule for the segment cap.
+#[test]
+fn segment_cap_after_probe_final_rule_wins_over_original() {
+    let rule = |domain: &str, subfolder: Option<&str>, cap: Option<u8>| SiteRule {
+        domain: domain.to_string(),
+        subfolder: subfolder.map(str::to_string),
+        max_connections: cap,
+        show_mini: false,
+    };
+    let original = Url::parse("https://example.com/file.bin").expect("url");
+    let redirected = Url::parse("https://cdn.example.com/file.bin").expect("url");
+    let elsewhere = Url::parse("https://other.test/file.bin").expect("url");
+
+    // Final rule only: caps segments the original-URL activation left at global.
+    let rules = vec![rule("cdn.example.com", None, Some(2))];
+    let decision = segment_cap_after_probe(4, &rules, &original, &redirected, None);
+    assert_eq!(decision.cap, 2);
+    assert!(!decision.final_subfolder_differs);
+
+    // Both rules exist and differ: final wins (raises above the original cap).
+    let rules = vec![
+        rule("example.com", None, Some(1)),
+        rule("cdn.example.com", None, Some(3)),
+    ];
+    assert_eq!(
+        segment_cap_after_probe(4, &rules, &original, &redirected, None).cap,
+        3
+    );
+    // ... and lowers below it when the final cap is the smaller one.
+    let rules = vec![
+        rule("example.com", None, Some(8)),
+        rule("cdn.example.com", None, Some(2)),
+    ];
+    assert_eq!(
+        segment_cap_after_probe(4, &rules, &original, &redirected, None).cap,
+        2
+    );
+
+    // Final rule exists without its own cap: it replaces the original rule,
+    // so the original cap no longer governs the (redirected) transfer.
+    let rules = vec![
+        rule("example.com", None, Some(1)),
+        rule("cdn.example.com", None, None),
+    ];
+    assert_eq!(
+        segment_cap_after_probe(4, &rules, &original, &redirected, None).cap,
+        4
+    );
+
+    // No final rule: the original rule still governs.
+    let rules = vec![rule("example.com", None, Some(2))];
+    assert_eq!(
+        segment_cap_after_probe(4, &rules, &original, &elsewhere, None).cap,
+        2
+    );
+
+    // Neither rule: global cap, still clamped by a final-host throttle.
+    let decision = segment_cap_after_probe(4, &[], &original, &elsewhere, Some(1));
+    assert_eq!(decision.cap, 1);
+    assert_eq!(
+        segment_cap_after_probe(4, &[], &original, &elsewhere, None).cap,
+        4
+    );
+
+    // Subfolder: warn-only flag when the final rule's subfolder differs from
+    // the intake (original-rule) subfolder; identical or absent never warns.
+    let rules = vec![
+        rule("example.com", Some("Orig"), None),
+        rule("cdn.example.com", Some("Final"), None),
+    ];
+    assert!(
+        segment_cap_after_probe(4, &rules, &original, &redirected, None).final_subfolder_differs
+    );
+    let rules = vec![
+        rule("example.com", Some("Orig"), None),
+        rule("cdn.example.com", Some("Orig"), None),
+    ];
+    assert!(
+        !segment_cap_after_probe(4, &rules, &original, &redirected, None).final_subfolder_differs
+    );
+    let rules = vec![
+        rule("example.com", Some("Orig"), None),
+        rule("cdn.example.com", None, None),
+    ];
+    assert!(
+        !segment_cap_after_probe(4, &rules, &original, &redirected, None).final_subfolder_differs
+    );
+    // Same URL (no redirect): final and original are the same rule, no warn.
+    let rules = vec![rule("example.com", Some("Orig"), Some(2))];
+    let decision = segment_cap_after_probe(4, &rules, &original, &original, None);
+    assert_eq!(decision.cap, 2);
+    assert!(!decision.final_subfolder_differs);
+}
+
+// LG-R18-005: the engine seam remote-ZIP extraction uses to honour the
+// source URL's site-rule subfolder (same sanitization as intake).
+#[tokio::test]
+async fn matching_rule_subfolder_uses_intake_sanitization() {
+    let dir = fresh_dir("rule_subfolder_seam");
+    let engine = engine_for(&dir, |cfg| {
+        cfg.site_rules.push(SiteRule {
+            domain: "127.0.0.1".into(),
+            subfolder: Some("LocalHost".into()),
+            max_connections: Some(2),
+            show_mini: false,
+        });
+    });
+    assert_eq!(
+        engine.matching_rule_subfolder("http://127.0.0.1:1234/a.zip"),
+        Some(std::path::PathBuf::from("LocalHost"))
+    );
+    assert_eq!(
+        engine.matching_rule_subfolder("https://example.com/a.zip"),
+        None
+    );
+    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]

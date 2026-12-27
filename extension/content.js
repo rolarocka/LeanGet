@@ -26,6 +26,11 @@ const DOWNLOAD_EXTS = new Set([
 ]);
 const MAX_SCAN_ELEMENTS = 2000;
 const MAX_RESULT_LINKS = 200;
+// LG-R19-001: bound page-supplied URL/name sizes before they enter the popup
+// (legit signed URLs are well under 32 KiB); oversize entries are skipped
+// silently — `collect_links` has no dropped-counter channel back to the popup.
+const MAX_URL_CHARS = 32768;
+const MAX_NAME_CHARS = 1024;
 
 function isDownloadLink(el, ext) {
   return (el.hasAttribute && el.hasAttribute("download")) || DOWNLOAD_EXTS.has(ext);
@@ -86,6 +91,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     if (parsed.protocol !== "http:" && parsed.protocol !== "https:") continue;
     parsed.hash = "";
     const normalized = parsed.toString();
+    if (normalized.length > MAX_URL_CHARS) continue;
     if (seen.has(normalized)) continue;
     seen.add(normalized);
 
@@ -93,6 +99,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     const rawDownload = el.getAttribute ? el.getAttribute("download") || "" : "";
     const downloadName = cleanDownloadName(rawDownload);
     const effectiveName = downloadName ? downloadName : lastSeg;
+    if (effectiveName.length > MAX_NAME_CHARS) continue;
     const downloadExtMatch = downloadName.match(/\.([a-z0-9]{1,8})$/i);
     const pathExtMatch = lastSeg.match(/\.([a-z0-9]{1,8})$/i);
     const extMatch = downloadExtMatch || pathExtMatch;
@@ -118,7 +125,11 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     .concat(plain)
     .slice(0, MAX_RESULT_LINKS)
     .map((entry) => {
+      // Same bidi/control strip as cleanDownloadName: page-controlled `textContent`
+      // (and a raw path segment) must not smuggle RTL-override/zero-width controls
+      // into the popup label that later becomes a suggested filename.
       const label = (entry.downloadName || entry.el.textContent || entry.lastSeg || entry.hostname)
+        .replace(/[\u0000-\u001f\u007f\u061c\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g, "")
         .replace(/\s+/g, " ")
         .trim()
         .slice(0, 72);

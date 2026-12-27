@@ -71,6 +71,16 @@ jobs:
         run: |
           $version = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' |
             Select-Object -First 1).Matches[0].Groups[1].Value
+          # Parse the leanget [[package]] entry out of Cargo.lock (anchored to its name
+          # line, not a substring search): a Cargo.toml bump that forgot to commit the
+          # lock must fail here instead of publishing under a lock-disagreed version.
+          $lockRaw = Get-Content 'Cargo.lock' -Raw
+          $lockMatch = [regex]::Match($lockRaw, '(?ms)^\[\[package\]\]\s*\r?\nname = "leanget"\s*\r?\nversion = "([^"]+)"')
+          if (-not $lockMatch.Success) { throw 'leanget package entry not found in Cargo.lock' }
+          $lockVersion = $lockMatch.Groups[1].Value
+          if ($lockVersion -ne $version) {
+            throw "Cargo.lock leanget version $lockVersion does not match Cargo.toml version $version"
+          }
           # Tag pushes compare against the real tag; manual dispatches
           # derive the expected tag from Cargo.toml and still validate
           # every other location against it.
@@ -85,8 +95,14 @@ jobs:
           if (-not (Select-String -Path CHANGELOG.md -Pattern "^## \[${version}\]")) {
             throw "CHANGELOG.md has no ## [$version] section"
           }
-          if (-not (Select-String -Path 'website\index.html' -SimpleMatch -Pattern "v$version")) {
-            throw "website/index.html does not contain the current version v$version"
+          # Website version strings are asserted positively at their hero locations,
+          # not anywhere in the file (a changelog <dt>vX</dt> entry alone must not pass).
+          $website = Get-Content 'website\index.html' -Raw
+          if (-not $website.Contains("<span class=`"ver`">v$version</span>")) {
+            throw "website/index.html nav version badge does not show v$version"
+          }
+          if (-not $website.Contains("data-i18n=`"heroMeta`">v$version")) {
+            throw "website/index.html heroMeta does not start with v$version"
           }
           $cargoMatch = Select-String -Path 'Cargo.toml' -Pattern 'velopack\s*=\s*(?:\{[^}]*version\s*=\s*)?"=([0-9.]+)"' | Select-Object -First 1
           if (-not $cargoMatch) { throw 'Velopack pin not found in Cargo.toml (expected velopack version = "=<x.y.z>")' }

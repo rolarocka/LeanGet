@@ -2,6 +2,9 @@ use super::*;
 
 fn asset(version: &str, file_name: &str) -> VelopackAsset {
     VelopackAsset {
+        // Real pending assets are rebuilt by `local_path_to_asset` with
+        // `PackageId = manifest.id`; the fixtures model LeanGet's own pack.
+        PackageId: "LeanGet.App".to_string(),
         Version: version.to_string(),
         FileName: file_name.to_string(),
         ..Default::default()
@@ -170,14 +173,94 @@ fn manager_classification_reports_a_broken_install() {
 
 #[test]
 fn feed_replay_below_the_highest_seen_version_is_refused() {
-    assert_eq!(parse_version_tuple("v0.1.8"), Some((0, 1, 8)));
-    assert_eq!(parse_version_tuple("1.2"), Some((1, 2, 0)));
+    // LG-R13-009: strict triplet only — no `v` prefix, no missing parts
+    // defaulting to 0, no ignored extra components.
+    assert_eq!(parse_version_tuple("0.1.8"), Some((0, 1, 8)));
+    assert_eq!(parse_version_tuple("v0.1.8"), None);
+    assert_eq!(parse_version_tuple("1.2"), None);
+    assert_eq!(parse_version_tuple("1.2.3.4"), None);
+    assert_eq!(parse_version_tuple("1"), None);
     assert_eq!(parse_version_tuple("junk"), None);
+    // Prerelease/build suffix: triplet for the compare, floor never lowered.
+    assert_eq!(parse_version_tuple("0.6.0-beta.1"), Some((0, 6, 0)));
+    assert_eq!(parse_version_tuple("0.6.0+build5"), Some((0, 6, 0)));
     assert!(check_feed_monotonic(Some((0, 1, 7)), Some((0, 1, 8))).is_err());
     assert!(check_feed_monotonic(Some((0, 1, 8)), Some((0, 1, 8))).is_ok());
     assert!(check_feed_monotonic(Some((0, 2, 0)), Some((0, 1, 8))).is_ok());
     assert!(check_feed_monotonic(Some((0, 1, 7)), None).is_ok());
     assert!(check_feed_monotonic(None, Some((0, 1, 8))).is_ok());
+}
+
+fn feed_with_versions(versions: &[&str]) -> VelopackAssetFeed {
+    VelopackAssetFeed {
+        Assets: versions
+            .iter()
+            .map(|v| asset(v, &format!("LeanGet.App-{v}-full.nupkg")))
+            .collect(),
+    }
+}
+
+#[test]
+fn corrupt_stored_highest_refuses_even_an_old_signed_feed() {
+    // LG-R13-009(b): file EXISTS but corrupt => fail-closed (old signed
+    // feed must not be accepted just because stored collapsed to None).
+    let dir = temp_dir("replay_corrupt");
+    let path = dir.join(FEED_HIGHEST_VERSION_FILE);
+    std::fs::write(&path, b"not-a-version!!").expect("seed corrupt");
+    let err = enforce_feed_monotonic_at(&feed_with_versions(&["0.1.7"]), &path)
+        .expect_err("corrupt stored floor must refuse the feed");
+    assert!(err.contains("refusing the feed"), "{err}");
+    // A newer feed is refused too: corruption never degrades to accept-any.
+    let err = enforce_feed_monotonic_at(&feed_with_versions(&["9.9.9"]), &path)
+        .expect_err("corrupt stored floor must refuse any feed");
+    assert!(err.contains("refusing the feed"), "{err}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn nonstrict_feed_versions_refuse_the_feed() {
+    // LG-R13-009(a): 1.2.3.4 / 1.2 anywhere in the feed refuse it whole.
+    let dir = temp_dir("replay_nonstrict");
+    let path = dir.join(FEED_HIGHEST_VERSION_FILE);
+    for bad in ["1.2.3.4", "1.2", "v1.2.3", "1"] {
+        let err = enforce_feed_monotonic_at(&feed_with_versions(&["0.1.8", bad]), &path)
+            .expect_err("nonstrict version must refuse the feed");
+        assert!(err.contains("strict"), "{bad}: {err}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn missing_stored_highest_accepts_and_persists_then_refuses_replay() {
+    // LG-R13-009(d): first seen (no file) accepts + persists; the next,
+    // older feed is then refused. Deleted-file replay residual is
+    // documented in enforce_feed_monotonic_at (needs embedded floor).
+    let dir = temp_dir("replay_first_seen");
+    let path = dir.join(FEED_HIGHEST_VERSION_FILE);
+    enforce_feed_monotonic_at(&feed_with_versions(&["0.2.0"]), &path).expect("first seen");
+    assert_eq!(std::fs::read_to_string(&path).expect("persisted"), "0.2.0");
+    let err = enforce_feed_monotonic_at(&feed_with_versions(&["0.1.7"]), &path)
+        .expect_err("replay below persisted floor");
+    assert!(err.contains("replay refused"), "{err}");
+    // Prerelease of the floor triplet does not lower it.
+    enforce_feed_monotonic_at(&feed_with_versions(&["0.2.0-beta.1"]), &path)
+        .expect("same triplet prerelease compares equal");
+    assert_eq!(std::fs::read_to_string(&path).expect("floor"), "0.2.0");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn persist_failure_blocks_offer_this_run() {
+    // LG-R13-009(c): unwritable stored path (parent is a file, so the
+    // atomic write cannot create its temp/parent) => Err, no offer.
+    let dir = temp_dir("replay_persist_fail");
+    let blocker = dir.join("blocker");
+    std::fs::write(&blocker, b"x").expect("blocker file");
+    let path = blocker.join(FEED_HIGHEST_VERSION_FILE);
+    let err = enforce_feed_monotonic_at(&feed_with_versions(&["0.2.0"]), &path)
+        .expect_err("persist failure must block the update this run");
+    assert!(err.contains("could not persist"), "{err}");
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -542,6 +625,303 @@ fn pending_asset_requires_matching_non_empty_digest_record() {
         100,
     )));
     assert!(!pending_asset_matches_record(&pending, &empty_digest));
+}
+
+#[test]
+fn checked_package_path_accepts_plain_names_and_refuses_traversal() {
+    // LG-R18-005: the checked join is the only packages-dir path builder.
+    let dir = temp_dir("checked_path");
+    assert_eq!(
+        checked_package_path(&dir, "LeanGet.App-0.1.12-full.nupkg").expect("plain name"),
+        dir.join("LeanGet.App-0.1.12-full.nupkg")
+    );
+    for bad in [
+        "",
+        "../evil.nupkg",
+        "..\\evil.nupkg",
+        "a/b.nupkg",
+        "a\\b.nupkg",
+        "/evil.nupkg",
+        ".hidden.nupkg",
+        "a b.nupkg",
+    ] {
+        let err = checked_package_path(&dir, bad).expect_err("traversal must be refused");
+        assert!(err.contains("invalid package name"), "{bad:?}: {err}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(windows)]
+#[test]
+fn checked_package_path_refuses_a_junctioned_packages_dir() {
+    // LG-R18-005: a packages dir that is itself a symlink/junction (final
+    // component reparse point) must refuse instead of redirecting joins.
+    let dir = temp_dir("checked_path_junction");
+    let real = dir.join("real_packages");
+    std::fs::create_dir_all(&real).expect("real packages dir");
+    let link = dir.join("packages");
+    std::os::windows::fs::symlink_dir(&real, &link).expect("plant packages junction");
+    let err = checked_package_path(&link, "LeanGet.App-0.1.12-full.nupkg")
+        .expect_err("junctioned packages dir must be refused");
+    assert!(err.contains("reparse point"), "{err}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn orphan_sweep_deletes_quarantined_and_stale_temps_but_spares_in_flight_and_fresh() {
+    // LG-R18-006: quarantined leftovers always go; '.nupkg.download' temps
+    // go only when stale AND not the in-flight download's own temp name.
+    let dir = temp_dir("orphan_sweep");
+    let quarantined = dir.join("LeanGet.App-0.1.9-full.nupkg.quarantined");
+    let fresh_temp = dir.join("LeanGet.App-0.1.11-full.nupkg.download");
+    let in_flight_temp = dir.join("LeanGet.App-0.1.12-full.nupkg.download");
+    let keep_pkg = dir.join("LeanGet.App-0.1.12-full.nupkg");
+    let keep_other = dir.join("keep.txt");
+    for path in [
+        &quarantined,
+        &fresh_temp,
+        &in_flight_temp,
+        &keep_pkg,
+        &keep_other,
+    ] {
+        std::fs::write(path, b"x").expect("seed orphan sweep candidate");
+    }
+
+    let now = std::time::SystemTime::now();
+    let (quarantined_deleted, stale_deleted) =
+        sweep_orphan_update_artifacts(&dir, Some("LeanGet.App-0.1.12-full.nupkg"), now);
+    assert_eq!((quarantined_deleted, stale_deleted), (1, 0));
+    assert!(!quarantined.exists(), "quarantined leftover must be swept");
+    assert!(
+        fresh_temp.exists(),
+        "a fresh '.nupkg.download' temp is spared by the age guard"
+    );
+    assert!(in_flight_temp.exists(), "the in-flight temp must be spared");
+    assert!(keep_pkg.exists(), "a real package is never swept");
+    assert!(keep_other.exists(), "unrelated files are never swept");
+
+    // Sweeping at a later 'now' ages the fresh temp past the guard without
+    // backdating any file: it is deleted, the named in-flight temp is not.
+    let quarantined2 = dir.join("LeanGet.App-0.1.10-full.nupkg.quarantined");
+    std::fs::write(&quarantined2, b"x").expect("seed second quarantined leftover");
+    let later = now + std::time::Duration::from_secs(2 * 60 * 60);
+    let (quarantined_deleted, stale_deleted) =
+        sweep_orphan_update_artifacts(&dir, Some("LeanGet.App-0.1.12-full.nupkg"), later);
+    assert_eq!((quarantined_deleted, stale_deleted), (1, 1));
+    assert!(!fresh_temp.exists(), "a stale unrelated temp must be swept");
+    assert!(
+        !quarantined2.exists(),
+        "quarantined leftovers are always swept"
+    );
+    assert!(
+        in_flight_temp.exists(),
+        "the in-flight temp is spared by name even when stale"
+    );
+    assert!(keep_pkg.exists() && keep_other.exists());
+
+    // A missing packages dir sweeps nothing and does not fail.
+    assert_eq!(
+        sweep_orphan_update_artifacts(&dir.join("missing"), None, later),
+        (0, 0)
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn preexisting_package_match_is_case_insensitive_and_never_matches_empty_feed() {
+    let feed = "A".repeat(64);
+    assert!(preexisting_package_matches_feed(&"a".repeat(64), &feed));
+    assert!(preexisting_package_matches_feed(&feed, &feed));
+    assert!(!preexisting_package_matches_feed(&"b".repeat(64), &feed));
+    assert!(!preexisting_package_matches_feed("", ""));
+    assert!(!preexisting_package_matches_feed(&"a".repeat(64), ""));
+}
+
+#[test]
+fn delta_reconstruction_gate_mirrors_the_delta_branch() {
+    let feed_sha = "a".repeat(64);
+    let other_sha = "b".repeat(64);
+    // Full download matching the feed: no manifest check (feed digest binds).
+    let full = staged_update(
+        "0.1.12",
+        "LeanGet.App-0.1.12-full.nupkg",
+        &feed_sha,
+        100,
+        false,
+    );
+    assert!(!delta_reconstruction_measured(&full, &feed_sha, 100));
+    assert!(!delta_reconstruction_measured(&full, &other_sha, 100));
+    // Delta update whose fallback full download matches the feed: no check.
+    let delta_fallback = staged_update(
+        "0.1.12",
+        "LeanGet.App-0.1.12-full.nupkg",
+        &feed_sha,
+        100,
+        true,
+    );
+    assert!(!delta_reconstruction_measured(
+        &delta_fallback,
+        &feed_sha,
+        100
+    ));
+    // Delta update with reconstructed bytes (digest and/or size differ): check.
+    assert!(delta_reconstruction_measured(
+        &delta_fallback,
+        &other_sha,
+        100
+    ));
+    assert!(delta_reconstruction_measured(
+        &delta_fallback,
+        &feed_sha,
+        101
+    ));
+}
+
+#[test]
+fn manifest_identity_matrix_binds_id_version_and_full_file_name() {
+    let file = "LeanGet.App-0.1.12-full.nupkg";
+    // Valid: manifest id/version, file name and feed all agree.
+    assert!(manifest_identity_matches(
+        "LeanGet.App",
+        "0.1.12",
+        file,
+        "LeanGet.App",
+        "0.1.12"
+    ));
+    // Case-insensitive id matching on both comparisons.
+    assert!(manifest_identity_matches(
+        "leanget.app",
+        "0.1.12",
+        file,
+        "LEANGET.APP",
+        "0.1.12"
+    ));
+    // Manifest id != feed package id.
+    assert!(!manifest_identity_matches(
+        "LeanGet.App",
+        "0.1.12",
+        file,
+        "Other.App",
+        "0.1.12"
+    ));
+    // Manifest id == feed id, but neither is LeanGet's pinned pack id.
+    assert!(!manifest_identity_matches(
+        "Other.App",
+        "0.1.12",
+        file,
+        "Other.App",
+        "0.1.12"
+    ));
+    // Manifest version != feed version.
+    assert!(!manifest_identity_matches(
+        "LeanGet.App",
+        "0.1.11",
+        file,
+        "LeanGet.App",
+        "0.1.12"
+    ));
+    // Non-strict manifest or feed version never matches.
+    assert!(!manifest_identity_matches(
+        "LeanGet.App",
+        "0.1",
+        file,
+        "LeanGet.App",
+        "0.1.12"
+    ));
+    assert!(!manifest_identity_matches(
+        "LeanGet.App",
+        "0.1.12",
+        file,
+        "LeanGet.App",
+        "v0.1.12"
+    ));
+    // A delta file name is refused even when id/version agree.
+    assert!(!manifest_identity_matches(
+        "LeanGet.App",
+        "0.1.12",
+        "LeanGet.App-0.1.12-delta.nupkg",
+        "LeanGet.App",
+        "0.1.12"
+    ));
+    // File-name version != feed version, and unparsable file names.
+    assert!(!manifest_identity_matches(
+        "LeanGet.App",
+        "0.1.12",
+        "LeanGet.App-0.1.11-full.nupkg",
+        "LeanGet.App",
+        "0.1.12"
+    ));
+    assert!(!manifest_identity_matches(
+        "LeanGet.App",
+        "0.1.12",
+        "pkg.nupkg",
+        "LeanGet.App",
+        "0.1.12"
+    ));
+    // Empty manifest id never matches.
+    assert!(!manifest_identity_matches(
+        "",
+        "0.1.12",
+        file,
+        "LeanGet.App",
+        "0.1.12"
+    ));
+}
+
+#[test]
+fn nuspec_fixture_parses_and_binds_to_the_feed_identity() {
+    // Shape follows the vendored velopack `read_manifest_from_string` tests.
+    // `mainExe` is present in the fixture but deliberately not pinned by
+    // `manifest_identity_matches` (PC fixture pending, LG-R21-002).
+    let xml = r#"<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://schemas.microsoft.com/packaging/2010/07/nuspec.xsd">
+<metadata>
+<id>LeanGet.App</id>
+<title>LeanGet.App</title>
+<version>0.1.12</version>
+<mainExe>leanget.exe</mainExe>
+</metadata>
+</package>"#;
+    let manifest = read_manifest_from_string(xml).expect("well-formed nuspec fixture parses");
+    assert_eq!(manifest.id, "LeanGet.App");
+    assert!(manifest_identity_matches(
+        &manifest.id,
+        &manifest.version.to_string(),
+        "LeanGet.App-0.1.12-full.nupkg",
+        "LeanGet.App",
+        "0.1.12"
+    ));
+    // The same bytes claiming another app must not bind to the feed.
+    let forged = xml.replace("LeanGet.App", "Other.App");
+    let forged_manifest = read_manifest_from_string(&forged).expect("forged fixture parses");
+    assert!(!manifest_identity_matches(
+        &forged_manifest.id,
+        &forged_manifest.version.to_string(),
+        "LeanGet.App-0.1.12-full.nupkg",
+        "LeanGet.App",
+        "0.1.12"
+    ));
+}
+
+#[test]
+fn staged_digest_requires_the_pending_package_id_to_be_leanget() {
+    let record = staged("0.1.8", "LeanGet.App-0.1.8-full.nupkg", "aabb", 42);
+    // Exact and case-insensitive pack id match.
+    let mut pending = asset("0.1.8", "LeanGet.App-0.1.8-full.nupkg");
+    assert_eq!(
+        expected_staged_digest(&pending, Some(&record)),
+        Some(record.clone())
+    );
+    pending.PackageId = "leanget.app".to_string();
+    assert_eq!(
+        expected_staged_digest(&pending, Some(&record)),
+        Some(record.clone())
+    );
+    // Another app's manifest, or no identity at all: no apply, record or not.
+    pending.PackageId = "Other.App".to_string();
+    assert_eq!(expected_staged_digest(&pending, Some(&record)), None);
+    pending.PackageId = String::new();
+    assert_eq!(expected_staged_digest(&pending, Some(&record)), None);
 }
 
 #[test]

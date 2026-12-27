@@ -3,9 +3,11 @@
 Status: **PARTIALLY VERIFIED on Windows 11 (updated 2026-12-19; covers `9f0549a` host checks, `v0.1.12`/`v0.1.13` Windows Sandbox runs, `v0.1.14` release provenance, and `87a96cf` CI/smoke gates).**
 Sections 0, 1 (most), 3 (apply-on-exit), 5 (ACL/DACL) and 6 (seeded sweep) have observed evidence
 below and in `docs/history/2026.md` (sections 28, 99, 100, 102). The Settings -> Updates click path
-(section 2), tamper/missing/restart-to-apply UI checks (section 3), GUI-visual tray items (section 4),
-closed-app auto-launch / second-user IPC refusal (section 5), and a real finalization-crash sweep
-(section 6) remain **UNVERIFIED**. Tick an item only with the observed evidence named next to it.
+(section 2, newer-version check -> Download -> Restart-to-update offer) is owner-confirmed
+2026-12-23 (`docs/RUNBOOK.md` section 1) and is ticked in section 2 below. Tamper/missing/
+restart-to-apply UI checks (section 3), GUI-visual tray items (section 4), closed-app auto-launch /
+second-user IPC refusal (section 5), and a real finalization-crash sweep (section 6) remain
+**UNVERIFIED**. Tick an item only with the observed evidence named next to it.
 
 Use a **Windows Sandbox** (or a disposable VM) with a fresh profile. An installed copy writes to
 `%APPDATA%\LeanGet\`; the portable copy writes to `<exe>\data\`. Never run these steps against the
@@ -61,9 +63,11 @@ owner's real profile except the final, explicitly requested smoke.
 ## 2. Update check and download
 
 - [ ] Settings -> Updates -> **Check** with the current version: no update offered, no error.
-- [ ] Publish (or point at) a **newer** version, check again: the new version and Download button
+- [x] Publish (or point at) a **newer** version, check again: the new version and Download button
       appear.
-- [ ] Click **Download**: progress reaches 100 %; the UI offers **Restart to update**.
+      PASS 2026-12-23 (owner-confirmed 0.5.2 -> 0.5.3 delta update via the Settings -> Updates click path; `docs/RUNBOOK.md` section 1).
+- [x] Click **Download**: progress reaches 100 %; the UI offers **Restart to update**.
+      PASS 2026-12-23 (owner-confirmed in-app delta update 0.5.2 -> 0.5.3 reached the Restart-to-update offer; `docs/RUNBOOK.md` section 1).
 - [ ] `%LOCALAPPDATA%\LeanGet.App\packages\<FileName>.nupkg` exists.
 - [ ] `%APPDATA%\LeanGet\pending_update.toml` exists and its `version`, `file_name`, `sha256`
       and `size` match the staged package (feed full-asset digest on a full download, or the
@@ -213,8 +217,15 @@ accepts alongside the token user SID since `0.1.12` (`docs/history/2026.md` sect
   (`leanget.exe` + `leanget-host.exe`), `cargo audit` 0 vulnerabilities / 0 yanked, GitHub Actions
   `CI` run `50469595721` PASS (3m 37s, 0 annotations).
 - **Still UNVERIFIED:** non-elevated Setup install & Settings -> About/Updates visual cards,
-  Settings -> Updates click path (*Check* -> *Download* -> *Restart to update*), live tamper /
+  live tamper /
   missing-package / `packages\` accumulation checks, live browser download hand-off after update
   and from a closed app (auto-launch), second-local-user pipe refusal, tray popup-menu / Mini View /
   tooltip / balloon / taskbar visuals, Task Manager GPU memory in tray mode, and a real
   finalization-crash `.leanget.claim` sweep.
+
+## 10. Run notes - merged-tree PC gates, integration branch (2026-12-27)
+
+- **Merge:** `origin/main` (0.5.4, `1014142`) merged into `rolarocka/leanget-integration-r10`; local merge commit `6c28ef6` on DESKTOP-6V79KQF (Windows 11 IoT Enterprise LTSC, i7-12650H). No push, no merge to `main`, no tag (owner-gated).
+- **Gates:** `.\scripts\verify.ps1` PASS 19/19 (fmt, clippy -D warnings, cargo test 728 lib + integration suites, 11 Node suites, whitespace, public-hygiene, release build, smoke, crt-static) in 199.9s on the merged tree. The ci.yml Node pin (9 extension + 2 packaging) matches verify.ps1, and the release.yml hero/lock asserts pass locally (Cargo.toml 0.5.4, CHANGELOG `## [0.5.4]`, website `heroMeta` v0.5.4, Velopack pin 1.2.161 in Cargo.toml/release.yml/release-local.ps1). CI/release `workflow_dispatch` dry-runs remain BLOCKED awaiting push approval.
+- **Ignored harnesses (release, this machine):** hash/extract 4x256KiB 219us/3.00ms, 16x1MiB 307us/12.96ms; publish snapshot 100 rows 2.2us, 5000 rows 52.0us, 10000 rows 120.9us; state load 10k plaintext 163ms, sealed-distinct (DPAPI per blob) 1.304s, construct 13.0ms; batch intake single-add empty 51us/add, 10000-paused single-add 2.77ms/add; state persist 1000 rows avg 19.2ms; attempt-header setup x100k legacy 242ms / factored 165ms / cached 350us; row-index 5k clone 9.9us.
+- **Live/visual items:** no new live ticks from this run except the section-2 click-path ticks above (owner-confirmed 2026-12-23). Manual section-4 checks in `docs/HANDOFF-PC-R21.md` (elevated DACL, live junction plants, tray spoof/rapid clicks, FUS two-session, Velopack delta fixture) and the remaining unchecked items above stay UNVERIFIED until observed in an isolated Sandbox/VM or redirected-profile portable copy.

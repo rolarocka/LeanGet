@@ -134,6 +134,9 @@ impl DownloadEngine {
                     Self::register_task(&mut guard, item.id, item.downloaded_bytes);
                 started.push((item, cancel_rx, live_bytes));
             }
+            if !started.is_empty() {
+                guard.bump_content_revision();
+            }
         }
         // Cleanup pass (entries were cloned, never taken — see above):
         // remove only entries that were started, given up, or whose row

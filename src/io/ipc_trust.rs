@@ -37,6 +37,75 @@ pub fn valid_pipe_name(name: &str) -> bool {
         .is_some_and(|suffix| suffix.len() == 32 && suffix.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
+/// Parsed discovery-file content (LG-R17-002, discovery format v2).
+///
+/// Format: line 1 is the pipe name (unchanged since v1, so a v1 reader that
+/// takes the first line still finds it); optional appended lines
+/// `pid=<owner pid>` and `start=<owner process start, Windows FILETIME>`
+/// follow. A v1 file (pipe name only) parses with both owner fields `None`
+/// and keeps the legacy pipe-liveness stale judgment. Unknown appended
+/// lines are ignored (forward compatibility); a malformed `pid=`/`start=`
+/// value leaves that field `None` instead of rejecting the whole claim.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscoveryClaim {
+    pub pipe_name: String,
+    pub owner_pid: Option<u32>,
+    pub owner_start_filetime: Option<u64>,
+}
+
+/// Parses discovery-file content into a [`DiscoveryClaim`]. Deliberately
+/// lenient about the pipe-name shape (first line, trimmed, non-empty):
+/// `published_pipe_name` additionally requires [`valid_pipe_name`], while
+/// the stale checks compare against the expected name anyway and must not
+/// change behavior for names they already handled. `None` only when there
+/// is no first line at all.
+pub fn parse_discovery_content(raw: &str) -> Option<DiscoveryClaim> {
+    let mut lines = raw.lines();
+    let pipe_name = lines.next()?.trim();
+    if pipe_name.is_empty() {
+        return None;
+    }
+    let mut claim = DiscoveryClaim {
+        pipe_name: pipe_name.to_string(),
+        owner_pid: None,
+        owner_start_filetime: None,
+    };
+    for line in lines {
+        let line = line.trim();
+        if claim.owner_pid.is_none()
+            && let Some(value) = line.strip_prefix("pid=")
+        {
+            claim.owner_pid = value.trim().parse::<u32>().ok().filter(|pid| *pid > 0);
+        } else if claim.owner_start_filetime.is_none()
+            && let Some(value) = line.strip_prefix("start=")
+        {
+            claim.owner_start_filetime =
+                value.trim().parse::<u64>().ok().filter(|start| *start > 0);
+        }
+    }
+    Some(claim)
+}
+
+/// Formats discovery-file content (LG-R17-002): the pipe name on line 1,
+/// then `pid=`/`start=` for whichever owner facts are known. No trailing
+/// newline is added beyond the separators, matching the v1 single-line
+/// shape when both owner fields are absent.
+#[allow(dead_code)] // host build includes this file but never publishes a claim
+pub fn format_discovery_content(
+    pipe_name: &str,
+    owner_pid: Option<u32>,
+    owner_start_filetime: Option<u64>,
+) -> String {
+    let mut content = pipe_name.to_string();
+    if let Some(pid) = owner_pid.filter(|pid| *pid > 0) {
+        content.push_str(&format!("\npid={pid}"));
+    }
+    if let Some(start) = owner_start_filetime.filter(|start| *start > 0) {
+        content.push_str(&format!("\nstart={start}"));
+    }
+    content
+}
+
 /// Normalized form for process-image comparison (LG-010): no extended-length
 /// prefix, forward slashes folded to backslashes, case folded.
 pub fn normalize_image_path(path: &str) -> String {
@@ -305,6 +374,79 @@ pub fn process_image_path(process: HANDLE) -> Result<String, windows::core::Erro
     }
 }
 
+/// Creation FILETIME (100 ns ticks since 1601) of the process behind
+/// `process`, via `GetProcessTimes`. `None` on any Win32 failure.
+#[allow(dead_code)] // host build includes this file but never checks owner liveness
+pub fn process_start_filetime(process: HANDLE) -> Option<u64> {
+    use windows::Win32::Foundation::FILETIME;
+    use windows::Win32::System::Threading::GetProcessTimes;
+
+    let mut creation = FILETIME::default();
+    let mut exit = FILETIME::default();
+    let mut kernel = FILETIME::default();
+    let mut user = FILETIME::default();
+    // SAFETY: `process` is a valid process handle per this function's contract;
+    // all four out-parameters are valid stack FILETIMEs.
+    unsafe { GetProcessTimes(process, &mut creation, &mut exit, &mut kernel, &mut user) }.ok()?;
+    Some(((creation.dwHighDateTime as u64) << 32) | u64::from(creation.dwLowDateTime))
+}
+
+/// Creation FILETIME of the current process (`None` on Win32 failure).
+#[allow(dead_code)] // host build includes this file but never publishes a claim
+pub fn current_process_start_filetime() -> Option<u64> {
+    // SAFETY: `GetCurrentProcess` returns a valid pseudo-handle for this process.
+    process_start_filetime(unsafe { GetCurrentProcess() })
+}
+
+/// `true` only when the owner behind `pid` is definitively dead (LG-R17-002):
+/// the PID no longer exists (`OpenProcess` -> `ERROR_INVALID_PARAMETER`), the
+/// process exited (`GetExitCodeProcess` != `STILL_ACTIVE`), or — when
+/// `expected_start` is known — the live process at that PID started at a
+/// different time (the PID was reused by an unrelated process). Any other
+/// outcome (access denied on a protected process, a failed query) proves
+/// nothing and counts as alive, so a live owner is never declared stale on
+/// a transient error. A claim without a PID is never proven dead here; its
+/// caller falls back to the legacy pipe-liveness judgment.
+#[allow(dead_code)] // host build includes this file but never judges claims stale
+pub fn owner_pid_is_dead(pid: u32, expected_start: Option<u64>) -> bool {
+    use windows::Win32::Foundation::ERROR_INVALID_PARAMETER;
+    use windows::Win32::System::Threading::GetExitCodeProcess;
+
+    if pid == 0 {
+        return true;
+    }
+    // SAFETY: every opened HANDLE is closed by the guard; the pid is a plain number.
+    unsafe {
+        match OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+            Err(err) => err.code() == ERROR_INVALID_PARAMETER.to_hresult(),
+            Ok(handle) => {
+                let process = OwnedProcessHandle(handle);
+                if let Some(expected) = expected_start.filter(|start| *start > 0)
+                    && let Some(actual) = process_start_filetime(process.0)
+                {
+                    // PID reuse: whoever lives at this PID now is not the claim's owner.
+                    return actual != expected;
+                }
+                let mut exit_code = 0u32;
+                match GetExitCodeProcess(process.0, &mut exit_code) {
+                    // 259 = STILL_ACTIVE.
+                    Ok(()) => exit_code != 259,
+                    Err(_) => false,
+                }
+            }
+        }
+    }
+}
+
+/// Definitive-death verdict for a parsed discovery claim (LG-R17-002);
+/// `false` for legacy claims without a PID (see [`owner_pid_is_dead`]).
+#[allow(dead_code)] // host build includes this file but never judges claims stale
+pub fn discovery_owner_is_dead(claim: &DiscoveryClaim) -> bool {
+    claim
+        .owner_pid
+        .is_some_and(|pid| owner_pid_is_dead(pid, claim.owner_start_filetime))
+}
+
 /// Rejects a pipe served by another user's process or by an image other than `expected`.
 /// The DACL already prevents other users from creating the pipe, but this catches a
 /// squatted/redirected discovery target before any payload byte is written.
@@ -361,27 +503,30 @@ pub fn owner_matches_current_token(
 
 /// `BUILTIN\Administrators`: the owner Windows stamps on files an elevated token creates.
 const BUILTIN_ADMINISTRATORS_SID: &str = "S-1-5-32-544";
-/// `NT AUTHORITY\SYSTEM`, one of the three ACEs the expected discovery DACL grants.
+/// `NT AUTHORITY\SYSTEM`, one of the two ACEs the expected discovery DACL grants.
 const SYSTEM_SID: &str = "S-1-5-18";
 
 /// Pure DACL decision for a BA-owned discovery file (P2-2/P3-1): the DACL must be
 /// protected (no inheritance from the parent directory) and its allow ACEs must be
-/// exactly the template set `PipeSecurity::current_user_only` creates — three ACEs, the
-/// current user, SYSTEM and Administrators, each exactly once. Subsets, duplicates and
-/// extra SIDs are all refused. Deny (and any other non-allow) ACEs never reach this
-/// predicate: enumeration refuses them outright, since the template creates none.
+/// exactly the template set `PipeSecurity::current_user_only` creates — two ACEs, the
+/// current user and SYSTEM, each exactly once (P2-2: no Administrators ACE, since
+/// that group is shared by every elevated account on the machine). Subsets,
+/// duplicates and extra SIDs — including a leftover Administrators ACE from the
+/// pre-P2-2 template — are all refused. Deny (and any other non-allow) ACEs never
+/// reach this predicate: enumeration refuses them outright, since the template
+/// creates none.
 fn ba_owned_dacl_is_expected(
     allow_sids: &[String],
     protected: bool,
     user_sid: Option<&str>,
 ) -> bool {
-    if !protected || allow_sids.len() != 3 {
+    if !protected || allow_sids.len() != 2 {
         return false;
     }
     let Some(user_sid) = user_sid.filter(|sid| !sid.is_empty()) else {
         return false;
     };
-    let expected = [user_sid, SYSTEM_SID, BUILTIN_ADMINISTRATORS_SID];
+    let expected = [user_sid, SYSTEM_SID];
     expected.iter().all(|wanted| {
         let mut count = 0usize;
         for sid in allow_sids {
@@ -402,10 +547,12 @@ fn ba_owned_dacl_is_expected(
 /// `dacl` must point at a valid ACL inside a live security descriptor (here the one
 /// allocation `GetSecurityInfo` returned) for the duration of the call.
 unsafe fn allow_sids_of_dacl(dacl: *const windows::Win32::Security::ACL) -> Option<Vec<String>> {
+    use windows::Win32::Foundation::GENERIC_ALL;
     use windows::Win32::Security::{
         ACCESS_ALLOWED_ACE, ACE_HEADER, ACL_SIZE_INFORMATION, AclSizeInformation, GetAce,
         GetAclInformation,
     };
+    use windows::Win32::Storage::FileSystem::FILE_ALL_ACCESS;
 
     let mut info = ACL_SIZE_INFORMATION::default();
     // SAFETY: `dacl` is valid per this function's contract; `info` is a correctly sized
@@ -437,10 +584,40 @@ unsafe fn allow_sids_of_dacl(dacl: *const windows::Win32::Security::ACL) -> Opti
             // expected template, fail closed.
             return None;
         }
-        // SAFETY: the header proved a plain allow ACE, whose SID follows the Mask per
-        // `ACCESS_ALLOWED_ACE`; the pointer stays inside the live DACL.
+        // Validate the claimed ACE size before dereferencing the allow layout: a
+        // crafted/short `AceSize` must never let the fixed part or the SID read
+        // run past this ACE.
+        if (header.AceSize as usize) < std::mem::size_of::<ACCESS_ALLOWED_ACE>() {
+            return None;
+        }
+        // SAFETY: the header proved a plain allow ACE and `AceSize` covers the
+        // fixed part, whose SID follows the Mask per `ACCESS_ALLOWED_ACE`; the
+        // pointer stays inside the live DACL.
         let ace = unsafe { &*(ace_ptr as *const ACCESS_ALLOWED_ACE) };
-        // SAFETY: `SidStart` is the first field of the ACE's SID inside the live DACL.
+        // Only a full-control ACE can be a template ACE. `PipeSecurity` grants
+        // `GA` via SDDL, but the object maps that to `FILE_ALL_ACCESS`
+        // (0x001F01FF, which lacks the `GENERIC_ALL` bit) in the stored ACE —
+        // cf. the live-pipe DACL assertions in `ipc/tests.rs`. Accept either
+        // full form (superset choice): fully-present `FILE_ALL_ACCESS` (the
+        // real mapped template) or fully-present `GENERIC_ALL` (unmapped).
+        // A read-only or otherwise narrower mask is not the template.
+        if ace.Mask & FILE_ALL_ACCESS.0 != FILE_ALL_ACCESS.0
+            && ace.Mask & GENERIC_ALL.0 != GENERIC_ALL.0
+        {
+            return None;
+        }
+        // SID length from its header (revision+count, then 6-byte authority):
+        // 8 bytes + one u32 per sub-authority. Byte 9 (the count) is inside the
+        // ACE because `AceSize >= size_of::<ACCESS_ALLOWED_ACE>()` (12) above.
+        // SAFETY: `AceSize` was just validated to cover those bytes inside the
+        // live DACL, so this read stays within this ACE.
+        let sub_authority_count = unsafe { *((ace_ptr as *const u8).add(9)) } as usize;
+        let sid_len = 8 + sub_authority_count * 4;
+        if 8 + sid_len > header.AceSize as usize {
+            return None;
+        }
+        // SAFETY: `SidStart` is the first field of the ACE's SID inside the live DACL,
+        // and the SID was just validated to fit within `AceSize`.
         let sid = PSID((&raw const ace.SidStart).cast_mut().cast());
         sids.push(sid_to_string(sid).ok()?);
     }
@@ -535,9 +712,10 @@ pub fn read_discovery_handle_safe(file: &mut std::fs::File, cap: usize) -> Optio
         // process's file would pass an owner-only check, while a non-elevated reader
         // (e.g. the browser-launched `leanget_host`) of an elevated app's file would fail
         // it. Per-user separation is restored by the DACL instead: accepted only when the
-        // DACL is protected and carries exactly the three allow ACEs
-        // `PipeSecurity::current_user_only` creates (current user, SYSTEM, Administrators,
-        // each exactly once — the predicate rejects subsets, duplicates and extra SIDs),
+        // DACL is protected and carries exactly the two allow ACEs
+        // `PipeSecurity::current_user_only` creates (current user, SYSTEM, each
+        // exactly once — the predicate rejects subsets, duplicates, extra SIDs and
+        // any leftover Administrators ACE from the pre-P2-2 template),
         // which also admits that non-elevated reader because the DACL grants its user
         // explicitly. Any DACL query failure refuses
         // (fail closed) — including a null DACL, which Windows would otherwise read as
@@ -598,27 +776,30 @@ mod tests {
 
     #[test]
     fn ba_owned_dacl_accepts_the_exact_template_set() {
-        let allow = sids(&[USER, SYSTEM_SID, BUILTIN_ADMINISTRATORS_SID]);
+        let allow = sids(&[USER, SYSTEM_SID]);
         assert!(ba_owned_dacl_is_expected(&allow, true, Some(USER)));
     }
 
     #[test]
     fn ba_owned_dacl_rejects_an_extra_allow_sid() {
-        let allow = sids(&[USER, SYSTEM_SID, BUILTIN_ADMINISTRATORS_SID, OTHER_USER]);
+        let allow = sids(&[USER, SYSTEM_SID, OTHER_USER]);
         assert!(!ba_owned_dacl_is_expected(&allow, true, Some(USER)));
-        // Another elevated user's template DACL must not pass for this user either.
-        let foreign = sids(&[OTHER_USER, SYSTEM_SID, BUILTIN_ADMINISTRATORS_SID]);
+        // Another user's template DACL must not pass for this user either.
+        let foreign = sids(&[OTHER_USER, SYSTEM_SID]);
         assert!(!ba_owned_dacl_is_expected(&foreign, true, Some(USER)));
     }
 
     #[test]
     fn ba_owned_dacl_rejects_subsets_of_the_template_set() {
-        // A subset containing the user is not the template: the file must carry
-        // all three ACEs, exactly as `PipeSecurity::current_user_only` creates them.
+        // A subset is not the template: the file must carry both ACEs, exactly as
+        // `PipeSecurity::current_user_only` creates them.
         let user_only = sids(&[USER]);
         assert!(!ba_owned_dacl_is_expected(&user_only, true, Some(USER)));
+        let system_only = sids(&[SYSTEM_SID]);
+        assert!(!ba_owned_dacl_is_expected(&system_only, true, Some(USER)));
+        assert!(!ba_owned_dacl_is_expected(&[], true, Some(USER)));
         let user_and_system = sids(&[USER, SYSTEM_SID]);
-        assert!(!ba_owned_dacl_is_expected(
+        assert!(ba_owned_dacl_is_expected(
             &user_and_system,
             true,
             Some(USER)
@@ -627,8 +808,13 @@ mod tests {
 
     #[test]
     fn ba_owned_dacl_rejects_duplicate_sids() {
-        let dup_user = sids(&[USER, USER, SYSTEM_SID, BUILTIN_ADMINISTRATORS_SID]);
+        let dup_user = sids(&[USER, USER, SYSTEM_SID]);
         assert!(!ba_owned_dacl_is_expected(&dup_user, true, Some(USER)));
+        let dup_system = sids(&[USER, SYSTEM_SID, SYSTEM_SID]);
+        assert!(!ba_owned_dacl_is_expected(&dup_system, true, Some(USER)));
+        // Length two with a duplicate still misses a template SID.
+        let dup_user_only = sids(&[USER, USER]);
+        assert!(!ba_owned_dacl_is_expected(&dup_user_only, true, Some(USER)));
         let dup_admins = sids(&[
             USER,
             SYSTEM_SID,
@@ -646,22 +832,179 @@ mod tests {
     }
 
     #[test]
-    fn ba_owned_dacl_rejects_a_missing_administrators_ace() {
-        let allow = sids(&[USER, SYSTEM_SID, OTHER_USER]);
+    fn ba_owned_dacl_rejects_an_administrators_ace() {
+        // P2-2: the pre-P2-2 three-ACE template (with Administrators) is refused.
+        let allow = sids(&[USER, SYSTEM_SID, BUILTIN_ADMINISTRATORS_SID]);
         assert!(!ba_owned_dacl_is_expected(&allow, true, Some(USER)));
+        // Length two with Administrators instead of SYSTEM is not the template.
+        let swapped = sids(&[USER, BUILTIN_ADMINISTRATORS_SID]);
+        assert!(!ba_owned_dacl_is_expected(&swapped, true, Some(USER)));
     }
 
     #[test]
     fn ba_owned_dacl_rejects_an_unprotected_dacl() {
-        let allow = sids(&[USER, SYSTEM_SID, BUILTIN_ADMINISTRATORS_SID]);
+        let allow = sids(&[USER, SYSTEM_SID]);
         assert!(!ba_owned_dacl_is_expected(&allow, false, Some(USER)));
+    }
+
+    /// Raw SID bytes for a parsed `S-<rev>-<auth>-<sub...>` string.
+    fn sid_bytes(sid: &str) -> Vec<u8> {
+        let parts: Vec<u32> = sid
+            .trim_start_matches("S-")
+            .split('-')
+            .map(|part| part.parse().expect("SID component"))
+            .collect();
+        let (revision, authority, subs) = (parts[0], parts[1], &parts[2..]);
+        let mut bytes = vec![revision as u8, subs.len() as u8];
+        bytes.extend_from_slice(&(authority as u64).to_be_bytes()[2..]);
+        for sub in subs {
+            bytes.extend_from_slice(&sub.to_le_bytes());
+        }
+        bytes
+    }
+
+    /// Builds a raw ACL (8-byte header + allow ACEs) in a 4-byte-aligned
+    /// buffer. Each entry is `(sid, mask, ace_size_override)`; `None` lays the
+    /// ACE out at its true size (`8 + sid_len`).
+    fn crafted_dacl(aces: &[(&str, u32, Option<u16>)]) -> Vec<u32> {
+        let mut bytes: Vec<u8> = Vec::new();
+        let mut body: Vec<u8> = Vec::new();
+        for (sid, mask, size_override) in aces {
+            let sid = sid_bytes(sid);
+            let ace_size = size_override.unwrap_or((8 + sid.len()) as u16);
+            body.push(0); // AceType: ACCESS_ALLOWED
+            body.push(0); // AceFlags
+            body.extend_from_slice(&ace_size.to_le_bytes());
+            body.extend_from_slice(&mask.to_le_bytes());
+            body.extend_from_slice(&sid);
+        }
+        bytes.push(2); // ACL_REVISION
+        bytes.push(0);
+        bytes.extend_from_slice(&((8 + body.len()) as u16).to_le_bytes());
+        bytes.extend_from_slice(&(aces.len() as u16).to_le_bytes());
+        bytes.extend_from_slice(&0u16.to_le_bytes());
+        bytes.extend_from_slice(&body);
+        let mut words = vec![0u32; bytes.len().div_ceil(4)];
+        // SAFETY: `words` holds `bytes.len()` bytes and outlives the copy.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                bytes.as_ptr(),
+                words.as_mut_ptr().cast::<u8>(),
+                bytes.len(),
+            );
+        }
+        words
+    }
+
+    #[test]
+    fn crafted_dacl_template_aces_are_collected() {
+        use windows::Win32::Foundation::GENERIC_ALL;
+        use windows::Win32::Storage::FileSystem::FILE_ALL_ACCESS;
+
+        // Real template ACEs: the SDDL `GA` grant mapped to `FILE_ALL_ACCESS`
+        // (same mask the live-pipe DACL assertions expect in `ipc/tests.rs`).
+        let dacl = crafted_dacl(&[
+            (USER, FILE_ALL_ACCESS.0, None),
+            (SYSTEM_SID, FILE_ALL_ACCESS.0, None),
+        ]);
+        // SAFETY: `dacl` is a well-formed ACL allocation for the call duration.
+        let collected = unsafe { allow_sids_of_dacl(dacl.as_ptr().cast()) };
+        let collected = collected.expect("template DACL must enumerate");
+        assert_eq!(collected.len(), 2);
+        assert!(collected.iter().any(|sid| sid == USER));
+        assert!(collected.iter().any(|sid| sid == SYSTEM_SID));
+
+        // Superset arm: the unmapped `GENERIC_ALL` form is also accepted.
+        let dacl = crafted_dacl(&[
+            (USER, GENERIC_ALL.0, None),
+            (SYSTEM_SID, GENERIC_ALL.0, None),
+        ]);
+        // SAFETY: `dacl` is a well-formed ACL allocation for the call duration.
+        let collected = unsafe { allow_sids_of_dacl(dacl.as_ptr().cast()) };
+        let collected = collected.expect("unmapped GENERIC_ALL DACL must enumerate");
+        assert_eq!(collected.len(), 2);
+    }
+
+    #[test]
+    fn crafted_dacl_short_ace_size_is_refused() {
+        use windows::Win32::Security::ACCESS_ALLOWED_ACE;
+        use windows::Win32::Storage::FileSystem::FILE_ALL_ACCESS;
+
+        // AceSize below the fixed allow-ACE part: refused before any deref.
+        let short = (std::mem::size_of::<ACCESS_ALLOWED_ACE>() - 1) as u16;
+        let dacl = crafted_dacl(&[(USER, FILE_ALL_ACCESS.0, Some(short))]);
+        // SAFETY: the buffer is a well-formed ACL header + ACE bytes; only the
+        // claimed `AceSize` is short, which the enumeration must reject.
+        assert!(unsafe { allow_sids_of_dacl(dacl.as_ptr().cast()) }.is_none());
+
+        // AceSize covers the fixed part but not the SID that follows it.
+        let fixed_only = std::mem::size_of::<ACCESS_ALLOWED_ACE>() as u16;
+        let dacl = crafted_dacl(&[(USER, FILE_ALL_ACCESS.0, Some(fixed_only))]);
+        // SAFETY: as above.
+        assert!(unsafe { allow_sids_of_dacl(dacl.as_ptr().cast()) }.is_none());
+    }
+
+    #[test]
+    fn crafted_dacl_read_only_mask_is_refused() {
+        use windows::Win32::Storage::FileSystem::FILE_ALL_ACCESS;
+
+        // GENERIC_READ carries neither the full FILE_ALL_ACCESS bits nor the
+        // GENERIC_ALL bit, so it fails the production mask gate.
+        const GENERIC_READ_MASK: u32 = 0x8000_0000;
+        let dacl = crafted_dacl(&[
+            (USER, FILE_ALL_ACCESS.0, None),
+            (SYSTEM_SID, GENERIC_READ_MASK, None),
+        ]);
+        // SAFETY: `dacl` is a well-formed ACL allocation for the call duration.
+        assert!(unsafe { allow_sids_of_dacl(dacl.as_ptr().cast()) }.is_none());
+    }
+
+    const PIPE: &str = r"\\.\pipe\LeanGet.IPC.0123456789abcdef0123456789abcdef";
+
+    #[test]
+    fn discovery_v2_format_roundtrips_pid_and_start() {
+        let content = format_discovery_content(PIPE, Some(4212), Some(133_700_000_000_000_000));
+        let parsed = parse_discovery_content(&content).expect("v2 content parses");
+        assert_eq!(parsed.pipe_name, PIPE);
+        assert_eq!(parsed.owner_pid, Some(4212));
+        assert_eq!(parsed.owner_start_filetime, Some(133_700_000_000_000_000));
+        // The pipe name stays on line 1 (v1 first-line readers keep working).
+        assert_eq!(content.lines().next(), Some(PIPE));
+    }
+
+    #[test]
+    fn discovery_v1_single_line_parses_as_legacy_claim() {
+        let parsed = parse_discovery_content(PIPE).expect("v1 content parses");
+        assert_eq!(parsed.pipe_name, PIPE);
+        assert_eq!(parsed.owner_pid, None);
+        assert_eq!(parsed.owner_start_filetime, None);
+        // Formatting without owner facts reproduces the exact v1 shape.
+        assert_eq!(format_discovery_content(PIPE, None, None), PIPE);
+        assert_eq!(format_discovery_content(PIPE, Some(0), Some(0)), PIPE);
+    }
+
+    #[test]
+    fn discovery_parse_ignores_unknown_lines_and_bad_values() {
+        let raw = format!("{PIPE}\npid=notanumber\nstart=12345\nfuture=v9\npid=77");
+        let parsed = parse_discovery_content(&raw).expect("content parses");
+        assert_eq!(parsed.pipe_name, PIPE);
+        // Malformed first pid= leaves the field open for the later valid one.
+        assert_eq!(parsed.owner_pid, Some(77));
+        assert_eq!(parsed.owner_start_filetime, Some(12345));
+    }
+
+    #[test]
+    fn discovery_parse_rejects_empty_content() {
+        assert!(parse_discovery_content("").is_none());
+        assert!(parse_discovery_content("   \n").is_none());
     }
 
     #[test]
     fn ba_owned_dacl_rejects_a_missing_current_user() {
-        let allow = sids(&[SYSTEM_SID, BUILTIN_ADMINISTRATORS_SID]);
+        let allow = sids(&[SYSTEM_SID]);
         assert!(!ba_owned_dacl_is_expected(&allow, true, Some(USER)));
-        assert!(!ba_owned_dacl_is_expected(&allow, true, None));
-        assert!(!ba_owned_dacl_is_expected(&allow, true, Some("")));
+        let template = sids(&[USER, SYSTEM_SID]);
+        assert!(!ba_owned_dacl_is_expected(&template, true, None));
+        assert!(!ba_owned_dacl_is_expected(&template, true, Some("")));
     }
 }

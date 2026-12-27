@@ -12,6 +12,13 @@
 # the copy still affected is zip 8.6.0, arriving only via the pinned velopack 1.2.161,
 # whose nupkg unpacking operates on hash-verified packages. Remove these ignores once
 # Velopack moves to a patched zip.
+#
+# RUSTSEC-2026-0724 (zbus 5.19.0, 2026-12-26): a D-Bus message with an unknown
+# header field cuts a client off from the bus (local DoS). zbus reaches the lockfile
+# only via gpui -> oo7/ashpd for Linux targets; it is absent from the Windows
+# dependency graph (cargo tree -i zbus prints nothing for the Windows target) and
+# is never compiled into the shipped Windows binary. oo7/ashpd pin zbus 5.x, so the
+# patched 6.9 line is unreachable until gpui moves; remove this ignore then.
 [advisories]
 ignore = [
     "RUSTSEC-2026-0367", # zip 8.6.0 via pinned velopack 1.2.161; extract() APIs unused by LeanGet
@@ -22,4 +29,5 @@ ignore = [
     "RUSTSEC-2026-0546", # zip 8.6.0 via pinned velopack 1.2.161; unpacks hash-verified nupkgs only
     "RUSTSEC-2026-0547", # zip 8.6.0 via pinned velopack 1.2.161; unpacks hash-verified nupkgs only
     "RUSTSEC-2026-0548", # zip 8.6.0 via pinned velopack 1.2.161; stream-reader extraction unused
+    "RUSTSEC-2026-0724", # zbus 5.19.0 via gpui/oo7, Linux-only; not in the Windows graph
 ]

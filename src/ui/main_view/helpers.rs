@@ -1,12 +1,15 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use gpui::{Context, FocusHandle, SharedString};
 
 use crate::core::hash::extract_sha256_from_text;
 use crate::core::http::canonical_url;
 use crate::core::model::{DownloadId, DownloadItem, DownloadStatus, EngineSnapshot, PostPhase};
-use crate::ui::{finalizing_label, push_format_bytes, push_format_eta, push_format_speed};
+use crate::ui::{
+    display_bytes_key, finalizing_label, push_format_bytes, push_format_eta, push_format_speed,
+};
 
 use super::{MAX_CUSTOM_LIMIT_MB_S, MIN_CUSTOM_LIMIT_BPS, MainView};
 
@@ -265,7 +268,8 @@ impl StatusFilter {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum RowIndexMap {
     Identity(usize),
-    Filtered(Vec<usize>),
+    // `Arc` so a cache hit clones the refcount only, not every filtered index.
+    Filtered(Arc<[usize]>),
 }
 
 impl RowIndexMap {
@@ -290,7 +294,8 @@ impl RowIndexMap {
                             ))
                 })
                 .map(|(ix, _)| ix)
-                .collect(),
+                .collect::<Vec<_>>()
+                .into(),
         )
     }
 
@@ -311,6 +316,89 @@ impl RowIndexMap {
             Self::Filtered(indices) => indices.get(ix).copied(),
         }
     }
+}
+
+/// Cache key for the rendered `RowIndexMap`: the trimmed search query, the status
+/// filter and the snapshot's `content_revision`. The revision bumps on every row
+/// status/filename/membership change, so a hit can never serve a stale filtered
+/// list after a status-only change (the failure mode of an `ids_revision` key).
+pub(super) type RowIndexCacheKey = (String, StatusFilter, u64);
+
+/// Whether a cached `RowIndexMap` may be reused for this frame (clipboard-cache
+/// pattern): all three key parts must match exactly.
+pub(super) fn row_index_cache_hit(
+    key: &RowIndexCacheKey,
+    query: &str,
+    filter: StatusFilter,
+    content_revision: u64,
+) -> bool {
+    key.0 == query && key.1 == filter && key.2 == content_revision
+}
+
+/// Visible-row count next to the filename filter field: matches vs total rows.
+pub(super) fn filter_hit_count_text(visible: usize, total: usize) -> String {
+    format!("{visible} of {total}")
+}
+
+/// Filename matches for `query` hidden solely by the status filter (R15 P3): rows whose
+/// filename matches but whose status does not pass `filter`. An empty query matches every
+/// filename, so it hides nothing for the no-match message and counts as 0.
+pub(super) fn filename_matches_hidden_by_status_filter(
+    items: &VecDeque<Arc<DownloadItem>>,
+    filter: StatusFilter,
+    query: &str,
+) -> usize {
+    if query.is_empty() {
+        return 0;
+    }
+    items
+        .iter()
+        .filter(|item| {
+            !filter.matches(&item.status)
+                && crate::ui::contains_ascii_case_insensitive(&item.filename, query)
+        })
+        .count()
+}
+
+/// Empty-filter message: the search matches filenames only, so say so honestly instead of
+/// implying the query searched URLs or other row text. When filename matches exist but the
+/// status filter hides them, name that count instead of falsely claiming no filename matches.
+pub(super) fn no_match_message(query: &str, hidden_by_status: usize) -> String {
+    if hidden_by_status > 0 {
+        let noun = if hidden_by_status == 1 {
+            "match"
+        } else {
+            "matches"
+        };
+        format!(
+            "No filenames match \"{query}\" in the current filter — {hidden_by_status} filename {noun} hidden by the status filter."
+        )
+    } else {
+        format!("No filenames match \"{query}\". The filter checks filenames only.")
+    }
+}
+
+/// Visible position of `id` under `map`, if the row is currently shown.
+pub(super) fn visible_index_of_id(
+    map: &RowIndexMap,
+    items: &VecDeque<Arc<DownloadItem>>,
+    id: DownloadId,
+) -> Option<usize> {
+    (0..map.len()).find(|&visible_ix| {
+        map.get(visible_ix)
+            .and_then(|row_ix| items.get(row_ix))
+            .is_some_and(|item| item.id == id)
+    })
+}
+
+/// Scroll-to-first-match arms only on the empty -> non-empty query transition with a
+/// visible match, not on every keystroke while a query is already present.
+pub(super) fn query_became_nonempty(
+    was_nonempty: bool,
+    is_nonempty: bool,
+    visible_len: usize,
+) -> bool {
+    !was_nonempty && is_nonempty && visible_len > 0
 }
 
 /// Whether a fresh engine snapshot should repaint the full window (LG-008). Structural
@@ -341,6 +429,32 @@ pub(super) fn main_snapshot_should_notify(
         || prev.has_completed != next.has_completed
         || prev.has_queued != next.has_queued
         || prev.schedule_waiting != next.schedule_waiting
+}
+
+/// Minimum spacing between snapshot-driven repaints while the Settings panel is open
+/// (LG-R19-101, mirrors the `DETAIL_NOTIFY_MIN_INTERVAL` pattern in `mini_view`).
+pub(super) const SETTINGS_NOTIFY_MIN_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Whether a snapshot-driven `cx.notify()` may fire (LG-R19-101). With Settings closed
+/// this always allows, so the main list keeps its full 20 Hz behavior unchanged; with
+/// Settings open it allows at most once per [`SETTINGS_NOTIFY_MIN_INTERVAL`].
+/// Tradeoff: while Settings is open, the updates hint and the taskbar progress refresh
+/// run at ≤1 Hz instead of 20 Hz — settings interactions themselves are unaffected
+/// (they notify promptly via `cx.observe(settings_view)` in `MainView::new`).
+pub(super) fn settings_notify_allowed(
+    show_settings: bool,
+    last_notify: Option<Instant>,
+    now: Instant,
+) -> bool {
+    if !show_settings {
+        return true;
+    }
+    match last_notify {
+        None => true,
+        Some(last) => now
+            .checked_duration_since(last)
+            .is_some_and(|elapsed| elapsed >= SETTINGS_NOTIFY_MIN_INTERVAL),
+    }
 }
 
 /// Parses the download id out of a per-row focus-handle key (`open-42`, `del-42`, ...).
@@ -524,15 +638,17 @@ pub(super) enum RowStatusCache {
         start_hour: u8,
     },
     Probing,
+    // Byte inputs key on `display_bytes_key`, so sub-display progress ticks
+    // (e.g. 1024 -> 1025, both "1 KB") hit the cached status text.
     Downloading {
         shown_speed_bps: u64,
-        downloaded: u64,
-        total: Option<u64>,
+        downloaded: (u8, u64),
+        total: Option<(u8, u64)>,
         eta_secs: Option<u64>,
     },
     Paused {
-        downloaded: u64,
-        total: Option<u64>,
+        downloaded: (u8, u64),
+        total: Option<(u8, u64)>,
     },
     Finalizing {
         post_phase: Option<PostPhase>,
@@ -576,13 +692,13 @@ impl RowStatusCache {
             DownloadStatus::Probing => Self::Probing,
             DownloadStatus::Downloading => Self::Downloading {
                 shown_speed_bps,
-                downloaded: item.downloaded_bytes,
-                total: item.total_bytes,
+                downloaded: display_bytes_key(item.downloaded_bytes),
+                total: item.total_bytes.map(display_bytes_key),
                 eta_secs: item.eta_secs,
             },
             DownloadStatus::Paused => Self::Paused {
-                downloaded: item.downloaded_bytes,
-                total: item.total_bytes,
+                downloaded: display_bytes_key(item.downloaded_bytes),
+                total: item.total_bytes.map(display_bytes_key),
             },
             DownloadStatus::Finalizing => Self::Finalizing {
                 post_phase: item.post_phase,
@@ -627,12 +743,13 @@ impl RowStatusCache {
                 DownloadStatus::Downloading,
             ) => {
                 *cached_speed == shown_speed_bps
-                    && *downloaded == item.downloaded_bytes
-                    && *total == item.total_bytes
+                    && *downloaded == display_bytes_key(item.downloaded_bytes)
+                    && *total == item.total_bytes.map(display_bytes_key)
                     && *eta_secs == item.eta_secs
             }
             (Self::Paused { downloaded, total }, DownloadStatus::Paused) => {
-                *downloaded == item.downloaded_bytes && *total == item.total_bytes
+                *downloaded == display_bytes_key(item.downloaded_bytes)
+                    && *total == item.total_bytes.map(display_bytes_key)
             }
             (
                 Self::Finalizing {

@@ -116,7 +116,8 @@ fn filename_parsers_survive_mutated_disposition_and_url_corpus() {
         let text = lossy(&mutant);
         let chosen_url = urls[i % urls.len()];
         let hint = (i % 3 == 0).then_some("hint.bin");
-        let resolved = resolve_filename(Some(&text), chosen_url, hint);
+        let resolved =
+            resolve_filename(Some(&text), url::Url::parse(chosen_url).ok().as_ref(), hint);
         assert!(
             !resolved.is_empty(),
             "resolve_filename returned an empty name for {text:?}"

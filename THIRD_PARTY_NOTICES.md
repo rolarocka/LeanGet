@@ -12,6 +12,7 @@ _`THIRD_PARTY_LICENSES.txt` is regenerated from `Cargo.lock` by `packaging/gen-t
 
 | Crate | Version | License | Repository |
 |---|---|---|---|
+| `bytes` *(direct dependency; also transitive via `reqwest`)* | `1.12.2` | `MIT` | <https://github.com/tokio-rs/bytes> |
 | `embed-resource` *(build)* | `3.0.12` | `MIT` | <https://github.com/nabijaczleweli/rust-embed-resource> |
 | `flate2` | `1.1.11` | `MIT OR Apache-2.0` | <https://github.com/rust-lang/flate2-rs> |
 | `futures-util` | `0.3.34` | `MIT OR Apache-2.0` | <https://github.com/rust-lang/futures-rs> |

@@ -17,10 +17,13 @@
       sendNative,
       flashBadge,
       setAltBypass,
+      resetBadge,
       pingTimeoutMs,
       userAgent,
       now,
       batchApi,
+      getTabUrl,
+      clearDenyReason,
     } = deps;
 
     return function onMessage(message, sender, sendResponse) {
@@ -39,6 +42,24 @@
       if (!senderApi.isExtensionPage(sender, runtimeId, extensionBaseUrl)) {
         return false;
       }
+      if (message && message.type === "reset_badge") {
+        // LG-R17-007: popup-only (extension-page gate above). The worker runs
+        // the reset inside its serialized badge chain and answers only after
+        // it landed, so the popup can tell a handled reset from a fallback.
+        if (typeof resetBadge !== "function") return false;
+        (async () => {
+          try {
+            await resetBadge();
+            sendResponse({ ok: true });
+          } catch (err) {
+            sendResponse({
+              ok: false,
+              error: err instanceof Error ? err.message : String(err),
+            });
+          }
+        })();
+        return true;
+      }
       if (message && message.type === "ping") {
         (async () => {
           const resp = await sendNative({ cmd: "ping" }, pingTimeoutMs);
@@ -49,15 +70,37 @@
       if (message && message.type === "add_batch") {
         (async () => {
           try {
-            const rawItems = Array.isArray(message.items)
-              ? message.items.slice(0, batchApi.MAX_BATCH_ITEMS)
-              : [];
+            const allItems = Array.isArray(message.items) ? message.items : [];
+            const rawItems = allItems.slice(0, batchApi.MAX_BATCH_ITEMS);
+            // Items past the 200 cap are never attempted; report them so the popup can
+            // say so instead of silently looking like a partial host failure.
+            const droppedOverCap = Math.max(0, allItems.length - rawItems.length);
             // Mirror eligibility.js (RB-35 / LG-005): a public page must not route
             // loopback/LAN targets through the native helper via Batch Link Grabber.
-            const referrerIsLocal =
+            // Locality is derived from the LIVE tab URL (`getTabUrl` dep, backed by
+            // `chrome.tabs.get` in the worker), never from the popup-supplied
+            // `message.referrer`: any popup/content caller could otherwise claim a
+            // private referrer to smuggle loopback/LAN targets onto a public page.
+            // `message.referrer` is kept only as the payload's legacy referrer/log
+            // field below. Lookup failure/throw (tab closed, no tabId, dep absent)
+            // fails closed: treated as public, so private targets are dropped.
+            let referrerIsLocal = false;
+            if (
+              typeof getTabUrl === "function" &&
               typeof isLocalOrPrivateHost === "function" &&
-              isLocalOrPrivateHost(message.referrer || "");
+              typeof message.tabId === "number" &&
+              message.tabId >= 0
+            ) {
+              try {
+                const liveUrl = await getTabUrl(message.tabId);
+                referrerIsLocal =
+                  typeof liveUrl === "string" && liveUrl !== "" && isLocalOrPrivateHost(liveUrl);
+              } catch {
+                referrerIsLocal = false;
+              }
+            }
             const filteredEntries = [];
+            let droppedLocal = 0;
             for (const entry of rawItems) {
               if (!entry || !isHttpUrl(entry.url)) continue;
               if (
@@ -65,12 +108,18 @@
                 isLocalOrPrivateHost(entry.url) &&
                 !referrerIsLocal
               ) {
+                droppedLocal += 1;
                 continue;
               }
               filteredEntries.push(entry);
             }
             if (filteredEntries.length === 0) {
-              sendResponse({ ok: false, error: "No valid HTTP/HTTPS URLs selected" });
+              sendResponse({
+                ok: false,
+                error: "No valid HTTP/HTTPS URLs selected",
+                droppedLocal,
+                droppedOverCap,
+              });
               return;
             }
             // Resolve the cookie store once per batch instead of repeating
@@ -129,12 +178,29 @@
                   : result.ok
                     ? attemptedCount
                     : 0;
-            if (result.ok) {
-              await flashBadge("↓", "#16a34a", acceptedCount);
-            } else {
-              await flashBadge("ERR", "#dc2626", acceptedCount);
+            // LG-R15-006: a batch that landed only as duplicates gets no
+            // green new-download flash/counter bump — neutral badge instead.
+            const alreadyQueuedCount =
+              typeof result.alreadyQueuedCount === "number" && Number.isFinite(result.alreadyQueuedCount)
+                ? Math.max(0, Math.floor(result.alreadyQueuedCount))
+                : 0;
+            // R15 P3: a mixed batch bumps the counter by newly queued items only —
+            // deduped (already-queued) URLs were not fresh downloads. Older hosts
+            // omit `alreadyQueuedCount`, which batch.js normalizes to 0 above.
+            const freshCount = Math.max(0, acceptedCount - alreadyQueuedCount);
+            // A fully successful batch supersedes the last recorded denial
+            // (the worker's `clearDenyReason` dep clears the popup notice).
+            if (result.ok && typeof clearDenyReason === "function") {
+              await clearDenyReason();
             }
-            sendResponse({ ...result, count: attemptedCount });
+            if (result.ok && acceptedCount > 0 && alreadyQueuedCount >= acceptedCount) {
+              await flashBadge("=", "#64748b", 0);
+            } else if (result.ok) {
+              await flashBadge("↓", "#16a34a", freshCount);
+            } else {
+              await flashBadge("ERR", "#dc2626", freshCount);
+            }
+            sendResponse({ ...result, count: attemptedCount, droppedLocal, droppedOverCap });
           } catch (err) {
             sendResponse({
               ok: false,
