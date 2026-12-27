@@ -1831,6 +1831,37 @@ pub async fn extract_entry(
     expected_total: Option<u64>,
     cancel: &watch::Receiver<()>,
 ) -> Result<PathBuf, RemoteZipError> {
+    extract_entry_planned(
+        client,
+        url,
+        extra_headers,
+        entry,
+        None,
+        destination,
+        validator,
+        expected_total,
+        cancel,
+    )
+    .await
+}
+
+/// Like [`extract_entry`], but the relative target name is `display_path` when
+/// given (LG-R19-001: the previewed, deduped path) instead of the raw archive
+/// name. The name still goes through `safe_archive_target` validation with the
+/// real destination root, and the publish-time claim loop still dedups around
+/// pre-existing destination files — the documented residual shift.
+#[allow(clippy::too_many_arguments)]
+async fn extract_entry_planned(
+    client: &reqwest::Client,
+    url: &str,
+    extra_headers: &HeaderMap,
+    entry: &RemoteZipEntry,
+    display_path: Option<&str>,
+    destination: ExtractDestination<'_>,
+    validator: Option<&str>,
+    expected_total: Option<u64>,
+    cancel: &watch::Receiver<()>,
+) -> Result<PathBuf, RemoteZipError> {
     let ExtractDestination {
         root: dest_root,
         zone,
@@ -1838,7 +1869,8 @@ pub async fn extract_entry(
     if entry.is_symlink {
         return Err(RemoteZipError::SymlinkEntry(entry.name.clone()));
     }
-    let target = safe_archive_target(dest_root, Path::new(&entry.name))
+    let target_name = display_path.unwrap_or(entry.name.as_str());
+    let target = safe_archive_target(dest_root, Path::new(target_name))
         .ok_or_else(|| RemoteZipError::UnsafeEntryPath(entry.name.clone()))?;
     if entry.flags & FLAG_ENCRYPTED != 0 {
         return Err(RemoteZipError::EncryptedEntry(entry.name.clone()));
@@ -1911,6 +1943,9 @@ fn check_extraction_budget(entries: &[RemoteZipEntry], limit: u64) -> Result<(),
 }
 
 /// Extracts every selected (non-directory) entry and returns the written paths.
+/// Targets are re-derived from the raw archive names; prefer
+/// [`extract_entries_with_display_paths`] for preview-driven extraction
+/// (LG-R19-001), where the previewed dedup fate is the faithful target.
 pub async fn extract_entries(
     client: &reqwest::Client,
     url: &str,
@@ -1921,14 +1956,74 @@ pub async fn extract_entries(
     expected_total: Option<u64>,
     cancel: &watch::Receiver<()>,
 ) -> Result<Vec<PathBuf>, RemoteZipError> {
-    check_extraction_budget(entries, MAX_SELECTIVE_TOTAL_BYTES)?;
+    let planned: Vec<(&RemoteZipEntry, Option<&str>)> =
+        entries.iter().map(|entry| (entry, None)).collect();
+    extract_planned_entries(
+        client,
+        url,
+        extra_headers,
+        &planned,
+        destination,
+        validator,
+        expected_total,
+        cancel,
+    )
+    .await
+}
+
+/// Extracts preview-selected entries at their previewed display paths
+/// (LG-R19-001): each pair's second element is the [`PreviewEntryInfo::display_path`]
+/// computed over ALL accepted entries, so deselecting an earlier duplicate
+/// still lands the survivor at its previewed (possibly suffixed) name. Paths
+/// are re-validated via `safe_archive_target`, and the publish-time claim loop
+/// may still shift a name when the destination pre-exists (documented residual).
+pub async fn extract_entries_with_display_paths(
+    client: &reqwest::Client,
+    url: &str,
+    extra_headers: &HeaderMap,
+    entries: &[(RemoteZipEntry, Arc<str>)],
+    destination: ExtractDestination<'_>,
+    validator: Option<&str>,
+    expected_total: Option<u64>,
+    cancel: &watch::Receiver<()>,
+) -> Result<Vec<PathBuf>, RemoteZipError> {
+    let planned: Vec<(&RemoteZipEntry, Option<&str>)> = entries
+        .iter()
+        .map(|(entry, display_path)| (entry, Some(&**display_path)))
+        .collect();
+    extract_planned_entries(
+        client,
+        url,
+        extra_headers,
+        &planned,
+        destination,
+        validator,
+        expected_total,
+        cancel,
+    )
+    .await
+}
+
+async fn extract_planned_entries(
+    client: &reqwest::Client,
+    url: &str,
+    extra_headers: &HeaderMap,
+    planned: &[(&RemoteZipEntry, Option<&str>)],
+    destination: ExtractDestination<'_>,
+    validator: Option<&str>,
+    expected_total: Option<u64>,
+    cancel: &watch::Receiver<()>,
+) -> Result<Vec<PathBuf>, RemoteZipError> {
+    let entries: Vec<RemoteZipEntry> = planned.iter().map(|(entry, _)| (*entry).clone()).collect();
+    check_extraction_budget(&entries, MAX_SELECTIVE_TOTAL_BYTES)?;
     let mut written = Vec::new();
-    for entry in entries.iter().filter(|entry| !entry.is_dir) {
-        let extracted = extract_entry(
+    for (entry, display_path) in planned.iter().filter(|(entry, _)| !entry.is_dir) {
+        let extracted = extract_entry_planned(
             client,
             url,
             extra_headers,
             entry,
+            *display_path,
             destination,
             validator,
             expected_total,

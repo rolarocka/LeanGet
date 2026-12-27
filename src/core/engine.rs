@@ -814,12 +814,15 @@ impl DownloadEngine {
     }
 
     /// Extracts the selected entries of a remote ZIP directly through Ranged requests.
+    /// Each entry carries its previewed display path (LG-R19-001) — the dedup fate
+    /// computed over ALL accepted entries — so extraction lands files at the
+    /// previewed names even for a subset selection.
     pub async fn extract_remote_zip_entries(
         &self,
         url: &str,
         headers: &HeaderMap,
         cancel: &tokio::sync::watch::Receiver<()>,
-        entries: &[RemoteZipEntry],
+        entries: &[(RemoteZipEntry, Arc<str>)],
         validator: Option<&str>,
         expected_total: Option<u64>,
         dest_root: PathBuf,
@@ -866,7 +869,7 @@ impl DownloadEngine {
             root: &dest_root,
             zone: zone.as_ref(),
         };
-        remote_zip::extract_entries(
+        remote_zip::extract_entries_with_display_paths(
             &client,
             url,
             headers,

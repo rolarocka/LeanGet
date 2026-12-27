@@ -7,7 +7,8 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 
 use leanget::core::remote_zip::{
-    ExtractDestination, RemoteZipError, ZoneMark, extract_entries, inspect_remote_zip,
+    ExtractDestination, RemoteZipError, ZoneMark, extract_entries,
+    extract_entries_with_display_paths, inspect_remote_zip, preview_entry_infos,
 };
 use reqwest::header::HeaderMap;
 use tokio::sync::watch;
@@ -27,6 +28,21 @@ fn build_zip() -> Vec<u8> {
         writer.write_all(b"Hello LeanGet Remote ZIP!").unwrap();
         writer.start_file("bin/tool.bin", stored).unwrap();
         writer.write_all(&[0xAB; 4096]).unwrap();
+        writer.finish().unwrap();
+    }
+    buf.into_inner()
+}
+
+fn build_dup_zip() -> Vec<u8> {
+    let mut buf = Cursor::new(Vec::new());
+    {
+        let mut writer = ZipWriter::new(&mut buf);
+        let stored =
+            SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+        writer.start_file("a.txt", stored).unwrap();
+        writer.write_all(b"first copy").unwrap();
+        writer.start_file("a.txt", stored).unwrap();
+        writer.write_all(b"second copy").unwrap();
         writer.finish().unwrap();
     }
     buf.into_inner()
@@ -192,6 +208,54 @@ async fn inspects_and_extracts_selected_entries_over_ranges() {
     );
     assert_eq!(again[0], dest.join("docs").join("readme (1).txt"));
 
+    std::fs::remove_dir_all(&dest).ok();
+    drop(server);
+}
+
+/// LG-R19-001: with the first duplicate deselected, extracting the second must
+/// land it at its PREVIEWED name `a (1).txt` (what you see is what you get),
+/// not at the unsuffixed name a raw-name re-derivation would produce.
+#[tokio::test]
+async fn subset_extraction_lands_second_duplicate_at_previewed_name() {
+    let body = Arc::new(build_dup_zip());
+    let (url, server) = spawn_range_server(Arc::clone(&body));
+    let client = reqwest::Client::new();
+    let (_cancel_tx, cancel) = watch::channel(());
+    let index = inspect_remote_zip(&client, &url, &HeaderMap::new(), &cancel)
+        .await
+        .expect("inspect");
+    let infos = preview_entry_infos(&index.entries);
+    assert_eq!(infos.len(), 2);
+    assert_eq!(&*infos[1].display_path, "a (1).txt");
+
+    // Deselect the first duplicate: only the second is extracted, paired with
+    // its preview display path exactly as `selected_entries()` hands it over.
+    let planned = vec![(index.entries[1].clone(), infos[1].display_path.clone())];
+    let dest = unique_dir("subset_dup");
+    let written = extract_entries_with_display_paths(
+        &client,
+        &url,
+        &HeaderMap::new(),
+        &planned,
+        ExtractDestination {
+            root: &dest,
+            zone: None,
+        },
+        None,
+        index.total_bytes,
+        &cancel,
+    )
+    .await
+    .expect("extract subset");
+    assert_eq!(written, vec![dest.join("a (1).txt")]);
+    assert_eq!(
+        std::fs::read(dest.join("a (1).txt")).expect("second copy"),
+        b"second copy"
+    );
+    assert!(
+        !dest.join("a.txt").exists(),
+        "deselected first duplicate must not claim the unsuffixed name"
+    );
     std::fs::remove_dir_all(&dest).ok();
     drop(server);
 }

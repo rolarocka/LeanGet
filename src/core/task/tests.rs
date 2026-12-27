@@ -158,6 +158,7 @@ async fn finalize_abort_during_rename_backoff_returns_paused_and_keeps_part() {
         &power_firing,
         &final_flush_done,
         &running_rx,
+        &|| {},
     );
     release_holder.store(true, Ordering::SeqCst);
     holder.join().expect("holder thread");
@@ -1924,6 +1925,7 @@ async fn finalize_on_disk_keeps_meta_on_metadata_error() {
         &power_firing,
         &final_flush_done,
         &running_rx,
+        &|| {},
     );
     match result {
         Err(TaskAbort::Failed(msg)) => assert!(
@@ -2055,6 +2057,7 @@ async fn finalize_with_pause_claimed_publishes_nothing_and_keeps_part() {
         &power_firing,
         &final_flush_done,
         &pause_rx,
+        &|| {},
     );
     assert!(
         matches!(result, Err(TaskAbort::Paused)),
@@ -2115,6 +2118,7 @@ async fn finalize_pause_claimed_after_claim_publishes_nothing_and_keeps_part() {
             &power_firing,
             &final_flush_done,
             &pause_rx,
+            &|| {},
         )
     });
     // Give the finalize thread ample time to pass the initial checkpoint and
@@ -2152,6 +2156,97 @@ async fn finalize_pause_claimed_after_claim_publishes_nothing_and_keeps_part() {
         "the claim marker for the deduped name must be removed"
     );
     assert!(!target_marker.exists(), "no claim marker may linger");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// LG-R19-002: when the claim dedupes (foreign file at the target), the deduped
+// target must be persisted to state.toml BEFORE the rename publishes it —
+// the persist hook must observe .part/.meta still present and the deduped
+// target still a 0-byte placeholder, and the snapshot it writes must already
+// name the deduped target. A crash after that hook (rename/meta-delete window)
+// then resurrects the deduped mapping, not the pre-claim one.
+#[tokio::test]
+async fn finalize_persists_deduped_target_before_rename() {
+    let dir = fresh_dir("finalize_claim_persist");
+    let engine = engine_for(&dir, |_| {});
+    let mut item = item_for_hash("payload.bin");
+    item.target_path = dir.join("payload.bin");
+    item.part_path = dir.join("payload.bin.leanget.part");
+    item.meta_path = dir.join("payload.bin.leanget.meta");
+    item.total_bytes = Some(16);
+    let target_path = item.target_path.clone();
+    let part_path = item.part_path.clone();
+    let meta_path = item.meta_path.clone();
+    let deduped_path = dir.join("payload (1).bin");
+    fs::write(&target_path, b"foreign").expect("write foreign target");
+    fs::write(&part_path, b"complete payload").expect("write part");
+    fs::write(&meta_path, b"meta").expect("write meta");
+    // Register the row the way intake would (engine_for starts empty), so the
+    // persist snapshot has a row whose target the claim can rewrite.
+    {
+        let mut guard = engine.state.lock().expect("state lock");
+        Arc::make_mut(&mut guard.items).push_front(Arc::new(item.clone()));
+    }
+
+    let before_rename = Arc::new(AtomicBool::new(false));
+    let snapshot_names_deduped = Arc::new(AtomicBool::new(false));
+    let real_persist = engine.state_persister.persist_callback();
+    let hook = {
+        let before_rename = Arc::clone(&before_rename);
+        let snapshot_names_deduped = Arc::clone(&snapshot_names_deduped);
+        let part_path = part_path.clone();
+        let meta_path = meta_path.clone();
+        let deduped_path = deduped_path.clone();
+        let state_file = dir.join("state.toml");
+        move || {
+            before_rename.store(
+                part_path.exists()
+                    && meta_path.exists()
+                    && fs::metadata(&deduped_path).is_ok_and(|m| m.is_file() && m.len() == 0),
+                Ordering::SeqCst,
+            );
+            real_persist();
+            snapshot_names_deduped.store(
+                fs::read_to_string(&state_file).is_ok_and(|text| text.contains("payload (1).bin")),
+                Ordering::SeqCst,
+            );
+        }
+    };
+
+    let shutting_down = Arc::new(AtomicBool::new(false));
+    let power_firing = Arc::new(AtomicBool::new(false));
+    let final_flush_done = Arc::new(AtomicBool::new(false));
+    let (_tx, running_rx) = watch::channel(StopReason::Running);
+    let (returned, result) = finalize_on_disk(
+        &engine.state,
+        item,
+        false,
+        &shutting_down,
+        &power_firing,
+        &final_flush_done,
+        &running_rx,
+        &hook,
+    );
+    assert!(result.is_ok(), "finalize must succeed");
+    assert_eq!(returned.target_path, deduped_path);
+    assert!(
+        before_rename.load(Ordering::SeqCst),
+        "persist hook must run before the rename (part/meta intact, placeholder only)"
+    );
+    assert!(
+        snapshot_names_deduped.load(Ordering::SeqCst),
+        "the pre-rename snapshot must already name the deduped target"
+    );
+    assert_eq!(
+        fs::read(&deduped_path).expect("deduped read"),
+        b"complete payload"
+    );
+    assert_eq!(
+        fs::read(&target_path).expect("foreign read"),
+        b"foreign",
+        "the foreign file at the original target must stay untouched"
+    );
+    drop(engine);
     let _ = fs::remove_dir_all(&dir);
 }
 
