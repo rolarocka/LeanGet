@@ -72,11 +72,27 @@ async function loadBackground(options = {}) {
     searchResult: options.searchResult || [],
     cookieQueries: [],
     listeners: {},
+    // LG-R17: optional scripted storage hooks (delay/fail individual calls).
+    localGetHook: options.localGetHook || null,
+    sessionSetHook: null,
   };
+  const baseLocal = storageArea(env.localStore);
+  const baseSession = storageArea(env.sessionStore);
   const chrome = {
     storage: {
-      local: storageArea(env.localStore),
-      session: storageArea(env.sessionStore),
+      local: {
+        get: async (keys) => (env.localGetHook ? env.localGetHook(keys) : baseLocal.get(keys)),
+        set: baseLocal.set,
+        remove: baseLocal.remove,
+      },
+      session: {
+        get: baseSession.get,
+        set: async (obj) => {
+          if (env.sessionSetHook) await env.sessionSetHook(obj);
+          return baseSession.set(obj);
+        },
+        remove: baseSession.remove,
+      },
       onChanged: {
         addListener(fn) {
           env.listeners.storageChanged = fn;
@@ -226,6 +242,7 @@ async function loadPopup(options = {}) {
     badge: { text: undefined, color: undefined, title: undefined },
     elements: {},
     domReady: null,
+    messages: [],
   };
   function makeEl() {
     return {
@@ -281,7 +298,18 @@ async function loadPopup(options = {}) {
     },
     runtime: {
       id: "testid",
-      sendMessage: async () => ({ ok: true, protocol: 1, app_version: "0.5.1" }),
+      sendMessage: async (msg) => {
+        env.messages.push(msg);
+        if (options.sendMessageImpl) return options.sendMessageImpl(msg, env);
+        if (msg && msg.type === "reset_badge") {
+          // Emulate the worker handling LG-R17-007's reset inside its chain.
+          env.sessionStore.badgeCount = 0;
+          env.badge.title = "LeanGet";
+          env.badge.text = "";
+          return { ok: true };
+        }
+        return { ok: true, protocol: 1, app_version: "0.5.1" };
+      },
     },
     tabs: {
       query: async () => [{ id: 3, url: "https://example.com/page", incognito: false }],
@@ -581,6 +609,170 @@ async function main() {
     await siteToggle.listeners.change();
     assert.ok(!env.localStore.disabledSites.includes("example.com"));
     assert.strictEqual(env.sessionStore.lastDenyReason, undefined);
+  }
+
+  // LG-R17-005: alt_bypass persists to session storage and survives an SW
+  // restart (fresh vm globals, same session contents); eligibility re-checks
+  // tab/url/expiry, so mismatched or expired records do not bypass.
+  {
+    const env = await loadBackground();
+    env.listeners.message(
+      { type: "alt_bypass", url: "https://example.com/a.zip" },
+      { id: "testid", tab: { id: 5 } },
+      () => {}
+    );
+    await flush();
+    assert.strictEqual(env.sessionStore.altBypass.tabId, 5);
+    assert.strictEqual(env.sessionStore.altBypass.url, "https://example.com/a.zip");
+    assert.ok(env.sessionStore.altBypass.until > Date.now());
+    const restarted = await loadBackground({ sessionStore: env.sessionStore });
+    await restarted.listeners.onCreated(downloadItem(1));
+    assert.strictEqual(restarted.nativeCalls.length, 0, "persisted bypass honored after restart");
+    assert.deepStrictEqual(restarted.pauseCalls, [], "bypassed download is never paused");
+  }
+  for (const [label, record] of [
+    ["wrong tab", { tabId: 8, url: "https://example.com/a.zip", until: Date.now() + 3000 }],
+    ["wrong url", { tabId: 5, url: "https://example.com/b.zip", until: Date.now() + 3000 }],
+    ["expired", { tabId: 5, url: "https://example.com/a.zip", until: 1 }],
+  ]) {
+    const env = await loadBackground({ sessionStore: { altBypass: record } });
+    await env.listeners.onCreated(downloadItem(1));
+    assert.strictEqual(env.nativeCalls.length, 1, `${label} record must not bypass`);
+    if (label === "expired") {
+      assert.strictEqual(env.sessionStore.altBypass, undefined, "expired record is dropped");
+    }
+  }
+  // LG-R17-006: cold fallback reads go through the version guard and populate
+  // the cache — the badge check then uses that cache (stored false) instead
+  // of re-reading storage and defaulting from a later snapshot.
+  {
+    let getCalls = 0;
+    const env = await loadBackground({
+      localGetHook: async () => {
+        getCalls += 1;
+        if (getCalls === 1) throw new Error("cold read fails"); // initial refresh
+        if (getCalls === 2) throw new Error("refresh fails"); // post-pause refresh
+        if (getCalls === 3) {
+          return { enabled: true, badgeFeedback: false, minSizeMB: 1, disabledSites: [] };
+        }
+        return { enabled: true, badgeFeedback: true, minSizeMB: 1, disabledSites: [] };
+      },
+    });
+    await env.listeners.onCreated(downloadItem(1));
+    assert.strictEqual(env.nativeCalls.length, 1, "guarded fallback read still hands off");
+    assert.strictEqual(env.badge.text, "", "cached badgeFeedback=false suppresses the flash");
+    assert.strictEqual(env.sessionStore.badgeCount, 0);
+    assert.strictEqual(getCalls, 3, "badge check must use the cached fallback read, not re-read");
+  }
+  // LG-R17-006 lock: a settings change landing during the pause (version
+  // moved) is picked up before the post-pause decision.
+  {
+    const env = await loadBackground();
+    env.chrome.downloads.pause = async (id) => {
+      env.pauseCalls.push(id);
+      env.localStore.enabled = false;
+      env.listeners.storageChanged(
+        { enabled: { oldValue: true, newValue: false } },
+        "local"
+      );
+    };
+    await env.listeners.onCreated(downloadItem(1));
+    assert.strictEqual(env.nativeCalls.length, 0, "toggle-off during pause blocks the handoff");
+    assert.deepStrictEqual(env.resumeCalls, [1]);
+  }
+  // LG-R17-007: a reset_badge message queued while a flash RMW is paused runs
+  // after that flash on the same chain — final state is the reset (0).
+  {
+    const env = await loadBackground();
+    let release;
+    const gate = new Promise((resolve) => {
+      release = resolve;
+    });
+    let armed = true;
+    let entered = false;
+    env.sessionSetHook = async (obj) => {
+      if (armed && "badgeCount" in obj) {
+        armed = false;
+        entered = true;
+        await gate;
+      }
+    };
+    const flashDone = env.listeners.contextClick(contextInfo, { id: 7, incognito: false });
+    await waitFor(() => entered);
+    let response = null;
+    env.listeners.message({ type: "reset_badge" }, popupSender, (value) => {
+      response = value;
+    });
+    await flush();
+    assert.strictEqual(response, null, "reset waits behind the in-flight flash");
+    release();
+    await flashDone;
+    await waitFor(() => response !== null);
+    assert.strictEqual(response.ok, true);
+    assert.strictEqual(env.sessionStore.badgeCount, 0, "reset lands after the flash, not before");
+    assert.strictEqual(env.badge.text, "");
+    assert.strictEqual(env.badge.title, "LeanGet");
+  }
+  // LG-R17-007 popup side: reset goes via message; direct writes are only the
+  // sendMessage-failure fallback.
+  {
+    const env = await loadPopup({ sessionStore: { badgeCount: 7 } });
+    env.badge.text = "7";
+    await env.domReady();
+    assert.ok(
+      env.messages.some((m) => m && m.type === "reset_badge"),
+      "popup must reset via the reset_badge message"
+    );
+    assert.strictEqual(env.sessionStore.badgeCount, 0);
+  }
+  {
+    const env = await loadPopup({
+      sessionStore: { badgeCount: 7 },
+      sendMessageImpl: async (msg) => {
+        if (msg && msg.type === "reset_badge") throw new Error("worker unreachable");
+        return { ok: true, protocol: 1, app_version: "0.5.1" };
+      },
+    });
+    env.badge.text = "7";
+    await env.domReady();
+    assert.strictEqual(env.sessionStore.badgeCount, 0, "fallback direct write still resets");
+    assert.strictEqual(env.badge.text, "");
+    assert.strictEqual(env.badge.title, "LeanGet");
+  }
+  // LG-R17-009: deny-reason writes share the session-op chain — a clear queued
+  // behind a paused remember wins, instead of the paused write resurrecting it.
+  {
+    const env = await loadBackground({ localStore: { disabledSites: ["example.com"] } });
+    let release;
+    const gate = new Promise((resolve) => {
+      release = resolve;
+    });
+    let armed = true;
+    let entered = false;
+    env.sessionSetHook = async (obj) => {
+      if (armed && "lastDenyReason" in obj) {
+        armed = false;
+        entered = true;
+        await gate;
+      }
+    };
+    await env.listeners.onCreated(downloadItem(1)); // site-paused denial
+    await waitFor(() => entered);
+    env.listeners.storageChanged(
+      { disabledSites: { oldValue: ["example.com"], newValue: [] } },
+      "local"
+    );
+    const second = env.listeners.onCreated(downloadItem(2)); // success clears the denial
+    await flush();
+    release();
+    await second;
+    await flush();
+    assert.strictEqual(env.nativeCalls.length, 1, "only the second download is handed off");
+    assert.strictEqual(
+      env.sessionStore.lastDenyReason,
+      undefined,
+      "later clear wins over the paused remember write"
+    );
   }
 
   console.log("badge.test.js: ok");

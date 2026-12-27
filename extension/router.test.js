@@ -439,6 +439,41 @@ async function main() {
     assert.deepStrictEqual(r.response, { ok: false, error: "cookies boom" });
   }
 
+  // --- reset_badge (LG-R17-007): popup-only, handled by the worker dep ---
+  {
+    let resets = 0;
+    const { router } = buildRouter({
+      resetBadge: async () => {
+        resets += 1;
+      },
+    });
+    const r = invoke(router, { type: "reset_badge" }, popup);
+    assert.strictEqual(r.returned, true);
+    await waitFor(() => r.called);
+    assert.strictEqual(resets, 1);
+    assert.deepStrictEqual(r.response, { ok: true });
+    const fromContent = invoke(router, { type: "reset_badge" }, contentScript);
+    assert.strictEqual(fromContent.returned, false, "a content script must not reset the badge");
+    const fromForeign = invoke(
+      router,
+      { type: "reset_badge" },
+      { id: "other-extension-id", url: `${BASE}popup.html` }
+    );
+    assert.strictEqual(fromForeign.returned, false, "a foreign extension must not reset the badge");
+    assert.strictEqual(resets, 1);
+  }
+  {
+    const { router } = buildRouter({
+      resetBadge: async () => {
+        throw new Error("badge boom");
+      },
+    });
+    const r = invoke(router, { type: "reset_badge" }, popup);
+    assert.strictEqual(r.returned, true);
+    await waitFor(() => r.called);
+    assert.deepStrictEqual(r.response, { ok: false, error: "badge boom" });
+  }
+
   console.log("router.test.js: ok");
 }
 
