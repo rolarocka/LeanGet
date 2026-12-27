@@ -683,18 +683,36 @@ impl DownloadEngine {
             let delay = rate_limit_delay(parse_retry_after(resp.headers()), consecutive_failures);
             consecutive_failures += 1;
             let mut cancel = cancel_rx.clone();
-            tokio::select! {
-                biased;
-                _ = cancel.changed() => match *cancel.borrow() {
-                    StopReason::Pause => return Err(TaskAbort::Paused),
-                    StopReason::CancelRemove => return Err(TaskAbort::Removed),
-                    StopReason::Running | StopReason::CancelPostProcessing => {
-                        return Err(TaskAbort::Failed(
-                            "download stop state changed unexpectedly".to_string(),
-                        ));
-                    }
-                },
-                _ = tokio::time::sleep(delay) => {}
+            // LG-R14-P3: mirror the ranged precedent (ranged.rs retry wait), where `Running`
+            // on the cancel watch is a no-op rather than a failure. Re-enter the sleep-select
+            // with the remaining budget; `CancelPostProcessing` keeps failing closed.
+            let deadline = tokio::time::Instant::now() + delay;
+            loop {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                tokio::select! {
+                    biased;
+                    changed = cancel.changed() => {
+                        if changed.is_err() {
+                            // Sender gone: no stop can arrive any more; sleep out the rest.
+                            tokio::time::sleep(remaining).await;
+                            break;
+                        }
+                        match *cancel.borrow() {
+                            StopReason::Pause => return Err(TaskAbort::Paused),
+                            StopReason::CancelRemove => return Err(TaskAbort::Removed),
+                            StopReason::Running => continue,
+                            StopReason::CancelPostProcessing => {
+                                return Err(TaskAbort::Failed(
+                                    "download stop state changed unexpectedly".to_string(),
+                                ));
+                            }
+                        }
+                    },
+                    _ = tokio::time::sleep(remaining) => break,
+                }
             }
         };
         let has_attachment = header_str(resp.headers(), CONTENT_DISPOSITION)

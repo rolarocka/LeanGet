@@ -1834,3 +1834,57 @@ fn claim_or_steal_segment_splits_tail_without_overlap() {
         assert!(Arc::ptr_eq(&counters_guard[1].1, &stored.len));
     }
 }
+
+// LG-R14-P3: generation versioning on the redirect-target cell. A worker observe tagged
+// with the generation read at its attempt start applies only while the cell is still on
+// that generation; the coordinator's re-probe observe (`observe_fresh`) bumps the
+// generation, after which stale in-flight worker observes are ignored.
+#[test]
+fn redirect_target_cell_generation_guards_stale_worker_observe() {
+    let cell = RedirectTargetCell::new("https://example.test/old".to_string());
+    let (gen0, url) = cell
+        .current_with_generation()
+        .expect("initial target present");
+    assert_eq!(gen0, 0);
+    assert_eq!(url, "https://example.test/old");
+    assert_eq!(cell.current().as_deref(), Some("https://example.test/old"));
+
+    // Same-generation worker observe applies and does not bump the generation.
+    cell.observe("https://example.test/worker", gen0);
+    let (generation, url) = cell.current_with_generation().expect("target present");
+    assert_eq!(generation, 0);
+    assert_eq!(url, "https://example.test/worker");
+
+    // Coordinator re-probe refresh increments the generation.
+    cell.observe_fresh("https://example.test/fresh");
+    let (gen1, url) = cell.current_with_generation().expect("target present");
+    assert_eq!(gen1, 1);
+    assert_eq!(url, "https://example.test/fresh");
+
+    // A stale worker observe from an attempt started at gen0 is ignored.
+    cell.observe("https://example.test/stale", gen0);
+    let (generation, url) = cell.current_with_generation().expect("target present");
+    assert_eq!(generation, 1);
+    assert_eq!(url, "https://example.test/fresh");
+
+    // A worker observe at the current generation applies again.
+    cell.observe("https://example.test/newer", gen1);
+    let (generation, url) = cell.current_with_generation().expect("target present");
+    assert_eq!(generation, 1);
+    assert_eq!(url, "https://example.test/newer");
+
+    // A second fresh observe bumps again and invalidates gen1 stragglers.
+    cell.observe_fresh("https://example.test/fresh-2");
+    let (gen2, url) = cell.current_with_generation().expect("target present");
+    assert_eq!(gen2, 2);
+    assert_eq!(url, "https://example.test/fresh-2");
+    cell.observe("https://example.test/stale-2", gen1);
+    assert_eq!(
+        cell.current().as_deref(),
+        Some("https://example.test/fresh-2")
+    );
+
+    // Generation versioning must not disturb the one-shot re-probe claim.
+    assert!(cell.try_claim_reprobe());
+    assert!(!cell.try_claim_reprobe());
+}
