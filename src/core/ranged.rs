@@ -1,7 +1,7 @@
 //! Multi-segment ranged transfers, single-stream fallback and segment work-stealing.
 
 use std::fs::File;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -88,7 +88,12 @@ pub(in crate::core) enum RangedOutcome {
     /// RB-20 / RB-24 / LG-R12-001: the ranged path cannot be trusted (fresh-start 206 total
     /// disagreed with the probe, or a 206 omitted/changed the If-Range validator); the caller
     /// discards the segment layout and retry once as a rangeless GET.
-    RestartSingleStream,
+    RestartSingleStream {
+        /// LG-R12-004: the latest redirect target observed by the segment workers (or the
+        /// coordinator's re-probe), carried so the caller's rangeless retry GETs the fresh
+        /// target instead of the stale `probe.final_url`.
+        final_url: Option<String>,
+    },
     Abort {
         abort: TaskAbort,
         part_synced: bool,
@@ -102,6 +107,45 @@ pub(in crate::core) struct RangedContext {
     pub(in crate::core) shared_file: Arc<File>,
     pub(in crate::core) cancel_rx: watch::Receiver<StopReason>,
     pub(in crate::core) live_bytes: Arc<AtomicU64>,
+}
+
+/// LG-R12-004: shared redirect-target cell for one ranged session. Workers observe the final
+/// URL of every response they receive and read the current target at each attempt start, so a
+/// target refreshed mid-download (observed redirect or coordinator re-probe) is picked up by
+/// the next attempt instead of staying pinned to the probe's per-worker clone. The re-probe
+/// claim is one-shot and never reset: at most one re-probe of the original URL per session.
+pub(in crate::core) struct RedirectTargetCell {
+    target: Mutex<Option<String>>,
+    reprobe_claimed: AtomicBool,
+}
+
+impl RedirectTargetCell {
+    fn new(initial: String) -> Self {
+        Self {
+            target: Mutex::new(Some(initial)),
+            reprobe_claimed: AtomicBool::new(false),
+        }
+    }
+
+    fn current(&self) -> Option<String> {
+        match self.target.lock() {
+            Ok(guard) => guard.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        }
+    }
+
+    fn observe(&self, url: &str) {
+        let mut guard = match self.target.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        *guard = Some(url.to_string());
+    }
+
+    /// True only for the first caller; every later caller gets false.
+    fn try_claim_reprobe(&self) -> bool {
+        !self.reprobe_claimed.swap(true, Ordering::AcqRel)
+    }
 }
 
 pub(in crate::core) enum SegmentErr {
@@ -611,6 +655,8 @@ impl DownloadEngine {
         }));
 
         let (restart_tx, mut restart_rx) = watch::channel(false);
+        let (reprobe_tx, mut reprobe_rx) = watch::channel(false);
+        let redirect_cell = Arc::new(RedirectTargetCell::new(probe.final_url.clone()));
         let validator = if_range_validator(meta, probe.date.as_deref());
         let expected_total = meta.total_bytes;
         // RB-20: only a fresh start (no saved progress) may adopt a differing 206 total by
@@ -631,7 +677,7 @@ impl DownloadEngine {
         let mut join_set = JoinSet::new();
         for _ in 0..worker_count {
             let transfer_client = Arc::clone(&self.transfer_client);
-            let redirect_url = probe.final_url.clone();
+            let redirect_cell = Arc::clone(&redirect_cell);
             let original_url = item.url.clone();
             let user_agent = item.user_agent.clone();
             let referrer = item.referrer.clone();
@@ -650,6 +696,7 @@ impl DownloadEngine {
             let mut seg_cancel = cancel_rx.clone();
             let mut seg_restart = restart_rx.clone();
             let restart_signal = restart_tx.clone();
+            let reprobe_signal = reprobe_tx.clone();
 
             join_set.spawn(async move {
                 let mut use_original_url = false;
@@ -673,10 +720,17 @@ impl DownloadEngine {
                         if *seg_restart.borrow() {
                             return Err(SegmentErr::SiblingRestarted);
                         }
-                        let active_url = if use_original_url {
+                        // LG-R12-004: read the shared target at attempt start (a sibling's
+                        // observed redirect or the coordinator's re-probe may have refreshed
+                        // it); the per-worker original-URL fallback still wins when set.
+                        let cell_url;
+                        let active_url: &str = if use_original_url {
                             &original_url
+                        } else if let Some(current) = redirect_cell.current() {
+                            cell_url = current;
+                            &cell_url
                         } else {
-                            &redirect_url
+                            &original_url
                         };
 
                         let stop_reason = *seg_cancel.borrow();
@@ -809,7 +863,12 @@ impl DownloadEngine {
                                         delay: None,
                                     });
                                 }
-                                HeaderOutcome::Response(Ok(response)) => response,
+                                HeaderOutcome::Response(Ok(response)) => {
+                                    // LG-R12-004: publish the final URL of every response
+                                    // before any status branch acts on it.
+                                    redirect_cell.observe(response.url().as_str());
+                                    response
+                                }
                                 HeaderOutcome::Response(Err(err)) => {
                                     return Err(AttemptFailure::Retry {
                                         msg: err.to_string(),
@@ -826,17 +885,13 @@ impl DownloadEngine {
                                     SegmentErr::RestartWithResponse(Box::new(resp)),
                                 ));
                             }
-                            // LG-R12-004 (deferred): when the refreshed request to the original
-                            // URL is rejected again (the redirect follow lands on the same
-                            // expired target), a one-shot re-probe of the original URL is
-                            // needed. It is not separable per worker today: the target URL is a
-                            // per-worker clone, the probe needs the shared item/engine state,
-                            // and a fresh target discovered here would still be lost on the
-                            // LG-R12-001 RestartSingleStream path (the caller re-GETs
-                            // `probe.final_url`). Needs a shared redirect-target cell carried
-                            // through `RangedOutcome` before it can be capped at one re-probe.
+                            // LG-R12-004: a rejection on a non-original target may mean the
+                            // redirect target expired. The first worker to see it claims the
+                            // one-shot re-probe (the coordinator re-probes the original URL
+                            // and observes the fresh target into the cell); this worker keeps
+                            // the original-URL fallback below regardless of the claim outcome.
                             if !use_original_url
-                                && redirect_url != original_url
+                                && active_url != original_url.as_str()
                                 && matches!(
                                     status,
                                     StatusCode::UNAUTHORIZED
@@ -845,6 +900,9 @@ impl DownloadEngine {
                                         | StatusCode::GONE
                                 )
                             {
+                                if redirect_cell.try_claim_reprobe() {
+                                    let _ = reprobe_signal.send_replace(true);
+                                }
                                 use_original_url = true;
                                 return Err(AttemptFailure::Retry {
                                     msg: format!(
@@ -1394,6 +1452,43 @@ impl DownloadEngine {
                     }
                 }
                 _ = restart_rx.changed() => {}
+                _ = reprobe_rx.changed() => {
+                    // LG-R12-004: a worker claimed the one-shot re-probe after a rejection on
+                    // a non-original target. Re-probe the original URL here, where the shared
+                    // item/engine state is available; the claim is never reset, so a failed
+                    // probe only leaves a diagnostic note and the workers keep their
+                    // original-URL fallback / current cell target.
+                    if *reprobe_rx.borrow() {
+                        match self.probe_url(item, &cancel_rx).await {
+                            Ok(fresh) => {
+                                let unchanged = fresh.total_bytes == probe.total_bytes
+                                    && fresh.etag == probe.etag
+                                    && fresh.last_modified == probe.last_modified;
+                                if unchanged {
+                                    redirect_cell.observe(&fresh.final_url);
+                                } else {
+                                    // The representation changed under us: discard the
+                                    // segment layout like LG-R12-001, but carry the fresh
+                                    // target through the outcome so the caller's rangeless
+                                    // retry does not GET the stale probe target.
+                                    let _ = restart_tx.send_replace(true);
+                                    total_conflict = true;
+                                    redirect_cell.observe(&fresh.final_url);
+                                }
+                            }
+                            Err(abort) => {
+                                let reason = match &abort {
+                                    TaskAbort::Failed(msg) => msg.clone(),
+                                    TaskAbort::Paused => "paused".to_string(),
+                                    TaskAbort::Removed => "removed".to_string(),
+                                };
+                                crate::io::diag::note(&format!(
+                                    "redirect re-probe failed; keeping current target: {reason}"
+                                ));
+                            }
+                        }
+                    }
+                }
                 res_opt = join_set.join_next() => {
                     let Some(res) = res_opt else {
                         break;
@@ -1437,7 +1532,9 @@ impl DownloadEngine {
             return Err(RangedOutcome::ServerRestarted(Box::new(resp)));
         }
         if total_conflict {
-            return Err(RangedOutcome::RestartSingleStream);
+            return Err(RangedOutcome::RestartSingleStream {
+                final_url: redirect_cell.current(),
+            });
         }
 
         if let Some(err) = first_error {
