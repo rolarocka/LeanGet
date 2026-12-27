@@ -1215,8 +1215,8 @@ fn measure_staged_package(update: &PackageUpdate) -> Result<StagedPackage, Strin
     // the full-package file name. A mismatch returns `Err` here, and the
     // caller (`download`) quarantines the staged package + record on any
     // measure error, so a foreign package swapped in before the locked open
-    // cannot be recorded as the update. `mainExe` is deliberately NOT pinned
-    // yet: the real-fixture shape is a PC gate (see the commit report).
+    // cannot be recorded as the update. `mainExe` is pinned too (real
+    // v1.0.0 nuspec shape: `leanget.exe`).
     if delta_reconstruction_measured(update, &sha256, size) {
         let manifest = read_staged_nuspec_manifest(&mut file)?;
         let feed = &update.TargetFullRelease;
@@ -1226,6 +1226,7 @@ fn measure_staged_package(update: &PackageUpdate) -> Result<StagedPackage, Strin
             &feed.FileName,
             &feed.PackageId,
             &feed.Version,
+            &manifest.main_exe,
         ) {
             return Err(format!(
                 "delta-reconstructed update package manifest (id {:?}, version {}) does not match the signed feed target (id {:?}, version {}, file {:?}); refusing to stage it",
@@ -1269,7 +1270,14 @@ fn manifest_identity_matches(
     file_name: &str,
     feed_package_id: &str,
     feed_version: &str,
+    manifest_main_exe: &str,
 ) -> bool {
+    // `mainExe` pinned to the shipped executable name (real v1.0.0 nuspec
+    // carries `leanget.exe`); a delta-reconstructed package naming any other
+    // entry point must not stage, even with id/version/file-name agreeing.
+    if !manifest_main_exe.eq_ignore_ascii_case("leanget.exe") {
+        return false;
+    }
     if manifest_id.is_empty()
         || !manifest_id.eq_ignore_ascii_case(feed_package_id)
         || !manifest_id.eq_ignore_ascii_case(crate::io::velopack_hooks::PACK_ID)
@@ -1293,7 +1301,7 @@ fn manifest_identity_matches(
 /// 64 KiB like the digest-record read. The first `.nuspec` entry wins; a
 /// bundle without one, an oversized entry, non-UTF-8 bytes, or an unparsable
 /// manifest is an `Err` (fail-closed: the caller quarantines the package).
-/// `mainExe` is intentionally not pinned here (PC fixture pending).
+/// `mainExe` is pinned by `manifest_identity_matches` to `leanget.exe`.
 fn read_staged_nuspec_manifest(file: &mut std::fs::File) -> Result<Manifest, String> {
     const MAX_NUSPEC_BYTES: u64 = 64 * 1024;
     file.seek(SeekFrom::Start(0)).map_err(|err| {

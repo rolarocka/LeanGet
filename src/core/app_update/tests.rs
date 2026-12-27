@@ -786,7 +786,8 @@ fn manifest_identity_matrix_binds_id_version_and_full_file_name() {
         "0.1.12",
         file,
         "LeanGet.App",
-        "0.1.12"
+        "0.1.12",
+        "leanget.exe",
     ));
     // Case-insensitive id matching on both comparisons.
     assert!(manifest_identity_matches(
@@ -794,7 +795,8 @@ fn manifest_identity_matrix_binds_id_version_and_full_file_name() {
         "0.1.12",
         file,
         "LEANGET.APP",
-        "0.1.12"
+        "0.1.12",
+        "leanget.exe",
     ));
     // Manifest id != feed package id.
     assert!(!manifest_identity_matches(
@@ -802,7 +804,8 @@ fn manifest_identity_matrix_binds_id_version_and_full_file_name() {
         "0.1.12",
         file,
         "Other.App",
-        "0.1.12"
+        "0.1.12",
+        "leanget.exe",
     ));
     // Manifest id == feed id, but neither is LeanGet's pinned pack id.
     assert!(!manifest_identity_matches(
@@ -810,7 +813,8 @@ fn manifest_identity_matrix_binds_id_version_and_full_file_name() {
         "0.1.12",
         file,
         "Other.App",
-        "0.1.12"
+        "0.1.12",
+        "leanget.exe",
     ));
     // Manifest version != feed version.
     assert!(!manifest_identity_matches(
@@ -818,7 +822,8 @@ fn manifest_identity_matrix_binds_id_version_and_full_file_name() {
         "0.1.11",
         file,
         "LeanGet.App",
-        "0.1.12"
+        "0.1.12",
+        "leanget.exe",
     ));
     // Non-strict manifest or feed version never matches.
     assert!(!manifest_identity_matches(
@@ -826,14 +831,16 @@ fn manifest_identity_matrix_binds_id_version_and_full_file_name() {
         "0.1",
         file,
         "LeanGet.App",
-        "0.1.12"
+        "0.1.12",
+        "leanget.exe",
     ));
     assert!(!manifest_identity_matches(
         "LeanGet.App",
         "0.1.12",
         file,
         "LeanGet.App",
-        "v0.1.12"
+        "v0.1.12",
+        "leanget.exe",
     ));
     // A delta file name is refused even when id/version agree.
     assert!(!manifest_identity_matches(
@@ -841,7 +848,8 @@ fn manifest_identity_matrix_binds_id_version_and_full_file_name() {
         "0.1.12",
         "LeanGet.App-0.1.12-delta.nupkg",
         "LeanGet.App",
-        "0.1.12"
+        "0.1.12",
+        "leanget.exe",
     ));
     // File-name version != feed version, and unparsable file names.
     assert!(!manifest_identity_matches(
@@ -849,14 +857,16 @@ fn manifest_identity_matrix_binds_id_version_and_full_file_name() {
         "0.1.12",
         "LeanGet.App-0.1.11-full.nupkg",
         "LeanGet.App",
-        "0.1.12"
+        "0.1.12",
+        "leanget.exe",
     ));
     assert!(!manifest_identity_matches(
         "LeanGet.App",
         "0.1.12",
         "pkg.nupkg",
         "LeanGet.App",
-        "0.1.12"
+        "0.1.12",
+        "leanget.exe",
     ));
     // Empty manifest id never matches.
     assert!(!manifest_identity_matches(
@@ -864,15 +874,41 @@ fn manifest_identity_matrix_binds_id_version_and_full_file_name() {
         "0.1.12",
         file,
         "LeanGet.App",
-        "0.1.12"
+        "0.1.12",
+        "leanget.exe",
+    ));
+    // mainExe is pinned to the shipped executable name (case-insensitive).
+    assert!(!manifest_identity_matches(
+        "LeanGet.App",
+        "0.1.12",
+        file,
+        "LeanGet.App",
+        "0.1.12",
+        "evil.exe",
+    ));
+    assert!(!manifest_identity_matches(
+        "LeanGet.App",
+        "0.1.12",
+        file,
+        "LeanGet.App",
+        "0.1.12",
+        "",
+    ));
+    assert!(manifest_identity_matches(
+        "LeanGet.App",
+        "0.1.12",
+        file,
+        "LeanGet.App",
+        "0.1.12",
+        "LEANGET.EXE",
     ));
 }
 
 #[test]
 fn nuspec_fixture_parses_and_binds_to_the_feed_identity() {
     // Shape follows the vendored velopack `read_manifest_from_string` tests.
-    // `mainExe` is present in the fixture but deliberately not pinned by
-    // `manifest_identity_matches` (PC fixture pending, LG-R21-002).
+    // `mainExe` is pinned by `manifest_identity_matches` (real v1.0.0
+    // nuspec shape, LG-R21-002).
     let xml = r#"<?xml version="1.0" encoding="utf-8"?>
 <package xmlns="http://schemas.microsoft.com/packaging/2010/07/nuspec.xsd">
 <metadata>
@@ -889,7 +925,8 @@ fn nuspec_fixture_parses_and_binds_to_the_feed_identity() {
         &manifest.version.to_string(),
         "LeanGet.App-0.1.12-full.nupkg",
         "LeanGet.App",
-        "0.1.12"
+        "0.1.12",
+        &manifest.main_exe,
     ));
     // The same bytes claiming another app must not bind to the feed.
     let forged = xml.replace("LeanGet.App", "Other.App");
@@ -899,7 +936,8 @@ fn nuspec_fixture_parses_and_binds_to_the_feed_identity() {
         &forged_manifest.version.to_string(),
         "LeanGet.App-0.1.12-full.nupkg",
         "LeanGet.App",
-        "0.1.12"
+        "0.1.12",
+        &forged_manifest.main_exe,
     ));
 }
 
