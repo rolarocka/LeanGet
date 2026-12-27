@@ -404,6 +404,8 @@ async fn concurrent_same_filename_deduplicates_in_memory() {
         .add_download(AddDownloadRequest {
             url: "https://127.0.0.1:1/same.zip".to_string(),
             filename: Some("same.zip".to_string()),
+            // Deliberate same-URL fixture (LG-R13-005): filename dedup is under test here.
+            force_duplicate: true,
             ..Default::default()
         })
         .expect("add 2");
@@ -537,6 +539,8 @@ async fn content_disposition_renames_reserve_unique_targets() {
                 .add_download(AddDownloadRequest {
                     url: url.clone(),
                     filename: Some(format!("f{i}.bin")),
+                    // Deliberate same-URL fixture (LG-R13-005): CD renames are under test.
+                    force_duplicate: true,
                     ..Default::default()
                 })
                 .expect("add")

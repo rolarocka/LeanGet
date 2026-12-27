@@ -13,7 +13,9 @@ use crate::core::filename::{
     resolve_filename, sanitize_windows_filename,
 };
 use crate::core::hash::extract_sha256_from_text;
-use crate::core::http::{header_value_is_valid, strip_url_userinfo, strip_url_userinfo_str};
+use crate::core::http::{
+    canonical_url, header_value_is_valid, strip_url_userinfo, strip_url_userinfo_str,
+};
 use crate::core::model::{AddDownloadRequest, DownloadId, DownloadItem, DownloadStatus};
 use crate::core::part_file::unix_now;
 use crate::io::win32_window;
@@ -57,6 +59,28 @@ impl DownloadEngine {
 
         let initial_name = resolve_filename(None, parsed.as_str(), req.filename.as_deref());
         let poisoned = || EngineError::Io(std::io::Error::other("engine state mutex poisoned"));
+        // LG-R13-005: an accidental second add of a URL that is still in flight silently
+        // downloaded a second copy to `<name> (1)`. The canonical form is the parsed URL
+        // above (scheme/host lowercased and default port dropped by `url`, userinfo and
+        // fragment already stripped); path and query are kept as-is, so signed URLs whose
+        // query differs stay distinct downloads. A matching row that may still produce its
+        // file (Queued/Probing/Downloading/Paused/Finalizing; Paused included because a
+        // restart restores in-flight rows as Paused) absorbs the add: return its id without
+        // creating a row. Completed/Failed rows never block a deliberate re-download
+        // (`find_existing_completed` keeps its separate on-disk semantics), and
+        // `force_duplicate` (internal UI "download again" only; cleared for IPC callers in
+        // `io::ipc`) bypasses the check. The same lookup repeats under the commit lock
+        // below so two concurrent adds cannot both pass.
+        let canonical = parsed.to_string();
+        if !req.force_duplicate {
+            let existing = {
+                let guard = self.state.lock().map_err(|_| poisoned())?;
+                find_unfinished_duplicate(&guard.items, &canonical)
+            };
+            if let Some(id) = existing {
+                return Ok(id);
+            }
+        }
         // Name deduplication probes the disk, so it runs outside the state lock: snapshot the
         // reserved names, probe, then commit only if the name is still free.
         // Batch callers pass their reserved set in (built once, maintained
@@ -164,6 +188,14 @@ impl DownloadEngine {
         }
         if self.power_firing.load(Ordering::SeqCst) {
             return Err(EngineError::PowerActionFiring);
+        }
+        // LG-R13-005 commit-point recheck (see the entry check above): a concurrent add of
+        // the same canonical URL may have committed while this thread probed the disk.
+        if !req.force_duplicate
+            && let Some(existing) = find_unfinished_duplicate(&guard.items, &canonical)
+        {
+            reserved.remove(&target_path.to_string_lossy().to_lowercase());
+            return Ok(existing);
         }
         let item_cap = guard.item_cap;
         guard.prune_oldest_terminal_for_capacity(item_cap)?;
@@ -691,6 +723,29 @@ impl DownloadEngine {
         self.schedule_queue();
         results
     }
+}
+
+/// LG-R13-005: the first row, if any, that is still unfinished (it may still produce its
+/// file) and whose URL matches `canonical` (see `add_download_inner` for the exact rules).
+/// Rows ingested before canonical storage are re-canonicalized on the fly, mirroring
+/// `find_existing_completed`; the plain string comparison covers every current row.
+fn find_unfinished_duplicate(
+    items: &std::collections::VecDeque<Arc<DownloadItem>>,
+    canonical: &str,
+) -> Option<DownloadId> {
+    items
+        .iter()
+        .find(|item| {
+            matches!(
+                item.status,
+                DownloadStatus::Queued
+                    | DownloadStatus::Probing
+                    | DownloadStatus::Downloading
+                    | DownloadStatus::Paused
+                    | DownloadStatus::Finalizing
+            ) && (item.url == canonical || canonical_url(&item.url).as_deref() == Some(canonical))
+        })
+        .map(|item| item.id)
 }
 
 /// Folder for a new download: the caller's, else a matching site rule's subfolder, else the
