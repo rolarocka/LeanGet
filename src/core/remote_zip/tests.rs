@@ -865,10 +865,15 @@ fn preview_infos_enforce_the_cumulative_extraction_budget() {
             entry
         })
         .collect();
-    // The 32nd..33rd entries fill the 16 GiB budget exactly; the 34th overflows.
+    // Exactly 32 entries of 512 MiB fill the 16 GiB budget (indices 0..31 accepted);
+    // index 32 already overflows, as does every entry after it.
     assert_eq!(entries.len(), 34);
     let infos = preview_entry_infos(&entries);
-    assert_eq!(infos[32].unselectable_reason, None);
+    assert_eq!(infos[31].unselectable_reason, None);
+    assert_eq!(
+        infos[32].unselectable_reason,
+        Some("Over the 16 GiB extraction budget")
+    );
     assert_eq!(
         infos[33].unselectable_reason,
         Some("Over the 16 GiB extraction budget")

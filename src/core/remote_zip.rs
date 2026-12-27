@@ -102,9 +102,12 @@ impl RemoteZipEntry {
 /// can mark entries unselectable up front instead of failing only at extraction time.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PreviewEntryInfo {
-    /// Sanitized, collision-deduplicated relative path the entry will be written to
-    /// (mirrors the publish-time claim loop). The raw archive name when the target is
-    /// unsafe, so the user sees what the archive claimed.
+    /// Sanitized relative path mirroring the publish-time claim loop's dedup against
+    /// the archive itself (plus `safe_archive_target` validity). The preview does not
+    /// know the destination folder, so this dedup is in-memory only: if the destination
+    /// already contains a file with this name, extraction's claim loop will add its
+    /// ` (1)` suffix on disk. The raw archive name when the target is unsafe, so the
+    /// user sees what the archive claimed.
     pub display_path: String,
     /// `Some(reason)` when the entry must not be selectable in the preview.
     pub unselectable_reason: Option<&'static str>,
