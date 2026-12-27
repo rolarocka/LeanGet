@@ -139,24 +139,46 @@ impl Drop for DownloadInFlight {
     }
 }
 
+/// Strict triplet parser for the monotonic (replay) check (LG-R13-009):
+/// exactly `MAJOR.MINOR.PATCH` (all three parts present, digits only, no
+/// extra components, no leading `v`, no missing minor/patch defaulting to
+/// 0) with an optional `-prerelease`/`+build` suffix validated by
+/// [`valid_release_version`]. The suffix is stripped for the compare only:
+/// `0.6.0-beta` compares as triplet `(0, 6, 0)` and the persisted floor is
+/// that triplet, so a prerelease can never lower the stored floor below
+/// its triplet and suffix ordering is deliberately not distinguished here
+/// (keep `max(stored, triplet)` semantics in [`enforce_feed_monotonic_at`]).
 fn parse_version_tuple(raw: &str) -> Option<(u64, u64, u64)> {
-    let core = raw
-        .trim()
-        .trim_start_matches('v')
-        .split(['-', '+'])
-        .next()?;
+    let trimmed = raw.trim();
+    if !valid_release_version(trimmed) {
+        return None;
+    }
+    let core = trimmed.split(['-', '+']).next()?;
     let mut parts = core.split('.');
-    let major = parts.next()?.parse().ok()?;
-    let minor = parts.next().unwrap_or("0").parse().ok()?;
-    let patch = parts.next().unwrap_or("0").parse().ok()?;
+    let major: u64 = parts.next()?.parse().ok()?;
+    let minor: u64 = parts.next()?.parse().ok()?;
+    let patch: u64 = parts.next()?.parse().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
     Some((major, minor, patch))
 }
 
-fn feed_highest_version(feed: &VelopackAssetFeed) -> Option<(u64, u64, u64)> {
-    feed.Assets
-        .iter()
-        .filter_map(|asset| parse_version_tuple(&asset.Version))
-        .max()
+/// Highest strict triplet in the feed. Any asset whose version is not a
+/// strict triplet (e.g. `1.2.3.4`, `1.2`, `v1.2.3`) refuses the whole feed
+/// instead of being silently skipped by a lenient `filter_map`.
+fn feed_highest_version(feed: &VelopackAssetFeed) -> Result<Option<(u64, u64, u64)>, String> {
+    let mut highest: Option<(u64, u64, u64)> = None;
+    for asset in &feed.Assets {
+        let parsed = parse_version_tuple(&asset.Version).ok_or_else(|| {
+            format!(
+                "update feed refused: asset version {:?} is not a strict MAJOR.MINOR.PATCH version",
+                asset.Version
+            )
+        })?;
+        highest = Some(highest.map_or(parsed, |prev| prev.max(parsed)));
+    }
+    Ok(highest)
 }
 
 /// Pure replay rule: a feed whose newest asset is older than the newest
@@ -178,22 +200,91 @@ fn check_feed_monotonic(
 
 const FEED_HIGHEST_VERSION_FILE: &str = "feed_highest_version.txt";
 
+/// Reads the stored floor. `Ok(None)` means the file does not exist yet
+/// (first seen — accepted, see [`enforce_feed_monotonic_at`]). A file that
+/// EXISTS but is unreadable, non-UTF-8, oversized or unparseable by the
+/// strict parser is fail-closed (`Err`): the old code collapsed all of
+/// those to `stored = None` and then accepted any signed old feed.
+fn read_stored_feed_highest(path: &Path) -> Result<Option<(u64, u64, u64)>, String> {
+    match path.symlink_metadata() {
+        // NotADirectory (a parent component is a regular file) also means
+        // "no stored file can exist there" — treat as missing so the
+        // persist attempt below is what fails loudly (LG-R13-009(c)).
+        Err(err)
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            return Ok(None);
+        }
+        Err(err) => {
+            return Err(format!(
+                "update feed replay guard: stored highest-version file {} could not be inspected ({err}); refusing the feed",
+                path.display()
+            ));
+        }
+        Ok(_) => {}
+    }
+    let raw = crate::io::atomic_fs::read_capped(path, 128).ok_or_else(|| {
+        format!(
+            "update feed replay guard: stored highest-version file {} exists but could not be read; refusing the feed",
+            path.display()
+        )
+    })?;
+    let text = String::from_utf8(raw).map_err(|_| {
+        format!(
+            "update feed replay guard: stored highest-version file {} is not valid UTF-8; refusing the feed",
+            path.display()
+        )
+    })?;
+    parse_version_tuple(text.trim()).map(Some).ok_or_else(|| {
+        format!(
+            "update feed replay guard: stored highest-version file {} is corrupt ({:?}); refusing the feed",
+            path.display(),
+            text.trim()
+        )
+    })
+}
+
 fn enforce_feed_monotonic(feed: &VelopackAssetFeed) -> Result<(), String> {
-    let highest = feed_highest_version(feed);
     let path = crate::config::app_data_dir().join(FEED_HIGHEST_VERSION_FILE);
-    let stored = crate::io::atomic_fs::read_capped(&path, 128)
-        .and_then(|raw| String::from_utf8(raw).ok())
-        .and_then(|text| parse_version_tuple(text.trim()));
+    enforce_feed_monotonic_at(feed, &path)
+}
+
+/// Replay guard with an explicit stored-path seam (tests).
+///
+/// * Invalid asset version (strict parser) -> feed refused.
+/// * Stored file exists but unreadable/corrupt -> fail-closed refuse.
+/// * Stored file missing (first seen) -> accept and persist. Documented
+///   residual (LG-R13-009): a *deleted* stored file is indistinguishable
+///   from first-seen, so a replayed old signed feed is accepted in that
+///   case; closing it needs an embedded floor/version in the binary,
+///   which is out of scope here.
+/// * Prerelease feed versions compare/persist as their triplet only and
+///   never lower the floor: persist only `highest > stored`.
+/// * Persist failure after a new highest was accepted -> refuse this run
+///   (`Err`, so `get_release_feed` offers/applies nothing) instead of the
+///   old diag-only continue that offered an update whose floor was never
+///   recorded.
+fn enforce_feed_monotonic_at(feed: &VelopackAssetFeed, path: &Path) -> Result<(), String> {
+    let highest = feed_highest_version(feed)?;
+    let stored = read_stored_feed_highest(path)?;
     check_feed_monotonic(highest, stored)?;
     if let Some(highest) = highest
         && stored.is_none_or(|stored| highest > stored)
     {
-        let text = format!("{}.{}.{}", highest.0, highest.1, highest.2);
-        if let Err(err) = crate::io::atomic_fs::write_atomic(&path, text.as_bytes()) {
+        let floor = stored.map_or(highest, |stored| stored.max(highest));
+        let text = format!("{}.{}.{}", floor.0, floor.1, floor.2);
+        crate::io::atomic_fs::write_atomic(path, text.as_bytes()).map_err(|err| {
             crate::io::diag::note(&format!(
                 "could not persist highest update-feed version: {err}"
             ));
-        }
+            format!(
+                "update feed replay guard: could not persist the new highest feed version {}.{}.{} ({err}); refusing to offer or apply an update this run",
+                floor.0, floor.1, floor.2
+            )
+        })?;
     }
     Ok(())
 }

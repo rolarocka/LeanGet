@@ -357,7 +357,17 @@ fn unregister_native_host_and_exit() -> ExitCode {
 }
 
 fn register_native_host_and_exit() -> ExitCode {
-    let config = Config::load_from(&config_path());
+    let (config, corruption) = Config::load_from_with_notice(&config_path());
+    if let Some(backup) = &corruption {
+        // LG-R13-010: surface a corrupt-config recovery at startup (the
+        // load already logged it; this is the main-visible surface).
+        let msg = format!(
+            "ERROR: config.toml was corrupt and was backed up to {}; loaded defaults for native-host registration",
+            backup.display()
+        );
+        diag::note(&msg);
+        eprintln!("[leanget] {msg}");
+    }
     let host_exe = match std::env::current_exe()
         .ok()
         .and_then(|exe| exe.parent().map(|dir| dir.join("leanget-host.exe")))
@@ -466,8 +476,26 @@ fn main() -> ExitCode {
 
     let cfg_path = config_path();
     let st_path = state_path();
-    let config = Config::load_from(&cfg_path);
-    let persisted = PersistedState::load_from(&st_path);
+    let (config, config_corruption) = Config::load_from_with_notice(&cfg_path);
+    let (persisted, state_corruption) = PersistedState::load_from_with_notice(&st_path);
+    // LG-R13-010: a corrupt config/state file was backed up as `.corrupt`
+    // and defaults/empty state loaded; the next save overwrites the
+    // original path. Surface it loudly here (diag log + stderr) — there
+    // is no generic UI banner mechanism to raise this through, so the
+    // log/diag is the user-visible surface (see config.rs).
+    for (label, backup) in [
+        ("config.toml", config_corruption),
+        ("state.toml", state_corruption),
+    ] {
+        if let Some(backup) = &backup {
+            let msg = format!(
+                "ERROR: {label} was corrupt and was backed up to {}; defaults loaded \u{2014} the next save will write a fresh {label}",
+                backup.display()
+            );
+            diag::note(&msg);
+            eprintln!("[leanget] {msg}");
+        }
+    }
 
     let show_dialog = cli.smoke_exit_ms.is_none();
     let runtime = match build_engine_runtime() {

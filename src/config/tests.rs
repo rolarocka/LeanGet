@@ -196,6 +196,42 @@ fn repeated_corruption_keeps_every_backup() {
 }
 
 #[test]
+fn corrupt_load_returns_backup_notice_and_clean_load_returns_none() {
+    // LG-R13-010: the corruption backup path is threaded out of the load
+    // (loudly logged inside the load, returned for main to surface).
+    let dir = fresh_dir("cfg_notice");
+    let path = dir.join("config.toml");
+    fs::write(&path, "not = [valid toml").expect("write corrupt");
+    let (loaded, notice) = Config::load_from_with_notice(&path);
+    assert_eq!(loaded.max_concurrent_downloads, 3, "defaults on corruption");
+    assert_eq!(
+        notice,
+        Some(dir.join("config.toml.corrupt")),
+        "notice must name the backup path"
+    );
+
+    // Clean load: no notice.
+    loaded.save_to(&path).expect("save defaults");
+    let (_clean, notice) = Config::load_from_with_notice(&path);
+    assert_eq!(notice, None);
+
+    // Missing file (first run): no notice, no backup.
+    let missing = dir.join("absent.toml");
+    let (_fresh, notice) = Config::load_from_with_notice(&missing);
+    assert_eq!(notice, None);
+    assert!(!dir.join("absent.toml.corrupt").exists());
+
+    // State follows the same threading.
+    let spath = dir.join("state.toml");
+    fs::write(&spath, [0xffu8, 0xfe, 0x00]).expect("write corrupt state");
+    let (state, notice) = PersistedState::load_from_with_notice(&spath);
+    assert!(state.items.is_empty());
+    assert_eq!(notice, Some(dir.join("state.toml.corrupt")));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn corrupt_state_is_backed_up_too() {
     let dir = fresh_dir("state_nonutf8");
     let path = dir.join("state.toml");
@@ -764,7 +800,8 @@ fn load_unseals_identical_referrer_blobs_once() {
     let loaded = PersistedState::load_from_with_unsealer(&path, |blob| {
         calls.set(calls.get() + 1);
         Ok(Some(format!("plain:{blob}")))
-    });
+    })
+    .0;
     assert_eq!(calls.get(), 2, "one unseal per distinct sealed blob");
     assert_eq!(loaded.items.len(), 3);
     assert!(loaded.items.iter().all(|item| {
