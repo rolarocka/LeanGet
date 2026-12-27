@@ -21,7 +21,10 @@
         skippedUrls.push(item.url);
         continue;
       }
-      if (batch.length > 0 && batchBytes + itemBytes > budgetBytes) {
+      if (
+        batch.length > 0 &&
+        (batch.length >= MAX_BATCH_ITEMS || batchBytes + itemBytes > budgetBytes)
+      ) {
         batches.push(batch);
         batch = [];
         batchBytes = 0;

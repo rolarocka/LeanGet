@@ -360,7 +360,14 @@ pub(crate) fn filename_needs_sanitize(raw: &str) -> bool {
 fn is_bidi_control(ch: char) -> bool {
     matches!(
         ch,
-        '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+        '\u{061C}'
+            | '\u{200B}'
+            | '\u{200E}'
+            | '\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
     )
 }
 
@@ -677,6 +684,24 @@ mod tests {
         assert_eq!(
             sanitize_windows_filename("\u{05E9}\u{05DC}\u{05D5}\u{05DD}.pdf"),
             "\u{05E9}\u{05DC}\u{05D5}\u{05DD}.pdf"
+        );
+    }
+
+    // LG-R19-004: U+200B / U+2060 / U+FEFF join the bidi-control set (replaced
+    // with `_`), while U+200C (ZWNJ) and U+200D (ZWJ) stay legitimate in
+    // Arabic/Persian/Indic names and pass through unchanged.
+    #[test]
+    fn zero_width_controls_replaced_but_zwnj_kept() {
+        assert_eq!(sanitize_windows_filename("a\u{200B}b.txt"), "a_b.txt");
+        assert_eq!(sanitize_windows_filename("a\u{2060}b.txt"), "a_b.txt");
+        assert_eq!(sanitize_windows_filename("a\u{FEFF}b.txt"), "a_b.txt");
+        assert_eq!(
+            sanitize_windows_filename("a\u{200C}b.txt"),
+            "a\u{200C}b.txt"
+        );
+        assert_eq!(
+            sanitize_windows_filename("a\u{200D}b.txt"),
+            "a\u{200D}b.txt"
         );
     }
 

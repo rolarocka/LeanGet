@@ -213,4 +213,35 @@ const ownSender = { id: RUNTIME_ID };
   assert.strictEqual(collect([bare], ownSender).links[0].label, "plain.zip");
 }
 
+// --- LG-R19-001: oversize URLs/names are skipped; long-but-legit URLs survive ---
+{
+  const huge = makeEl({
+    href: `https://ex.test/${"a".repeat(100000)}.zip`,
+    text: "Huge",
+  });
+  const hugeResult = collect([huge], ownSender);
+  assert.strictEqual(hugeResult.links.length, 0, "100k-char href path must yield no entry");
+  assert.strictEqual(huge.textReads, 0, "skipped oversize entry must not read textContent");
+
+  const longName = makeEl({
+    href: "https://ex.test/file.zip",
+    download: `${"n".repeat(2000)}.zip`,
+    text: "Long name",
+  });
+  assert.strictEqual(
+    collect([longName], ownSender).links.length,
+    0,
+    "effectiveName over 1024 chars must yield no entry"
+  );
+
+  const legitLong = makeEl({
+    // Long signed query (URL < 32 KiB) with a short filename segment.
+    href: `https://ex.test/file.zip?sig=${"b".repeat(10000)}`,
+    text: "Legit long",
+  });
+  const legitResult = collect([legitLong], ownSender);
+  assert.strictEqual(legitResult.links.length, 1, "long URL under 32 KiB must be unaffected");
+  assert.strictEqual(legitResult.links[0].label, "Legit long");
+}
+
 console.log("content.test.js: ok");

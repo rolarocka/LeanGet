@@ -26,6 +26,11 @@ const DOWNLOAD_EXTS = new Set([
 ]);
 const MAX_SCAN_ELEMENTS = 2000;
 const MAX_RESULT_LINKS = 200;
+// LG-R19-001: bound page-supplied URL/name sizes before they enter the popup
+// (legit signed URLs are well under 32 KiB); oversize entries are skipped
+// silently — `collect_links` has no dropped-counter channel back to the popup.
+const MAX_URL_CHARS = 32768;
+const MAX_NAME_CHARS = 1024;
 
 function isDownloadLink(el, ext) {
   return (el.hasAttribute && el.hasAttribute("download")) || DOWNLOAD_EXTS.has(ext);
@@ -84,6 +89,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     }
     parsed.hash = "";
     const normalized = parsed.toString();
+    if (normalized.length > MAX_URL_CHARS) continue;
     if (seen.has(normalized)) continue;
     seen.add(normalized);
 
@@ -91,6 +97,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     const rawDownload = el.getAttribute ? el.getAttribute("download") || "" : "";
     const downloadName = cleanDownloadName(rawDownload);
     const effectiveName = downloadName ? downloadName : lastSeg;
+    if (effectiveName.length > MAX_NAME_CHARS) continue;
     const downloadExtMatch = downloadName.match(/\.([a-z0-9]{1,8})$/i);
     const pathExtMatch = lastSeg.match(/\.([a-z0-9]{1,8})$/i);
     const extMatch = downloadExtMatch || pathExtMatch;

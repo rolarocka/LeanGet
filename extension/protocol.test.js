@@ -85,4 +85,27 @@ assert.strictEqual(shouldResumePausedDownload(null, true), false);
 assert.strictEqual(shouldResumePausedDownload(null, false), true);
 assert.strictEqual(shouldResumePausedDownload(undefined, false), true);
 
+// LG-R19-002: host error/version text is stripped of C0/C1 + bidi/zero-width
+// controls and capped at 200 chars before it reaches title/text.
+{
+  const hostile = describeHost({
+    ok: false,
+    error: `bad\u202E\u200B\uFEFF\u0001\u0085${"x".repeat(5000)}`,
+  });
+  assert.strictEqual(hostile.title, `bad${"x".repeat(197)}`);
+  assert.ok(hostile.title.length <= 200, "sanitized title must be <=200 chars");
+  for (const bad of ["\u202E", "\u200B", "\uFEFF", "\u0001", "\u0085"]) {
+    assert.ok(!hostile.title.includes(bad), `title must not contain U+${bad.codePointAt(0).toString(16)}`);
+  }
+
+  const longVersion = describeHost({
+    ok: true,
+    protocol: 1,
+    app_version: `1\u202E${"v".repeat(5000)}`,
+  });
+  assert.strictEqual(longVersion.text, `Connected · 1${"v".repeat(199)}`);
+  assert.ok(!longVersion.text.includes("\u202E"), "version text must not contain bidi controls");
+  assert.ok(longVersion.text.length <= `Connected · `.length + 200);
+}
+
 console.log("protocol.test.js: ok");
