@@ -1,4 +1,4 @@
-use super::queue::{matching_site_rule, site_rule_subfolder_path};
+use super::queue::{BatchIntake, matching_site_rule, site_rule_subfolder_path};
 use super::snapshot::{ETA_SPEED_TAU_SECS, ema_step, eta_countdown_step, stable_eta_secs};
 use super::*;
 use crate::core::filename::{meta_path_for, part_path_for};
@@ -675,6 +675,10 @@ async fn a_failed_relink_meta_write_restores_the_previous_url() {
     };
     assert!(save_part_meta(&meta_path, &meta), "seed resume metadata");
 
+    // LG-R16-P2-1: the failed relink performs two URL-changing writes under
+    // the state lock (initial rewrite + rollback) and each must bump
+    // `ids_revision`, the batch-map staleness watermark.
+    let revision_before = engine.state.lock().expect("state").ids_revision;
     engine.fail_meta_save.store(true, Ordering::SeqCst);
     let err = engine.update_url(id, "https://example.com/new.bin".to_string());
     assert!(matches!(err, Err(EngineError::Io(_))), "{err:?}");
@@ -684,6 +688,11 @@ async fn a_failed_relink_meta_write_restores_the_previous_url() {
     assert_eq!(item.url, old_url, "the row kept the unpersisted new URL");
     assert!(matches!(item.status, DownloadStatus::Paused));
     assert!(guard.relinking.is_empty(), "the row must not stay locked");
+    assert_eq!(
+        guard.ids_revision,
+        revision_before.wrapping_add(2),
+        "initial relink write and its rollback each bump ids_revision"
+    );
     drop(guard);
     assert_eq!(
         load_part_meta(&meta_path).expect("meta").url,
@@ -1506,6 +1515,108 @@ async fn batch_add_dedups_within_the_batch() {
         2,
         "the repeated URL must land once, plus the distinct one"
     );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// LG-R16-P2-1: a relink rewrites a row's URL under the state lock without
+// inserting/removing a row. It must still bump `ids_revision` (the batch
+// map's staleness watermark), or a batch built before the relink would
+// trust its stale miss for the new URL at commit and create a duplicate
+// row. Interleaving is made deterministic by snapshotting the batch state
+// before the relink and feeding it to `add_download_inner` afterwards;
+// `max_concurrent = 0` keeps every row forever Queued/Paused so no task
+// status churn races the assertions.
+#[tokio::test]
+async fn relink_during_batch_still_dedups_the_new_url() {
+    let dir = fresh_dir("relink_batch_watermark");
+    let engine = engine_for(&dir, |cfg| cfg.max_concurrent_downloads = 0);
+    let id = add_url(&engine, "https://example.com/old-link.bin");
+    {
+        let mut guard = engine.state.lock().expect("state lock");
+        guard.item_mut(id).expect("row").status = DownloadStatus::Paused;
+    }
+    let (mut batch, revision_before) = {
+        let guard = engine.state.lock().expect("state lock");
+        (BatchIntake::snapshot_for_test(&guard), guard.ids_revision)
+    };
+
+    engine
+        .update_url(id, "https://example.com/new-link.bin".to_string())
+        .expect("relink");
+    {
+        let guard = engine.state.lock().expect("state lock");
+        assert_eq!(
+            guard.ids_revision,
+            revision_before.wrapping_add(1),
+            "the relink URL rewrite bumps ids_revision exactly once"
+        );
+        let item = guard.items.iter().find(|item| item.id == id).expect("item");
+        assert_eq!(item.url, "https://example.com/new-link.bin");
+    }
+
+    let outcome = engine
+        .add_download_inner(
+            AddDownloadRequest {
+                url: "https://example.com/new-link.bin".to_string(),
+                ..Default::default()
+            },
+            Some(&mut batch),
+        )
+        .expect("batch add of the relinked URL");
+    assert_eq!(
+        outcome,
+        AddOutcome::AlreadyQueued(id),
+        "the stale batch map must fall back to the state scan and dedup"
+    );
+    assert_eq!(engine.snapshot().items.len(), 1, "no duplicate row");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// LG-R16-P2-2: a force-duplicated URL has two unfinished rows; the batch
+// map keys the newest. When that mapped row leaves unfinished status (no
+// `ids_revision` bump), the entry check must consult state on the
+// invalidated hit so the second, still-unfinished row absorbs the add
+// instead of the stale miss creating a third row at commit.
+#[tokio::test]
+async fn batch_entry_stale_hit_finds_the_second_unfinished_row() {
+    let dir = fresh_dir("batch_entry_stale_hit");
+    let engine = engine_for(&dir, |cfg| cfg.max_concurrent_downloads = 0);
+    let url = "https://example.com/twice.bin";
+    let first = add_url(&engine, url);
+    let second = engine
+        .add_download_detailed(AddDownloadRequest {
+            url: url.to_string(),
+            force_duplicate: true,
+            ..Default::default()
+        })
+        .expect("forced second row")
+        .id();
+    assert_ne!(first, second);
+    let mut batch = {
+        let guard = engine.state.lock().expect("state lock");
+        BatchIntake::snapshot_for_test(&guard)
+    };
+    // The mapped (newest) row completes; status-only, no revision bump.
+    {
+        let mut guard = engine.state.lock().expect("state lock");
+        guard.item_mut(second).expect("row").status = DownloadStatus::Completed;
+    }
+
+    let outcome = engine
+        .add_download_inner(
+            AddDownloadRequest {
+                url: url.to_string(),
+                ..Default::default()
+            },
+            Some(&mut batch),
+        )
+        .expect("batch add after mapped row completed");
+    assert_eq!(
+        outcome,
+        AddOutcome::AlreadyQueued(first),
+        "the still-unfinished first row must absorb the add"
+    );
+    assert_eq!(engine.snapshot().items.len(), 2, "no third row");
     let _ = fs::remove_dir_all(&dir);
 }
 

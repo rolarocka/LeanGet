@@ -28,8 +28,9 @@ use super::{DownloadEngine, EngineError, EngineState, StopReason};
 /// present at build time to its id (first row wins, matching
 /// `find_unfinished_duplicate`); `unfinished_revision` is the state's
 /// `ids_revision` watermark at build/last batch insert, so an external
-/// insert/remove/prune (all of which bump `ids_revision`) marks the map
-/// stale. `revivable_failed` holds canonical URLs of `Failed` rows at build
+/// insert/remove/prune or relink URL rewrite (all of which bump
+/// `ids_revision`; relink bumps at every URL-changing write site in
+/// `relink.rs`, LG-R16-P2-1) marks the map stale. `revivable_failed` holds canonical URLs of `Failed` rows at build
 /// time: a failed row can return to `Queued` (resume/retry) without an
 /// `ids_revision` bump, so a would-be map miss for such a URL falls back to
 /// the authoritative under-lock state scan. The single-add path passes no
@@ -39,6 +40,24 @@ pub(super) struct BatchIntake {
     unfinished: HashMap<String, DownloadId>,
     revivable_failed: HashSet<String>,
     unfinished_revision: u64,
+}
+
+impl BatchIntake {
+    /// Test-only snapshot built exactly like the batch-build site in
+    /// `add_downloads_batch_detailed`. Lets engine tests interleave a
+    /// relink/status change between batch build and `add_download_inner`
+    /// deterministically instead of racing a second thread.
+    #[cfg(test)]
+    pub(super) fn snapshot_for_test(guard: &EngineState) -> Self {
+        let mut built = BatchIntake {
+            reserved: reserved_keys_from(&guard.items),
+            unfinished: HashMap::new(),
+            revivable_failed: HashSet::new(),
+            unfinished_revision: guard.ids_revision,
+        };
+        rebuild_batch_unfinished(&mut built, guard);
+        built
+    }
 }
 
 impl DownloadEngine {
@@ -125,8 +144,14 @@ impl DownloadEngine {
                         })
                         .map(|item| item.id);
                     if existing.is_none() {
+                        // LG-R16-P2-2: ANY invalidated hit consults state —
+                        // a second unfinished row for the same URL (e.g. from
+                        // a `force_duplicate` add) may sit behind the mapped
+                        // one that just completed, and no `ids_revision`
+                        // bump covers that status-only transition. Mirrors
+                        // the commit-point recheck below.
                         batch.unfinished.remove(&canonical);
-                        consult_state = batch.revivable_failed.contains(&canonical);
+                        consult_state = true;
                     }
                 } else if batch.revivable_failed.contains(&canonical) {
                     consult_state = true;

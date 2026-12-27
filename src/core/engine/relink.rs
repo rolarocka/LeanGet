@@ -113,6 +113,13 @@ impl DownloadEngine {
             item.url_auth_header = next_auth_header.clone();
             item.had_url_auth = next_auth_header.is_some();
             let meta_path = item.meta_path.clone();
+            // LG-R16-P2-1: the URL rewrite above (under this same lock)
+            // moves this row between canonical URLs, either of which a
+            // batch-local `BatchIntake` map may key on. `ids_revision` is
+            // that map's staleness watermark, so every URL-changing write
+            // here must bump it in the same guard scope or a batch add of
+            // the new URL could trust a stale miss and create a duplicate.
+            guard.ids_revision = guard.ids_revision.wrapping_add(1);
             guard.bump_content_revision();
             guard.relinking.insert(id);
             (
@@ -145,6 +152,7 @@ impl DownloadEngine {
             // keeps the next start from deleting the valid partial data.
             if let Ok(mut guard) = self.state.lock() {
                 guard.relinking.remove(&id);
+                let mut restored = false;
                 if let Some(item) = guard.item_mut(id) {
                     item.url = previous_url;
                     item.cookies = previous_cookies;
@@ -154,6 +162,12 @@ impl DownloadEngine {
                     item.status = DownloadStatus::Paused;
                     item.speed_bps = 0;
                     item.eta_secs = None;
+                    restored = true;
+                }
+                // LG-R16-P2-1: this rollback is the second URL-changing
+                // write on the row (see the initial-write bump above).
+                if restored {
+                    guard.ids_revision = guard.ids_revision.wrapping_add(1);
                 }
                 guard.bump_content_revision();
             }
@@ -203,6 +217,7 @@ impl DownloadEngine {
                     let _ = save_part_meta(&meta_path, &meta);
                 }
                 if let Ok(mut guard) = self.state.lock() {
+                    let mut restored = false;
                     if let Some(item) = guard.item_mut(id) {
                         item.url = previous_url;
                         item.cookies = previous_cookies;
@@ -212,6 +227,15 @@ impl DownloadEngine {
                         item.status = DownloadStatus::Paused;
                         item.speed_bps = 0;
                         item.eta_secs = None;
+                        restored = true;
+                    }
+                    // LG-R16-P2-1: gate-error rollback of the URL rewrite —
+                    // same bump as the other two URL-changing writes. (The
+                    // success-path status-only transition Paused -> Queued
+                    // elsewhere in this fn needs none: both statuses are
+                    // unfinished, so no canonical-URL membership changes.)
+                    if restored {
+                        guard.ids_revision = guard.ids_revision.wrapping_add(1);
                     }
                     guard.bump_content_revision();
                 }
