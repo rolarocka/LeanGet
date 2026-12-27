@@ -11,8 +11,8 @@ Static product website for LeanGet, deployed with Cloudflare Pages.
   Pages. Keep it.
 - On every LeanGet release, update the version number, feature list and
   screenshots on the website in the same commit or right after.
-- Note: an older website source lives in `../site/`. This `website/` folder
-  is the current one; do not edit both.
+- This `website/` folder is the only website source (the older `../site/`
+  copy was removed); edit the site here only.
 
 ## Cloudflare Pages setup (one-time, in the Cloudflare dashboard)
 

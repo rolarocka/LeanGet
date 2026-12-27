@@ -225,15 +225,20 @@ impl SharedAppContext {
             None
         }
     }
-    pub fn request_mode(&self, mode: AppMode) {
+    /// Requests an `AppMode` change. Returns `false` exactly when the request
+    /// was NOT effectively applied: Quit was already absorbing the request, the
+    /// engine is shutting down (non-Quit), or a concurrently sent Quit had to
+    /// be restored. Callers that must not silently drop a window close (the
+    /// `on_window_should_close` handlers) fall back to removing the window.
+    pub fn request_mode(&self, mode: AppMode) -> bool {
         // Quit is absorbing: once requested (or once the engine is tearing
         // down), a stale/concurrent non-Quit send must not overwrite it —
         // the mode loop's Tray wait would otherwise lose the quit.
         if self.current_mode() == AppMode::Quit && mode != AppMode::Quit {
-            return;
+            return false;
         }
         if mode != AppMode::Quit && self.engine.is_shutting_down() {
-            return;
+            return false;
         }
         if matches!(mode, AppMode::Full | AppMode::Mini) {
             let last = match mode {
@@ -244,10 +249,13 @@ impl SharedAppContext {
         }
         let previous = self.mode_tx.send_replace(mode);
         // Lost-update guard: a Quit sent concurrently between our entry
-        // check and this send_replace must win — restore it.
+        // check and this send_replace must win — restore it. The requested
+        // mode was not applied, so report false to the caller.
         if previous == AppMode::Quit && mode != AppMode::Quit {
             self.mode_tx.send_replace(AppMode::Quit);
+            return false;
         }
+        true
     }
 
     pub fn current_mode(&self) -> AppMode {

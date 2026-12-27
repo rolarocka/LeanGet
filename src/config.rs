@@ -90,6 +90,15 @@ pub enum CloseBehavior {
     Quit,
 }
 
+/// Deserialization default for configs written before `close_behavior`
+/// existed: those builds always minimized to the tray on close, so a missing
+/// field keeps that behavior instead of silently flipping to `Quit` via the
+/// enum/container default. New configs still default to `Quit`
+/// (`Config::default`), which is only used when a config is created fresh.
+fn legacy_default_close_behavior() -> CloseBehavior {
+    CloseBehavior::MinimizeToTray
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum LastVisibleMode {
@@ -268,6 +277,7 @@ pub struct Config {
     pub max_concurrent_downloads: usize,
     pub segments_per_download: u8,
     pub theme: ThemeMode,
+    #[serde(default = "legacy_default_close_behavior")]
     pub close_behavior: CloseBehavior,
     pub extension_id: String,
     pub mini_window_pos: Option<MiniWindowPos>,

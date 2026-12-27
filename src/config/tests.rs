@@ -988,6 +988,9 @@ fn old_config_without_new_fields_loads_defaults() {
     let loaded = Config::load_from(&path);
     assert_eq!(loaded.global_speed_limit_bps, 2_000_000);
     assert_eq!(loaded.theme, ThemeMode::Light);
+    // Legacy configs predate close_behavior and always minimized to the tray;
+    // a missing field must keep that, not the fresh-config Quit default.
+    assert_eq!(loaded.close_behavior, CloseBehavior::MinimizeToTray);
     assert_eq!(loaded.accent, AccentColor::Sky);
     assert_eq!(loaded.contrast, ContrastMode::Default);
     assert!(loaded.show_segment_progress);
