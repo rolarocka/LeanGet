@@ -242,7 +242,10 @@ impl DownloadEngine {
 pub(super) fn build_snapshot(state: &EngineState, speed_limit_bps: u64) -> EngineSnapshot {
     let mut total_speed_bps = 0u64;
     let mut active_count = 0usize;
-    let mut active_speeds: Vec<(DownloadId, u64)> = Vec::new();
+    // Bounded by the concurrency clamp 1..=6 (config `max_concurrent_downloads`
+    // and engine entry clamps), so `state.active` holds at most 6 entries;
+    // capacity 8 covers that with headroom and never scans the full item list.
+    let mut active_speeds: Vec<(DownloadId, u64)> = Vec::with_capacity(state.active.len().min(8));
     let mut active_eta_max: Option<u64> = None;
     let mut sum_downloaded = 0u64;
     let mut sum_total = 0u64;

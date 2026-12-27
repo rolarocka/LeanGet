@@ -92,7 +92,7 @@ pub(in crate::core) enum RangedOutcome {
         /// LG-R12-004: the latest redirect target observed by the segment workers (or the
         /// coordinator's re-probe), carried so the caller's rangeless retry GETs the fresh
         /// target instead of the stale `probe.final_url`.
-        final_url: Option<String>,
+        final_url: Option<Arc<str>>,
     },
     Abort {
         abort: TaskAbort,
@@ -118,32 +118,36 @@ pub(in crate::core) struct RangedContext {
 /// read at attempt start, so an in-flight stale response cannot overwrite the coordinator's
 /// fresh re-probe target (which bumps the generation via `observe_fresh`).
 pub(in crate::core) struct RedirectTargetCell {
-    target: Mutex<Option<(u64, String)>>,
+    // LG-R19 rider: the target URL is stored as `Arc<str>` so `current*`
+    // readers clone a refcount instead of allocating a fresh `String` per
+    // attempt / outcome read.
+    target: Mutex<Option<(u64, Arc<str>)>>,
     reprobe_claimed: AtomicBool,
 }
 
 impl RedirectTargetCell {
-    fn new(initial: String) -> Self {
+    fn new(initial: impl Into<Arc<str>>) -> Self {
         Self {
-            target: Mutex::new(Some((0, initial))),
+            target: Mutex::new(Some((0, initial.into()))),
             reprobe_claimed: AtomicBool::new(false),
         }
     }
 
-    fn current_with_generation(&self) -> Option<(u64, String)> {
+    fn current_with_generation(&self) -> Option<(u64, Arc<str>)> {
         match self.target.lock() {
             Ok(guard) => guard.clone(),
             Err(poisoned) => poisoned.into_inner().clone(),
         }
     }
 
-    fn current(&self) -> Option<String> {
+    fn current(&self) -> Option<Arc<str>> {
         self.current_with_generation().map(|(_, url)| url)
     }
 
     /// Worker observe: ignored when the attempt started before the cell's current
     /// generation (a coordinator re-probe has since refreshed the target).
-    fn observe(&self, url: &str, attempt_generation: u64) {
+    fn observe(&self, url: impl Into<Arc<str>>, attempt_generation: u64) {
+        let url = url.into();
         let mut guard = match self.target.lock() {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
@@ -151,17 +155,17 @@ impl RedirectTargetCell {
         match guard.as_mut() {
             Some((generation, slot)) => {
                 if attempt_generation >= *generation {
-                    *slot = url.to_string();
+                    *slot = url;
                 }
             }
-            None => *guard = Some((attempt_generation, url.to_string())),
+            None => *guard = Some((attempt_generation, url)),
         }
     }
 
     /// Coordinator re-probe observe: always applies and bumps the generation, invalidating
     /// any worker attempt that started against the previous target. Returns the new
     /// generation so the coordinator can pin its fresh target for the outcome fill.
-    fn observe_fresh(&self, url: &str) -> u64 {
+    fn observe_fresh(&self, url: impl Into<Arc<str>>) -> u64 {
         let mut guard = match self.target.lock() {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
@@ -169,7 +173,7 @@ impl RedirectTargetCell {
         let generation = guard
             .as_ref()
             .map_or(0, |(generation, _)| generation.saturating_add(1));
-        *guard = Some((generation, url.to_string()));
+        *guard = Some((generation, url.into()));
         generation
     }
 
@@ -180,7 +184,7 @@ impl RedirectTargetCell {
     /// the stored fresh target wins unless the cell has moved past it (a newer
     /// `observe_fresh`). Without a stored fresh target (no claim consumed, or the probe
     /// matched) the cell's current target is used unchanged.
-    fn outcome_final_url(&self, coordinator_fresh: Option<(u64, String)>) -> Option<String> {
+    fn outcome_final_url(&self, coordinator_fresh: Option<(u64, Arc<str>)>) -> Option<Arc<str>> {
         match coordinator_fresh {
             Some((generation, url)) => match self.current_with_generation() {
                 Some((current_generation, current)) if current_generation > generation => {
@@ -196,6 +200,89 @@ impl RedirectTargetCell {
     fn try_claim_reprobe(&self) -> bool {
         !self.reprobe_claimed.swap(true, Ordering::AcqRel)
     }
+}
+
+/// LG-R19 rider (LOW-7): per-attempt header setup that depends only on the
+/// active URL plus the spawn-fixed item/validator values. Purely derived by
+/// [`attempt_header_setup`] at cache-fill time so the per-attempt path (cache
+/// hit) performs no URL parsing, referer reduction, or header validation.
+struct AttemptHeaderSetup {
+    send_referer: Option<String>,
+    referer_valid: bool,
+    same_origin_original_active: bool,
+    user_agent_valid: bool,
+    cookie_valid: bool,
+    auth_valid: bool,
+    validator_valid: bool,
+}
+
+/// Single-entry worker cache for [`AttemptHeaderSetup`], keyed by the FULL
+/// active URL string. Generation alone would be an incorrect key: a sibling
+/// worker observe at the same generation overwrites the redirect cell slot
+/// without bumping the generation, so two attempts sharing a generation can
+/// still target different URLs (and need different referer/same-origin
+/// results). Full string equality makes a hit sound in exactly that case.
+struct AttemptHeaderCache {
+    active_url: String,
+    setup: AttemptHeaderSetup,
+}
+
+/// Computes the header setup for one active URL from scratch: the referer via
+/// the existing `referer_for_request`, the same-origin gate via the existing
+/// `same_origin` helper, and the referer's header validity at fill time. The
+/// remaining validity bools are passed in precomputed once per worker spawn
+/// from the item/validator fields (they do not depend on the active URL).
+fn attempt_header_setup(
+    original_url: &str,
+    active_url: &str,
+    referrer: Option<&str>,
+    user_agent_valid: bool,
+    cookie_valid: bool,
+    auth_valid: bool,
+    validator_valid: bool,
+) -> AttemptHeaderSetup {
+    let send_referer = referrer.and_then(|value| referer_for_request(value, active_url));
+    let referer_valid = send_referer.as_deref().is_some_and(header_value_is_valid);
+    AttemptHeaderSetup {
+        send_referer,
+        referer_valid,
+        same_origin_original_active: same_origin(original_url, active_url),
+        user_agent_valid,
+        cookie_valid,
+        auth_valid,
+        validator_valid,
+    }
+}
+
+/// Returns the cached setup when the full active URL string matches the cache
+/// key unchanged; otherwise recomputes via [`attempt_header_setup`] and
+/// replaces the single entry. Pure decision (no IO), so the micro-harness in
+/// `ranged::tests` can time it against the legacy inline sequence.
+fn cached_attempt_header_setup<'a>(
+    cache: &'a mut Option<AttemptHeaderCache>,
+    original_url: &str,
+    active_url: &str,
+    referrer: Option<&str>,
+    user_agent_valid: bool,
+    cookie_valid: bool,
+    auth_valid: bool,
+    validator_valid: bool,
+) -> &'a AttemptHeaderSetup {
+    if !matches!(cache, Some(entry) if entry.active_url == active_url) {
+        *cache = Some(AttemptHeaderCache {
+            active_url: active_url.to_string(),
+            setup: attempt_header_setup(
+                original_url,
+                active_url,
+                referrer,
+                user_agent_valid,
+                cookie_valid,
+                auth_valid,
+                validator_valid,
+            ),
+        });
+    }
+    &cache.as_ref().expect("cache filled above").setup
 }
 
 pub(in crate::core) enum SegmentErr {
@@ -706,7 +793,7 @@ impl DownloadEngine {
 
         let (restart_tx, mut restart_rx) = watch::channel(false);
         let (reprobe_tx, mut reprobe_rx) = watch::channel(false);
-        let redirect_cell = Arc::new(RedirectTargetCell::new(probe.final_url.clone()));
+        let redirect_cell = Arc::new(RedirectTargetCell::new(Arc::from(probe.final_url.as_str())));
         let validator = if_range_validator(meta, probe.date.as_deref());
         let expected_total = meta.total_bytes;
         // RB-20: only a fresh start (no saved progress) may adopt a differing 206 total by
@@ -754,6 +841,18 @@ impl DownloadEngine {
                 // reused across flushes and retry attempts instead of one allocation per attempt.
                 let mut write_buf = Vec::with_capacity(WRITE_BUF_BYTES);
                 let mut spare_buf = Vec::with_capacity(WRITE_BUF_BYTES);
+                // LG-R19 rider (LOW-7): header-value validity depends only on the
+                // spawn-fixed item/validator values, so it is computed once per
+                // worker spawn; the URL-dependent setup (referer reduction and
+                // same-origin) is cached below keyed by the full active URL.
+                let user_agent_valid =
+                    user_agent.as_deref().is_some_and(header_value_is_valid);
+                let cookie_valid = cookies.as_deref().is_some_and(header_value_is_valid);
+                let auth_valid =
+                    url_auth_header.as_deref().is_some_and(header_value_is_valid);
+                let validator_valid =
+                    validator.as_deref().is_some_and(header_value_is_valid);
+                let mut header_cache: Option<AttemptHeaderCache> = None;
                 loop {
                     let Some((seg, _, _)) = claim_or_steal_segment(&table, counters.as_ref())
                     else {
@@ -809,27 +908,44 @@ impl DownloadEngine {
                             .unwrap_or_else(|e| e.into_inner())
                             .clone();
                         let mut req = client.get(active_url);
-                        if let Some(ref ua) = user_agent && header_value_is_valid(ua) {
+                        // LG-R19 rider (LOW-7): URL-dependent header setup (referer
+                        // reduction, same-origin gating) is cached per worker keyed by
+                        // the FULL active URL string - not the cell generation, because
+                        // a sibling observe at the same generation can overwrite the
+                        // cell slot with a different URL. `transfer_client` above is
+                        // still read per attempt (proxy switches) and the Range header
+                        // below is still formatted per attempt. Cookies belong to the
+                        // original download URL; referrers are reduced to their origin
+                        // when the redirect target differs, so page tokens do not
+                        // follow the request to another host (unchanged semantics,
+                        // computed by `attempt_header_setup` at cache-fill time).
+                        let header_setup = cached_attempt_header_setup(
+                            &mut header_cache,
+                            &original_url,
+                            active_url,
+                            referrer.as_deref(),
+                            user_agent_valid,
+                            cookie_valid,
+                            auth_valid,
+                            validator_valid,
+                        );
+                        if let Some(ref ua) = user_agent && header_setup.user_agent_valid {
                             req = req.header(USER_AGENT, ua);
                         }
-                        // Cookies belong to the original download URL. Referrers are reduced to
-                        // their origin when the redirect target differs, so page tokens do not
-                        // follow the request to another host.
-                        let send_referer = referrer
-                            .as_deref()
-                            .and_then(|value| referer_for_request(value, active_url));
-                        if let Some(ref referer) = send_referer && header_value_is_valid(referer) {
+                        if let Some(ref referer) = header_setup.send_referer
+                            && header_setup.referer_valid
+                        {
                             req = req.header(REFERER, referer);
                         }
-                        if same_origin(&original_url, active_url)
+                        if header_setup.same_origin_original_active
                             && let Some(ref c) = cookies
-                            && header_value_is_valid(c)
+                            && header_setup.cookie_valid
                         {
                             req = req.header(COOKIE, c);
                         }
-                        if same_origin(&original_url, active_url)
+                        if header_setup.same_origin_original_active
                             && let Some(ref auth) = url_auth_header
-                            && header_value_is_valid(auth)
+                            && header_setup.auth_valid
                         {
                             req = req.header(AUTHORIZATION, auth);
                         }
@@ -838,9 +954,7 @@ impl DownloadEngine {
                             .header(ACCEPT_ENCODING, "identity");
                         // Validator may come from on-disk meta: gate it like the
                         // other headers instead of forwarding unchecked values.
-                        if let Some(ref val) = validator
-                            && header_value_is_valid(val)
-                        {
+                        if let Some(ref val) = validator && header_setup.validator_valid {
                             req = req.header(IF_RANGE, val);
                         }
 
@@ -926,8 +1040,10 @@ impl DownloadEngine {
                                     // before any status branch acts on it. LG-R14-P3: tagged
                                     // with this attempt's generation; ignored if a coordinator
                                     // re-probe refreshed the target in the meantime.
-                                    redirect_cell
-                                        .observe(response.url().as_str(), attempt_generation);
+                                    redirect_cell.observe(
+                                        Arc::from(response.url().as_str()),
+                                        attempt_generation,
+                                    );
                                     response
                                 }
                                 HeaderOutcome::Response(Err(err)) => {
@@ -1485,7 +1601,7 @@ impl DownloadEngine {
         // LG-R17-002: the coordinator re-probe's fresh target + generation, set only on the
         // differ branch; the outcome fill prefers it over a same-generation worker observe
         // that landed in the cell after the coordinator's `observe_fresh`.
-        let mut coordinator_fresh: Option<(u64, String)> = None;
+        let mut coordinator_fresh: Option<(u64, Arc<str>)> = None;
 
         // WHY: `JoinSet::join_next()` is cancel-safe across `select!` branches (unlike `Vec::remove(0)`).
         loop {
@@ -1530,7 +1646,8 @@ impl DownloadEngine {
                                     && fresh.etag == probe.etag
                                     && fresh.last_modified == probe.last_modified;
                                 if unchanged {
-                                    redirect_cell.observe_fresh(&fresh.final_url);
+                                    redirect_cell
+                                        .observe_fresh(Arc::from(fresh.final_url.as_str()));
                                 } else {
                                     // The representation changed under us: discard the
                                     // segment layout like LG-R12-001, but carry the fresh
@@ -1538,10 +1655,11 @@ impl DownloadEngine {
                                     // retry does not GET the stale probe target.
                                     let _ = restart_tx.send_replace(true);
                                     total_conflict = true;
+                                    let fresh_url: Arc<str> =
+                                        Arc::from(fresh.final_url.as_str());
                                     let generation =
-                                        redirect_cell.observe_fresh(&fresh.final_url);
-                                    coordinator_fresh =
-                                        Some((generation, fresh.final_url.clone()));
+                                        redirect_cell.observe_fresh(Arc::clone(&fresh_url));
+                                    coordinator_fresh = Some((generation, fresh_url));
                                 }
                             }
                             Err(abort) => {
