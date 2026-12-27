@@ -435,18 +435,30 @@ fn file_id_of(handle: windows::Win32::Foundation::HANDLE) -> std::io::Result<(u3
 /// re-open from reopening the symlink-swap window (LG-010 part 2).
 /// Callers keep their cheap `symlink_metadata` pre-check as defense in depth.
 pub(crate) fn open_no_reparse(path: &Path, read: bool, truncate: bool) -> std::io::Result<File> {
-    open_verified_no_reparse(path, read, true, truncate)
+    open_verified_no_reparse(path, read, false, true, truncate)
 }
 
 /// RB-11: opens an existing file for the Mark-of-the-Web writer without following
 /// symlinks/junctions; never creates or truncates.
 fn open_existing_no_reparse(path: &Path) -> std::io::Result<File> {
-    open_verified_no_reparse(path, true, false, false)
+    open_verified_no_reparse(path, true, false, false, false)
+}
+
+/// LG-R18-008: append handle for the diagnostic log, mirroring
+/// [`open_no_reparse`] — `FILE_FLAG_OPEN_REPARSE_POINT` plus the same
+/// handle-bound symlink/mount-point refusal and identity-verified cloud
+/// re-open — but with append access (`FILE_APPEND_DATA`, on top of generic
+/// write) instead of write/truncate, so writes always land at end-of-file
+/// under the diag locks. Sharing read/write/delete lets a log viewer read
+/// the file and lets a peer process rotate it while this handle is open.
+pub(crate) fn open_append_no_reparse(path: &Path) -> std::io::Result<File> {
+    open_verified_no_reparse(path, false, true, true, false)
 }
 
 fn open_verified_no_reparse(
     path: &Path,
     read: bool,
+    append: bool,
     create: bool,
     truncate: bool,
 ) -> std::io::Result<File> {
@@ -466,7 +478,19 @@ fn open_verified_no_reparse(
     };
     let build_opts = |open_reparse: bool| {
         let mut opts = OpenOptions::new();
-        opts.write(true).create(create).truncate(truncate);
+        if append {
+            use windows::Win32::Storage::FileSystem::{
+                FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+            };
+            // Generic write plus append access (LG-R18-008); std seeks to
+            // end-of-file before each write, so a line appended through this
+            // handle cannot land mid-file even if a peer grew the log.
+            opts.write(true).append(true);
+            opts.share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE);
+        } else {
+            opts.write(true).truncate(truncate);
+        }
+        opts.create(create);
         if read {
             opts.read(true);
         }
