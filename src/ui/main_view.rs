@@ -184,7 +184,7 @@ pub struct MainView {
     size_save_epoch: u64,
     /// Bumped on every URL-bar submit; a slower earlier duplicate probe must not add or prompt.
     url_submit_epoch: u64,
-    duplicate_prompt: Option<(DownloadItem, String)>,
+    duplicate_prompt: Option<(Arc<DownloadItem>, String)>,
     seen_completed: HashSet<DownloadId>,
     power_countdown: Option<(AfterCompletionAction, u8)>,
     /// Stable focus handles for toolbar/footer/global controls (tab navigation). Per-row

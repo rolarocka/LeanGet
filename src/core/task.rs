@@ -10,6 +10,7 @@ use std::time::{Duration, SystemTime};
 use reqwest::StatusCode;
 use reqwest::header::{ACCEPT_ENCODING, CONTENT_DISPOSITION, CONTENT_TYPE};
 use tokio::sync::watch;
+use url::Url;
 
 use crate::core::archive::{
     ZoneMark, apply_motw_with_retry, extract_archive_safely_cancellable_from_file,
@@ -346,7 +347,7 @@ impl DownloadEngine {
         {
             let previous_part_path = item.part_path.clone();
             let previous_meta_path = item.meta_path.clone();
-            let resolved = resolve_filename(Some(cd), &item.url, None);
+            let resolved = resolve_filename(Some(cd), Url::parse(&item.url).ok().as_ref(), None);
             let sanitized = sanitize_windows_filename(&resolved);
             if sanitized != item.filename
                 && let Some(parent) = item.target_path.parent().map(Path::to_path_buf)

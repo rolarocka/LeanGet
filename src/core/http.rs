@@ -831,7 +831,8 @@ impl DownloadEngine {
             let headers = head_resp.headers();
             let cd = header_str(headers, CONTENT_DISPOSITION);
             let ct = header_str(headers, CONTENT_TYPE);
-            let effective_name = resolve_filename(cd.as_deref(), &final_url, Some(&item.filename));
+            let effective_name =
+                resolve_filename(cd.as_deref(), Some(head_resp.url()), Some(&item.filename));
             let has_attachment = cd.as_deref().is_some_and(is_attachment_disposition);
             if !has_attachment && is_html_interstitial(ct.as_deref(), &effective_name) {
                 return Err(TaskAbort::Failed(WEB_PAGE_INSTEAD_OF_FILE.to_string()));
@@ -968,7 +969,8 @@ impl DownloadEngine {
         }
         let cd = header_str(headers, CONTENT_DISPOSITION);
         let ct = header_str(headers, CONTENT_TYPE);
-        let effective_name = resolve_filename(cd.as_deref(), &final_url, Some(&item.filename));
+        let effective_name =
+            resolve_filename(cd.as_deref(), Some(get_resp.url()), Some(&item.filename));
         let has_attachment = cd.as_deref().is_some_and(is_attachment_disposition);
         if !has_attachment && is_html_interstitial(ct.as_deref(), &effective_name) {
             return Err(TaskAbort::Failed(WEB_PAGE_INSTEAD_OF_FILE.to_string()));

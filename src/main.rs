@@ -710,7 +710,11 @@ fn main() -> ExitCode {
             }
             IpcCommand::AddDownload(req) => {
                 let url = req.url.clone();
-                let display_name = resolve_filename(None, &url, req.filename.as_deref());
+                let display_name = resolve_filename(
+                    None,
+                    url::Url::parse(&url).ok().as_ref(),
+                    req.filename.as_deref(),
+                );
                 match shared_ipc.engine.add_download_detailed(req) {
                     Ok(AddOutcome::Created(_)) => {
                         notify_intake_mode(&shared_ipc, &tray_ipc, &url, &display_name);
