@@ -17,6 +17,9 @@ concurrency:
 jobs:
   verify:
     runs-on: windows-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -55,7 +58,9 @@ jobs:
       - name: Extension and feed-signing tests
         shell: pwsh
         run: |
-          Get-ChildItem extension\*.test.js | ForEach-Object {
+          $extensionTests = @(Get-ChildItem extension\*.test.js -ErrorAction SilentlyContinue)
+          if ($extensionTests.Count -eq 0) { throw "no extension test files found (extension\*.test.js)" }
+          $extensionTests | ForEach-Object {
             node $_.FullName
             if ($LASTEXITCODE) { throw "$($_.Name) failed" }
           }
