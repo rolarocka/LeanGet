@@ -1285,6 +1285,9 @@ fn finalize_on_disk(
         Ok(claimed) => claimed,
         Err(abort) => return (item, Err(abort)),
     };
+    // LG-R13-013: surface (do not change outcome) an overlong final target
+    // while long paths are disabled; shortening is an R15+ decision.
+    crate::io::long_path::note_if_overlong_path(&item.target_path);
     if write_motw {
         // LG-022: one retry (after 100 ms) for a transient AV/indexer lock on
         // the ADS, then a visible log line. Non-NTFS targets keep working;

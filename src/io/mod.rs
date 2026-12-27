@@ -3,6 +3,7 @@ pub mod diag;
 pub mod dpapi;
 pub mod ipc;
 pub mod ipc_trust;
+pub mod long_path;
 pub mod native_host_reg;
 pub mod persist;
 pub mod velopack_hooks;
