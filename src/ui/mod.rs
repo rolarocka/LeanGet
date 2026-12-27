@@ -620,7 +620,11 @@ pub(crate) fn display_bytes_key(bytes: u64) -> (u8, u64) {
     let mb_tenths = (b / MIB * 10.0).round() as u64;
     let kb = (b / KIB).round() as u64;
     if b >= GIB || mb_tenths >= 10_240 {
-        (3, (b / GIB * 100.0).round() as u64)
+        // `{:.2}` rounds ties to even, so the GB key must too: `.round()` (ties away
+        // from zero) would key 1.125 GiB (112.5 hundredths) as 113 while the formatter
+        // renders "1.12 GB" — a stale-cache window. `round_ties_even` is stable since
+        // Rust 1.77 and this crate is edition 2024 (requires >= 1.85), so it is safe.
+        (3, (b / GIB * 100.0).round_ties_even() as u64)
     } else if b >= MIB || kb >= 1024 {
         (2, mb_tenths)
     } else if b >= KIB {
@@ -1061,8 +1065,12 @@ mod tests {
 
     #[test]
     fn display_bytes_key_agrees_with_push_format_bytes_output() {
-        // Boundary values around every tier edge plus the rounding carries: equal keys
-        // must be exactly the pairs that format to the same string (oracle above).
+        // Boundary values around every tier edge plus the rounding carries, including
+        // the GB ties-to-even points (`9 * 2^27` = 1.125 GiB renders "1.12 GB", not
+        // "1.13 GB"). Equivalence is asserted over this listed set only — a
+        // list-bounded check against the formatter oracle, not a proof for every u64.
+        const TIE_9: u64 = 9 * (1 << 27);
+        const TIE_25: u64 = 25 * (1 << 27);
         let values = [
             0u64,
             1,
@@ -1087,6 +1095,14 @@ mod tests {
             1_073_741_825,
             1_073_741_824 + 5 * 1_048_576,
             2 * 1_073_741_824,
+            TIE_9 - 1,
+            TIE_9,
+            TIE_9 + 1,
+            TIE_9 + 1_048_576,
+            TIE_25 - 1,
+            TIE_25,
+            TIE_25 + 1,
+            TIE_25 + 1_048_576,
             u64::MAX,
         ];
         let rendered = |bytes: u64| {
