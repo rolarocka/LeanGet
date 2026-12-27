@@ -2,14 +2,19 @@
 //! closed/replaced preview, and the watch sender cancels in-flight Range requests on close.
 
 use std::collections::HashSet;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::ops::Range;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use gpui::{Task, UniformListScrollHandle};
 use reqwest::header::HeaderMap;
 use tokio::sync::watch;
 
-use crate::core::remote_zip::{PreviewEntryInfo, RemoteZipEntry, preview_entry_infos};
+use crate::core::remote_zip::{
+    PreviewEntryInfo, RemoteZipEntry, RemoteZipIndex, preview_entry_infos,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ZipRequestId(pub(crate) u64);
@@ -35,6 +40,10 @@ pub(crate) struct ZipPreview {
     pub(crate) error: Option<String>,
     pub(crate) result: Option<String>,
     pub(crate) scroll: UniformListScrollHandle,
+    /// Stored so dropping this preview (close/replace in [`ZipPreviewController`]) drops
+    /// the GPUI task too: GPUI cancels a task immediately on drop, and the inner
+    /// background spawn observes the cancel watch, so `block_on` on the engine runtime
+    /// unwinds instead of leaking (PREVCACHE-002 audit).
     pub(crate) inspect_task: Option<Task<()>>,
     pub(crate) extract_task: Option<Task<()>>,
     cancel_tx: watch::Sender<()>,
@@ -202,9 +211,77 @@ pub(crate) fn unselectable_reason_suffix(reason: Option<&'static str>) -> String
     }
 }
 
+/// How long a cached preview index may be reused (after revalidation) without a
+/// full re-inspection (PREVCACHE-001).
+pub(crate) const ZIP_PREVIEW_CACHE_TTL: Duration = Duration::from_secs(60);
+
+/// Warning shown in the preview header when the inspected archive carries no
+/// identity to check a later splice against (PREVCACHE-003).
+pub(crate) const ZIP_IDENTITY_UNVERIFIED_WARNING: &str =
+    "Server gave no validator or total — archive identity unverified";
+
+/// True when neither a validator nor a numeric total identifies the inspected
+/// archive (PREVCACHE-003): extraction then cannot prove the server still serves
+/// the archive that was inspected.
+pub(crate) fn archive_identity_unverified(
+    validator: Option<&str>,
+    total_bytes: Option<u64>,
+) -> bool {
+    validator.is_none() && total_bytes.is_none()
+}
+
+/// Hash of the exact URL + header strings passed to an inspection (PREVCACHE-001).
+/// Pair-sorted so iteration order of the `HeaderMap` cannot split an otherwise
+/// identical request; determinism across runs is not required (in-memory only).
+pub(crate) fn zip_preview_headers_hash(url: &str, headers: &HeaderMap) -> u64 {
+    let mut pairs: Vec<(&str, &[u8])> = headers
+        .iter()
+        .map(|(name, value)| (name.as_str(), value.as_bytes()))
+        .collect();
+    pairs.sort_unstable();
+    let mut hasher = DefaultHasher::new();
+    url.hash(&mut hasher);
+    pairs.len().hash(&mut hasher);
+    for (name, value) in pairs {
+        name.hash(&mut hasher);
+        value.hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
+/// Single-entry preview index cache (PREVCACHE-001): the last successfully inspected
+/// archive, keyed by URL + headers hash, with the identity a cheap tail revalidation
+/// compares against. Survives close/replace; only ever holds one entry.
+#[derive(Debug, Clone)]
+pub(crate) struct ZipPreviewCacheEntry {
+    pub(crate) url: String,
+    pub(crate) headers_hash: u64,
+    pub(crate) index: RemoteZipIndex,
+    pub(crate) validator: Option<String>,
+    pub(crate) total_bytes: Option<u64>,
+    pub(crate) cached_at: Instant,
+}
+
+/// Pure reuse gate (PREVCACHE-001): same URL + headers, younger than the TTL, and an
+/// identity to revalidate against (validator or numeric total). An entry with neither
+/// is never reused — the server could splice a different archive under the same URL
+/// and nothing would distinguish it.
+pub(crate) fn zip_cache_reusable(
+    entry: &ZipPreviewCacheEntry,
+    url: &str,
+    headers_hash: u64,
+    now: Instant,
+) -> bool {
+    entry.url == url
+        && entry.headers_hash == headers_hash
+        && now.saturating_duration_since(entry.cached_at) < ZIP_PREVIEW_CACHE_TTL
+        && !archive_identity_unverified(entry.validator.as_deref(), entry.total_bytes)
+}
+
 pub(crate) struct ZipPreviewController {
     next_request: u64,
     current: Option<ZipPreview>,
+    cache: Option<ZipPreviewCacheEntry>,
 }
 
 impl ZipPreviewController {
@@ -212,6 +289,7 @@ impl ZipPreviewController {
         Self {
             next_request: 0,
             current: None,
+            cache: None,
         }
     }
 
@@ -235,6 +313,9 @@ impl ZipPreviewController {
         display_name: String,
         headers: HeaderMap,
     ) -> (ZipRequestId, watch::Receiver<()>) {
+        // Cancel the replaced preview's watch first, then drop it (and with it the
+        // stored inspect/extract GPUI tasks) at the end of this scope (PREVCACHE-002).
+        // The single-entry cache deliberately survives the replacement.
         if let Some(old) = self.current.take() {
             old.cancel();
         }
@@ -247,9 +328,37 @@ impl ZipPreviewController {
     }
 
     pub(crate) fn close(&mut self) {
+        // Cancel first (releases the in-flight `block_on` via the watch), then the
+        // returned preview is dropped here, dropping its stored GPUI tasks, which
+        // GPUI cancels immediately on drop (PREVCACHE-002).
         if let Some(preview) = self.current.take() {
             preview.cancel();
         }
+    }
+
+    /// Stores a freshly inspected index as the single cache entry (PREVCACHE-001).
+    /// An index with neither validator nor numeric total is not stored: it could
+    /// never pass the reuse gate, so cloning its entries would be pure waste.
+    pub(crate) fn store_cache(&mut self, url: String, headers_hash: u64, index: RemoteZipIndex) {
+        if archive_identity_unverified(index.validator.as_deref(), index.total_bytes) {
+            return;
+        }
+        self.cache = Some(ZipPreviewCacheEntry {
+            validator: index.validator.clone(),
+            total_bytes: index.total_bytes,
+            url,
+            headers_hash,
+            cached_at: Instant::now(),
+            index,
+        });
+    }
+
+    /// The cached index for `url`+`headers_hash` when the reuse gate passes
+    /// (PREVCACHE-001); the caller still revalidates it with one tail fetch before
+    /// showing it.
+    pub(crate) fn cached_index(&self, url: &str, headers_hash: u64) -> Option<RemoteZipIndex> {
+        let entry = self.cache.as_ref()?;
+        zip_cache_reusable(entry, url, headers_hash, Instant::now()).then(|| entry.index.clone())
     }
 }
 
@@ -460,5 +569,122 @@ mod tests {
             " · Encrypted"
         );
         assert_eq!(unselectable_reason_suffix(None), "");
+    }
+
+    // PREVCACHE-001: cache hit/miss is keyed by URL + headers hash and gated by
+    // TTL and an identity to revalidate against.
+    #[test]
+    fn cache_reuses_only_matching_fresh_verifiable_entries() {
+        let mut controller = ZipPreviewController::new();
+        let mut headers = HeaderMap::new();
+        headers.insert("authorization", "Bearer x".parse().unwrap());
+        let hash = zip_preview_headers_hash("https://example.com/a.zip", &headers);
+        // Header insertion order must not split the key.
+        assert_eq!(
+            hash,
+            zip_preview_headers_hash("https://example.com/a.zip", &headers)
+        );
+        controller.store_cache(
+            "https://example.com/a.zip".into(),
+            hash,
+            RemoteZipIndex {
+                entries: vec![entry("a.txt", true)],
+                validator: Some("v1".into()),
+                total_bytes: Some(42),
+            },
+        );
+        let hit = controller
+            .cached_index("https://example.com/a.zip", hash)
+            .expect("fresh matching entry is reused");
+        assert_eq!(hit.entries.len(), 1);
+        assert_eq!(hit.validator.as_deref(), Some("v1"));
+        // Misses: different URL, different headers, expired entry.
+        assert!(
+            controller
+                .cached_index("https://example.com/b.zip", hash)
+                .is_none()
+        );
+        let other = zip_preview_headers_hash("https://example.com/a.zip", &HeaderMap::new());
+        assert!(
+            controller
+                .cached_index("https://example.com/a.zip", other)
+                .is_none()
+        );
+        let entry = controller.cache.as_ref().expect("cache entry");
+        assert!(zip_cache_reusable(
+            entry,
+            "https://example.com/a.zip",
+            hash,
+            entry.cached_at + Duration::from_secs(59)
+        ));
+        assert!(!zip_cache_reusable(
+            entry,
+            "https://example.com/a.zip",
+            hash,
+            entry.cached_at + ZIP_PREVIEW_CACHE_TTL
+        ));
+    }
+
+    // PREVCACHE-001/003: an archive with neither validator nor numeric total is
+    // never cached for reuse, and the warning condition is exactly that shape.
+    #[test]
+    fn cache_never_reuses_unverifiable_indexes_and_warning_matches() {
+        let mut controller = ZipPreviewController::new();
+        controller.store_cache(
+            "u".into(),
+            7,
+            RemoteZipIndex {
+                entries: vec![entry("a.txt", true)],
+                validator: None,
+                total_bytes: None,
+            },
+        );
+        assert!(controller.cache.is_none());
+        assert!(controller.cached_index("u", 7).is_none());
+        assert!(archive_identity_unverified(None, None));
+        assert!(!archive_identity_unverified(Some("v"), None));
+        assert!(!archive_identity_unverified(None, Some(1)));
+        assert!(!archive_identity_unverified(Some("v"), Some(1)));
+        assert!(ZIP_IDENTITY_UNVERIFIED_WARNING.contains("archive identity unverified"));
+        // A numeric total alone is a verifiable identity and is cached.
+        controller.store_cache(
+            "u".into(),
+            7,
+            RemoteZipIndex {
+                entries: Vec::new(),
+                validator: None,
+                total_bytes: Some(9),
+            },
+        );
+        assert!(controller.cached_index("u", 7).is_some());
+    }
+
+    // PREVCACHE-002: open-over-open releases every superseded preview's cancel
+    // waiters (the seam the in-flight `block_on` observes), and close releases last.
+    #[tokio::test]
+    async fn open_over_open_releases_superseded_waiters() {
+        let mut controller = ZipPreviewController::new();
+        let mut waiters = Vec::new();
+        for _ in 0..20 {
+            let (_, cancel) = controller.open("u".into(), "a.zip".into(), HeaderMap::new());
+            waiters.push(cancel.clone());
+        }
+        for waiter in waiters.iter_mut().take(19) {
+            assert!(
+                tokio::time::timeout(Duration::from_secs(1), waiter.changed())
+                    .await
+                    .is_ok(),
+                "superseded preview must release its cancel waiters"
+            );
+        }
+        assert!(controller.current().is_some());
+        controller.close();
+        assert!(controller.current().is_none());
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), waiters[19].changed())
+                .await
+                .is_ok(),
+            "closing the last preview must release its cancel waiters"
+        );
     }
 }

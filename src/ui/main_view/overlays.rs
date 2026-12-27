@@ -8,7 +8,10 @@ use gpui::{
 use crate::core::model::{DownloadItem, DownloadStatus};
 use crate::ui::shell;
 use crate::ui::theme::{ThemeTokens, metrics};
-use crate::ui::zip_preview::{ZipPreviewRowProjection, unselectable_reason_suffix};
+use crate::ui::zip_preview::{
+    ZIP_IDENTITY_UNVERIFIED_WARNING, ZipPreviewRowProjection, archive_identity_unverified,
+    unselectable_reason_suffix,
+};
 use crate::ui::{format_bytes, is_activation_key, text_tooltip};
 
 use super::helpers::{HashVerifyState, ToggleAction, looks_like_zip_url, toggle_action};
@@ -388,6 +391,11 @@ impl MainView {
         let loading = state.loading;
         let extracting = state.extracting;
         let is_error = state.error.is_some();
+        // PREVCACHE-003: only once inspection settled (not while both identity
+        // fields are still at their loading-time `None` defaults).
+        let identity_unverified = !loading
+            && !is_error
+            && archive_identity_unverified(state.validator.as_deref(), state.total_bytes);
         // One owned copy each, borrowed from the preview state: the
         // old String clones added a second copy when converting to
         // SharedString, and the tooltip clones below are refcounts.
@@ -592,7 +600,24 @@ impl MainView {
                                                 .child(format!(
                                                     "{entry_count} entries · remote ZIP preview"
                                                 )),
-                                        ),
+                                        )
+                                        .when(identity_unverified, |d| {
+                                            d.child(
+                                                div()
+                                                    .text_size(metrics::TEXT_CAPTION)
+                                                    .text_color(theme.warning)
+                                                    .line_clamp(1)
+                                                    .text_ellipsis()
+                                                    .id("zip-identity-warning")
+                                                    .tooltip(text_tooltip(
+                                                        theme,
+                                                        SharedString::new(
+                                                            ZIP_IDENTITY_UNVERIFIED_WARNING,
+                                                        ),
+                                                    ))
+                                                    .child(ZIP_IDENTITY_UNVERIFIED_WARNING),
+                                            )
+                                        }),
                                 )
                                 .child(
                                     focus_button(

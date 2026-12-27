@@ -1093,6 +1093,78 @@ pub async fn inspect_remote_zip(
     })
 }
 
+/// Whether a one-byte tail probe still describes the cached archive (PREVCACHE-001).
+/// A differing validator or numeric total means changed. With no cached validator the
+/// probed numeric total must confirm the cached one; a `*` total cannot. With a cached
+/// validator, reaching this check already means the server answered the `If-Range`
+/// request with `206` (`ensure_same_archive` rejects a `200`), which confirms identity
+/// even when the probe response carries no validator/total of its own.
+fn revalidation_unchanged(
+    cached_validator: Option<&str>,
+    cached_total: Option<u64>,
+    probed_validator: Option<&str>,
+    probed_total: Option<u64>,
+) -> bool {
+    if let (Some(cached), Some(probed)) = (cached_validator, probed_validator)
+        && cached != probed
+    {
+        return false;
+    }
+    if let (Some(cached), Some(probed)) = (cached_total, probed_total)
+        && cached != probed
+    {
+        return false;
+    }
+    if cached_validator.is_some() {
+        return true;
+    }
+    cached_total.is_some() && probed_total == cached_total
+}
+
+/// Cheaply revalidates a cached [`RemoteZipIndex`] with ONE tail range fetch: the last
+/// byte (`bytes=-1`) carrying the cached validator as `If-Range` when present. Returns
+/// the (possibly refreshed) validator/total on `Ok`; `ArchiveChanged` (or any probe
+/// failure) tells the caller to run a full [`inspect_remote_zip`] instead. Splice-safe
+/// gate: with neither a cached validator nor a numeric total there is nothing to
+/// compare, so this always fails and the caller must inspect fully.
+pub async fn revalidate_remote_zip(
+    client: &reqwest::Client,
+    url: &str,
+    extra_headers: &HeaderMap,
+    cancel: &watch::Receiver<()>,
+    cached_validator: Option<&str>,
+    cached_total: Option<u64>,
+) -> Result<(Option<String>, Option<u64>), RemoteZipError> {
+    if cached_validator.is_none() && cached_total.is_none() {
+        return Err(RemoteZipError::ArchiveChanged);
+    }
+    let resp = send_range_request(
+        client,
+        url,
+        extra_headers,
+        "bytes=-1".to_string(),
+        cached_validator,
+        ZIP_HEADER_TIMEOUT,
+        cancel,
+    )
+    .await?;
+    ensure_same_archive(&resp, cached_validator)?;
+    let (start, end, total) = content_range_of(&resp)?;
+    if end != start {
+        return Err(RemoteZipError::InvalidContentRange);
+    }
+    let validator = response_validator(&resp);
+    if !revalidation_unchanged(cached_validator, cached_total, validator.as_deref(), total) {
+        return Err(RemoteZipError::ArchiveChanged);
+    }
+    let body = read_response_body(resp, 1, ZIP_BODY_TIMEOUT, cancel).await?;
+    ensure_body_len(1, body.len())?;
+    Ok((
+        validator.or_else(|| cached_validator.map(str::to_string)),
+        total.or(cached_total),
+    ))
+}
+
 /// Byte offset of the entry payload relative to the start of its Local File Header.
 pub fn local_payload_offset(local_header: &[u8], entry_name: &str) -> Result<u64, RemoteZipError> {
     if local_header.len() < LOCAL_HEADER_LEN || &local_header[0..4] != LOCAL_HEADER_SIG {
