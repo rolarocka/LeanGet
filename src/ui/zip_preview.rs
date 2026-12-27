@@ -158,12 +158,25 @@ impl ZipPreview {
             .collect()
     }
 
-    pub(crate) fn selected_entries(&self) -> Vec<RemoteZipEntry> {
+    /// Selected entries paired with the previewed [`PreviewEntryInfo::display_path`]
+    /// (LG-R19-001): dedup fates were computed over ALL accepted entries, so the
+    /// display path — not a re-derivation from the raw archive name — is the faithful
+    /// extraction target for the current selection (what you see is what you get,
+    /// even when deselecting the first duplicate leaves the second at `a (1).txt`).
+    /// Destination pre-existing files may still shift the name via the claim loop
+    /// at publish time; that residual is documented on `PreviewEntryInfo`.
+    pub(crate) fn selected_entries(&self) -> Vec<(RemoteZipEntry, Arc<str>)> {
         self.entries
             .iter()
             .enumerate()
             .filter(|(index, _)| self.selected.contains(index) && self.entry_selectable(*index))
-            .map(|(_, entry)| entry.clone())
+            .map(|(index, entry)| {
+                (
+                    entry.clone(),
+                    self.entry_display_name(index)
+                        .unwrap_or_else(|| Arc::from(entry.name.as_str())),
+                )
+            })
             .collect()
     }
 
@@ -415,7 +428,10 @@ mod tests {
         assert_eq!(preview.selected, HashSet::from([2]));
         let picked = preview.selected_entries();
         assert_eq!(picked.len(), 1);
-        assert_eq!(picked[0].name, "b.txt");
+        assert_eq!(picked[0].0.name, "b.txt");
+        // No preview fate was computed (entries assigned directly): the pair
+        // carries the raw archive name as its display path.
+        assert_eq!(&*picked[0].1, "b.txt");
     }
 
     #[test]
@@ -475,6 +491,26 @@ mod tests {
         assert_eq!(preview.selected, HashSet::from([1, 2, 3]));
         preview.toggle(0);
         assert!(!preview.selected.contains(&0));
+    }
+
+    // LG-R19-001: deselecting the first duplicate keeps the second at its
+    // previewed `a (1).txt` — the pair handed to extraction carries the preview
+    // display path (shared allocation), not a re-derived raw name.
+    #[test]
+    fn selected_entries_carry_preview_display_paths_for_deselected_duplicates() {
+        let mut controller = ZipPreviewController::new();
+        let (_, _) = controller.open("u".into(), "a.zip".into(), HeaderMap::new());
+        let preview = controller.current_mut().expect("preview");
+        preview.set_entries(vec![entry("a.txt", true), entry("a.txt", true)]);
+        preview.select_all();
+        preview.toggle(0);
+        let picked = preview.selected_entries();
+        assert_eq!(picked.len(), 1);
+        assert_eq!(&*picked[0].1, "a (1).txt");
+        assert!(Arc::ptr_eq(
+            &picked[0].1,
+            &preview.preview_infos[1].display_path
+        ));
     }
 
     // LG-R15-003: fates precomputed off the UI thread must land unchanged, and

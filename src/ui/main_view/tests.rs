@@ -607,8 +607,8 @@ fn zip_selection_skips_directories_and_unsupported_entries() {
 
     let picked = state.selected_entries();
     assert_eq!(picked.len(), 2);
-    assert_eq!(picked[0].name, "a.txt");
-    assert_eq!(picked[1].name, "a.txt.deflate");
+    assert_eq!(picked[0].0.name, "a.txt");
+    assert_eq!(picked[1].0.name, "a.txt.deflate");
 }
 
 #[test]

@@ -101,6 +101,22 @@ impl StatePersister {
         persist_snapshot(&self.state, &self.path, &self.save_lock, &self.seal_cache)
     }
 
+    /// Repeatable synchronous persist callback (LG-R19-002): snapshots and
+    /// fsyncs the CURRENT engine state on the calling thread, under the same
+    /// `save_lock` serialization as every other write. Handed into the blocking
+    /// finalize so a deduped claim target can be persisted BEFORE the rename
+    /// publishes it — the callback itself re-locks state for its snapshot, so
+    /// callers must not hold the state lock while invoking it.
+    pub(in crate::core) fn persist_callback(&self) -> Arc<dyn Fn() + Send + Sync> {
+        let state = Arc::clone(&self.state);
+        let path = self.path.clone();
+        let save_lock = Arc::clone(&self.save_lock);
+        let seal_cache = Arc::clone(&self.seal_cache);
+        Arc::new(move || {
+            let _ = persist_snapshot(&state, &path, &save_lock, &seal_cache);
+        })
+    }
+
     /// The same write as [`Self::persist_now`], detached so async code can run it on the
     /// blocking pool.
     pub(in crate::core) fn persist_job(

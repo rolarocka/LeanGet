@@ -697,6 +697,10 @@ impl DownloadEngine {
         // claimed while the claim/MOTW/rename checkpoints run previously
         // still published the file.
         let finalize_cancel_rx = cancel_rx.clone();
+        // LG-R19-002: synchronous persist callback for the blocking finalize,
+        // so a deduped claim target reaches state.toml BEFORE the rename
+        // publishes it (a crash in that window previously lost the mapping).
+        let persist_claimed = self.state_persister.persist_callback();
         let (finalized, outcome) = tokio::task::spawn_blocking(move || {
             finalize_on_disk(
                 &state,
@@ -706,6 +710,7 @@ impl DownloadEngine {
                 &power_flag,
                 &flush_flag,
                 &finalize_cancel_rx,
+                &*persist_claimed,
             )
         })
         .await
@@ -1365,6 +1370,34 @@ fn apply_expected_hash(
     }
 }
 
+/// LG-R19-002: when the claim deduped the target, fold the deduped
+/// filename/target_path into the engine-state row and invoke `persist_claimed`
+/// (a synchronous state.toml snapshot) BEFORE the rename publishes the file.
+/// No-op when the claim kept the pre-claim target — the post-finalize sync in
+/// `run_download_task` already persists that case. Deadlock discipline: the
+/// state lock is released BEFORE `persist_claimed` runs, because the persist
+/// snapshot re-locks state internally. Only filename/target_path are touched,
+/// never the task-local clone's status/counters (the row may be fresher).
+fn persist_claimed_target(
+    state: &Mutex<EngineState>,
+    pre_claim: &DownloadItem,
+    claimed: &DownloadItem,
+    persist_claimed: &(dyn Fn() + Send + Sync),
+) {
+    if claimed.target_path == pre_claim.target_path && claimed.filename == pre_claim.filename {
+        return;
+    }
+    {
+        if let Ok(mut guard) = state.lock() {
+            if let Some(entry) = guard.item_mut(claimed.id) {
+                entry.filename = claimed.filename.clone();
+                entry.target_path = claimed.target_path.clone();
+            }
+        }
+    }
+    persist_claimed();
+}
+
 /// Claims the target, writes the Mark-of-the-Web onto the `.part` file (the stream moves with
 /// the rename) and publishes it. The item is returned in every case because claiming may have
 /// moved it to another name.
@@ -1376,6 +1409,7 @@ fn finalize_on_disk(
     power_firing: &AtomicBool,
     final_flush_done: &AtomicBool,
     cancel_rx: &watch::Receiver<StopReason>,
+    persist_claimed: &(dyn Fn() + Send + Sync),
 ) -> (DownloadItem, Result<(), TaskAbort>) {
     // Quit, a firing power action, or the completed final flush all mean
     // "do not publish now": the .part + meta stay on disk and the next
@@ -1450,6 +1484,14 @@ fn finalize_on_disk(
         let _ = fs::remove_file(&marker);
         return (pre_claim_item, Err(TaskAbort::Paused));
     }
+    // LG-R19-002: the claim may have deduped the target (foreign file present).
+    // Persist that mapping NOW — synced to state.toml before the MOTW write and
+    // rename below publish it — so a crash in the rename/meta-delete window
+    // cannot resurrect the pre-claim target for a file that now lives at the
+    // deduped name. The marker already binds this id to the deduped name, and
+    // re-finalization from the persisted deduped target is idempotent (claim
+    // reuses its own placeholder or dedups again around foreign files).
+    persist_claimed_target(state, &pre_claim_item, &item, persist_claimed);
     if write_motw {
         // LG-022: one retry (after 100 ms) for a transient AV/indexer lock on
         // the ADS, then a visible log line. Non-NTFS targets keep working;
