@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::future::Future;
 use std::io::{BufWriter, Read, Write};
@@ -143,10 +143,102 @@ fn inherent_unselectable_reason(entry: &RemoteZipEntry) -> Option<&'static str> 
 /// `dedup_with` in `filename.rs`) against an in-memory reservation set instead of the
 /// destination filesystem, which the preview does not know yet (LG-R13-008). Continuing an
 /// existing ` (n)` counter instead of nesting it is preserved.
-fn dedup_preview_path(parent: &Path, file_name: &str, reserved_lower: &HashSet<String>) -> PathBuf {
-    let is_taken = |p: &Path| reserved_lower.contains(&p.to_string_lossy().to_lowercase());
+/// Key of one preview dedup family: the names `parent/{stem} ({n})[.{ext}]` for every `n`.
+/// All three parts are lowercased exactly like the reserved-path comparison, so a family is
+/// keyed case-insensitively while the requested name's case is kept in the emitted path.
+type PreviewSuffixKey = (String, String, Option<String>);
+
+fn preview_suffix_key(parent: &Path, base_stem: &str, ext: Option<&str>) -> PreviewSuffixKey {
+    (
+        parent.to_string_lossy().to_lowercase(),
+        base_stem.to_lowercase(),
+        ext.map(|e| e.to_lowercase()),
+    )
+}
+
+/// In-memory preview reservations (LG-R15-001): the reserved set plus, per dedup family, a
+/// disjoint-set "next free slot" map, so a collision resolves in amortized constant time
+/// instead of re-probing every already-taken ` (n)` suffix from the start (O(n^2) for an
+/// archive full of duplicate or sanitized-colliding names).
+#[derive(Default)]
+struct PreviewDedup {
+    reserved_lower: HashSet<String>,
+    /// Per family: taken index -> next index to try. An index has an entry iff the canonical
+    /// generated name for it was claimed (see `register_claimed`), which is what makes
+    /// `find_next_free` return exactly the first untaken index the old linear probe found.
+    suffix_next: HashMap<PreviewSuffixKey, HashMap<u32, u32>>,
+    /// Per `(parent_lower, file_name_lower)`: next pid-fallback slot to try (0 = the plain
+    /// `.{pid}` name, then 1, 2, ...). Slots below it were all reserved when it advanced past
+    /// them and reservations only ever grow, so resuming there cannot skip a free slot.
+    pid_next: HashMap<(String, String), u32>,
+}
+
+impl PreviewDedup {
+    fn is_taken(&self, path: &Path) -> bool {
+        self.reserved_lower
+            .contains(&path.to_string_lossy().to_lowercase())
+    }
+
+    /// Records a claimed preview path: reserves its lowercased full path and, when the claim
+    /// is the canonical generated form `{base} ({idx})[.{ext}]` (modulo case), marks `idx` as
+    /// taken in its family's next-free map. Non-canonical lookalikes such as `a (001).txt`
+    /// must not mark index 1 taken: the probe generates `a (1).txt`, a different reserved key.
+    fn register_claimed(&mut self, claimed: &Path) {
+        self.reserved_lower
+            .insert(claimed.to_string_lossy().to_lowercase());
+        let Some(file_name) = claimed.file_name() else {
+            return;
+        };
+        let file_name = file_name.to_string_lossy();
+        let (stem, ext) = match file_name.rsplit_once('.') {
+            Some((s, e)) if !s.is_empty() => (s, Some(e)),
+            _ => (&*file_name, None),
+        };
+        let Some((base_stem, idx)) = occupied_existing_suffix_mirror(stem) else {
+            return;
+        };
+        let generated = match ext {
+            Some(e) => format!("{base_stem} ({idx}).{e}"),
+            None => format!("{base_stem} ({idx})"),
+        };
+        if generated.to_lowercase() != file_name.to_lowercase() {
+            return;
+        }
+        let parent = claimed.parent().unwrap_or_else(|| Path::new(""));
+        let key = preview_suffix_key(parent, base_stem, ext);
+        let next_map = self.suffix_next.entry(key).or_default();
+        let next = find_next_free(next_map, idx.saturating_add(1));
+        next_map.insert(idx, next);
+    }
+}
+
+/// Smallest index at or after `start` with no entry in `next`, following taken-index links
+/// with path compression. Pure over the map, so it is unit-testable without a reservation set.
+fn find_next_free(next: &mut HashMap<u32, u32>, start: u32) -> u32 {
+    let mut root = start;
+    while let Some(&candidate) = next.get(&root) {
+        if candidate <= root {
+            break;
+        }
+        root = candidate;
+    }
+    let mut current = start;
+    while current < root {
+        let Some(&candidate) = next.get(&current) else {
+            break;
+        };
+        if candidate <= current {
+            break;
+        }
+        next.insert(current, root);
+        current = candidate;
+    }
+    root
+}
+
+fn dedup_preview_path(parent: &Path, file_name: &str, state: &mut PreviewDedup) -> PathBuf {
     let candidate = parent.join(file_name);
-    if !is_taken(&candidate) {
+    if !state.is_taken(&candidate) {
         return candidate;
     }
     let (stem, ext) = match file_name.rsplit_once('.') {
@@ -154,33 +246,49 @@ fn dedup_preview_path(parent: &Path, file_name: &str, reserved_lower: &HashSet<S
         _ => (file_name, None),
     };
     let (base_stem, first_idx) = split_existing_suffix_mirror(stem);
-    for idx in first_idx..first_idx.saturating_add(10_000) {
+    // The old probe walked `first_idx..first_idx + 10_000` checking the reserved set each
+    // time; the next-free map jumps straight to the first untaken index in that window.
+    let window_end = first_idx.saturating_add(10_000);
+    let key = preview_suffix_key(parent, base_stem, ext);
+    let idx = {
+        let next_map = state.suffix_next.entry(key).or_default();
+        find_next_free(next_map, first_idx)
+    };
+    if idx < window_end {
         let next_name = match ext {
             Some(e) => format!("{base_stem} ({idx}).{e}"),
             None => format!("{base_stem} ({idx})"),
         };
-        let next_path = parent.join(&next_name);
-        if !is_taken(&next_path) {
-            return next_path;
-        }
+        return parent.join(next_name);
     }
-    // Last resort mirrors `dedup_with`: pid-suffixed, still reservation-checked.
+    // Last resort mirrors `dedup_with`: pid-suffixed, still reservation-checked. The slot
+    // order (plain, then 1..10_000) and the taken-base return are unchanged; only the
+    // resume point is remembered per name.
     let base = format!("{file_name}.{}", std::process::id());
-    let first = parent.join(&base);
-    if !is_taken(&first) {
-        return first;
-    }
-    for n in 1..10_000u32 {
-        let next = parent.join(format!("{base}.{n}"));
-        if !is_taken(&next) {
+    let pid_key = (
+        parent.to_string_lossy().to_lowercase(),
+        file_name.to_lowercase(),
+    );
+    let mut slot = state.pid_next.get(&pid_key).copied().unwrap_or(0);
+    while slot < 10_000 {
+        let next = if slot == 0 {
+            parent.join(&base)
+        } else {
+            parent.join(format!("{base}.{slot}"))
+        };
+        if !state.is_taken(&next) {
+            state.pid_next.insert(pid_key, slot + 1);
             return next;
         }
+        slot += 1;
     }
+    state.pid_next.insert(pid_key, slot);
     parent.join(base)
 }
 
-/// Copy of the suffix parsing in `filename::split_existing_suffix` (private there).
-fn split_existing_suffix_mirror(stem: &str) -> (&str, u32) {
+/// The index a stem already carries, when it ends in a valid ` (n)` counter: the base stem
+/// and `n` itself. Copy of the parsing in `filename::split_existing_suffix` (private there).
+fn occupied_existing_suffix_mirror(stem: &str) -> Option<(&str, u32)> {
     if let Some(open) = stem.rfind(" (")
         && open > 0
         && stem.ends_with(')')
@@ -191,10 +299,18 @@ fn split_existing_suffix_mirror(stem: &str) -> (&str, u32) {
             && let Ok(n) = digits.parse::<u32>()
             && n < u32::MAX
         {
-            return (&stem[..open], n + 1);
+            return Some((&stem[..open], n));
         }
     }
-    (stem, 1)
+    None
+}
+
+/// Copy of the suffix parsing in `filename::split_existing_suffix` (private there).
+fn split_existing_suffix_mirror(stem: &str) -> (&str, u32) {
+    match occupied_existing_suffix_mirror(stem) {
+        Some((base_stem, idx)) => (base_stem, idx + 1),
+        None => (stem, 1),
+    }
 }
 
 /// Computes the preview fate of every entry in index order (LG-R13-007/008):
@@ -206,7 +322,7 @@ fn split_existing_suffix_mirror(stem: &str) -> (&str, u32) {
 /// check get a reason and are not selectable; collisions are resolved by the deduped
 /// final name and stay selectable, exactly as the claim loop would publish them.
 pub fn preview_entry_infos(entries: &[RemoteZipEntry]) -> Vec<PreviewEntryInfo> {
-    let mut reserved_lower: HashSet<String> = HashSet::new();
+    let mut dedup = PreviewDedup::default();
     let mut accepted_total: u64 = 0;
     entries
         .iter()
@@ -240,8 +356,8 @@ pub fn preview_entry_infos(entries: &[RemoteZipEntry]) -> Vec<PreviewEntryInfo> 
                 .file_name()
                 .map(|name| name.to_string_lossy().into_owned())
                 .unwrap_or_default();
-            let claimed = dedup_preview_path(parent, &file_name, &reserved_lower);
-            reserved_lower.insert(claimed.to_string_lossy().to_lowercase());
+            let claimed = dedup_preview_path(parent, &file_name, &mut dedup);
+            dedup.register_claimed(&claimed);
             accepted_total = accepted_total.saturating_add(entry.uncompressed_size);
             PreviewEntryInfo {
                 display_path: claimed.to_string_lossy().into_owned(),
