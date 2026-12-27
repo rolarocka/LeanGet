@@ -41,7 +41,7 @@ assert.strictEqual(
 // Host failures reuse protocol.js describeHost text; non-host errors keep fallback.
 assert.strictEqual(
   hostFailureStatusText({ ok: false, error: "Update LeanGet to continue" }, "fallback"),
-  "Update LeanGet: Update LeanGet to continue"
+  "Update LeanGet to continue"
 );
 assert.strictEqual(
   hostFailureStatusText({ ok: false, error: "Timed out waiting for LeanGet" }, "fallback"),

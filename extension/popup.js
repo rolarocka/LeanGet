@@ -205,7 +205,10 @@ function hostFailureStatusText(resp, fallback) {
   if (looksHost && typeof LeanGetProtocol !== "undefined") {
     const hostState = LeanGetProtocol.describeHost(resp);
     if (hostState && hostState.text) {
-      return hostState.text === error ? hostState.text : `${hostState.text}: ${error}`;
+      // R15 P3: when the error already starts with the host text (e.g. "Update
+      // LeanGet to continue"), show it once instead of "Update LeanGet: Update ...".
+      if (error.startsWith(hostState.text)) return error;
+      return `${hostState.text}: ${error}`;
     }
   }
   return fallback;

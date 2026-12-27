@@ -318,10 +318,42 @@ pub(super) fn filter_hit_count_text(visible: usize, total: usize) -> String {
     format!("{visible} of {total}")
 }
 
+/// Filename matches for `query` hidden solely by the status filter (R15 P3): rows whose
+/// filename matches but whose status does not pass `filter`. An empty query matches every
+/// filename, so it hides nothing for the no-match message and counts as 0.
+pub(super) fn filename_matches_hidden_by_status_filter(
+    items: &VecDeque<Arc<DownloadItem>>,
+    filter: StatusFilter,
+    query: &str,
+) -> usize {
+    if query.is_empty() {
+        return 0;
+    }
+    items
+        .iter()
+        .filter(|item| {
+            !filter.matches(&item.status)
+                && crate::ui::contains_ascii_case_insensitive(&item.filename, query)
+        })
+        .count()
+}
+
 /// Empty-filter message: the search matches filenames only, so say so honestly instead of
-/// implying the query searched URLs or other row text.
-pub(super) fn no_match_message(query: &str) -> String {
-    format!("No filenames match \"{query}\". The filter checks filenames only.")
+/// implying the query searched URLs or other row text. When filename matches exist but the
+/// status filter hides them, name that count instead of falsely claiming no filename matches.
+pub(super) fn no_match_message(query: &str, hidden_by_status: usize) -> String {
+    if hidden_by_status > 0 {
+        let noun = if hidden_by_status == 1 {
+            "match"
+        } else {
+            "matches"
+        };
+        format!(
+            "No filenames match \"{query}\" in the current filter — {hidden_by_status} filename {noun} hidden by the status filter."
+        )
+    } else {
+        format!("No filenames match \"{query}\". The filter checks filenames only.")
+    }
 }
 
 /// Visible position of `id` under `map`, if the row is currently shown.

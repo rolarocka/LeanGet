@@ -164,12 +164,16 @@
               typeof result.alreadyQueuedCount === "number" && Number.isFinite(result.alreadyQueuedCount)
                 ? Math.max(0, Math.floor(result.alreadyQueuedCount))
                 : 0;
+            // R15 P3: a mixed batch bumps the counter by newly queued items only —
+            // deduped (already-queued) URLs were not fresh downloads. Older hosts
+            // omit `alreadyQueuedCount`, which batch.js normalizes to 0 above.
+            const freshCount = Math.max(0, acceptedCount - alreadyQueuedCount);
             if (result.ok && acceptedCount > 0 && alreadyQueuedCount >= acceptedCount) {
               await flashBadge("=", "#64748b", 0);
             } else if (result.ok) {
-              await flashBadge("↓", "#16a34a", acceptedCount);
+              await flashBadge("↓", "#16a34a", freshCount);
             } else {
-              await flashBadge("ERR", "#dc2626", acceptedCount);
+              await flashBadge("ERR", "#dc2626", freshCount);
             }
             sendResponse({ ...result, count: attemptedCount, droppedLocal, droppedOverCap });
           } catch (err) {

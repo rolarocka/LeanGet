@@ -101,8 +101,50 @@ fn filter_hit_count_and_no_match_texts_are_honest_about_filenames() {
     assert_eq!(filter_hit_count_text(0, 3), "0 of 3");
     assert_eq!(filter_hit_count_text(3, 3), "3 of 3");
     assert_eq!(
-        no_match_message("mkv"),
+        no_match_message("mkv", 0),
         "No filenames match \"mkv\". The filter checks filenames only."
+    );
+}
+
+#[test]
+fn no_match_message_counts_filenames_hidden_by_status_filter() {
+    let items = map_items();
+    // Active filter + "mkv": a.mkv (Paused) and c.mkv (Completed) match the filename
+    // but are hidden by the status filter; b.zip is active but does not match.
+    assert_eq!(
+        filename_matches_hidden_by_status_filter(&items, StatusFilter::Active, "mkv"),
+        2
+    );
+    assert_eq!(
+        no_match_message("mkv", 2),
+        "No filenames match \"mkv\" in the current filter — 2 filename matches hidden by the status filter."
+    );
+    // Singular grammar for a single hidden match (Completed filter hides Paused a.mkv).
+    assert_eq!(
+        filename_matches_hidden_by_status_filter(&items, StatusFilter::Completed, "mkv"),
+        1
+    );
+    assert_eq!(
+        no_match_message("mkv", 1),
+        "No filenames match \"mkv\" in the current filter — 1 filename match hidden by the status filter."
+    );
+    // All filter hides nothing; a query no filename matches hides nothing; an empty
+    // query never counts as hidden matches for the no-match message.
+    assert_eq!(
+        filename_matches_hidden_by_status_filter(&items, StatusFilter::All, "mkv"),
+        0
+    );
+    assert_eq!(
+        filename_matches_hidden_by_status_filter(&items, StatusFilter::Active, "nope"),
+        0
+    );
+    assert_eq!(
+        filename_matches_hidden_by_status_filter(&items, StatusFilter::Active, ""),
+        0
+    );
+    assert_eq!(
+        no_match_message("nope", 0),
+        "No filenames match \"nope\". The filter checks filenames only."
     );
 }
 

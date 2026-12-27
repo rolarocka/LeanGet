@@ -371,6 +371,38 @@ async function main() {
     assert.strictEqual(r.response.count, 2);
     assert.deepStrictEqual(calls.badges, [{ text: "ERR", color: "#dc2626", accepted: 1 }]);
   }
+  // R15 P3: mixed batch (1 newly added + 2 already queued) bumps the badge only by
+  // the fresh item, not by the full accepted count including deduped URLs.
+  {
+    const { router, calls } = buildRouter({
+      sendNative: async (payload) => {
+        calls.native.push({ payload });
+        return {
+          ok: true,
+          added: 1,
+          already_queued_count: 2,
+          failed: 0,
+          queued_urls: [
+            "https://a.test/1.zip",
+            "https://b.test/2.zip",
+            "https://c.test/3.zip",
+          ],
+        };
+      },
+    });
+    const items = [
+      { url: "https://a.test/1.zip", filename: "1.zip" },
+      { url: "https://b.test/2.zip", filename: "2.zip" },
+      { url: "https://c.test/3.zip", filename: "3.zip" },
+    ];
+    const r = invoke(router, { type: "add_batch", items, referrer: "https://ref.test/" }, popup);
+    assert.strictEqual(r.returned, true);
+    await waitFor(() => r.called);
+    assert.strictEqual(r.response.ok, true);
+    assert.strictEqual(r.response.accepted, 3);
+    assert.strictEqual(r.response.alreadyQueuedCount, 2);
+    assert.deepStrictEqual(calls.badges, [{ text: "↓", color: "#16a34a", accepted: 1 }]);
+  }
   // Oversize items skipped by the splitter are not "attempted": count excludes them.
   {
     const { router, calls } = buildRouter({

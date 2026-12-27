@@ -1640,7 +1640,19 @@ impl Render for MainView {
             RowIndexMap::build(&self.snapshot.items, self.status_filter, search_query);
         let has_rows = !list_indices.is_empty();
         let hit_count_text = filter_hit_count_text(list_indices.len(), self.snapshot.items.len());
-        let no_match_text = (!search_query.is_empty()).then(|| no_match_message(search_query));
+        // R15 P3: only count status-hidden filename matches when the empty state can
+        // actually show the message (non-empty query, no visible rows).
+        let hidden_by_status = if !search_query.is_empty() && !has_rows {
+            filename_matches_hidden_by_status_filter(
+                &self.snapshot.items,
+                self.status_filter,
+                search_query,
+            )
+        } else {
+            0
+        };
+        let no_match_text =
+            (!search_query.is_empty()).then(|| no_match_message(search_query, hidden_by_status));
         // No RowIndexMap cache here (deliberate): `ids_revision` bumps only on
         // insert/remove (core/model.rs), while the map also depends on row status
         // and filename, which change without a revision bump (pause/resume/complete,
