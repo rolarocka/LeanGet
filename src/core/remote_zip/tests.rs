@@ -850,10 +850,10 @@ fn preview_infos_reject_traversal_and_over_deep_targets() {
         stored_entry("ok.txt", 3),
     ]);
     assert_eq!(infos[0].unselectable_reason, Some("Unsafe path"));
-    assert_eq!(infos[0].display_path, "../evil.txt");
+    assert_eq!(&*infos[0].display_path, "../evil.txt");
     assert_eq!(infos[1].unselectable_reason, Some("Unsafe path"));
     assert_eq!(infos[2].unselectable_reason, None);
-    assert_eq!(infos[2].display_path, "ok.txt");
+    assert_eq!(&*infos[2].display_path, "ok.txt");
 }
 
 #[test]
@@ -889,11 +889,11 @@ fn preview_infos_sanitize_names_and_dedupe_collisions() {
         stored_entry("a (1).txt", 4),
     ]);
     assert_eq!(infos[0].unselectable_reason, None);
-    assert_eq!(infos[0].display_path, "a_b__c.txt");
-    assert_eq!(infos[1].display_path, "a.txt");
-    assert_eq!(infos[2].display_path, "a (1).txt");
+    assert_eq!(&*infos[0].display_path, "a_b__c.txt");
+    assert_eq!(&*infos[1].display_path, "a.txt");
+    assert_eq!(&*infos[2].display_path, "a (1).txt");
     assert_eq!(infos[2].unselectable_reason, None);
-    assert_eq!(infos[3].display_path, "a (2).txt");
+    assert_eq!(&*infos[3].display_path, "a (2).txt");
 }
 
 // LG-R15-001: the next-index dedup must emit exactly the paths the old linear probe did,
@@ -948,10 +948,10 @@ fn preview_infos_dedup_matches_linear_probe_on_collision_sequences() {
     ];
     for (info, expected) in infos[..expected.len()].iter().zip(expected) {
         assert_eq!(info.unselectable_reason, None);
-        assert_eq!(info.display_path, expected);
+        assert_eq!(&*info.display_path, expected);
     }
-    assert_eq!(infos[19].display_path, path("sub/a.txt"));
-    assert_eq!(infos[20].display_path, path("SUB/a (1).txt"));
+    assert_eq!(&*infos[19].display_path, path("sub/a.txt"));
+    assert_eq!(&*infos[20].display_path, path("SUB/a (1).txt"));
 }
 
 #[test]

@@ -8,7 +8,7 @@ use gpui::{
 use crate::core::model::{DownloadItem, DownloadStatus};
 use crate::ui::shell;
 use crate::ui::theme::{ThemeTokens, metrics};
-use crate::ui::zip_preview::unselectable_reason_suffix;
+use crate::ui::zip_preview::{ZipPreviewRowProjection, unselectable_reason_suffix};
 use crate::ui::{format_bytes, is_activation_key, text_tooltip};
 
 use super::helpers::{HashVerifyState, ToggleAction, looks_like_zip_url, toggle_action};
@@ -400,36 +400,26 @@ impl MainView {
                     return Vec::new();
                 };
                 let mut zip_row_elements = Vec::new();
-                // Clone the visible range up front: `state` borrows `this`,
-                // and `control_handle` below needs `&mut this`.
+                // Project the visible range up front: `state` borrows `this`,
+                // and `control_handle` below needs `&mut this`, so the borrow
+                // must end before the render loop. The projection carries only
+                // Copy scalars plus an `Arc<str>` display-name refcount per row
+                // (LG-R16-010) -- never a cloned `RemoteZipEntry`.
                 // LG-R13-007/008: rows show the sanitized, deduped final relative path
                 // and follow the preview fate (unsafe/over-budget entries unselectable),
                 // not the raw archive name or the inherent check alone.
-                let range_entries: Vec<(
-                    usize,
-                    crate::core::remote_zip::RemoteZipEntry,
-                    bool,
-                    bool,
-                    String,
-                    Option<&'static str>,
-                )> = range
-                    .filter_map(|index| {
-                        let entry = state.entries.get(index)?;
-                        Some((
-                            index,
-                            entry.clone(),
-                            state.selected.contains(&index),
-                            state.entry_selectable(index),
-                            state
-                                .entry_display_name(index)
-                                .unwrap_or_else(|| entry.name.clone()),
-                            state.entry_unselectable_reason(index),
-                        ))
-                    })
-                    .collect();
-                for (index, entry, checked, selectable, name, unselectable_reason) in range_entries
+                let range_entries = state.row_projections(range);
+                for ZipPreviewRowProjection {
+                    index,
+                    uncompressed_size,
+                    checked,
+                    selectable,
+                    display_name,
+                    unselectable_reason,
+                } in range_entries
                 {
-                    let size = format_bytes(entry.uncompressed_size);
+                    let size = format_bytes(uncompressed_size);
+                    let name = SharedString::new(display_name.clone());
                     let handle = this.control_handle(format!("zip-entry-{index}"), cx);
                     let focused = handle.is_focused(window);
                     // LG-R15-004b: keep a tab-focused selectable row scrolled into
@@ -490,7 +480,9 @@ impl MainView {
                                     .tooltip(text_tooltip(
                                         theme,
                                         match unselectable_reason {
-                                            Some(reason) => format!("{name} ({reason})"),
+                                            Some(reason) => SharedString::from(format!(
+                                                "{display_name} ({reason})"
+                                            )),
                                             None => name.clone(),
                                         },
                                     ))
