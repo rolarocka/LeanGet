@@ -709,6 +709,7 @@ impl DownloadEngine {
         cancel: &tokio::sync::watch::Receiver<()>,
         entries: &[RemoteZipEntry],
         validator: Option<&str>,
+        expected_total: Option<u64>,
         dest_root: PathBuf,
     ) -> Result<Vec<PathBuf>, String> {
         if self.shutting_down.load(Ordering::SeqCst) || self.power_firing.load(Ordering::SeqCst) {
@@ -760,6 +761,7 @@ impl DownloadEngine {
             entries,
             destination,
             validator,
+            expected_total,
             cancel,
         )
         .await

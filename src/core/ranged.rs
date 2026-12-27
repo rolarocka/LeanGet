@@ -85,9 +85,9 @@ pub(in crate::core) enum TaskAbort {
 
 pub(in crate::core) enum RangedOutcome {
     ServerRestarted(Box<Response>),
-    /// RB-20 / RB-24: the ranged path cannot be trusted (fresh-start 206 total disagreed with
-    /// the probe, or a resumed 206 omitted the If-Range validator); the caller discards the
-    /// segment layout and retry once as a rangeless GET.
+    /// RB-20 / RB-24 / LG-R12-001: the ranged path cannot be trusted (fresh-start 206 total
+    /// disagreed with the probe, or a 206 omitted/changed the If-Range validator); the caller
+    /// discards the segment layout and retry once as a rangeless GET.
     RestartSingleStream,
     Abort {
         abort: TaskAbort,
@@ -826,6 +826,15 @@ impl DownloadEngine {
                                     SegmentErr::RestartWithResponse(Box::new(resp)),
                                 ));
                             }
+                            // LG-R12-004 (deferred): when the refreshed request to the original
+                            // URL is rejected again (the redirect follow lands on the same
+                            // expired target), a one-shot re-probe of the original URL is
+                            // needed. It is not separable per worker today: the target URL is a
+                            // per-worker clone, the probe needs the shared item/engine state,
+                            // and a fresh target discovered here would still be lost on the
+                            // LG-R12-001 RestartSingleStream path (the caller re-GETs
+                            // `probe.final_url`). Needs a shared redirect-target cell carried
+                            // through `RangedOutcome` before it can be capped at one re-probe.
                             if !use_original_url
                                 && redirect_url != original_url
                                 && matches!(
@@ -991,10 +1000,14 @@ impl DownloadEngine {
                                 response_etag,
                                 response_lm,
                             ) {
-                                return Err(AttemptFailure::Fatal(SegmentErr::Failed(
-                                    "server file changed during download (validator mismatch on a ranged response)"
-                                        .to_string(),
-                                )));
+                                // LG-R12-001: a changed validator on a 206 proves the file
+                                // changed under us just like a missing one (RB-24 below);
+                                // discard the segment layout and restart as a single
+                                // stream instead of failing the download outright.
+                                let _ = restart_signal.send_replace(true);
+                                return Err(AttemptFailure::Fatal(
+                                    SegmentErr::RestartSingleStream,
+                                ));
                             }
                             // RB-24: a resume/retry with bytes already on disk requires the 206
                             // to repeat the strong validator sent in If-Range; otherwise the
