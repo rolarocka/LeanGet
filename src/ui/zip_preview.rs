@@ -45,7 +45,10 @@ pub(crate) struct ZipPreview {
     /// background spawn observes the cancel watch, so `block_on` on the engine runtime
     /// unwinds instead of leaking (PREVCACHE-002 audit).
     pub(crate) inspect_task: Option<Task<()>>,
-    pub(crate) extract_task: Option<Task<()>>,
+    // No extract task handle here (LG-R20-002): the extraction spawn is
+    // detached in `extract_selected_zip_entries` so its completion callback
+    // outlives a close/replace and can surface a partial outcome on the main
+    // status line; cancellation still flows through `cancel_tx` below.
     cancel_tx: watch::Sender<()>,
 }
 
@@ -73,7 +76,6 @@ impl ZipPreview {
             result: None,
             scroll: UniformListScrollHandle::new(),
             inspect_task: None,
-            extract_task: None,
             cancel_tx,
         }
     }

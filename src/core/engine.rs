@@ -19,7 +19,9 @@ use crate::core::log_redact::redact_log_text;
 use crate::core::model::{
     DownloadId, DownloadItem, DownloadStatus, EngineSnapshot, PendingPostProcessing, PersistedStats,
 };
-use crate::core::remote_zip::{self, ExtractDestination, RemoteZipEntry, RemoteZipIndex};
+use crate::core::remote_zip::{
+    self, ExtractDestination, RemoteZipEntry, RemoteZipIndex, ZipExtractError,
+};
 use crate::core::state_persist::StatePersister;
 use crate::core::throttle::GlobalThrottle;
 use crate::core::update::{UpdateInfo, check_latest_release};
@@ -826,22 +828,34 @@ impl DownloadEngine {
         validator: Option<&str>,
         expected_total: Option<u64>,
         dest_root: PathBuf,
-    ) -> Result<Vec<PathBuf>, String> {
+    ) -> Result<Vec<PathBuf>, ZipExtractError> {
         if self.shutting_down.load(Ordering::SeqCst) || self.power_firing.load(Ordering::SeqCst) {
-            return Err("shutting down".to_string());
+            return Err(ZipExtractError::Other("shutting down".to_string()));
         }
         if let Some(message) = self.proxy_config_error() {
-            return Err(format!(
+            return Err(ZipExtractError::Other(format!(
                 "Remote-ZIP extraction is blocked until the proxy configuration is fixed: {message}"
-            ));
+            )));
         }
-        self.zip_jobs_in_flight.fetch_add(1, Ordering::SeqCst);
+        // LG-R20-004: single-flight gate. The CAS claims the counter 0 -> 1
+        // atomically, so a reopen+extract during a draining job (or a second
+        // extraction racing this one) is refused with a visible busy message
+        // instead of extracting concurrently into the same destination —
+        // the claim loop would only have shifted the second batch's names.
+        // No queue: the caller retries once the counter drains back to 0.
+        if self
+            .zip_jobs_in_flight
+            .compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return Err(ZipExtractError::Busy);
+        }
         if self.shutting_down.load(Ordering::SeqCst)
             || self.power_firing.load(Ordering::SeqCst)
             || self.final_flush_done.load(Ordering::SeqCst)
         {
             self.zip_jobs_in_flight.fetch_sub(1, Ordering::SeqCst);
-            return Err("shutting down".to_string());
+            return Err(ZipExtractError::Other("shutting down".to_string()));
         }
         struct ZipJobGuard(Arc<AtomicUsize>);
         impl Drop for ZipJobGuard {
@@ -880,8 +894,21 @@ impl DownloadEngine {
             cancel,
         )
         .await
-        // LG-009: see 'inspect_remote_zip'.
-        .map_err(|err| redact_log_text(&err.to_string()))
+        // LG-009: see 'inspect_remote_zip'. LG-R20-002: keep a partial
+        // extraction's kept count + folder structured (cause redacted) so the
+        // main view can surface it after the preview is gone.
+        .map_err(|err| match err {
+            remote_zip::RemoteZipError::PartialExtraction {
+                kept,
+                folder,
+                cause,
+            } => ZipExtractError::Partial {
+                kept,
+                folder,
+                cause: redact_log_text(&cause.to_string()),
+            },
+            other => ZipExtractError::Other(redact_log_text(&other.to_string())),
+        })
     }
 
     /// Returns a completed item matching `url` whose destination file still exists on disk.
