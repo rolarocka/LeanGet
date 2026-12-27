@@ -1593,6 +1593,123 @@ async fn status_transitions_do_not_bump_the_membership_revision() {
 }
 
 #[tokio::test]
+async fn content_revision_bumps_on_status_and_filename_changes_not_on_progress_syncs() {
+    let dir = fresh_dir("content_revision");
+    let row_one = capped_row(&dir, 1, DownloadStatus::Paused);
+    let row_two = capped_row(&dir, 2, DownloadStatus::Paused);
+    let id_one = row_one.id;
+    let id_two = row_two.id;
+    let persisted = PersistedState {
+        items: vec![row_one, row_two],
+        ..Default::default()
+    };
+    let engine = DownloadEngine::new(
+        tokio::runtime::Handle::current(),
+        &test_config(&dir),
+        persisted,
+        dir.join("state.toml"),
+    )
+    .expect("engine");
+    let content =
+        |engine: &Arc<DownloadEngine>| engine.state.lock().expect("state lock").content_revision;
+    let ids = |engine: &Arc<DownloadEngine>| engine.state.lock().expect("state lock").ids_revision;
+
+    let baseline = content(&engine);
+    assert_eq!(ids(&engine), 0, "fresh engine starts at ids_revision 0");
+
+    // Queue-API status transition on an inactive row (setup puts it in Queued
+    // directly, the way the existing revision tests stage rows under the lock).
+    {
+        let mut guard = engine.state.lock().expect("state lock");
+        guard.item_mut(id_two).expect("row two").status = DownloadStatus::Queued;
+    }
+    engine.pause(id_two);
+    assert_ne!(
+        content(&engine),
+        baseline,
+        "pause must bump content_revision"
+    );
+    assert_eq!(
+        ids(&engine),
+        0,
+        "a status-only change must not bump ids_revision"
+    );
+    let after_pause = content(&engine);
+
+    // resume() bumps again (schedule activation to Probing may bump further).
+    engine.resume(id_two);
+    assert_ne!(
+        content(&engine),
+        after_pause,
+        "resume must bump content_revision"
+    );
+    assert_eq!(ids(&engine), 0);
+    let after_resume = content(&engine);
+
+    // Filename rename through the sync funnel (the path task-start and claim renames take).
+    let mut renamed = {
+        let guard = engine.state.lock().expect("state lock");
+        (**guard
+            .items
+            .iter()
+            .find(|i| i.id == id_two)
+            .expect("row two"))
+        .clone()
+    };
+    renamed.filename = "renamed.bin".to_string();
+    renamed.target_path = dir.join("renamed.bin");
+    engine.sync_item_metadata(&renamed);
+    assert_ne!(
+        content(&engine),
+        after_resume,
+        "a filename rename must bump content_revision"
+    );
+    assert_eq!(
+        engine.snapshot().content_revision,
+        content(&engine),
+        "the published snapshot carries the same content_revision"
+    );
+
+    // A progress-only sync (status and filename unchanged) must NOT bump, or
+    // the UI row-index cache could never hit during an active download.
+    let before_noop = content(&engine);
+    engine.sync_item_metadata(&renamed);
+    assert_eq!(
+        content(&engine),
+        before_noop,
+        "an unchanged sync must not bump content_revision"
+    );
+
+    // Complete and fail transitions through the same funnel bump each time.
+    renamed.status = DownloadStatus::Completed;
+    engine.sync_item_metadata(&renamed);
+    assert_ne!(content(&engine), before_noop, "complete must bump");
+    let after_complete = content(&engine);
+    renamed.status = DownloadStatus::Failed {
+        error: "boom".to_string(),
+    };
+    engine.sync_item_metadata(&renamed);
+    assert_ne!(content(&engine), after_complete, "fail must bump");
+    assert_eq!(
+        ids(&engine),
+        0,
+        "status/filename syncs never touch membership"
+    );
+
+    // Removal bumps both revisions.
+    let before_remove = content(&engine);
+    engine.cancel_remove(id_one, false);
+    assert_eq!(ids(&engine), 1, "removal bumps ids_revision");
+    assert_ne!(
+        content(&engine),
+        before_remove,
+        "removal bumps content_revision"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
 async fn clear_completed_removes_only_completed_rows_and_bumps_the_revision_once() {
     let dir = fresh_dir("clear_completed_revision");
     let body = payload(2048);

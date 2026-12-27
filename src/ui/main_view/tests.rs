@@ -96,6 +96,24 @@ fn row_index_map_filtered_path_keeps_the_old_predicate() {
 }
 
 #[test]
+fn row_index_cache_hit_requires_query_filter_and_content_revision() {
+    let key: RowIndexCacheKey = ("mkv".to_string(), StatusFilter::Completed, 7);
+    assert!(row_index_cache_hit(&key, "mkv", StatusFilter::Completed, 7));
+    assert!(
+        !row_index_cache_hit(&key, "zip", StatusFilter::Completed, 7),
+        "a query change must miss"
+    );
+    assert!(
+        !row_index_cache_hit(&key, "mkv", StatusFilter::All, 7),
+        "a filter change must miss"
+    );
+    assert!(
+        !row_index_cache_hit(&key, "mkv", StatusFilter::Completed, 8),
+        "a content_revision bump (status/filename/membership change) must miss"
+    );
+}
+
+#[test]
 fn filter_hit_count_and_no_match_texts_are_honest_about_filenames() {
     assert_eq!(filter_hit_count_text(2, 3), "2 of 3");
     assert_eq!(filter_hit_count_text(0, 3), "0 of 3");

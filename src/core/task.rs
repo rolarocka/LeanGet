@@ -81,6 +81,7 @@ impl Drop for TaskPanicGuard {
                 entry.speed_bps = 0;
                 entry.eta_secs = None;
             }
+            guard.bump_content_revision();
         }
         self.engine.request_persist_state();
         self.engine.publish_snapshot();
@@ -203,6 +204,7 @@ impl DownloadEngine {
                 let items = Arc::make_mut(&mut guard.items);
                 items.retain(|i| i.id != item.id);
                 guard.ids_revision = guard.ids_revision.wrapping_add(1);
+                guard.bump_content_revision();
             } else if let Some(entry) = guard.item_mut(item.id) {
                 // The 20 Hz ticker owns the live counters on the shared row; the
                 // task's clone never sees those writes. Preserve them across the
@@ -260,6 +262,7 @@ impl DownloadEngine {
                         entry.eta_secs = None;
                     }
                 }
+                guard.bump_content_revision();
             }
             (is_removed, finished_ok, delete_target)
         };
@@ -379,11 +382,16 @@ impl DownloadEngine {
                                 .file_name()
                                 .map(|n| n.to_string_lossy().into_owned())
                                 .unwrap_or_else(|| sanitized.clone());
+                            let mut renamed = false;
                             if let Some(entry) = guard.item_mut(item.id) {
                                 entry.filename = new_name;
                                 entry.part_path = part_path_for(&candidate);
                                 entry.meta_path = meta_path_for(&candidate);
                                 entry.target_path = candidate.clone();
+                                renamed = true;
+                            }
+                            if renamed {
+                                guard.bump_content_revision();
                             }
                             break Some(candidate);
                         }
@@ -1095,30 +1103,39 @@ impl DownloadEngine {
     }
 
     pub(in crate::core) fn sync_item_metadata(&self, item: &DownloadItem) {
-        if let Ok(mut guard) = self.state.lock()
-            && let Some(entry) = guard.item_mut(item.id)
-        {
-            entry.filename = item.filename.clone();
-            entry.target_path = item.target_path.clone();
-            entry.part_path = item.part_path.clone();
-            entry.meta_path = item.meta_path.clone();
-            entry.total_bytes = item.total_bytes;
-            entry.supports_ranges = item.supports_ranges;
-            entry.etag = item.etag.clone();
-            entry.last_modified = item.last_modified.clone();
-            entry.status = item.status.clone();
-            entry.downloaded_bytes = item.downloaded_bytes;
-            entry.post_phase = item.post_phase;
-            entry.post_started_unix = item.post_started_unix;
-            entry.sha256_verified = item.sha256_verified;
-            entry.sha256_error = item.sha256_error.clone();
-            entry.extract_error = item.extract_error.clone();
-            entry.post_extract_done = item.post_extract_done;
-            if matches!(entry.status, DownloadStatus::Finalizing) {
-                entry.speed_bps = 0;
-                entry.eta_secs = Some(0);
-                // The ticker skips this row from now on, so its last sample must not stick.
-                entry.segment_progress.fill(1.0);
+        if let Ok(mut guard) = self.state.lock() {
+            let mut content_changed = false;
+            if let Some(entry) = guard.item_mut(item.id) {
+                // Funnel for every local-clone status/filename change (task start,
+                // finalizing, claim rename, post-processing): bump only when the
+                // RowIndexMap inputs actually change, so progress-only syncs keep
+                // the UI cache valid.
+                content_changed = entry.status != item.status || entry.filename != item.filename;
+                entry.filename = item.filename.clone();
+                entry.target_path = item.target_path.clone();
+                entry.part_path = item.part_path.clone();
+                entry.meta_path = item.meta_path.clone();
+                entry.total_bytes = item.total_bytes;
+                entry.supports_ranges = item.supports_ranges;
+                entry.etag = item.etag.clone();
+                entry.last_modified = item.last_modified.clone();
+                entry.status = item.status.clone();
+                entry.downloaded_bytes = item.downloaded_bytes;
+                entry.post_phase = item.post_phase;
+                entry.post_started_unix = item.post_started_unix;
+                entry.sha256_verified = item.sha256_verified;
+                entry.sha256_error = item.sha256_error.clone();
+                entry.extract_error = item.extract_error.clone();
+                entry.post_extract_done = item.post_extract_done;
+                if matches!(entry.status, DownloadStatus::Finalizing) {
+                    entry.speed_bps = 0;
+                    entry.eta_secs = Some(0);
+                    // The ticker skips this row from now on, so its last sample must not stick.
+                    entry.segment_progress.fill(1.0);
+                }
+            }
+            if content_changed {
+                guard.bump_content_revision();
             }
         }
         self.publish_snapshot();
