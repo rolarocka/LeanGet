@@ -774,6 +774,21 @@ impl DownloadEngine {
             if is_cancelled() {
                 return !gate_cancelled();
             }
+            if !allow_auto_extract(
+                item.expected_sha256.as_deref(),
+                item.sha256_verified,
+                item.sha256_error.as_deref(),
+            ) {
+                // WHY: an archive whose requested SHA-256 verdict failed (mismatch, or the
+                // hash step could not run) must stay on disk unextracted — and unrecycled —
+                // for inspection. Settling like the give-up path (`post_extract_done`)
+                // keeps the resume machinery from retrying the extraction forever.
+                item.extract_error = Some("skipped: SHA-256 verification failed".to_string());
+                item.post_extract_done = true;
+                self.sync_item_metadata(item);
+                self.persist_state_off_runtime().await;
+                return true;
+            }
             item.extract_error = None;
             item.post_phase = Some(PostPhase::Extracting);
             if item.post_started_unix.is_none() {
@@ -1024,6 +1039,22 @@ fn skipped_entries_message(skipped: usize) -> String {
     } else {
         format!("{skipped} archive entries skipped")
     }
+}
+
+/// Whether auto-extraction may proceed for a row with this hash state. No requested
+/// verification means nothing to gate on; a verified match proceeds as before. A settled
+/// negative verdict — mismatch (`Some(false)`) or a hash step that could not run
+/// (`sha256_error`) — blocks extraction (and with it, the recycle) so the unverified
+/// archive stays on disk for inspection. A still-pending verdict cannot reach the extract
+/// step: the hash step above settles it first, so it is not treated as blocked here.
+fn allow_auto_extract(
+    expected_sha256: Option<&str>,
+    sha256_verified: Option<bool>,
+    sha256_error: Option<&str>,
+) -> bool {
+    expected_sha256.is_none()
+        || sha256_verified == Some(true)
+        || (sha256_verified.is_none() && sha256_error.is_none())
 }
 
 /// Records the requested SHA-256 verdict, or a redacted failure reason when the check could not

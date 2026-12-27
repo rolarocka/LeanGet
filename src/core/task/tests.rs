@@ -75,6 +75,23 @@ fn a_hash_mismatch_is_a_verdict_not_an_error() {
     assert_eq!(item.sha256_error, None);
 }
 
+// P2 spec-gate: auto-extraction (and the recycle that follows it) may only proceed when
+// no hash was requested or the requested hash verified; a settled negative verdict blocks.
+#[test]
+fn auto_extract_gate_blocks_only_a_settled_failed_verdict() {
+    // No expected hash requested: nothing to gate on, proceeds exactly as before.
+    assert!(allow_auto_extract(None, None, None));
+    // Verified match proceeds.
+    assert!(allow_auto_extract(Some("abcd"), Some(true), None));
+    // Mismatch blocks.
+    assert!(!allow_auto_extract(Some("abcd"), Some(false), None));
+    // Hash step errored blocks.
+    assert!(!allow_auto_extract(Some("abcd"), None, Some("access denied")));
+    // Still pending (the hash step settles the verdict before the extract step in the
+    // pipeline) is not treated as blocked by the gate itself.
+    assert!(allow_auto_extract(Some("abcd"), None, None));
+}
+
 // LG-006: a gate claimed while the finalization rename backs off on a
 // transient (Defender-style) lock must surface as Paused, not Failed,
 // with .part/.meta intact and the claim placeholder/marker removed.
@@ -1078,6 +1095,94 @@ async fn interrupted_post_processing_is_finished_after_a_restart() {
     assert_eq!(stats.total_completed_count, 1);
     assert_eq!(stats.total_bytes_downloaded, body.len() as u64);
     drop(held);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// P2 spec-gate: a mismatched expected SHA-256 keeps the archive on disk unextracted and
+// unrecycled, settles Completed with a visible skip marker, and does not burn resumes.
+#[tokio::test]
+async fn a_hash_mismatch_blocks_auto_extraction_and_recycle() {
+    let dir = fresh_dir("hash_gate_mismatch");
+    let source = dir.join("source.bin");
+    write_test_zip(&source, &[("inner.txt", b"inner payload")], &[]);
+    let body = fs::read(&source).expect("zip bytes");
+    let (url, _log, server) = spawn_script_server(ranged_handler(body.clone(), "")).await;
+    let engine = engine_for(&dir, |cfg| {
+        cfg.auto_extract_zip = true;
+        cfg.recycle_archive_after_extract = true;
+    });
+    let mut rx = engine.subscribe();
+    let id = engine
+        .add_download(AddDownloadRequest {
+            url,
+            filename: Some("bundle.zip".to_string()),
+            expected_sha256: Some("0".repeat(64)),
+            ..Default::default()
+        })
+        .expect("add");
+    let done = wait_for_item_within(
+        &mut rx,
+        id,
+        |item| {
+            item.status == DownloadStatus::Completed
+                && item.sha256_verified == Some(false)
+                && item.post_extract_done
+        },
+        10,
+    )
+    .await
+    .expect("hash-gated post-processing settles");
+    assert_eq!(done.sha256_verified, Some(false));
+    assert_eq!(
+        done.extract_error.as_deref(),
+        Some("skipped: SHA-256 verification failed")
+    );
+    assert!(done.post_extract_done);
+    assert_eq!(
+        fs::read(&done.target_path).expect("archive survives"),
+        body,
+        "a mismatched archive must not be recycled"
+    );
+    assert!(
+        !dir.join("bundle").join("inner.txt").exists(),
+        "a mismatched archive must not be extracted"
+    );
+    server.abort();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// P2 spec-gate control: without an expected hash, extraction proceeds exactly as before.
+#[tokio::test]
+async fn auto_extraction_without_an_expected_hash_proceeds() {
+    let dir = fresh_dir("hash_gate_no_expected");
+    let source = dir.join("source.bin");
+    write_test_zip(&source, &[("inner.txt", b"inner payload")], &[]);
+    let body = fs::read(&source).expect("zip bytes");
+    let (url, _log, server) = spawn_script_server(ranged_handler(body.clone(), "")).await;
+    let engine = engine_for(&dir, |cfg| cfg.auto_extract_zip = true);
+    let mut rx = engine.subscribe();
+    let id = engine
+        .add_download(AddDownloadRequest {
+            url,
+            filename: Some("bundle.zip".to_string()),
+            ..Default::default()
+        })
+        .expect("add");
+    let done = wait_for_item_within(
+        &mut rx,
+        id,
+        |item| item.status == DownloadStatus::Completed && item.post_extract_done,
+        10,
+    )
+    .await
+    .expect("extraction finishes");
+    assert_eq!(done.sha256_verified, None);
+    assert_eq!(done.extract_error, None);
+    assert_eq!(
+        fs::read(dir.join("bundle").join("inner.txt")).expect("extracted"),
+        b"inner payload"
+    );
+    server.abort();
     let _ = fs::remove_dir_all(&dir);
 }
 

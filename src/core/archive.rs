@@ -1,6 +1,6 @@
 //! Bounded, traversal-safe archive extraction for `.zip` / `.tar.gz` / `.tar`.
 
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -95,26 +95,179 @@ pub(in crate::core) fn is_reparse_or_symlink(path: &Path) -> bool {
     false
 }
 
+/// `true` when no existing component of `path` strictly below `root` is a symbolic link
+/// or reparse point. Re-checked immediately before an exclusive create so a junction
+/// swapped in during extraction narrows to the smallest possible window; the handle
+/// final-path check in [`verify_handle_inside_root`] closes the rest of the race.
+/// Fails closed when the walk leaves the `root` prefix without reaching `root` itself:
+/// callers build targets by pushing components onto `dest_root`
+/// (`safe_archive_target`), so the normal path reaches `root` exactly, and any other
+/// termination means the path is not represented below `root` at all.
+fn ancestors_reparse_free(root: &Path, path: &Path) -> bool {
+    let Some(mut current) = path.parent().map(Path::to_path_buf) else {
+        return false;
+    };
+    loop {
+        if current == *root {
+            return true;
+        }
+        if is_reparse_or_symlink(&current) {
+            return false;
+        }
+        match current.parent() {
+            Some(parent) if parent.starts_with(root) => current = parent.to_path_buf(),
+            _ => return false,
+        }
+    }
+}
+
+/// Creates `path` exclusively, with `DELETE` access as well as write access on Windows,
+/// so a file that turns out to have landed outside the destination root can be deleted
+/// through its own handle instead of by path.
+pub(in crate::core) fn create_new_delete_capable(path: &Path) -> std::io::Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.create_new(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows::Win32::Storage::FileSystem::{DELETE, FILE_GENERIC_WRITE};
+        opts.access_mode(FILE_GENERIC_WRITE.0 | DELETE.0);
+    }
+    #[cfg(not(windows))]
+    opts.write(true);
+    opts.open(path)
+}
+
+/// Deletes the file behind an open handle through the handle itself
+/// (`FileDispositionInfo`, the `ipc.rs` discard idiom), so removing a file that landed
+/// outside the destination root never follows a swapped path. Best effort: a failure
+/// leaves the still-empty file to the staging cleanup.
+pub(in crate::core) fn delete_file_via_handle(file: &File) -> bool {
+    #[cfg(windows)]
+    let deleted = delete_file_via_handle_windows(file);
+    #[cfg(not(windows))]
+    let deleted = {
+        let _ = file;
+        false
+    };
+    deleted
+}
+
+#[cfg(windows)]
+fn delete_file_via_handle_windows(file: &File) -> bool {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Storage::FileSystem::{
+        FILE_DISPOSITION_INFO, FileDispositionInfo, SetFileInformationByHandle,
+    };
+    let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
+    let handle = HANDLE(file.as_raw_handle());
+    // SAFETY: `handle` is an open handle owned by `file` with `DELETE` access;
+    // `disposition` outlives the call and matches `FileDispositionInfo`'s layout.
+    unsafe {
+        SetFileInformationByHandle(
+            handle,
+            FileDispositionInfo,
+            (&raw const disposition).cast(),
+            std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32,
+        )
+    }
+    .is_ok()
+}
+
+/// Verifies that the file behind `file` really lives below `root`: compares the handle's
+/// final (junction-resolved) path against the root's canonical path, so a junction
+/// swapped in between the ancestor check and the exclusive create cannot redirect the
+/// writes that follow. Fails closed when the final path cannot be read. On non-Windows
+/// there is no handle final-path source, so the check trusts the immediate ancestor
+/// re-check in [`ancestors_reparse_free`] instead (full closure there would need
+/// handle-relative opens).
+pub(in crate::core) fn verify_handle_inside_root(file: &File, root: &Path) -> bool {
+    #[cfg(windows)]
+    let inside = verify_handle_inside_root_windows(file, root);
+    #[cfg(not(windows))]
+    let inside = {
+        let _ = (file, root);
+        true
+    };
+    inside
+}
+
+#[cfg(windows)]
+fn verify_handle_inside_root_windows(file: &File, root: &Path) -> bool {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Storage::FileSystem::FILE_NAME_NORMALIZED;
+    // FILE_NAME_NORMALIZED: the returned path resolves junctions and symlinks.
+    let mut buf = vec![0u16; 1024];
+    let handle = HANDLE(file.as_raw_handle());
+    let len = loop {
+        // SAFETY: `handle` is a valid open file handle owned by `file` for the call;
+        // `buf` is a writable UTF-16 buffer of `buf.len()` elements.
+        let written = unsafe {
+            windows::Win32::Storage::FileSystem::GetFinalPathNameByHandleW(
+                handle,
+                &mut buf,
+                FILE_NAME_NORMALIZED,
+            )
+        };
+        if written == 0 {
+            return false;
+        }
+        if (written as usize) < buf.len() {
+            break written as usize;
+        }
+        if buf.len() >= 32768 {
+            return false;
+        }
+        buf.resize((written as usize + 1).max(buf.len() * 2), 0);
+    };
+    let final_file = String::from_utf16_lossy(&buf[..len]);
+    let Ok(final_root) = fs::canonicalize(root) else {
+        return false;
+    };
+    let root_text = final_root
+        .to_string_lossy()
+        .trim_end_matches('\\')
+        .to_lowercase();
+    let file_text = final_file.to_lowercase();
+    file_text.starts_with(&root_text) && file_text[root_text.len()..].starts_with('\\')
+}
+
 /// Creates `path` for an extracted entry and marks it before any byte is written, so a file
 /// left behind by a failed extraction is still marked. The file is created exclusively
 /// (`create_new`, LG-027): a pre-existing target — planted file or symlink — fails closed
-/// instead of being truncated or followed. A Mark-of-the-Web failure is logged, not fatal:
-/// non-NTFS targets cannot carry ADS at all.
-fn create_extracted_file(path: &Path, zone: Option<&ZoneMark>) -> Result<File, String> {
-    let file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
-        .map_err(|err| {
-            if err.kind() == std::io::ErrorKind::AlreadyExists {
-                format!(
-                    "extraction target already exists (refusing to overwrite): {}",
-                    path.display()
-                )
-            } else {
-                err.to_string()
-            }
-        })?;
+/// instead of being truncated or followed. The ancestors are re-checked immediately before
+/// the create and the created handle's final path is verified below `root` before anything
+/// touches the file, so a junction swapped in during extraction cannot redirect the write.
+/// A Mark-of-the-Web failure is logged, not fatal: non-NTFS targets cannot carry ADS at all.
+fn create_extracted_file(
+    path: &Path,
+    root: &Path,
+    zone: Option<&ZoneMark>,
+) -> Result<File, String> {
+    if !ancestors_reparse_free(root, path) {
+        return Err(
+            "extraction path contains a symbolic link; refusing to write through it".to_string(),
+        );
+    }
+    let file = create_new_delete_capable(path).map_err(|err| {
+        if err.kind() == std::io::ErrorKind::AlreadyExists {
+            format!(
+                "extraction target already exists (refusing to overwrite): {}",
+                path.display()
+            )
+        } else {
+            err.to_string()
+        }
+    })?;
+    if !verify_handle_inside_root(&file, root) {
+        let _ = delete_file_via_handle(&file);
+        return Err(
+            "extraction target resolves outside the destination folder; refusing to write through it"
+                .to_string(),
+        );
+    }
     if let Some(zone) = zone {
         apply_motw_with_retry(path, &path.display().to_string(), || {
             zone.apply_to_file(&file, path)
@@ -302,13 +455,19 @@ pub(in crate::core) fn copy_entry_bounded<R: std::io::Read, W: std::io::Write>(
         if n == 0 {
             break;
         }
-        writer.write_all(&buf[..n]).map_err(|e| e.to_string())?;
-        written = written.saturating_add(n as u64);
-    }
-    if written > *remaining {
-        return Err(format!(
-            "archive entry '{entry_name}' exceeds the extraction size limit"
-        ));
+        // Check the overage before writing: only the in-budget prefix of an over-budget
+        // chunk lands; the excess is rejected without being written at all.
+        let budget_left = *remaining - written;
+        let fits = (n as u64).min(budget_left) as usize;
+        if fits > 0 {
+            writer.write_all(&buf[..fits]).map_err(|e| e.to_string())?;
+            written = written.saturating_add(fits as u64);
+        }
+        if (n as u64) > budget_left {
+            return Err(format!(
+                "archive entry '{entry_name}' exceeds the extraction size limit"
+            ));
+        }
     }
     *remaining -= written;
     Ok(())
@@ -327,6 +486,9 @@ pub(in crate::core) fn extract_tar_reader<R: std::io::Read>(
     let mut entry_count = 0usize;
     let mut remaining = limits.max_total_bytes;
     for entry_res in entries {
+        if cancelled.load(Ordering::Relaxed) {
+            return Err("extraction cancelled".to_string());
+        }
         let mut entry = entry_res.map_err(|e| e.to_string())?;
         entry_count = entry_count.saturating_add(1);
         if entry_count > limits.max_entries {
@@ -363,7 +525,7 @@ pub(in crate::core) fn extract_tar_reader<R: std::io::Read>(
                     rel.to_string_lossy()
                 )
             })?;
-            let mut out_file = create_extracted_file(&target, zone)?;
+            let mut out_file = create_extracted_file(&target, dest_root, zone)?;
             let mut out_buf = BufWriter::with_capacity(256 * 1024, &mut out_file);
             copy_entry_bounded(
                 &mut entry,
@@ -739,7 +901,7 @@ fn extract_into(
             }
             let target = unique_extracted_target(&out_path)
                 .ok_or_else(|| format!("archive entry '{}' has no free target name", raw_name))?;
-            let mut out_file = create_extracted_file(&target, zone)?;
+            let mut out_file = create_extracted_file(&target, dest_root, zone)?;
             let mut out_buf = BufWriter::with_capacity(256 * 1024, &mut out_file);
             copy_entry_bounded(
                 &mut entry,
@@ -1216,6 +1378,115 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    // P3: an over-budget chunk is rejected without writing the excess — only the
+    // in-budget prefix lands, and a rejected entry consumes no budget.
+    #[test]
+    fn bounded_copy_rejects_an_over_budget_chunk_without_writing_it() {
+        let data = b"0123456789";
+        let mut remaining = 5u64;
+        let mut written: Vec<u8> = Vec::new();
+        let err = copy_entry_bounded(
+            &data[..],
+            &mut written,
+            &mut remaining,
+            "big.txt",
+            &AtomicBool::new(false),
+        )
+        .expect_err("over-budget entry must be rejected");
+        assert!(err.contains("exceeds the extraction size limit"), "{err}");
+        assert_eq!(written, b"01234", "only the in-budget prefix may land");
+        assert_eq!(remaining, 5, "a rejected entry must not consume budget");
+
+        let mut remaining = 10u64;
+        let mut written: Vec<u8> = Vec::new();
+        copy_entry_bounded(
+            &data[..],
+            &mut written,
+            &mut remaining,
+            "big.txt",
+            &AtomicBool::new(false),
+        )
+        .expect("in-budget copy");
+        assert_eq!(written, data);
+        assert_eq!(remaining, 0);
+    }
+
+    // P3: the tar loop polls the cancel flag per entry, so a preset cancel aborts
+    // before the entry file is even created (dir/link/skip-only tars included).
+    #[test]
+    fn tar_cancellation_aborts_before_creating_the_entry_file() {
+        let dir = fresh_dir("tar_cancel_early");
+        let mut builder = tar::Builder::new(Vec::new());
+        let data = b"0123456789";
+        let mut header = tar::Header::new_gnu();
+        header.set_size(data.len() as u64);
+        header.set_cksum();
+        builder
+            .append_data(&mut header, "big.txt", &data[..])
+            .expect("append");
+        let bytes = builder.into_inner().expect("finish tar");
+
+        let dest = dir.join("out");
+        fs::create_dir_all(&dest).expect("mkdir");
+        let err = extract_tar_reader(
+            &bytes[..],
+            &dest,
+            ExtractLimits {
+                max_entries: 10,
+                max_total_bytes: 1024,
+            },
+            None,
+            &AtomicBool::new(true),
+        )
+        .expect_err("preset cancel flag must abort the tar loop");
+        assert!(err.contains("cancelled"), "{err}");
+        assert!(
+            !dest.join("big.txt").exists(),
+            "no entry file may be created once cancelled"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // P2 junction TOCTOU: a junction planted below the destination root is refused by
+    // the ancestor re-check, and a handle created through a junction (bypassing the
+    // check) fails the final-path verification and is deleted through its handle.
+    #[cfg(windows)]
+    #[test]
+    fn extracted_file_creation_refuses_a_planted_junction() {
+        let dir = fresh_dir("archive_junction");
+        let victim = dir.join("victim");
+        fs::create_dir_all(&victim).expect("victim dir");
+        let root = dir.join("root");
+        fs::create_dir_all(&root).expect("root dir");
+        std::os::windows::fs::symlink_dir(&victim, root.join("link")).expect("plant junction");
+
+        let refused = create_extracted_file(&root.join("link").join("evil.txt"), &root, None);
+        assert!(refused.is_err(), "junction target must be refused");
+        assert!(
+            !victim.join("evil.txt").exists(),
+            "nothing may be written through the junction"
+        );
+
+        // Bypass the ancestor check the way a swap between check and create would:
+        // the created handle's final path resolves outside the root, so verification
+        // fails and the just-created file is deleted through its handle.
+        let escaped = create_new_delete_capable(&root.join("link").join("escaped.txt"))
+            .expect("create through junction");
+        assert!(!verify_handle_inside_root(&escaped, &root));
+        assert!(delete_file_via_handle(&escaped));
+        drop(escaped);
+        assert!(
+            !victim.join("escaped.txt").exists(),
+            "the escaped file must be deleted through its handle"
+        );
+
+        // Control: a regular file below the root verifies inside it.
+        let inside = create_extracted_file(&root.join("ok.txt"), &root, None).expect("create");
+        assert!(verify_handle_inside_root(&inside, &root));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     // LG-027: extracted files are created exclusively. A pre-existing target (planted file
     // or symlink) must fail closed instead of being truncated/followed.
     #[test]
@@ -1224,7 +1495,7 @@ mod tests {
         let target = dir.join("victim.txt");
         fs::write(&target, b"user data").expect("seed");
 
-        let result = create_extracted_file(&target, None);
+        let result = create_extracted_file(&target, &dir, None);
         assert!(result.is_err(), "existing target must be refused");
         assert_eq!(
             fs::read(&target).expect("user file"),
@@ -1233,7 +1504,7 @@ mod tests {
         );
 
         let fresh = dir.join("fresh.txt");
-        assert!(create_extracted_file(&fresh, None).is_ok());
+        assert!(create_extracted_file(&fresh, &dir, None).is_ok());
         assert!(fresh.exists());
 
         let _ = fs::remove_dir_all(&dir);

@@ -153,6 +153,85 @@ fn strip_url_userinfo_extracts_credentials_and_cleans_the_url() {
     );
 }
 
+// Basic-auth decode order: the url parser splits username/password on the first
+// unencoded ':' BEFORE either side is percent-decoded, so an encoded separator
+// (%3A) inside a component can never become a spurious split, and non-UTF8
+// password bytes cannot corrupt the username.
+#[test]
+fn basic_auth_splits_before_decoding_percent_encoded_separators() {
+    let mut parsed = Url::parse("https://user%3Aname:pass@127.0.0.1:1/x.bin").expect("parse");
+    assert_eq!(
+        strip_url_userinfo(&mut parsed).as_deref(),
+        Some("Basic dXNlcjpuYW1lOnBhc3M="),
+        "username user%3Aname must decode to user:name, not split there"
+    );
+
+    let mut parsed = Url::parse("https://user:p%3Ass@127.0.0.1:1/x.bin").expect("parse");
+    assert_eq!(
+        strip_url_userinfo(&mut parsed).as_deref(),
+        Some("Basic dXNlcjpwOnNz"),
+        "password p%3Ass must stay password and decode to p:ss"
+    );
+
+    let mut parsed = Url::parse("https://user:p%FFss@127.0.0.1:1/x.bin").expect("parse");
+    assert_eq!(
+        strip_url_userinfo(&mut parsed).as_deref(),
+        Some("Basic dXNlcjpw77+9c3M="),
+        "a non-UTF8 password byte decodes lossily without moving the split"
+    );
+}
+
+// Fallback redaction for URLs the parser rejects: userinfo is masked (including
+// scheme-relative forms) and the fragment is dropped, like the parsed path.
+#[test]
+fn fallback_redaction_masks_userinfo_and_drops_the_fragment() {
+    assert_eq!(
+        redact_url_userinfo_fallback("https://user:pass@example.com/a.zip#download"),
+        "https://***@example.com/a.zip"
+    );
+    assert_eq!(
+        redact_url_userinfo_fallback("//user:pass@example.com/a.zip#download"),
+        "//***@example.com/a.zip"
+    );
+    assert_eq!(
+        redact_url_userinfo_fallback("https://example.com/a.zip#download"),
+        "https://example.com/a.zip",
+        "no userinfo: only the fragment goes"
+    );
+    assert_eq!(
+        redact_url_userinfo_fallback("https://example.com/pa@th.zip#download"),
+        "https://example.com/pa@th.zip",
+        "an @ in the path is not userinfo"
+    );
+    assert_eq!(redact_url_userinfo_fallback("not a url"), "not a url");
+
+    // Scheme-less credentials (referrer ingestion / legacy state scrub) are masked too.
+    assert_eq!(
+        redact_url_userinfo_fallback("user:pass@host/path#frag"),
+        "***@host/path"
+    );
+    // A literal @ inside the password: mask up to the LAST @ in the authority segment.
+    assert_eq!(
+        redact_url_userinfo_fallback("https://user:p@ss@host/a.zip"),
+        "https://***@host/a.zip"
+    );
+    // An @ that only appears after '?' or '/' is not userinfo: untouched.
+    assert_eq!(
+        redact_url_userinfo_fallback("https://host?user@x"),
+        "https://host?user@x"
+    );
+    assert_eq!(
+        redact_url_userinfo_fallback("host/pa@th#frag"),
+        "host/pa@th"
+    );
+
+    // Through the stored-URL path: an out-of-range port makes the parser reject the
+    // input, so the fallback must still mask the credentials and drop the fragment.
+    let (clean, auth) = sanitize_stored_url("https://user:pass@example.com:99999/a.zip#dl");
+    assert_eq!(clean, "https://***@example.com:99999/a.zip");
+    assert_eq!(auth, None);
+}
+
 #[test]
 fn stored_url_canonicalization_strips_fragment_userinfo_and_defaults() {
     // AIO P3-7: one canonical form for ingestion, duplicate lookup and the clipboard chip.
