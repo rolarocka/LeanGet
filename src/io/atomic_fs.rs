@@ -1198,19 +1198,19 @@ mod tests {
         let file = dir.join("sample.bin");
         fs::write(&file, b"hello").expect("write");
 
-        let _ = write_zone_identifier(
+        write_zone_identifier(
             &file,
             Some("https://example.com/page?token=SECRET123"),
             Some("https://cdn.example.com/file.bin?sig=XYZ999"),
-        );
+        )
+        .expect("write Zone.Identifier");
 
         let mut ads = OsString::from(file.as_os_str());
         ads.push(":Zone.Identifier");
-        if let Ok(text) = fs::read_to_string(PathBuf::from(ads)) {
-            assert!(text.contains("ZoneId=3"), "{text}");
-            assert!(!text.contains("SECRET123"), "{text}");
-            assert!(!text.contains("XYZ999"), "{text}");
-        }
+        let text = fs::read_to_string(PathBuf::from(ads)).expect("read Zone.Identifier stream");
+        assert!(text.contains("ZoneId=3"), "{text}");
+        assert!(!text.contains("SECRET123"), "{text}");
+        assert!(!text.contains("XYZ999"), "{text}");
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1235,50 +1235,50 @@ mod tests {
         let file = dir.join("sample.bin");
         fs::write(&file, b"hello").expect("write");
 
-        let _ = write_zone_identifier(
+        write_zone_identifier(
             &file,
             Some("https://example.com/page\r\nZoneId=0\r\nHostUrl=evil\0suffix"),
             None,
-        );
+        )
+        .expect("write Zone.Identifier");
 
         let mut ads = OsString::from(file.as_os_str());
         ads.push(":Zone.Identifier");
-        if let Ok(text) = fs::read_to_string(PathBuf::from(ads)) {
-            // CR/LF/NUL must not survive inside the written value, so no injected header line
-            // (`ZoneId=0`, `HostUrl=evil`) can appear.
-            assert!(!text.contains('\0'), "{text}");
-            let lines: Vec<&str> = text.split("\r\n").filter(|line| !line.is_empty()).collect();
-            assert_eq!(
-                lines
-                    .iter()
-                    .filter(|line| line.starts_with("ZoneId="))
-                    .count(),
-                1,
-                "{text}"
-            );
-            assert_eq!(
-                lines
-                    .iter()
-                    .filter(|line| line.starts_with("ReferrerUrl="))
-                    .count(),
-                1,
-                "{text}"
-            );
-            assert_eq!(
-                lines
-                    .iter()
-                    .filter(|line| line.starts_with("HostUrl="))
-                    .count(),
-                0,
-                "{text}"
-            );
-            assert!(
-                lines
-                    .iter()
-                    .all(|line| !line.chars().any(|c| c.is_control())),
-                "{text}"
-            );
-        }
+        let text = fs::read_to_string(PathBuf::from(ads)).expect("read Zone.Identifier stream");
+        // CR/LF/NUL must not survive inside the written value, so no injected header line
+        // (`ZoneId=0`, `HostUrl=evil`) can appear.
+        assert!(!text.contains('\0'), "{text}");
+        let lines: Vec<&str> = text.split("\r\n").filter(|line| !line.is_empty()).collect();
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|line| line.starts_with("ZoneId="))
+                .count(),
+            1,
+            "{text}"
+        );
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|line| line.starts_with("ReferrerUrl="))
+                .count(),
+            1,
+            "{text}"
+        );
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|line| line.starts_with("HostUrl="))
+                .count(),
+            0,
+            "{text}"
+        );
+        assert!(
+            lines
+                .iter()
+                .all(|line| !line.chars().any(|c| c.is_control())),
+            "{text}"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

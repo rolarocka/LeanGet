@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use leanget::config::{Config, PersistedState};
 use leanget::core::engine::DownloadEngine;
-use leanget::core::model::{AddDownloadRequest, DownloadStatus};
+use leanget::core::model::{AddDownloadRequest, DownloadId, DownloadItem, DownloadStatus};
 
 const FILE_SIZE: usize = 8 * 1024 * 1024;
 
@@ -309,5 +309,60 @@ async fn kill_mid_write_then_resume_completes_byte_identical_via_ranges() {
 
     drop(engine2);
     runtime2.shutdown_background();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// R11: deterministic normalization pin, independent of the drop-based test above (whose
+// in-process abort can land on Failed via the panic guard). A row persisted as
+// Downloading — exactly what a real SIGKILL leaves behind — must load via
+// PersistedState::load_from as Paused, every time.
+#[test]
+fn persisted_downloading_row_loads_as_paused() {
+    let dir = unique_dir("normalize");
+    let state_path = dir.join("state.toml");
+    let state = PersistedState {
+        items: vec![DownloadItem {
+            id: DownloadId(1),
+            url: "https://example.com/big.bin".into(),
+            filename: "big.bin".into(),
+            target_path: dir.join("big.bin"),
+            part_path: dir.join("big.bin.leanget.part"),
+            meta_path: dir.join("big.bin.leanget.meta"),
+            status: DownloadStatus::Downloading,
+            total_bytes: Some(1000),
+            downloaded_bytes: 500,
+            speed_bps: 12345,
+            eta_secs: Some(10),
+            supports_ranges: true,
+            etag: None,
+            last_modified: None,
+            referrer: None,
+            user_agent: None,
+            cookies: None,
+            had_cookies: false,
+            url_auth_header: None,
+            had_url_auth: false,
+            post_phase: None,
+            post_started_unix: None,
+            created_at_unix: 1,
+            segment_progress: Vec::new(),
+            expected_sha256: None,
+            sha256_verified: None,
+            sha256_error: None,
+            extract_error: None,
+            post_extract_done: false,
+        }],
+        ..Default::default()
+    };
+    state.save_to(&state_path).expect("save state");
+
+    let loaded = PersistedState::load_from(&state_path);
+    assert_eq!(loaded.items.len(), 1);
+    assert_eq!(
+        loaded.items[0].status,
+        DownloadStatus::Paused,
+        "a Downloading row persisted before a crash must load as Paused"
+    );
+
     let _ = std::fs::remove_dir_all(&dir);
 }
