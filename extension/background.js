@@ -19,6 +19,48 @@ const DEFAULT_SETTINGS = {
 };
 
 let altBypass = null; // { tabId, url, until } from the Alt+Clicked link
+// LG-R17-005: the bypass also lives in session storage so it survives an MV3
+// service-worker restart inside its 3 s window; eligibility.js re-checks
+// tab/url/expiry on every decision, so a stale record can never widen it.
+const ALT_BYPASS_KEY = "altBypass";
+
+function validAltBypassRecord(value) {
+  return (
+    !!value &&
+    typeof value === "object" &&
+    typeof value.tabId === "number" &&
+    value.tabId >= 0 &&
+    typeof value.url === "string" &&
+    isHttpUrl(value.url) &&
+    typeof value.until === "number" &&
+    Number.isFinite(value.until)
+  );
+}
+
+// RAM first; on a cold worker reload the persisted record (when shape-valid).
+// An expired record is dropped from storage; a tab/url mismatch is NOT dropped
+// here — eligibility decides per download, exactly as for the RAM record.
+async function loadPersistedAltBypass() {
+  if (altBypass) return altBypass;
+  try {
+    const stored = await chrome.storage.session.get({ [ALT_BYPASS_KEY]: null });
+    const record = stored ? stored[ALT_BYPASS_KEY] : null;
+    if (validAltBypassRecord(record)) {
+      if (record.until <= Date.now()) {
+        try {
+          await chrome.storage.session.remove(ALT_BYPASS_KEY);
+        } catch {
+          // Session storage unavailable: the expired record simply stays inert.
+        }
+        return null;
+      }
+      altBypass = record;
+    }
+  } catch {
+    // Session storage unavailable: proceed without the persisted bypass.
+  }
+  return altBypass;
+}
 // Last loaded settings; `null` until the first async load completes (cold worker wake).
 let cachedSettings = null;
 // Monotonic counter so an older async `getSettings()` resolution never clobbers a newer
@@ -51,6 +93,36 @@ async function refreshCachedSettings() {
   } catch {
     // Keep the previous cache (or null) so the next download retries the load.
   }
+}
+
+// LG-R17-006: a direct (non-refresh) settings read still goes through the
+// version bump, so its result is cached and guarded like every other load
+// instead of living only in a caller's local variable. If a newer load/update
+// won the race meanwhile, the cache is newer than `loaded` and wins; if the
+// cache is still empty, one refresh retry replaces the raced snapshot.
+async function readSettingsThroughVersionGuard() {
+  const version = ++settingsVersion;
+  const loaded = await getSettings();
+  if (version === settingsVersion) {
+    cachedSettings = loaded;
+    return loaded;
+  }
+  if (cachedSettings) return cachedSettings;
+  await refreshCachedSettings();
+  return cachedSettings ?? loaded;
+}
+
+// LG-R17-006: settings for the post-pause decision. `versionBeforePause` was
+// captured before the pre-pause decision; a moved version (popup toggle /
+// storage change landed while the download was being paused) or a cache that
+// was still a cold fallback (`null` at the first decision) forces a fresh
+// `refreshCachedSettings()` instead of deciding from the pre-pause snapshot.
+async function settingsForPostPauseDecision(versionBeforePause) {
+  if (!cachedSettings || settingsVersion !== versionBeforePause) {
+    await refreshCachedSettings();
+  }
+  if (cachedSettings) return cachedSettings;
+  return readSettingsThroughVersionGuard();
 }
 
 void refreshCachedSettings();
@@ -208,13 +280,22 @@ const BADGE_ERROR_COLOR = "#dc2626";
 const BADGE_DEFAULT_TITLE = "LeanGet";
 let badgeOperationChain = Promise.resolve();
 
-function withBadgeOperation(operation) {
+// LG-R17-009: one shared session-operation chain serializes every
+// session-storage read-modify-write (badge counter AND last-deny-reason), so
+// the latest outcome in call order always wins and no write can resurrect a
+// value a later operation already superseded. Callers inside an operation
+// must use the `*Unlocked` bodies, never these wrapped forms (deadlock).
+function withSessionOperation(operation) {
   const run = badgeOperationChain.then(operation, operation);
   badgeOperationChain = run.then(
     () => undefined,
     () => undefined
   );
   return run;
+}
+
+function withBadgeOperation(operation) {
+  return withSessionOperation(operation);
 }
 
 function formatBadgeCount(count) {
@@ -269,7 +350,16 @@ async function clearBadgeUnlocked() {
 async function isBadgeFeedbackEnabled() {
   if (cachedSettings) return cachedSettings.badgeFeedback !== false;
   await refreshCachedSettings();
-  return cachedSettings ? cachedSettings.badgeFeedback !== false : true;
+  if (cachedSettings) return cachedSettings.badgeFeedback !== false;
+  // LG-R17-006: the refresh failed or lost its version race but storage may
+  // still answer — a guarded direct read (which also populates the cache)
+  // beats defaulting to true when a stored `false` is detectable this way.
+  try {
+    const settings = await readSettingsThroughVersionGuard();
+    return !settings || settings.badgeFeedback !== false;
+  } catch {
+    return true;
+  }
 }
 
 async function flashBadgeUnlocked(text, color, acceptedCount, title) {
@@ -340,7 +430,10 @@ const LAST_DENY_REASON_KEY = "lastDenyReason";
 // UX-012: remember only the two user-actionable eligibility denials (site paused,
 // RB-35 private target) in session storage for the popup's one-line notice.
 // Global-off / below-min-size / Alt-bypass denials stay silent by design.
-async function rememberDenyReason(decisionArgs) {
+// LG-R17-009: remember/clear run as `*Unlocked` bodies on the shared
+// session-operation chain (see `withSessionOperation`), so a clear queued
+// after a remember cannot be overwritten by that remember's late write.
+async function rememberDenyReasonUnlocked(decisionArgs) {
   try {
     const code = LeanGetEligibility.denyReason(decisionArgs);
     if (code !== "site-paused" && code !== "private-target") return;
@@ -353,14 +446,22 @@ async function rememberDenyReason(decisionArgs) {
   }
 }
 
+function rememberDenyReason(decisionArgs) {
+  return withSessionOperation(() => rememberDenyReasonUnlocked(decisionArgs));
+}
+
 // A successful handoff supersedes the last denial: the popup must not keep
 // telling the user a download was "not taken" after downloads flow again.
-async function clearLastDenyReason() {
+async function clearLastDenyReasonUnlocked() {
   try {
     await chrome.storage.session.remove(LAST_DENY_REASON_KEY);
   } catch {
     // Session storage unavailable: the stale notice simply survives this session.
   }
+}
+
+function clearLastDenyReason() {
+  return withSessionOperation(clearLastDenyReasonUnlocked);
 }
 
 async function restoreBadgeUnlocked() {
@@ -446,6 +547,12 @@ chrome.downloads.onCreated.addListener(async (item) => {
 
   // Decide before pausing: pausing and resuming a download that LeanGet ignores can break
   // non-resumable transfers (single-use tokens) even though Chrome never hands it to us.
+  // LG-R17-006: capture the settings version before this first decision so a
+  // change landing during the pause below is detected before the second one.
+  // LG-R17-005: on a cold worker the RAM bypass is null — load the persisted
+  // record first (eligibility still applies its tab/url/expiry checks).
+  const versionBeforePause = settingsVersion;
+  const effectiveAltBypass = await loadPersistedAltBypass();
   const decisionBeforePause = {
     settings: cachedSettings,
     targetUrl,
@@ -454,7 +561,7 @@ chrome.downloads.onCreated.addListener(async (item) => {
     downloadUrl: item.url,
     tabId: item.tabId,
     now: Date.now(),
-    altBypass,
+    altBypass: effectiveAltBypass,
   };
   const eligibleBeforePause = LeanGetEligibility.shouldIntercept(decisionBeforePause);
   if (!eligibleBeforePause) {
@@ -492,22 +599,10 @@ chrome.downloads.onCreated.addListener(async (item) => {
   // `sendNative`) must NOT resume Chrome's copy (LeanGet may have queued it).
   let nativeResp = null;
   try {
-    let settings = cachedSettings;
-    if (!settings) {
-      const version = ++settingsVersion;
-      const loaded = await getSettings();
-      if (version === settingsVersion) {
-        cachedSettings = loaded;
-        settings = loaded;
-      } else if (cachedSettings) {
-        settings = cachedSettings;
-      } else {
-        // The version raced (a newer refresh/`onChanged` won) but the cache is still
-        // null, so `loaded` is a pre-change snapshot: re-read once, fresh, instead of
-        // deciding eligibility from the stale load.
-        settings = await getSettings();
-      }
-    }
+    // LG-R17-006: refresh first when the version moved during the pause or the
+    // first decision used the cold (`null`) fallback cache; a still-empty
+    // cache goes through the version-guarded read that also populates it.
+    const settings = await settingsForPostPauseDecision(versionBeforePause);
     const decision = {
       settings,
       targetUrl,
@@ -618,7 +713,21 @@ const messageRouter = LeanGetRouter.createRouter({
   flashBadge,
   setAltBypass: (value) => {
     altBypass = value;
+    // LG-R17-005: persist alongside RAM so an SW restart inside the 3 s
+    // window still honors the bypass (`loadPersistedAltBypass`).
+    try {
+      void Promise.resolve(
+        chrome.storage.session.set({ [ALT_BYPASS_KEY]: value })
+      ).catch(() => {
+        // Session storage unavailable: the RAM bypass still applies.
+      });
+    } catch {
+      // Session storage unavailable: the RAM bypass still applies.
+    }
   },
+  // LG-R17-007: the popup badge reset lands on the same serialized chain as
+  // flashes, so a reset arriving mid-flash cannot be resurrected by it.
+  resetBadge: () => withBadgeOperation(clearBadgeUnlocked),
   pingTimeoutMs: PING_TIMEOUT_MS,
   userAgent: navigator.userAgent || null,
   now: () => Date.now(),

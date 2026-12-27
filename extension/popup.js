@@ -15,20 +15,19 @@ function normalizeHost(rawUrl) {
   }
 }
 
-async function initPopup() {
-  const enabledEl = document.getElementById("enabled");
-  const badgeFeedbackEl = document.getElementById("badge-feedback");
-  const minSizeEl = document.getElementById("min-size");
-  const siteRowEl = document.getElementById("site-row");
-  const siteLabelEl = document.getElementById("site-label");
-  const siteDisabledEl = document.getElementById("site-disabled");
-  const hostStatusEl = document.getElementById("host-status");
-  const extIdEl = document.getElementById("ext-id");
-  const copyIdBtn = document.getElementById("copy-id");
-
-  // Opening the popup acknowledges the queued downloads: reset the session counter.
-  // Bounded race: a background flash already in flight when the popup resets can
-  // rewrite the old count+delta once; every later flash reads fresh storage.
+// LG-R17-007: the badge reset goes through the service worker, which runs it
+// inside the same serialized chain as its flashes — a direct popup write could
+// be overwritten by a flash read-modify-write already in flight. The direct
+// writes below are a fallback ONLY for when `sendMessage` fails (no ack): the
+// SW is unreachable while the popup is open only in rare teardown cases, and
+// opening the popup normally wakes the worker so the message lands.
+async function resetBadgeThroughWorker() {
+  try {
+    const resp = await chrome.runtime.sendMessage({ type: "reset_badge" });
+    if (resp && resp.ok === true) return;
+  } catch {
+    // Fall through to the direct-write fallback.
+  }
   try {
     await chrome.storage.session.set({ badgeCount: 0 });
   } catch {
@@ -44,6 +43,22 @@ async function initPopup() {
   } catch {
     // Ignore badge clear errors.
   }
+}
+
+async function initPopup() {
+  const enabledEl = document.getElementById("enabled");
+  const badgeFeedbackEl = document.getElementById("badge-feedback");
+  const minSizeEl = document.getElementById("min-size");
+  const siteRowEl = document.getElementById("site-row");
+  const siteLabelEl = document.getElementById("site-label");
+  const siteDisabledEl = document.getElementById("site-disabled");
+  const hostStatusEl = document.getElementById("host-status");
+  const extIdEl = document.getElementById("ext-id");
+  const copyIdBtn = document.getElementById("copy-id");
+
+  // Opening the popup acknowledges the queued downloads: reset the session
+  // counter via the worker (LG-R17-007), serialized against in-flight flashes.
+  await resetBadgeThroughWorker();
 
   extIdEl.textContent = chrome.runtime.id;
 
@@ -59,22 +74,9 @@ async function initPopup() {
   badgeFeedbackEl.addEventListener("change", async () => {
     await chrome.storage.local.set({ badgeFeedback: badgeFeedbackEl.checked });
     if (!badgeFeedbackEl.checked) {
-      // Off means no counter and no flashes: clear any live badge right away.
-      try {
-        await chrome.storage.session.set({ badgeCount: 0 });
-      } catch {
-        // Ignore session reset errors.
-      }
-      try {
-        await chrome.action.setBadgeText({ text: "" });
-      } catch {
-        // Ignore badge clear errors.
-      }
-      try {
-        await chrome.action.setTitle({ title: "LeanGet" });
-      } catch {
-        // Ignore badge title reset errors.
-      }
+      // Off means no counter and no flashes: clear any live badge right away
+      // (through the worker chain like the popup-open reset, LG-R17-007).
+      await resetBadgeThroughWorker();
     }
   });
 
@@ -104,6 +106,9 @@ async function initPopup() {
         if (!siteDisabledEl.checked) {
           // Un-pausing supersedes a recorded site-paused denial: clear the
           // popup's "last download not taken" notice along with the pause.
+          // LG-R17-009: this stays a direct remove (not routed through the
+          // worker chain): ordering against a worker-side remember/clear is
+          // last-writer-by-time, which is acceptable for a one-line notice.
           try {
             await chrome.storage.session.remove("lastDenyReason");
           } catch {

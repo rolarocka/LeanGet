@@ -17,6 +17,7 @@
       sendNative,
       flashBadge,
       setAltBypass,
+      resetBadge,
       pingTimeoutMs,
       userAgent,
       now,
@@ -40,6 +41,24 @@
       }
       if (!senderApi.isExtensionPage(sender, runtimeId, extensionBaseUrl)) {
         return false;
+      }
+      if (message && message.type === "reset_badge") {
+        // LG-R17-007: popup-only (extension-page gate above). The worker runs
+        // the reset inside its serialized badge chain and answers only after
+        // it landed, so the popup can tell a handled reset from a fallback.
+        if (typeof resetBadge !== "function") return false;
+        (async () => {
+          try {
+            await resetBadge();
+            sendResponse({ ok: true });
+          } catch (err) {
+            sendResponse({
+              ok: false,
+              error: err instanceof Error ? err.message : String(err),
+            });
+          }
+        })();
+        return true;
       }
       if (message && message.type === "ping") {
         (async () => {
