@@ -23,10 +23,14 @@ const INITIAL_PROBE_TIMEOUT_SECS: u64 = 3;
 const DISCOVERY_TIMEOUT_SECS: u64 = 8;
 /// Must exceed LeanGet's own startup-hold window (10 s) and stay below the extension's timeout.
 const PIPE_EXCHANGE_TIMEOUT_SECS: u64 = 15;
-/// Worst case one forward attempt can wait. `NATIVE_TIMEOUT_MS` in `extension/background.js`
-/// must stay above this total (enforced by `extension/timeout.test.js` and
-/// `worst_case_host_budget_stays_below_the_extension_timeout`). Test-only because the runtime
-/// path uses the three named budgets directly.
+/// Worst case one forward attempt can wait: the sum of the three stage budgets
+/// (initial probe + discovery + pipe exchange = 26 s). Per-attempt overshoot past a stage
+/// deadline (the 50 ms poll sleeps, a final attempt finishing just past its deadline, the
+/// 300 ms discovery attempts) stays well under 1 s and is absorbed by the 4 s margin to the
+/// extension's 30 s timeout, so it is not added as a separate term here. `NATIVE_TIMEOUT_MS`
+/// in `extension/background.js` must stay above this total (enforced by
+/// `extension/timeout.test.js` and `worst_case_host_budget_stays_below_the_extension_timeout`).
+/// Test-only because the runtime path uses the three named budgets directly.
 #[cfg(test)]
 const WORST_CASE_BUDGET_SECS: u64 =
     INITIAL_PROBE_TIMEOUT_SECS + DISCOVERY_TIMEOUT_SECS + PIPE_EXCHANGE_TIMEOUT_SECS;
@@ -103,12 +107,30 @@ fn run() -> Result<(), String> {
     if payload_has_line_break(&payload) {
         return Err("native message contains an unescaped line break".to_string());
     }
+    // F3: defense in depth before forwarding (the length cap already ran in
+    // `read_native_message`): only a JSON object may reach the pipe.
+    if !payload_is_json_object(&payload) {
+        return Err("native message is not a JSON object".to_string());
+    }
     let response = forward_with_discovery(&payload).map_err(ForwardError::into_message)?;
     write_native_message(response.as_bytes())
 }
 
 fn payload_has_line_break(payload: &[u8]) -> bool {
     payload.iter().any(|byte| matches!(byte, b'\n' | b'\r'))
+}
+
+/// F3: the trimmed payload must parse as a JSON object before it is forwarded.
+fn payload_is_json_object(payload: &[u8]) -> bool {
+    let is_space = |byte: &u8| matches!(byte, b' ' | b'\t' | b'\r' | b'\n');
+    let start = payload.iter().position(|b| !is_space(b)).unwrap_or(payload.len());
+    let end = payload
+        .iter()
+        .rposition(|b| !is_space(b))
+        .map(|index| index + 1)
+        .unwrap_or(start);
+    serde_json::from_slice::<serde_json::Value>(&payload[start..end])
+        .is_ok_and(|value| value.is_object())
 }
 
 fn read_native_message(reader: &mut impl Read) -> Result<Vec<u8>, String> {
@@ -158,21 +180,58 @@ fn published_pipe_name() -> Option<String> {
     valid_pipe_name(name).then(|| name.to_string())
 }
 
-/// Connects to the published pipe, launching LeanGet if no instance is running yet. Only a
-/// `NotRunning` outcome triggers the launch/retry path; a `Fatal` outcome (bad server identity or
-/// a failed exchange after connecting) is reported straight back to the browser.
-fn forward_with_discovery(payload: &[u8]) -> Result<String, ForwardError> {
-    if let Some(name) = published_pipe_name() {
-        match classify_probe(forward_to_pipe(
-            &name,
-            payload,
-            Duration::from_secs(INITIAL_PROBE_TIMEOUT_SECS),
-            false,
-        )) {
-            ProbeOutcome::Done(response) => return Ok(response),
-            ProbeOutcome::Abort(message) => return Err(ForwardError::Fatal(message)),
-            ProbeOutcome::Retry => {}
+/// F8a: retries `probe` within `budget` while it reports `NotRunning` (no published name or
+/// pipe not found yet). Each attempt receives the remaining budget, so a busy pipe waits out
+/// the rest of the initial-probe budget inside that one attempt (the pre-F8a semantics of the
+/// single 3 s `open_pipe_with_retry` call) instead of classifying `ConnectFailed` after a
+/// short fixed slice. The first success, `ConnectFailed` or `Fatal` ends the loop at once,
+/// so only a budget-expired `NotRunning` may trigger a launch by the caller.
+fn probe_initial_within_budget<F>(budget: Duration, mut probe: F) -> ProbeOutcome
+where
+    F: FnMut(Duration) -> Result<String, ForwardError>,
+{
+    let deadline = Instant::now() + budget;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return ProbeOutcome::Retry;
         }
+        match classify_probe(probe(remaining)) {
+            outcome @ (ProbeOutcome::Done(_) | ProbeOutcome::Abort(_)) => return outcome,
+            ProbeOutcome::Retry => {
+                if Instant::now() >= deadline {
+                    return ProbeOutcome::Retry;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+    }
+}
+
+/// Connects to the published pipe, launching LeanGet if no instance is running yet. Only a
+/// budget-expired `NotRunning` outcome triggers the launch/retry path; a `Fatal` outcome (bad
+/// server identity or a failed exchange after connecting) is reported straight back to the browser.
+fn forward_with_discovery(payload: &[u8]) -> Result<String, ForwardError> {
+    // F8a: a transient listener gap (name published but pipe not bound yet, or the name
+    // appearing a moment later) must not spawn a spurious leanget.exe that then pops
+    // ShowMain. Probe within the existing initial-probe budget first; each attempt gets the
+    // remaining budget as its open timeout, so a pipe that stays busy (another exchange in
+    // flight) waits out the budget inside that attempt before any ConnectFailed verdict.
+    // The no-name path returns NotRunning immediately and the budget loop re-reads the
+    // discovery file after its poll sleep. A ConnectFailed or Fatal classification aborts
+    // immediately and never launches (unchanged).
+    match probe_initial_within_budget(
+        Duration::from_secs(INITIAL_PROBE_TIMEOUT_SECS),
+        |remaining| match published_pipe_name() {
+            Some(name) => forward_to_pipe(&name, payload, remaining, true),
+            None => Err(ForwardError::NotRunning(
+                "LeanGet did not publish an IPC pipe".to_string(),
+            )),
+        },
+    ) {
+        ProbeOutcome::Done(response) => return Ok(response),
+        ProbeOutcome::Abort(message) => return Err(ForwardError::Fatal(message)),
+        ProbeOutcome::Retry => {}
     }
 
     launch_leanget_if_needed().map_err(ForwardError::Fatal)?;
@@ -274,9 +333,10 @@ fn run_with_timeout<T: Send + 'static>(
     }
 }
 
-/// Opens the pipe, retrying while it is busy. On the initial probe (`retry_not_found == false`) a
-/// missing pipe is reported immediately as `NotRunning` instead of waiting out the timeout; after
-/// launching LeanGet, the pipe may simply not exist yet, so that case keeps retrying.
+/// Opens the pipe, retrying while it is busy until `timeout`. With `retry_not_found`, a missing
+/// pipe also keeps retrying until the deadline (both the initial-probe budget loop in
+/// `forward_with_discovery` and the post-launch discovery loop rely on that); without it, a
+/// missing pipe is reported immediately as `NotRunning`.
 fn open_pipe_with_retry(
     pipe_name: &str,
     timeout: Duration,
@@ -557,6 +617,96 @@ mod tests {
         assert!(!payload_has_line_break(br#"{"cmd":"ping"}"#));
         assert!(payload_has_line_break(b"{\"cmd\":\"ping\"}\n"));
         assert!(payload_has_line_break(b"{\"cmd\":\"ping\"}\r\n"));
+    }
+
+    #[test]
+    fn only_json_object_payloads_are_forwardable() {
+        // F3: trimmed payload must be a JSON object; anything else is refused before forwarding.
+        assert!(payload_is_json_object(br#"{"cmd":"ping"}"#));
+        assert!(payload_is_json_object(b"  {\"cmd\":\"ping\"}  "));
+        assert!(!payload_is_json_object(b"not json"));
+        assert!(!payload_is_json_object(br#"["ping"]"#));
+        assert!(!payload_is_json_object(br#""ping""#));
+        assert!(!payload_is_json_object(b""));
+    }
+
+    #[test]
+    fn initial_probe_retries_not_running_until_the_pipe_appears_within_budget() {
+        // F8a: not-found inside the budget is retried, so no spurious launch happens.
+        use std::cell::Cell;
+        let attempts = Cell::new(0u32);
+        let outcome = probe_initial_within_budget(Duration::from_secs(5), |_remaining| {
+            attempts.set(attempts.get() + 1);
+            if attempts.get() < 3 {
+                Err(ForwardError::NotRunning("pipe not found yet".to_string()))
+            } else {
+                Ok("{\"ok\":true}".to_string())
+            }
+        });
+        assert!(
+            matches!(outcome, ProbeOutcome::Done(ref response) if response.contains("\"ok\":true")),
+            "{outcome:?}"
+        );
+        assert_eq!(attempts.get(), 3);
+    }
+
+    #[test]
+    fn initial_probe_only_reports_retry_after_the_budget_expires() {
+        // F8a: a persistently missing pipe yields Retry (launch allowed) only at budget expiry.
+        let started = Instant::now();
+        let outcome = probe_initial_within_budget(Duration::from_millis(120), |_remaining| {
+            Err(ForwardError::NotRunning("still missing".to_string()))
+        });
+        assert!(matches!(outcome, ProbeOutcome::Retry), "{outcome:?}");
+        assert!(started.elapsed() >= Duration::from_millis(120));
+    }
+
+    #[test]
+    fn initial_probe_aborts_immediately_on_connect_failed_without_launching() {
+        // F8a preserved rule: ConnectFailed aborts on the first attempt and never launches.
+        use std::cell::Cell;
+        let attempts = Cell::new(0u32);
+        let outcome = probe_initial_within_budget(Duration::from_secs(5), |_remaining| {
+            attempts.set(attempts.get() + 1);
+            Err(ForwardError::ConnectFailed("access denied".to_string()))
+        });
+        assert!(
+            matches!(outcome, ProbeOutcome::Abort(ref message) if message == "access denied"),
+            "{outcome:?}"
+        );
+        assert_eq!(attempts.get(), 1);
+    }
+
+    #[test]
+    fn initial_probe_hands_each_attempt_the_remaining_budget() {
+        // Busy semantics live inside one attempt: it may consume up to the remaining budget
+        // (here the full initial budget on the first call, within clock-reading slack), so a
+        // pipe busy longer than any short slice no longer aborts as ConnectFailed early.
+        use std::cell::RefCell;
+        let budget = Duration::from_secs(5);
+        let remainings = RefCell::new(Vec::new());
+        let outcome = probe_initial_within_budget(budget, |remaining| {
+            remainings.borrow_mut().push(remaining);
+            if remainings.borrow().len() < 2 {
+                Err(ForwardError::NotRunning("pipe not found yet".to_string()))
+            } else {
+                Ok("{\"ok\":true}".to_string())
+            }
+        });
+        assert!(matches!(outcome, ProbeOutcome::Done(_)), "{outcome:?}");
+        let remainings = remainings.borrow();
+        assert_eq!(remainings.len(), 2);
+        assert!(
+            remainings[0] <= budget && remainings[0] >= budget - Duration::from_millis(10),
+            "first attempt must receive the full remaining budget, got {:?}",
+            remainings[0]
+        );
+        assert!(
+            remainings[1] < remainings[0],
+            "later attempts receive only what is left: {:?} then {:?}",
+            remainings[0],
+            remainings[1]
+        );
     }
 
     #[test]

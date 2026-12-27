@@ -9,7 +9,8 @@
 use std::path::Path;
 
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_INSUFFICIENT_BUFFER, HANDLE, HLOCAL, LocalFree, SetLastError,
+    CloseHandle, ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_DATA, HANDLE, HLOCAL, LocalFree,
+    SetLastError,
 };
 use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
 use windows::Win32::Security::{
@@ -208,7 +209,12 @@ fn sid_to_string(sid: PSID) -> Result<String, windows::core::Error> {
         ConvertSidToStringSidW(sid, &mut sid_string)?;
         let result = match sid_string.to_string() {
             Ok(text) => Ok(text),
-            Err(_) => Err(windows::core::Error::from_win32()),
+            Err(_) => {
+                // PWSTR conversion is not a Win32 call, so `from_win32()` could carry a
+                // stale ERROR_SUCCESS; pin a deterministic code like `token_info_buffer`.
+                SetLastError(ERROR_INVALID_DATA);
+                Err(windows::core::Error::from_win32())
+            }
         };
         let _ = LocalFree(Some(HLOCAL(sid_string.0.cast())));
         result

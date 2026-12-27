@@ -23,8 +23,8 @@ use leanget::core::model::{AddDownloadRequest, DownloadId, DownloadStatus};
 use leanget::io::diag;
 use leanget::io::ipc::{
     HandlerSlot, IpcCommand, IpcError, IpcResponse, IpcServer, discard_stale_discovery_file,
-    generate_pipe_name, published_pipe_name, send_ipc_command_with_timeout, try_claim_pipe_name,
-    unpublish_pipe_name, valid_claim_is_stale,
+    generate_pipe_name, pipe_name_is_live, published_pipe_name, remove_stale_valid_claim,
+    send_ipc_command_with_timeout, try_claim_pipe_name, unpublish_pipe_name, valid_claim_is_stale,
 };
 use leanget::io::persist::ConfigPersister;
 use leanget::io::win32_shell;
@@ -240,6 +240,9 @@ fn claim_single_instance(cli: &CliArgs) -> InstanceRole {
     // One global deadline across attempts: a wedged forward must not burn a
     // fresh 5 s per retry and stall startup for 15 s.
     let global_deadline = Instant::now() + Duration::from_secs(5);
+    // Set only on the stale-claim path after that claim was actually removed, so the
+    // post-claim re-check below knows which previous owner to probe again before binding.
+    let mut stale_old_name: Option<String> = None;
     for _attempt in 0..3 {
         let deadline = global_deadline;
         if let Some(existing) = published_pipe_name() {
@@ -248,7 +251,14 @@ fn claim_single_instance(cli: &CliArgs) -> InstanceRole {
                 ForwardOutcome::Rejected(reason) => return InstanceRole::ForwardFailed(reason),
                 ForwardOutcome::Stale => {
                     // Crashed owner: drop only that exact claim, then race for a fresh name.
-                    unpublish_pipe_name(&existing);
+                    // P2-1: `remove_stale_valid_claim` re-checks pipe liveness immediately
+                    // before removing; if the owner resumed and bound its pipe in the
+                    // meantime, leave the claim alone and fall through to the normal
+                    // forward/retry path on the next attempt instead of stealing it.
+                    if !remove_stale_valid_claim(&existing) {
+                        continue;
+                    }
+                    stale_old_name = Some(existing);
                 }
             }
         } else if discard_stale_discovery_file() {
@@ -265,6 +275,24 @@ fn claim_single_instance(cli: &CliArgs) -> InstanceRole {
         };
         match try_claim_pipe_name(&pipe_name) {
             Ok(true) => {
+                // P2-1 post-claim re-check (stale path only): the previous owner may have
+                // bound its pipe between our removal and our claim. If it is live now,
+                // release our fresh claim and forward to it instead of binding a second
+                // primary. The residual window after this probe is bounded by the
+                // published-name re-verification in `main` after binding.
+                if let Some(old_name) = stale_old_name.as_deref()
+                    && pipe_name_is_live(old_name)
+                {
+                    unpublish_pipe_name(&pipe_name);
+                    return match forward_to_running(old_name, &forward_cmd, deadline) {
+                        ForwardOutcome::Delivered => InstanceRole::AlreadyRunning,
+                        ForwardOutcome::Rejected(reason) => InstanceRole::ForwardFailed(reason),
+                        ForwardOutcome::Stale => InstanceRole::ForwardFailed(
+                            "the previous instance appeared and vanished again before the command could be delivered"
+                                .to_string(),
+                        ),
+                    };
+                }
                 return match IpcServer::start_early(&pipe_name) {
                     Ok((server, slot)) => {
                         let _ = OWNED_PIPE.set(pipe_name.clone());
