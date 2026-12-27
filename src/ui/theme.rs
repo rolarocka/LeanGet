@@ -55,6 +55,8 @@ pub struct ThemeTokens {
     pub primary_bg: Hsla,
     pub primary_hover: Hsla,
     pub primary_fg: Hsla,
+    /// Status colours, also used as text on `bg`/`surface`/`surface_alt`; lifted to >= 4.5:1
+    /// against all three during resolution (preset hues unchanged where they already pass).
     pub success: Hsla,
     pub warning: Hsla,
     pub danger: Hsla,
@@ -335,6 +337,27 @@ impl ThemeTokens {
         let control_border_hex =
             ensure_contrast_hex(n.border, &[surface_hex, surface_alt_hex], 2.0, is_dark);
         let accent_text_hex = ensure_contrast_hex(accent_hex, &canvas, 4.5, is_dark);
+        // Status colours double as small text (badges, hash chip, error labels), so they get
+        // the same AA lift as the text tokens; on the preset bases they already pass and the
+        // lift is a no-op.
+        let success_hex = ensure_contrast_hex(
+            if is_dark { 0x34d399 } else { 0x1a7f37 },
+            &canvas,
+            4.5,
+            is_dark,
+        );
+        let warning_hex = ensure_contrast_hex(
+            if is_dark { 0xfbbf24 } else { 0x8a5a00 },
+            &canvas,
+            4.5,
+            is_dark,
+        );
+        let danger_hex = ensure_contrast_hex(
+            if is_dark { 0xf87171 } else { 0xcf222e },
+            &canvas,
+            4.5,
+            is_dark,
+        );
         let (primary_bg_hex, primary_hover_hex) = match custom_accent {
             Some(hex) => (hex, shift_hex(hex, true, 0.18)),
             None => primary_button_hexes(accent, is_dark),
@@ -360,9 +383,9 @@ impl ThemeTokens {
             primary_bg: rgb(primary_bg_hex).into(),
             primary_hover: rgb(primary_hover_hex).into(),
             primary_fg: rgb(primary_fg_hex).into(),
-            success: rgb(if is_dark { 0x34d399 } else { 0x1a7f37 }).into(),
-            warning: rgb(if is_dark { 0xfbbf24 } else { 0x8a5a00 }).into(),
-            danger: rgb(if is_dark { 0xf87171 } else { 0xcf222e }).into(),
+            success: rgb(success_hex).into(),
+            warning: rgb(warning_hex).into(),
+            danger: rgb(danger_hex).into(),
             progress_track: rgb(progress_track_hex).into(),
             selection_bg,
         }
@@ -729,8 +752,11 @@ mod tests {
 
     #[test]
     fn custom_backgrounds_keep_text_and_progress_visible() {
+        // `#475569`/`#8A94A6` are mid-luminance: the fixed status hues fail AA on them
+        // unlifted (danger vs `#475569` surface_alt is ~2.2:1), so the lift in
+        // `resolve_palette_with_custom` is what makes the status asserts below pass.
         for bg in [
-            "#151515", "#0B0B14", "#0F172A", "#1B1B1F", "#F6F7F9", "#FFFFFF",
+            "#151515", "#0B0B14", "#0F172A", "#1B1B1F", "#F6F7F9", "#FFFFFF", "#475569", "#8A94A6",
         ] {
             for is_dark_mode in [true, false] {
                 let t = ThemeTokens::resolve_with_custom(
@@ -759,7 +785,49 @@ mod tests {
                     "control border on alt for {bg}: {:.2}",
                     ratio(t.control_border, t.surface_alt)
                 );
+                for (name, fg) in [
+                    ("success", t.success),
+                    ("warning", t.warning),
+                    ("danger", t.danger),
+                ] {
+                    for (surface, bg_color) in [
+                        ("bg", t.bg),
+                        ("surface", t.surface),
+                        ("surface_alt", t.surface_alt),
+                    ] {
+                        assert!(
+                            ratio(fg, bg_color) >= 4.5,
+                            "{name} on {surface} for {bg}: {:.2}",
+                            ratio(fg, bg_color)
+                        );
+                    }
+                }
             }
+        }
+        // The SHA chip renders `accent_text` as small text; a dark custom accent on a
+        // mid-luminance custom background must still land at AA through that token.
+        let t = ThemeTokens::resolve_with_custom(
+            ThemeMode::OledDark,
+            AccentColor::Sky,
+            ContrastMode::Default,
+            Some("#003E92"),
+            Some("#475569"),
+        );
+        for (surface, bg_color) in [
+            ("bg", t.bg),
+            ("surface", t.surface),
+            ("surface_alt", t.surface_alt),
+        ] {
+            assert!(
+                ratio(t.accent_text, bg_color) >= 4.5,
+                "custom accent_text on {surface}: {:.2}",
+                ratio(t.accent_text, bg_color)
+            );
+            assert!(
+                ratio(t.danger, bg_color) >= 4.5,
+                "danger on {surface} with custom accent: {:.2}",
+                ratio(t.danger, bg_color)
+            );
         }
     }
 

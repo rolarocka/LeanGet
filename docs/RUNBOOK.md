@@ -361,6 +361,16 @@ attempt's error is kept in the log only (`a_successful_window_retry_is_not_repor
 > mirrors GPUI's calls is in `%TEMP%\dxprobe` (`dxprobe.exe`); run it inside the sandbox to see
 > which single call fails.
 
+**No screen-reader names in GPUI 0.2.2 (checked 2026-12-27, R11 slice D).** The vendored
+gpui-0.2.2 sources expose no accessibility surface: no role/name/label setters on elements
+(`div`, `Stateful<Div>`, icon buttons), and no UIA/MSAA/AT-SPI/AccessKit bridge in the
+platform layer (the only "msaa" hits are MSAA antialiasing textures). `.tooltip(...)` is a
+visual hover aid, not announced by assistive tech, and `EntityInputHandler` is text-input
+plumbing, not a11y. Icon-only controls (mini pause/expand/hide, row delete via
+`row_icon_button`) therefore have no accessible name at runtime; they rely on their hover
+tooltip plus the keyboard focus ring. Revisit when GPUI ships an a11y API - do not fake
+names with invisible text, which screen readers in this stack cannot reach either.
+
 ## 10. Decisions and open items
 
 - UI review (2026-11-28) was applied except: the "two blues" finding was withdrawn (primary button
