@@ -692,7 +692,30 @@ impl MainView {
             return;
         }
         match parse_speed_limit_mb(raw) {
-            Ok(bps) => self.apply_speed_limit(bps, cx),
+            Ok(bps) => {
+                // LG-R18-007: a tiny positive value is silently raised to
+                // MIN_CUSTOM_LIMIT_BPS by the parser; surface that on the
+                // speed error/notice line instead. That line only renders
+                // inside the open speed menu, which `apply_speed_limit`
+                // closes — so for the raised case keep the menu open with
+                // the notice (the floored limit is already applied) and
+                // leave focus on the input rather than restoring the pill.
+                let raised = raw
+                    .trim()
+                    .replace(',', ".")
+                    .parse::<f64>()
+                    .is_ok_and(|mb_s| {
+                        mb_s > 0.0
+                            && ((mb_s * 1024.0 * 1024.0).round() as u64) < MIN_CUSTOM_LIMIT_BPS
+                    });
+                self.apply_speed_limit(bps, cx);
+                if raised {
+                    self.show_speed_menu = true;
+                    self.speed_input_error = Some("Minimum speed limit is 10 KiB/s".to_string());
+                    self.pending_focus_restore = None;
+                    cx.notify();
+                }
+            }
             Err(msg) => {
                 self.speed_input_error = Some(msg);
                 cx.notify();
