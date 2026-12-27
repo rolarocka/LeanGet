@@ -101,6 +101,29 @@
     return sameUrl(altBypass.url, targetUrl) || sameUrl(altBypass.url, downloadUrl);
   }
 
+  // LG-R18-008: single minSizeMB parser shared by the popup (input validation) and
+  // the worker (stored-value fallback) so the two never drift apart again. The popup
+  // default and the worker default are both DEFAULT_MIN_SIZE_MB (1 MB); an invalid
+  // stored value falls back to it, never to silent 0 (which intercepts everything).
+  // MAX_MIN_SIZE_MB (10 GiB) is the sane cap: a threshold above it would make every
+  // known-size download "below-min-size" forever, so over-cap input is rejected
+  // (keeping the previous valid value) instead of being stored.
+  const DEFAULT_MIN_SIZE_MB = 1;
+  const MAX_MIN_SIZE_MB = 10240;
+
+  // Returns the parsed MB number (0..=MAX, fractions allowed), or `null` when the
+  // value is not a finite, non-negative number within the cap. Accepts numbers and
+  // numeric strings (the popup input reads as a string); everything else — null,
+  // undefined, booleans, objects, "", "abc", NaN, ±Infinity (incl. 1e999), negatives,
+  // over-cap — is invalid. 0 is valid and means "intercept at any known size".
+  function parseMinSizeMB(value) {
+    if (typeof value !== "number" && typeof value !== "string") return null;
+    if (typeof value === "string" && value.trim() === "") return null;
+    const n = Number(value);
+    if (!Number.isFinite(n) || n < 0 || n > MAX_MIN_SIZE_MB) return null;
+    return n;
+  }
+
   // Why a download is NOT intercepted, or `null` when it is. `shouldIntercept` is exactly
   // `denyReason(...) === null`; the code lets the worker surface the two user-actionable
   // denials (site paused, RB-35 private target) without inventing reasons for the silent
@@ -131,7 +154,9 @@
     if (isLocalOrPrivateHost(targetUrl || "") && !isLocalOrPrivateHost(referrer || "")) {
       return "private-target";
     }
-    const minBytes = Math.max(0, Number(settings.minSizeMB) || 0) * 1024 * 1024;
+    // LG-R18-008: an invalid stored minSizeMB falls back to the shared default
+    // (1 MB), not to 0 — same rule the popup and worker settings loads apply.
+    const minBytes = (parseMinSizeMB(settings.minSizeMB) ?? DEFAULT_MIN_SIZE_MB) * 1024 * 1024;
     // Unknown size (-1 in Chromium, or 0 in tests/fallbacks) is intercepted; only known-small downloads are skipped.
     if (typeof totalBytes === "number" && totalBytes > 0 && totalBytes < minBytes) {
       return "below-min-size";
@@ -154,7 +179,7 @@
     return DENY_REASON_TEXT[code] || "";
   }
 
-  const api = { normalizeHost, isLocalOrPrivateHost, shouldIntercept, altBypassApplies, denyReason, denyReasonText };
+  const api = { normalizeHost, isLocalOrPrivateHost, shouldIntercept, altBypassApplies, denyReason, denyReasonText, parseMinSizeMB, DEFAULT_MIN_SIZE_MB, MAX_MIN_SIZE_MB };
   root.LeanGetEligibility = api;
   if (typeof module !== "undefined" && module.exports) {
     module.exports = api;

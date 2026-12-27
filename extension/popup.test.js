@@ -7,11 +7,13 @@
 const assert = require("node:assert");
 
 global.LeanGetProtocol = require("./protocol.js");
+global.LeanGetEligibility = require("./eligibility.js");
 const {
   MAX_RENDER_LINKS,
   formatSendLabel,
   formatQueuedText,
   hostFailureStatusText,
+  resolveMinSizeInput,
 } = require("./popup.js");
 
 // Send button: visible-selected vs total selected.
@@ -55,5 +57,16 @@ assert.strictEqual(hostFailureStatusText({ ok: false }, "Batch send failed."), "
 
 // renderLinks DOM cap matches the router/content cap of 200.
 assert.strictEqual(MAX_RENDER_LINKS, 200);
+
+// LG-R18-008: min-size input resolves through the shared eligibility parser;
+// invalid entries are rejected with a hint (previous value kept), never stored as 0.
+assert.deepStrictEqual(resolveMinSizeInput("2"), { ok: true, value: 2, hint: "" });
+assert.deepStrictEqual(resolveMinSizeInput(0), { ok: true, value: 0, hint: "" });
+for (const raw of ["abc", "", -1, "1e999", 10241]) {
+  const resolved = resolveMinSizeInput(raw);
+  assert.strictEqual(resolved.ok, false, `rejected ${JSON.stringify(raw)}`);
+  assert.strictEqual(resolved.value, null);
+  assert.match(resolved.hint, /0 to 10240 MB/);
+}
 
 console.log("popup.test.js: ok");

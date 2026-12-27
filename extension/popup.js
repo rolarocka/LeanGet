@@ -49,6 +49,7 @@ async function initPopup() {
   const enabledEl = document.getElementById("enabled");
   const badgeFeedbackEl = document.getElementById("badge-feedback");
   const minSizeEl = document.getElementById("min-size");
+  const minSizeHintEl = document.getElementById("min-size-hint");
   const siteRowEl = document.getElementById("site-row");
   const siteLabelEl = document.getElementById("site-label");
   const siteDisabledEl = document.getElementById("site-disabled");
@@ -65,7 +66,15 @@ async function initPopup() {
   const settings = await chrome.storage.local.get(DEFAULT_SETTINGS);
   enabledEl.checked = Boolean(settings.enabled);
   badgeFeedbackEl.checked = settings.badgeFeedback !== false;
-  minSizeEl.value = String(settings.minSizeMB ?? 1);
+  // LG-R18-008: an invalid stored value shows the shared default (1 MB), never a
+  // silent 0, and says so; `lastValidMinSizeMB` is what a rejected edit reverts to.
+  const storedMinSize = resolveMinSizeInput(settings.minSizeMB);
+  let lastValidMinSizeMB = storedMinSize.ok ? storedMinSize.value : DEFAULT_SETTINGS.minSizeMB;
+  minSizeEl.value = String(lastValidMinSizeMB);
+  if (!storedMinSize.ok && minSizeHintEl) {
+    minSizeHintEl.textContent = `Stored min size was invalid — showing ${DEFAULT_SETTINGS.minSizeMB} MB.`;
+    minSizeHintEl.style.display = "block";
+  }
 
   enabledEl.addEventListener("change", async () => {
     await chrome.storage.local.set({ enabled: enabledEl.checked });
@@ -81,9 +90,25 @@ async function initPopup() {
   });
 
   minSizeEl.addEventListener("change", async () => {
-    const val = Math.max(0, Number(minSizeEl.value) || 0);
-    minSizeEl.value = String(val);
-    await chrome.storage.local.set({ minSizeMB: val });
+    // LG-R18-008: reject non-finite/negative/over-cap instead of storing silent 0.
+    // The previous valid value stays stored and is restored into the field; the
+    // hint names the accepted range (cap from eligibility.js, the shared parser).
+    const resolved = resolveMinSizeInput(minSizeEl.value);
+    if (!resolved.ok) {
+      minSizeEl.value = String(lastValidMinSizeMB);
+      if (minSizeHintEl) {
+        minSizeHintEl.textContent = resolved.hint;
+        minSizeHintEl.style.display = "block";
+      }
+      return;
+    }
+    lastValidMinSizeMB = resolved.value;
+    minSizeEl.value = String(resolved.value);
+    if (minSizeHintEl) {
+      minSizeHintEl.textContent = "";
+      minSizeHintEl.style.display = "none";
+    }
+    await chrome.storage.local.set({ minSizeMB: resolved.value });
   });
 
   try {
@@ -181,6 +206,24 @@ function matchesPattern(entry, rawFilter) {
 // --- Pure status helpers (unit-tested in popup.test.js) ---
 
 const MAX_RENDER_LINKS = 200;
+
+// LG-R18-008: popup-side view of the shared eligibility.js parser. Returns
+// { ok:true, value } for a valid entry, or { ok:false, value:null, hint } with the
+// visible rejection text. Without eligibility.js loaded (Node tests that only stub
+// protocol.js) every input resolves invalid rather than silently becoming 0.
+function resolveMinSizeInput(raw) {
+  const api = typeof LeanGetEligibility !== "undefined" ? LeanGetEligibility : null;
+  const max = api && typeof api.MAX_MIN_SIZE_MB === "number" ? api.MAX_MIN_SIZE_MB : 10240;
+  const parsed = api ? api.parseMinSizeMB(raw) : null;
+  if (parsed === null) {
+    return {
+      ok: false,
+      value: null,
+      hint: `Enter a number from 0 to ${max} MB — keeping the previous value.`,
+    };
+  }
+  return { ok: true, value: parsed, hint: "" };
+}
 
 function formatSendLabel(visibleSelected, totalSelected) {
   return visibleSelected === totalSelected
@@ -440,5 +483,6 @@ if (typeof module !== "undefined" && module.exports) {
     hostFailureStatusText,
     matchesCategory,
     matchesPattern,
+    resolveMinSizeInput,
   };
 }
