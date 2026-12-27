@@ -149,6 +149,7 @@ async fn finalize_abort_during_rename_backoff_returns_paused_and_keeps_part() {
     while !ready.load(Ordering::SeqCst) {
         std::thread::sleep(Duration::from_millis(1));
     }
+    let (_tx, running_rx) = watch::channel(StopReason::Running);
     let (_returned, result) = finalize_on_disk(
         &engine.state,
         item,
@@ -156,6 +157,7 @@ async fn finalize_abort_during_rename_backoff_returns_paused_and_keeps_part() {
         &shutting_down,
         &power_firing,
         &final_flush_done,
+        &running_rx,
     );
     release_holder.store(true, Ordering::SeqCst);
     holder.join().expect("holder thread");
@@ -1913,6 +1915,7 @@ async fn finalize_on_disk_keeps_meta_on_metadata_error() {
     let shutting_down = Arc::new(AtomicBool::new(false));
     let power_firing = Arc::new(AtomicBool::new(false));
     let final_flush_done = Arc::new(AtomicBool::new(false));
+    let (_tx, running_rx) = watch::channel(StopReason::Running);
     let (_returned, result) = finalize_on_disk(
         &engine.state,
         item,
@@ -1920,6 +1923,7 @@ async fn finalize_on_disk_keeps_meta_on_metadata_error() {
         &shutting_down,
         &power_firing,
         &final_flush_done,
+        &running_rx,
     );
     match result {
         Err(TaskAbort::Failed(msg)) => assert!(
@@ -1932,5 +1936,188 @@ async fn finalize_on_disk_keeps_meta_on_metadata_error() {
         meta_path.exists(),
         ".meta must not be deleted on metadata() error"
     );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// LG-R16-001: the resume decision must use the `.part` length re-stat'ed
+// after the probe, not the snapshot taken before it. A `.part` that shrinks
+// or disappears between the original stat and the decision fails the gate
+// (fresh-start arm discards meta + part) instead of resuming into
+// zero-filled gaps.
+#[tokio::test]
+async fn resume_gate_uses_fresh_part_len_not_the_pre_probe_snapshot() {
+    let dir = fresh_dir("resume_restat");
+    let part_path = dir.join("payload.bin.leanget.part");
+    fs::write(&part_path, b"0123456789").expect("write part");
+    let meta = PartMeta {
+        url: "https://example.com/payload.bin".to_string(),
+        etag: None,
+        last_modified: None,
+        total_bytes: Some(10),
+        supports_ranges: true,
+        segments: Vec::new(),
+    };
+    assert!(
+        resume_meta_matches_part_len(&meta, fresh_part_len_of(part_path.clone()).await),
+        "untouched .part of meta length resumes"
+    );
+    fs::write(&part_path, b"four").expect("truncate part");
+    assert!(
+        !resume_meta_matches_part_len(&meta, fresh_part_len_of(part_path.clone()).await),
+        "shrunk .part must not resume against the stale length"
+    );
+    fs::remove_file(&part_path).expect("delete part");
+    assert!(
+        !resume_meta_matches_part_len(&meta, fresh_part_len_of(part_path.clone()).await),
+        "deleted .part must not resume"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// LG-R16-003: the hash/extract cancel watcher must also fire on a
+// shutdown/flush gate (polled, since gates are plain atomics), while a plain
+// Pause still never sets the flag (LG-001) and a later explicit cancel does.
+#[tokio::test]
+async fn cancel_watcher_fires_on_gate_but_not_on_pause() {
+    async fn flag_within(flag: &AtomicBool, timeout: Duration) -> bool {
+        let deadline = std::time::Instant::now() + timeout;
+        while std::time::Instant::now() < deadline {
+            if flag.load(Ordering::SeqCst) {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        flag.load(Ordering::SeqCst)
+    }
+
+    let (tx, rx) = watch::channel(StopReason::Running);
+    let flag = Arc::new(AtomicBool::new(false));
+    let gate = Arc::new(AtomicBool::new(false));
+    let watcher = spawn_cancel_watcher(&rx, Arc::clone(&flag), vec![Arc::clone(&gate)]);
+    tx.send(StopReason::Pause).expect("send Pause");
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    assert!(
+        !flag.load(Ordering::SeqCst),
+        "Pause must never cancel post-processing (LG-001)"
+    );
+    gate.store(true, Ordering::SeqCst);
+    assert!(
+        flag_within(&flag, Duration::from_secs(2)).await,
+        "a fired gate must set the cancel flag within a poll tick"
+    );
+    let _ = tokio::time::timeout(Duration::from_secs(2), watcher).await;
+
+    let (tx, rx) = watch::channel(StopReason::Running);
+    let flag = Arc::new(AtomicBool::new(false));
+    let watcher = spawn_cancel_watcher(&rx, Arc::clone(&flag), Vec::new());
+    tx.send(StopReason::Pause).expect("send Pause");
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert!(
+        !flag.load(Ordering::SeqCst),
+        "Pause alone must not set the flag"
+    );
+    tx.send(StopReason::CancelPostProcessing)
+        .expect("send explicit cancel");
+    assert!(
+        flag_within(&flag, Duration::from_secs(2)).await,
+        "an explicit cancel after a Pause must still set the flag"
+    );
+    let _ = tokio::time::timeout(Duration::from_secs(2), watcher).await;
+}
+
+// LG-R16-004: a Pause claimed before finalize must publish nothing, remove
+// any claim placeholder/marker, and leave .part/.meta intact.
+#[tokio::test]
+async fn finalize_with_pause_claimed_publishes_nothing_and_keeps_part() {
+    let dir = fresh_dir("finalize_pause");
+    let engine = engine_for(&dir, |_| {});
+    let mut item = item_for_hash("payload.bin");
+    item.target_path = dir.join("payload.bin");
+    item.part_path = dir.join("payload.bin.leanget.part");
+    item.meta_path = dir.join("payload.bin.leanget.meta");
+    item.total_bytes = Some(16);
+    let target_path = item.target_path.clone();
+    let part_path = item.part_path.clone();
+    let meta_path = item.meta_path.clone();
+    let marker = DownloadEngine::claim_marker_for(&target_path);
+    fs::write(&part_path, b"complete payload").expect("write part");
+    fs::write(&meta_path, b"meta").expect("write meta");
+
+    let shutting_down = Arc::new(AtomicBool::new(false));
+    let power_firing = Arc::new(AtomicBool::new(false));
+    let final_flush_done = Arc::new(AtomicBool::new(false));
+    let (_tx, pause_rx) = watch::channel(StopReason::Pause);
+    let (_returned, result) = finalize_on_disk(
+        &engine.state,
+        item,
+        false,
+        &shutting_down,
+        &power_firing,
+        &final_flush_done,
+        &pause_rx,
+    );
+    assert!(
+        matches!(result, Err(TaskAbort::Paused)),
+        "pause during finalize must surface as Paused"
+    );
+    assert_eq!(
+        fs::read(&part_path).expect("part read"),
+        b"complete payload",
+        ".part must stay intact"
+    );
+    assert!(meta_path.exists(), ".meta must stay intact");
+    assert!(!target_path.exists(), "nothing may be published");
+    assert!(!marker.exists(), "no claim marker may linger");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// LG-R16-002: `recycle_after_extract` is computed before the extraction
+// persist; a cancel claimed while held at the post-extract gate (watcher
+// already aborted) must still keep the archive on disk.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recycle_is_skipped_when_cancelled_after_extract_persist() {
+    let dir = fresh_dir("recycle_cancel_after_extract");
+    let source = dir.join("source.bin");
+    write_test_zip(&source, &[("inner.txt", b"inner payload")], &[]);
+    let body = fs::read(&source).expect("zip bytes");
+    let digest = crate::core::hash::compute_sha256_hex(&source).expect("digest");
+    let (url, _log, _server) = spawn_script_server(ranged_handler(body.clone(), "")).await;
+    let engine = engine_for(&dir, |cfg| {
+        cfg.auto_extract_zip = true;
+        cfg.recycle_archive_after_extract = true;
+    });
+    let gate = Arc::new(PostProcessingGate::default());
+    *engine.post_extract_gate.lock().expect("gate") = Some(Arc::clone(&gate));
+    engine
+        .add_download(AddDownloadRequest {
+            url,
+            filename: Some("bundle.zip".to_string()),
+            expected_sha256: Some(digest),
+            ..Default::default()
+        })
+        .expect("add");
+    tokio::time::timeout(Duration::from_secs(10), gate.reached.notified())
+        .await
+        .expect("extraction outcome persisted");
+
+    let id = engine.snapshot().items[0].id;
+    engine.cancel_post_processing(id);
+    gate.release.notify_one();
+    {
+        let engine = Arc::clone(&engine);
+        tokio::task::spawn_blocking(move || engine.wait_for_active_tasks(Duration::from_secs(10)))
+            .await
+            .expect("waiter");
+    }
+
+    assert!(
+        dir.join("bundle").join("inner.txt").is_file(),
+        "extraction itself completed before the cancel"
+    );
+    assert!(
+        dir.join("bundle.zip").exists(),
+        "archive must be kept when the cancel lands before the recycle"
+    );
+    drop(engine);
     let _ = fs::remove_dir_all(&dir);
 }

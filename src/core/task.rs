@@ -89,34 +89,69 @@ impl Drop for TaskPanicGuard {
     }
 }
 
+/// Current `.part` length, stat'ed off the Tokio worker (LG-007) so the
+/// resume gate never trusts a snapshot taken before the probe round-trip.
+async fn fresh_part_len_of(part_path: PathBuf) -> Option<u64> {
+    tokio::task::spawn_blocking(move || fs::metadata(&part_path).ok().map(|md| md.len()))
+        .await
+        .unwrap_or(None)
+}
+
+/// LG-R16-001: a persisted meta may only resume when the `.part` length
+/// re-stat'ed immediately before the resume decision still equals the meta's
+/// claimed total. A shrunk/deleted `.part` (fresh length `None` or mismatched)
+/// fails closed into the fresh-start path, which discards meta and `.part`.
+fn resume_meta_matches_part_len(meta: &PartMeta, fresh_len: Option<u64>) -> bool {
+    fresh_len.is_some_and(|len| meta.total_bytes == Some(len))
+}
+
+/// How often the cancel watcher re-reads the gate atomics. The shutdown /
+/// power / final-flush gates are plain `Arc<AtomicBool>`s polled everywhere in
+/// the engine — there is no watch/notify wakeup to select on — so the watcher
+/// polls them on this tick alongside (not instead of) the stop-reason watch.
+const CANCEL_WATCHER_GATE_POLL: Duration = Duration::from_millis(200);
+
 /// Sets `flag` as soon as the task's post-processing is explicitly cancelled
-/// (`CancelPostProcessing`/`CancelRemove`): the blocking hash/extract workers poll it
-/// between chunks. `Pause` deliberately does not set the flag (LG-001): quitting or
-/// pausing everything must let a running hash/extract finish instead of silently
-/// skipping it. A stop already signalled before the watcher starts is caught by the
-/// initial borrow check.
+/// (`CancelPostProcessing`/`CancelRemove`) or a shutdown/final-flush/power
+/// gate fires: the blocking hash/extract workers poll it between chunks.
+/// `Pause` deliberately does not set the flag (LG-001): quitting or pausing
+/// everything must let a running hash/extract finish instead of silently
+/// skipping it — the gate poll must therefore never treat `Pause` as a cancel.
+/// A stop or gate already signalled before the watcher starts is caught by the
+/// initial check. LG-R16-003: without the gate poll, quitting mid-extract
+/// still published the extraction (or orphaned its staging) after the final
+/// flush because the watcher only ever observed the watch channel.
 fn spawn_cancel_watcher(
     cancel_rx: &watch::Receiver<StopReason>,
     flag: Arc<AtomicBool>,
+    gates: Vec<Arc<AtomicBool>>,
 ) -> tokio::task::JoinHandle<()> {
     let mut rx = cancel_rx.clone();
     tokio::spawn(async move {
-        let stopped = |rx: &watch::Receiver<StopReason>| {
+        let explicit_cancel = |rx: &watch::Receiver<StopReason>| {
             matches!(
                 *rx.borrow(),
                 StopReason::CancelPostProcessing | StopReason::CancelRemove
             )
         };
-        // Loop until an explicit cancel: a plain Pause (quit / pause-all) is
-        // seen first and must not end the watch, or a later explicit cancel of
-        // the still-running hash/extract would never set the flag.
+        let gate_fired =
+            |gates: &[Arc<AtomicBool>]| gates.iter().any(|gate| gate.load(Ordering::SeqCst));
+        // Loop until an explicit cancel or a fired gate: a plain Pause
+        // (quit / pause-all) is seen first and must not end the watch, or a
+        // later explicit cancel of the still-running hash/extract would never
+        // set the flag.
         loop {
-            if stopped(&rx) {
+            if explicit_cancel(&rx) || gate_fired(&gates) {
                 flag.store(true, Ordering::SeqCst);
                 return;
             }
-            if rx.changed().await.is_err() {
-                return;
+            tokio::select! {
+                changed = rx.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                }
+                _ = tokio::time::sleep(CANCEL_WATCHER_GATE_POLL) => {}
             }
         }
     })
@@ -320,12 +355,7 @@ impl DownloadEngine {
 
         // One blocking probe serves both questions (exists + length): no
         // synchronous metadata call on the Tokio worker (LG-007).
-        let part_len: Option<u64> = {
-            let part_path = item.part_path.clone();
-            tokio::task::spawn_blocking(move || fs::metadata(&part_path).ok().map(|md| md.len()))
-                .await
-                .unwrap_or(None)
-        };
+        let part_len: Option<u64> = fresh_part_len_of(item.part_path.clone()).await;
         let existing_meta = load_part_meta_async(item.meta_path.clone())
             .await
             .filter(|m| m.url == item.url && part_len.is_some());
@@ -342,6 +372,16 @@ impl DownloadEngine {
             StopReason::CancelRemove => return Err(TaskAbort::Removed),
             StopReason::Running | StopReason::CancelPostProcessing => {}
         }
+
+        // LG-R16-001: `part_len` predates the probe round-trip, during which
+        // the `.part` may have shrunk or vanished. Re-stat immediately before
+        // the resume decision (and the `set_len` reserve below, which is only
+        // reached on the resume arm) and re-filter the meta against the fresh
+        // length: a mismatch discards the meta into the fresh-start arm
+        // exactly like a stale meta already does. The stale snapshot must
+        // never justify resuming into zero-filled gaps.
+        let fresh_len = fresh_part_len_of(item.part_path.clone()).await;
+        let existing_meta = existing_meta.filter(|m| resume_meta_matches_part_len(m, fresh_len));
 
         // Update filename from Content-Disposition only if starting fresh (no existing .part).
         if existing_meta.is_none()
@@ -423,7 +463,7 @@ impl DownloadEngine {
             Some(m)
                 if can_resume_meta(&m, &probe)
                     && m.segments_form_partition()
-                    && part_len == m.total_bytes
+                    && resume_meta_matches_part_len(&m, fresh_len)
                     && Self::validate_relink_probe(&probe, m.total_bytes).is_ok() =>
             {
                 m
@@ -614,6 +654,11 @@ impl DownloadEngine {
         let shutdown_flag = Arc::clone(&self.shutting_down);
         let power_flag = Arc::clone(&self.power_firing);
         let flush_flag = Arc::clone(&self.final_flush_done);
+        // LG-R16-004: the blocking finalize must also observe user
+        // Pause/CancelRemove, not only the quit/power/flush gates — a pause
+        // claimed while the claim/MOTW/rename checkpoints run previously
+        // still published the file.
+        let finalize_cancel_rx = cancel_rx.clone();
         let (finalized, outcome) = tokio::task::spawn_blocking(move || {
             finalize_on_disk(
                 &state,
@@ -622,6 +667,7 @@ impl DownloadEngine {
                 &shutdown_flag,
                 &power_flag,
                 &flush_flag,
+                &finalize_cancel_rx,
             )
         })
         .await
@@ -745,6 +791,18 @@ impl DownloadEngine {
             .await
     }
 
+    /// The gate atomics the cancel watchers poll (LG-R16-003): final flush,
+    /// shutdown and a firing power action all abort a running hash/extract
+    /// cooperatively so the row stays Finalizing instead of publishing
+    /// post-processing work after the quit/flush boundary.
+    fn cancelling_gates(&self) -> Vec<Arc<AtomicBool>> {
+        vec![
+            Arc::clone(&self.final_flush_done),
+            Arc::clone(&self.shutting_down),
+            Arc::clone(&self.power_firing),
+        ]
+    }
+
     /// SHA-256 verification and auto-extraction of a finished file. Failures are reported on the
     /// row (hash) or logged (extraction); neither turns the download into a failed one.
     /// Only an explicit post-processing cancel (`CancelPostProcessing`, LG-001) or a removal
@@ -842,7 +900,8 @@ impl DownloadEngine {
             self.sync_item_metadata(item);
             let verify_path = item.target_path.clone();
             let flag = Arc::new(AtomicBool::new(false));
-            let watcher = spawn_cancel_watcher(cancel_rx, Arc::clone(&flag));
+            let watcher =
+                spawn_cancel_watcher(cancel_rx, Arc::clone(&flag), self.cancelling_gates());
             let hash_flag = Arc::clone(&flag);
             let hashed = tokio::task::spawn_blocking(move || {
                 // Open once through the verified handle and hash through it; the handle
@@ -932,7 +991,8 @@ impl DownloadEngine {
                 host_url: Some(item.url.clone()),
             });
             let flag = Arc::new(AtomicBool::new(false));
-            let watcher = spawn_cancel_watcher(cancel_rx, Arc::clone(&flag));
+            let watcher =
+                spawn_cancel_watcher(cancel_rx, Arc::clone(&flag), self.cancelling_gates());
             let extract_flag = Arc::clone(&flag);
             let extract_path = archive_path.clone();
             // Reuse the handle the hash verdict was computed through; only a resumed
@@ -1028,7 +1088,17 @@ impl DownloadEngine {
                     gate.release.notified().await;
                 }
             }
-            if recycle_after_extract {
+            // LG-R16-002: `recycle_after_extract` was computed before the
+            // persist await above (and the test gate), while the watcher was
+            // aborted after extraction — a cancel/gate claimed in that window
+            // must still win. Recheck immediately before spawning the recycle;
+            // when fired, the archive stays on disk for inspection.
+            if recycle_after_extract && is_cancelled() {
+                crate::io::diag::note(&format!(
+                    "recycle after extract skipped for {}: cancelled before recycle; archive kept",
+                    archive_path.display()
+                ));
+            } else if recycle_after_extract {
                 // SHFileOperationW is synchronous shell work; keep it off the
                 // 2-worker runtime like the hash/extract steps above.
                 // LG-R13-002 accepted residual: between the extraction handle's
@@ -1267,14 +1337,24 @@ fn finalize_on_disk(
     shutting_down: &AtomicBool,
     power_firing: &AtomicBool,
     final_flush_done: &AtomicBool,
+    cancel_rx: &watch::Receiver<StopReason>,
 ) -> (DownloadItem, Result<(), TaskAbort>) {
     // Quit, a firing power action, or the completed final flush all mean
     // "do not publish now": the .part + meta stay on disk and the next
-    // start re-finalizes from the persisted Finalizing state.
+    // start re-finalizes from the persisted Finalizing state. LG-R16-004:
+    // a user Pause/CancelRemove folds into the same checkpoints — finalize
+    // itself removes only the claim placeholder + marker and publishes
+    // nothing; a CancelRemove still surfaces as Paused here because
+    // `run_download_task` re-reads the stop reason under the state lock and
+    // removes the row (and, by its own cleanup, part/meta) itself.
     let aborted = || {
         shutting_down.load(Ordering::SeqCst)
             || power_firing.load(Ordering::SeqCst)
             || final_flush_done.load(Ordering::SeqCst)
+            || matches!(
+                *cancel_rx.borrow(),
+                StopReason::Pause | StopReason::CancelRemove
+            )
     };
     if aborted() {
         return (item, Err(TaskAbort::Paused));
@@ -1323,6 +1403,15 @@ fn finalize_on_disk(
     // LG-R13-013: surface (do not change outcome) an overlong final target
     // while long paths are disabled; shortening is an R15+ decision.
     crate::io::long_path::note_if_overlong_path(&item.target_path);
+    // LG-R16-004: a pause/cancel/gate claimed during the claim above must
+    // stop before the MOTW write: drop only our placeholder + marker and
+    // leave .part/.meta untouched for the next start.
+    if aborted() {
+        let marker = DownloadEngine::claim_marker_for(&item.target_path);
+        let _ = fs::remove_file(&item.target_path);
+        let _ = fs::remove_file(&marker);
+        return (pre_claim_item, Err(TaskAbort::Paused));
+    }
     if write_motw {
         // LG-022: one retry (after 100 ms) for a transient AV/indexer lock on
         // the ADS, then a visible log line. Non-NTFS targets keep working;
