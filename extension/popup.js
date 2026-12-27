@@ -126,6 +126,19 @@ async function initPopup() {
   hostStatusEl.textContent = hostState.text;
   hostStatusEl.className = hostState.cls;
   hostStatusEl.title = hostState.title;
+
+  // UX-012: one-line notice for the last download eligibility denied for a
+  // user-actionable reason (site paused / RB-35), recorded by the worker.
+  try {
+    const denyEl = document.getElementById("last-deny-status");
+    const stored = await chrome.storage.session.get({ lastDenyReason: "" });
+    if (denyEl && stored.lastDenyReason) {
+      denyEl.textContent = `Last download not taken: ${stored.lastDenyReason}`;
+      denyEl.style.display = "block";
+    }
+  } catch {
+    // Ignore session-storage errors.
+  }
 }
 
 const EXT_CATS = {
@@ -151,6 +164,53 @@ function matchesPattern(entry, rawFilter) {
   return hay.includes(q);
 }
 
+// --- Pure status helpers (unit-tested in popup.test.js) ---
+
+const MAX_RENDER_LINKS = 200;
+
+function formatSendLabel(visibleSelected, totalSelected) {
+  return visibleSelected === totalSelected
+    ? `Send (${totalSelected})`
+    : `Send (${visibleSelected} visible · ${totalSelected} total)`;
+}
+
+// "Queued X of Y (Z local/private skipped, W over 200 cap skipped)" — the skipped
+// parenthetical appears only for the kinds that actually dropped items. Y counts
+// everything the send was asked to take (attempted + router-dropped), so the
+// denominator stays honest when the router pre-filtered the batch.
+function formatQueuedText(accepted, attemptedTotal, resp) {
+  const droppedLocal =
+    resp && typeof resp.droppedLocal === "number" && resp.droppedLocal > 0 ? resp.droppedLocal : 0;
+  const droppedOverCap =
+    resp && typeof resp.droppedOverCap === "number" && resp.droppedOverCap > 0
+      ? resp.droppedOverCap
+      : 0;
+  if (droppedLocal === 0 && droppedOverCap === 0) {
+    return `Queued ${accepted} of ${attemptedTotal} downloads in LeanGet.`;
+  }
+  const skipped = [];
+  if (droppedLocal > 0) skipped.push(`${droppedLocal} local/private skipped`);
+  if (droppedOverCap > 0) skipped.push(`${droppedOverCap} over 200 cap skipped`);
+  return `Queued ${accepted} of ${attemptedTotal + droppedLocal + droppedOverCap} (${skipped.join(", ")})`;
+}
+
+// UX-012: host-caused send failures read as the protocol.js host text
+// ("Update LeanGet" / "Host offline") instead of a bare error string; anything
+// else (e.g. "No valid HTTP/HTTPS URLs selected") keeps the caller's fallback.
+function hostFailureStatusText(resp, fallback) {
+  const error = resp && typeof resp.error === "string" ? resp.error : "";
+  const looksHost =
+    error.includes("Update LeanGet") ||
+    /timed out|native|host|empty response|receiving end|connection/i.test(error);
+  if (looksHost && typeof LeanGetProtocol !== "undefined") {
+    const hostState = LeanGetProtocol.describeHost(resp);
+    if (hostState && hostState.text) {
+      return hostState.text === error ? hostState.text : `${hostState.text}: ${error}`;
+    }
+  }
+  return fallback;
+}
+
 async function initBatchGrabber(activeTab) {
   const scanBtn = document.getElementById("scan-links");
   const panelEl = document.getElementById("grab-panel");
@@ -173,13 +233,15 @@ async function initBatchGrabber(activeTab) {
   }
 
   function updateSendLabel() {
-    sendBtn.textContent = `Send (${selected.size})`;
+    const visibleSelected = visibleLinks().filter((l) => selected.has(l.url)).length;
+    sendBtn.textContent = formatSendLabel(visibleSelected, selected.size);
   }
 
   function renderLinks() {
     listEl.textContent = "";
     const items = visibleLinks();
-    for (const item of items) {
+    const rendered = items.slice(0, MAX_RENDER_LINKS);
+    for (const item of rendered) {
       const row = document.createElement("label");
       row.className = "grab-item";
       const cb = document.createElement("input");
@@ -196,6 +258,12 @@ async function initBatchGrabber(activeTab) {
       row.appendChild(cb);
       row.appendChild(text);
       listEl.appendChild(row);
+    }
+    if (items.length > MAX_RENDER_LINKS) {
+      const more = document.createElement("div");
+      more.className = "grab-item";
+      more.textContent = `+${items.length - MAX_RENDER_LINKS} more`;
+      listEl.appendChild(more);
     }
     updateSendLabel();
   }
@@ -268,10 +336,21 @@ async function initBatchGrabber(activeTab) {
       if (resp && resp.ok === true) {
         const total = resp.count ?? chosen.length;
         const accepted = typeof resp.accepted === "number" ? resp.accepted : total;
+        const hasDrops =
+          (typeof resp.droppedLocal === "number" && resp.droppedLocal > 0) ||
+          (typeof resp.droppedOverCap === "number" && resp.droppedOverCap > 0);
         if (accepted < total) {
           statusEl.className = "status err";
-          statusEl.textContent =
-            resp.error || `Queued ${accepted} of ${total} downloads in LeanGet.`;
+          // Mirror the ok:false path: deselect exactly the queued URLs so "Send"
+          // again completes only the missing rest instead of re-queueing accepted ones.
+          const queued = Array.isArray(resp.queuedUrls) ? resp.queuedUrls : [];
+          for (const url of queued) selected.delete(url);
+          if (queued.length > 0) renderLinks();
+          const base = formatQueuedText(accepted, total, resp);
+          statusEl.textContent = resp.error ? `${base} ${resp.error}` : base;
+        } else if (hasDrops) {
+          statusEl.className = "status ok";
+          statusEl.textContent = formatQueuedText(accepted, total, resp);
         } else {
           statusEl.className = "status ok";
           statusEl.textContent = `Queued ${accepted} downloads in LeanGet.`;
@@ -285,14 +364,22 @@ async function initBatchGrabber(activeTab) {
           renderLinks();
           const reported =
             typeof resp.accepted === "number" ? resp.accepted : queued.length;
-          statusEl.textContent = `Queued ${reported} of ${resp.count}. ${resp.error} The rest stays selected.`;
+          const base = formatQueuedText(reported, resp.count, resp);
+          statusEl.textContent = `${base}${resp.error ? ` ${resp.error}` : ""} The rest stays selected.`;
         } else {
-          statusEl.textContent = resp?.error || "Batch send failed.";
+          statusEl.textContent = hostFailureStatusText(
+            resp,
+            resp?.error || "Batch send failed."
+          );
         }
       }
     } catch (err) {
       statusEl.className = "status err";
-      statusEl.textContent = err instanceof Error ? err.message : String(err) || "Batch send failed.";
+      const message = err instanceof Error ? err.message : String(err);
+      statusEl.textContent = hostFailureStatusText(
+        { ok: false, error: message },
+        message || "Batch send failed."
+      );
     } finally {
       sending = false;
       sendBtn.disabled = false;
@@ -300,12 +387,25 @@ async function initBatchGrabber(activeTab) {
   });
 }
 
-document.addEventListener("DOMContentLoaded", async () => {
-  await initPopup();
-  try {
-    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-    await initBatchGrabber(tab);
-  } catch {
-    await initBatchGrabber(null);
-  }
-});
+if (typeof document !== "undefined") {
+  document.addEventListener("DOMContentLoaded", async () => {
+    await initPopup();
+    try {
+      const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+      await initBatchGrabber(tab);
+    } catch {
+      await initBatchGrabber(null);
+    }
+  });
+}
+
+if (typeof module !== "undefined" && module.exports) {
+  module.exports = {
+    MAX_RENDER_LINKS,
+    formatSendLabel,
+    formatQueuedText,
+    hostFailureStatusText,
+    matchesCategory,
+    matchesPattern,
+  };
+}

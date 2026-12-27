@@ -194,4 +194,23 @@ const ownSender = { id: RUNTIME_ID };
   assert.strictEqual(links[0].label, "Text label");
 }
 
+// --- SEC-004: label fallback strips bidi/control chars like cleanDownloadName ---
+{
+  const bidi = String.fromCharCode(0x202e);
+  const alm = String.fromCharCode(0x061c);
+  const zwsp = String.fromCharCode(0x200b);
+  const el = makeEl({
+    href: "https://ex.test/file.zip",
+    text: `Rea${bidi}dy${alm} file${zwsp}.zip`,
+  });
+  const { links } = collect([el], ownSender);
+  assert.strictEqual(links[0].label, "Ready file.zip");
+  for (const bad of [bidi, alm, zwsp]) {
+    assert.ok(!links[0].label.includes(bad), `label must not contain U+${bad.codePointAt(0).toString(16)}`);
+  }
+  // Empty text falls back to lastSeg; encoded controls never reach the label either.
+  const bare = makeEl({ href: "https://ex.test/plain.zip", text: "" });
+  assert.strictEqual(collect([bare], ownSender).links[0].label, "plain.zip");
+}
+
 console.log("content.test.js: ok");

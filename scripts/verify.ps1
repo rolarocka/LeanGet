@@ -78,7 +78,7 @@ try {
     # or renamed suite fails loudly instead of silently dropping a gate.
     $expectedExtTests = @(
         'badge.test.js', 'batch.test.js', 'content.test.js', 'eligibility.test.js',
-        'protocol.test.js', 'router.test.js', 'sender.test.js', 'timeout.test.js'
+        'popup.test.js', 'protocol.test.js', 'router.test.js', 'sender.test.js', 'timeout.test.js'
     )
     $extTests = @(Get-ChildItem 'extension\*.test.js')
     if ($extTests.Count -eq 0) {
