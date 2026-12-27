@@ -232,6 +232,27 @@ fn mini_row_cache_builds_exact_ids_and_refreshes_changed_text() {
 }
 
 #[test]
+fn mini_row_cache_percent_key_uses_displayed_precision() {
+    let mut downloading = item(DownloadStatus::Downloading);
+    downloading.total_bytes = Some(10_000);
+    downloading.downloaded_bytes = 100;
+    let mut cache = MiniRowCache::new(&downloading, 0);
+    assert_eq!(cache.percent_text.as_str(), "1%");
+    assert_eq!(cache.percent_key, Some(1));
+
+    // 1.1% still displays as "1%": the key must not change at sub-display precision.
+    downloading.downloaded_bytes = 110;
+    cache.update(&downloading, 0);
+    assert_eq!(cache.percent_key, Some(1));
+    assert_eq!(cache.percent_text.as_str(), "1%");
+
+    downloading.downloaded_bytes = 200;
+    cache.update(&downloading, 0);
+    assert_eq!(cache.percent_key, Some(2));
+    assert_eq!(cache.percent_text.as_str(), "2%");
+}
+
+#[test]
 fn mini_row_cache_refreshes_finalizing_and_completed_extract_error() {
     let mut fin = item(DownloadStatus::Finalizing);
     fin.post_phase = Some(PostPhase::Hashing);

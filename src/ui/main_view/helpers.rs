@@ -367,15 +367,23 @@ pub(super) fn looks_like_zip_url(url: &str) -> bool {
 
 /// Whether a failed row should offer "Re-auth" (reopen the page to refresh login/cookies).
 ///
-/// Explicit auth statuses always qualify. A row that carried cookies only qualifies for other
-/// errors that a fresh login could plausibly fix, not for transient server-side failures such as
-/// `429 Too Many Requests` or `5xx`, where re-authenticating changes nothing.
+/// Explicit auth statuses and spelled-out auth phrases always qualify. A row that carried
+/// cookies only qualifies for other errors that a fresh login could plausibly fix, not for
+/// transient server-side failures such as `429 Too Many Requests` or `5xx`, where
+/// re-authenticating changes nothing.
 pub(super) fn offers_reauth(error: &str, had_cookies: bool) -> bool {
     if error.contains("401")
         || error.contains("403")
+        || error.contains("407")
         || error.contains("410")
         || crate::ui::contains_ascii_case_insensitive(error, "cookie")
         || crate::ui::contains_ascii_case_insensitive(error, "web page")
+        || crate::ui::contains_ascii_case_insensitive(error, "unauthorized")
+        || crate::ui::contains_ascii_case_insensitive(error, "forbidden")
+        || crate::ui::contains_ascii_case_insensitive(error, "access denied")
+        || crate::ui::contains_ascii_case_insensitive(error, "login required")
+        || crate::ui::contains_ascii_case_insensitive(error, "proxy authentication")
+        || crate::ui::contains_ascii_case_insensitive(error, "proxy-auth")
     {
         return true;
     }
@@ -383,10 +391,10 @@ pub(super) fn offers_reauth(error: &str, had_cookies: bool) -> bool {
         return false;
     }
     let transient_status = [
-        "HTTP 408", "HTTP 429", "HTTP 500", "HTTP 502", "HTTP 503", "HTTP 504",
+        "http 408", "http 429", "http 500", "http 502", "http 503", "http 504",
     ]
     .iter()
-    .any(|needle| error.contains(needle))
+    .any(|needle| crate::ui::contains_ascii_case_insensitive(error, needle))
         || crate::ui::contains_ascii_case_insensitive(error, "too many requests")
         || crate::ui::contains_ascii_case_insensitive(error, "timeout")
         || crate::ui::contains_ascii_case_insensitive(error, "timed out");
@@ -541,6 +549,17 @@ pub(super) enum RowStatusCache {
     },
 }
 
+/// Effective clock for the `Finalizing` cache key. `finalizing_label` is constant while
+/// `post_started_unix` is `None` (no elapsed suffix), so wall-clock ticks must not
+/// invalidate the cached label; with a start time the elapsed display needs the tick.
+fn finalizing_cache_now(post_started_unix: Option<u64>, now_unix: u64) -> u64 {
+    if post_started_unix.is_none() {
+        0
+    } else {
+        now_unix
+    }
+}
+
 impl RowStatusCache {
     pub(super) fn capture(
         item: &DownloadItem,
@@ -568,7 +587,7 @@ impl RowStatusCache {
             DownloadStatus::Finalizing => Self::Finalizing {
                 post_phase: item.post_phase,
                 post_started_unix: item.post_started_unix,
-                now_unix,
+                now_unix: finalizing_cache_now(item.post_started_unix, now_unix),
             },
             DownloadStatus::Completed => Self::Completed {
                 downloaded: item.downloaded_bytes,
@@ -625,7 +644,7 @@ impl RowStatusCache {
             ) => {
                 *post_phase == item.post_phase
                     && *post_started_unix == item.post_started_unix
-                    && *cached_now == now_unix
+                    && *cached_now == finalizing_cache_now(item.post_started_unix, now_unix)
             }
             (
                 Self::Completed {
