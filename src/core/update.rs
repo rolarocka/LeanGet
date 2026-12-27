@@ -86,23 +86,55 @@ struct GitHubRelease {
     html_url: String,
 }
 
+/// Strict triplet parser for the portable (GitHub Releases) prompt path
+/// (LG-R16-004): delegates to `app_update::parse_version_tuple`, which gates
+/// on `app_update::valid_release_version` — exactly `MAJOR.MINOR.PATCH`
+/// (all three parts present, digits only, no extra components) with an
+/// optional validated `-prerelease`/`+build` suffix stripped for the
+/// compare. The one portable allowance on top is a *single* optional
+/// leading `v`/`V`, because GitHub tags are `vX.Y.Z`; everything else
+/// non-strict (`v1`, `v1.2`, `1.2.3.4`, `vv1.2.3`, missing parts, empty or
+/// malformed suffix segments) parses to `None` and therefore never prompts.
 fn parse_semver_triplet(raw: &str) -> Option<(u64, u64, u64)> {
-    let trimmed = raw.trim().trim_start_matches(['v', 'V']);
-    let core = trimmed.split(['-', '+']).next()?.trim();
-    let mut parts = core.split('.');
-    let major = parts.next()?.parse::<u64>().ok()?;
-    let minor = parts
-        .next()
-        .and_then(|p| p.parse::<u64>().ok())
-        .unwrap_or(0);
-    let patch = parts
-        .next()
-        .and_then(|p| p.parse::<u64>().ok())
-        .unwrap_or(0);
-    Some((major, minor, patch))
+    let trimmed = raw.trim();
+    let core = trimmed
+        .strip_prefix('v')
+        .or_else(|| trimmed.strip_prefix('V'))
+        .unwrap_or(trimmed);
+    crate::core::app_update::parse_version_tuple(core)
+}
+
+/// Feed-supplied tag text made safe to render in a chip label (LG-R16-004):
+/// strips C0/C1 control characters plus the bidi/zero-width classes mirrored
+/// from `cleanDownloadName` in `extension/content.js`
+/// (`U+061C`, `U+200B..U+200F`, `U+202A..U+202E`, `U+2066..U+2069`, `U+FEFF`;
+/// the same bidi class as `filename.rs::is_bidi_control`, which is private
+/// and whose filename sanitizer would mangle a version tag), then caps the
+/// result at 64 characters so a hostile tag cannot blow out the chip layout
+/// or spoof the displayed version via directional overrides.
+pub(crate) fn sanitized_tag_for_display(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| {
+            !c.is_control()
+                && !matches!(
+                    c,
+                    '\u{061C}'
+                        | '\u{200B}'..='\u{200F}'
+                        | '\u{202A}'..='\u{202E}'
+                        | '\u{2066}'..='\u{2069}'
+                        | '\u{FEFF}'
+                )
+        })
+        .take(64)
+        .collect()
 }
 
 /// Returns true if `latest_tag` parses to a strictly higher `(major, minor, patch)` version than `current`.
+///
+/// Portable prompt-only rule (LG-R16-004): a strict triplet greater than the
+/// running binary's own version suffices to offer the release-page prompt —
+/// there is deliberately no monotonic floor here. Feed-replay/monotonicity
+/// enforcement belongs to the signed Velopack path (`app_update`) only.
 pub fn is_newer_version(current: &str, latest_tag: &str) -> bool {
     match (
         parse_semver_triplet(current),
@@ -224,6 +256,119 @@ mod tests {
         assert!(!is_newer_version("0.2.0", "v0.2.0"));
         assert!(!is_newer_version("0.2.0", "v0.1.9"));
         assert!(!is_newer_version("0.2.0", "invalid"));
+    }
+
+    #[test]
+    fn strict_triplet_rejects_missing_and_extra_parts() {
+        // Non-strict tags must never prompt, however large the leading
+        // number looks under the old lenient default-to-zero parse.
+        for tag in [
+            "v1",
+            "v1.2",
+            "1.2",
+            "1",
+            "",
+            "v",
+            "1.2.3.4",
+            "v1.2.3.4",
+            "9.9.9.9",
+            "vv9.9.9",
+            "v9.9.x",
+            "v9..9",
+            "v9.9.9-",
+            "v9.9.9-beta..1",
+        ] {
+            assert!(
+                !is_newer_version("0.1.0", tag),
+                "{tag:?} is not a strict MAJOR.MINOR.PATCH and must not prompt"
+            );
+        }
+        // A full strict triplet with a single v/V prefix still prompts.
+        assert!(is_newer_version("0.1.0", "v0.2.0"));
+        assert!(is_newer_version("0.1.0", "V0.2.0"));
+        assert!(is_newer_version("0.1.0", "0.2.0"));
+        // A non-strict *current* version never prompts either.
+        assert!(!is_newer_version("0.1", "v9.9.9"));
+        assert!(!is_newer_version("v0.1.0.1", "v9.9.9"));
+    }
+
+    #[test]
+    fn prerelease_suffix_follows_valid_release_version_semantics() {
+        // `app_update::valid_release_version` accepts a validated suffix and
+        // `parse_version_tuple` strips it for the compare: `v0.6.0-beta`
+        // compares as triplet (0, 6, 0).
+        assert!(is_newer_version("0.5.1", "v0.6.0-beta"));
+        assert!(is_newer_version("0.5.1", "v0.6.0-beta.1+build5"));
+        assert!(!is_newer_version("0.6.0", "v0.6.0-beta"));
+        assert!(!is_newer_version("0.6.1", "v0.6.0-beta"));
+        // Malformed suffixes are rejected by the same validator.
+        for tag in ["v0.6.0-", "v0.6.0-beta..1", "v0.6.0-beta/../x"] {
+            assert!(
+                !is_newer_version("0.5.1", tag),
+                "{tag:?} has an invalid suffix and must not prompt"
+            );
+        }
+    }
+
+    #[test]
+    fn sanitized_tag_strips_bidi_and_controls_and_caps_at_64_chars() {
+        assert_eq!(
+            sanitized_tag_for_display("v0.6.0-beta.1+build5"),
+            "v0.6.0-beta.1+build5"
+        );
+        // Directional-override / zero-width spoofing chars are removed.
+        assert_eq!(
+            sanitized_tag_for_display("v1\u{202E}2\u{200B}3\u{2066}\u{061C}\u{FEFF}"),
+            "v123"
+        );
+        // C0/C1 controls are removed, not rendered.
+        assert_eq!(
+            sanitized_tag_for_display("v1\u{0}\u{1F}\u{7F}\u{85}2"),
+            "v12"
+        );
+        // Length cap counts characters (multibyte-safe), applied after stripping.
+        let long = format!("{}\u{202E}{}", "a".repeat(80), "é".repeat(80));
+        let cleaned = sanitized_tag_for_display(&long);
+        assert_eq!(cleaned.chars().count(), 64);
+        assert_eq!(cleaned, "a".repeat(64));
+    }
+
+    #[tokio::test]
+    async fn not_newer_feed_tag_is_not_newer_so_current_version_is_displayed() {
+        // Display contract (LG-R16-004): the portable UpToDate branch in
+        // `settings_view` shows the binary's own version
+        // (`env!("CARGO_PKG_VERSION")`), never the feed tag. The gate for
+        // that branch is `is_newer` from this feed parse: an older feed tag
+        // must report not-newer (while its raw tag stays available only for
+        // the Release prompt, where it is sanitized before display).
+        use crate::core::http::build_redirectless_http_client;
+        use crate::core::test_support::{Handler, ParsedReq, Step, head_ok, spawn_script_server};
+        use std::sync::Arc;
+
+        let body: Vec<u8> =
+            br#"{"tag_name":"v0.0.1","html_url":"https://github.com/rolarocka/LeanGet/releases/tag/v0.0.1"}"#
+                .to_vec();
+        let (url, _log, server) = spawn_script_server(Arc::new(move |_req: &ParsedReq| {
+            vec![
+                Step::Write(head_ok(body.len(), "")),
+                Step::Write(body.clone()),
+            ]
+        }) as Handler)
+        .await;
+        let client = build_redirectless_http_client(None).expect("client");
+        let info = check_latest_release_at(&client, &url, "0.1.0")
+            .await
+            .expect("older release JSON must be accepted");
+        server.abort();
+        assert_eq!(info.latest_tag, "v0.0.1");
+        assert!(
+            !info.is_newer,
+            "older feed tag must take the UpToDate branch"
+        );
+        // The binary's own version is a strict triplet and is what that
+        // branch displays; it is never the (here older) feed tag.
+        assert!(parse_semver_triplet(env!("CARGO_PKG_VERSION")).is_some());
+        assert_ne!(info.latest_tag, env!("CARGO_PKG_VERSION"));
     }
 
     #[test]

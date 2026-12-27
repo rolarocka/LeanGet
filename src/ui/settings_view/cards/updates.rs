@@ -1,4 +1,5 @@
 use super::*;
+use crate::core::update::sanitized_tag_for_display;
 use crate::ui::legal;
 use crate::ui::theme::metrics;
 
@@ -233,7 +234,12 @@ impl SettingsView {
             }
             UpdateUi::Restarting => ("Restarting…".to_string(), false, UpdateAction::Restart),
             UpdateUi::Release(info) => (
-                format!("New: {} (Open)", info.latest_tag),
+                // Feed-supplied tag: render only the sanitized form
+                // (bidi/control stripping + length cap, LG-R16-004).
+                format!(
+                    "New: {} (Open)",
+                    sanitized_tag_for_display(&info.latest_tag)
+                ),
                 true,
                 UpdateAction::OpenRelease(info.html_url.clone()),
             ),
