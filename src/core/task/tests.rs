@@ -2071,6 +2071,90 @@ async fn finalize_with_pause_claimed_publishes_nothing_and_keeps_part() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+// LG-R17-003 (RACER verifier gap): a Pause claimed after the claim (post-claim
+// checkpoint, before the MOTW write) must publish nothing, remove the claim
+// placeholder + marker it just created, and leave .part/.meta intact. The
+// mid-claim hold needs no production hook: with a foreign file already at the
+// target, the claim's dedup branch blocks in `reserved_target_names_in` on the
+// state lock, which this test holds on the main thread while a second thread
+// runs `finalize_on_disk`; the Pause lands before that lock is released, so the
+// finalize thread can only resume into the post-claim checkpoint.
+#[tokio::test]
+async fn finalize_pause_claimed_after_claim_publishes_nothing_and_keeps_part() {
+    let dir = fresh_dir("finalize_pause_after_claim");
+    let engine = engine_for(&dir, |_| {});
+    let mut item = item_for_hash("payload.bin");
+    item.target_path = dir.join("payload.bin");
+    item.part_path = dir.join("payload.bin.leanget.part");
+    item.meta_path = dir.join("payload.bin.leanget.meta");
+    item.total_bytes = Some(16);
+    let target_path = item.target_path.clone();
+    let part_path = item.part_path.clone();
+    let meta_path = item.meta_path.clone();
+    // Foreign file at the target: `create_new` fails, no claim marker matches,
+    // and the claim must deduplicate through the state lock held below.
+    fs::write(&target_path, b"foreign").expect("write foreign target");
+    fs::write(&part_path, b"complete payload").expect("write part");
+    fs::write(&meta_path, b"meta").expect("write meta");
+    let deduped_path = dir.join("payload (1).bin");
+    let deduped_marker = DownloadEngine::claim_marker_for(&deduped_path);
+    let target_marker = DownloadEngine::claim_marker_for(&target_path);
+
+    let shutting_down = Arc::new(AtomicBool::new(false));
+    let power_firing = Arc::new(AtomicBool::new(false));
+    let final_flush_done = Arc::new(AtomicBool::new(false));
+    let (pause_tx, pause_rx) = watch::channel(StopReason::Running);
+    let state = Arc::clone(&engine.state);
+    let state_guard = engine.state.lock().expect("hold state lock");
+    let finalize = std::thread::spawn(move || {
+        finalize_on_disk(
+            &state,
+            item,
+            false,
+            &shutting_down,
+            &power_firing,
+            &final_flush_done,
+            &pause_rx,
+        )
+    });
+    // Give the finalize thread ample time to pass the initial checkpoint and
+    // block inside the claim on the held state lock, then claim the Pause.
+    std::thread::sleep(Duration::from_millis(500));
+    pause_tx.send(StopReason::Pause).expect("send Pause");
+    drop(state_guard);
+    let (returned, result) = finalize.join().expect("finalize thread");
+
+    assert!(
+        matches!(result, Err(TaskAbort::Paused)),
+        "pause after the claim must surface as Paused"
+    );
+    assert_eq!(
+        returned.target_path, target_path,
+        "the post-claim abort must return the pre-claim item, not the deduped claim"
+    );
+    assert_eq!(
+        fs::read(&part_path).expect("part read"),
+        b"complete payload",
+        ".part must stay intact"
+    );
+    assert!(meta_path.exists(), ".meta must stay intact");
+    assert_eq!(
+        fs::read(&target_path).expect("target read"),
+        b"foreign",
+        "the foreign file at the target must stay untouched"
+    );
+    assert!(
+        !deduped_path.exists(),
+        "the claim placeholder for the deduped name must be removed"
+    );
+    assert!(
+        !deduped_marker.exists(),
+        "the claim marker for the deduped name must be removed"
+    );
+    assert!(!target_marker.exists(), "no claim marker may linger");
+    let _ = fs::remove_dir_all(&dir);
+}
+
 // LG-R16-002: `recycle_after_extract` is computed before the extraction
 // persist; a cancel claimed while held at the post-extract gate (watcher
 // already aborted) must still keep the archive on disk.

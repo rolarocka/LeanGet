@@ -159,8 +159,9 @@ impl RedirectTargetCell {
     }
 
     /// Coordinator re-probe observe: always applies and bumps the generation, invalidating
-    /// any worker attempt that started against the previous target.
-    fn observe_fresh(&self, url: &str) {
+    /// any worker attempt that started against the previous target. Returns the new
+    /// generation so the coordinator can pin its fresh target for the outcome fill.
+    fn observe_fresh(&self, url: &str) -> u64 {
         let mut guard = match self.target.lock() {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
@@ -169,6 +170,26 @@ impl RedirectTargetCell {
             .as_ref()
             .map_or(0, |(generation, _)| generation.saturating_add(1));
         *guard = Some((generation, url.to_string()));
+        generation
+    }
+
+    /// LG-R17-002: outcome fill for `RestartSingleStream`. When the coordinator's re-probe
+    /// took the differ branch it stores its fresh target with the generation its
+    /// `observe_fresh` produced (`coordinator_fresh`); a worker observe at that same
+    /// generation may since have overwritten the slot without bumping the generation, so
+    /// the stored fresh target wins unless the cell has moved past it (a newer
+    /// `observe_fresh`). Without a stored fresh target (no claim consumed, or the probe
+    /// matched) the cell's current target is used unchanged.
+    fn outcome_final_url(&self, coordinator_fresh: Option<(u64, String)>) -> Option<String> {
+        match coordinator_fresh {
+            Some((generation, url)) => match self.current_with_generation() {
+                Some((current_generation, current)) if current_generation > generation => {
+                    Some(current)
+                }
+                _ => Some(url),
+            },
+            None => self.current(),
+        }
     }
 
     /// True only for the first caller; every later caller gets false.
@@ -1461,6 +1482,10 @@ impl DownloadEngine {
         let mut first_error: Option<SegmentErr> = None;
         let mut restart_resp: Option<Response> = None;
         let mut total_conflict = false;
+        // LG-R17-002: the coordinator re-probe's fresh target + generation, set only on the
+        // differ branch; the outcome fill prefers it over a same-generation worker observe
+        // that landed in the cell after the coordinator's `observe_fresh`.
+        let mut coordinator_fresh: Option<(u64, String)> = None;
 
         // WHY: `JoinSet::join_next()` is cancel-safe across `select!` branches (unlike `Vec::remove(0)`).
         loop {
@@ -1513,7 +1538,10 @@ impl DownloadEngine {
                                     // retry does not GET the stale probe target.
                                     let _ = restart_tx.send_replace(true);
                                     total_conflict = true;
-                                    redirect_cell.observe_fresh(&fresh.final_url);
+                                    let generation =
+                                        redirect_cell.observe_fresh(&fresh.final_url);
+                                    coordinator_fresh =
+                                        Some((generation, fresh.final_url.clone()));
                                 }
                             }
                             Err(abort) => {
@@ -1573,7 +1601,7 @@ impl DownloadEngine {
         }
         if total_conflict {
             return Err(RangedOutcome::RestartSingleStream {
-                final_url: redirect_cell.current(),
+                final_url: redirect_cell.outcome_final_url(coordinator_fresh),
             });
         }
 
