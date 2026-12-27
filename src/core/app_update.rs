@@ -16,7 +16,7 @@
 //! Every function here blocks: call them from a background thread, never from a Tokio worker
 //! (`Handle::block_on` panics there) or the UI thread.
 
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
@@ -28,7 +28,7 @@ use reqwest::header::USER_AGENT;
 use tokio::runtime::Handle;
 
 use crate::core::log_redact::redact_log_text;
-use velopack::bundle::Manifest;
+use velopack::bundle::{Manifest, parse_package_file_path, read_manifest_from_string};
 use velopack::sources::{NoneSource, UpdateSource};
 use velopack::{UpdateCheck, UpdateManager, VelopackAsset, VelopackAssetFeed};
 
@@ -922,6 +922,15 @@ pub fn download(
                 .to_string(),
         );
     }
+    // LG-R21-002 (DELTAFIX item 1): a package left at the final path from an
+    // earlier run must not be trusted by `download_updates` sight-unseen.
+    // Velopack may skip/reuse an existing full package, and for a delta it
+    // patches the installed base — a stale or planted file at the target
+    // name would then be measured/recorded as if this download produced it.
+    // Hash any pre-existing file through the locked staged-package handle:
+    // a match with the signed feed stays (idempotent), a mismatch is
+    // quarantined so the real download/patch below produces the bytes.
+    guard_preexisting_package(update)?;
     manager
         .download_updates(update, Some(progress))
         .map_err(|err| format!("Update download failed: {err}"))?;
@@ -1052,6 +1061,103 @@ fn staged_package_for(update: &PackageUpdate) -> Option<StagedPackage> {
     })
 }
 
+/// Pure pre-existence decision (DELTAFIX item 1): the bytes already at the
+/// staged path may stay only when their digest equals the signed-feed digest
+/// (compared case-insensitively, never on an empty feed digest).
+fn preexisting_package_matches_feed(existing_sha256: &str, feed_sha256: &str) -> bool {
+    package_hash_matches(feed_sha256, existing_sha256)
+}
+
+/// Quarantine-delete verified-or-log (DELTAFIX item 1): removal is attempted
+/// first; a failure other than already-missing tries the rename-aside used by
+/// the download error quarantine, and any remaining failure is logged instead
+/// of silently leaving the stale file looking staged.
+fn remove_preexisting_package(path: &Path) {
+    match std::fs::remove_file(path) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            let aside = path.with_extension("nupkg.quarantined");
+            match std::fs::rename(path, &aside) {
+                Ok(()) => crate::io::diag::note(&format!(
+                    "pre-existing staged update package {} did not match the signed feed and was quarantined aside to {} (remove failed: {err})",
+                    path.display(),
+                    aside.display()
+                )),
+                Err(rename_err) => crate::io::diag::note(&format!(
+                    "pre-existing staged update package {} could not be quarantined (remove: {err}; rename-aside: {rename_err}); it was left in place and must not be applied",
+                    path.display()
+                )),
+            }
+        }
+    }
+}
+
+/// Pre-existence guard run before `download_updates` (DELTAFIX item 1,
+/// LG-R21-002): if a package already sits at the checked target path, hash it
+/// through the locked staged-package handle. Matching the signed feed leaves
+/// it (idempotent); mismatching quarantines it via
+/// [`remove_preexisting_package`] and proceeds so the download/patch below
+/// produces the bytes. A checked-path error (traversal in the feed file name
+/// or a reparse/symlink packages dir), an unreadable existing file, or a
+/// locator failure aborts the download fail-closed.
+fn guard_preexisting_package(update: &PackageUpdate) -> Result<(), String> {
+    let Some(feed) = staged_package_for(update) else {
+        return Err(
+            "Update feed carries no valid SHA-256 for the package; refusing to download an update that could not be verified before applying."
+                .to_string(),
+        );
+    };
+    let locator = velopack::locator::auto_locate_app_manifest(
+        velopack::locator::LocationContext::FromCurrentExe,
+    )
+    .map_err(|err| format!("could not locate the Velopack install: {err}"))?;
+    let package =
+        checked_package_path(&locator.get_packages_dir(), &feed.file_name).map_err(|err| {
+            crate::io::diag::note(&format!("update download refused before starting: {err}"));
+            err
+        })?;
+    match package.symlink_metadata() {
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => {
+            let message = format!(
+                "could not inspect a pre-existing update package at {} before downloading ({err}); refusing to download over it",
+                package.display()
+            );
+            crate::io::diag::note(&message);
+            return Err(message);
+        }
+    }
+    let mut file = open_staged_package(&package).map_err(|err| {
+        let message = format!(
+            "could not read the pre-existing update package {} before downloading ({err}); refusing to download over it",
+            package.display()
+        );
+        crate::io::diag::note(&message);
+        message
+    })?;
+    let (existing_sha256, _size) =
+        crate::core::hash::compute_sha256_hex_from_reader(&mut file).map_err(|err| {
+            let message = format!(
+                "could not hash the pre-existing update package {} before downloading ({err}); refusing to download over it",
+                package.display()
+            );
+            crate::io::diag::note(&message);
+            message
+        })?;
+    if preexisting_package_matches_feed(&existing_sha256, &feed.sha256) {
+        return Ok(());
+    }
+    crate::io::diag::note(&format!(
+        "pre-existing staged update package {} does not match the signed feed SHA-256 {}; quarantining it before download",
+        package.display(),
+        feed.sha256
+    ));
+    remove_preexisting_package(&package);
+    Ok(())
+}
+
 /// Opens the staged package exactly once for measuring or verifying it (P1-1): read-only
 /// with `FILE_SHARE_READ` as the only sharing, so no other process can open the file for
 /// writing or delete/replace it while the handle lives. `FILE_FLAG_OPEN_REPARSE_POINT`
@@ -1100,7 +1206,149 @@ fn measure_staged_package(update: &PackageUpdate) -> Result<StagedPackage, Strin
         .map_err(|err| format!("could not hash the downloaded update package {name}: {err}"))?;
     let (sha256, size) = crate::core::hash::compute_sha256_hex_from_reader(&mut file)
         .map_err(|err| format!("could not hash the downloaded update package {name}: {err}"))?;
+    // DELTAFIX item 2 (LG-R21-002): on the delta branch the recorded digest is
+    // the *measured* digest of whatever bytes Velopack re-packed, which the
+    // signed feed never describes. Before trusting those bytes, bind them to
+    // the signed-feed target by their own nuspec identity (id + version) and
+    // the full-package file name. A mismatch returns `Err` here, and the
+    // caller (`download`) quarantines the staged package + record on any
+    // measure error, so a foreign package swapped in before the locked open
+    // cannot be recorded as the update. `mainExe` is deliberately NOT pinned
+    // yet: the real-fixture shape is a PC gate (see the commit report).
+    if delta_reconstruction_measured(update, &sha256, size) {
+        let manifest = read_staged_nuspec_manifest(&mut file)?;
+        let feed = &update.TargetFullRelease;
+        if !manifest_identity_matches(
+            &manifest.id,
+            &manifest.version.to_string(),
+            &feed.FileName,
+            &feed.PackageId,
+            &feed.Version,
+        ) {
+            return Err(format!(
+                "delta-reconstructed update package manifest (id {:?}, version {}) does not match the signed feed target (id {:?}, version {}, file {:?}); refusing to stage it",
+                manifest.id, manifest.version, feed.PackageId, feed.Version, feed.FileName
+            ));
+        }
+    }
     staged_record_from_download(update, &sha256, size)
+}
+
+/// Whether the measured bytes take the delta branch of
+/// [`staged_record_from_download`]: they do not match the signed feed's full
+/// digest/size, and the update carries a base plus deltas to the target.
+/// Pure mirror of that branch condition so the manifest check in
+/// `measure_staged_package` fires exactly when the measured (not feed)
+/// digest is about to be recorded.
+fn delta_reconstruction_measured(
+    update: &PackageUpdate,
+    measured_sha256: &str,
+    measured_size: u64,
+) -> bool {
+    let Some(feed) = staged_package_for(update) else {
+        return false;
+    };
+    let full_matches = package_hash_matches(&feed.sha256, measured_sha256)
+        && (feed.size == 0 || feed.size == measured_size);
+    !full_matches && update.BaseRelease.is_some() && !update.DeltasToTarget.is_empty()
+}
+
+/// Pure nuspec-identity rule for a delta-reconstructed package (DELTAFIX
+/// item 2): the manifest id must equal both the signed feed's package id and
+/// LeanGet's pinned pack id (case-insensitively), the manifest version must
+/// parse (strict triplet) to the feed version's triplet, and the target file
+/// name must parse as a *full* (not delta) package of that same version.
+/// `parse_package_file_name` is private in vendored velopack 1.2.161, so the
+/// public `parse_package_file_path` seam is used. No plumbing (zip/network)
+/// lives here, so the whole matrix is unit-testable.
+fn manifest_identity_matches(
+    manifest_id: &str,
+    manifest_version_str: &str,
+    file_name: &str,
+    feed_package_id: &str,
+    feed_version: &str,
+) -> bool {
+    if manifest_id.is_empty()
+        || !manifest_id.eq_ignore_ascii_case(feed_package_id)
+        || !manifest_id.eq_ignore_ascii_case(crate::io::velopack_hooks::PACK_ID)
+    {
+        return false;
+    }
+    let Some(feed_tuple) = parse_version_tuple(feed_version) else {
+        return false;
+    };
+    if parse_version_tuple(manifest_version_str) != Some(feed_tuple) {
+        return false;
+    }
+    let Some(entry) = parse_package_file_path(Path::new(file_name)) else {
+        return false;
+    };
+    !entry.is_delta && parse_version_tuple(&entry.version.to_string()) == Some(feed_tuple)
+}
+
+/// Reads and parses the `*.nuspec` entry of the staged package through the
+/// same locked handle that was just hashed (rewound to the start), capped at
+/// 64 KiB like the digest-record read. The first `.nuspec` entry wins; a
+/// bundle without one, an oversized entry, non-UTF-8 bytes, or an unparsable
+/// manifest is an `Err` (fail-closed: the caller quarantines the package).
+/// `mainExe` is intentionally not pinned here (PC fixture pending).
+fn read_staged_nuspec_manifest(file: &mut std::fs::File) -> Result<Manifest, String> {
+    const MAX_NUSPEC_BYTES: u64 = 64 * 1024;
+    file.seek(SeekFrom::Start(0)).map_err(|err| {
+        format!("could not rewind the downloaded update package to read its manifest: {err}")
+    })?;
+    let mut archive = zip::ZipArchive::new(&mut *file)
+        .map_err(|err| format!("downloaded update package is not a readable zip bundle: {err}"))?;
+    let mut nuspec_index = None;
+    for idx in 0..archive.len() {
+        let Ok(entry) = archive.by_index(idx) else {
+            continue;
+        };
+        if entry.is_dir() {
+            continue;
+        }
+        let Ok(name) = entry.name() else {
+            continue;
+        };
+        if name.to_ascii_lowercase().ends_with(".nuspec") {
+            nuspec_index = Some(idx);
+            break;
+        }
+    }
+    let Some(idx) = nuspec_index else {
+        return Err(
+            "delta-reconstructed update package carries no .nuspec manifest; refusing to stage it"
+                .to_string(),
+        );
+    };
+    let mut entry = archive.by_index(idx).map_err(|err| {
+        format!("could not open the .nuspec entry of the downloaded update package: {err}")
+    })?;
+    if entry.size() > MAX_NUSPEC_BYTES {
+        return Err(format!(
+            ".nuspec entry of the downloaded update package is {} bytes, over the {MAX_NUSPEC_BYTES}-byte cap; refusing to stage it",
+            entry.size()
+        ));
+    }
+    let mut bytes = Vec::new();
+    entry
+        .take(MAX_NUSPEC_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|err| {
+            format!("could not read the .nuspec entry of the downloaded update package: {err}")
+        })?;
+    if bytes.len() as u64 > MAX_NUSPEC_BYTES {
+        return Err(format!(
+            ".nuspec entry of the downloaded update package exceeds the {MAX_NUSPEC_BYTES}-byte cap; refusing to stage it"
+        ));
+    }
+    let xml = String::from_utf8(bytes).map_err(|_| {
+        "the .nuspec entry of the downloaded update package is not valid UTF-8; refusing to stage it"
+            .to_string()
+    })?;
+    read_manifest_from_string(&xml).map_err(|err| {
+        format!("the .nuspec manifest of the downloaded update package could not be parsed ({err}); refusing to stage it")
+    })
 }
 
 /// Digest record for a package Velopack just staged, built from the bytes on disk.
@@ -1137,16 +1385,18 @@ fn staged_record_from_download(
         // one locked-handle pass (deny-write/delete sharing, reparse points refused), so a
         // swap during the read cannot desynchronise them and there is no path TOCTOU
         // between hash and size. A
-        // swap before that locked open is still possible: the measured bytes would then be
-        // the swapped bytes, recorded faithfully. The lock binds digest and size to one
-        // file object; it does not authenticate which package Velopack staged, and no
-        // manifest validation is invented here to close that pre-open window.
+        // swap before that handled open is still possible, but since DELTAFIX
+        // item 2 `measure_staged_package` additionally requires the staged
+        // bytes' nuspec identity (id + version + full file name) to match the
+        // signed-feed target before this branch can record them; a swapped-in
+        // foreign package fails that check and is quarantined by the caller.
+        // The lock binds digest, size and manifest to one file object.
         // Accepted residual (LG-R18-004): this delta digest is self-attested
-        // from the measured repacked bytes — the trust chain ends at
+        // from the measured repacked bytes -- the trust chain ends at
         // Velopack's internal delta checksum, not at an independently signed
-        // full-package digest. The same-user packages-dir write boundary is
-        // trusted (anti-corruption, not anti-malware); a manifest-verification
-        // improvement is deferred pending PC Velopack semantics.
+        // full-package digest. The manifest check binds which package was
+        // staged, not the delta content itself. The same-user packages-dir
+        // write boundary is trusted (anti-corruption, not anti-malware).
         return Ok(StagedPackage {
             version: feed.version,
             file_name: feed.file_name,
@@ -1202,6 +1452,14 @@ fn expected_staged_digest(
         && record.version == pending.Version
         && record.file_name == pending.FileName
         && !record.sha256.trim().is_empty()
+        // DELTAFIX item 3: bind the apply too. Velopack rebuilds the pending
+        // asset from the staged package's own manifest
+        // (`local_path_to_asset` copies `manifest.id` into `PackageId`), so a
+        // package claiming another app's identity must not be applied on the
+        // strength of a digest record that happens to match version/name.
+        && pending
+            .PackageId
+            .eq_ignore_ascii_case(crate::io::velopack_hooks::PACK_ID)
     {
         return Some(record.clone());
     }

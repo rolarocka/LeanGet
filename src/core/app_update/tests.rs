@@ -2,6 +2,9 @@ use super::*;
 
 fn asset(version: &str, file_name: &str) -> VelopackAsset {
     VelopackAsset {
+        // Real pending assets are rebuilt by `local_path_to_asset` with
+        // `PackageId = manifest.id`; the fixtures model LeanGet's own pack.
+        PackageId: "LeanGet.App".to_string(),
         Version: version.to_string(),
         FileName: file_name.to_string(),
         ..Default::default()
@@ -722,6 +725,203 @@ fn orphan_sweep_deletes_quarantined_and_stale_temps_but_spares_in_flight_and_fre
         (0, 0)
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn preexisting_package_match_is_case_insensitive_and_never_matches_empty_feed() {
+    let feed = "A".repeat(64);
+    assert!(preexisting_package_matches_feed(&"a".repeat(64), &feed));
+    assert!(preexisting_package_matches_feed(&feed, &feed));
+    assert!(!preexisting_package_matches_feed(&"b".repeat(64), &feed));
+    assert!(!preexisting_package_matches_feed("", ""));
+    assert!(!preexisting_package_matches_feed(&"a".repeat(64), ""));
+}
+
+#[test]
+fn delta_reconstruction_gate_mirrors_the_delta_branch() {
+    let feed_sha = "a".repeat(64);
+    let other_sha = "b".repeat(64);
+    // Full download matching the feed: no manifest check (feed digest binds).
+    let full = staged_update(
+        "0.1.12",
+        "LeanGet.App-0.1.12-full.nupkg",
+        &feed_sha,
+        100,
+        false,
+    );
+    assert!(!delta_reconstruction_measured(&full, &feed_sha, 100));
+    assert!(!delta_reconstruction_measured(&full, &other_sha, 100));
+    // Delta update whose fallback full download matches the feed: no check.
+    let delta_fallback = staged_update(
+        "0.1.12",
+        "LeanGet.App-0.1.12-full.nupkg",
+        &feed_sha,
+        100,
+        true,
+    );
+    assert!(!delta_reconstruction_measured(
+        &delta_fallback,
+        &feed_sha,
+        100
+    ));
+    // Delta update with reconstructed bytes (digest and/or size differ): check.
+    assert!(delta_reconstruction_measured(
+        &delta_fallback,
+        &other_sha,
+        100
+    ));
+    assert!(delta_reconstruction_measured(
+        &delta_fallback,
+        &feed_sha,
+        101
+    ));
+}
+
+#[test]
+fn manifest_identity_matrix_binds_id_version_and_full_file_name() {
+    let file = "LeanGet.App-0.1.12-full.nupkg";
+    // Valid: manifest id/version, file name and feed all agree.
+    assert!(manifest_identity_matches(
+        "LeanGet.App",
+        "0.1.12",
+        file,
+        "LeanGet.App",
+        "0.1.12"
+    ));
+    // Case-insensitive id matching on both comparisons.
+    assert!(manifest_identity_matches(
+        "leanget.app",
+        "0.1.12",
+        file,
+        "LEANGET.APP",
+        "0.1.12"
+    ));
+    // Manifest id != feed package id.
+    assert!(!manifest_identity_matches(
+        "LeanGet.App",
+        "0.1.12",
+        file,
+        "Other.App",
+        "0.1.12"
+    ));
+    // Manifest id == feed id, but neither is LeanGet's pinned pack id.
+    assert!(!manifest_identity_matches(
+        "Other.App",
+        "0.1.12",
+        file,
+        "Other.App",
+        "0.1.12"
+    ));
+    // Manifest version != feed version.
+    assert!(!manifest_identity_matches(
+        "LeanGet.App",
+        "0.1.11",
+        file,
+        "LeanGet.App",
+        "0.1.12"
+    ));
+    // Non-strict manifest or feed version never matches.
+    assert!(!manifest_identity_matches(
+        "LeanGet.App",
+        "0.1",
+        file,
+        "LeanGet.App",
+        "0.1.12"
+    ));
+    assert!(!manifest_identity_matches(
+        "LeanGet.App",
+        "0.1.12",
+        file,
+        "LeanGet.App",
+        "v0.1.12"
+    ));
+    // A delta file name is refused even when id/version agree.
+    assert!(!manifest_identity_matches(
+        "LeanGet.App",
+        "0.1.12",
+        "LeanGet.App-0.1.12-delta.nupkg",
+        "LeanGet.App",
+        "0.1.12"
+    ));
+    // File-name version != feed version, and unparsable file names.
+    assert!(!manifest_identity_matches(
+        "LeanGet.App",
+        "0.1.12",
+        "LeanGet.App-0.1.11-full.nupkg",
+        "LeanGet.App",
+        "0.1.12"
+    ));
+    assert!(!manifest_identity_matches(
+        "LeanGet.App",
+        "0.1.12",
+        "pkg.nupkg",
+        "LeanGet.App",
+        "0.1.12"
+    ));
+    // Empty manifest id never matches.
+    assert!(!manifest_identity_matches(
+        "",
+        "0.1.12",
+        file,
+        "LeanGet.App",
+        "0.1.12"
+    ));
+}
+
+#[test]
+fn nuspec_fixture_parses_and_binds_to_the_feed_identity() {
+    // Shape follows the vendored velopack `read_manifest_from_string` tests.
+    // `mainExe` is present in the fixture but deliberately not pinned by
+    // `manifest_identity_matches` (PC fixture pending, LG-R21-002).
+    let xml = r#"<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://schemas.microsoft.com/packaging/2010/07/nuspec.xsd">
+<metadata>
+<id>LeanGet.App</id>
+<title>LeanGet.App</title>
+<version>0.1.12</version>
+<mainExe>leanget.exe</mainExe>
+</metadata>
+</package>"#;
+    let manifest = read_manifest_from_string(xml).expect("well-formed nuspec fixture parses");
+    assert_eq!(manifest.id, "LeanGet.App");
+    assert!(manifest_identity_matches(
+        &manifest.id,
+        &manifest.version.to_string(),
+        "LeanGet.App-0.1.12-full.nupkg",
+        "LeanGet.App",
+        "0.1.12"
+    ));
+    // The same bytes claiming another app must not bind to the feed.
+    let forged = xml.replace("LeanGet.App", "Other.App");
+    let forged_manifest = read_manifest_from_string(&forged).expect("forged fixture parses");
+    assert!(!manifest_identity_matches(
+        &forged_manifest.id,
+        &forged_manifest.version.to_string(),
+        "LeanGet.App-0.1.12-full.nupkg",
+        "LeanGet.App",
+        "0.1.12"
+    ));
+}
+
+#[test]
+fn staged_digest_requires_the_pending_package_id_to_be_leanget() {
+    let record = staged("0.1.8", "LeanGet.App-0.1.8-full.nupkg", "aabb", 42);
+    // Exact and case-insensitive pack id match.
+    let mut pending = asset("0.1.8", "LeanGet.App-0.1.8-full.nupkg");
+    assert_eq!(
+        expected_staged_digest(&pending, Some(&record)),
+        Some(record.clone())
+    );
+    pending.PackageId = "leanget.app".to_string();
+    assert_eq!(
+        expected_staged_digest(&pending, Some(&record)),
+        Some(record.clone())
+    );
+    // Another app's manifest, or no identity at all: no apply, record or not.
+    pending.PackageId = "Other.App".to_string();
+    assert_eq!(expected_staged_digest(&pending, Some(&record)), None);
+    pending.PackageId = String::new();
+    assert_eq!(expected_staged_digest(&pending, Some(&record)), None);
 }
 
 #[test]
