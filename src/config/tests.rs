@@ -243,6 +243,23 @@ fn corrupt_state_is_backed_up_too() {
 }
 
 #[test]
+fn corruption_backup_message_redacts_token_and_userinfo() {
+    // LG-R15-002: a reason quoting file content (parse errors can embed a signed URL or a
+    // proxy URL) must reach neither the stderr nor the diag copy of the notice.
+    let msg = corruption_backup_message(
+        Path::new("config.toml"),
+        Path::new("config.toml.corrupt"),
+        "parse failed at https://user:pass@example.com/dl?token=SECRET and http://user:pass@host",
+    );
+    assert!(!msg.contains("SECRET"), "token survived redaction: {msg}");
+    assert!(!msg.contains("pass"), "userinfo survived redaction: {msg}");
+    assert!(
+        msg.contains("config.toml.corrupt"),
+        "backup path missing from notice: {msg}"
+    );
+}
+
+#[test]
 fn corrupt_config_recovers_with_backup() {
     let dir = std::env::temp_dir().join(format!("leanget_corrupt_cfg_{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
