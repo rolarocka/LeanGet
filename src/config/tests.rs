@@ -1127,6 +1127,116 @@ fn site_rule_domains_reject_scheme_port_path_and_empty_labels() {
 }
 
 #[test]
+fn schedule_hours_reject_out_of_range_instead_of_wrapping() {
+    let mut sched = ScheduleConfig {
+        enabled: true,
+        start_hour: 9,
+        end_hour: 17,
+        queue_only_in_window: true,
+    };
+    // 25 must be rejected (not wrapped to 1), and the window left unchanged.
+    assert!(sched.try_set_hours(25, 7).is_err());
+    assert_eq!((sched.start_hour, sched.end_hour), (9, 17));
+    assert!(sched.try_set_hours(9, 24).is_err());
+    assert_eq!((sched.start_hour, sched.end_hour), (9, 17));
+    assert!(sched.try_set_hours(23, 7).is_ok());
+    assert_eq!((sched.start_hour, sched.end_hour), (23, 7));
+
+    // Load path: normalize() must not wrap either; an out-of-range persisted
+    // hour resets the pair to the default window (0..7), never 25 % 24 == 1.
+    let mut persisted = ScheduleConfig {
+        enabled: true,
+        start_hour: 25,
+        end_hour: 7,
+        queue_only_in_window: true,
+    };
+    persisted.normalize();
+    assert_eq!(
+        (persisted.start_hour, persisted.end_hour),
+        (0, 7),
+        "out-of-range hours reset to the default window instead of wrapping"
+    );
+}
+
+#[test]
+fn schedule_equal_hours_are_never_active_when_enabled() {
+    // UI copy: queued downloads "only start between these hours" — the window
+    // [h, h) is empty, so equal hours mean never (not always).
+    let equal = ScheduleConfig {
+        enabled: true,
+        start_hour: 5,
+        end_hour: 5,
+        queue_only_in_window: true,
+    };
+    for hour in [0u8, 4, 5, 6, 23] {
+        assert!(
+            !equal.is_active_at_hour(hour),
+            "hour {hour} in empty window"
+        );
+    }
+    // A disabled schedule bypasses the window entirely.
+    let disabled = ScheduleConfig {
+        enabled: false,
+        ..equal
+    };
+    assert!(disabled.is_active_at_hour(5));
+}
+
+#[test]
+fn site_rule_unicode_domain_normalizes_to_punycode_host() {
+    // `Url::host_str()` returns the xn-- form for Unicode hosts; the stored
+    // rule must use that same form or it can never match a real URL.
+    let normalized = normalize_site_domain("www.München.DE").expect("unicode domain");
+    assert_eq!(normalized, "xn--mnchen-3ya.de");
+    let url_host = Url::parse("https://münchen.de/file.bin")
+        .expect("url")
+        .host_str()
+        .expect("host")
+        .to_string();
+    assert_eq!(normalized, url_host);
+}
+
+#[test]
+fn normalize_drops_invalid_and_duplicate_site_rules() {
+    // Dropped-rule diagnostic path: `normalize` notes each drop via
+    // `diag::note` (code inspection: the invalid/duplicate branches in
+    // `Config::normalize`); there is no log-capture seam for `note()`, so
+    // this pins the observable normalized output the notes describe.
+    let mut cfg = Config {
+        site_rules: vec![
+            SiteRule {
+                domain: "example.com".into(),
+                subfolder: None,
+                max_connections: None,
+                show_mini: false,
+            },
+            SiteRule {
+                domain: "not a domain".into(),
+                subfolder: None,
+                max_connections: None,
+                show_mini: false,
+            },
+            SiteRule {
+                domain: "WWW.EXAMPLE.COM".into(),
+                subfolder: None,
+                max_connections: None,
+                show_mini: false,
+            },
+            SiteRule {
+                domain: "münchen.de".into(),
+                subfolder: None,
+                max_connections: None,
+                show_mini: false,
+            },
+        ],
+        ..Config::default()
+    };
+    cfg.normalize();
+    let domains: Vec<&str> = cfg.site_rules.iter().map(|r| r.domain.as_str()).collect();
+    assert_eq!(domains, ["example.com", "xn--mnchen-3ya.de"]);
+}
+
+#[test]
 fn proxy_url_is_normalized_on_load_and_invalid_values_are_kept() {
     assert_eq!(
         normalize_proxy_url(" 127.0.0.1:8080 ").expect("normalizable"),

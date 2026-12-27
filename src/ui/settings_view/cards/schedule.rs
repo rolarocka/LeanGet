@@ -68,7 +68,7 @@ impl SettingsView {
                         .text_size(crate::ui::theme::metrics::TEXT_CAPTION)
                         .text_color(theme.text_muted)
                         .child(
-                            "Queued downloads only start between these hours (0–23, local time). Press Set Hours to apply.",
+                            "Queued downloads only start between these hours (0–23, local time). Equal start and end hours mean no window (never starts). Press Set Hours to apply.",
                         ),
                 )
                 .when_some(self.schedule_error.clone(), |el, err| {
