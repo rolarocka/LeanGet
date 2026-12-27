@@ -786,6 +786,24 @@ impl DownloadEngine {
         // Extraction rewinds the handle itself; every other outcome drops it unused.
         let mut archive_handle: Option<File> = None;
 
+        // LG-R13 rehash (cross-run resume only): a persisted `Some(true)` verdict
+        // from an earlier run says nothing about the bytes now at `target_path` —
+        // a same-size swap between runs would otherwise reuse the stale verdict,
+        // pass `allow_auto_extract`, and extract unverified content. A handle can
+        // never persist across runs, so `archive_handle.is_none()` here means no
+        // verdict was computed through a handle in this run; clear only `Some(true)`
+        // (with an expected hash) so the guard below re-hashes the current bytes.
+        // `Some(false)`/`sha256_error` rows are left untouched and keep failing
+        // closed without a rehash. In-run, the hash step sets `archive_handle`
+        // when it records its fresh verdict and extraction reuses that handle, so
+        // a fresh verdict is never cleared here (this point precedes the guard).
+        if item.expected_sha256.is_some()
+            && item.sha256_verified == Some(true)
+            && archive_handle.is_none()
+        {
+            item.sha256_verified = None;
+        }
+
         if let Some(expected) = item.expected_sha256.clone()
             && item.sha256_verified.is_none()
             && item.sha256_error.is_none()
@@ -986,6 +1004,14 @@ impl DownloadEngine {
             if recycle_after_extract {
                 // SHFileOperationW is synchronous shell work; keep it off the
                 // 2-worker runtime like the hash/extract steps above.
+                // LG-R13-002 accepted residual: between the extraction handle's
+                // drop (above) and this `recycle_file(&archive_path)` there is a
+                // window in which a same-user process could swap the path, so the
+                // file recycled might not be the bytes that were extracted.
+                // Accepted: the precondition is same-user code execution, the
+                // recycle is undoable via the Recycle Bin (never a permanent
+                // delete), and anchoring the path/handle would buy nothing
+                // against an actor who can already rewrite the persisted state.
                 let recycle_path = archive_path.clone();
                 match tokio::task::spawn_blocking(move || win32_shell::recycle_file(&recycle_path))
                     .await
