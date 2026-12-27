@@ -654,22 +654,48 @@ impl DownloadEngine {
         remove_file_async(item.meta_path.clone()).await;
         item.downloaded_bytes = 0;
         live_bytes.store(0, Ordering::Relaxed);
-        let request = self
-            .build_get_request_url(final_url, item)
-            .header(ACCEPT_ENCODING, "identity");
-        let resp = self
-            .send_with_cancel_redirectless(request, cancel_rx)
-            .await?;
-        let status = resp.status();
-        if !status.is_success() {
-            if matches!(
+        // LG-R12-003: mirror the ranged path for rate limits — record the per-host cap and
+        // wait `rate_limit_delay(Retry-After, ..)` (cancellable) before retrying, bounded by
+        // the same retry budget, instead of failing on the first 429/503.
+        let mut consecutive_failures = 0u32;
+        let resp = loop {
+            let request = self
+                .build_get_request_url(final_url, item)
+                .header(ACCEPT_ENCODING, "identity");
+            let resp = self
+                .send_with_cancel_redirectless(request, cancel_rx)
+                .await?;
+            let status = resp.status();
+            if status.is_success() {
+                break resp;
+            }
+            let rate_limited = matches!(
                 status,
                 StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE
-            ) {
+            );
+            if rate_limited {
                 self.record_host_throttle(final_url, 1);
             }
-            return Err(TaskAbort::Failed(describe_status(status, resp.headers())));
-        }
+            if !rate_limited || consecutive_failures >= MAX_SEGMENT_RETRIES {
+                return Err(TaskAbort::Failed(describe_status(status, resp.headers())));
+            }
+            let delay = rate_limit_delay(parse_retry_after(resp.headers()), consecutive_failures);
+            consecutive_failures += 1;
+            let mut cancel = cancel_rx.clone();
+            tokio::select! {
+                biased;
+                _ = cancel.changed() => match *cancel.borrow() {
+                    StopReason::Pause => return Err(TaskAbort::Paused),
+                    StopReason::CancelRemove => return Err(TaskAbort::Removed),
+                    StopReason::Running | StopReason::CancelPostProcessing => {
+                        return Err(TaskAbort::Failed(
+                            "download stop state changed unexpectedly".to_string(),
+                        ));
+                    }
+                },
+                _ = tokio::time::sleep(delay) => {}
+            }
+        };
         let has_attachment = header_str(resp.headers(), CONTENT_DISPOSITION)
             .as_deref()
             .is_some_and(is_attachment_disposition);

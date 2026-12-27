@@ -20,6 +20,9 @@ pub(crate) struct ZipPreview {
     pub(crate) entries: Vec<RemoteZipEntry>,
     /// `If-Range` value of the inspected archive, forwarded to extraction.
     pub(crate) validator: Option<String>,
+    /// Tail `Content-Range` total of the inspected archive (LG-R12-002), forwarded to
+    /// extraction so a validator-less replacement archive is still detected by size.
+    pub(crate) total_bytes: Option<u64>,
     pub(crate) selected: HashSet<usize>,
     pub(crate) loading: bool,
     pub(crate) extracting: bool,
@@ -46,6 +49,7 @@ impl ZipPreview {
             request_id,
             entries: Vec::new(),
             validator: None,
+            total_bytes: None,
             selected: HashSet::new(),
             loading: true,
             extracting: false,

@@ -560,6 +560,95 @@ async fn if_range_mismatch_restarts_cleanly_from_200_ok() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+// LG-R12-001: a 206 whose ETag changed (same total) must restart cleanly as a single
+// stream, like a missing validator, instead of failing the download.
+#[tokio::test]
+async fn changed_etag_on_206_restarts_as_single_stream_same_size() {
+    let dir = fresh_dir("r12_changed_etag_206");
+    let new_body = vec![0x5Au8; 180_000];
+    let handler_body = new_body.clone();
+    let handler: Handler = Arc::new(move |req: &ParsedReq| {
+        if req.method.eq_ignore_ascii_case("HEAD") {
+            return vec![Step::Write(head_ok(
+                handler_body.len(),
+                "Accept-Ranges: bytes\r\nETag: \"v1\"\r\n",
+            ))];
+        }
+        match req.range() {
+            Some((s, e)) => {
+                let e = e.min(handler_body.len() - 1);
+                vec![
+                    Step::Write(partial_head(s, e, handler_body.len(), "ETag: \"v2\"\r\n")),
+                    Step::Write(handler_body[s..=e].to_vec()),
+                ]
+            }
+            None => vec![
+                Step::Write(head_ok(handler_body.len(), "ETag: \"v2\"\r\n")),
+                Step::Write(handler_body.clone()),
+            ],
+        }
+    });
+    let (url, _log, server) = spawn_script_server(handler).await;
+    let engine = engine_for(&dir, |_| {});
+    let mut rx = engine.subscribe();
+    let id = add_url(&engine, &url);
+    let done = wait_within(&mut rx, id, is_final, 15).await.expect("final");
+    assert!(
+        matches!(done.status, DownloadStatus::Completed),
+        "{:?}",
+        done.status
+    );
+    assert!(
+        !done.supports_ranges,
+        "validator mismatch must fall back to a single stream"
+    );
+    assert_eq!(fs::read(&done.target_path).expect("read target"), new_body);
+    server.abort();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// LG-R12-003: the single-stream fallback honors Retry-After on 429 instead of failing.
+#[tokio::test]
+async fn single_stream_429_with_retry_after_retries_and_completes() {
+    let dir = fresh_dir("r12_single_stream_429");
+    let body = payload(20_000);
+    let gets = Arc::new(AtomicUsize::new(0));
+    let handler_gets = Arc::clone(&gets);
+    let handler_body = body.clone();
+    let handler: Handler = Arc::new(move |req: &ParsedReq| {
+        if req.method.eq_ignore_ascii_case("HEAD") {
+            return vec![Step::Write(head_ok(handler_body.len(), ""))];
+        }
+        if handler_gets.fetch_add(1, Ordering::Relaxed) == 0 {
+            return vec![Step::Write(
+                b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    .to_vec(),
+            )];
+        }
+        vec![
+            Step::Write(head_ok(handler_body.len(), "")),
+            Step::Write(handler_body.clone()),
+        ]
+    });
+    let (url, _log, server) = spawn_script_server(handler).await;
+    let engine = engine_for(&dir, |_| {});
+    let mut rx = engine.subscribe();
+    let id = add_url(&engine, &url);
+    let done = wait_within(&mut rx, id, is_final, 15).await.expect("final");
+    assert!(
+        matches!(done.status, DownloadStatus::Completed),
+        "{:?}",
+        done.status
+    );
+    assert_eq!(fs::read(&done.target_path).expect("read target"), body);
+    assert!(
+        gets.load(Ordering::Relaxed) >= 2,
+        "the 429 must have been retried"
+    );
+    server.abort();
+    let _ = fs::remove_dir_all(&dir);
+}
+
 #[tokio::test]
 async fn single_stream_fallback_when_ranges_unsupported() {
     let dir = std::env::temp_dir().join(format!("leanget_eng_single_{}", std::process::id()));

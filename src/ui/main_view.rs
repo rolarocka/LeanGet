@@ -1143,6 +1143,7 @@ impl MainView {
                                 .collect();
                             state.entries = index.entries;
                             state.validator = index.validator;
+                            state.total_bytes = index.total_bytes;
                         }
                         Err(err) => state.error = Some(err),
                     }
@@ -1194,6 +1195,7 @@ impl MainView {
         let url = state.url.clone();
         let headers = state.headers.clone();
         let validator = state.validator.clone();
+        let total_bytes = state.total_bytes;
         let request_id = state.request_id;
         let cancel_rx = state.cancel_receiver();
         let zip_name = if state.display_name.trim().is_empty() {
@@ -1227,6 +1229,7 @@ impl MainView {
                                 &cancel_rx,
                                 &entries,
                                 validator.as_deref(),
+                                total_bytes,
                                 dest_root,
                             )
                             .await

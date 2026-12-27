@@ -147,6 +147,7 @@ async fn inspects_and_extracts_selected_entries_over_ranges() {
             zone: Some(&zone),
         },
         None,
+        index.total_bytes,
         &cancel,
     )
     .await
@@ -180,6 +181,7 @@ async fn inspects_and_extracts_selected_entries_over_ranges() {
             zone: None,
         },
         None,
+        index.total_bytes,
         &cancel,
     )
     .await
@@ -327,6 +329,7 @@ async fn corrupted_remote_bytes_are_rejected_and_not_written() {
             zone: None,
         },
         index.validator.as_deref(),
+        index.total_bytes,
         &cancel,
     )
     .await;
@@ -371,6 +374,7 @@ async fn archive_replaced_after_inspection_is_reported_and_not_written() {
             zone: None,
         },
         index.validator.as_deref(),
+        index.total_bytes,
         &cancel,
     )
     .await;
@@ -415,6 +419,7 @@ async fn unchanged_archive_extracts_with_its_validator_and_mark_of_the_web() {
             zone: Some(&zone),
         },
         index.validator.as_deref(),
+        index.total_bytes,
         &cancel,
     )
     .await
@@ -509,6 +514,7 @@ async fn a_flipped_byte_in_a_deflated_entry_is_rejected_and_not_written() {
             zone: None,
         },
         index.validator.as_deref(),
+        index.total_bytes,
         &cancel,
     )
     .await
@@ -539,6 +545,7 @@ async fn a_flipped_byte_in_a_deflated_entry_is_rejected_and_not_written() {
             zone: None,
         },
         index.validator.as_deref(),
+        index.total_bytes,
         &cancel,
     )
     .await;
@@ -626,6 +633,7 @@ async fn a_failure_after_the_first_file_names_what_was_kept() {
             zone: None,
         },
         index.validator.as_deref(),
+        index.total_bytes,
         &cancel,
     )
     .await
@@ -703,6 +711,7 @@ async fn a_server_without_suffix_ranges_is_inspected_and_extracted() {
             zone: None,
         },
         index.validator.as_deref(),
+        index.total_bytes,
         &cancel,
     )
     .await
@@ -744,4 +753,50 @@ async fn an_archive_replaced_after_the_size_probe_is_reported() {
         matches!(result, Err(RemoteZipError::ArchiveChanged)),
         "{result:?}"
     );
+}
+
+// LG-R12-002: without any validator, a changed total on the extraction range requests is
+// the only signal that the archive was replaced after inspection.
+#[tokio::test]
+async fn a_grown_archive_without_a_validator_is_reported_on_extract() {
+    let client = reqwest::Client::new();
+    let (_cancel_tx, cancel) = watch::channel(());
+    let body = build_zip();
+    let served = Arc::new(Mutex::new(Served {
+        body: body.clone(),
+        etag: "",
+        if_range_seen: Vec::new(),
+        etag_after_first: None,
+        rejects_suffix: false,
+        grows_after_first: false,
+    }));
+    let url = spawn_mutable_server(Arc::clone(&served));
+    let index = inspect_remote_zip(&client, &url, &HeaderMap::new(), &cancel)
+        .await
+        .expect("inspect");
+    assert_eq!(index.validator, None);
+    assert_eq!(index.total_bytes, Some(body.len() as u64));
+
+    served.lock().expect("served").grows_after_first = true;
+    let dest = unique_dir("grown-no-validator");
+    let result = extract_entries(
+        &client,
+        &url,
+        &HeaderMap::new(),
+        &index.entries[1..],
+        ExtractDestination {
+            root: &dest,
+            zone: None,
+        },
+        index.validator.as_deref(),
+        index.total_bytes,
+        &cancel,
+    )
+    .await;
+    assert!(
+        matches!(result, Err(RemoteZipError::ArchiveChanged)),
+        "grown archive: {result:?}"
+    );
+    assert!(!dest.join("docs").join("readme.txt").exists());
+    std::fs::remove_dir_all(&dest).ok();
 }

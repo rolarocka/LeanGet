@@ -77,6 +77,11 @@ pub struct RemoteZipIndex {
     /// Strong `ETag` or `Last-Modified` of the inspected archive, sent as `If-Range` while
     /// extracting. `None` when the server offers neither; CRC-32 is then the only check.
     pub validator: Option<String>,
+    /// Total archive size from the tail's `Content-Range` (LG-R12-002). Every later range
+    /// response must repeat it: with no validator it is the only thing that proves the
+    /// server still serves the inspected archive instead of a spliced replacement.
+    /// `None` when the server reported a `*` total.
+    pub total_bytes: Option<u64>,
 }
 
 impl RemoteZipEntry {
@@ -585,14 +590,23 @@ fn validate_content_range(
     value: &str,
     expected_start: u64,
     expected_end: u64,
+    expected_total: Option<u64>,
 ) -> Result<(), RemoteZipError> {
-    let (start, end, _total) =
+    let (start, end, total) =
         parse_content_range_bounds(value).ok_or(RemoteZipError::InvalidContentRange)?;
     if start != expected_start || end != expected_end {
         return Err(RemoteZipError::ContentRangeMismatch {
             expected_start,
             expected_end,
         });
+    }
+    // LG-R12-002: a numeric total that disagrees with the tail's total means the bytes no
+    // longer come from the inspected archive (the validator-less splice). A `*` total
+    // cannot be compared and keeps the previous behaviour.
+    if let (Some(expected), Some(actual)) = (expected_total, total)
+        && expected != actual
+    {
+        return Err(RemoteZipError::ArchiveChanged);
     }
     Ok(())
 }
@@ -613,6 +627,8 @@ struct ArchiveTail {
     offset: u64,
     bytes: Vec<u8>,
     validator: Option<String>,
+    /// Numeric `Content-Range` total of the tail response, when the server sent one.
+    total: Option<u64>,
 }
 
 /// Statuses of a server that serves ranges but not the suffix form `bytes=-N`. The storage
@@ -660,40 +676,41 @@ async fn fetch_tail(
     };
 
     let suffix = request(format!("bytes=-{TAIL_FETCH_BYTES}"), None).await?;
-    let (response, offset, end, validator) = if is_suffix_range_refusal(suffix.status().as_u16()) {
-        let probe = request("bytes=0-0".to_string(), None).await?;
-        ensure_partial_content(&probe)?;
-        let validator = response_validator(&probe);
-        let (_, _, total) = content_range_of(&probe)?;
-        drop(probe);
+    let (response, offset, end, validator, total) =
+        if is_suffix_range_refusal(suffix.status().as_u16()) {
+            let probe = request("bytes=0-0".to_string(), None).await?;
+            ensure_partial_content(&probe)?;
+            let validator = response_validator(&probe);
+            let (_, _, total) = content_range_of(&probe)?;
+            drop(probe);
 
-        // Without a numeric total the explicit window cannot be named; the suffix form
-        // above already failed, so there is no usable fallback for this server.
-        let Some(total) = total else {
-            return Err(RemoteZipError::InvalidContentRange);
+            // Without a numeric total the explicit window cannot be named; the suffix form
+            // above already failed, so there is no usable fallback for this server.
+            let Some(total) = total else {
+                return Err(RemoteZipError::InvalidContentRange);
+            };
+            let offset = total.saturating_sub(TAIL_FETCH_BYTES);
+            let end = total.saturating_sub(1);
+            let tail = request(format!("bytes={offset}-{end}"), validator.clone()).await?;
+            ensure_same_archive(&tail, validator.as_deref())?;
+            let (got_offset, got_end, got_total) = content_range_of(&tail)?;
+            // Azure Blob ignores a stale `If-Range`, so the size is checked as well.
+            if got_total.is_some_and(|t| t != total) {
+                return Err(RemoteZipError::ArchiveChanged);
+            }
+            if (got_offset, got_end) != (offset, end) {
+                return Err(RemoteZipError::ContentRangeMismatch {
+                    expected_start: offset,
+                    expected_end: end,
+                });
+            }
+            (tail, offset, end, validator, Some(total))
+        } else {
+            ensure_partial_content(&suffix)?;
+            let validator = response_validator(&suffix);
+            let (offset, end, total) = content_range_of(&suffix)?;
+            (suffix, offset, end, validator, total)
         };
-        let offset = total.saturating_sub(TAIL_FETCH_BYTES);
-        let end = total.saturating_sub(1);
-        let tail = request(format!("bytes={offset}-{end}"), validator.clone()).await?;
-        ensure_same_archive(&tail, validator.as_deref())?;
-        let (got_offset, got_end, got_total) = content_range_of(&tail)?;
-        // Azure Blob ignores a stale `If-Range`, so the size is checked as well.
-        if got_total.is_some_and(|t| t != total) {
-            return Err(RemoteZipError::ArchiveChanged);
-        }
-        if (got_offset, got_end) != (offset, end) {
-            return Err(RemoteZipError::ContentRangeMismatch {
-                expected_start: offset,
-                expected_end: end,
-            });
-        }
-        (tail, offset, end, validator)
-    } else {
-        ensure_partial_content(&suffix)?;
-        let validator = response_validator(&suffix);
-        let (offset, end, _) = content_range_of(&suffix)?;
-        (suffix, offset, end, validator)
-    };
 
     let expected = end.saturating_sub(offset).saturating_add(1);
     if expected > TAIL_FETCH_BYTES {
@@ -705,6 +722,7 @@ async fn fetch_tail(
         offset,
         bytes,
         validator,
+        total,
     })
 }
 
@@ -719,6 +737,7 @@ pub async fn inspect_remote_zip(
         offset: tail_offset,
         bytes: tail_bytes,
         validator,
+        total,
     } = fetch_tail(client, url, extra_headers, cancel).await?;
 
     let (cd_offset, cd_size) = match locate_central_dir(&tail_bytes, tail_offset)? {
@@ -747,7 +766,7 @@ pub async fn inspect_remote_zip(
                 .get(CONTENT_RANGE)
                 .and_then(|v| v.to_str().ok())
                 .ok_or(RemoteZipError::InvalidContentRange)?;
-            validate_content_range(cr_z64, zip64_offset, expected_end)?;
+            validate_content_range(cr_z64, zip64_offset, expected_end, total)?;
             let record_bytes = read_response_body(resp_z64, 56, ZIP_BODY_TIMEOUT, cancel).await?;
             ensure_body_len(56, record_bytes.len())?;
             parse_zip64_eocd_record(&record_bytes)?
@@ -757,6 +776,7 @@ pub async fn inspect_remote_zip(
         return Ok(RemoteZipIndex {
             entries: Vec::new(),
             validator,
+            total_bytes: total,
         });
     }
     let cd_end = cd_offset
@@ -767,7 +787,11 @@ pub async fn inspect_remote_zip(
         let rel_start = (cd_offset - tail_offset) as usize;
         let rel_end = rel_start + cd_size as usize;
         let entries = parse_entries_from_central_dir(&tail_bytes[rel_start..rel_end])?;
-        return Ok(RemoteZipIndex { entries, validator });
+        return Ok(RemoteZipIndex {
+            entries,
+            validator,
+            total_bytes: total,
+        });
     }
 
     let expected_end = cd_end.saturating_sub(1);
@@ -787,11 +811,15 @@ pub async fn inspect_remote_zip(
         .get(CONTENT_RANGE)
         .and_then(|v| v.to_str().ok())
         .ok_or(RemoteZipError::InvalidContentRange)?;
-    validate_content_range(cr2, cd_offset, expected_end)?;
+    validate_content_range(cr2, cd_offset, expected_end, total)?;
     let cd_bytes = read_response_body(resp2, cd_size, ZIP_BODY_TIMEOUT, cancel).await?;
     ensure_body_len(cd_size, cd_bytes.len())?;
     let entries = parse_entries_from_central_dir(&cd_bytes)?;
-    Ok(RemoteZipIndex { entries, validator })
+    Ok(RemoteZipIndex {
+        entries,
+        validator,
+        total_bytes: total,
+    })
 }
 
 /// Byte offset of the entry payload relative to the start of its Local File Header.
@@ -909,6 +937,7 @@ async fn fetch_range(
     start: u64,
     end_inclusive: u64,
     validator: Option<&str>,
+    expected_total: Option<u64>,
     cancel: &watch::Receiver<()>,
 ) -> Result<Vec<u8>, RemoteZipError> {
     let resp = send_range_request(
@@ -927,7 +956,7 @@ async fn fetch_range(
         .get(CONTENT_RANGE)
         .and_then(|v| v.to_str().ok())
         .ok_or(RemoteZipError::InvalidContentRange)?;
-    validate_content_range(header, start, end_inclusive)?;
+    validate_content_range(header, start, end_inclusive, expected_total)?;
     let expected = end_inclusive.saturating_sub(start).saturating_add(1);
     let body = read_response_body(resp, expected, ZIP_BODY_TIMEOUT, cancel).await?;
     ensure_body_len(expected, body.len())?;
@@ -942,6 +971,7 @@ async fn open_entry_payload(
     extra_headers: &HeaderMap,
     entry: &RemoteZipEntry,
     validator: Option<&str>,
+    expected_total: Option<u64>,
     cancel: &watch::Receiver<()>,
 ) -> Result<(Response, u64), RemoteZipError> {
     if entry.flags & FLAG_ENCRYPTED != 0 {
@@ -965,6 +995,7 @@ async fn open_entry_payload(
         entry.local_header_offset,
         header_end,
         validator,
+        expected_total,
         cancel,
     )
     .await?;
@@ -993,6 +1024,7 @@ async fn open_entry_payload(
             name_start,
             name_end,
             validator,
+            expected_total,
             cancel,
         )
         .await?
@@ -1026,7 +1058,7 @@ async fn open_entry_payload(
         .get(CONTENT_RANGE)
         .and_then(|v| v.to_str().ok())
         .ok_or(RemoteZipError::InvalidContentRange)?;
-    validate_content_range(header, start, end)?;
+    validate_content_range(header, start, end, expected_total)?;
     Ok((resp, expected))
 }
 
@@ -1039,6 +1071,7 @@ pub async fn fetch_entry_compressed(
     extra_headers: &HeaderMap,
     entry: &RemoteZipEntry,
     validator: Option<&str>,
+    expected_total: Option<u64>,
     cancel: &watch::Receiver<()>,
 ) -> Result<Vec<u8>, RemoteZipError> {
     if entry.compressed_size == 0 {
@@ -1047,8 +1080,16 @@ pub async fn fetch_entry_compressed(
         }
         return Ok(Vec::new());
     }
-    let (response, expected) =
-        open_entry_payload(client, url, extra_headers, entry, validator, cancel).await?;
+    let (response, expected) = open_entry_payload(
+        client,
+        url,
+        extra_headers,
+        entry,
+        validator,
+        expected_total,
+        cancel,
+    )
+    .await?;
     let body = read_response_body(response, expected, ZIP_BODY_TIMEOUT, cancel).await?;
     ensure_body_len(expected, body.len())?;
     Ok(body)
@@ -1444,6 +1485,7 @@ pub async fn extract_entry(
     entry: &RemoteZipEntry,
     destination: ExtractDestination<'_>,
     validator: Option<&str>,
+    expected_total: Option<u64>,
     cancel: &watch::Receiver<()>,
 ) -> Result<PathBuf, RemoteZipError> {
     let ExtractDestination {
@@ -1488,7 +1530,17 @@ pub async fn extract_entry(
     if entry.compressed_size == 0 {
         drop(tx);
     } else {
-        match open_entry_payload(client, url, extra_headers, entry, validator, cancel).await {
+        match open_entry_payload(
+            client,
+            url,
+            extra_headers,
+            entry,
+            validator,
+            expected_total,
+            cancel,
+        )
+        .await
+        {
             Ok((response, expected)) => {
                 stream_entry_payload(response, expected, ZIP_BODY_TIMEOUT, cancel, tx).await;
             }
@@ -1523,6 +1575,7 @@ pub async fn extract_entries(
     entries: &[RemoteZipEntry],
     destination: ExtractDestination<'_>,
     validator: Option<&str>,
+    expected_total: Option<u64>,
     cancel: &watch::Receiver<()>,
 ) -> Result<Vec<PathBuf>, RemoteZipError> {
     check_extraction_budget(entries, MAX_SELECTIVE_TOTAL_BYTES)?;
@@ -1535,6 +1588,7 @@ pub async fn extract_entries(
             entry,
             destination,
             validator,
+            expected_total,
             cancel,
         )
         .await;

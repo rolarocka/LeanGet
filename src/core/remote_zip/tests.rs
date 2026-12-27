@@ -340,19 +340,29 @@ fn central_directory_entry_cap_is_enforced() {
 
 #[test]
 fn content_range_must_match_the_requested_slice() {
-    assert!(validate_content_range("bytes 10-19/100", 10, 19).is_ok());
+    assert!(validate_content_range("bytes 10-19/100", 10, 19, None).is_ok());
     assert!(matches!(
-        validate_content_range("bytes 0-19/100", 10, 19),
+        validate_content_range("bytes 0-19/100", 10, 19, None),
         Err(RemoteZipError::ContentRangeMismatch { .. })
     ));
     assert!(matches!(
-        validate_content_range("bytes 10-18/100", 10, 19),
+        validate_content_range("bytes 10-18/100", 10, 19, None),
         Err(RemoteZipError::ContentRangeMismatch { .. })
     ));
     assert!(matches!(
-        validate_content_range("nonsense", 10, 19),
+        validate_content_range("nonsense", 10, 19, None),
         Err(RemoteZipError::InvalidContentRange)
     ));
+    // LG-R12-002: a numeric total that differs from the inspected archive's total is a
+    // replaced archive, even though the requested slice itself matches.
+    assert!(validate_content_range("bytes 10-19/100", 10, 19, Some(100)).is_ok());
+    assert!(matches!(
+        validate_content_range("bytes 10-19/101", 10, 19, Some(100)),
+        Err(RemoteZipError::ArchiveChanged)
+    ));
+    // A `*` total cannot be compared; no expected total keeps the slice-only check.
+    assert!(validate_content_range("bytes 10-19/*", 10, 19, Some(100)).is_ok());
+    assert!(validate_content_range("bytes 10-19/101", 10, 19, None).is_ok());
 }
 
 #[tokio::test]
