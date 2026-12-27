@@ -16,6 +16,7 @@ use crate::core::hash::{compute_sha256_hex, extract_sha256_from_text};
 use crate::core::model::{
     AddDownloadRequest, DownloadId, DownloadItem, DownloadStatus, EngineSnapshot,
 };
+use crate::core::remote_zip::preview_entry_infos;
 use crate::io::win32_window::{
     TaskbarProgress, TaskbarProgressState, apply_window_backdrop, extend_frame_into_client_area,
     flash_taskbar_icon, is_window_minimized, set_immersive_dark_mode,
@@ -1163,8 +1164,16 @@ impl MainView {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    rt.block_on(async move {
+                    let inspected = rt.block_on(async move {
                         engine.inspect_remote_zip(&url, &headers, &cancel_rx).await
+                    });
+                    // LG-R15-003: compute the preview fates here, on the background
+                    // executor, so the UI-thread callback below only assigns them.
+                    // The inspected index is moved (not cloned) into this spawn, so
+                    // borrowing its entries for the fates costs no entry clone.
+                    inspected.map(|index| {
+                        let preview_infos = preview_entry_infos(&index.entries);
+                        (index, preview_infos)
                     })
                 })
                 .await;
@@ -1175,11 +1184,13 @@ impl MainView {
                 if let Some(state) = this.zip_preview.current_mut() {
                     state.loading = false;
                     match result {
-                        Ok(index) => {
-                            // LG-R13-007/008: assign through `set_entries` so preview
-                            // fates (unsafe target, cumulative budget, sanitized deduped
-                            // names) are computed, then preselect everything selectable.
-                            state.set_entries(index.entries);
+                        Ok((index, preview_infos)) => {
+                            // LG-R13-007/008 + LG-R15-003: the preview fates (unsafe
+                            // target, cumulative budget, sanitized deduped names) were
+                            // computed in the background spawn above; assigning them
+                            // here keeps this UI-thread callback free of that work.
+                            // Then preselect everything selectable.
+                            state.set_entries_precomputed(index.entries, preview_infos);
                             state.select_all();
                             state.validator = index.validator;
                             state.total_bytes = index.total_bytes;

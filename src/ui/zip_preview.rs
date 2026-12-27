@@ -74,7 +74,19 @@ impl ZipPreview {
     /// Assigns the inspected entries and computes their preview fates (LG-R13-007/008).
     /// Clears any previous selection; callers select afterwards (e.g. [`Self::select_all`]).
     pub(crate) fn set_entries(&mut self, entries: Vec<RemoteZipEntry>) {
-        self.preview_infos = preview_entry_infos(&entries);
+        let preview_infos = preview_entry_infos(&entries);
+        self.set_entries_precomputed(entries, preview_infos);
+    }
+
+    /// Assigns entries whose preview fates were already computed off the UI thread
+    /// (LG-R15-003); `preview_infos` must be parallel to `entries`. Clears any previous
+    /// selection; callers select afterwards (e.g. [`Self::select_all`]).
+    pub(crate) fn set_entries_precomputed(
+        &mut self,
+        entries: Vec<RemoteZipEntry>,
+        preview_infos: Vec<PreviewEntryInfo>,
+    ) {
+        self.preview_infos = preview_infos;
         self.entries = entries;
         self.selected.clear();
     }
@@ -136,6 +148,16 @@ impl ZipPreview {
 
     fn cancel(&self) {
         self.cancel_tx.send_replace(());
+    }
+}
+
+/// Inline label shown next to an unselectable preview row (LG-R15-004a), e.g.
+/// `" · Encrypted"`; empty for selectable rows. Pure seam for the row rendering in
+/// `overlays.rs`, which keeps the full reason in the tooltip as well.
+pub(crate) fn unselectable_reason_suffix(reason: Option<&'static str>) -> String {
+    match reason {
+        Some(reason) => format!(" · {reason}"),
+        None => String::new(),
     }
 }
 
@@ -303,5 +325,37 @@ mod tests {
         assert_eq!(preview.selected, HashSet::from([1, 2, 3]));
         preview.toggle(0);
         assert!(!preview.selected.contains(&0));
+    }
+
+    // LG-R15-003: fates precomputed off the UI thread must land unchanged, and
+    // `set_entries` must stay a computing delegate for its remaining callers.
+    #[test]
+    fn precomputed_entries_keep_the_computed_fates() {
+        let entries = vec![
+            entry("../evil.txt", true),
+            entry("a.txt", true),
+            entry("a.txt", true),
+        ];
+        let infos = preview_entry_infos(&entries);
+        let mut controller = ZipPreviewController::new();
+        let (_, _) = controller.open("u".into(), "a.zip".into(), HeaderMap::new());
+        let preview = controller.current_mut().expect("preview");
+        preview.set_entries_precomputed(entries, infos);
+        assert!(!preview.entry_selectable(0));
+        assert_eq!(preview.entry_unselectable_reason(0), Some("Unsafe path"));
+        assert_eq!(preview.entry_display_name(2).as_deref(), Some("a (1).txt"));
+        assert!(preview.selected.is_empty());
+        preview.select_all();
+        assert_eq!(preview.selected, HashSet::from([1, 2]));
+    }
+
+    // LG-R15-004a: the visible inline reason label.
+    #[test]
+    fn unselectable_reason_suffix_labels_only_unselectable_rows() {
+        assert_eq!(
+            unselectable_reason_suffix(Some("Encrypted")),
+            " · Encrypted"
+        );
+        assert_eq!(unselectable_reason_suffix(None), "");
     }
 }

@@ -8,6 +8,7 @@ use gpui::{
 use crate::core::model::{DownloadItem, DownloadStatus};
 use crate::ui::shell;
 use crate::ui::theme::{ThemeTokens, metrics};
+use crate::ui::zip_preview::unselectable_reason_suffix;
 use crate::ui::{format_bytes, is_activation_key, text_tooltip};
 
 use super::helpers::{HashVerifyState, ToggleAction, looks_like_zip_url, toggle_action};
@@ -388,6 +389,9 @@ impl MainView {
         let card_h = px(520.0).min((viewport.height - px(48.0)).max(px(240.0)));
 
         let scroll = state.scroll.clone();
+        // Same underlying handle for the row processor (LG-R15-004b keyboard
+        // scroll-follow); `scroll` itself is consumed by `track_scroll` below.
+        let processor_scroll = scroll.clone();
         let zip_rows = uniform_list(
             "zip-preview-rows",
             entry_count,
@@ -428,6 +432,12 @@ impl MainView {
                     let size = format_bytes(entry.uncompressed_size);
                     let handle = this.control_handle(format!("zip-entry-{index}"), cx);
                     let focused = handle.is_focused(window);
+                    // LG-R15-004b: keep a tab-focused selectable row scrolled into
+                    // view. Non-strict `scroll_to_item` is a no-op when the row is
+                    // already visible, so this never jumps for visible rows.
+                    if focused && selectable && index < entry_count {
+                        processor_scroll.scroll_to_item(index, gpui::ScrollStrategy::Center);
+                    }
                     zip_row_elements.push(
                         div()
                             .id(("zip-row", index))
@@ -486,6 +496,17 @@ impl MainView {
                                     ))
                                     .child(name),
                             )
+                            // LG-R15-004a: show the unselectable reason inline, not
+                            // only in the (hover-only) tooltip above.
+                            .when(unselectable_reason.is_some(), |d| {
+                                d.child(
+                                    div()
+                                        .flex_none()
+                                        .text_size(metrics::TEXT_CAPTION)
+                                        .text_color(theme.text_muted)
+                                        .child(unselectable_reason_suffix(unselectable_reason)),
+                                )
+                            })
                             .child(
                                 div()
                                     .flex_none()
