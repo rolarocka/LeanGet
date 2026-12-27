@@ -280,8 +280,10 @@ pub struct EngineSnapshot {
     /// queued waiting for it (LG-011), plus the window's start hour for the row label.
     pub schedule_waiting: bool,
     pub schedule_start_hour: u8,
-    /// Monotonic counter bumped only when rows are inserted or removed, so consumers can skip
-    /// rebuilding id sets while the membership is unchanged.
+    /// Monotonic counter bumped when rows are inserted or removed and on every relink URL
+    /// rewrite (the initial write and both rollbacks in `replace_url_and_cookies`), so
+    /// consumers can skip rebuilding id sets while the membership and every row's canonical
+    /// URL are unchanged.
     pub ids_revision: u64,
     /// Monotonic counter bumped on every change `RowIndexMap::build` depends on (row
     /// membership, row status, row filename), so the UI can cache the filtered row

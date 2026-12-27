@@ -181,7 +181,9 @@ pub(in crate::core) struct EngineState {
     /// snapshot still holds the previous list, and `Arc::make_mut` per row clones
     /// solely the actively-updated rows, so a 20 Hz sample never deep-clones history.
     pub(in crate::core) items: Arc<VecDeque<Arc<DownloadItem>>>,
-    /// Bumped only when rows are inserted or removed (not on progress updates).
+    /// Bumped when rows are inserted or removed and on every relink URL rewrite (the
+    /// initial write and both rollbacks in `replace_url_and_cookies`; not on progress
+    /// updates).
     pub(in crate::core) ids_revision: u64,
     /// Bumped on every row status/filename/membership change (see
     /// `EngineSnapshot::content_revision`): the single funnel every audited

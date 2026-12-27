@@ -1888,3 +1888,47 @@ fn redirect_target_cell_generation_guards_stale_worker_observe() {
     assert!(cell.try_claim_reprobe());
     assert!(!cell.try_claim_reprobe());
 }
+
+// LG-R17-002: the outcome fill prefers the coordinator's stored fresh target (pinned with
+// the generation its `observe_fresh` produced) over a same-generation worker observe that
+// overwrote the slot without bumping the generation; a newer `observe_fresh` still wins,
+// and with no stored fresh target the cell's current target is used unchanged.
+#[test]
+fn redirect_target_cell_outcome_fill_prefers_coordinator_fresh() {
+    let cell = RedirectTargetCell::new("https://example.test/old".to_string());
+    assert_eq!(
+        cell.outcome_final_url(None).as_deref(),
+        Some("https://example.test/old")
+    );
+
+    assert!(cell.try_claim_reprobe());
+    let generation = cell.observe_fresh("https://example.test/fresh");
+    assert_eq!(generation, 1);
+
+    // A worker attempt started at the fresh generation observes a different target into
+    // the slot (same generation, no bump): the cell moves, the stored fresh target does not.
+    cell.observe("https://example.test/worker", generation);
+    assert_eq!(
+        cell.current().as_deref(),
+        Some("https://example.test/worker")
+    );
+    assert_eq!(
+        cell.outcome_final_url(Some((generation, "https://example.test/fresh".to_string())))
+            .as_deref(),
+        Some("https://example.test/fresh"),
+        "the coordinator's differ-branch fresh target must win the outcome fill"
+    );
+
+    // A newer coordinator observe moves the cell past the stored generation and wins.
+    let newer_generation = cell.observe_fresh("https://example.test/fresh-2");
+    assert_eq!(newer_generation, 2);
+    assert_eq!(
+        cell.outcome_final_url(Some((generation, "https://example.test/fresh".to_string())))
+            .as_deref(),
+        Some("https://example.test/fresh-2")
+    );
+    assert_eq!(
+        cell.outcome_final_url(None).as_deref(),
+        Some("https://example.test/fresh-2")
+    );
+}
