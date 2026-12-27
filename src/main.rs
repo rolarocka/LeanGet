@@ -24,8 +24,9 @@ use leanget::core::model::{AddDownloadRequest, AddOutcome, DownloadId, DownloadS
 use leanget::io::diag;
 use leanget::io::ipc::{
     HandlerSlot, IpcCommand, IpcError, IpcResponse, IpcServer, discard_stale_discovery_file,
-    generate_pipe_name, pipe_name_is_live, published_pipe_name, remove_stale_valid_claim,
-    send_ipc_command_with_timeout, try_claim_pipe_name, unpublish_pipe_name, valid_claim_is_stale,
+    generate_pipe_name, is_pre_dispatch_rejection, pipe_name_is_live, published_pipe_name,
+    remove_stale_valid_claim, send_ipc_command_with_timeout, try_claim_pipe_name,
+    unpublish_pipe_name, valid_claim_is_stale,
 };
 use leanget::io::persist::ConfigPersister;
 use leanget::io::win32_shell;
@@ -122,6 +123,12 @@ enum ForwardOutcome {
     Delivered,
     Rejected(String),
     Stale,
+    /// LG-R18-001: the loop exhausted on provably never-dispatched attempts
+    /// while the discovery file now names a different pipe (the previous
+    /// primary went away and a successor published its name). Nothing was
+    /// delivered; the caller re-loops and re-reads discovery instead of
+    /// failing the forward.
+    Moved,
 }
 
 /// Forwards a command to the owner published in the per-user discovery file. `Stale` means the
@@ -131,17 +138,19 @@ fn forward_to_running(pipe_name: &str, cmd: &IpcCommand, deadline: Instant) -> F
     // fast path for that window; a still-young claim is waited out up to the deadline instead
     // of being unpublished (see the stale check below), so a crash leftover older than ~2 s
     // still clears quickly.
-    forward_to_running_with(
+    forward_to_running_with_discovery(
         pipe_name,
         cmd,
         deadline,
         Duration::from_millis(400),
         valid_claim_is_stale,
+        published_pipe_name,
     )
 }
 
 /// Same as [`forward_to_running`] with injectable stale-claim policy/timing so the
 /// second-instance forwarding loop is unit-testable without the real discovery file (RB-32).
+/// Discovery stays pinned to `pipe_name`: the target never moves mid-loop.
 fn forward_to_running_with<S: Fn(&str) -> bool>(
     pipe_name: &str,
     cmd: &IpcCommand,
@@ -149,71 +158,105 @@ fn forward_to_running_with<S: Fn(&str) -> bool>(
     stale_wait: Duration,
     claim_is_stale: S,
 ) -> ForwardOutcome {
-    let stale_after = Instant::now() + stale_wait;
-    let mut last_still_starting: Option<String> = None;
+    forward_to_running_with_discovery(pipe_name, cmd, deadline, stale_wait, claim_is_stale, || {
+        Some(pipe_name.to_string())
+    })
+}
+
+/// LG-R18-001/002 retry loop with an injectable discovery reader. Each
+/// iteration re-reads the published pipe name; the target switches only
+/// when the previous attempt provably never dispatched
+/// (`IpcError::send_never_dispatched` or a pre-dispatch rejection via
+/// [`is_pre_dispatch_rejection`]). Post-write errors are terminal — the
+/// command may already have been dispatched, so it is never resent to
+/// either the same or a successor primary. Exhausting the deadline on
+/// never-dispatched attempts while discovery names a different pipe
+/// returns [`ForwardOutcome::Moved`].
+fn forward_to_running_with_discovery<S: Fn(&str) -> bool, D: Fn() -> Option<String>>(
+    pipe_name: &str,
+    cmd: &IpcCommand,
+    deadline: Instant,
+    stale_wait: Duration,
+    claim_is_stale: S,
+    discover: D,
+) -> ForwardOutcome {
+    let mut target = pipe_name.to_string();
+    let mut stale_after = Instant::now() + stale_wait;
+    let mut last_pre_dispatch: Option<String> = None;
+    // True once an attempt provably never dispatched, so the next iteration
+    // may adopt a successor name from discovery. Never set after a
+    // post-write error (those return terminally below).
+    let mut may_switch = false;
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero()
-            && let Some(msg) = last_still_starting
-        {
-            return ForwardOutcome::Rejected(msg);
+        if remaining.is_zero() {
+            if may_switch
+                && let Some(current) = discover()
+                && current != target
+            {
+                return ForwardOutcome::Moved;
+            }
+            return ForwardOutcome::Rejected(last_pre_dispatch.unwrap_or_else(|| {
+                "the running instance is still starting (its pipe is not bound yet)".to_string()
+            }));
         }
-        match send_ipc_command_with_timeout(pipe_name, cmd, remaining) {
+        if may_switch
+            && let Some(current) = discover()
+            && current != target
+        {
+            // The previous owner went away before dispatch and a successor
+            // published a new name (mirrors the native host's discovery
+            // loop); restart the stale window for the new target.
+            target = current;
+            stale_after = Instant::now() + stale_wait;
+        }
+        match send_ipc_command_with_timeout(&target, cmd, remaining) {
             Ok(resp) if resp.ok => return ForwardOutcome::Delivered,
             Ok(resp) => {
                 let msg = resp
                     .error
                     .unwrap_or_else(|| "running instance rejected command".to_string());
-                if msg.contains("still starting") {
-                    last_still_starting = Some(msg.clone());
-                    if Instant::now() < deadline {
-                        std::thread::sleep(
-                            Duration::from_millis(100)
-                                .min(deadline.saturating_duration_since(Instant::now())),
-                        );
-                        continue;
-                    }
+                if is_pre_dispatch_rejection(&msg) {
+                    // Still starting / shutting down: refused before
+                    // dispatch, so retrying here or on a successor is safe.
+                    last_pre_dispatch = Some(msg);
+                    may_switch = true;
+                    std::thread::sleep(
+                        Duration::from_millis(100)
+                            .min(deadline.saturating_duration_since(Instant::now())),
+                    );
+                    continue;
                 }
                 return ForwardOutcome::Rejected(msg);
             }
-            Err(IpcError::Io(err)) if matches!(err.raw_os_error(), Some(2) | Some(3)) => {
+            Err(err) if err.send_never_dispatched() => {
+                may_switch = true;
+                // Not-found is the only never-dispatched shape with a stale
+                // judgment attached (pipe never bound); busy and pre-send
+                // timeouts just retry until the deadline. `Io` raw codes
+                // 2/3 are the not-found pair the stale path has always used.
+                let not_found = matches!(&err, IpcError::Io(io_err)
+                    if matches!(io_err.raw_os_error(), Some(2) | Some(3)));
+                if not_found && Instant::now() >= stale_after && claim_is_stale(&target) {
+                    return ForwardOutcome::Stale;
+                }
                 // The discovery file can exist a moment before the pipe is bound. 400 ms is
                 // only the fast path: a winner still starting (slow claim-to-bind under load)
                 // must not be unpublished, or two primaries result. Declare the claim stale
                 // only once it is clearly old and unchanged; until the deadline, keep waiting
                 // for the pipe to appear and then fail closed instead of taking over.
-                if Instant::now() < stale_after {
-                    std::thread::sleep(
-                        Duration::from_millis(100)
-                            .min(deadline.saturating_duration_since(Instant::now())),
-                    );
-                    continue;
-                }
-                if claim_is_stale(pipe_name) {
-                    return ForwardOutcome::Stale;
-                }
-                if Instant::now() < deadline {
-                    std::thread::sleep(
-                        Duration::from_millis(100)
-                            .min(deadline.saturating_duration_since(Instant::now())),
-                    );
-                    continue;
-                }
-                return ForwardOutcome::Rejected(last_still_starting.unwrap_or_else(|| {
-                    "the running instance is still starting (its pipe is not bound yet)".to_string()
-                }));
+                std::thread::sleep(
+                    Duration::from_millis(100)
+                        .min(deadline.saturating_duration_since(Instant::now())),
+                );
+                continue;
             }
             Err(err) => {
-                if Instant::now() < deadline {
-                    std::thread::sleep(
-                        Duration::from_millis(100)
-                            .min(deadline.saturating_duration_since(Instant::now())),
-                    );
-                    continue;
-                }
-                return ForwardOutcome::Rejected(
-                    last_still_starting.unwrap_or_else(|| err.to_string()),
-                );
+                // Post-write failure (timeout waiting for the reply, read or
+                // framing error after the write): the primary may already
+                // have dispatched this command. Terminal — never resend,
+                // never switch targets (LG-R18-002).
+                return ForwardOutcome::Rejected(err.to_string());
             }
         }
     }
@@ -251,6 +294,9 @@ fn claim_single_instance(cli: &CliArgs) -> InstanceRole {
             match forward_to_running(&existing, &forward_cmd, deadline) {
                 ForwardOutcome::Delivered => return InstanceRole::AlreadyRunning,
                 ForwardOutcome::Rejected(reason) => return InstanceRole::ForwardFailed(reason),
+                // LG-R18-001: nothing was dispatched and discovery now names
+                // a successor; re-loop to re-read it and forward there.
+                ForwardOutcome::Moved => continue,
                 ForwardOutcome::Stale => {
                     // Crashed owner: drop only that exact claim, then race for a fresh name.
                     // P2-1: `remove_stale_valid_claim` re-checks pipe liveness immediately
@@ -286,14 +332,21 @@ fn claim_single_instance(cli: &CliArgs) -> InstanceRole {
                     && pipe_name_is_live(old_name)
                 {
                     unpublish_pipe_name(&pipe_name);
-                    return match forward_to_running(old_name, &forward_cmd, deadline) {
-                        ForwardOutcome::Delivered => InstanceRole::AlreadyRunning,
-                        ForwardOutcome::Rejected(reason) => InstanceRole::ForwardFailed(reason),
-                        ForwardOutcome::Stale => InstanceRole::ForwardFailed(
-                            "the previous instance appeared and vanished again before the command could be delivered"
-                                .to_string(),
-                        ),
-                    };
+                    match forward_to_running(old_name, &forward_cmd, deadline) {
+                        ForwardOutcome::Delivered => return InstanceRole::AlreadyRunning,
+                        ForwardOutcome::Rejected(reason) => {
+                            return InstanceRole::ForwardFailed(reason);
+                        }
+                        ForwardOutcome::Stale => {
+                            return InstanceRole::ForwardFailed(
+                                "the previous instance appeared and vanished again before the command could be delivered"
+                                    .to_string(),
+                            );
+                        }
+                        // LG-R18-001: never dispatched; re-loop to re-read
+                        // the successor discovery now publishes.
+                        ForwardOutcome::Moved => continue,
+                    }
                 }
                 return match IpcServer::start_early(&pipe_name) {
                     Ok((server, slot)) => {
@@ -1718,10 +1771,16 @@ mod tests {
         })
         .expect("start primary IPC server");
 
-        let outcome = forward_to_running(
+        // LG-R18-001: pin discovery to this fake pipe so a real published
+        // name on the dev machine can never become the switch target.
+        let discover_pipe = pipe.clone();
+        let outcome = forward_to_running_with_discovery(
             &pipe,
             &IpcCommand::Ping,
             Instant::now() + Duration::from_millis(150),
+            Duration::from_millis(400),
+            |_| false,
+            move || Some(discover_pipe.clone()),
         );
         match outcome {
             ForwardOutcome::Rejected(message) => {
@@ -1766,6 +1825,109 @@ mod tests {
             _ => panic!("a young claim must not be declared stale before the deadline"),
         }
         assert!(started.elapsed() >= Duration::from_millis(50));
+    }
+
+    // LG-R18-001: primary A refuses before dispatch ('shutting down') and
+    // a successor B publishes its name mid-loop; the forwarder must move
+    // to B and deliver exactly once there.
+    #[test]
+    fn forwarding_moves_to_a_successor_after_a_shutting_down_primary() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let pipe_a = forward_test_pipe("moved-a");
+        let pipe_b = forward_test_pipe("moved-b");
+        let successor_named = Arc::new(AtomicBool::new(false));
+        let hits_a = Arc::new(AtomicUsize::new(0));
+        let hits_b = Arc::new(AtomicUsize::new(0));
+
+        let named = Arc::clone(&successor_named);
+        let counter_a = Arc::clone(&hits_a);
+        let _server_a = IpcServer::start(pipe_a.clone(), move |_| {
+            counter_a.fetch_add(1, Ordering::SeqCst);
+            named.store(true, Ordering::SeqCst);
+            IpcResponse::err("LeanGet is shutting down")
+        })
+        .expect("start primary A IPC server");
+
+        let counter_b = Arc::clone(&hits_b);
+        let _server_b = IpcServer::start(pipe_b.clone(), move |_| {
+            counter_b.fetch_add(1, Ordering::SeqCst);
+            IpcResponse::ok()
+        })
+        .expect("start successor B IPC server");
+
+        let discover_a = pipe_a.clone();
+        let discover_b = pipe_b.clone();
+        let outcome = forward_to_running_with_discovery(
+            &pipe_a,
+            &IpcCommand::Ping,
+            Instant::now() + Duration::from_secs(5),
+            Duration::from_millis(400),
+            |_| false,
+            move || {
+                if successor_named.load(Ordering::SeqCst) {
+                    Some(discover_b.clone())
+                } else {
+                    Some(discover_a.clone())
+                }
+            },
+        );
+
+        assert!(
+            matches!(outcome, ForwardOutcome::Delivered),
+            "a pre-dispatch refusal by A must move the forward to successor B"
+        );
+        assert_eq!(
+            hits_a.load(Ordering::SeqCst),
+            1,
+            "A must see exactly one (refused) attempt"
+        );
+        assert_eq!(
+            hits_b.load(Ordering::SeqCst),
+            1,
+            "B must receive the command exactly once"
+        );
+    }
+
+    // LG-R18-002: the primary dispatches (fake handler is entered) but the
+    // response never arrives within the budget — a post-write timeout.
+    // The forwarder must fail terminally instead of resending, so the
+    // command is still observed exactly once.
+    #[test]
+    fn forwarding_never_resends_after_a_post_dispatch_timeout() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let pipe = forward_test_pipe("postdispatch");
+        let hits = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&hits);
+        let _server = IpcServer::start(pipe.clone(), move |_| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(800));
+            IpcResponse::ok()
+        })
+        .expect("start primary IPC server");
+
+        let started = Instant::now();
+        let outcome = forward_to_running_with(
+            &pipe,
+            &IpcCommand::Ping,
+            Instant::now() + Duration::from_millis(200),
+            Duration::from_millis(400),
+            |_| false,
+        );
+        match outcome {
+            ForwardOutcome::Rejected(message) => {
+                assert!(message.contains("timed out"), "{message}");
+            }
+            _ => panic!("a post-dispatch timeout must end in a terminal Rejected"),
+        }
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "a post-write timeout must never resend the command"
+        );
+        assert!(
+            started.elapsed() < Duration::from_millis(800),
+            "the forwarder must stop at the timeout, not retry until the handler answers"
+        );
     }
 
     #[test]
