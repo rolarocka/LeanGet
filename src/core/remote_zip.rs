@@ -18,7 +18,7 @@ use tokio::sync::{mpsc, watch};
 pub use crate::core::archive::ZoneMark;
 use crate::core::archive::{
     ancestors_reparse_free, apply_motw_with_retry, create_new_delete_capable,
-    delete_file_via_handle, dest_root_reparse_free, safe_archive_target,
+    delete_file_via_handle, dest_root_reparse_free, is_reparse_or_symlink, safe_archive_target,
     safe_archive_target_with_prefix_len, verify_handle_inside_root,
 };
 use crate::core::filename::deduplicate_path;
@@ -31,9 +31,13 @@ use crate::io::atomic_fs::rename_with_retry;
 /// Maximum tail window fetched to locate EOCD + optional ZIP64 locator/EOCD.
 const TAIL_FETCH_BYTES: u64 = 64 * 1024 + 98;
 /// Upper bound on Central Directory size to protect memory on untrusted archives.
-const MAX_CENTRAL_DIR_BYTES: u64 = 8 * 1024 * 1024;
+/// LG-R21-003: aligned with the local extractor by reusing its constant (32 MiB)
+/// instead of a second, smaller remote-only value.
+const MAX_CENTRAL_DIR_BYTES: u64 = crate::core::archive::MAX_LOCAL_ZIP_CD_BYTES;
 /// Upper bound on parsed entries so a crafted archive cannot freeze the picker.
-const MAX_CENTRAL_DIR_ENTRIES: usize = 10_000;
+/// LG-R21-003: aligned with the local extractor's entry cap (50_000) by reusing
+/// `DEFAULT_EXTRACT_LIMITS` rather than duplicating the number.
+const MAX_CENTRAL_DIR_ENTRIES: usize = crate::core::archive::DEFAULT_EXTRACT_LIMITS.max_entries;
 /// Header wait and body-read idle bounds for Remote-ZIP Range requests. These are deliberately
 /// independent from the download client's connect timeout. The body bound is an idle timeout
 /// reset by every received chunk, never a total-transfer budget (LG-003).
@@ -438,6 +442,9 @@ pub enum RemoteZipError {
     #[error("{cause} - {kept} file(s) extracted before that were kept in {}", folder.display())]
     PartialExtraction {
         kept: usize,
+        /// LG-R21-002: entries already present with matching size+CRC that were
+        /// skipped without a fetch (not counted in `kept`, which is newly written).
+        skipped_existing: usize,
         folder: PathBuf,
         cause: Box<RemoteZipError>,
     },
@@ -460,9 +467,11 @@ pub const ZIP_EXTRACT_BUSY_MESSAGE: &str =
 pub enum ZipExtractError {
     /// Another ZIP job was in flight; nothing was extracted by this call.
     Busy,
-    /// At least one entry was published before the failure/cancellation.
+    /// At least one entry was published (or a CRC-verified entry was skipped,
+    /// LG-R21-002) before the failure/cancellation.
     Partial {
         kept: usize,
+        skipped_existing: usize,
         folder: PathBuf,
         cause: String,
     },
@@ -472,22 +481,44 @@ pub enum ZipExtractError {
 
 /// Pure notice text for a partially extracted batch (LG-R20-002): the kept
 /// count, the selected total and the destination folder, plus the cause.
+/// LG-R21-002: when `skipped_existing > 0` a segment names the CRC-verified
+/// entries that were already present and skipped without a fetch.
 pub fn partial_extraction_notice(
     kept: usize,
     total_selected: usize,
     folder: &Path,
     cause: &str,
+    skipped_existing: usize,
 ) -> String {
+    let skipped_segment = if skipped_existing > 0 {
+        format!("; {skipped_existing} already present and skipped")
+    } else {
+        String::new()
+    };
     if total_selected > kept {
         format!(
-            "Extracted {kept} of {total_selected} files to {} — rest not extracted ({cause})",
+            "Extracted {kept} of {total_selected} files to {} — rest not extracted ({cause}){skipped_segment}",
             folder.display()
         )
     } else {
         format!(
-            "Extracted {kept} file(s) to {} — extraction stopped ({cause})",
+            "Extracted {kept} file(s) to {} — extraction stopped ({cause}){skipped_segment}",
             folder.display()
         )
+    }
+}
+
+/// Pure notice text for a fully successful batch (LG-R21-002): the written
+/// count and folder, plus the skipped-existing count when any entry was
+/// already present with matching size+CRC and needed no fetch.
+pub fn extraction_success_notice(written: usize, skipped_existing: usize, folder: &Path) -> String {
+    if skipped_existing > 0 {
+        format!(
+            "Extracted {written} file(s) to {} — {skipped_existing} already present and skipped",
+            folder.display()
+        )
+    } else {
+        format!("Extracted {written} file(s) to {}", folder.display())
     }
 }
 
@@ -500,6 +531,7 @@ impl ZipExtractError {
             ZipExtractError::Busy => Some(ZIP_EXTRACT_BUSY_MESSAGE.to_string()),
             ZipExtractError::Partial {
                 kept,
+                skipped_existing,
                 folder,
                 cause,
             } => Some(partial_extraction_notice(
@@ -507,6 +539,7 @@ impl ZipExtractError {
                 total_selected,
                 folder,
                 cause,
+                *skipped_existing,
             )),
             ZipExtractError::Other(_) => None,
         }
@@ -519,9 +552,10 @@ impl ZipExtractError {
             ZipExtractError::Busy => ZIP_EXTRACT_BUSY_MESSAGE.to_string(),
             ZipExtractError::Partial {
                 kept,
+                skipped_existing,
                 folder,
                 cause,
-            } => partial_extraction_notice(*kept, total_selected, folder, cause),
+            } => partial_extraction_notice(*kept, total_selected, folder, cause, *skipped_existing),
             ZipExtractError::Other(message) => message.clone(),
         }
     }
@@ -539,12 +573,13 @@ fn cancel_requested(cancel: &watch::Receiver<()>) -> bool {
 /// Batch-loop outcome for a cancellation between entries (LG-R20-003): plain
 /// `Cancelled` when nothing was published yet, otherwise a `PartialExtraction`
 /// naming the kept files so the caller can surface them.
-fn cancelled_outcome(kept: usize, folder: &Path) -> RemoteZipError {
-    if kept == 0 {
+fn cancelled_outcome(kept: usize, folder: &Path, skipped_existing: usize) -> RemoteZipError {
+    if kept == 0 && skipped_existing == 0 {
         RemoteZipError::Cancelled
     } else {
         RemoteZipError::PartialExtraction {
             kept,
+            skipped_existing,
             folder: folder.to_path_buf(),
             cause: Box::new(RemoteZipError::Cancelled),
         }
@@ -582,6 +617,12 @@ enum CentralDirLookup {
 fn parse_zip64_eocd_record(record: &[u8]) -> Result<(u64, u64), RemoteZipError> {
     if record.len() < 56 || &record[0..4] != b"PK\x06\x06" {
         return Err(RemoteZipError::MalformedCentralDirectory);
+    }
+    // LG-R21-003: total-entry-count field (offset 32), mirroring the local
+    // `precheck_zip_eocd` ZIP64 check — refuse before any per-entry parsing.
+    let entries_64 = read_u64_le(record, 32).ok_or(RemoteZipError::MalformedCentralDirectory)?;
+    if entries_64 > MAX_CENTRAL_DIR_ENTRIES as u64 {
+        return Err(RemoteZipError::TooManyEntries(MAX_CENTRAL_DIR_ENTRIES));
     }
     let cd_size_64 = read_u64_le(record, 40).ok_or(RemoteZipError::MalformedCentralDirectory)?;
     let cd_offset_64 = read_u64_le(record, 48).ok_or(RemoteZipError::MalformedCentralDirectory)?;
@@ -642,6 +683,12 @@ fn locate_central_dir(tail: &[u8], tail_offset: u64) -> Result<CentralDirLookup,
         return Err(RemoteZipError::MalformedCentralDirectory);
     }
 
+    // LG-R21-003: like the local precheck, enforce the (non-sentinel) EOCD
+    // entry count before the caller allocates/fetches the central directory.
+    let entries_16 = read_u16_le(tail, eocd_pos + 10).ok_or(RemoteZipError::EocdNotFound)?;
+    if entries_16 != u16::MAX && usize::from(entries_16) > MAX_CENTRAL_DIR_ENTRIES {
+        return Err(RemoteZipError::TooManyEntries(MAX_CENTRAL_DIR_ENTRIES));
+    }
     let cd_size = u64::from(cd_size_32);
     if cd_size > MAX_CENTRAL_DIR_BYTES {
         return Err(RemoteZipError::CentralDirectoryTooLarge(cd_size));
@@ -1707,6 +1754,79 @@ fn copy_deflated<R: Read, W: Write>(
     Ok(crc.sum())
 }
 
+/// Outcome of a whole selective-extraction batch (LG-R21-002): the paths
+/// newly written in this run, plus how many selected entries were skipped
+/// because a file with matching size + CRC-32 was already present at the
+/// target (no fetch, no ` (1)` duplicate).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ZipExtractionOutcome {
+    pub written: Vec<PathBuf>,
+    pub skipped_existing: usize,
+}
+
+/// Per-entry outcome inside the batch loop (LG-R21-002).
+enum PlannedEntryOutcome {
+    Written(PathBuf),
+    SkippedExisting(PathBuf),
+}
+
+/// LG-R21-002 pre-fetch skip probe (blocking; run via `spawn_blocking`):
+/// true only when `target` is a regular, non-reparse file below a
+/// reparse-free destination whose size equals the entry's uncompressed size
+/// and whose streamed CRC-32 (read capped at `uncompressed_size + 1` bytes)
+/// equals the entry's. Any doubt — missing file, wrong size, different
+/// content, I/O error, cancel — returns false and the normal fetch+claim
+/// path runs, so a same-size/different-content file is never skipped.
+fn existing_file_matches_entry(
+    dest_root: &Path,
+    trusted_base: &Path,
+    target: &Path,
+    entry: &RemoteZipEntry,
+    cancel: &watch::Receiver<()>,
+) -> bool {
+    if entry.is_dir {
+        return false;
+    }
+    if !dest_root_reparse_free(trusted_base, dest_root)
+        || !ancestors_reparse_free(dest_root, target)
+        || is_reparse_or_symlink(target)
+    {
+        return false;
+    }
+    let Ok(meta) = target.symlink_metadata() else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() != entry.uncompressed_size {
+        return false;
+    }
+    let Ok(mut file) = fs::File::open(target) else {
+        return false;
+    };
+    if !verify_handle_inside_root(&file, dest_root) {
+        return false;
+    }
+    let mut crc = flate2::Crc::new();
+    let mut buf = [0u8; 256 * 1024];
+    let mut total = 0u64;
+    loop {
+        if cancel_requested(cancel) {
+            return false;
+        }
+        match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(read) => {
+                total = total.saturating_add(read as u64);
+                if total > entry.uncompressed_size {
+                    return false;
+                }
+                crc.update(&buf[..read]);
+            }
+            Err(_) => return false,
+        }
+    }
+    total == entry.uncompressed_size && crc.sum() == entry.crc32
+}
+
 static ENTRY_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 fn entry_temp_path(target: &Path) -> PathBuf {
@@ -2023,7 +2143,7 @@ pub async fn extract_entry(
     expected_total: Option<u64>,
     cancel: &watch::Receiver<()>,
 ) -> Result<PathBuf, RemoteZipError> {
-    extract_entry_planned(
+    match extract_entry_planned(
         client,
         url,
         extra_headers,
@@ -2034,7 +2154,10 @@ pub async fn extract_entry(
         expected_total,
         cancel,
     )
-    .await
+    .await?
+    {
+        PlannedEntryOutcome::Written(path) | PlannedEntryOutcome::SkippedExisting(path) => Ok(path),
+    }
 }
 
 /// Like [`extract_entry`], but the relative target name is `display_path` when
@@ -2053,7 +2176,7 @@ async fn extract_entry_planned(
     validator: Option<&str>,
     expected_total: Option<u64>,
     cancel: &watch::Receiver<()>,
-) -> Result<PathBuf, RemoteZipError> {
+) -> Result<PlannedEntryOutcome, RemoteZipError> {
     let ExtractDestination {
         root: dest_root,
         trusted_base,
@@ -2091,6 +2214,38 @@ async fn extract_entry_planned(
     // would otherwise publish a zero-length file without any network await.
     if cancel_requested(cancel) {
         return Err(RemoteZipError::Cancelled);
+    }
+
+    // LG-R21-002: retry-after-partial skip, BEFORE any network fetch — a
+    // re-extract of the same selection finds the already-published file at
+    // `target` and, when size+CRC match, skips the fetch entirely instead of
+    // downloading a silent ` (1)` duplicate via the publish-time claim.
+    // The CRC probe streams the local file on a blocking thread; any doubt
+    // (incl. different content at the same size) falls through to the fetch.
+    let skip_probe = {
+        let owned_root = dest_root.to_path_buf();
+        let owned_base = trusted_base.to_path_buf();
+        let owned_target = target.clone();
+        let owned_probe_entry = entry.clone();
+        let probe_cancel = cancel.clone();
+        tokio::task::spawn_blocking(move || {
+            existing_file_matches_entry(
+                &owned_root,
+                &owned_base,
+                &owned_target,
+                &owned_probe_entry,
+                &probe_cancel,
+            )
+        })
+    };
+    let already_present = skip_probe
+        .await
+        .map_err(|err| RemoteZipError::Io(std::io::Error::other(err.to_string())))?;
+    if already_present {
+        if cancel_requested(cancel) {
+            return Err(RemoteZipError::Cancelled);
+        }
+        return Ok(PlannedEntryOutcome::SkippedExisting(target));
     }
 
     // Depth 16 (was 4): keeps the producer/network ahead of the blocking writer
@@ -2147,6 +2302,7 @@ async fn extract_entry_planned(
     blocking
         .await
         .map_err(|err| RemoteZipError::Io(std::io::Error::other(err.to_string())))?
+        .map(PlannedEntryOutcome::Written)
 }
 
 /// Enforces the total uncompressed-size budget across all selected entries.
@@ -2174,7 +2330,7 @@ pub async fn extract_entries(
     validator: Option<&str>,
     expected_total: Option<u64>,
     cancel: &watch::Receiver<()>,
-) -> Result<Vec<PathBuf>, RemoteZipError> {
+) -> Result<ZipExtractionOutcome, RemoteZipError> {
     let planned: Vec<(&RemoteZipEntry, Option<&str>)> =
         entries.iter().map(|entry| (entry, None)).collect();
     extract_planned_entries(
@@ -2205,7 +2361,7 @@ pub async fn extract_entries_with_display_paths(
     validator: Option<&str>,
     expected_total: Option<u64>,
     cancel: &watch::Receiver<()>,
-) -> Result<Vec<PathBuf>, RemoteZipError> {
+) -> Result<ZipExtractionOutcome, RemoteZipError> {
     let planned: Vec<(&RemoteZipEntry, Option<&str>)> = entries
         .iter()
         .map(|(entry, display_path)| (entry, Some(&**display_path)))
@@ -2232,7 +2388,7 @@ async fn extract_planned_entries(
     validator: Option<&str>,
     expected_total: Option<u64>,
     cancel: &watch::Receiver<()>,
-) -> Result<Vec<PathBuf>, RemoteZipError> {
+) -> Result<ZipExtractionOutcome, RemoteZipError> {
     let entries: Vec<RemoteZipEntry> = planned.iter().map(|(entry, _)| (*entry).clone()).collect();
     check_extraction_budget(&entries, MAX_SELECTIVE_TOTAL_BYTES)?;
     // LG-R20-001: batch-start check so a reparse destination root refuses the
@@ -2247,13 +2403,18 @@ async fn extract_planned_entries(
         ));
     }
     let mut written = Vec::new();
+    let mut skipped_existing = 0usize;
     for (entry, display_path) in planned.iter().filter(|(entry, _)| !entry.is_dir) {
         // LG-R20-003: re-check the cancel watch before every entry. Entries
         // reached only via the zero-length shortcuts (and the writer's
         // both-zero shortcut) have no await that would notice a cancel, so
         // without this a post-cancel remainder would still publish files.
         if cancel_requested(cancel) {
-            return Err(cancelled_outcome(written.len(), destination.root));
+            return Err(cancelled_outcome(
+                written.len(),
+                destination.root,
+                skipped_existing,
+            ));
         }
         let extracted = extract_entry_planned(
             client,
@@ -2268,19 +2429,28 @@ async fn extract_planned_entries(
         )
         .await;
         match extracted {
-            Ok(path) => written.push(path),
-            Err(cause) if written.is_empty() => return Err(cause),
+            Ok(PlannedEntryOutcome::Written(path)) => written.push(path),
+            // LG-R21-002: already published by an earlier (partial) run — counted,
+            // not re-fetched, and not listed as newly written.
+            Ok(PlannedEntryOutcome::SkippedExisting(_)) => {
+                skipped_existing = skipped_existing.saturating_add(1);
+            }
+            Err(cause) if written.is_empty() && skipped_existing == 0 => return Err(cause),
             // Earlier files passed their checks and stay; the caller has to hear about them.
             Err(cause) => {
                 return Err(RemoteZipError::PartialExtraction {
                     kept: written.len(),
+                    skipped_existing,
                     folder: destination.root.to_path_buf(),
                     cause: Box::new(cause),
                 });
             }
         }
     }
-    Ok(written)
+    Ok(ZipExtractionOutcome {
+        written,
+        skipped_existing,
+    })
 }
 
 #[cfg(test)]

@@ -16,7 +16,7 @@ use crate::core::hash::{compute_sha256_hex, extract_sha256_from_text};
 use crate::core::model::{
     AddDownloadRequest, DownloadId, DownloadItem, DownloadStatus, EngineSnapshot,
 };
-use crate::core::remote_zip::{RemoteZipIndex, preview_entry_infos};
+use crate::core::remote_zip::{RemoteZipIndex, extraction_success_notice, preview_entry_infos};
 use crate::io::win32_window::{
     TaskbarProgress, TaskbarProgressState, apply_window_backdrop, extend_frame_into_client_area,
     flash_taskbar_icon, is_window_minimized, set_immersive_dark_mode,
@@ -1253,6 +1253,23 @@ impl MainView {
         download_dir.join(stem)
     }
 
+    /// LG-R21-001: full extraction destination root — `remote_zip_dest_root`
+    /// plus the matching site rule's subfolder when one applies. The single
+    /// pure composition `open_zip_preview` snapshots into the preview (and
+    /// derives the prefix length from); extraction reuses that snapshot
+    /// verbatim, so a later config/rule change cannot move the target.
+    fn remote_zip_dest_root_for(
+        download_dir: &std::path::Path,
+        display_name: &str,
+        subfolder: Option<&std::path::Path>,
+    ) -> PathBuf {
+        let base = Self::remote_zip_dest_root(download_dir, display_name);
+        match subfolder {
+            Some(subfolder) => base.join(subfolder),
+            None => base,
+        }
+    }
+
     /// Opens the Remote-ZIP picker and inspects `item` on the engine runtime.
     fn open_zip_preview(
         &mut self,
@@ -1266,11 +1283,16 @@ impl MainView {
         // LG-R20-003: real destination-root prefix length (mirrors the extraction
         // composition in `extract_selected_zip_entries`) so preview length caps
         // match the extraction caps.
-        let mut preview_dest_root =
-            Self::remote_zip_dest_root(&self.shared.config_snapshot().download_dir, &display_name);
-        if let Some(subfolder) = self.shared.engine.matching_rule_subfolder(&url) {
-            preview_dest_root = preview_dest_root.join(subfolder);
-        }
+        // LG-R21-001: the composed root (and its download-dir base) are
+        // snapshotted into the preview below, before the spawn; extraction
+        // uses the snapshot verbatim instead of recomputing from live config.
+        let download_dir_snapshot = self.shared.config_snapshot().download_dir.clone();
+        let rule_subfolder = self.shared.engine.matching_rule_subfolder(&url);
+        let preview_dest_root = Self::remote_zip_dest_root_for(
+            &download_dir_snapshot,
+            &display_name,
+            rule_subfolder.as_deref(),
+        );
         let dest_root_prefix_len = crate::core::archive::path_utf16_len(&preview_dest_root);
         // Prune before open() replaces the preview (afterwards the old
         // entry count is gone and the prune would remove nothing).
@@ -1283,6 +1305,12 @@ impl MainView {
         let (request_id, cancel_rx) =
             self.zip_preview
                 .open(url.clone(), display_name, headers.clone());
+        // LG-R21-001: stamp the open-time destination snapshot (incl. the
+        // cache-reuse path — this runs before the spawn either way).
+        if let Some(state) = self.zip_preview.current_mut() {
+            state.dest_root = preview_dest_root.clone();
+            state.download_dir = download_dir_snapshot.clone();
+        }
         self.context_menu = None;
         self.context_menu_was_open = false;
         self.last_context_menu_id = None;
@@ -1459,15 +1487,22 @@ impl MainView {
         // LG-R20-001: thread the trusted download folder (never itself checked)
         // alongside the destination root built below it; the stem+subfolder
         // components below it are reparse-checked before anything is written.
-        let download_dir = self.shared.config_snapshot().download_dir.clone();
-        let stem_base = Self::remote_zip_dest_root(&download_dir, &state.display_name);
-        // LG-R18-005: remote-ZIP extraction honours the source URL's site-rule
-        // subfolder, joined under the stem base exactly like intake joins the
-        // ruled subfolder under the download dir (`new_download_dir`).
-        let engine_for_dest = Arc::clone(&self.shared.engine);
-        let dest_root = match engine_for_dest.matching_rule_subfolder(&url) {
-            Some(subfolder) => stem_base.join(subfolder),
-            None => stem_base,
+        // LG-R21-001: both come from the open-time snapshot in the preview —
+        // the same composition the preview prefix length was derived from —
+        // never recomputed from live config (which may have changed, incl.
+        // its site-rule subfolders, while the preview was open). The empty
+        // fallback only fires for previews never opened via
+        // `open_zip_preview`; the production path always stamps a snapshot.
+        let (download_dir, dest_root) = if state.dest_root.as_os_str().is_empty() {
+            let live_dir = self.shared.config_snapshot().download_dir.clone();
+            let live_root = Self::remote_zip_dest_root_for(
+                &live_dir,
+                &state.display_name,
+                self.shared.engine.matching_rule_subfolder(&url).as_deref(),
+            );
+            (live_dir, live_root)
+        } else {
+            (state.download_dir.clone(), state.dest_root.clone())
         };
 
         let engine = Arc::clone(&self.shared.engine);
@@ -1506,11 +1541,13 @@ impl MainView {
                 // on the main status line (`status_error`, rendered in the
                 // main layout and kept until the next action replaces it).
                 let main_notice = match &result {
-                    Ok(paths) if !paths.is_empty() => Some(format!(
-                        "Extracted {} file(s) to {}",
-                        paths.len(),
-                        dest_for_result.display()
-                    )),
+                    Ok(outcome) if !outcome.written.is_empty() || outcome.skipped_existing > 0 => {
+                        Some(extraction_success_notice(
+                            outcome.written.len(),
+                            outcome.skipped_existing,
+                            &dest_for_result,
+                        ))
+                    }
                     Err(err) => err.main_notice(selected_count),
                     Ok(_) => None,
                 };
@@ -1518,11 +1555,11 @@ impl MainView {
                     if let Some(state) = this.zip_preview.current_mut() {
                         state.extracting = false;
                         match result {
-                            Ok(paths) => {
-                                state.result = Some(format!(
-                                    "Extracted {} file(s) to {}",
-                                    paths.len(),
-                                    dest_for_result.display()
+                            Ok(outcome) => {
+                                state.result = Some(extraction_success_notice(
+                                    outcome.written.len(),
+                                    outcome.skipped_existing,
+                                    &dest_for_result,
                                 ));
                             }
                             Err(err) => {

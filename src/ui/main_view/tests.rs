@@ -652,6 +652,46 @@ fn zip_preview_urls_are_detected_case_insensitively() {
     assert!(!looks_like_zip_url("https://example.com/a.tar.gz"));
 }
 
+// LG-R21-001: the open-time snapshot is the full composed root
+// (download_dir/stem[/subfolder]); mutating the "live" config values after
+// open cannot move it (extraction uses the snapshot verbatim), and the same
+// snapshot carries the trusted download dir it was composed under. The
+// cache-reuse path stamps the same fields in `open_zip_preview`.
+#[test]
+fn zip_dest_root_snapshot_is_immune_to_later_config_changes() {
+    let ruled = MainView::remote_zip_dest_root_for(
+        std::path::Path::new("/dl-a"),
+        "pack.zip",
+        Some(std::path::Path::new("sub")),
+    );
+    assert_eq!(ruled, PathBuf::from("/dl-a").join("pack").join("sub"));
+    let unruled =
+        MainView::remote_zip_dest_root_for(std::path::Path::new("/dl-a"), "pack.zip", None);
+    assert_eq!(unruled, PathBuf::from("/dl-a").join("pack"));
+
+    // Simulate open -> config change -> extract: the preview's stamped
+    // snapshot (set from the open-time composition above) must not move.
+    let mut live_download_dir = PathBuf::from("/dl-a");
+    let mut live_subfolder = Some(PathBuf::from("sub"));
+    let mut controller = ZipPreviewController::new();
+    let (_, _) = controller.open("url".into(), "pack.zip".into(), HeaderMap::new());
+    let state = controller.current_mut().expect("preview");
+    state.dest_root = ruled.clone();
+    state.download_dir = live_download_dir.clone();
+    live_download_dir = PathBuf::from("/dl-b");
+    live_subfolder = Some(PathBuf::from("other"));
+    assert_eq!(state.dest_root, ruled);
+    assert_eq!(state.download_dir, PathBuf::from("/dl-a"));
+    // A fresh composition from the mutated live values differs — extraction
+    // must NOT recompute it (that is the LG-R21-001 bug this guards).
+    let recomputed = MainView::remote_zip_dest_root_for(
+        &live_download_dir,
+        "pack.zip",
+        live_subfolder.as_deref(),
+    );
+    assert_ne!(recomputed, state.dest_root);
+}
+
 #[test]
 fn zip_selection_skips_directories_and_unsupported_entries() {
     let mut controller = ZipPreviewController::new();

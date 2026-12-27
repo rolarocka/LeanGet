@@ -169,7 +169,8 @@ async fn inspects_and_extracts_selected_entries_over_ranges() {
     )
     .await
     .expect("extract");
-    assert_eq!(written.len(), 2);
+    assert_eq!(written.written.len(), 2);
+    assert_eq!(written.skipped_existing, 0);
     assert_eq!(
         std::fs::read(dest.join("docs").join("readme.txt")).expect("readme"),
         b"Hello LeanGet Remote ZIP!"
@@ -179,7 +180,7 @@ async fn inspects_and_extracts_selected_entries_over_ranges() {
         vec![0xABu8; 4096]
     );
     // Security regression: extracted entries carry Mark-of-the-Web.
-    for path in &written {
+    for path in &written.written {
         let mut ads = path.as_os_str().to_os_string();
         ads.push(":Zone.Identifier");
         let stream = std::fs::read_to_string(PathBuf::from(ads)).expect("zone stream");
@@ -208,7 +209,11 @@ async fn inspects_and_extracts_selected_entries_over_ranges() {
         std::fs::read(dest.join("docs").join("readme.txt")).expect("user file"),
         b"user edit"
     );
-    assert_eq!(again[0], dest.join("docs").join("readme (1).txt"));
+    assert_eq!(again.written[0], dest.join("docs").join("readme (1).txt"));
+    assert_eq!(
+        again.skipped_existing, 0,
+        "a same-name file with different content must be fetched, not skipped (LG-R21-002)"
+    );
 
     std::fs::remove_dir_all(&dest).ok();
     drop(server);
@@ -250,7 +255,8 @@ async fn subset_extraction_lands_second_duplicate_at_previewed_name() {
     )
     .await
     .expect("extract subset");
-    assert_eq!(written, vec![dest.join("a (1).txt")]);
+    assert_eq!(written.written, vec![dest.join("a (1).txt")]);
+    assert_eq!(written.skipped_existing, 0);
     assert_eq!(
         std::fs::read(dest.join("a (1).txt")).expect("second copy"),
         b"second copy"
@@ -494,12 +500,13 @@ async fn unchanged_archive_extracts_with_its_validator_and_mark_of_the_web() {
     )
     .await
     .expect("extract");
-    assert_eq!(written.len(), 2);
+    assert_eq!(written.written.len(), 2);
+    assert_eq!(written.skipped_existing, 0);
     assert_eq!(
         std::fs::read(dest.join("bin").join("tool.bin")).expect("tool"),
         vec![0xABu8; 4096]
     );
-    for path in &written {
+    for path in &written.written {
         let mut ads = path.as_os_str().to_os_string();
         ads.push(":Zone.Identifier");
         let stream = std::fs::read_to_string(PathBuf::from(ads)).expect("zone stream");
