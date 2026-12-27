@@ -262,6 +262,66 @@ fn startup_sweep_removes_only_stale_claim_and_remote_zip_temp_files() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+// P3-1: a symlink planted under the claim name (or as the claim's 0-byte
+// placeholder) must survive the startup sweep together with its target,
+// even when the target is stale and carries the magic body / zero length.
+#[test]
+fn startup_sweep_keeps_planted_symlink_claim_and_placeholder_targets() {
+    let dir = fresh_dir("sweep_reparse");
+    let old = STALE_DOWNLOAD_ARTIFACT_AGE + Duration::from_secs(60);
+
+    let victim_claim = dir.join("victim-claim.bin");
+    fs::write(
+        &victim_claim,
+        format!("{CLAIM_MARKER_MAGIC}\nid=1\nname=a.bin\n"),
+    )
+    .expect("seed victim claim");
+    set_age(&victim_claim, old);
+    let link_claim = dir.join("a.bin.leanget.claim");
+    std::os::windows::fs::symlink_file(&victim_claim, &link_claim).expect("plant claim symlink");
+
+    let real_claim = dir.join("b.bin.leanget.claim");
+    fs::write(
+        &real_claim,
+        format!("{CLAIM_MARKER_MAGIC}\nid=2\nname=b.bin\n"),
+    )
+    .expect("seed claim");
+    set_age(&real_claim, old);
+    let victim_placeholder = dir.join("victim-placeholder.bin");
+    fs::write(&victim_placeholder, b"").expect("seed victim placeholder");
+    set_age(&victim_placeholder, old);
+    let link_placeholder = dir.join("b.bin");
+    std::os::windows::fs::symlink_file(&victim_placeholder, &link_placeholder)
+        .expect("plant placeholder symlink");
+
+    sweep_stale_download_artifacts(&dir);
+
+    assert!(
+        fs::symlink_metadata(&link_claim).is_ok_and(|m| m.file_type().is_symlink()),
+        "a planted symlink claim must survive the sweep"
+    );
+    assert!(
+        victim_claim.exists(),
+        "the claim symlink target must be kept"
+    );
+    assert!(
+        !real_claim.exists(),
+        "the regular stale magic claim beside them must still be swept"
+    );
+    assert!(
+        fs::symlink_metadata(&link_placeholder).is_ok_and(|m| m.file_type().is_symlink()),
+        "a symlink placeholder must survive the sweep"
+    );
+    assert!(
+        victim_placeholder.exists(),
+        "the placeholder symlink target must be kept"
+    );
+
+    let _ = fs::remove_file(&link_claim);
+    let _ = fs::remove_file(&link_placeholder);
+    let _ = fs::remove_dir_all(&dir);
+}
+
 #[tokio::test]
 async fn concurrent_same_filename_deduplicates_in_memory() {
     let dir = std::env::temp_dir().join(format!("leanget_eng_dedup_{}", std::process::id()));

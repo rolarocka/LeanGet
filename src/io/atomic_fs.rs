@@ -208,6 +208,14 @@ const MAX_SWEPT_TARGETS: usize = 256;
 const MAX_SWEEP_DIR_ENTRIES: usize = 2048;
 static SWEPT_TARGETS: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
 
+/// `true` when `meta` (from `symlink_metadata`, so the final component itself
+/// is described, not its target) is a symlink or any NTFS reparse point.
+fn is_reparse_metadata(meta: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+    meta.file_type().is_symlink() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+}
+
 /// Best-effort, once per target (bounded): removes `<file_name>.tmp.*` siblings that a crashed
 /// earlier run left behind. Only files older than [`STALE_TMP_AGE`] are touched.
 fn sweep_stale_tmp_files(path: &Path, file_name: &str) {
@@ -249,9 +257,22 @@ fn sweep_stale_tmp_files(path: &Path, file_name: &str) {
         if parts.next().is_some() || pid.parse::<u32>().is_err() || seq.parse::<u64>().is_err() {
             continue;
         }
-        let is_stale = entry
-            .metadata()
-            .and_then(|m| m.modified())
+        // P3-1: describe the candidate itself, never its target. A planted
+        // symlink/junction under our tmp name must survive the sweep (and be
+        // logged) instead of having its age judged by the target's mtime and
+        // the name unlinked on that basis.
+        let Ok(link_meta) = fs::symlink_metadata(entry.path()) else {
+            continue;
+        };
+        if is_reparse_metadata(&link_meta) {
+            crate::io::diag::note(&format!(
+                "skipping stale-tmp sweep for reparse candidate {}; keeping it",
+                entry.path().display()
+            ));
+            continue;
+        }
+        let is_stale = link_meta
+            .modified()
             .ok()
             .and_then(|modified| now.duration_since(modified).ok())
             .is_some_and(|age| age >= STALE_TMP_AGE);
@@ -1128,6 +1149,44 @@ mod tests {
         );
         assert_eq!(fs::read(&target).expect("read"), b"x = 1\n");
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // P3-1: a planted symlink under our `<name>.tmp.<pid>.<seq>` shape must
+    // survive the stale-tmp sweep (age judged on the link itself, not its
+    // target), while a genuinely stale regular tmp next to it is still swept.
+    #[test]
+    fn write_atomic_keeps_a_planted_symlink_tmp_candidate_and_its_target() {
+        let dir =
+            std::env::temp_dir().join(format!("leanget_atomic_stale_link_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        let target = dir.join("state.toml");
+
+        let victim = dir.join("victim.bin");
+        fs::write(&victim, b"victim").expect("seed victim");
+        set_age(&victim, Duration::from_secs(3 * 3600));
+        let link = dir.join("state.toml.tmp.99997.3");
+        std::os::windows::fs::symlink_file(&victim, &link).expect("plant symlink");
+        let stale = dir.join("state.toml.tmp.99996.4");
+        fs::write(&stale, b"partial").expect("seed tmp");
+        set_age(&stale, Duration::from_secs(3 * 3600));
+
+        write_atomic(&target, b"x = 1\n").expect("write");
+
+        assert!(
+            fs::symlink_metadata(&link).is_ok_and(|m| m.file_type().is_symlink()),
+            "the planted symlink candidate must survive the sweep"
+        );
+        assert_eq!(
+            fs::read(&victim).expect("read victim"),
+            b"victim",
+            "the symlink target must be untouched"
+        );
+        assert!(!stale.exists(), "a stale regular tmp must still be swept");
+        assert_eq!(fs::read(&target).expect("read"), b"x = 1\n");
+
+        let _ = fs::remove_file(&link);
         let _ = fs::remove_dir_all(&dir);
     }
 
