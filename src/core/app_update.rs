@@ -770,6 +770,45 @@ fn staged_package_for(update: &PackageUpdate) -> Option<StagedPackage> {
     })
 }
 
+/// Opens the staged package exactly once for measuring or verifying it (P1-1): read-only
+/// with `FILE_SHARE_READ` as the only sharing, so no other process can open the file for
+/// writing or delete/replace it while the handle lives. `FILE_FLAG_OPEN_REPARSE_POINT`
+/// binds the final path component itself and the handle is then refused when it proves to
+/// be a reparse point (same pattern as `ipc_trust::read_discovery_handle_safe`), so hash
+/// and size taken through this one handle cannot be desynchronised by a path swap or a
+/// mid-read rewrite. A swap *before* this locked open remains possible; the lock does not
+/// authenticate which package Velopack staged, it only binds digest and size to one file
+/// object from here on.
+fn open_staged_package(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
+        GetFileInformationByHandle,
+    };
+
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ.0)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+        .open(path)?;
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: `file` is a valid open handle owned by this scope for the call; `info` is a
+    // valid out-parameter.
+    unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info) }
+        .map_err(std::io::Error::from)?;
+    if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "staged update package is a reparse point; refusing to follow it",
+        ));
+    }
+    Ok(file)
+}
+
 /// Measures the package Velopack left in the packages directory after a successful download
 /// and turns it into the record the apply step re-checks against.
 fn measure_staged_package(update: &PackageUpdate) -> Result<StagedPackage, String> {
@@ -784,11 +823,13 @@ fn measure_staged_package(update: &PackageUpdate) -> Result<StagedPackage, Strin
     )
     .map_err(|err| format!("could not locate the Velopack install: {err}"))?;
     let package = locator.get_packages_dir().join(name);
-    let sha256 = crate::core::hash::compute_sha256_hex(&package)
+    // One locked handle for digest and size (P1-1): the size is the hashed byte count
+    // from the same locked-handle pass, so digest and size cannot be desynchronised by
+    // a path swap or a mid-read rewrite, and there is no path TOCTOU between them.
+    let mut file = open_staged_package(&package)
         .map_err(|err| format!("could not hash the downloaded update package {name}: {err}"))?;
-    let size = std::fs::metadata(&package)
-        .map_err(|err| format!("could not read the downloaded update package {name}: {err}"))?
-        .len();
+    let (sha256, size) = crate::core::hash::compute_sha256_hex_from_reader(&mut file)
+        .map_err(|err| format!("could not hash the downloaded update package {name}: {err}"))?;
     staged_record_from_download(update, &sha256, size)
 }
 
@@ -821,7 +862,15 @@ fn staged_record_from_download(
     }
     if update.BaseRelease.is_some() && !update.DeltasToTarget.is_empty() {
         // Delta path: Velopack verified the delta file against the signed feed, patched the
-        // local base package and re-packed the result; record those exact bytes.
+        // local base package and re-packed the result; record those exact bytes. Honest
+        // residual window (P1-1): digest and size (the hashed byte count) were measured in
+        // one locked-handle pass (deny-write/delete sharing, reparse points refused), so a
+        // swap during the read cannot desynchronise them and there is no path TOCTOU
+        // between hash and size. A
+        // swap before that locked open is still possible: the measured bytes would then be
+        // the swapped bytes, recorded faithfully. The lock binds digest and size to one
+        // file object; it does not authenticate which package Velopack staged, and no
+        // manifest validation is invented here to close that pre-open window.
         return Ok(StagedPackage {
             version: feed.version,
             file_name: feed.file_name,
@@ -891,7 +940,16 @@ fn verify_staged_package(
     file_name: &str,
     expected: Option<&StagedPackage>,
 ) -> Result<(), String> {
-    let actual = crate::core::hash::compute_sha256_hex(path).map_err(|err| {
+    // One locked handle for digest and size (P1-1), mirroring the measure at download
+    // time: the size is the hashed byte count from the same locked-handle pass, so the
+    // staged bytes cannot be swapped between hashing and sizing.
+    let mut file = open_staged_package(path).map_err(|err| {
+        format!(
+            "could not read downloaded update package {file_name} for its integrity check: {err}"
+        )
+    })?;
+    let (actual, size) = crate::core::hash::compute_sha256_hex_from_reader(&mut file)
+        .map_err(|err| {
         format!(
             "could not read downloaded update package {file_name} for its integrity check: {err}"
         )
@@ -901,11 +959,6 @@ fn verify_staged_package(
             "no signed-feed digest recorded for downloaded update package {file_name}; refusing to apply unverified"
         ));
     };
-    let size = std::fs::metadata(path).map(|meta| meta.len()).map_err(|err| {
-        format!(
-            "could not read downloaded update package {file_name} for its integrity check: {err}"
-        )
-    })?;
     if expected.size != 0 && expected.size != size {
         return Err(format!(
             "downloaded update package {file_name} has {size} bytes, but the signed feed announced {}; refusing to apply",

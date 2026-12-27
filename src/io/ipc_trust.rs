@@ -353,8 +353,99 @@ pub fn owner_matches_current_token(
         .any(|sid| owner.eq_ignore_ascii_case(sid))
 }
 
+/// `BUILTIN\Administrators`: the owner Windows stamps on files an elevated token creates.
+const BUILTIN_ADMINISTRATORS_SID: &str = "S-1-5-32-544";
+/// `NT AUTHORITY\SYSTEM`, one of the three ACEs the expected discovery DACL grants.
+const SYSTEM_SID: &str = "S-1-5-18";
+
+/// Pure DACL decision for a BA-owned discovery file (P2-2/P3-1): the DACL must be
+/// protected (no inheritance from the parent directory) and its allow ACEs must be
+/// exactly the template set `PipeSecurity::current_user_only` creates — three ACEs, the
+/// current user, SYSTEM and Administrators, each exactly once. Subsets, duplicates and
+/// extra SIDs are all refused. Deny (and any other non-allow) ACEs never reach this
+/// predicate: enumeration refuses them outright, since the template creates none.
+fn ba_owned_dacl_is_expected(
+    allow_sids: &[String],
+    protected: bool,
+    user_sid: Option<&str>,
+) -> bool {
+    if !protected || allow_sids.len() != 3 {
+        return false;
+    }
+    let Some(user_sid) = user_sid.filter(|sid| !sid.is_empty()) else {
+        return false;
+    };
+    let expected = [user_sid, SYSTEM_SID, BUILTIN_ADMINISTRATORS_SID];
+    expected.iter().all(|wanted| {
+        let mut count = 0usize;
+        for sid in allow_sids {
+            if sid.eq_ignore_ascii_case(wanted) {
+                count += 1;
+            }
+        }
+        count == 1
+    })
+}
+
+/// Collects the SID of every ACE in `dacl` as a string, failing closed (`None`) on any
+/// query error or any ACE that is not a plain allow ACE: the expected template
+/// (`PipeSecurity::current_user_only` in `ipc.rs`) creates only allow ACEs, so a deny,
+/// audit, callback or object ACE means the DACL is not that template.
+///
+/// # Safety
+/// `dacl` must point at a valid ACL inside a live security descriptor (here the one
+/// allocation `GetSecurityInfo` returned) for the duration of the call.
+unsafe fn allow_sids_of_dacl(dacl: *const windows::Win32::Security::ACL) -> Option<Vec<String>> {
+    use windows::Win32::Security::{
+        ACCESS_ALLOWED_ACE, ACE_HEADER, ACL_SIZE_INFORMATION, AclSizeInformation, GetAce,
+        GetAclInformation,
+    };
+
+    let mut info = ACL_SIZE_INFORMATION::default();
+    // SAFETY: `dacl` is valid per this function's contract; `info` is a correctly sized
+    // out-parameter for `AclSizeInformation`.
+    unsafe {
+        GetAclInformation(
+            dacl,
+            (&raw mut info).cast(),
+            std::mem::size_of::<ACL_SIZE_INFORMATION>() as u32,
+            AclSizeInformation,
+        )
+    }
+    .ok()?;
+
+    let mut sids = Vec::new();
+    for index in 0..info.AceCount {
+        let mut ace_ptr: *mut core::ffi::c_void = std::ptr::null_mut();
+        // SAFETY: `index` is below the ACE count `GetAclInformation` just reported for
+        // this same ACL.
+        unsafe { GetAce(dacl, index, &mut ace_ptr) }.ok()?;
+        if ace_ptr.is_null() {
+            return None;
+        }
+        // SAFETY: `ace_ptr` points at an ACE inside the live DACL, and every ACE starts
+        // with an `ACE_HEADER`; only the plain allow layout is read further below.
+        let header = unsafe { &*(ace_ptr as *const ACE_HEADER) };
+        if header.AceType != 0 {
+            // Not ACCESS_ALLOWED_ACE_TYPE: deny/audit/callback/object ACE — not the
+            // expected template, fail closed.
+            return None;
+        }
+        // SAFETY: the header proved a plain allow ACE, whose SID follows the Mask per
+        // `ACCESS_ALLOWED_ACE`; the pointer stays inside the live DACL.
+        let ace = unsafe { &*(ace_ptr as *const ACCESS_ALLOWED_ACE) };
+        // SAFETY: `SidStart` is the first field of the ACE's SID inside the live DACL.
+        let sid = PSID((&raw const ace.SidStart).cast_mut().cast());
+        sids.push(sid_to_string(sid).ok()?);
+    }
+    Some(sids)
+}
+
 /// Verifies an already-open discovery file handle (not a reparse point, owner SID matches
-/// the current process token) and reads at most `cap` bytes from it (LG-004).
+/// the current process token) and reads at most `cap` bytes from it (LG-004). A discovery
+/// file owned by `BUILTIN\Administrators` (what an elevated writer's token stamps) is
+/// accepted only under the protected expected DACL — see the BA-owned branch below
+/// (P2-2/P3-1).
 #[allow(dead_code)]
 pub fn read_discovery_handle_safe(file: &mut std::fs::File, cap: usize) -> Option<String> {
     use std::io::Read as _;
@@ -362,7 +453,10 @@ pub fn read_discovery_handle_safe(file: &mut std::fs::File, cap: usize) -> Optio
 
     use windows::Win32::Foundation::ERROR_SUCCESS;
     use windows::Win32::Security::Authorization::{GetSecurityInfo, SE_FILE_OBJECT};
-    use windows::Win32::Security::{OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR};
+    use windows::Win32::Security::{
+        ACL, DACL_SECURITY_INFORMATION, GetSecurityDescriptorControl, OWNER_SECURITY_INFORMATION,
+        PSECURITY_DESCRIPTOR, SE_DACL_PROTECTED,
+    };
     use windows::Win32::Storage::FileSystem::{
         BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
     };
@@ -379,26 +473,51 @@ pub fn read_discovery_handle_safe(file: &mut std::fs::File, cap: usize) -> Optio
     }
 
     let mut owner = PSID::default();
+    let mut dacl: *mut ACL = std::ptr::null_mut();
     let mut descriptor = PSECURITY_DESCRIPTOR::default();
     // SAFETY: `handle` is live for the call; `GetSecurityInfo` allocates `descriptor` with
-    // LocalAlloc and returns `owner` pointing inside it, freed unconditionally below.
+    // LocalAlloc and returns `owner`/`dacl` pointing inside it, freed exactly once below.
+    // OWNER and DACL are requested in one call so the BA-owned branch judges one
+    // descriptor snapshot, not two separate queries.
     let code = unsafe {
         GetSecurityInfo(
             handle,
             SE_FILE_OBJECT,
-            OWNER_SECURITY_INFORMATION,
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
             Some(&mut owner),
             None,
-            None,
+            Some(&mut dacl),
             None,
             Some(&mut descriptor),
         )
     };
-    let owner_sid = if code == ERROR_SUCCESS {
-        sid_to_string(owner).ok()
-    } else {
-        None
-    };
+    // Everything the decision needs is copied out of the descriptor before it is freed.
+    let mut owner_sid = None;
+    let mut dacl_protected = false;
+    let mut allow_sids = None;
+    if code == ERROR_SUCCESS && !descriptor.is_invalid() {
+        // SAFETY: `descriptor` was allocated by the successful `GetSecurityInfo` above and
+        // is freed only after this block; `owner` and `dacl` point inside it. The DACL is
+        // enumerated while the descriptor is still live.
+        unsafe {
+            let mut control_raw: u16 = 0;
+            let mut revision = 0u32;
+            // The control-word query takes plain out-parameters on the live descriptor.
+            let queried = GetSecurityDescriptorControl(
+                descriptor,
+                &mut control_raw,
+                &mut revision,
+            );
+            dacl_protected = queried.is_ok() && control_raw & SE_DACL_PROTECTED.0 != 0;
+            allow_sids = if dacl.is_null() {
+                None
+            } else {
+                // `dacl` points inside the live `descriptor` (see above).
+                allow_sids_of_dacl(dacl)
+            };
+            owner_sid = sid_to_string(owner).ok();
+        }
+    }
     if !descriptor.is_invalid() {
         // SAFETY: `descriptor` was allocated by `GetSecurityInfo`.
         unsafe {
@@ -407,9 +526,33 @@ pub fn read_discovery_handle_safe(file: &mut std::fs::File, cap: usize) -> Optio
     }
     let user_sid = current_user_sid_string().ok();
     let token_owner_sid = current_token_owner_sid_string().ok();
-    if !owner_sid.is_some_and(|o| {
-        owner_matches_current_token(&o, user_sid.as_deref(), token_owner_sid.as_deref())
-    }) {
+    let Some(owner_sid) = owner_sid else {
+        return None;
+    };
+    if owner_sid.eq_ignore_ascii_case(BUILTIN_ADMINISTRATORS_SID) {
+        // BA-owned (P2-2/P3-1): `BUILTIN\Administrators` is shared by every elevated
+        // account on the machine, so as an owner it identifies no user — another elevated
+        // process's file would pass an owner-only check, while a non-elevated reader
+        // (e.g. the browser-launched `leanget_host`) of an elevated app's file would fail
+        // it. Per-user separation is restored by the DACL instead: accepted only when the
+        // DACL is protected and carries exactly the three allow ACEs
+        // `PipeSecurity::current_user_only` creates (current user, SYSTEM, Administrators,
+        // each exactly once — the predicate rejects subsets, duplicates and extra SIDs),
+        // which also admits that non-elevated reader because the DACL grants its user
+        // explicitly. Any DACL query failure refuses
+        // (fail closed) — including a null DACL, which Windows would otherwise read as
+        // granting everyone.
+        let accepted = allow_sids.as_deref().is_some_and(|sids| {
+            ba_owned_dacl_is_expected(sids, dacl_protected, user_sid.as_deref())
+        });
+        if !accepted {
+            return None;
+        }
+    } else if !owner_matches_current_token(
+        &owner_sid,
+        user_sid.as_deref(),
+        token_owner_sid.as_deref(),
+    ) {
         return None;
     }
 
@@ -440,4 +583,77 @@ pub fn read_discovery_file_safe(path: &Path, cap: usize) -> Option<String> {
         .open(path)
         .ok()?;
     read_discovery_handle_safe(&mut file, cap)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const USER: &str = "S-1-5-21-1-2-3-1001";
+    const OTHER_USER: &str = "S-1-5-21-9-9-9-1001";
+
+    fn sids(values: &[&str]) -> Vec<String> {
+        values.iter().map(|value| value.to_string()).collect()
+    }
+
+    #[test]
+    fn ba_owned_dacl_accepts_the_exact_template_set() {
+        let allow = sids(&[USER, SYSTEM_SID, BUILTIN_ADMINISTRATORS_SID]);
+        assert!(ba_owned_dacl_is_expected(&allow, true, Some(USER)));
+    }
+
+    #[test]
+    fn ba_owned_dacl_rejects_an_extra_allow_sid() {
+        let allow = sids(&[USER, SYSTEM_SID, BUILTIN_ADMINISTRATORS_SID, OTHER_USER]);
+        assert!(!ba_owned_dacl_is_expected(&allow, true, Some(USER)));
+        // Another elevated user's template DACL must not pass for this user either.
+        let foreign = sids(&[OTHER_USER, SYSTEM_SID, BUILTIN_ADMINISTRATORS_SID]);
+        assert!(!ba_owned_dacl_is_expected(&foreign, true, Some(USER)));
+    }
+
+    #[test]
+    fn ba_owned_dacl_rejects_subsets_of_the_template_set() {
+        // A subset containing the user is not the template: the file must carry
+        // all three ACEs, exactly as `PipeSecurity::current_user_only` creates them.
+        let user_only = sids(&[USER]);
+        assert!(!ba_owned_dacl_is_expected(&user_only, true, Some(USER)));
+        let user_and_system = sids(&[USER, SYSTEM_SID]);
+        assert!(!ba_owned_dacl_is_expected(&user_and_system, true, Some(USER)));
+    }
+
+    #[test]
+    fn ba_owned_dacl_rejects_duplicate_sids() {
+        let dup_user = sids(&[USER, USER, SYSTEM_SID, BUILTIN_ADMINISTRATORS_SID]);
+        assert!(!ba_owned_dacl_is_expected(&dup_user, true, Some(USER)));
+        let dup_admins = sids(&[
+            USER,
+            SYSTEM_SID,
+            BUILTIN_ADMINISTRATORS_SID,
+            BUILTIN_ADMINISTRATORS_SID,
+        ]);
+        assert!(!ba_owned_dacl_is_expected(&dup_admins, true, Some(USER)));
+        // Length three with a duplicate still misses a template SID.
+        let dup_user_short = sids(&[USER, USER, SYSTEM_SID]);
+        assert!(!ba_owned_dacl_is_expected(&dup_user_short, true, Some(USER)));
+    }
+
+    #[test]
+    fn ba_owned_dacl_rejects_a_missing_administrators_ace() {
+        let allow = sids(&[USER, SYSTEM_SID, OTHER_USER]);
+        assert!(!ba_owned_dacl_is_expected(&allow, true, Some(USER)));
+    }
+
+    #[test]
+    fn ba_owned_dacl_rejects_an_unprotected_dacl() {
+        let allow = sids(&[USER, SYSTEM_SID, BUILTIN_ADMINISTRATORS_SID]);
+        assert!(!ba_owned_dacl_is_expected(&allow, false, Some(USER)));
+    }
+
+    #[test]
+    fn ba_owned_dacl_rejects_a_missing_current_user() {
+        let allow = sids(&[SYSTEM_SID, BUILTIN_ADMINISTRATORS_SID]);
+        assert!(!ba_owned_dacl_is_expected(&allow, true, Some(USER)));
+        assert!(!ba_owned_dacl_is_expected(&allow, true, None));
+        assert!(!ba_owned_dacl_is_expected(&allow, true, Some("")));
+    }
 }
