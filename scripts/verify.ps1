@@ -74,9 +74,27 @@ try {
     # Dynamic enumeration (same pattern as ci.yml / release.yml): a newly added
     # extension test must become a gate automatically, and an empty enumeration
     # must fail loudly instead of silently skipping every node gate.
+    # R11: pin the expected suite filename SET in addition to the glob, so a missing
+    # or renamed suite fails loudly instead of silently dropping a gate.
+    $expectedExtTests = @(
+        'badge.test.js', 'batch.test.js', 'content.test.js', 'eligibility.test.js',
+        'protocol.test.js', 'router.test.js', 'sender.test.js', 'timeout.test.js'
+    )
     $extTests = @(Get-ChildItem 'extension\*.test.js')
     if ($extTests.Count -eq 0) {
         throw 'no extension tests found under extension\*.test.js (enumeration is empty)'
+    }
+    $actualExtTests = @($extTests.Name | Sort-Object)
+    $expectedExtSorted = @($expectedExtTests | Sort-Object)
+    if (($actualExtTests -join ',') -ne ($expectedExtSorted -join ',')) {
+        throw "extension test suite set mismatch (missing/renamed/extra suite?): expected [$($expectedExtSorted -join ', ')], found [$($actualExtTests -join ', ')]"
+    }
+    $expectedPackagingTests = @('gen-third-party-licenses.test.js', 'sign-release-feed.test.js')
+    $packagingTests = @(Get-ChildItem 'packaging\*.test.js')
+    $actualPackagingTests = @($packagingTests.Name | Sort-Object)
+    $expectedPackagingSorted = @($expectedPackagingTests | Sort-Object)
+    if (($actualPackagingTests -join ',') -ne ($expectedPackagingSorted -join ',')) {
+        throw "packaging test suite set mismatch (missing/renamed/extra suite?): expected [$($expectedPackagingSorted -join ', ')], found [$($actualPackagingTests -join ', ')]"
     }
     foreach ($extTest in $extTests) {
         $gateName = 'node-' + ($extTest.Name -replace '\.test\.js$', '')
@@ -116,7 +134,22 @@ try {
                     Write-Output "smoke: portable leanget.exe exit $($proc.ExitCode), expected 0"
                     $global:LASTEXITCODE = $(if ($null -eq $proc.ExitCode) { 9 } else { $proc.ExitCode })
                 } else {
-                    $global:LASTEXITCODE = 0
+                    # Tray smoke (RUNBOOK section 3 / LG-009): same portable copy, headless
+                    # tray lifecycle must exit 0 and log that it entered tray mode.
+                    $trayProc = Start-Process "$smoke\leanget.exe" -ArgumentList '--smoke-exit-ms', '1200', '--tray' -Wait -PassThru
+                    $smokeLog = "$smoke\data\leanget.log"
+                    if ($null -eq $trayProc.ExitCode -or $trayProc.ExitCode -ne 0) {
+                        Write-Output "smoke: tray leanget.exe exit $($trayProc.ExitCode), expected 0"
+                        $global:LASTEXITCODE = $(if ($null -eq $trayProc.ExitCode) { 9 } else { $trayProc.ExitCode })
+                    } elseif (-not (Test-Path $smokeLog) -or -not (Select-String -Path $smokeLog -Pattern 'tray mode: waiting' -Quiet)) {
+                        Write-Output "smoke: tray run did not log 'tray mode: waiting'"
+                        if (Test-Path $smokeLog) {
+                            Write-Output "smoke: leanget.log follows:`n$(Get-Content $smokeLog -Raw)"
+                        }
+                        $global:LASTEXITCODE = 9
+                    } else {
+                        $global:LASTEXITCODE = 0
+                    }
                 }
             }
         } finally {

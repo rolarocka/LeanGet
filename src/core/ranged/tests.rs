@@ -1219,6 +1219,127 @@ async fn overlong_206_body_is_capped_to_the_requested_range() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+// R11: when the probe followed a redirect but ranged GETs on the redirect target are
+// rejected (401/403/404/410), each worker retries on the original URL with its Range and
+// If-Range headers intact and the download still completes byte-identical. The script
+// servers cannot script per-path status sequences on one server (ParsedReq carries no
+// path), so the origin and the redirect target are two script servers: the origin 302s
+// HEAD probes to the target, the target answers HEAD but rejects every ranged GET, and
+// the origin itself serves the ranges on GET.
+#[tokio::test]
+async fn redirect_target_range_rejection_retries_on_original_url() {
+    for target_status in [401u16, 403, 404, 410] {
+        let dir = fresh_dir(&format!("redir_fallback_{target_status}"));
+        let body = payload(200_000);
+        let target_body = body.clone();
+        let (target_url, target_log, target_server) =
+            spawn_script_server(Arc::new(move |req: &ParsedReq| {
+                if req.method.eq_ignore_ascii_case("HEAD") {
+                    return vec![Step::Write(head_ok(
+                        target_body.len(),
+                        "Accept-Ranges: bytes\r\nETag: \"v1\"\r\n",
+                    ))];
+                }
+                vec![Step::Write(
+                    format!(
+                        "HTTP/1.1 {target_status} Rejected\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    )
+                    .into_bytes(),
+                )]
+            }))
+            .await;
+
+        let location = target_url.clone();
+        let source_body = body.clone();
+        let (source_url, source_log, source_server) =
+            spawn_script_server(Arc::new(move |req: &ParsedReq| {
+                if req.method.eq_ignore_ascii_case("HEAD") {
+                    return vec![Step::Write(
+                        format!(
+                            "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        )
+                        .into_bytes(),
+                    )];
+                }
+                match req.range() {
+                    Some((s, e)) => {
+                        let e = e.min(source_body.len() - 1);
+                        vec![
+                            Step::Write(partial_head(s, e, source_body.len(), "ETag: \"v1\"\r\n")),
+                            Step::Write(source_body[s..=e].to_vec()),
+                        ]
+                    }
+                    None => vec![
+                        Step::Write(head_ok(source_body.len(), "ETag: \"v1\"\r\n")),
+                        Step::Write(source_body.clone()),
+                    ],
+                }
+            }))
+            .await;
+
+        let engine = engine_for(&dir, |_| {});
+        let mut rx = engine.subscribe();
+        let id = add_url(&engine, &source_url);
+        let done = wait_within(&mut rx, id, is_final, 15)
+            .await
+            .unwrap_or_else(|| panic!("redirect fallback (target {target_status}) never settled"));
+        assert!(
+            matches!(done.status, DownloadStatus::Completed),
+            "target {target_status}: {:?}",
+            done.status
+        );
+        assert_eq!(
+            fs::read(&done.target_path).expect("read target"),
+            body,
+            "target {target_status}: fallback file must be byte-identical"
+        );
+
+        let target_gets: Vec<ParsedReq> = target_log
+            .lock()
+            .expect("target log")
+            .iter()
+            .filter(|r| r.method.eq_ignore_ascii_case("GET"))
+            .cloned()
+            .collect();
+        assert!(
+            !target_gets.is_empty(),
+            "target {target_status}: ranged GETs must have hit the redirect target first"
+        );
+        assert!(
+            target_gets.iter().all(|r| r.range().is_some()),
+            "target {target_status}: target GETs must carry Range"
+        );
+
+        let source_gets: Vec<ParsedReq> = source_log
+            .lock()
+            .expect("source log")
+            .iter()
+            .filter(|r| r.method.eq_ignore_ascii_case("GET"))
+            .cloned()
+            .collect();
+        assert!(
+            !source_gets.is_empty(),
+            "target {target_status}: retry must hit the original URL"
+        );
+        for req in &source_gets {
+            assert!(
+                req.range().is_some(),
+                "target {target_status}: original-URL retry must carry Range, got {:?}",
+                req.header("range")
+            );
+            assert_eq!(
+                req.header("if-range"),
+                Some("\"v1\""),
+                "target {target_status}: original-URL retry must carry the probe If-Range"
+            );
+        }
+
+        source_server.abort();
+        target_server.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
 #[test]
 fn claim_or_steal_segment_claims_unclaimed_segments_in_order() {
     let seg0 = Arc::new(ActiveSegment {
