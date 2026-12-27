@@ -738,7 +738,7 @@ mod tests {
     }
 
     /// Creates a discovery fixture with the production claim DACL (protected:
-    /// current user + SYSTEM + Administrators) instead of inheriting the temp
+    /// current user + SYSTEM, the exact P2-2 template) instead of inheriting the temp
     /// directory DACL via `fs::write`. Under a full administrator token (GitHub
     /// Windows runners) plain files are owned by BUILTIN\Administrators, and
     /// `read_discovery_handle_safe` rightly refuses BA-owned files whose DACL
@@ -759,7 +759,7 @@ mod tests {
 
         let _ = std::fs::remove_file(path);
         let sid = ipc_trust::current_user_sid_string().expect("current user SID");
-        let sddl = HSTRING::from(format!("D:P(A;;GA;;;{sid})(A;;GA;;;SY)(A;;GA;;;BA)"));
+        let sddl = HSTRING::from(format!("D:P(A;;GA;;;{sid})(A;;GA;;;SY)"));
         let mut descriptor = PSECURITY_DESCRIPTOR::default();
         // SAFETY: `sddl` is a valid NUL-terminated SDDL string; `descriptor` receives
         // a LocalAlloc allocation freed below once CreateFileW has copied the DACL.
