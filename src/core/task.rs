@@ -1042,19 +1042,18 @@ fn skipped_entries_message(skipped: usize) -> String {
 }
 
 /// Whether auto-extraction may proceed for a row with this hash state. No requested
-/// verification means nothing to gate on; a verified match proceeds as before. A settled
-/// negative verdict — mismatch (`Some(false)`) or a hash step that could not run
-/// (`sha256_error`) — blocks extraction (and with it, the recycle) so the unverified
-/// archive stays on disk for inspection. A still-pending verdict cannot reach the extract
-/// step: the hash step above settles it first, so it is not treated as blocked here.
+/// verification means nothing to gate on; a verified match proceeds as before. Anything
+/// else blocks extraction (and with it, the recycle) so the unverified archive stays on
+/// disk for inspection: a settled negative verdict — mismatch (`Some(false)`) or a hash
+/// step that could not run (`sha256_error`) — and, defensively, a still-pending verdict
+/// (`None`/`None`). Pending cannot reach the extract step today (the hash step above
+/// settles it first), but the predicate must not rely on that ordering.
 fn allow_auto_extract(
     expected_sha256: Option<&str>,
     sha256_verified: Option<bool>,
-    sha256_error: Option<&str>,
+    _sha256_error: Option<&str>,
 ) -> bool {
-    expected_sha256.is_none()
-        || sha256_verified == Some(true)
-        || (sha256_verified.is_none() && sha256_error.is_none())
+    expected_sha256.is_none() || sha256_verified == Some(true)
 }
 
 /// Records the requested SHA-256 verdict, or a redacted failure reason when the check could not

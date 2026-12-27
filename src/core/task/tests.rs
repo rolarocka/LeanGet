@@ -76,9 +76,9 @@ fn a_hash_mismatch_is_a_verdict_not_an_error() {
 }
 
 // P2 spec-gate: auto-extraction (and the recycle that follows it) may only proceed when
-// no hash was requested or the requested hash verified; a settled negative verdict blocks.
+// no hash was requested or the requested hash verified; mismatch, error, and pending block.
 #[test]
-fn auto_extract_gate_blocks_only_a_settled_failed_verdict() {
+fn auto_extract_gate_requires_a_verified_match_when_hash_was_requested() {
     // No expected hash requested: nothing to gate on, proceeds exactly as before.
     assert!(allow_auto_extract(None, None, None));
     // Verified match proceeds.
@@ -86,10 +86,14 @@ fn auto_extract_gate_blocks_only_a_settled_failed_verdict() {
     // Mismatch blocks.
     assert!(!allow_auto_extract(Some("abcd"), Some(false), None));
     // Hash step errored blocks.
-    assert!(!allow_auto_extract(Some("abcd"), None, Some("access denied")));
-    // Still pending (the hash step settles the verdict before the extract step in the
-    // pipeline) is not treated as blocked by the gate itself.
-    assert!(allow_auto_extract(Some("abcd"), None, None));
+    assert!(!allow_auto_extract(
+        Some("abcd"),
+        None,
+        Some("access denied")
+    ));
+    // Still pending blocks too: the predicate must require the verified verdict itself,
+    // not rely on the hash step having settled it before the extract step.
+    assert!(!allow_auto_extract(Some("abcd"), None, None));
 }
 
 // LG-006: a gate claimed while the finalization rename backs off on a
