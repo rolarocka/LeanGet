@@ -152,6 +152,9 @@ fn persist_snapshot(
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         PersistedState {
+            // LG-R17-004: snapshot does not carry the marker; the save path
+            // stamps it on the stored clone.
+            sealed_v1: false,
             // Persisted format stays owned rows; this deep clone runs on the
             // debounced persist path only, never on the 20 Hz ticker (LG-005).
             items: guard.items.iter().map(|i| (**i).clone()).collect(),

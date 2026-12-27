@@ -827,13 +827,77 @@ fn plaintext_referrer_from_old_state_loads_and_resaves_sealed() {
     loaded.save_to(&path).expect("save migrated");
     let saved = fs::read_to_string(&path).expect("saved text");
     assert!(
+        saved.contains("sealed_v1 = true"),
+        "migrated state must stamp the LG-R17-004 marker: {saved}"
+    );
+    assert!(
         saved.contains("dpapi1:"),
         "migrated state must be sealed: {saved}"
     );
+    let reloaded = PersistedState::load_from(&path);
+    assert!(reloaded.sealed_v1, "marker must round-trip");
+    assert_eq!(reloaded.items[0].referrer.as_deref(), Some(referrer));
     assert!(
         !saved.contains("SECRET123"),
         "plaintext token leaked after migration: {saved}"
     );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn post_marker_plaintext_referrer_is_dropped_without_unsealing() {
+    // LG-R17-004: with `sealed_v1` set, a plaintext referrer can only be a
+    // hand-downgrade of a sealed file — drop it (row survives) and never
+    // hand it to the unsealer as trusted plaintext.
+    let dir = fresh_dir("r17_marker_state_drop");
+    let path = dir.join("state.toml");
+    let mut state = state_with_referrer(&dir, Some("https://example.com/page?token=SECRET123"));
+    state.sealed_v1 = true;
+    // Serialize directly, bypassing save_to's sealing (the downgrade shape).
+    fs::write(&path, toml::to_string_pretty(&state).expect("serialize")).expect("write");
+
+    let calls = std::cell::Cell::new(0usize);
+    let (loaded, _notice, seed) = PersistedState::load_from_with_unsealer(&path, |blob| {
+        calls.set(calls.get() + 1);
+        Ok(Some(blob.to_string()))
+    });
+    assert_eq!(loaded.items.len(), 1, "row survives");
+    assert_eq!(loaded.items[0].referrer, None, "plaintext referrer dropped");
+    assert_eq!(
+        calls.get(),
+        0,
+        "post-marker plaintext never reaches the unsealer"
+    );
+    assert!(loaded.sealed_v1);
+    assert!(seed.is_empty(), "nothing sealed to seed");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn legacy_plaintext_referrer_save_stamps_marker_via_fake_sealer() {
+    // LG-R17-004 save rule on the injectable-sealer seam (no DPAPI):
+    // pre-marker in-memory state saves sealed + marker stamped on disk.
+    let dir = fresh_dir("r17_marker_state_save");
+    let path = dir.join("state.toml");
+    let state = state_with_referrer(&dir, Some("https://example.com/page?token=SECRET123"));
+    assert!(!state.sealed_v1, "legacy state starts unmarked");
+
+    let mut cache = HashMap::new();
+    state
+        .save_to_with_sealer(&path, &mut cache, |plain| {
+            Ok(format!("dpapi1:sealed({plain})"))
+        })
+        .expect("save");
+    let saved = fs::read_to_string(&path).expect("saved text");
+    assert!(saved.contains("sealed_v1 = true"), "{saved}");
+    assert!(saved.contains("dpapi1:sealed("), "{saved}");
+    assert!(!state.sealed_v1, "save stamps only the stored clone");
+
+    let loaded =
+        PersistedState::load_from_with_unsealer(&path, |blob| Ok(Some(blob.to_string()))).0;
+    assert!(loaded.sealed_v1, "marker must round-trip");
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -1576,6 +1640,10 @@ fn proxy_credentials_are_sealed_at_rest_and_restored_on_load() {
     plain.save_to(&path).expect("save plain config");
     let stored_plain = fs::read_to_string(&path).expect("stored plain config");
     assert!(!stored_plain.contains("dpapi1:"), "{stored_plain}");
+    assert!(
+        stored_plain.contains("sealed_v1 = true"),
+        "save stamps the LG-R17-004 marker even without a credentialed proxy: {stored_plain}"
+    );
     assert_eq!(
         Config::load_from(&path).proxy_url.as_deref(),
         Some("http://127.0.0.1:8080")
@@ -1654,6 +1722,43 @@ fn proxy_unseal_sentinel_and_sealed_blob_survive_unrelated_save() {
 }
 
 #[test]
+fn post_marker_plaintext_credentialed_proxy_is_blocked() {
+    // LG-R17-004: marker set + plaintext credentialed proxy (hand-downgraded
+    // config) must hit the existing unseal-failure path: dropped + sentinel.
+    let dir = fresh_dir("r17_marker_proxy_block");
+    let path = dir.join("config.toml");
+    let cfg = Config {
+        sealed_v1: true,
+        proxy_url: Some("http://user:SECRET@127.0.0.1:8080".to_string()),
+        ..Config::default()
+    };
+    // Serialize directly, bypassing save_to's sealing (the downgrade shape).
+    fs::write(&path, toml::to_string_pretty(&cfg).expect("serialize")).expect("write");
+
+    let loaded = Config::load_from(&path);
+    assert_eq!(loaded.proxy_url, None, "downgraded plaintext proxy dropped");
+    assert!(
+        loaded.proxy_unseal_failed,
+        "sentinel set (serde-skip, this base)"
+    );
+    assert!(loaded.sealed_v1);
+
+    // A proxy without userinfo carries no credentials: post-marker plaintext
+    // stays acceptable by design (LG-009).
+    let plain = Config {
+        sealed_v1: true,
+        proxy_url: Some("http://127.0.0.1:8080".to_string()),
+        ..Config::default()
+    };
+    fs::write(&path, toml::to_string_pretty(&plain).expect("serialize")).expect("write");
+    let loaded = Config::load_from(&path);
+    assert_eq!(loaded.proxy_url.as_deref(), Some("http://127.0.0.1:8080"));
+    assert!(!loaded.proxy_unseal_failed);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn proxy_unseal_sentinel_clears_only_on_explicit_reconfigure() {
     // LG-R17-001: the Settings apply/clear path (settings_view.rs) sets the
     // new proxy and clears sentinel + backup together; that persisted
@@ -1697,6 +1802,71 @@ fn proxy_unseal_sentinel_clears_only_on_explicit_reconfigure() {
     let legacy = Config::load_from(&path);
     assert!(!legacy.proxy_unseal_failed, "missing key defaults to false");
     assert_eq!(legacy.proxy_sealed_blob_backup, None);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn legacy_plaintext_credentialed_proxy_loads_and_next_save_seals_with_marker() {
+    // LG-R17-004 migration (real DPAPI, like the LG-009 proxy test):
+    // pre-marker plaintext credentialed proxy is accepted, next save seals
+    // it and stamps the marker.
+    let dir = fresh_dir("r17_marker_proxy_legacy");
+    let path = dir.join("config.toml");
+    let cfg = Config {
+        proxy_url: Some("http://user:SECRET@127.0.0.1:8080".to_string()),
+        ..Config::default()
+    };
+    fs::write(&path, toml::to_string_pretty(&cfg).expect("serialize")).expect("write");
+
+    let loaded = Config::load_from(&path);
+    assert!(!loaded.sealed_v1, "legacy file has no marker");
+    assert!(!loaded.proxy_unseal_failed);
+    assert_eq!(
+        loaded.proxy_url.as_deref(),
+        Some("http://user:SECRET@127.0.0.1:8080")
+    );
+
+    loaded.save_to(&path).expect("save migrated");
+    let stored = fs::read_to_string(&path).expect("stored config");
+    assert!(stored.contains("dpapi1:"), "{stored}");
+    assert!(stored.contains("sealed_v1 = true"), "{stored}");
+    assert!(!stored.contains("SECRET"), "{stored}");
+
+    let reloaded = Config::load_from(&path);
+    assert!(reloaded.sealed_v1);
+    assert_eq!(
+        reloaded.proxy_url.as_deref(),
+        Some("http://user:SECRET@127.0.0.1:8080")
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn fresh_install_save_stamps_sealed_v1_marker() {
+    // LG-R17-004: a first save (no credentialed fields present) stamps the
+    // marker and loads back clean — fresh installs are unaffected besides
+    // the flag itself.
+    let dir = fresh_dir("r17_marker_fresh");
+    let cfg_path = dir.join("config.toml");
+    Config::default().save_to(&cfg_path).expect("save config");
+    let stored = fs::read_to_string(&cfg_path).expect("stored config");
+    assert!(stored.contains("sealed_v1 = true"), "{stored}");
+    let loaded_cfg = Config::load_from(&cfg_path);
+    assert!(loaded_cfg.sealed_v1);
+    assert_eq!(loaded_cfg.proxy_url, None);
+    assert!(!loaded_cfg.proxy_unseal_failed);
+
+    let state_path = dir.join("state.toml");
+    PersistedState::default()
+        .save_to(&state_path)
+        .expect("save state");
+    let stored = fs::read_to_string(&state_path).expect("stored state");
+    assert!(stored.contains("sealed_v1 = true"), "{stored}");
+    let loaded_state = PersistedState::load_from(&state_path);
+    assert!(loaded_state.sealed_v1);
+    assert!(loaded_state.items.is_empty());
 
     let _ = fs::remove_dir_all(&dir);
 }
