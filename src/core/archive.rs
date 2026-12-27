@@ -441,6 +441,25 @@ pub(in crate::core) fn extract_archive_safely_cancellable(
     extract_archive_with_limits_cancellable(archive_path, DEFAULT_EXTRACT_LIMITS, zone, cancelled)
 }
 
+/// Handle-bound extraction (R10 P2-1): extracts from the already-open `archive_file` —
+/// the same handle the SHA-256 verdict was computed through — instead of reopening
+/// `archive_path`. The path only supplies the format suffix and destination derivation;
+/// every archive byte comes from the handle, rewound to the start first.
+pub(in crate::core) fn extract_archive_safely_cancellable_from_file(
+    archive_path: &Path,
+    archive_file: File,
+    zone: Option<&ZoneMark>,
+    cancelled: &AtomicBool,
+) -> Result<ExtractOutcome, String> {
+    extract_archive_from_file_with_limits(
+        archive_path,
+        archive_file,
+        DEFAULT_EXTRACT_LIMITS,
+        zone,
+        cancelled,
+    )
+}
+
 #[cfg(test)]
 pub(in crate::core) fn extract_archive_with_limits(
     archive_path: &Path,
@@ -485,6 +504,209 @@ fn remove_staging_dir(staging: &Path) {
     }
 }
 
+/// Opens a downloaded archive once, read-only, for hashing and then extraction (R10 P2-1):
+/// the same handle must serve both steps so a path swap between the SHA-256 verdict and
+/// extraction cannot substitute different bytes. On Windows the open binds the final
+/// component with `FILE_FLAG_OPEN_REPARSE_POINT` (symlink/junction refused; cloud
+/// placeholders re-opened only after the handle proves the same volume+file-index
+/// identity, mirroring `atomic_fs::open_read_no_reparse`), requests only
+/// `FILE_SHARE_READ` (other writers/deleters are denied while the handle is held), and
+/// verifies the handle's final path stays below the archive's parent folder. The
+/// final-path check is self-contained here (same rule the extraction-target checks use)
+/// so this opener does not depend on target-verification helpers from other slices.
+/// Off Windows this is a plain read open.
+pub(in crate::core) fn open_downloaded_archive_handle(path: &Path) -> std::io::Result<File> {
+    #[cfg(windows)]
+    {
+        open_downloaded_archive_handle_windows(path)
+    }
+    #[cfg(not(windows))]
+    {
+        File::open(path)
+    }
+}
+
+#[cfg(windows)]
+fn open_downloaded_archive_handle_windows(path: &Path) -> std::io::Result<File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Storage::FileSystem::BY_HANDLE_FILE_INFORMATION;
+
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+    const IO_REPARSE_TAG_SYMLINK: u32 = 0xA000_000C;
+    const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
+    let refuse_link = || {
+        std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "archive path is a symbolic link or junction; refusing to follow it",
+        )
+    };
+    let open = |open_reparse: bool| {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true)
+            .share_mode(windows::Win32::Storage::FileSystem::FILE_SHARE_READ.0);
+        if open_reparse {
+            opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        }
+        opts.open(path)
+    };
+    let verify_inside_parent = |handle_file: &File| -> std::io::Result<()> {
+        if verify_archive_handle_inside_parent(handle_file, path) {
+            Ok(())
+        } else {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "archive handle resolves outside its parent folder; refusing to use it",
+            ))
+        }
+    };
+
+    let file = open(true)?;
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: `file` is a valid open handle owned by this scope for the call; `info` is a
+    // valid out-parameter.
+    unsafe {
+        windows::Win32::Storage::FileSystem::GetFileInformationByHandle(
+            HANDLE(file.as_raw_handle()),
+            &mut info,
+        )
+    }
+    .map_err(std::io::Error::from)?;
+    if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT == 0 {
+        verify_inside_parent(&file)?;
+        return Ok(file);
+    }
+    let handle = HANDLE(file.as_raw_handle());
+    let tag = archive_reparse_tag_of(handle)?;
+    if tag == IO_REPARSE_TAG_SYMLINK || tag == IO_REPARSE_TAG_MOUNT_POINT {
+        return Err(refuse_link());
+    }
+    if !is_cloud_archive_tag(tag) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "archive path is an unsupported reparse point; refusing to follow it",
+        ));
+    }
+    let first_id = (
+        info.dwVolumeSerialNumber,
+        info.nFileIndexHigh,
+        info.nFileIndexLow,
+    );
+    drop(file);
+    let reopened = open(false)?;
+    let reopened_handle = HANDLE(reopened.as_raw_handle());
+    if archive_file_id_of(reopened_handle)? != first_id {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "archive path changed identity while opening; refusing to follow it",
+        ));
+    }
+    let reopened_tag = archive_reparse_tag_of(reopened_handle)?;
+    if reopened_tag == IO_REPARSE_TAG_SYMLINK || reopened_tag == IO_REPARSE_TAG_MOUNT_POINT {
+        return Err(refuse_link());
+    }
+    verify_inside_parent(&reopened)?;
+    Ok(reopened)
+}
+
+/// Verifies that the file behind `file` really lives below `archive_path`'s parent
+/// folder: compares the handle's final (junction-resolved) path against the parent's
+/// canonical path via `GetFinalPathNameByHandleW` (`FILE_NAME_NORMALIZED`). Fails closed
+/// when the final path cannot be read.
+#[cfg(windows)]
+fn verify_archive_handle_inside_parent(file: &File, archive_path: &Path) -> bool {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Storage::FileSystem::FILE_NAME_NORMALIZED;
+
+    let root = archive_path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut buf = vec![0u16; 1024];
+    let handle = HANDLE(file.as_raw_handle());
+    let len = loop {
+        // SAFETY: `handle` is a valid open file handle owned by `file` for the call;
+        // `buf` is a writable UTF-16 buffer of `buf.len()` elements.
+        let written = unsafe {
+            windows::Win32::Storage::FileSystem::GetFinalPathNameByHandleW(
+                handle,
+                &mut buf,
+                FILE_NAME_NORMALIZED,
+            )
+        };
+        if written == 0 {
+            return false;
+        }
+        if (written as usize) < buf.len() {
+            break written as usize;
+        }
+        if buf.len() >= 32768 {
+            return false;
+        }
+        buf.resize((written as usize + 1).max(buf.len() * 2), 0);
+    };
+    let final_file = String::from_utf16_lossy(&buf[..len]);
+    let Ok(final_root) = fs::canonicalize(root) else {
+        return false;
+    };
+    let root_text = final_root
+        .to_string_lossy()
+        .trim_end_matches('\\')
+        .to_lowercase();
+    let file_text = final_file.to_lowercase();
+    file_text.starts_with(&root_text) && file_text[root_text.len()..].starts_with('\\')
+}
+
+/// Microsoft cloud-filter reparse tags (`IO_REPARSE_TAG_CLOUD*`): masking bits 12-15
+/// classifies every documented cloud tag (same rule as `atomic_fs`).
+#[cfg(windows)]
+fn is_cloud_archive_tag(tag: u32) -> bool {
+    tag & 0xFFFF_0FFF == 0x9000_001A
+}
+
+/// Reparse tag of an open handle, via `GetFileInformationByHandleEx`.
+#[cfg(windows)]
+fn archive_reparse_tag_of(handle: windows::Win32::Foundation::HANDLE) -> std::io::Result<u32> {
+    use windows::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_TAG_INFO, FileAttributeTagInfo, GetFileInformationByHandleEx,
+    };
+    let mut info = FILE_ATTRIBUTE_TAG_INFO::default();
+    // SAFETY: `handle` is a valid open file handle; `info` is a correctly sized
+    // out-parameter for `FileAttributeTagInfo`.
+    unsafe {
+        GetFileInformationByHandleEx(
+            handle,
+            FileAttributeTagInfo,
+            &mut info as *mut _ as *mut std::ffi::c_void,
+            std::mem::size_of_val(&info) as u32,
+        )
+    }
+    .map_err(std::io::Error::from)?;
+    Ok(info.ReparseTag)
+}
+
+/// `(volume serial, file index high, file index low)` of an open handle.
+#[cfg(windows)]
+fn archive_file_id_of(
+    handle: windows::Win32::Foundation::HANDLE,
+) -> std::io::Result<(u32, u32, u32)> {
+    use windows::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+    };
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: `handle` is a valid open file handle; `info` is a valid out-parameter
+    // for `GetFileInformationByHandle`.
+    unsafe { GetFileInformationByHandle(handle, &mut info) }.map_err(std::io::Error::from)?;
+    Ok((
+        info.dwVolumeSerialNumber,
+        info.nFileIndexHigh,
+        info.nFileIndexLow,
+    ))
+}
+
 fn extract_archive_with_limits_cancellable(
     archive_path: &Path,
     limits: ExtractLimits,
@@ -494,12 +716,39 @@ fn extract_archive_with_limits_cancellable(
     if !is_supported_archive(archive_path) {
         return Ok(ExtractOutcome::default());
     }
+    // Path-based entry (tests and legacy callers): open once through the verified
+    // handle helper, then extract from that handle exactly like the hash-bound path.
+    let file = open_downloaded_archive_handle(archive_path).map_err(|e| e.to_string())?;
+    extract_archive_from_file_with_limits(archive_path, file, limits, zone, cancelled)
+}
+
+fn extract_archive_from_file_with_limits(
+    archive_path: &Path,
+    mut archive_file: File,
+    limits: ExtractLimits,
+    zone: Option<&ZoneMark>,
+    cancelled: &AtomicBool,
+) -> Result<ExtractOutcome, String> {
+    if !is_supported_archive(archive_path) {
+        return Ok(ExtractOutcome::default());
+    }
+    // The verdict hash consumed the handle to EOF; extraction always starts at 0.
+    archive_file
+        .seek(SeekFrom::Start(0))
+        .map_err(|e| e.to_string())?;
 
     let dest_root = archive_dest_root(archive_path)?;
     // Exclusive creation is the ownership proof: cleanup below only ever
     // removes this freshly created folder, never a pre-existing one.
     let staging = create_extract_staging_dir(&dest_root)?;
-    let skipped_entries = match extract_into(archive_path, &staging, limits, zone, cancelled) {
+    let skipped_entries = match extract_into_file(
+        archive_path,
+        archive_file,
+        &staging,
+        limits,
+        zone,
+        cancelled,
+    ) {
         Ok(skipped) => skipped,
         Err(err) => {
             remove_staging_dir(&staging);
@@ -667,8 +916,9 @@ fn precheck_zip_eocd(file: &mut File, max_entries: usize, max_cd_bytes: u64) -> 
     Ok(())
 }
 
-fn extract_into(
+fn extract_into_file(
     archive_path: &Path,
+    mut file: File,
     dest_root: &Path,
     limits: ExtractLimits,
     zone: Option<&ZoneMark>,
@@ -691,7 +941,6 @@ fn extract_into(
         // P-13: open the archive once, run the EOCD precheck on that handle, rewind and hand a
         // buffered reader to the zip crate (previously the file was opened twice and read
         // unbuffered).
-        let mut file = File::open(archive_path).map_err(|e| e.to_string())?;
         // Entry-count / CD-size precheck from the EOCD (and ZIP64) record
         // before the zip crate parses the whole central directory (LG-003).
         precheck_zip_eocd(&mut file, limits.max_entries, MAX_LOCAL_ZIP_CD_BYTES)?;
@@ -754,7 +1003,6 @@ fn extract_into(
     }
 
     if lower.ends_with(".tar.gz") || lower.ends_with(".tgz") {
-        let file = File::open(archive_path).map_err(|e| e.to_string())?;
         fs::create_dir_all(dest_root).map_err(|e| e.to_string())?;
         // Multi-member gzip is valid gzip: a plain GzDecoder would silently
         // stop after the first member and drop later TAR entries. P-13: buffered reads.
@@ -769,7 +1017,6 @@ fn extract_into(
     }
 
     if lower.ends_with(".tar") {
-        let file = File::open(archive_path).map_err(|e| e.to_string())?;
         fs::create_dir_all(dest_root).map_err(|e| e.to_string())?;
         let buffered = BufReader::with_capacity(256 * 1024, file);
         return extract_tar_reader(buffered, dest_root, limits, zone, cancelled);
@@ -783,6 +1030,67 @@ mod tests {
     use super::*;
     use crate::core::test_support::*;
     use std::fs;
+
+    #[test]
+    fn handle_bound_extraction_reads_opened_bytes_not_swapped_path() {
+        // R10 P2-1: extraction must consume the already-open handle (the one the hash
+        // verdict described), never reopen the path. A plain open is used here because
+        // its default sharing permits the path swap on every platform; the verified
+        // opener's deny-write/delete sharing is covered by the Windows test below.
+        let dir = fresh_dir("handle_bound_extract");
+        let zip_path = dir.join("bundle.zip");
+        write_test_zip(&zip_path, &[("a.txt", b"original")], &[]);
+        let handle = File::open(&zip_path).expect("open archive");
+
+        let swapped = dir.join("swapped.zip");
+        write_test_zip(&swapped, &[("a.txt", b"swapped")], &[]);
+        fs::remove_file(&zip_path).expect("swap out original");
+        fs::rename(&swapped, &zip_path).expect("swap in replacement");
+
+        let outcome = extract_archive_safely_cancellable_from_file(
+            &zip_path,
+            handle,
+            None,
+            &AtomicBool::new(false),
+        )
+        .expect("extract via handle");
+        assert!(outcome.extracted);
+        assert_eq!(
+            fs::read(dir.join("bundle").join("a.txt")).expect("read extracted"),
+            b"original",
+            "extraction must yield the opened handle's bytes, not the swapped path's"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn downloaded_archive_handle_refuses_symlink_and_denies_writers() {
+        // R10 P2-1 (Windows-only semantics; compile-verified on Windows): the verified
+        // opener refuses a symlinked archive path outright and holds the file with
+        // FILE_SHARE_READ only, so a second writer is denied while the handle lives.
+        let dir = fresh_dir("archive_handle_link");
+        let target = dir.join("real.zip");
+        write_test_zip(&target, &[("a.txt", b"real")], &[]);
+        let link = dir.join("link.zip");
+        std::os::windows::fs::symlink_file(&target, &link).expect("plant symlink");
+
+        assert!(
+            open_downloaded_archive_handle(&link).is_err(),
+            "symlinked archive path must be refused"
+        );
+
+        let handle = open_downloaded_archive_handle(&target).expect("open real archive");
+        let writer = std::fs::OpenOptions::new().write(true).open(&target);
+        assert!(
+            writer.is_err(),
+            "second writer must be denied while the archive handle is held"
+        );
+        drop(handle);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn safe_tar_gz_extraction_rejects_traversal_and_extracts_valid_files() {

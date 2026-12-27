@@ -1,7 +1,7 @@
 //! One download task: probe, target claiming, transfer orchestration and post-processing.
 
 use std::collections::HashSet;
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -12,15 +12,15 @@ use reqwest::header::{ACCEPT_ENCODING, CONTENT_DISPOSITION, CONTENT_TYPE};
 use tokio::sync::watch;
 
 use crate::core::archive::{
-    ZoneMark, apply_motw_with_retry, extract_archive_safely_cancellable, is_reparse_or_symlink,
-    is_supported_archive,
+    ZoneMark, apply_motw_with_retry, extract_archive_safely_cancellable_from_file,
+    is_reparse_or_symlink, is_supported_archive, open_downloaded_archive_handle,
 };
 use crate::core::engine::*;
 use crate::core::filename::{
     deduplicate_path_avoiding, meta_path_for, part_path_for, resolve_filename,
     sanitize_windows_filename,
 };
-use crate::core::hash::compute_sha256_hex_cancellable;
+use crate::core::hash::compute_sha256_hex_from_reader;
 use crate::core::http::*;
 use crate::core::log_redact::redact_log_text;
 use crate::core::model::{DownloadId, DownloadItem, DownloadStatus, PartMeta, PostPhase};
@@ -119,6 +119,27 @@ fn spawn_cancel_watcher(
             }
         }
     })
+}
+
+/// Reader wrapper for the post-processing hash (R10 P2-1): `compute_sha256_hex_from_reader`
+/// takes no cancel flag, so the polling lives here — each read checks the flag first and
+/// fails with `Interrupted` ("hashing cancelled", the same error the path-based
+/// cancellable hash produced) to keep LG-011 responsiveness on multi-gigabyte archives.
+struct HashCancelGuard<'a> {
+    inner: &'a mut File,
+    cancelled: &'a AtomicBool,
+}
+
+impl std::io::Read for HashCancelGuard<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.cancelled.load(Ordering::Relaxed) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "hashing cancelled",
+            ));
+        }
+        std::io::Read::read(&mut *self.inner, buf)
+    }
 }
 
 impl DownloadEngine {
@@ -733,6 +754,12 @@ impl DownloadEngine {
             return !gate_cancelled();
         }
 
+        // R10 P2-1: the archive is opened once (no-reparse, deny-write/delete sharing)
+        // and that same handle is hashed here and handed to extraction below, so a swap
+        // of `target_path` between the verdict and extraction cannot substitute bytes.
+        // Extraction rewinds the handle itself; every other outcome drops it unused.
+        let mut archive_handle: Option<File> = None;
+
         if let Some(expected) = item.expected_sha256.clone()
             && item.sha256_verified.is_none()
             && item.sha256_error.is_none()
@@ -747,7 +774,36 @@ impl DownloadEngine {
             let watcher = spawn_cancel_watcher(cancel_rx, Arc::clone(&flag));
             let hash_flag = Arc::clone(&flag);
             let hashed = tokio::task::spawn_blocking(move || {
-                compute_sha256_hex_cancellable(&verify_path, &hash_flag)
+                // Open once through the verified handle and hash through it; the handle
+                // comes back so extraction below reads the identical file object. The
+                // reader's byte count is sanity-checked against the handle's metadata
+                // length: a size change while hashing (concurrent truncation/growth)
+                // fails the verdict instead of hashing a moving target.
+                match open_downloaded_archive_handle(&verify_path) {
+                    Ok(mut file) => {
+                        let result = {
+                            let expected_len = file.metadata().map(|meta| meta.len());
+                            let mut guarded = HashCancelGuard {
+                                inner: &mut file,
+                                cancelled: &hash_flag,
+                            };
+                            compute_sha256_hex_from_reader(&mut guarded).and_then(
+                                |(hex, bytes)| match expected_len {
+                                    Ok(len) if len == bytes => Ok(hex),
+                                    Ok(len) => Err(std::io::Error::new(
+                                        std::io::ErrorKind::InvalidData,
+                                        format!(
+                                            "archive changed size while hashing: expected {len} bytes, read {bytes}"
+                                        ),
+                                    )),
+                                    Err(err) => Err(err),
+                                },
+                            )
+                        };
+                        (Some(file), result)
+                    }
+                    Err(err) => (None, Err(err)),
+                }
             })
             .await;
             watcher.abort();
@@ -755,8 +811,11 @@ impl DownloadEngine {
                 return !gate_cancelled();
             }
             let outcome = match hashed {
-                Ok(Ok(actual)) => Ok(actual),
-                Ok(Err(err)) => Err(err.to_string()),
+                Ok((handle, Ok(actual))) => {
+                    archive_handle = handle;
+                    Ok(actual)
+                }
+                Ok((_, Err(err))) => Err(err.to_string()),
                 Err(err) => Err(format!("hash task failed: {err}")),
             };
             if let Some(message) = apply_expected_hash(item, &expected, outcome) {
@@ -790,8 +849,22 @@ impl DownloadEngine {
             let watcher = spawn_cancel_watcher(cancel_rx, Arc::clone(&flag));
             let extract_flag = Arc::clone(&flag);
             let extract_path = archive_path.clone();
+            // Reuse the handle the hash verdict was computed through; only a resumed
+            // item whose hash step finished in an earlier run opens (once) here.
+            let handle_for_extract = archive_handle.take();
             let outcome = tokio::task::spawn_blocking(move || {
-                extract_archive_safely_cancellable(&extract_path, zone.as_ref(), &extract_flag)
+                let file = match handle_for_extract {
+                    Some(file) => file,
+                    None => {
+                        open_downloaded_archive_handle(&extract_path).map_err(|e| e.to_string())?
+                    }
+                };
+                extract_archive_safely_cancellable_from_file(
+                    &extract_path,
+                    file,
+                    zone.as_ref(),
+                    &extract_flag,
+                )
             })
             .await;
             watcher.abort();
