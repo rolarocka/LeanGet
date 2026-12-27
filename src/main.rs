@@ -36,9 +36,7 @@ use leanget::io::win32_window::{
 use leanget::ui::main_view::{MainView, bind_main_keys};
 use leanget::ui::mini_view::{MINI_HEIGHT_PX, MINI_WIDTH_PX, MiniView, bind_mini_keys};
 use leanget::ui::text_input::bind_text_input_keys;
-use leanget::ui::{
-    AppMode, FOCUS_MODE_BPS, SharedAppContext, format_tray_tooltip, hwnd_from_window,
-};
+use leanget::ui::{AppMode, SharedAppContext, format_tray_tooltip, hwnd_from_window};
 
 /// How long a quit waits for running post-processing, and then for blocking work.
 const QUIT_GRACE: Duration = Duration::from_secs(2);
@@ -795,7 +793,7 @@ fn main() -> ExitCode {
                     pruned_ids_revision = snap.ids_revision;
                 }
                 let inhibit = snap.running_tasks > 0;
-                let focus_mode = snap.speed_limit_bps == FOCUS_MODE_BPS;
+                let focus_mode = shared_monitor.focus_active();
                 if let Some(ref t) = tray_monitor
                     && (inhibit != prev_inhibit
                         || focus_mode != prev_focus

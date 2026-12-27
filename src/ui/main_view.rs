@@ -25,9 +25,9 @@ use crate::ui::text_input::TextInput;
 use crate::ui::theme::{ThemeCache, ThemeTokens, metrics};
 use crate::ui::zip_preview::ZipPreviewController;
 use crate::ui::{
-    AppMode, FOCUS_MODE_BPS, SharedAppContext, SpeedDisplay, detect_direct_download_url,
-    extract_http_urls, extract_urls_from_external_paths, format_speed, hwnd_from_window,
-    is_activation_key, text_tooltip, tnum, unix_now_secs,
+    AppMode, SharedAppContext, SpeedDisplay, detect_direct_download_url, extract_http_urls,
+    extract_urls_from_external_paths, format_speed, hwnd_from_window, is_activation_key,
+    text_tooltip, tnum, unix_now_secs,
 };
 
 actions!(
@@ -1633,7 +1633,7 @@ impl Render for MainView {
             })
             .collect();
 
-        let focus_active = self.snapshot.speed_limit_bps == FOCUS_MODE_BPS;
+        let focus_active = self.shared.focus_active();
         let has_completed = self.snapshot.has_completed;
         let clear_completed_label = if self.armed_clear_completed {
             "Confirm clear"

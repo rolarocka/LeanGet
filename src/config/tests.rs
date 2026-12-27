@@ -982,11 +982,16 @@ fn appearance_and_focus_fields_round_trip() {
         contrast: ContrastMode::Strong,
         show_segment_progress: false,
         pre_focus_limit_bps: Some(1_500_000),
+        focus_active: Some(true),
         ..Config::default()
     };
     cfg.save_to(&path).expect("save config");
 
     let text = fs::read_to_string(&path).expect("read config");
+    assert!(
+        text.contains("focus_active = true"),
+        "explicit focus flag persisted: {text}"
+    );
     assert!(
         text.contains("accent = \"violet\""),
         "snake_case accent: {text}"
@@ -1001,6 +1006,17 @@ fn appearance_and_focus_fields_round_trip() {
     assert_eq!(loaded.contrast, ContrastMode::Strong);
     assert!(!loaded.show_segment_progress);
     assert_eq!(loaded.pre_focus_limit_bps, Some(1_500_000));
+    assert_eq!(loaded.focus_active, Some(true));
+
+    // An explicit Some(false) round-trips too (manual 2 MB/s state after Focus was left).
+    let off_cfg = Config {
+        download_dir: dir.clone(),
+        global_speed_limit_bps: 2 * 1024 * 1024,
+        focus_active: Some(false),
+        ..Config::default()
+    };
+    off_cfg.save_to(&path).expect("save config");
+    assert_eq!(Config::load_from(&path).focus_active, Some(false));
 
     let none_cfg = Config {
         download_dir: dir.clone(),
@@ -1040,6 +1056,67 @@ fn old_config_without_new_fields_loads_defaults() {
 }
 
 #[test]
+fn legacy_focus_config_without_flag_derives_focus_on() {
+    use crate::ui::effective_focus_active;
+
+    let dir = fresh_dir("cfg_legacy_focus");
+    let path = dir.join("config.toml");
+    // Shape a genuine pre-flag Focus session persisted: toggle-enter stored the old limit.
+    fs::write(
+        &path,
+        "global_speed_limit_bps = 2097152\npre_focus_limit_bps = 5242880\n",
+    )
+    .expect("write legacy focus config");
+
+    let loaded = Config::load_from(&path);
+    assert_eq!(loaded.focus_active, None, "legacy file predates the flag");
+    assert!(
+        effective_focus_active(&loaded),
+        "2 MiB limit with a usable stored pre-Focus limit derives Focus on"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn legacy_manual_two_mb_config_without_flag_derives_focus_off() {
+    use crate::ui::effective_focus_active;
+
+    let dir = fresh_dir("cfg_legacy_manual2mb");
+    let path = dir.join("config.toml");
+    // Ambiguous legacy case: a hand-picked 2 MB/s preset persisted exactly this shape (the
+    // manual path never stored a pre-Focus limit), indistinguishable from a Focus session
+    // whose stored value was lost. Migration derives OFF here (see `effective_focus_active`):
+    // toggling Focus then enters Focus instead of silently dropping the picked limit to
+    // unlimited, and no stale pre-Focus limit is restored across restarts.
+    fs::write(&path, "global_speed_limit_bps = 2097152\n").expect("write legacy manual config");
+
+    let loaded = Config::load_from(&path);
+    assert_eq!(loaded.global_speed_limit_bps, 2_097_152);
+    assert_eq!(loaded.focus_active, None);
+    assert_eq!(loaded.pre_focus_limit_bps, None);
+    assert!(
+        !effective_focus_active(&loaded),
+        "manual 2 MiB/s is not Focus mode"
+    );
+
+    // An explicit flag beats even a stale stored pre-Focus limit left in the file.
+    fs::write(
+        &path,
+        "global_speed_limit_bps = 2097152\npre_focus_limit_bps = 5242880\nfocus_active = false\n",
+    )
+    .expect("write explicit-off config");
+    let loaded = Config::load_from(&path);
+    assert_eq!(loaded.focus_active, Some(false));
+    assert!(
+        !effective_focus_active(&loaded),
+        "explicit Some(false) wins over the stale stored limit"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn factory_defaults_match_the_intended_first_run_setup() {
     let d = Config::default();
     assert_eq!(d.global_speed_limit_bps, 0, "unlimited speed by default");
@@ -1047,6 +1124,10 @@ fn factory_defaults_match_the_intended_first_run_setup() {
     assert_eq!(d.accent, AccentColor::Sky);
     assert_eq!(d.contrast, ContrastMode::Default);
     assert!(!d.use_windows_accent);
+    assert_eq!(
+        d.focus_active, None,
+        "legacy Focus derivation until first toggle"
+    );
     assert_eq!(d.main_backdrop, MiniBackdrop::Mica);
     assert_eq!(d.density, Density::Comfortable);
     assert_eq!(d.mini_backdrop, MiniBackdrop::Mica);

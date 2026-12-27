@@ -382,6 +382,12 @@ pub struct Config {
     pub schedule: ScheduleConfig,
     /// Speed limit that was active before Focus mode switched it on; restored when Focus ends.
     pub pre_focus_limit_bps: Option<u64>,
+    /// Explicit Focus-mode state, kept separate from `global_speed_limit_bps` so picking the
+    /// 2 MB/s preset by hand does not enter Focus (LG-R13-003). `Some(true/false)` once the user
+    /// toggles Focus; `None` is a legacy config predating this field, where Focus is derived from
+    /// the persisted limit/pre-Focus pair (see `effective_focus_active` in `ui`).
+    #[serde(default)]
+    pub focus_active: Option<bool>,
 }
 
 impl Default for Config {
@@ -425,6 +431,7 @@ impl Default for Config {
             site_rules: Vec::new(),
             schedule: ScheduleConfig::default(),
             pre_focus_limit_bps: None,
+            focus_active: None,
         }
     }
 }

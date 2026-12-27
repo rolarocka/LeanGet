@@ -323,21 +323,34 @@ impl SharedAppContext {
     pub fn toggle_focus_mode(&self) -> u64 {
         let mut applied = 0;
         self.update_config(|cfg| {
-            let change = toggle_focus(cfg.global_speed_limit_bps, cfg.pre_focus_limit_bps);
+            let change = toggle_focus(
+                cfg.global_speed_limit_bps,
+                cfg.pre_focus_limit_bps,
+                effective_focus_active(cfg),
+            );
             cfg.global_speed_limit_bps = change.limit_bps;
             cfg.pre_focus_limit_bps = change.pre_focus_limit_bps;
+            cfg.focus_active = Some(change.focus_active);
             applied = change.limit_bps;
         });
         self.engine.set_speed_limit(applied);
         applied
     }
 
-    /// Applies a speed limit the user picked directly (preset, custom box or settings). It also
-    /// ends Focus mode unless the value is the Focus limit itself (see
-    /// [`pre_focus_after_manual_limit`]).
+    /// Whether Focus mode is effectively on (single source of truth, see
+    /// [`effective_focus_active`]); never derived from the limit value alone.
+    pub fn focus_active(&self) -> bool {
+        effective_focus_active(&self.config_arc())
+    }
+
+    /// Applies a speed limit the user picked directly (preset, custom box or settings). Picking
+    /// the Focus limit itself sets only the limit and leaves the Focus flag untouched, so a
+    /// manual 2 MB/s pick never enters Focus; any other value ends Focus (see
+    /// [`pre_focus_after_manual_limit`] and [`focus_active_after_manual_limit`]).
     pub fn set_manual_speed_limit(&self, bps: u64) {
         self.update_config(|cfg| {
             cfg.pre_focus_limit_bps = pre_focus_after_manual_limit(bps, cfg.pre_focus_limit_bps);
+            cfg.focus_active = focus_active_after_manual_limit(bps, cfg.focus_active);
             cfg.global_speed_limit_bps = bps;
         });
         self.engine.set_speed_limit(bps);
@@ -515,33 +528,72 @@ pub fn format_speed(bps: u64) -> String {
 /// Speed limit applied by the "Focus 2M" button and the tray's Focus toggle.
 pub const FOCUS_MODE_BPS: u64 = 2 * 1024 * 1024;
 
-/// Result of a Focus toggle: the limit to apply and the limit to remember for leaving Focus.
+/// Effective Focus state: the single source of truth for every Focus read (UI, tray, monitor).
+///
+/// An explicit `focus_active` flag always wins. Only legacy configs (`None`, written before the
+/// flag existed) are derived, exactly as the old persisted toggle wrote them: entering Focus via
+/// the toggle stored the then-current limit in `pre_focus_limit_bps`, and because the old toggle
+/// took its *leave* branch whenever the limit already equalled [`FOCUS_MODE_BPS`], a genuine
+/// Focus session persists `limit == FOCUS_MODE_BPS` with `pre_focus == Some(previous != FOCUS)`.
+///
+/// Migration choice for the ambiguous legacy case `limit == FOCUS_MODE_BPS` with no usable stored
+/// pre-Focus limit (`None`, or hand-edited `Some(FOCUS_MODE_BPS)`): derive **off**. The manual
+/// path never created a stored value, so this shape is a hand-picked 2 MB/s limit (or a hand
+/// edit), not a toggle-entered Focus session; the old code displayed it as Focus and toggling it
+/// off silently dropped to unlimited, discarding the limit the user had actually picked. The one
+/// genuine-Focus sub-case it also maps to off — Focus entered, then the stored value lost by hand
+/// — has no restore target to preserve anyway. A stale stored value surviving alongside an
+/// explicit `Some(false)` is likewise ignored: only a real (effective) Focus session restores it.
+pub fn effective_focus_active(cfg: &Config) -> bool {
+    match cfg.focus_active {
+        Some(active) => active,
+        None => {
+            cfg.global_speed_limit_bps == FOCUS_MODE_BPS
+                && matches!(
+                    cfg.pre_focus_limit_bps,
+                    Some(pre) if pre != FOCUS_MODE_BPS
+                )
+        }
+    }
+}
+
+/// Result of a Focus toggle: the limit to apply, the limit to remember for leaving Focus, and
+/// the explicit Focus flag to persist alongside them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FocusChange {
     pub limit_bps: u64,
     pub pre_focus_limit_bps: Option<u64>,
+    pub focus_active: bool,
 }
 
-/// Focus is "on" exactly when the limit equals [`FOCUS_MODE_BPS`]. Entering stores the limit that
-/// was active; leaving restores it (0 = unlimited when nothing usable is stored).
-pub fn toggle_focus(current_limit_bps: u64, stored_pre_focus: Option<u64>) -> FocusChange {
-    if current_limit_bps == FOCUS_MODE_BPS {
+/// Toggles Focus based on the *effective* state, not on the limit value. Entering stores the
+/// limit that was active (which may itself be a manually picked [`FOCUS_MODE_BPS`]); leaving a
+/// real Focus session restores it verbatim (0 = unlimited when nothing is stored). No
+/// `!= FOCUS_MODE_BPS` filter is needed any more: the explicit flag, not the value, decides
+/// whether the next toggle leaves, so restoring a stored Focus-sized limit cannot trap the user.
+pub fn toggle_focus(
+    current_limit_bps: u64,
+    stored_pre_focus: Option<u64>,
+    focus_active: bool,
+) -> FocusChange {
+    if focus_active {
         FocusChange {
-            limit_bps: stored_pre_focus
-                .filter(|&bps| bps != FOCUS_MODE_BPS)
-                .unwrap_or(0),
+            limit_bps: stored_pre_focus.unwrap_or(0),
             pre_focus_limit_bps: None,
+            focus_active: false,
         }
     } else {
         FocusChange {
             limit_bps: FOCUS_MODE_BPS,
             pre_focus_limit_bps: Some(current_limit_bps),
+            focus_active: true,
         }
     }
 }
 
 /// What to remember after the user picks `new_limit_bps` by hand. Any other limit ends Focus, so
-/// the stored value is dropped; re-picking the Focus limit itself (the "2 MB/s" preset) keeps it.
+/// the stored value is dropped; re-picking the Focus limit itself (the "2 MB/s" preset) keeps it,
+/// so leaving a genuine Focus session afterwards still restores the pre-Focus limit.
 pub fn pre_focus_after_manual_limit(
     new_limit_bps: u64,
     stored_pre_focus: Option<u64>,
@@ -550,6 +602,20 @@ pub fn pre_focus_after_manual_limit(
         stored_pre_focus
     } else {
         None
+    }
+}
+
+/// Focus flag after the user picks `new_limit_bps` by hand. Picking the Focus limit itself sets
+/// only the limit: a manual 2 MB/s pick never enters Focus, and re-picking it during a genuine
+/// Focus session leaves that session untouched. Any other manual limit ends Focus explicitly.
+pub fn focus_active_after_manual_limit(
+    new_limit_bps: u64,
+    stored_focus_active: Option<bool>,
+) -> Option<bool> {
+    if new_limit_bps == FOCUS_MODE_BPS {
+        stored_focus_active
+    } else {
+        Some(false)
     }
 }
 
@@ -1012,51 +1078,70 @@ mod tests {
     #[test]
     fn focus_enter_remembers_the_previous_limit() {
         assert_eq!(
-            toggle_focus(0, None),
+            toggle_focus(0, None, false),
             FocusChange {
                 limit_bps: FOCUS_MODE_BPS,
-                pre_focus_limit_bps: Some(0)
+                pre_focus_limit_bps: Some(0),
+                focus_active: true,
             }
         );
         assert_eq!(
-            toggle_focus(5 * MIB, None),
+            toggle_focus(5 * MIB, None, false),
             FocusChange {
                 limit_bps: FOCUS_MODE_BPS,
-                pre_focus_limit_bps: Some(5 * MIB)
+                pre_focus_limit_bps: Some(5 * MIB),
+                focus_active: true,
             }
         );
         // A stale stored value never survives entering Focus.
         assert_eq!(
-            toggle_focus(10 * MIB, Some(MIB)).pre_focus_limit_bps,
+            toggle_focus(10 * MIB, Some(MIB), false).pre_focus_limit_bps,
             Some(10 * MIB)
+        );
+        // Toggling Focus on while a manual 2 MB/s limit is set enters Focus and remembers that
+        // very limit; leaving (below) restores it instead of dropping to unlimited.
+        assert_eq!(
+            toggle_focus(FOCUS_MODE_BPS, None, false),
+            FocusChange {
+                limit_bps: FOCUS_MODE_BPS,
+                pre_focus_limit_bps: Some(FOCUS_MODE_BPS),
+                focus_active: true,
+            }
         );
     }
 
     #[test]
     fn focus_leave_restores_stored_limit_or_falls_back_to_unlimited() {
         for before in [0, 300_000, 5 * MIB, 10 * MIB] {
-            let on = toggle_focus(before, None);
-            let off = toggle_focus(on.limit_bps, on.pre_focus_limit_bps);
+            let on = toggle_focus(before, None, false);
+            let off = toggle_focus(on.limit_bps, on.pre_focus_limit_bps, on.focus_active);
             assert_eq!(
                 off,
                 FocusChange {
                     limit_bps: before,
-                    pre_focus_limit_bps: None
+                    pre_focus_limit_bps: None,
+                    focus_active: false,
                 }
             );
         }
-        // Focus active (e.g. the 2 MB/s preset or the tray) with nothing stored: unlimited.
+        // Real Focus with nothing stored (hand-cleared): unlimited.
         assert_eq!(
-            toggle_focus(FOCUS_MODE_BPS, None),
+            toggle_focus(FOCUS_MODE_BPS, None, true),
             FocusChange {
                 limit_bps: 0,
-                pre_focus_limit_bps: None
+                pre_focus_limit_bps: None,
+                focus_active: false,
             }
         );
-        // A hand-edited config storing the Focus limit itself must not trap the user in Focus.
+        // Focus entered from a manual 2 MB/s limit restores that limit verbatim; the explicit
+        // flag (now false) is what keeps this from trapping the user, not a value filter.
         assert_eq!(
-            toggle_focus(FOCUS_MODE_BPS, Some(FOCUS_MODE_BPS)).limit_bps,
-            0
+            toggle_focus(FOCUS_MODE_BPS, Some(FOCUS_MODE_BPS), true),
+            FocusChange {
+                limit_bps: FOCUS_MODE_BPS,
+                pre_focus_limit_bps: None,
+                focus_active: false,
+            }
         );
     }
 
@@ -1071,6 +1156,65 @@ mod tests {
             Some(5 * MIB)
         );
         assert_eq!(pre_focus_after_manual_limit(FOCUS_MODE_BPS, None), None);
+    }
+
+    #[test]
+    fn manual_two_mb_pick_never_sets_the_focus_flag() {
+        // Manual 2 MB/s from a non-Focus state: flag untouched, so it stays not-Focus.
+        assert_eq!(focus_active_after_manual_limit(FOCUS_MODE_BPS, None), None);
+        assert_eq!(
+            focus_active_after_manual_limit(FOCUS_MODE_BPS, Some(false)),
+            Some(false)
+        );
+        // Re-picking 2 MB/s during a genuine Focus session leaves that session untouched.
+        assert_eq!(
+            focus_active_after_manual_limit(FOCUS_MODE_BPS, Some(true)),
+            Some(true)
+        );
+        // Any other manual limit ends Focus explicitly, legacy state included.
+        assert_eq!(
+            focus_active_after_manual_limit(10 * MIB, Some(true)),
+            Some(false)
+        );
+        assert_eq!(focus_active_after_manual_limit(0, None), Some(false));
+    }
+
+    #[test]
+    fn effective_focus_prefers_the_explicit_flag_and_derives_legacy_state() {
+        let cfg = |limit: u64, pre: Option<u64>, flag: Option<bool>| Config {
+            global_speed_limit_bps: limit,
+            pre_focus_limit_bps: pre,
+            focus_active: flag,
+            ..Config::default()
+        };
+        // Explicit flag wins both ways, even over a stale stored pre-Focus limit.
+        assert!(!effective_focus_active(&cfg(
+            FOCUS_MODE_BPS,
+            Some(5 * MIB),
+            Some(false)
+        )));
+        assert!(effective_focus_active(&cfg(
+            FOCUS_MODE_BPS,
+            Some(5 * MIB),
+            Some(true)
+        )));
+        // Legacy (None): a toggle-entered Focus session derives on.
+        assert!(effective_focus_active(&cfg(FOCUS_MODE_BPS, Some(0), None)));
+        assert!(effective_focus_active(&cfg(
+            FOCUS_MODE_BPS,
+            Some(5 * MIB),
+            None
+        )));
+        // Legacy manual 2 MB/s pick (nothing stored) derives off, as does a hand-edited
+        // stored Focus-sized limit; neither has a usable restore target.
+        assert!(!effective_focus_active(&cfg(FOCUS_MODE_BPS, None, None)));
+        assert!(!effective_focus_active(&cfg(
+            FOCUS_MODE_BPS,
+            Some(FOCUS_MODE_BPS),
+            None
+        )));
+        assert!(!effective_focus_active(&cfg(5 * MIB, Some(5 * MIB), None)));
+        assert!(!effective_focus_active(&cfg(0, None, None)));
     }
 
     fn feed(s: &mut SpeedSmoother, t0: Instant, from_ms: u64, to_ms: u64, bps: u64) {
