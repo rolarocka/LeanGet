@@ -130,8 +130,8 @@ fn sid_from_string(text: &str) -> PSID {
     sid
 }
 
-/// Asserts the DACL grants GENERIC_ALL to exactly the current user, SYSTEM and
-/// Administrators, and that Everyone has no ACE.
+/// Asserts the DACL grants GENERIC_ALL to exactly the current user and SYSTEM,
+/// and that Everyone has no ACE.
 fn assert_pipe_dacl_aces(dacl: *mut ACL) {
     let mut info = ACL_SIZE_INFORMATION::default();
     // SAFETY: `dacl` comes from GetSecurityInfo and outlives this call.
@@ -144,16 +144,15 @@ fn assert_pipe_dacl_aces(dacl: *mut ACL) {
         )
         .expect("ACL size information");
     }
-    assert_eq!(info.AceCount, 3, "expected exactly three ACEs");
+    assert_eq!(info.AceCount, 2, "expected exactly two ACEs");
 
     let current = current_user_sid_string().expect("current SID");
     let expected = [
         sid_from_string(&current),
-        sid_from_string("S-1-5-18"),     // NT AUTHORITY\SYSTEM
-        sid_from_string("S-1-5-32-544"), // BUILTIN\Administrators
+        sid_from_string("S-1-5-18"), // NT AUTHORITY\SYSTEM
     ];
     let everyone = sid_from_string("S-1-1-0");
-    let mut seen = [false; 3];
+    let mut seen = [false; 2];
 
     for index in 0..info.AceCount {
         let mut ace_ptr: *mut core::ffi::c_void = std::ptr::null_mut();
@@ -186,7 +185,7 @@ fn assert_pipe_dacl_aces(dacl: *mut ACL) {
     }
     assert!(
         seen.iter().all(|matched| *matched),
-        "missing current-user/SYSTEM/Administrators ACE"
+        "missing current-user/SYSTEM ACE"
     );
 
     for sid in expected.into_iter().chain([everyone]) {
@@ -198,7 +197,7 @@ fn assert_pipe_dacl_aces(dacl: *mut ACL) {
 }
 
 #[test]
-fn live_pipe_dacl_is_current_user_system_administrators_only() {
+fn live_pipe_dacl_is_current_user_system_only() {
     let pipe = test_pipe_name("dacl");
     let _server = IpcServer::start(pipe.clone(), ok_handler).expect("server");
 

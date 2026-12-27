@@ -275,7 +275,7 @@ where
 }
 
 /// RB-06: creates the discovery file exclusively with an explicit protected DACL
-/// (current user, SYSTEM, Administrators) instead of inheriting whatever ACL the
+/// (current user, SYSTEM) instead of inheriting whatever ACL the
 /// parent directory happens to carry, matching the IPC pipe's own security.
 fn create_private_claim_file(path: &Path) -> std::io::Result<std::fs::File> {
     use std::os::windows::io::FromRawHandle;
@@ -462,7 +462,7 @@ fn discard_stale_discovery_file_at(path: &Path, min_age: Duration) -> bool {
     .is_ok()
 }
 
-/// Security descriptor that lets only the current user (plus SYSTEM and Administrators) open
+/// Security descriptor that lets only the current user (plus SYSTEM) open
 /// the pipe. The process default DACL can be broader (for example for elevated accounts), so
 /// an explicit DACL keeps other local users off the IPC endpoint regardless of token policy.
 struct PipeSecurity {
@@ -481,7 +481,7 @@ impl PipeSecurity {
         // `self` and freed on drop, the SID string is freed immediately after copying.
         unsafe {
             let sid = current_user_sid_string()?;
-            let sddl = HSTRING::from(format!("D:P(A;;GA;;;{sid})(A;;GA;;;SY)(A;;GA;;;BA)"));
+            let sddl = HSTRING::from(format!("D:P(A;;GA;;;{sid})(A;;GA;;;SY)"));
             let mut descriptor = PSECURITY_DESCRIPTOR::default();
             ConvertStringSecurityDescriptorToSecurityDescriptorW(
                 &sddl,
@@ -1014,8 +1014,8 @@ fn create_pipe_instance(
     let attributes = security.attributes();
     // SAFETY: `wide` is a valid null-terminated UTF-16 pipe name that outlives the call.
     // `attributes` is a stack SECURITY_ATTRIBUTES whose descriptor outlives the call through
-    // `security`. The DACL grants full control only to the current user, SYSTEM and
-    // Administrators, so other local users cannot open the pipe for writing.
+    // `security`. The DACL grants full control only to the current user and SYSTEM,
+    // so other local users cannot open the pipe for writing.
     // `PIPE_REJECT_REMOTE_CLIENTS` blocks network clients and `FILE_FLAG_FIRST_PIPE_INSTANCE`
     // prevents duplicate instances.
     let handle = unsafe {
