@@ -1744,6 +1744,8 @@ fn mini_btn(
     mini_btn_el(theme, surface_alpha, id, label.into().into_any_element())
 }
 
+// No accessible name: GPUI 0.2.2 exposes no a11y role/name API (RUNBOOK section 9);
+// icon-only mini controls rely on their hover tooltip.
 fn mini_btn_el(
     theme: ThemeTokens,
     surface_alpha: f32,

@@ -307,7 +307,7 @@ impl MainView {
                                     }
                                     Some(HashVerifyState::Computed(h)) => {
                                         let short: String = h.chars().take(8).collect();
-                                        (format!("SHA: {short}…"), theme.accent)
+                                        (format!("SHA: {short}…"), theme.accent_text)
                                     }
                                     Some(HashVerifyState::Error) => {
                                         ("Hash Err".to_string(), theme.danger)
