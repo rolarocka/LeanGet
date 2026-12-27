@@ -1,10 +1,11 @@
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::future::Future;
-use std::io::{Read, Write};
+use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use bytes::Bytes;
 use reqwest::header::{
     ACCEPT_ENCODING, CONTENT_LENGTH, CONTENT_RANGE, DATE, ETAG, HeaderMap, IF_RANGE, LAST_MODIFIED,
     RANGE,
@@ -537,7 +538,10 @@ async fn read_response_body(
         // Idle timeout per chunk (LG-003): a healthy-but-slow body keeps making progress and
         // must not fail just because the whole transfer exceeds `body_timeout`. Only a stall
         // of `body_timeout` without a single byte times out.
-        let mut body: Vec<u8> = Vec::new();
+        // Every caller bounds `expected_len` (tail window, central directory, or a
+        // size-capped entry), so preallocating avoids growth copies without letting a
+        // server declare a body larger than the cap checked above.
+        let mut body: Vec<u8> = Vec::with_capacity(expected_len as usize);
         loop {
             let chunk = match tokio::time::timeout(body_timeout, response.chunk()).await {
                 Ok(Ok(chunk)) => chunk,
@@ -1061,17 +1065,17 @@ pub struct ExtractDestination<'a> {
 /// comes from the channel capacity, so peak memory stays at a few chunks instead of the whole
 /// compressed and uncompressed entry.
 struct ChannelReader {
-    rx: mpsc::Receiver<Result<Vec<u8>, RemoteZipError>>,
-    pending: Vec<u8>,
+    rx: mpsc::Receiver<Result<Bytes, RemoteZipError>>,
+    pending: Bytes,
     pos: usize,
     terminal: Option<RemoteZipError>,
 }
 
 impl ChannelReader {
-    fn new(rx: mpsc::Receiver<Result<Vec<u8>, RemoteZipError>>) -> Self {
+    fn new(rx: mpsc::Receiver<Result<Bytes, RemoteZipError>>) -> Self {
         Self {
             rx,
-            pending: Vec::new(),
+            pending: Bytes::new(),
             pos: 0,
             terminal: None,
         }
@@ -1110,7 +1114,7 @@ impl Read for ChannelReader {
                 self.pos += take;
                 return Ok(take);
             }
-            self.pending.clear();
+            self.pending = Bytes::new();
             self.pos = 0;
             match self.rx.blocking_recv() {
                 Some(Ok(chunk)) => {
@@ -1129,10 +1133,10 @@ impl Read for ChannelReader {
     }
 }
 
-fn copy_stored<R: Read>(
+fn copy_stored<R: Read, W: Write>(
     entry: &RemoteZipEntry,
     reader: &mut R,
-    file: &mut File,
+    file: &mut W,
 ) -> Result<u32, RemoteZipError> {
     let mut buf = [0u8; 64 * 1024];
     let mut total = 0u64;
@@ -1163,10 +1167,10 @@ fn copy_stored<R: Read>(
     Ok(crc.sum())
 }
 
-fn copy_deflated<R: Read>(
+fn copy_deflated<R: Read, W: Write>(
     entry: &RemoteZipEntry,
     reader: &mut R,
-    file: &mut File,
+    file: &mut W,
 ) -> Result<u32, RemoteZipError> {
     let mut decoder = flate2::read::DeflateDecoder::new(reader);
     let mut buf = [0u8; 64 * 1024];
@@ -1252,7 +1256,7 @@ fn write_entry_from_stream(
     dest_root: &Path,
     target: PathBuf,
     zone: Option<&ZoneMark>,
-    rx: mpsc::Receiver<Result<Vec<u8>, RemoteZipError>>,
+    rx: mpsc::Receiver<Result<Bytes, RemoteZipError>>,
 ) -> Result<PathBuf, RemoteZipError> {
     let parent = target
         .parent()
@@ -1303,14 +1307,18 @@ fn write_entry_from_stream(
             ));
         };
         let mut reader = ChannelReader::new(rx);
+        // Buffer the streamed writes (256 KiB) so the copy loops do not issue a
+        // syscall per 64 KiB chunk; flushed below before the existing
+        // flush/sync_data/MotW/rename order.
+        let mut buffered_file = BufWriter::with_capacity(256 * 1024, &mut file);
         let crc = if entry.compressed_size == 0 && entry.uncompressed_size == 0 {
             // Empty deflate streams are valid ZIP entries; do not feed the decoder a zero-length
             // stream it may reject.
             Ok(0)
         } else {
             match entry.method {
-                METHOD_STORED => copy_stored(entry, &mut reader, &mut file),
-                METHOD_DEFLATE => copy_deflated(entry, &mut reader, &mut file),
+                METHOD_STORED => copy_stored(entry, &mut reader, &mut buffered_file),
+                METHOD_DEFLATE => copy_deflated(entry, &mut reader, &mut buffered_file),
                 other => Err(RemoteZipError::UnsupportedCompression(other)),
             }
         };
@@ -1330,6 +1338,8 @@ fn write_entry_from_stream(
                 actual,
             });
         }
+        buffered_file.flush()?;
+        drop(buffered_file);
         file.flush()?;
         file.sync_data()?;
         drop(file);
@@ -1366,7 +1376,7 @@ async fn stream_entry_payload(
     expected_len: u64,
     body_timeout: Duration,
     cancel: &watch::Receiver<()>,
-    tx: mpsc::Sender<Result<Vec<u8>, RemoteZipError>>,
+    tx: mpsc::Sender<Result<Bytes, RemoteZipError>>,
 ) {
     if let Some(declared) = response
         .headers()
@@ -1406,7 +1416,8 @@ async fn stream_entry_payload(
                     actual: sent,
                 });
             }
-            if chunk_tx.send(Ok(chunk.to_vec())).await.is_err() {
+            // `chunk` is already a `Bytes`; forward it zero-copy (no `to_vec`).
+            if chunk_tx.send(Ok(chunk)).await.is_err() {
                 return Err(RemoteZipError::Cancelled);
             }
         }
@@ -1457,7 +1468,10 @@ pub async fn extract_entry(
         return Err(RemoteZipError::UnsupportedCompression(entry.method));
     }
 
-    let (tx, rx) = mpsc::channel(4);
+    // Depth 16 (was 4): keeps the producer/network ahead of the blocking writer
+    // without unbounded buffering — `send().await` still blocks when full, so
+    // backpressure (and the peak-memory bound) is unchanged.
+    let (tx, rx) = mpsc::channel(16);
     let owned_entry = entry.clone();
     let owned_zone = zone.cloned();
     let owned_dest_root = dest_root.to_path_buf();

@@ -639,7 +639,8 @@ fn a_streamed_crc_failure_removes_the_tmp_file_and_target() {
     let dir = temp_zip_dir("crc_cleanup");
     let entry = stored_entry("bad.txt", 0xDEAD_BEEF);
     let (tx, rx) = mpsc::channel(2);
-    tx.try_send(Ok(b"abcd".to_vec())).expect("send");
+    tx.try_send(Ok(bytes::Bytes::from_static(b"abcd")))
+        .expect("send");
     drop(tx);
 
     let result = write_entry_from_stream(&entry, &dir, dir.join("bad.txt"), None, rx);
@@ -690,10 +691,12 @@ fn a_file_created_during_the_stream_is_never_overwritten() {
     let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
     let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
     let writer = std::thread::spawn(move || {
-        tx.try_send(Ok(b"ab".to_vec())).expect("first chunk");
+        tx.try_send(Ok(bytes::Bytes::from_static(b"ab")))
+            .expect("first chunk");
         let _ = started_tx.send(());
         let _ = go_rx.recv();
-        tx.try_send(Ok(b"cd".to_vec())).expect("second chunk");
+        tx.try_send(Ok(bytes::Bytes::from_static(b"cd")))
+            .expect("second chunk");
     });
     let target = dir.join("entry.txt");
     let root = dir.clone();
@@ -806,7 +809,7 @@ fn deflated_entry_surfaces_trailing_body_length_mismatch() {
         crc32: crc.sum(),
     };
     let (tx, rx) = mpsc::channel(4);
-    tx.try_send(Ok(compressed)).unwrap();
+    tx.try_send(Ok(compressed.into())).unwrap();
     tx.try_send(Err(RemoteZipError::BodyLengthMismatch {
         expected: 10,
         actual: 11,
