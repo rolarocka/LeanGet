@@ -599,16 +599,16 @@ impl SettingsView {
             cx.notify();
             return;
         };
-        if start_h > 23 || end_h > 23 {
-            self.schedule_error = Some("Hours must be between 0 and 23".to_string());
+        // Out-of-range hours (e.g. 25) are rejected here, never wrapped % 24;
+        // `try_set_hours` is the single validation point shared with config load.
+        let mut sched = self.shared.config_snapshot().schedule;
+        if let Err(message) = sched.try_set_hours(start_h, end_h) {
+            self.schedule_error = Some(message);
             cx.notify();
             return;
         }
         self.schedule_error = None;
-        self.shared.update_config(|c| {
-            c.schedule.start_hour = start_h;
-            c.schedule.end_hour = end_h;
-        });
+        self.shared.update_config(|c| c.schedule = sched);
         let sched = self.shared.config_arc().schedule;
         self.shared.engine.set_schedule(sched);
         cx.notify();

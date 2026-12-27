@@ -1867,6 +1867,28 @@ fn matching_site_rule_handles_uppercase_www_and_subdomains() {
 }
 
 #[test]
+fn matching_site_rule_matches_unicode_domain_as_punycode() {
+    // A rule entered with a Unicode domain is stored punycoded, so it matches
+    // the xn-- host `Url::host_str()` reports for the same download URL.
+    let domain = crate::config::normalize_site_domain("www.München.DE").expect("domain");
+    let rules = vec![SiteRule {
+        domain,
+        subfolder: None,
+        max_connections: Some(2),
+        show_mini: false,
+    }];
+    let unicode_url = Url::parse("https://münchen.de/file.bin").expect("url");
+    let sub = Url::parse("https://www.münchen.de/file.bin").expect("url");
+    let punycode_url = Url::parse("https://xn--mnchen-3ya.de/file.bin").expect("url");
+    let other = Url::parse("https://munchen.de/file.bin").expect("url");
+
+    assert!(matching_site_rule(&rules, &unicode_url).is_some());
+    assert!(matching_site_rule(&rules, &sub).is_some());
+    assert!(matching_site_rule(&rules, &punycode_url).is_some());
+    assert!(matching_site_rule(&rules, &other).is_none());
+}
+
+#[test]
 fn stalled_unfinished_eta_clears_zero_instead_of_sticking() {
     let now = Instant::now();
     let mut ctrl = test_control();

@@ -173,20 +173,46 @@ impl Default for ScheduleConfig {
 }
 
 impl ScheduleConfig {
+    /// Sets the window hours, rejecting anything outside `0..=23` instead of
+    /// wrapping it (`25 % 24 == 1` would silently move the window). On error
+    /// `self` is left unchanged; the caller surfaces the message (the settings
+    /// UI shows it as its schedule error, per `apply_schedule_hours`).
+    pub fn try_set_hours(&mut self, start_hour: u8, end_hour: u8) -> Result<(), String> {
+        if start_hour > 23 || end_hour > 23 {
+            return Err("Hours must be between 0 and 23".to_string());
+        }
+        self.start_hour = start_hour;
+        self.end_hour = end_hour;
+        Ok(())
+    }
+
     pub fn normalize(&mut self) {
-        self.start_hour %= 24;
-        self.end_hour %= 24;
+        // Reject, never wrap: an out-of-range hour in a hand-edited/persisted
+        // config must not silently become a different window (`25 -> 1`).
+        // Reset the pair to the default window and leave a diagnostic trail.
+        if self.start_hour > 23 || self.end_hour > 23 {
+            crate::io::diag::note(&format!(
+                "reset schedule hours {}..{} (outside 0..=23) to the default window",
+                self.start_hour, self.end_hour
+            ));
+            let default = Self::default();
+            self.start_hour = default.start_hour;
+            self.end_hour = default.end_hour;
+        }
     }
 
     /// Returns true if `hour` (`0..=23`) falls inside `[start_hour, end_hour)`.
     /// Supports both daytime windows (e.g. `9..17`) and overnight windows (e.g. `23..7`).
+    /// Equal start/end hours are an empty window: the settings copy promises
+    /// queued downloads "only start between these hours", and no hour lies in
+    /// `[h, h)`, so an enabled schedule with equal hours is never active.
     pub fn is_active_at_hour(&self, hour: u8) -> bool {
         let h = hour % 24;
         if !self.enabled {
             return true;
         }
         if self.start_hour == self.end_hour {
-            return true;
+            return false;
         }
         if self.start_hour < self.end_hour {
             h >= self.start_hour && h < self.end_hour
@@ -247,6 +273,16 @@ pub fn format_hex_rgb(hex: u32) -> String {
 
 /// Normalizes a user-entered site-rule domain to the form `matching_site_rule` compares against.
 /// Scheme, port, path, whitespace and empty labels are rejected so a saved rule cannot be a no-op.
+///
+/// Matching is host-only: a rule carries no scheme or port, so the scheme/port
+/// of a download URL are ignored when matching (port-aware rules would be a
+/// behaviour change and are out of scope here).
+///
+/// Unicode domains are punycode-encoded via `Url::host_str()` (the same form
+/// `Url::host_str()` returns for a download URL), so a rule entered as
+/// `münchen.de` actually matches that host instead of never matching its
+/// `xn--mnchen-3ya.de` form. No new dependency: the `url` crate's IDNA
+/// handling does the encoding.
 pub fn normalize_site_domain(raw: &str) -> Result<String, String> {
     const HINT: &str = "Enter a valid domain (e.g. github.com)";
     let domain = raw
@@ -263,6 +299,20 @@ pub fn normalize_site_domain(raw: &str) -> Result<String, String> {
                     c.is_whitespace() || matches!(c, '/' | '\\' | ':' | '?' | '#' | '@' | '[' | ']')
                 })
         })
+    {
+        return Err(HINT.to_string());
+    }
+    // The checks above run first, so a scheme/port/path can never slip in
+    // through the URL parse below; it only canonicalizes (IDNA/punycode,
+    // lowercasing) the already-validated host.
+    let parsed = Url::parse(&format!("https://{domain}")).map_err(|_| HINT.to_string())?;
+    let domain = parsed
+        .host_str()
+        .ok_or_else(|| HINT.to_string())?
+        .trim_start_matches("www.")
+        .trim_end_matches('.')
+        .to_string();
+    if domain.is_empty() || !domain.contains('.') || domain.split('.').any(|label| label.is_empty())
     {
         return Err(HINT.to_string());
     }
@@ -444,25 +494,38 @@ impl Config {
             .map(format_hex_rgb);
         self.schedule.normalize();
         let mut seen_domains = std::collections::HashSet::new();
-        self.site_rules = self
-            .site_rules
-            .drain(..)
-            .filter_map(|mut rule| {
-                let dom = normalize_site_domain(&rule.domain).ok()?;
-                if !seen_domains.insert(dom.clone()) {
-                    return None;
+        let mut kept_rules = Vec::with_capacity(self.site_rules.len());
+        for mut rule in self.site_rules.drain(..) {
+            // Each dropped rule leaves a diagnostic trail (invalid or
+            // duplicate); silently discarding it via `filter_map(...ok()? )`
+            // hid why a configured rule stopped applying.
+            let shown: String = rule.domain.trim().chars().take(80).collect();
+            let dom = match normalize_site_domain(&rule.domain) {
+                Ok(dom) => dom,
+                Err(reason) => {
+                    crate::io::diag::note(&format!(
+                        "dropped site rule '{shown}': invalid domain ({reason})"
+                    ));
+                    continue;
                 }
-                rule.domain = dom;
-                rule.subfolder = rule
-                    .subfolder
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string);
-                rule.max_connections = rule.max_connections.map(|c| c.clamp(1, 8));
-                Some(rule)
-            })
-            .collect();
+            };
+            if !seen_domains.insert(dom.clone()) {
+                crate::io::diag::note(&format!(
+                    "dropped site rule '{shown}': duplicate domain '{dom}'"
+                ));
+                continue;
+            }
+            rule.domain = dom;
+            rule.subfolder = rule
+                .subfolder
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            rule.max_connections = rule.max_connections.map(|c| c.clamp(1, 8));
+            kept_rules.push(rule);
+        }
+        self.site_rules = kept_rules;
         if self.site_rules.len() > MAX_SITE_RULES {
             let dropped = self.site_rules.len() - MAX_SITE_RULES;
             self.site_rules.truncate(MAX_SITE_RULES);
