@@ -72,6 +72,12 @@ fn build_http_client_with_redirects(
     if let Some(raw) = proxy_url.as_deref() {
         let proxy = Proxy::all(raw).map_err(EngineError::ClientInit)?;
         builder = builder.proxy(proxy);
+    } else {
+        // LG-R15-001: no configured proxy means direct connections only. Without this,
+        // reqwest's default `auto_sys_proxy` would silently honour ambient `HTTP_PROXY` /
+        // `HTTPS_PROXY` environment variables, routing downloads (signed URLs included)
+        // through a proxy the user never configured in LeanGet.
+        builder = builder.no_proxy();
     }
     builder.build().map_err(EngineError::ClientInit)
 }

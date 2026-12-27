@@ -1048,6 +1048,13 @@ fn is_retryable_read_error(err: &std::io::Error) -> bool {
 /// backup path: previously a successful backup was silent and the next
 /// save overwrote the original with no trace beyond the `.corrupt` file.
 fn backup_corrupt_file(path: &Path, reason: &str) -> Option<PathBuf> {
+    // LG-R15-002: redact ONCE on entry. The reason often embeds the raw parse/read error
+    // (which can quote file content such as a proxy URL or signed token), and every sink
+    // below — the too-many-backups message, the copy-failure message, and
+    // `note_corruption_backup` — writes it to BOTH stderr and the diag log. Redacting the
+    // composed message per site would need three copies of the same guard; the sanitized
+    // reason covers all of them (and both output copies, which share the one string).
+    let reason = redact_log_text(reason);
     let base = path.with_extension("toml.corrupt");
     let mut candidate = base.clone();
     let mut n = 0u32;
@@ -1068,7 +1075,7 @@ fn backup_corrupt_file(path: &Path, reason: &str) -> Option<PathBuf> {
     }
     match fs::rename(path, &candidate) {
         Ok(()) => {
-            note_corruption_backup(path, &candidate, reason);
+            note_corruption_backup(path, &candidate, &reason);
             Some(candidate)
         }
         Err(err) => {
@@ -1099,7 +1106,7 @@ fn backup_corrupt_file(path: &Path, reason: &str) -> Option<PathBuf> {
             })();
             match copy_result {
                 Ok(()) => {
-                    note_corruption_backup(path, &candidate, reason);
+                    note_corruption_backup(path, &candidate, &reason);
                     Some(candidate)
                 }
                 Err(copy_err) => {
@@ -1123,14 +1130,22 @@ fn backup_corrupt_file(path: &Path, reason: &str) -> Option<PathBuf> {
 /// save will write a fresh `path`. Visible in `leanget.log`/console; there
 /// is no generic UI banner to raise this from the load path.
 fn note_corruption_backup(path: &Path, backup: &Path, reason: &str) {
-    let msg = format!(
+    let msg = corruption_backup_message(path, backup, reason);
+    eprintln!("[leanget] {msg}");
+    crate::io::diag::note(&msg);
+}
+
+/// Pure composed-message builder for [`note_corruption_backup`] (LG-R15-002 seam): the
+/// reason is redacted here as well as on entry to `backup_corrupt_file`, so no caller can
+/// put a raw token or URL userinfo into the stderr/diag copies of this notice.
+fn corruption_backup_message(path: &Path, backup: &Path, reason: &str) -> String {
+    let reason = redact_log_text(reason);
+    format!(
         "ERROR: corrupt file {} ({reason}) was backed up to {}; loaded defaults instead \u{2014} the next save will write a fresh {}",
         path.display(),
         backup.display(),
         path.display()
-    );
-    eprintln!("[leanget] {msg}");
-    crate::io::diag::note(&msg);
+    )
 }
 
 /// Returns true when Portable Mode is activated (`portable.flag` or `leanget.portable` beside exe).
