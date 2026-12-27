@@ -48,13 +48,13 @@ const MAX_FILENAME_UNITS: usize = 200;
 /// then `filename=`), an optional caller hint, or the URL path, then sanitizes it for Windows.
 pub fn resolve_filename(
     content_disposition: Option<&str>,
-    raw_url: &str,
+    parsed_url: Option<&Url>,
     hint: Option<&str>,
 ) -> String {
     if let Some(cd) = content_disposition
-        && let Some(parsed) = parse_content_disposition(cd)
+        && let Some(parsed_cd) = parse_content_disposition(cd)
     {
-        return sanitize_windows_filename(&parsed);
+        return sanitize_windows_filename(&parsed_cd);
     }
 
     if let Some(h) = hint {
@@ -64,7 +64,7 @@ pub fn resolve_filename(
         }
     }
 
-    if let Ok(parsed) = Url::parse(raw_url)
+    if let Some(parsed) = parsed_url
         && let Some(segments) = parsed.path_segments()
         && let Some(last) = segments.rev().find(|s| !s.is_empty())
     {
@@ -430,11 +430,16 @@ fn split_existing_suffix(stem: &str) -> (&str, u32) {
 }
 
 pub fn part_path_for(target: &Path) -> PathBuf {
-    let name = target
+    // LG-R16-011a: one OsString suffix push instead of a lossy conversion plus
+    // a formatted reallocation. The `.leanget.part` suffix semantics are the
+    // same for every caller; a non-UTF-8 file name is now preserved verbatim
+    // instead of being lossy-replaced before the suffix is appended.
+    let mut name = target
         .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| DEFAULT_FILENAME.to_string());
-    target.with_file_name(format!("{name}.leanget.part"))
+        .map(|n| n.to_os_string())
+        .unwrap_or_else(|| DEFAULT_FILENAME.into());
+    name.push(".leanget.part");
+    target.with_file_name(name)
 }
 
 pub fn meta_path_for(target: &Path) -> PathBuf {
@@ -469,12 +474,20 @@ mod tests {
     use super::*;
     use std::fs;
 
+    fn resolve_for_test(
+        content_disposition: Option<&str>,
+        raw_url: &str,
+        hint: Option<&str>,
+    ) -> String {
+        resolve_filename(content_disposition, Url::parse(raw_url).ok().as_ref(), hint)
+    }
+
     #[test]
     fn rfc5987_priority_and_utf8() {
         let cd =
             r#"attachment; filename="fallback.bin"; filename*=UTF-8''%C3%9Cber%20Datei%20v1.zip"#;
         assert_eq!(
-            resolve_filename(Some(cd), "https://example.com/a/b", None),
+            resolve_for_test(Some(cd), "https://example.com/a/b", None),
             "Über Datei v1.zip"
         );
     }
@@ -483,17 +496,17 @@ mod tests {
     fn rfc5987_charsets_iso8859_windows1252_and_unknown_fallback() {
         let latin = r#"attachment; filename="fallback.bin"; filename*=ISO-8859-1''%E9t%E9.zip"#;
         assert_eq!(
-            resolve_filename(Some(latin), "https://example.com/a/b", None),
+            resolve_for_test(Some(latin), "https://example.com/a/b", None),
             "\u{e9}t\u{e9}.zip"
         );
         let win = r#"attachment; filename*=windows-1252''%93Report%94.zip"#;
         assert_eq!(
-            resolve_filename(Some(win), "https://example.com/a/b", None),
+            resolve_for_test(Some(win), "https://example.com/a/b", None),
             "\u{201c}Report\u{201d}.zip"
         );
         let unknown = r#"attachment; filename="plain.zip"; filename*=KOI8-R''%E9.zip"#;
         assert_eq!(
-            resolve_filename(Some(unknown), "https://example.com/a/b", None),
+            resolve_for_test(Some(unknown), "https://example.com/a/b", None),
             "plain.zip"
         );
     }
@@ -502,7 +515,7 @@ mod tests {
     fn content_disposition_quoted_fallback() {
         let cd = r#"attachment; filename="installer-setup.exe""#;
         assert_eq!(
-            resolve_filename(Some(cd), "https://example.com/dl?id=1", None),
+            resolve_for_test(Some(cd), "https://example.com/dl?id=1", None),
             "installer-setup.exe"
         );
     }
@@ -510,7 +523,7 @@ mod tests {
     #[test]
     fn url_path_and_default_fallbacks() {
         assert_eq!(
-            resolve_filename(
+            resolve_for_test(
                 None,
                 "https://example.com/files/my%20archive.tar.gz?t=1",
                 None
@@ -518,7 +531,7 @@ mod tests {
             "my archive.tar.gz"
         );
         assert_eq!(
-            resolve_filename(None, "https://example.com/", None),
+            resolve_for_test(None, "https://example.com/", None),
             "download.bin"
         );
     }
@@ -594,7 +607,7 @@ mod tests {
             "a_b_.txt"
         );
         assert_eq!(
-            resolve_filename(
+            resolve_for_test(
                 Some("attachment; filename*=UTF-8''report%E2%80%AEfdp.exe"),
                 "https://example.com/dl",
                 None,
@@ -742,18 +755,18 @@ mod tests {
     fn content_disposition_keeps_semicolon_inside_quoted_name() {
         let cd = r#"attachment; filename="a;b.zip""#;
         assert_eq!(
-            resolve_filename(Some(cd), "https://example.com/x", None),
+            resolve_for_test(Some(cd), "https://example.com/x", None),
             "a;b.zip"
         );
         let cd = r#"attachment; filename="rep;ort; v2.pdf"; size=10"#;
         assert_eq!(
-            resolve_filename(Some(cd), "https://example.com/x", None),
+            resolve_for_test(Some(cd), "https://example.com/x", None),
             "rep;ort; v2.pdf"
         );
         // Valid use: unquoted parameters still split on ';'.
         let cd = "attachment; filename=plain.bin; size=10";
         assert_eq!(
-            resolve_filename(Some(cd), "https://example.com/x", None),
+            resolve_for_test(Some(cd), "https://example.com/x", None),
             "plain.bin"
         );
     }

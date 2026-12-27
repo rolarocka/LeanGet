@@ -828,13 +828,22 @@ impl DownloadEngine {
     }
 
     /// Returns a completed item matching `url` whose destination file still exists on disk.
-    pub fn find_existing_completed(&self, url: &str) -> Option<DownloadItem> {
-        // AIO P3-7: compare the shared canonical form so a fragment, default port or legacy
-        // non-canonical stored URL does not make the same resource look new.
+    pub fn find_existing_completed(&self, url: &str) -> Option<Arc<DownloadItem>> {
+        // AIO P3-7: compare the shared canonical form so a fragment or default
+        // port in the lookup URL does not make the same resource look new.
+        // LG-R16-004: plain equality against the stored URL suffices — every
+        // stored row already carries the canonical form (ingestion stores
+        // `parsed.to_string()` with userinfo/fragment stripped in
+        // `queue.rs`, relink stores the same form in `relink.rs`, and load
+        // rewrites every row through `sanitize_stored_url` here; see the
+        // proof at `find_unfinished_duplicate` in `queue.rs`, LG-R15-002),
+        // so per-row `canonical_url` re-parsing can never match a row the
+        // plain comparison misses. Arc clones replace deep `DownloadItem`
+        // clones (LG-005 rows are individually Arc-shared).
         let normalized = canonical_url(url)?;
         // WHY: `is_file()` is disk I/O; collect the matches under the lock and probe the
         // filesystem only after the guard is dropped (this runs on the UI thread).
-        let candidates: Vec<DownloadItem> = {
+        let candidates: Vec<Arc<DownloadItem>> = {
             let guard = self.state.lock().ok()?;
             guard
                 .items
@@ -843,10 +852,9 @@ impl DownloadEngine {
                     matches!(
                         item.status,
                         DownloadStatus::Finalizing | DownloadStatus::Completed
-                    ) && (item.url == normalized
-                        || canonical_url(&item.url).as_deref() == Some(normalized.as_str()))
+                    ) && item.url == normalized
                 })
-                .map(|i| (**i).clone())
+                .cloned()
                 .collect()
         };
         candidates

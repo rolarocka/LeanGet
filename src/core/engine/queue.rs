@@ -22,6 +22,25 @@ use crate::io::win32_window;
 
 use super::{DownloadEngine, EngineError, EngineState, StopReason};
 
+/// LG-R16-002A: batch-local intake state, built once per
+/// `add_downloads_batch_detailed` call and maintained by every successful
+/// batch insert. `unfinished` maps the canonical URL of each unfinished row
+/// present at build time to its id (first row wins, matching
+/// `find_unfinished_duplicate`); `unfinished_revision` is the state's
+/// `ids_revision` watermark at build/last batch insert, so an external
+/// insert/remove/prune (all of which bump `ids_revision`) marks the map
+/// stale. `revivable_failed` holds canonical URLs of `Failed` rows at build
+/// time: a failed row can return to `Queued` (resume/retry) without an
+/// `ids_revision` bump, so a would-be map miss for such a URL falls back to
+/// the authoritative under-lock state scan. The single-add path passes no
+/// batch state and keeps the original locked scans unchanged.
+pub(super) struct BatchIntake {
+    reserved: HashSet<String>,
+    unfinished: HashMap<String, DownloadId>,
+    revivable_failed: HashSet<String>,
+    unfinished_revision: u64,
+}
+
 impl DownloadEngine {
     pub fn add_download(
         self: &Arc<Self>,
@@ -43,7 +62,7 @@ impl DownloadEngine {
     pub(super) fn add_download_inner(
         self: &Arc<Self>,
         req: AddDownloadRequest,
-        reserved_in: Option<&mut HashSet<String>>,
+        mut batch_in: Option<&mut BatchIntake>,
     ) -> Result<AddOutcome, EngineError> {
         if self.shutting_down.load(Ordering::SeqCst) {
             return Err(EngineError::ShuttingDown);
@@ -67,7 +86,7 @@ impl DownloadEngine {
         // stored URL identical to the form `find_existing_completed` compares against.
         parsed.set_fragment(None);
 
-        let initial_name = resolve_filename(None, parsed.as_str(), req.filename.as_deref());
+        let initial_name = resolve_filename(None, Some(&parsed), req.filename.as_deref());
         let poisoned = || EngineError::Io(std::io::Error::other("engine state mutex poisoned"));
         // LG-R13-005: an accidental second add of a URL that is still in flight silently
         // downloaded a second copy to `<name> (1)`. The canonical form is the parsed URL
@@ -83,10 +102,46 @@ impl DownloadEngine {
         // below so two concurrent adds cannot both pass.
         let canonical = parsed.to_string();
         if !req.force_duplicate {
-            let existing = {
+            // LG-R16-002A: a batch caller consults its batch-local map first
+            // (no lock, no scan on a miss); a map hit is validated against
+            // the live row by id because a status transition away from
+            // unfinished does not bump `ids_revision`. Only a single add, or
+            // a `Failed`-at-build URL that may since have been revived to
+            // `Queued` without an `ids_revision` bump, falls back to the
+            // locked scan here. A miss made stale by a concurrent external
+            // insert is still caught by the commit-point recheck below.
+            let mut existing: Option<DownloadId> = None;
+            let mut consult_state = batch_in.is_none();
+            if let Some(batch) = batch_in.as_deref_mut() {
+                if let Some(&candidate_id) = batch.unfinished.get(&canonical) {
+                    let guard = self.state.lock().map_err(|_| poisoned())?;
+                    existing = guard
+                        .items
+                        .iter()
+                        .find(|item| {
+                            item.id == candidate_id
+                                && is_unfinished_status(&item.status)
+                                && item.url == canonical
+                        })
+                        .map(|item| item.id);
+                    if existing.is_none() {
+                        batch.unfinished.remove(&canonical);
+                        consult_state = batch.revivable_failed.contains(&canonical);
+                    }
+                } else if batch.revivable_failed.contains(&canonical) {
+                    consult_state = true;
+                }
+            }
+            if consult_state {
                 let guard = self.state.lock().map_err(|_| poisoned())?;
-                find_unfinished_duplicate(&guard.items, &canonical)
-            };
+                existing = find_unfinished_duplicate(&guard.items, &canonical);
+                if let Some(id) = existing
+                    && let Some(batch) = batch_in.as_deref_mut()
+                {
+                    batch.unfinished.insert(canonical.clone(), id);
+                    batch.revivable_failed.remove(&canonical);
+                }
+            }
             if let Some(id) = existing {
                 return Ok(AddOutcome::AlreadyQueued(id));
             }
@@ -97,41 +152,52 @@ impl DownloadEngine {
         // per successful insert below), so a 200-item batch does not rebuild
         // it per item; the under-lock recheck against the real items stays
         // authoritative either way.
-        let mut owned_reserved: HashSet<String> = HashSet::new();
-        let mut reserved_built = reserved_in.is_some();
-        let reserved: &mut HashSet<String> = match reserved_in {
-            Some(r) => r,
-            None => &mut owned_reserved,
-        };
-        let (mut guard, target_path) = loop {
-            let dir = {
+        let (mut guard, target_path) = {
+            let mut owned_reserved: HashSet<String> = HashSet::new();
+            let mut reserved_built = batch_in.is_some();
+            let reserved: &mut HashSet<String> = match batch_in.as_deref_mut() {
+                Some(batch) => &mut batch.reserved,
+                None => &mut owned_reserved,
+            };
+            loop {
+                let dir = {
+                    let guard = self.state.lock().map_err(|_| poisoned())?;
+                    if !reserved_built {
+                        *reserved = reserved_keys_from(&guard.items);
+                        reserved_built = true;
+                    }
+                    new_download_dir(&guard, req.target_dir.as_deref(), &parsed, &initial_name)
+                };
+                let candidate = deduplicate_path_avoiding(&dir, &initial_name, reserved);
+                let key = candidate.to_string_lossy().to_lowercase();
                 let guard = self.state.lock().map_err(|_| poisoned())?;
-                if !reserved_built {
-                    *reserved = guard
+                // LG-R16-001 hybrid commit recheck. Reserved-set flow: the
+                // set is built once from a snapshot of the then-current rows
+                // (batch: at batch start; single: at this loop's first
+                // iteration), maintained with every successful insert of
+                // this batch, and rebuilt from the live items whenever this
+                // recheck trips — so it is authoritative for every row
+                // present at build time plus this batch's own inserts, but
+                // NOT for a row a concurrent external add committed after
+                // the build. Hence: consult the set first (O(1), covers the
+                // build-time rows), then scan the live items — zero-alloc
+                // ASCII-insensitive compare per row, falling back to the
+                // old allocating Unicode-lowercase compare only for a
+                // non-ASCII (or non-UTF-8) row path, where `eq_ignore_ascii_case`
+                // could miss a pair like `Ä`/`ä` that the set's Unicode
+                // `to_lowercase` construction equates.
+                if reserved.contains(&key)
+                    || guard
                         .items
                         .iter()
-                        .map(|i| i.target_path.to_string_lossy().to_lowercase())
-                        .collect();
-                    reserved_built = true;
+                        .any(|i| target_path_matches_reserved_key(&i.target_path, &key))
+                {
+                    *reserved = reserved_keys_from(&guard.items);
+                    continue;
                 }
-                new_download_dir(&guard, req.target_dir.as_deref(), &parsed, &initial_name)
-            };
-            let candidate = deduplicate_path_avoiding(&dir, &initial_name, reserved);
-            let key = candidate.to_string_lossy().to_lowercase();
-            let guard = self.state.lock().map_err(|_| poisoned())?;
-            if !guard
-                .items
-                .iter()
-                .any(|i| i.target_path.to_string_lossy().to_lowercase() == key)
-            {
                 reserved.insert(key);
                 break (guard, candidate);
             }
-            *reserved = guard
-                .items
-                .iter()
-                .map(|i| i.target_path.to_string_lossy().to_lowercase())
-                .collect();
         };
         if guard.next_id == u64::MAX && guard.items.iter().any(|i| i.id.0 == u64::MAX) {
             return Err(EngineError::IdSpaceExhausted);
@@ -162,7 +228,7 @@ impl DownloadEngine {
 
         let item = DownloadItem {
             id,
-            url: parsed.to_string(),
+            url: canonical.clone(),
             filename,
             target_path,
             part_path,
@@ -207,16 +273,74 @@ impl DownloadEngine {
         }
         // LG-R13-005 commit-point recheck (see the entry check above): a concurrent add of
         // the same canonical URL may have committed while this thread probed the disk.
-        if !req.force_duplicate
-            && let Some(existing) = find_unfinished_duplicate(&guard.items, &canonical)
-        {
-            reserved.remove(&target_path.to_string_lossy().to_lowercase());
-            return Ok(AddOutcome::AlreadyQueued(existing));
+        // LG-R16-002A: a batch caller first consults its batch-local map; a
+        // hit is validated against the live row under this lock. The
+        // authoritative state scan runs only when the map may be stale —
+        // single-add path (unchanged), a stale hit (row gone, terminal, or
+        // relinked away), an `ids_revision` drift since build/last batch
+        // insert (concurrent external insert/remove), or a `Failed`-at-build
+        // URL that may have been revived without an `ids_revision` bump. A
+        // stale scan that finds nothing resyncs the map from the live state
+        // (still under this lock), so later batch items stay scan-free
+        // unless another external change lands.
+        if !req.force_duplicate {
+            let mut existing: Option<DownloadId> = None;
+            let mut consult_state = batch_in.is_none();
+            if let Some(batch) = batch_in.as_deref_mut() {
+                match batch.unfinished.get(&canonical).copied() {
+                    Some(candidate_id) => {
+                        existing = guard
+                            .items
+                            .iter()
+                            .find(|row| {
+                                row.id == candidate_id
+                                    && is_unfinished_status(&row.status)
+                                    && row.url == canonical
+                            })
+                            .map(|row| row.id);
+                        if existing.is_none() {
+                            batch.unfinished.remove(&canonical);
+                            consult_state = true;
+                        }
+                    }
+                    None if guard.ids_revision != batch.unfinished_revision
+                        || batch.revivable_failed.contains(&canonical) =>
+                    {
+                        consult_state = true;
+                    }
+                    None => {}
+                }
+            }
+            if consult_state {
+                existing = find_unfinished_duplicate(&guard.items, &canonical);
+            }
+            if let Some(existing_id) = existing {
+                if let Some(batch) = batch_in.as_deref_mut() {
+                    batch.unfinished.insert(canonical.clone(), existing_id);
+                    batch.revivable_failed.remove(&canonical);
+                    let reserved_key = item.target_path.to_string_lossy().to_lowercase();
+                    batch.reserved.remove(&reserved_key);
+                }
+                return Ok(AddOutcome::AlreadyQueued(existing_id));
+            }
+            if consult_state && let Some(batch) = batch_in.as_deref_mut() {
+                rebuild_batch_unfinished(batch, &guard);
+            }
         }
         let item_cap = guard.item_cap;
         guard.prune_oldest_terminal_for_capacity(item_cap)?;
         Arc::make_mut(&mut guard.items).push_front(Arc::new(item));
         guard.ids_revision = guard.ids_revision.wrapping_add(1);
+        // v14r merge resolution (rev2 + intake): keep both. The batch map
+        // update resyncs `unfinished_revision` to the just-bumped
+        // `ids_revision`, and `bump_content_revision()` must reflect the
+        // same committed insert; both happen under the same guard lock,
+        // so no observer can see one without the other.
+        if let Some(batch) = batch_in.as_deref_mut() {
+            batch.unfinished.insert(canonical.clone(), id);
+            batch.revivable_failed.remove(&canonical);
+            batch.unfinished_revision = guard.ids_revision;
+        }
         guard.bump_content_revision();
         drop(guard);
         // LG-R15-004: emitted only on the committed path, after the guard drop.
@@ -749,18 +873,30 @@ impl DownloadEngine {
         requests: Vec<AddDownloadRequest>,
     ) -> Vec<(String, Result<AddOutcome, EngineError>)> {
         self.publish_hold.fetch_add(1, Ordering::SeqCst);
-        let mut reserved: HashSet<String> = match self.state.lock() {
-            Ok(guard) => guard
-                .items
-                .iter()
-                .map(|i| i.target_path.to_string_lossy().to_lowercase())
-                .collect(),
-            Err(_) => HashSet::new(),
+        // LG-R16-002A: build the reserved-name set and the unfinished-URL map
+        // once, from the same snapshot; both are maintained per batch insert.
+        let mut batch: BatchIntake = match self.state.lock() {
+            Ok(guard) => {
+                let mut built = BatchIntake {
+                    reserved: reserved_keys_from(&guard.items),
+                    unfinished: HashMap::new(),
+                    revivable_failed: HashSet::new(),
+                    unfinished_revision: guard.ids_revision,
+                };
+                rebuild_batch_unfinished(&mut built, &guard);
+                built
+            }
+            Err(_) => BatchIntake {
+                reserved: HashSet::new(),
+                unfinished: HashMap::new(),
+                revivable_failed: HashSet::new(),
+                unfinished_revision: 0,
+            },
         };
         let mut results = Vec::with_capacity(requests.len());
         for req in requests {
             let url = req.url.clone();
-            let result = self.add_download_inner(req, Some(&mut reserved));
+            let result = self.add_download_inner(req, Some(&mut batch));
             results.push((url, result));
         }
         self.publish_hold.fetch_sub(1, Ordering::SeqCst);
@@ -786,17 +922,60 @@ fn find_unfinished_duplicate(
 ) -> Option<DownloadId> {
     items
         .iter()
-        .find(|item| {
-            matches!(
-                item.status,
-                DownloadStatus::Queued
-                    | DownloadStatus::Probing
-                    | DownloadStatus::Downloading
-                    | DownloadStatus::Paused
-                    | DownloadStatus::Finalizing
-            ) && item.url == canonical
-        })
+        .find(|item| is_unfinished_status(&item.status) && item.url == canonical)
         .map(|item| item.id)
+}
+
+/// The statuses that may still produce the row's file (LG-R13-005): a
+/// duplicate add of such a row is absorbed instead of creating a second row.
+fn is_unfinished_status(status: &DownloadStatus) -> bool {
+    matches!(
+        status,
+        DownloadStatus::Queued
+            | DownloadStatus::Probing
+            | DownloadStatus::Downloading
+            | DownloadStatus::Paused
+            | DownloadStatus::Finalizing
+    )
+}
+
+/// Lowercased reserved target paths for `items` (the unit the reserved-name
+/// set is built from at every build/rebuild site in this module).
+fn reserved_keys_from(items: &std::collections::VecDeque<Arc<DownloadItem>>) -> HashSet<String> {
+    items
+        .iter()
+        .map(|i| i.target_path.to_string_lossy().to_lowercase())
+        .collect()
+}
+
+/// LG-R16-001: does `path` collide with the Unicode-lowercased reserved
+/// `key`? An ASCII path compares zero-alloc via `eq_ignore_ascii_case`
+/// (equivalent to the old `to_lowercase()` compare: both sides' ASCII case
+/// folds identically, and an ASCII string can never equal a key containing
+/// non-ASCII). A non-ASCII or non-UTF-8 path falls back to the old
+/// allocating lossy-`to_lowercase()` compare for that row only, preserving
+/// pairs like `Ä`/`ä` that `eq_ignore_ascii_case` would miss.
+fn target_path_matches_reserved_key(path: &Path, key: &str) -> bool {
+    match path.to_str() {
+        Some(s) if s.is_ascii() => s.eq_ignore_ascii_case(key),
+        _ => path.to_string_lossy().to_lowercase() == key,
+    }
+}
+
+/// LG-R16-002A: rebuild a batch map from the authoritative live state
+/// (first unfinished row per canonical URL wins, as in
+/// `find_unfinished_duplicate`) and resync the `ids_revision` watermark.
+fn rebuild_batch_unfinished(batch: &mut BatchIntake, guard: &EngineState) {
+    batch.unfinished.clear();
+    batch.revivable_failed.clear();
+    for item in guard.items.iter() {
+        if is_unfinished_status(&item.status) {
+            batch.unfinished.entry(item.url.clone()).or_insert(item.id);
+        } else if matches!(item.status, DownloadStatus::Failed { .. }) {
+            batch.revivable_failed.insert(item.url.clone());
+        }
+    }
+    batch.unfinished_revision = guard.ids_revision;
 }
 
 /// Folder for a new download: the caller's, else a matching site rule's subfolder, else the
@@ -877,4 +1056,53 @@ pub(super) fn matching_site_rule<'a>(rules: &'a [SiteRule], url: &Url) -> Option
                     && host.ends_with(pat)
                     && host.as_bytes()[host.len() - pat.len() - 1] == b'.'))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // LG-R16-001: the hybrid reserved-key compare must agree with the old
+    // allocating `to_string_lossy().to_lowercase() == key` for every row.
+    #[test]
+    fn reserved_key_match_ascii_is_case_insensitive() {
+        let path = Path::new("Downloads\\File.ZIP");
+        assert!(target_path_matches_reserved_key(
+            path,
+            "downloads\\file.zip"
+        ));
+        assert!(!target_path_matches_reserved_key(
+            path,
+            "downloads\\other.zip"
+        ));
+        // An ASCII row can never collide with a non-ASCII key.
+        assert!(!target_path_matches_reserved_key(
+            path,
+            "downloads\\fil\u{e9}.zip"
+        ));
+    }
+
+    #[test]
+    fn reserved_key_match_non_ascii_falls_back_to_unicode_lowercase() {
+        // `Ä` vs `ä`: `eq_ignore_ascii_case` would miss this pair.
+        let path = Path::new("Downloads/\u{c4}ber.zip");
+        assert!(target_path_matches_reserved_key(
+            path,
+            "downloads/\u{e4}ber.zip"
+        ));
+        assert!(!target_path_matches_reserved_key(
+            path,
+            "downloads/uber.zip"
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reserved_key_match_non_utf8_uses_lossy_fallback() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+        let path = Path::new("/tmp").join(OsString::from_vec(vec![b'f', 0xff, b'.', b'z']));
+        assert!(target_path_matches_reserved_key(&path, "/tmp/f\u{fffd}.z"));
+        assert!(!target_path_matches_reserved_key(&path, "/tmp/f.z"));
+    }
 }
