@@ -21,6 +21,14 @@ pub const MAX_SITE_RULES: usize = 256;
 /// recent paths are kept, so a repeatedly corrupting file cannot grow the
 /// config without bound.
 pub const MAX_DISMISSED_CORRUPT_BACKUPS: usize = 32;
+/// Bounds for the persisted global speed limit (LG-R18-007), mirroring the
+/// custom-speed UI in `ui/main_view.rs`: `0` means unlimited, any other
+/// value must be at least 10 KiB/s and at most 1_000_000 MB/s (the UI cap,
+/// expressed in bytes/sec). A hand-edited persisted value outside the range
+/// is clamped by `Config::normalize` with a diagnostic note, exactly like
+/// the UI raises/caps entered values.
+pub const MIN_GLOBAL_SPEED_LIMIT_BPS: u64 = 10 * 1024;
+pub const MAX_GLOBAL_SPEED_LIMIT_BPS: u64 = 1_000_000 * 1024 * 1024;
 
 /// A corrupt-file recovery staged in the config by a process that has no UI
 /// surface of its own (the `--register-native-host` CLI path, LG-R15-008).
@@ -538,15 +546,84 @@ fn stored_proxy_is_plaintext_credentialed(raw: &str) -> bool {
         && (proxy_url_has_userinfo(raw) || raw.contains('@'))
 }
 
+/// LG-R18-006: parses a custom colour field, reformatting valid values to
+/// `#RRGGBB` (unchanged semantics). An invalid value drops to `None` with a
+/// diagnostic note — one per field actually dropped; `None` stays `None`.
+fn normalize_custom_hex(field: &str, value: &Option<String>) -> Option<String> {
+    let raw = value.as_deref()?;
+    match parse_hex_rgb(raw) {
+        Some(hex) => Some(format_hex_rgb(hex)),
+        None => {
+            let shown: String = raw.trim().chars().take(80).collect();
+            crate::io::diag::note(&format!("dropped invalid {field} '{shown}' -> None"));
+            None
+        }
+    }
+}
+
 impl Config {
     pub fn normalize(&mut self) {
         if self.extension_id.trim().is_empty() {
             self.extension_id = crate::io::native_host_reg::DEFAULT_EXTENSION_ID.to_string();
         }
-        self.max_concurrent_downloads = self.max_concurrent_downloads.clamp(1, 6);
-        self.segments_per_download = self.segments_per_download.clamp(1, 8);
-        self.mini_opacity_pct = self.mini_opacity_pct.clamp(35, 100);
-        self.main_window_size = self.main_window_size.map(MainWindowSize::clamped);
+        // LG-R18-006: every clamp/drop below leaves a diagnostic trail (one
+        // note per field actually changed, old -> new), mirroring the
+        // schedule reset above; values already in range stay note-free.
+        {
+            let clamped = self.max_concurrent_downloads.clamp(1, 6);
+            if clamped != self.max_concurrent_downloads {
+                crate::io::diag::note(&format!(
+                    "clamped max_concurrent_downloads {} -> {clamped}",
+                    self.max_concurrent_downloads
+                ));
+                self.max_concurrent_downloads = clamped;
+            }
+        }
+        {
+            let clamped = self.segments_per_download.clamp(1, 8);
+            if clamped != self.segments_per_download {
+                crate::io::diag::note(&format!(
+                    "clamped segments_per_download {} -> {clamped}",
+                    self.segments_per_download
+                ));
+                self.segments_per_download = clamped;
+            }
+        }
+        {
+            let clamped = self.mini_opacity_pct.clamp(35, 100);
+            if clamped != self.mini_opacity_pct {
+                crate::io::diag::note(&format!(
+                    "clamped mini_opacity_pct {} -> {clamped}",
+                    self.mini_opacity_pct
+                ));
+                self.mini_opacity_pct = clamped;
+            }
+        }
+        // LG-R18-007: bound the persisted limit like the custom-speed UI
+        // does (`0` = unlimited stays, tiny values rise to the floor,
+        // oversized values cap at 1_000_000 MB/s in bps).
+        if self.global_speed_limit_bps != 0 {
+            let clamped = self
+                .global_speed_limit_bps
+                .clamp(MIN_GLOBAL_SPEED_LIMIT_BPS, MAX_GLOBAL_SPEED_LIMIT_BPS);
+            if clamped != self.global_speed_limit_bps {
+                crate::io::diag::note(&format!(
+                    "clamped global_speed_limit_bps {} -> {clamped}",
+                    self.global_speed_limit_bps
+                ));
+                self.global_speed_limit_bps = clamped;
+            }
+        }
+        if let Some(size) = self.main_window_size {
+            let clamped = size.clamped();
+            if clamped != size {
+                crate::io::diag::note(&format!(
+                    "clamped main_window_size {}x{} -> {}x{}",
+                    size.width, size.height, clamped.width, clamped.height
+                ));
+                self.main_window_size = Some(clamped);
+            }
+        }
         self.proxy_url = match self.proxy_url.as_deref() {
             None => None,
             Some(raw) => match normalize_proxy_url(raw) {
@@ -556,16 +633,8 @@ impl Config {
                 Err(_) => Some(raw.trim().to_string()),
             },
         };
-        self.custom_accent_hex = self
-            .custom_accent_hex
-            .as_deref()
-            .and_then(parse_hex_rgb)
-            .map(format_hex_rgb);
-        self.custom_bg_hex = self
-            .custom_bg_hex
-            .as_deref()
-            .and_then(parse_hex_rgb)
-            .map(format_hex_rgb);
+        self.custom_accent_hex = normalize_custom_hex("custom_accent_hex", &self.custom_accent_hex);
+        self.custom_bg_hex = normalize_custom_hex("custom_bg_hex", &self.custom_bg_hex);
         self.schedule.normalize();
         // LG-R16-009: cap before the normalize/dedup loop so a tampered config
         // with thousands of rules pays no per-rule domain normalization (IDNA)
@@ -607,7 +676,15 @@ impl Config {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
-            rule.max_connections = rule.max_connections.map(|c| c.clamp(1, 8));
+            if let Some(c) = rule.max_connections {
+                let clamped = c.clamp(1, 8);
+                if clamped != c {
+                    crate::io::diag::note(&format!(
+                        "clamped max_connections for site rule '{dom}' {c} -> {clamped}"
+                    ));
+                    rule.max_connections = Some(clamped);
+                }
+            }
             kept_rules.push(rule);
         }
         self.site_rules = kept_rules;

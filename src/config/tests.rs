@@ -1577,6 +1577,98 @@ fn site_rule_cap_truncates_input_before_normalization() {
 }
 
 #[test]
+fn normalize_tamper_fixture_clamps_fields_and_bounds_speed_limit() {
+    // LG-R18-006/007: a hand-edited config with every clamped/dropped field
+    // out of range. `diag::note` has no capture seam (it appends to the log
+    // file), so — following the R13 dropped-rule pattern — this asserts the
+    // normalized outputs; the one-note-per-changed-field trail is verified
+    // by code inspection of `Config::normalize`.
+    let rule = |domain: &str, max_connections: u8| SiteRule {
+        domain: domain.to_string(),
+        subfolder: None,
+        max_connections: Some(max_connections),
+        show_mini: false,
+    };
+    let mut cfg = Config {
+        global_speed_limit_bps: 1,
+        max_concurrent_downloads: 99,
+        segments_per_download: 0,
+        mini_opacity_pct: 200,
+        main_window_size: Some(MainWindowSize {
+            width: 10,
+            height: 9_999,
+        }),
+        custom_accent_hex: Some("not-a-colour".to_string()),
+        custom_bg_hex: Some("#12".to_string()),
+        site_rules: vec![rule("example.com", 0), rule("second.example.com", 99)],
+        ..Config::default()
+    };
+    cfg.normalize();
+    assert_eq!(cfg.max_concurrent_downloads, 6);
+    assert_eq!(cfg.segments_per_download, 1);
+    assert_eq!(cfg.mini_opacity_pct, 100);
+    assert_eq!(cfg.global_speed_limit_bps, MIN_GLOBAL_SPEED_LIMIT_BPS);
+    assert_eq!(
+        cfg.main_window_size,
+        Some(MainWindowSize {
+            width: MainWindowSize::MIN_WIDTH,
+            height: MainWindowSize::MAX_HEIGHT,
+        })
+    );
+    assert_eq!(cfg.custom_accent_hex, None);
+    assert_eq!(cfg.custom_bg_hex, None);
+    assert_eq!(cfg.site_rules.len(), 2);
+    assert_eq!(cfg.site_rules[0].max_connections, Some(1));
+    assert_eq!(cfg.site_rules[1].max_connections, Some(8));
+
+    // Low-side bounds clamp the other way; a valid hex is only reformatted.
+    let mut cfg = Config {
+        max_concurrent_downloads: 0,
+        segments_per_download: 99,
+        mini_opacity_pct: 10,
+        custom_accent_hex: Some("aabbcc".to_string()),
+        main_window_size: Some(MainWindowSize {
+            width: 99_999,
+            height: 1,
+        }),
+        ..Config::default()
+    };
+    cfg.normalize();
+    assert_eq!(cfg.max_concurrent_downloads, 1);
+    assert_eq!(cfg.segments_per_download, 8);
+    assert_eq!(cfg.mini_opacity_pct, 35);
+    assert_eq!(cfg.custom_accent_hex.as_deref(), Some("#AABBCC"));
+    assert_eq!(
+        cfg.main_window_size,
+        Some(MainWindowSize {
+            width: MainWindowSize::MAX_WIDTH,
+            height: MainWindowSize::MIN_HEIGHT,
+        })
+    );
+
+    // LG-R18-007 speed bound: 0 (unlimited) and in-range values pass
+    // through; below the floor rises, above the cap (1_000_000 MB/s in
+    // bps, mirroring the UI) caps.
+    for (input, expected) in [
+        (0, 0),
+        (1, MIN_GLOBAL_SPEED_LIMIT_BPS),
+        (MIN_GLOBAL_SPEED_LIMIT_BPS - 1, MIN_GLOBAL_SPEED_LIMIT_BPS),
+        (MIN_GLOBAL_SPEED_LIMIT_BPS, MIN_GLOBAL_SPEED_LIMIT_BPS),
+        (5_000_000, 5_000_000),
+        (MAX_GLOBAL_SPEED_LIMIT_BPS, MAX_GLOBAL_SPEED_LIMIT_BPS),
+        (MAX_GLOBAL_SPEED_LIMIT_BPS + 1, MAX_GLOBAL_SPEED_LIMIT_BPS),
+        (u64::MAX, MAX_GLOBAL_SPEED_LIMIT_BPS),
+    ] {
+        let mut cfg = Config {
+            global_speed_limit_bps: input,
+            ..Config::default()
+        };
+        cfg.normalize();
+        assert_eq!(cfg.global_speed_limit_bps, expected, "input {input}");
+    }
+}
+
+#[test]
 fn proxy_url_is_normalized_on_load_and_invalid_values_are_kept() {
     assert_eq!(
         normalize_proxy_url(" 127.0.0.1:8080 ").expect("normalizable"),
