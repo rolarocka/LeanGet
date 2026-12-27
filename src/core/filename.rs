@@ -302,6 +302,59 @@ pub fn sanitize_windows_filename(raw: &str) -> String {
     }
 }
 
+/// Fast check (LG-R16-007): returns `false` only when `sanitize_windows_filename(raw)`
+/// is provably the identity for `raw`, so callers can skip the allocating sanitize
+/// pass. Conservative by construction — any doubt (separators, leading/trailing
+/// whitespace trim, control/bidi/invalid chars, trailing dot/space, >200 UTF-16
+/// units, reserved-device stem, or empty) returns `true` and the caller runs the
+/// full sanitizer. The predicate mirrors `sanitize_windows_filename` step for step:
+/// leaf extraction (a separator makes the leaf a proper suffix), `trim`,
+/// char replacement, `trim_name_end`, the UTF-16 length cap, and the reserved
+/// check on the trimmed stem before the first `.`.
+pub(crate) fn filename_needs_sanitize(raw: &str) -> bool {
+    if raw.is_empty() {
+        return true;
+    }
+    // Leaf extraction: any separator means the sanitized leaf is a proper
+    // suffix of `raw`, never `raw` itself. (`/` and `\` are also replaced
+    // characters, but the leaf step runs first.)
+    if raw.contains(['/', '\\']) {
+        return true;
+    }
+    // Leading/trailing whitespace removed by `trim` inside the sanitizer.
+    if raw.trim() != raw {
+        return true;
+    }
+    // Characters the sanitizer would replace with `_`.
+    if raw.chars().any(|ch| {
+        ch.is_control()
+            || is_bidi_control(ch)
+            || matches!(ch, '<' | '>' | ':' | '"' | '|' | '?' | '*')
+    }) {
+        return true;
+    }
+    // Trailing dots/spaces removed by `trim_name_end` (covers all-dots names,
+    // whose sanitized form falls back to the default name).
+    if matches!(raw.chars().last(), Some(c) if c == '.' || c.is_whitespace()) {
+        return true;
+    }
+    // Length cap: above the limit the sanitizer truncates (with extension kept).
+    if utf16_len(raw) > MAX_FILENAME_UNITS {
+        return true;
+    }
+    // Reserved device stem: `to_ascii_uppercase` in the sanitizer leaves
+    // non-ASCII untouched, exactly like `eq_ignore_ascii_case` against the
+    // ASCII/superscript reserved list, so no allocation is needed here.
+    let stem = trim_name_end(raw.split('.').next().unwrap_or(raw));
+    if RESERVED_WINDOWS_NAMES
+        .iter()
+        .any(|reserved| stem.eq_ignore_ascii_case(reserved))
+    {
+        return true;
+    }
+    false
+}
+
 /// Unicode bidirectional controls. A server-chosen name such as `invoice<U+202E>fdp.exe` would
 /// otherwise be shown as `invoiceexe.pdf` in the list and in Explorer (extension spoofing).
 fn is_bidi_control(ch: char) -> bool {
@@ -430,19 +483,27 @@ fn split_existing_suffix(stem: &str) -> (&str, u32) {
 }
 
 pub fn part_path_for(target: &Path) -> PathBuf {
-    let name = target
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| DEFAULT_FILENAME.to_string());
-    target.with_file_name(format!("{name}.leanget.part"))
+    with_derived_suffix(target, ".leanget.part")
 }
 
 pub fn meta_path_for(target: &Path) -> PathBuf {
-    let name = target
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| DEFAULT_FILENAME.to_string());
-    target.with_file_name(format!("{name}.leanget.meta"))
+    with_derived_suffix(target, ".leanget.meta")
+}
+
+/// Appends `suffix` to the target's file name as an `OsString` (LG-R16-007):
+/// no lossy UTF-8 conversion and no `format!`, so non-UTF-8 names survive
+/// byte-exact. For valid UTF-8 names the result is identical to the former
+/// `format!("{}.leanget.part", name.to_string_lossy())` form. Targets without
+/// a file name keep the former default-name fallback.
+fn with_derived_suffix(target: &Path, suffix: &str) -> PathBuf {
+    match target.file_name() {
+        Some(name) => {
+            let mut derived = name.to_os_string();
+            derived.push(suffix);
+            target.with_file_name(derived)
+        }
+        None => target.with_file_name(format!("{}{suffix}", DEFAULT_FILENAME)),
+    }
 }
 
 fn path_or_part_exists(target: &Path) -> bool {
@@ -756,6 +817,97 @@ mod tests {
             resolve_filename(Some(cd), "https://example.com/x", None),
             "plain.bin"
         );
+    }
+
+    // LG-R16-007: the fast check may only skip sanitizing when sanitizing is
+    // provably the identity; every dirty spelling must be flagged (and the
+    // flagged cases really do change under the full sanitizer).
+    #[test]
+    fn needs_sanitize_fast_check_is_exact_on_clean_and_dirty_names() {
+        let exact_200 = "a".repeat(200);
+        for clean in [
+            "file.zip",
+            "file (1).zip",
+            "\u{dc}ber Datei v1.zip",
+            "a@b.txt",
+            ".hidden",
+            "_CON.txt",
+            "CONSOLE .txt",
+            "COM\u{2074}.txt",
+            "a.b\u{a0}c",
+            exact_200.as_str(),
+        ] {
+            assert!(!filename_needs_sanitize(clean), "clean: {clean:?}");
+            assert_eq!(sanitize_windows_filename(clean), clean, "{clean:?}");
+        }
+        for dirty in [
+            "",
+            " ",
+            "...",
+            "../../evil/path/fi:le*?.exe. ",
+            "CON",
+            "CON.txt",
+            "CON .txt",
+            "nul  .tar.gz",
+            "COM\u{b9}.txt",
+            "a:stream.exe",
+            "file.",
+            "file ",
+            "a/b.zip",
+            "invoice\u{202E}fdp.exe",
+            "a\u{2066}b\u{2069}.txt",
+            "na\tme.zip",
+            "a.\u{a0}",
+        ] {
+            assert!(filename_needs_sanitize(dirty), "dirty: {dirty:?}");
+            assert_ne!(
+                sanitize_windows_filename(dirty),
+                dirty,
+                "flagged but unchanged: {dirty:?}"
+            );
+        }
+        // Over the 200 UTF-16-unit cap (150 astral chars = 300 units).
+        let long = format!("{}.zip", "\u{1F600}".repeat(150));
+        assert!(filename_needs_sanitize(&long));
+        assert_ne!(sanitize_windows_filename(&long), long);
+    }
+
+    // LG-R16-007: OsString suffix derivation preserves the former outputs for
+    // ordinary names (and the default-name fallback when there is no file name).
+    #[test]
+    fn part_and_meta_paths_append_suffix_to_the_file_name() {
+        let target = Path::new(r"C:\Dl\file (1).zip");
+        assert_eq!(
+            part_path_for(target),
+            Path::new(r"C:\Dl\file (1).zip.leanget.part")
+        );
+        assert_eq!(
+            meta_path_for(target),
+            Path::new(r"C:\Dl\file (1).zip.leanget.meta")
+        );
+        #[cfg(windows)]
+        {
+            let root = Path::new(r"C:\");
+            assert_eq!(
+                part_path_for(root)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned()),
+                Some("download.bin.leanget.part".to_string())
+            );
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let target = Path::new("/tmp").join(std::ffi::OsStr::from_bytes(b"bad\xff.zip"));
+            assert_eq!(
+                part_path_for(&target).file_name().unwrap().as_bytes(),
+                b"bad\xff.zip.leanget.part"
+            );
+            assert_eq!(
+                meta_path_for(&target).file_name().unwrap().as_bytes(),
+                b"bad\xff.zip.leanget.meta"
+            );
+        }
     }
 
     #[test]

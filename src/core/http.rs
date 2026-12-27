@@ -526,6 +526,13 @@ pub(in crate::core) fn strip_url_userinfo(parsed: &mut Url) -> Option<String> {
 /// compare through this one canonicalization (AIO P3-7). Unparseable input is returned unchanged
 /// with no header.
 pub(crate) fn sanitize_stored_url(raw: &str) -> (String, Option<String>) {
+    // LG-R16-006: already-canonical input serializes to itself under
+    // `Url::parse` (no userinfo to strip, no fragment to drop), so return it
+    // byte-identical without paying for a parse. Anything doubtful falls
+    // through to the full parse below.
+    if is_already_canonical_stored_url(raw) {
+        return (raw.to_string(), None);
+    }
     match Url::parse(raw) {
         Ok(mut parsed) => {
             let auth = strip_url_userinfo(&mut parsed);
@@ -534,6 +541,138 @@ pub(crate) fn sanitize_stored_url(raw: &str) -> (String, Option<String>) {
         }
         Err(_) => (redact_url_userinfo_fallback(raw), None),
     }
+}
+
+/// Byte-scan proof (LG-R16-006) that `Url::parse(raw)` followed by userinfo
+/// stripping, fragment removal and serialization would reproduce `raw`
+/// exactly. Conservative: only plain `http://`/`https://` URLs (lowercase
+/// scheme and host, no userinfo/`@` in the authority segment, no explicit
+/// default port, non-empty `/`-rooted path with no dot segments) over plain
+/// ASCII with no characters the URL parser would percent-encode, strip or
+/// treat specially qualify. Any doubt — IPv6 literals, non-ASCII/IDNA hosts,
+/// leading-zero or oversized ports, `%2e` dot segments, backslashes, empty
+/// path (the parser serializes it as `/`), trailing `?`, … — returns `false`
+/// and the caller takes the full parse path. An `@` in the path or query is
+/// fine: userinfo lives only in the authority segment.
+fn is_already_canonical_stored_url(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    if bytes.is_empty() || bytes.contains(&b'#') {
+        return false;
+    }
+    // Control/space/non-ASCII bytes are stripped, encoded or IDNA-folded by
+    // the parser; `" < > ` ^ { | } \` are percent-encoded or delimiters in
+    // special-scheme URLs. None can appear in a byte-identical serialization.
+    if bytes.iter().any(|&b| {
+        b <= 0x20
+            || b == 0x7f
+            || b >= 0x80
+            || matches!(
+                b,
+                b'"' | b'\'' | b'<' | b'>' | b'`' | b'^' | b'{' | b'}' | b'|' | b'\\'
+            )
+    }) {
+        return false;
+    }
+    let (scheme, rest) = if let Some(rest) = raw.strip_prefix("https://") {
+        ("https", rest)
+    } else if let Some(rest) = raw.strip_prefix("http://") {
+        ("http", rest)
+    } else {
+        return false;
+    };
+    // Authority segment: up to the first `/` or `?` after `scheme://`.
+    let authority_end = rest.find(['/', '?']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    if authority.is_empty() || authority.contains('@') || authority.contains(['[', ']', '%', '_']) {
+        return false;
+    }
+    // The parser serializes an empty path as `/`, so the fast path requires
+    // an explicit `/`-rooted path (also excludes `?query`-only forms).
+    if authority_end >= rest.len() || !rest[authority_end..].starts_with('/') {
+        return false;
+    }
+    let (host, port) = match authority.split_once(':') {
+        None => (authority, None),
+        Some((host, port_raw)) => {
+            if port_raw.is_empty()
+                || port_raw.contains(':')
+                || !port_raw.bytes().all(|b| b.is_ascii_digit())
+                // Leading zeros serialize without them (and may collapse
+                // onto the scheme default below).
+                || (port_raw.len() > 1 && port_raw.starts_with('0'))
+            {
+                return false;
+            }
+            let Ok(port) = port_raw.parse::<u32>() else {
+                return false;
+            };
+            if port > 65_535
+                || (scheme == "http" && port == 80)
+                || (scheme == "https" && port == 443)
+            {
+                return false;
+            }
+            (host, Some(port))
+        }
+    };
+    let _ = port;
+    if host.is_empty()
+        || host.starts_with('.')
+        || host.ends_with('.')
+        || host.contains("..")
+        // Hyphen-edged labels are left to IDNA handling in the parser.
+        || host
+            .split('.')
+            .any(|label| label.starts_with('-') || label.ends_with('-'))
+        || !host
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.')
+    {
+        return false;
+    }
+    // IPv4-shaped hosts must already be in canonical dotted-quad form (no
+    // leading zeros, octets ≤ 255); anything else is folded by the parser.
+    if host.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+        let mut octets = host.split('.');
+        for _ in 0..4 {
+            let Some(octet) = octets.next() else {
+                return false;
+            };
+            let Ok(value) = octet.parse::<u32>() else {
+                return false;
+            };
+            if octet.is_empty() || (octet.len() > 1 && octet.starts_with('0')) || value > 255 {
+                return false;
+            }
+        }
+        if octets.next().is_some() {
+            return false;
+        }
+    }
+    // Hosts the parser may read as (hex/octal/decimal) IPv4 numbers — a digit
+    // at the start of the host or of its last label — go through the parser,
+    // which folds them to canonical dotted-quad form (or rejects them).
+    if !host.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+        && (host.as_bytes()[0].is_ascii_digit()
+            || host
+                .rsplit('.')
+                .next()
+                .is_some_and(|label| label.as_bytes()[0].is_ascii_digit()))
+    {
+        return false;
+    }
+    // Dot segments (including `%2e` spellings) are normalized away by the parser.
+    let after_authority = &rest[authority_end..];
+    let path_end = after_authority.find('?').unwrap_or(after_authority.len());
+    let path = &after_authority[..path_end];
+    if path.contains("/.") || path.contains("%2e") || path.contains("%2E") {
+        return false;
+    }
+    // An empty query is left to the parser rather than guessed at.
+    if raw.ends_with('?') {
+        return false;
+    }
+    true
 }
 
 /// Fallback for URLs the parser rejects: still mask any `user[:pass]@` authority

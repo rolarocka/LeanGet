@@ -317,6 +317,80 @@ fn stored_url_canonicalization_strips_fragment_userinfo_and_defaults() {
     assert_eq!(sanitize_stored_url("not a url").0, "not a url");
 }
 
+// LG-R16-006: the byte-scan fast path returns already-canonical URLs
+// byte-identical, and every non-canonical spelling still falls through to
+// the full parse (same output as before the fast path existed).
+#[test]
+fn stored_url_fast_path_keeps_canonical_and_defers_everything_else_to_parse() {
+    // Canonical inputs: byte-identical output, no auth header. `@` in the
+    // path/query is not userinfo, so it stays on the fast path.
+    for raw in [
+        "https://example.com/a.zip",
+        "http://example.com:8080/a.zip",
+        "https://example.com/",
+        "https://example.com/pa@th.zip?user@x",
+        "https://127.0.0.1:8443/a%20b.zip",
+        "https://sub.example.co.uk/deep/file.tar.gz?x=1&y=2",
+    ] {
+        assert!(is_already_canonical_stored_url(raw), "fast path: {raw}");
+        assert_eq!(sanitize_stored_url(raw), (raw.to_string(), None), "{raw}");
+    }
+
+    // Uppercase scheme/host, explicit default ports, fragments and userinfo
+    // are not canonical: the parse path folds/strips them as before.
+    for raw in [
+        "HTTPS://example.com/a.zip",
+        "https://Example.COM/a.zip",
+        "http://example.com:80/a.zip",
+        "https://example.com:443/a.zip",
+        "https://example.com/a.zip#download",
+        "https://user:pass@example.com/a.zip",
+    ] {
+        assert!(!is_already_canonical_stored_url(raw), "parse path: {raw}");
+    }
+    assert_eq!(
+        sanitize_stored_url("HTTPS://example.com/a.zip").0,
+        "https://example.com/a.zip"
+    );
+    assert_eq!(
+        sanitize_stored_url("https://Example.COM/a.zip").0,
+        "https://example.com/a.zip"
+    );
+    assert_eq!(
+        sanitize_stored_url("http://example.com:80/a.zip").0,
+        "http://example.com/a.zip"
+    );
+    assert_eq!(
+        sanitize_stored_url("https://example.com/a.zip#download").0,
+        "https://example.com/a.zip"
+    );
+    let (clean, auth) = sanitize_stored_url("https://user:pass@example.com/a.zip");
+    assert_eq!(clean, "https://example.com/a.zip");
+    assert_eq!(auth.as_deref(), Some("Basic dXNlcjpwYXNz"));
+
+    // Parser-normalized spellings the scan must not fast-return: empty path,
+    // dot segments, and leading-zero ports.
+    assert!(!is_already_canonical_stored_url("https://example.com"));
+    assert_eq!(
+        sanitize_stored_url("https://example.com").0,
+        "https://example.com/"
+    );
+    assert!(!is_already_canonical_stored_url(
+        "https://example.com/a/../b.zip"
+    ));
+    assert_eq!(
+        sanitize_stored_url("https://example.com/a/../b.zip").0,
+        "https://example.com/b.zip"
+    );
+    assert!(!is_already_canonical_stored_url(
+        "https://example.com:0443/a.zip"
+    ));
+    assert_eq!(
+        sanitize_stored_url("https://example.com:0443/a.zip").0,
+        "https://example.com/a.zip"
+    );
+}
+
 #[test]
 fn resume_requires_a_strong_validator() {
     let base_meta = PartMeta {
