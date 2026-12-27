@@ -376,13 +376,9 @@ pub(crate) fn filename_needs_sanitize(raw: &str) -> bool {
     // non-ASCII untouched, exactly like `eq_ignore_ascii_case` against the
     // ASCII/superscript reserved list, so no allocation is needed here.
     let stem = trim_name_end(raw.split('.').next().unwrap_or(raw));
-    if RESERVED_WINDOWS_NAMES
+    RESERVED_WINDOWS_NAMES
         .iter()
         .any(|reserved| stem.eq_ignore_ascii_case(reserved))
-    {
-        return true;
-    }
-    false
 }
 
 /// Unicode bidirectional controls. A server-chosen name such as `invoice<U+202E>fdp.exe` would
