@@ -368,12 +368,26 @@ pub struct Config {
     pub mini_opacity_enabled: bool,
     /// Optional HTTP/HTTPS proxy URL (`http://host:port`) for downloads.
     pub proxy_url: Option<String>,
-    /// Transient (never persisted): the stored proxy was sealed for another
+    /// Persisted (LG-R17-001): the stored proxy was sealed for another
     /// Windows user/machine and had to be dropped at load. The engine turns
     /// this into a blocking sentinel so downloads do not silently go direct
     /// (bypassing an intended proxy = IP leak) until the user reconfigures.
-    #[serde(skip)]
+    /// Persisting matters: a `#[serde(skip)]` flag was lost on the next
+    /// unrelated `update_config` save (which also persisted `proxy_url =
+    /// None`), so the following start silently connected directly. Cleared
+    /// only on a successful unseal or when the user explicitly applies /
+    /// clears the proxy in Settings. Old files without the key default to
+    /// `false`.
+    #[serde(default)]
     pub proxy_unseal_failed: bool,
+    /// Transient (never serialized under its own key): the original sealed
+    /// `proxy_url` string dropped at load because it could not be unsealed
+    /// here. While `proxy_unseal_failed` is active, `save_to` writes this
+    /// blob back into `proxy_url` verbatim, so an unrelated save does not
+    /// destroy the credentialed proxy — it can unseal again under the
+    /// original user/machine. Cleared together with the sentinel.
+    #[serde(skip)]
+    pub proxy_sealed_blob_backup: Option<String>,
     /// Automatically extract supported archives (`.zip`, `.tar.gz`, `.tgz`, `.tar`) on completion.
     #[serde(alias = "auto_extract_archives")]
     pub auto_extract_zip: bool,
@@ -445,6 +459,7 @@ impl Default for Config {
             mini_opacity_enabled: false,
             proxy_url: None,
             proxy_unseal_failed: false,
+            proxy_sealed_blob_backup: None,
             auto_extract_zip: false,
             recycle_archive_after_extract: false,
             write_zone_identifier: true,
@@ -656,10 +671,24 @@ impl Config {
                 // user/machine is dropped instead of failing the whole load.
                 if let Some(raw) = cfg.proxy_url.clone() {
                     match crate::io::dpapi::unseal_from_storage(&raw) {
-                        Ok(value) => cfg.proxy_url = value,
+                        Ok(value) => {
+                            cfg.proxy_url = value;
+                            // Unsealed here (plaintext, or a blob that is
+                            // valid again under this user/machine): a
+                            // persisted sentinel from an earlier start under
+                            // a different user must not keep blocking.
+                            cfg.proxy_unseal_failed = false;
+                            cfg.proxy_sealed_blob_backup = None;
+                        }
                         Err(_) => {
                             cfg.proxy_url = None;
                             cfg.proxy_unseal_failed = true;
+                            // Keep the sealed blob (LG-R17-001): `save_to`
+                            // writes it back verbatim while the sentinel is
+                            // active. It is a `dpapi1:` string — the failure
+                            // above means it did not unseal here, so it
+                            // carries no plaintext secret for this user.
+                            cfg.proxy_sealed_blob_backup = Some(raw);
                             crate::io::diag::note(
                                 "dropped the proxy URL sealed for a different Windows user or machine",
                             );
@@ -685,7 +714,18 @@ impl Config {
         // Also seal when the raw value merely contains '@': a credentialed but
         // unparseable proxy is kept verbatim by normalize() and must not slip
         // past sealing into plaintext storage.
-        if let Some(proxy) = normalized.proxy_url.clone()
+        if normalized.proxy_unseal_failed && normalized.proxy_url.is_none() {
+            // LG-R17-001: while the sentinel is active, write the original
+            // sealed blob back verbatim instead of persisting `proxy_url =
+            // None` (which destroyed the proxy credential on the first
+            // unrelated save). The persisted `proxy_unseal_failed = true`
+            // keeps downloads blocked on the next start regardless. With no
+            // backup (blob already lost before this change) only the
+            // sentinel persists — still blocked, never silently direct.
+            // Guarded on `proxy_url.is_none()` so a reconfigured proxy set
+            // in memory is never overwritten by the stale blob.
+            normalized.proxy_url = normalized.proxy_sealed_blob_backup.clone();
+        } else if let Some(proxy) = normalized.proxy_url.clone()
             && (proxy_url_has_userinfo(&proxy) || proxy.contains('@'))
         {
             normalized.proxy_url = Some(seal_proxy_for_save(

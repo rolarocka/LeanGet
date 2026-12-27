@@ -872,7 +872,14 @@ impl SettingsView {
                 .spawn(async move {
                     let applied = shared.engine.set_proxy(next.as_deref());
                     if applied.is_ok() {
-                        shared.update_config(|c| c.proxy_url = next_for_config);
+                        // LG-R17-001: an explicit apply/clear is the only
+                        // user action that clears the unseal sentinel (and
+                        // its sealed-blob backup); unrelated saves keep both.
+                        shared.update_config(|c| {
+                            c.proxy_url = next_for_config;
+                            c.proxy_unseal_failed = false;
+                            c.proxy_sealed_blob_backup = None;
+                        });
                     }
                     applied
                 })
