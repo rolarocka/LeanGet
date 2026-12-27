@@ -537,7 +537,7 @@ impl DownloadEngine {
                     self.run_single_stream_from_response(item, *resp, cancel_rx, live_bytes)
                         .await?;
                 }
-                Err(RangedOutcome::RestartSingleStream) => {
+                Err(RangedOutcome::RestartSingleStream { final_url }) => {
                     // RB-20: the 206 total disagreed with the HEAD probe on a fresh start with
                     // no saved progress. Retry once as a rangeless GET; the segment offsets built
                     // from the stale total (and any bytes already written) are discarded.
@@ -561,7 +561,8 @@ impl DownloadEngine {
                     item.total_bytes = None;
                     item.supports_ranges = false;
                     self.sync_item_metadata(item);
-                    self.run_single_stream_fallback(item, &probe.final_url, cancel_rx, live_bytes)
+                    let fallback_url = final_url.unwrap_or_else(|| probe.final_url.clone());
+                    self.run_single_stream_fallback(item, &fallback_url, cancel_rx, live_bytes)
                         .await?;
                 }
                 Err(RangedOutcome::Abort {

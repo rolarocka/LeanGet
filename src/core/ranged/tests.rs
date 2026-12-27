@@ -1429,6 +1429,336 @@ async fn redirect_target_range_rejection_retries_on_original_url() {
     }
 }
 
+// LG-R12-004 (R13): the probe's redirect target expires (ranged GETs get 403). The first
+// worker claims the one-shot re-probe; the origin's second HEAD redirects to a fresh target
+// whose validators/total match the probe, so the coordinator only observes the fresh URL
+// into the shared cell and the ranged download completes byte-identical — exactly two HEADs
+// reach the origin (probe + re-probe) and the fresh server serves the ranges.
+#[tokio::test]
+async fn redirect_expiry_reprobe_refreshes_target_and_completes() {
+    let dir = fresh_dir("redir_reprobe_ok");
+    let body = payload(200_000);
+
+    let stale_body = body.clone();
+    let (stale_url, _stale_log, stale_server) =
+        spawn_script_server(Arc::new(move |req: &ParsedReq| {
+            if req.method.eq_ignore_ascii_case("HEAD") {
+                return vec![Step::Write(head_ok(
+                    stale_body.len(),
+                    "Accept-Ranges: bytes\r\nETag: \"v1\"\r\n",
+                ))];
+            }
+            vec![Step::Write(
+                b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    .to_vec(),
+            )]
+        }))
+        .await;
+
+    let fresh_body = body.clone();
+    let (fresh_url, fresh_log, fresh_server) =
+        spawn_script_server(Arc::new(move |req: &ParsedReq| {
+            if req.method.eq_ignore_ascii_case("HEAD") {
+                return vec![Step::Write(head_ok(
+                    fresh_body.len(),
+                    "Accept-Ranges: bytes\r\nETag: \"v1\"\r\n",
+                ))];
+            }
+            match req.range() {
+                Some((s, e)) => {
+                    let e = e.min(fresh_body.len() - 1);
+                    vec![
+                        Step::Write(partial_head(s, e, fresh_body.len(), "ETag: \"v1\"\r\n")),
+                        Step::Write(fresh_body[s..=e].to_vec()),
+                    ]
+                }
+                None => vec![
+                    Step::Write(head_ok(fresh_body.len(), "ETag: \"v1\"\r\n")),
+                    Step::Write(fresh_body.clone()),
+                ],
+            }
+        }))
+        .await;
+
+    let head_counter = Arc::new(AtomicUsize::new(0));
+    let stale_loc = stale_url.clone();
+    let fresh_loc = fresh_url.clone();
+    let heads_for_origin = Arc::clone(&head_counter);
+    let (origin_url, origin_log, origin_server) =
+        spawn_script_server(Arc::new(move |req: &ParsedReq| {
+            let location = if req.method.eq_ignore_ascii_case("HEAD") {
+                if heads_for_origin.fetch_add(1, Ordering::Relaxed) == 0 {
+                    &stale_loc
+                } else {
+                    &fresh_loc
+                }
+            } else if heads_for_origin.load(Ordering::Relaxed) >= 2 {
+                &fresh_loc
+            } else {
+                &stale_loc
+            };
+            vec![Step::Write(
+                format!(
+                    "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+                .into_bytes(),
+            )]
+        }))
+        .await;
+
+    let engine = engine_for(&dir, |_| {});
+    let mut rx = engine.subscribe();
+    let id = add_url(&engine, &origin_url);
+    let done = wait_within(&mut rx, id, is_final, 15)
+        .await
+        .expect("re-probe download must settle");
+    assert!(
+        matches!(done.status, DownloadStatus::Completed),
+        "{:?}",
+        done.status
+    );
+    assert_eq!(
+        fs::read(&done.target_path).expect("read target"),
+        body,
+        "re-probed download must be byte-identical"
+    );
+    let origin_heads = origin_log
+        .lock()
+        .expect("origin log")
+        .iter()
+        .filter(|r| r.method.eq_ignore_ascii_case("HEAD"))
+        .count();
+    assert_eq!(origin_heads, 2, "probe HEAD plus exactly one re-probe HEAD");
+    let fresh_gets = fresh_log
+        .lock()
+        .expect("fresh log")
+        .iter()
+        .filter(|r| r.method.eq_ignore_ascii_case("GET"))
+        .count();
+    assert!(fresh_gets > 0, "fresh target must serve the ranged GETs");
+
+    origin_server.abort();
+    stale_server.abort();
+    fresh_server.abort();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// LG-R12-004 (R13) + LG-R12-001 carry: the re-probe lands on a changed representation
+// (etag v2, same total). The coordinator restarts single-stream and carries the fresh
+// final URL through `RangedOutcome`, so the caller's rangeless retry GETs the fresh
+// server — never the stale probe target.
+#[tokio::test]
+async fn redirect_reprobe_validator_change_carries_fresh_url_to_single_stream() {
+    let dir = fresh_dir("redir_reprobe_carry");
+    let stale_body = payload(200_000);
+    let fresh_body = vec![0x5Au8; 200_000];
+
+    let sb = stale_body.clone();
+    let (stale_url, stale_log, stale_server) =
+        spawn_script_server(Arc::new(move |req: &ParsedReq| {
+            if req.method.eq_ignore_ascii_case("HEAD") {
+                return vec![Step::Write(head_ok(
+                    sb.len(),
+                    "Accept-Ranges: bytes\r\nETag: \"v1\"\r\n",
+                ))];
+            }
+            match req.range() {
+                Some(_) => vec![Step::Write(
+                    b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_vec(),
+                )],
+                None => vec![
+                    Step::Write(head_ok(sb.len(), "ETag: \"v1\"\r\n")),
+                    Step::Write(sb.clone()),
+                ],
+            }
+        }))
+        .await;
+
+    let fb = fresh_body.clone();
+    let (fresh_url, _fresh_log, fresh_server) =
+        spawn_script_server(Arc::new(move |req: &ParsedReq| {
+            if req.method.eq_ignore_ascii_case("HEAD") {
+                return vec![Step::Write(head_ok(
+                    fb.len(),
+                    "Accept-Ranges: bytes\r\nETag: \"v2\"\r\n",
+                ))];
+            }
+            match req.range() {
+                Some((s, e)) => {
+                    let e = e.min(fb.len() - 1);
+                    vec![
+                        Step::Write(partial_head(s, e, fb.len(), "ETag: \"v2\"\r\n")),
+                        Step::Write(fb[s..=e].to_vec()),
+                    ]
+                }
+                None => vec![
+                    Step::Write(head_ok(fb.len(), "ETag: \"v2\"\r\n")),
+                    Step::Write(fb.clone()),
+                ],
+            }
+        }))
+        .await;
+
+    let head_counter = Arc::new(AtomicUsize::new(0));
+    let stale_loc = stale_url.clone();
+    let fresh_loc = fresh_url.clone();
+    let heads = Arc::clone(&head_counter);
+    let (origin_url, _origin_log, origin_server) =
+        spawn_script_server(Arc::new(move |req: &ParsedReq| {
+            let location = if req.method.eq_ignore_ascii_case("HEAD") {
+                if heads.fetch_add(1, Ordering::Relaxed) == 0 {
+                    &stale_loc
+                } else {
+                    &fresh_loc
+                }
+            } else if heads.load(Ordering::Relaxed) >= 2 {
+                &fresh_loc
+            } else {
+                &stale_loc
+            };
+            vec![Step::Write(
+                format!(
+                    "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+                .into_bytes(),
+            )]
+        }))
+        .await;
+
+    let engine = engine_for(&dir, |_| {});
+    let mut rx = engine.subscribe();
+    let id = add_url(&engine, &origin_url);
+    let done = wait_within(&mut rx, id, is_final, 15)
+        .await
+        .expect("validator-change re-probe download must settle");
+    assert!(
+        matches!(done.status, DownloadStatus::Completed),
+        "{:?}",
+        done.status
+    );
+    assert!(
+        !done.supports_ranges,
+        "single-stream restart must report supports_ranges == false"
+    );
+    assert_eq!(
+        fs::read(&done.target_path).expect("read target"),
+        fresh_body,
+        "rangeless retry must deliver the fresh representation"
+    );
+    let stale_gets: Vec<ParsedReq> = stale_log
+        .lock()
+        .expect("stale log")
+        .iter()
+        .filter(|r| r.method.eq_ignore_ascii_case("GET"))
+        .cloned()
+        .collect();
+    assert!(
+        stale_gets.iter().all(|r| r.range().is_some()),
+        "stale target must see no rangeless GET, got {} GETs",
+        stale_gets.len()
+    );
+
+    origin_server.abort();
+    stale_server.abort();
+    fresh_server.abort();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// LG-R12-004 (R13) cap: the re-probed target also always rejects (403). The claim is
+// one-shot and never reset, so the download fails bounded after at most the probe HEAD
+// plus the single re-probe HEAD reach the origin.
+#[tokio::test]
+async fn redirect_reprobe_cap_fresh_target_always_rejects() {
+    let dir = fresh_dir("redir_reprobe_cap");
+    let body = payload(200_000);
+
+    let stale_body = body.clone();
+    let (stale_url, _stale_log, stale_server) =
+        spawn_script_server(Arc::new(move |req: &ParsedReq| {
+            if req.method.eq_ignore_ascii_case("HEAD") {
+                return vec![Step::Write(head_ok(
+                    stale_body.len(),
+                    "Accept-Ranges: bytes\r\nETag: \"v1\"\r\n",
+                ))];
+            }
+            vec![Step::Write(
+                b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    .to_vec(),
+            )]
+        }))
+        .await;
+
+    let fresh_body = body.clone();
+    let (fresh_url, _fresh_log, fresh_server) =
+        spawn_script_server(Arc::new(move |req: &ParsedReq| {
+            if req.method.eq_ignore_ascii_case("HEAD") {
+                return vec![Step::Write(head_ok(
+                    fresh_body.len(),
+                    "Accept-Ranges: bytes\r\nETag: \"v1\"\r\n",
+                ))];
+            }
+            vec![Step::Write(
+                b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    .to_vec(),
+            )]
+        }))
+        .await;
+
+    let head_counter = Arc::new(AtomicUsize::new(0));
+    let stale_loc = stale_url.clone();
+    let fresh_loc = fresh_url.clone();
+    let heads = Arc::clone(&head_counter);
+    let (origin_url, origin_log, origin_server) =
+        spawn_script_server(Arc::new(move |req: &ParsedReq| {
+            let location = if req.method.eq_ignore_ascii_case("HEAD") {
+                if heads.fetch_add(1, Ordering::Relaxed) == 0 {
+                    &stale_loc
+                } else {
+                    &fresh_loc
+                }
+            } else if heads.load(Ordering::Relaxed) >= 2 {
+                &fresh_loc
+            } else {
+                &stale_loc
+            };
+            vec![Step::Write(
+                format!(
+                    "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+                .into_bytes(),
+            )]
+        }))
+        .await;
+
+    let engine = engine_for(&dir, |_| {});
+    let mut rx = engine.subscribe();
+    let id = add_url(&engine, &origin_url);
+    let done = wait_within(&mut rx, id, is_final, 15)
+        .await
+        .expect("always-rejecting re-probe download must settle");
+    assert!(
+        matches!(done.status, DownloadStatus::Failed { .. }),
+        "{:?}",
+        done.status
+    );
+    let origin_heads = origin_log
+        .lock()
+        .expect("origin log")
+        .iter()
+        .filter(|r| r.method.eq_ignore_ascii_case("HEAD"))
+        .count();
+    assert!(
+        origin_heads <= 2,
+        "re-probe must be capped at one extra HEAD, got {origin_heads}"
+    );
+
+    origin_server.abort();
+    stale_server.abort();
+    fresh_server.abort();
+    let _ = fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn claim_or_steal_segment_claims_unclaimed_segments_in_order() {
     let seg0 = Arc::new(ActiveSegment {
