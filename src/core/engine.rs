@@ -20,7 +20,7 @@ use crate::core::model::{
     DownloadId, DownloadItem, DownloadStatus, EngineSnapshot, PendingPostProcessing, PersistedStats,
 };
 use crate::core::remote_zip::{
-    self, ExtractDestination, RemoteZipEntry, RemoteZipIndex, ZipExtractError,
+    self, ExtractDestination, RemoteZipEntry, RemoteZipIndex, ZipExtractError, ZipExtractionOutcome,
 };
 use crate::core::state_persist::StatePersister;
 use crate::core::throttle::GlobalThrottle;
@@ -829,7 +829,7 @@ impl DownloadEngine {
         expected_total: Option<u64>,
         dest_root: PathBuf,
         trusted_base: PathBuf,
-    ) -> Result<Vec<PathBuf>, ZipExtractError> {
+    ) -> Result<ZipExtractionOutcome, ZipExtractError> {
         if self.shutting_down.load(Ordering::SeqCst) || self.power_firing.load(Ordering::SeqCst) {
             return Err(ZipExtractError::Other("shutting down".to_string()));
         }
@@ -902,10 +902,12 @@ impl DownloadEngine {
         .map_err(|err| match err {
             remote_zip::RemoteZipError::PartialExtraction {
                 kept,
+                skipped_existing,
                 folder,
                 cause,
             } => ZipExtractError::Partial {
                 kept,
+                skipped_existing,
                 folder,
                 cause: redact_log_text(&cause.to_string()),
             },

@@ -5,6 +5,7 @@ use std::collections::HashSet;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -23,6 +24,16 @@ pub(crate) struct ZipRequestId(pub(crate) u64);
 pub(crate) struct ZipPreview {
     pub(crate) url: String,
     pub(crate) display_name: String,
+    /// LG-R21-001: destination root snapshot taken at open (download dir +
+    /// archive stem + rule subfolder), the same composition the preview
+    /// prefix length was derived from. Extraction uses it verbatim so a
+    /// config/rule change while the preview is open cannot move the target
+    /// out from under the preview's length accounting. Empty only for
+    /// previews never opened through `open_zip_preview` (tests).
+    pub(crate) dest_root: PathBuf,
+    /// LG-R21-001: trusted download-dir snapshot from open time — the base
+    /// `dest_root` was composed under (and is reparse-checked against).
+    pub(crate) download_dir: PathBuf,
     pub(crate) headers: HeaderMap,
     pub(crate) request_id: ZipRequestId,
     /// The inspected index, shared as an `Arc` with the preview cache (LG-R20-005):
@@ -67,6 +78,8 @@ impl ZipPreview {
         Self {
             url,
             display_name,
+            dest_root: PathBuf::new(),
+            download_dir: PathBuf::new(),
             headers,
             request_id,
             current_index: None,

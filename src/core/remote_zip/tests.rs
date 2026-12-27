@@ -792,20 +792,34 @@ fn cancelled_outcome_distinguishes_nothing_kept_from_partial() {
     // LG-R20-003: used by the batch-loop cancel check.
     let folder = Path::new("dest");
     assert!(matches!(
-        cancelled_outcome(0, folder),
+        cancelled_outcome(0, folder, 0),
         RemoteZipError::Cancelled
     ));
-    match cancelled_outcome(2, folder) {
+    match cancelled_outcome(2, folder, 1) {
         RemoteZipError::PartialExtraction {
             kept,
+            skipped_existing,
             folder,
             cause,
         } => {
             assert_eq!(kept, 2);
+            assert_eq!(skipped_existing, 1);
             assert_eq!(folder, Path::new("dest"));
             assert!(matches!(*cause, RemoteZipError::Cancelled));
         }
         other => panic!("expected PartialExtraction, got {other:?}"),
+    }
+    // LG-R21-002: skips alone (nothing newly written) still surface as partial.
+    match cancelled_outcome(0, folder, 3) {
+        RemoteZipError::PartialExtraction {
+            kept,
+            skipped_existing,
+            ..
+        } => {
+            assert_eq!(kept, 0);
+            assert_eq!(skipped_existing, 3);
+        }
+        other => panic!("expected PartialExtraction for skips-only cancel, got {other:?}"),
     }
 }
 
@@ -815,6 +829,7 @@ fn partial_extraction_notice_names_kept_total_and_folder() {
     let folder = PathBuf::from("dest");
     let err = ZipExtractError::Partial {
         kept: 1,
+        skipped_existing: 0,
         folder: folder.clone(),
         cause: "remote ZIP request was cancelled".to_string(),
     };
@@ -826,6 +841,31 @@ fn partial_extraction_notice_names_kept_total_and_folder() {
         )
     );
     assert_eq!(err.preview_text(3), err.main_notice(3).expect("notice"));
+    // LG-R21-002: the skipped segment appears only when skips happened.
+    let skipped_err = ZipExtractError::Partial {
+        kept: 1,
+        skipped_existing: 2,
+        folder: folder.clone(),
+        cause: "remote ZIP request was cancelled".to_string(),
+    };
+    assert_eq!(
+        skipped_err.main_notice(5).expect("partial surfaces"),
+        format!(
+            "Extracted 1 of 5 files to {} — rest not extracted (remote ZIP request was cancelled); 2 already present and skipped",
+            folder.display()
+        )
+    );
+    assert_eq!(
+        extraction_success_notice(2, 0, &folder),
+        format!("Extracted 2 file(s) to {}", folder.display())
+    );
+    assert_eq!(
+        extraction_success_notice(1, 2, &folder),
+        format!(
+            "Extracted 1 file(s) to {} — 2 already present and skipped",
+            folder.display()
+        )
+    );
     let poor = ZipExtractError::Other("boom".to_string());
     assert_eq!(poor.main_notice(3), None, "nothing kept stays silent");
     assert_eq!(poor.preview_text(3), "boom");
@@ -833,6 +873,158 @@ fn partial_extraction_notice_names_kept_total_and_folder() {
         ZipExtractError::Busy.main_notice(3).expect("busy surfaces"),
         ZIP_EXTRACT_BUSY_MESSAGE
     );
+}
+
+// LG-R21-002: a CRC-verified file already at the target is skipped BEFORE any
+// fetch — the unreachable URL proves no network happened — and no ` (1)`
+// duplicate is created by the publish-time claim.
+#[tokio::test]
+async fn crc_verified_existing_file_is_skipped_without_fetch() {
+    let dir = temp_zip_dir("skip_existing");
+    std::fs::write(dir.join("a.txt"), b"abcd").expect("plant same-content file");
+    let mut crc = flate2::Crc::new();
+    crc.update(b"abcd");
+    let entry = stored_entry("a.txt", crc.sum());
+    let (_cancel_tx, cancel) = watch::channel(());
+    assert!(existing_file_matches_entry(
+        &dir,
+        dir.parent().unwrap(),
+        &dir.join("a.txt"),
+        &entry,
+        &cancel,
+    ));
+    let planned: Vec<(&RemoteZipEntry, Option<&str>)> = vec![(&entry, None)];
+    let destination = ExtractDestination {
+        root: &dir,
+        trusted_base: dir.parent().unwrap(),
+        zone: None,
+    };
+    let outcome = extract_planned_entries(
+        &Client::new(),
+        "http://127.0.0.1:1/a.zip",
+        &HeaderMap::new(),
+        &planned,
+        destination,
+        None,
+        None,
+        &cancel,
+    )
+    .await
+    .expect("same-content entry is skipped, never fetched");
+    assert!(outcome.written.is_empty());
+    assert_eq!(outcome.skipped_existing, 1);
+    assert_eq!(
+        std::fs::read(dir.join("a.txt")).expect("kept file"),
+        b"abcd"
+    );
+    assert!(!dir.join("a (1).txt").exists(), "no silent duplicate");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// LG-R21-002: same size but different content (CRC mismatch) is NOT skipped:
+// the probe refuses it and the normal fetch+claim path runs instead (here the
+// fetch fails against the unreachable URL, leaving the foreign file intact).
+#[tokio::test]
+async fn different_content_same_size_is_not_skipped() {
+    let dir = temp_zip_dir("no_skip_diff");
+    std::fs::write(dir.join("a.txt"), b"wxyz").expect("plant different-content file");
+    let mut crc = flate2::Crc::new();
+    crc.update(b"abcd");
+    let entry = stored_entry("a.txt", crc.sum());
+    let (_cancel_tx, cancel) = watch::channel(());
+    assert!(!existing_file_matches_entry(
+        &dir,
+        dir.parent().unwrap(),
+        &dir.join("a.txt"),
+        &entry,
+        &cancel,
+    ));
+    let planned: Vec<(&RemoteZipEntry, Option<&str>)> = vec![(&entry, None)];
+    let destination = ExtractDestination {
+        root: &dir,
+        trusted_base: dir.parent().unwrap(),
+        zone: None,
+    };
+    let err = extract_planned_entries(
+        &Client::new(),
+        "http://127.0.0.1:1/a.zip",
+        &HeaderMap::new(),
+        &planned,
+        destination,
+        None,
+        None,
+        &cancel,
+    )
+    .await
+    .expect_err("different content must attempt the fetch, not skip");
+    assert!(
+        matches!(err, RemoteZipError::Http(_) | RemoteZipError::Io(_)),
+        "fetch was attempted: {err:?}"
+    );
+    assert_eq!(
+        std::fs::read(dir.join("a.txt")).expect("foreign file"),
+        b"wxyz",
+        "foreign file untouched"
+    );
+    assert!(!dir.join("a (1).txt").exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// LG-R21-003: remote caps are the local extractor's constants (not copies),
+// and both EOCD entry counts are enforced before per-entry parsing.
+#[test]
+fn remote_caps_reuse_local_consts_and_eocd_counts_precheck() {
+    assert_eq!(
+        MAX_CENTRAL_DIR_ENTRIES,
+        crate::core::archive::DEFAULT_EXTRACT_LIMITS.max_entries
+    );
+    assert_eq!(MAX_CENTRAL_DIR_ENTRIES, 50_000);
+    assert_eq!(
+        MAX_CENTRAL_DIR_BYTES,
+        crate::core::archive::MAX_LOCAL_ZIP_CD_BYTES
+    );
+    assert_eq!(MAX_CENTRAL_DIR_BYTES, 32 * 1024 * 1024);
+
+    // ZIP64 record with 50_001 entries is refused by count alone.
+    let mut record = vec![0u8; 56];
+    record[0..4].copy_from_slice(b"PK\x06\x06");
+    record[32..40].copy_from_slice(&50_001u64.to_le_bytes());
+    record[40..48].copy_from_slice(&512u64.to_le_bytes());
+    record[48..56].copy_from_slice(&4096u64.to_le_bytes());
+    assert!(matches!(
+        parse_zip64_eocd_record(&record),
+        Err(RemoteZipError::TooManyEntries(50_000))
+    ));
+    record[32..40].copy_from_slice(&50_000u64.to_le_bytes());
+    assert_eq!(parse_zip64_eocd_record(&record).unwrap(), (4096, 512));
+
+    // Normal EOCD with 50_001 entries is refused before any CD fetch/parse.
+    let mut eocd = vec![0u8; 22];
+    eocd[0..4].copy_from_slice(b"PK\x05\x06");
+    eocd[10..12].copy_from_slice(&50_001u16.to_le_bytes());
+    eocd[12..16].copy_from_slice(&46u32.to_le_bytes());
+    assert!(matches!(
+        parse_central_dir_bounds(&eocd, 0),
+        Err(RemoteZipError::TooManyEntries(50_000))
+    ));
+}
+
+// LG-R21-003: archives between the old 10_000 remote cap and the aligned
+// 50_000 cap now preview (fixture via ZipWriter many empty entries).
+#[test]
+fn ten_thousand_one_entry_archive_previews() {
+    let mut buf = Cursor::new(Vec::new());
+    {
+        let mut writer = ZipWriter::new(&mut buf);
+        let stored =
+            SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+        for index in 0..10_001 {
+            writer.start_file(format!("f{index}.txt"), stored).unwrap();
+        }
+        writer.finish().unwrap();
+    }
+    let archive = buf.into_inner();
+    assert_eq!(sample_entries(&archive).len(), 10_001);
 }
 
 #[test]
