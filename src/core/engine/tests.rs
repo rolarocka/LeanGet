@@ -145,11 +145,48 @@ async fn measure_publish_snapshot_cost() {
 /// (verified in the file contents); otherwise that line prints a skip
 /// note instead of a number. On the PC gate the sealed variant is
 /// expected to appear (10_000 distinct seals/unseals dominate it).
+///
+/// R21 additions: a 0-row baseline line (empty state load + engine
+/// construction; subtracting its construct time from the 10_000-row
+/// construct line isolates per-row work from the fixed reqwest client
+/// build in `DownloadEngine::new`), and a realistic-URL variant where
+/// every row carries userinfo, a mixed-case host, explicit `:443` and a
+/// fragment — all rows miss the `sanitize_stored_url` fast path
+/// (`is_already_canonical_stored_url`), so its construct line prices the
+/// full `Url::parse` fallback per row against the primary variant's
+/// fast-path construct line. URL sanitizing runs in engine construction,
+/// not in `PersistedState` load, so compare construct lines, not load
+/// lines, for this delta.
 /// Run with: cargo test --release --lib measure_state_load_cost -- --ignored --nocapture
 #[tokio::test]
 #[ignore = "measurement harness; run with --ignored --nocapture"]
 async fn measure_state_load_cost() {
     let dir = fresh_dir("state_load_measure");
+    // 0-row baseline: empty load + construction (fixed reqwest client
+    // build + overhead, no per-row work).
+    let empty_path = dir.join("state-empty.toml");
+    PersistedState::default()
+        .save_to(&empty_path)
+        .expect("write empty state");
+    let start = std::time::Instant::now();
+    let (loaded_empty, _notice, _seed) =
+        PersistedState::load_from_with_notice_and_seal_seed(&empty_path);
+    let baseline_load = start.elapsed();
+    assert!(loaded_empty.items.is_empty(), "baseline must load 0 rows");
+    let start = std::time::Instant::now();
+    let baseline_engine = DownloadEngine::new(
+        tokio::runtime::Handle::current(),
+        &test_config(&dir),
+        loaded_empty,
+        dir.join("state.toml"),
+    )
+    .expect("baseline engine");
+    let baseline_construct = start.elapsed();
+    eprintln!(
+        "state-load[0-row baseline] rows=0 load={baseline_load:?} construct={baseline_construct:?} \
+         (subtract construct from the 10k construct lines to isolate per-row work from the reqwest client build)"
+    );
+    drop(baseline_engine);
     let count = 10_000usize;
     let items: Vec<DownloadItem> = (0..count)
         .map(|i| {
@@ -229,6 +266,58 @@ async fn measure_state_load_cost() {
         count as f64 / construct_elapsed.as_secs_f64()
     );
     drop(engine);
+    // Realistic-URL variant (R21): every row misses the sanitize fast
+    // path (userinfo + mixed-case host + explicit :443 + fragment), so
+    // construction pays full Url::parse per row; compare its construct
+    // line with the canonical-URL primary variant's above.
+    let realistic_items: Vec<DownloadItem> = (0..count)
+        .map(|i| {
+            let mut row = capped_row(&dir, i as u64 + 1, DownloadStatus::Paused);
+            row.url = format!(
+                "https://user:pass@EXAMPLE.com:443/files/real-{i}.bin?token=tok{i}#frag{i}"
+            );
+            row
+        })
+        .collect();
+    let realistic_path = dir.join("state-realistic-urls.toml");
+    fs::write(
+        &realistic_path,
+        toml::to_string_pretty(&PersistedState {
+            items: realistic_items,
+            ..Default::default()
+        })
+        .expect("serialize realistic state"),
+    )
+    .expect("write realistic state");
+    let start = std::time::Instant::now();
+    let (loaded_realistic, _notice, _seed) =
+        PersistedState::load_from_with_notice_and_seal_seed(&realistic_path);
+    let realistic_load = start.elapsed();
+    assert_eq!(loaded_realistic.items.len(), count);
+    let start = std::time::Instant::now();
+    let realistic_engine = DownloadEngine::new(
+        tokio::runtime::Handle::current(),
+        &test_config(&dir),
+        loaded_realistic,
+        dir.join("state.toml"),
+    )
+    .expect("realistic engine");
+    let realistic_construct = start.elapsed();
+    assert!(
+        realistic_engine
+            .snapshot()
+            .items
+            .iter()
+            .all(|item| !item.url.contains('@')
+                && !item.url.contains('#')
+                && !item.url.contains(":443")),
+        "construction must sanitize every realistic URL"
+    );
+    eprintln!(
+        "state-load(realistic URLs, sanitize fast-path miss {count}/{count}) rows={count} load={realistic_load:?} construct={realistic_construct:?} rows/sec(construct)={:.0}",
+        count as f64 / realistic_construct.as_secs_f64()
+    );
+    drop(realistic_engine);
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -249,6 +338,24 @@ async fn measure_state_load_cost() {
 /// files (the 200 batch names collide, 800 filler), batch 200 — exercises
 /// the >= 32 disk snapshot (one `read_dir` per directory, then hash
 /// lookups) that replaced per-candidate `exists()` probes.
+///
+/// Variant D (R21, Item 137): the same 200 adds as single
+/// `add_download` calls (no batch map / reserved-name set), pricing the
+/// per-add path the batch path avoids. Each sub-variant prints total +
+/// per-add average + created/errors split:
+/// D1 — empty queue, local temp dir (`test_config` download_dir).
+/// D3 — 10_000-row queue (10_000 `Paused` via `capped_row`, `item_cap`
+/// raised to 20_000 exactly like variant B, so neither prune-to-cap nor
+/// `QueueFull` refusal is timed).
+/// D2 SKIP in this harness: a test cannot create/provision an SMB share
+/// as `download_dir`, so no D2 line is printed. Manual PC protocol: in a
+/// throwaway checkout (never committed), point the download dir at an
+/// SMB share (e.g. `\\localhost\<share>` on the PC gate), rerun D1's
+/// loop as D2, record total/200, then discard the edit.
+/// Gate (from the R21 hunt): only slice follow-up work if D2-D1 > ~10
+/// ms/add or D3 > ~5 ms/add; below both, single-add intake is not the
+/// bottleneck. Order note: D runs before C's 1000-file prefill so D1's
+/// temp dir stays empty.
 /// Run with: cargo test --release --lib measure_batch_intake_cost -- --ignored --nocapture
 #[tokio::test]
 #[ignore = "measurement harness; run with --ignored --nocapture"]
@@ -319,6 +426,63 @@ async fn measure_batch_intake_cost() {
             engine.snapshot().items.len()
         );
     }
+    // Variant D (R21): single adds x200 via add_download (not batch).
+    // Runs before Variant C's 1000-file prefill below so D1's temp dir
+    // stays empty. D2 (SMB share) is SKIP here — see the doc comment for
+    // the manual PC protocol and the D2-D1 / D3 gate thresholds.
+    let run_single_adds = |engine: &Arc<DownloadEngine>, tag: &str| {
+        let start = std::time::Instant::now();
+        let mut created = 0usize;
+        let mut errors = 0usize;
+        for i in 0..200 {
+            match engine.add_download(AddDownloadRequest {
+                url: format!("http://127.0.0.1:1/single-{tag}-{i}.bin"),
+                filename: Some(format!("single-{tag}-{i}.bin")),
+                ..Default::default()
+            }) {
+                Ok(_) => created += 1,
+                Err(_) => errors += 1,
+            }
+        }
+        (start.elapsed(), created, errors)
+    };
+    // D1: empty queue, local temp dir.
+    let engine = DownloadEngine::new(
+        tokio::runtime::Handle::current(),
+        &test_config(&dir),
+        PersistedState::default(),
+        dir.join("state.toml"),
+    )
+    .expect("engine");
+    let (elapsed, created, errors) = run_single_adds(&engine, "d1");
+    eprintln!(
+        "batch-intake[D1 single adds, empty queue/local temp dir] preloaded=0 urls=200 total={elapsed:?} per-add avg={:?} created={created} errors={errors} snapshot_rows={}",
+        elapsed / 200,
+        engine.snapshot().items.len()
+    );
+    drop(engine);
+    // D3: 10_000-row queue, item_cap raised like variant B (no prune/refusal).
+    let items: Vec<DownloadItem> = (0..10_000)
+        .map(|i| capped_row(&dir, i as u64 + 1, DownloadStatus::Paused))
+        .collect();
+    let engine = DownloadEngine::new(
+        tokio::runtime::Handle::current(),
+        &test_config(&dir),
+        PersistedState {
+            items,
+            ..Default::default()
+        },
+        dir.join("state.toml"),
+    )
+    .expect("engine");
+    engine.state.lock().expect("state lock").item_cap = 20_000;
+    let (elapsed, created, errors) = run_single_adds(&engine, "d3");
+    eprintln!(
+        "batch-intake[D3 single adds, 10000 Paused queue item_cap raised] preloaded=10000 urls=200 total={elapsed:?} per-add avg={:?} created={created} errors={errors} snapshot_rows={}",
+        elapsed / 200,
+        engine.snapshot().items.len()
+    );
+    drop(engine);
     // Variant C (LG-R20-001): 1000 prefilled files, batch 200 colliding names.
     for i in 0..1000 {
         let name = if i < 200 {
