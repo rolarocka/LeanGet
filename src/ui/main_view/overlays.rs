@@ -25,6 +25,12 @@ impl MainView {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let focus_label = if focus_active {
+            crate::io::win32_tray::focus_menu_label(true, self.shared.focus_restore_limit_bps())
+        } else {
+            "Focus mode".to_string()
+        };
+        let current_bps = self.snapshot.speed_limit_bps;
         div()
                         .flex()
                         .items_center()
@@ -35,7 +41,7 @@ impl MainView {
                         .border_t_1()
                         .border_color(theme.hairline)
                         .child(
-                            row_button(theme, "focus-mode-btn", "Focus mode")
+                            row_button(theme, "focus-mode-btn", focus_label)
                                 .when(focus_active, |el| {
                                     el.bg(theme.selection_bg)
                                         .border_color(theme.accent)
@@ -61,7 +67,19 @@ impl MainView {
                             |(ix, (pill_id, label, bps))| {
                             let pill_handle = pill_handles[ix].clone();
                             let pill_focused = pill_handle.is_focused(window);
-                            row_button(theme, SharedString::from(pill_id), label)
+                            let is_current = bps == current_bps;
+                            let pill_label =
+                                if is_current && !focus_active && bps == crate::ui::FOCUS_MODE_BPS {
+                                    format!("{label} \u{00B7} manual")
+                                } else {
+                                    label.to_string()
+                                };
+                            row_button(theme, SharedString::from(pill_id), pill_label)
+                                .when(is_current, |el| {
+                                    el.bg(theme.selection_bg)
+                                        .border_color(theme.accent)
+                                        .text_color(theme.accent_text)
+                                })
                                 .when(pill_focused, |el| el.border_color(theme.text_primary))
                                 .track_focus(&pill_handle)
                                 .tab_stop(true)
