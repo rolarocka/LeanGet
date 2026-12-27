@@ -625,6 +625,106 @@ fn pending_asset_requires_matching_non_empty_digest_record() {
 }
 
 #[test]
+fn checked_package_path_accepts_plain_names_and_refuses_traversal() {
+    // LG-R18-005: the checked join is the only packages-dir path builder.
+    let dir = temp_dir("checked_path");
+    assert_eq!(
+        checked_package_path(&dir, "LeanGet.App-0.1.12-full.nupkg").expect("plain name"),
+        dir.join("LeanGet.App-0.1.12-full.nupkg")
+    );
+    for bad in [
+        "",
+        "../evil.nupkg",
+        "..\\evil.nupkg",
+        "a/b.nupkg",
+        "a\\b.nupkg",
+        "/evil.nupkg",
+        ".hidden.nupkg",
+        "a b.nupkg",
+    ] {
+        let err = checked_package_path(&dir, bad).expect_err("traversal must be refused");
+        assert!(err.contains("invalid package name"), "{bad:?}: {err}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(windows)]
+#[test]
+fn checked_package_path_refuses_a_junctioned_packages_dir() {
+    // LG-R18-005: a packages dir that is itself a symlink/junction (final
+    // component reparse point) must refuse instead of redirecting joins.
+    let dir = temp_dir("checked_path_junction");
+    let real = dir.join("real_packages");
+    std::fs::create_dir_all(&real).expect("real packages dir");
+    let link = dir.join("packages");
+    std::os::windows::fs::symlink_dir(&real, &link).expect("plant packages junction");
+    let err = checked_package_path(&link, "LeanGet.App-0.1.12-full.nupkg")
+        .expect_err("junctioned packages dir must be refused");
+    assert!(err.contains("reparse point"), "{err}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn orphan_sweep_deletes_quarantined_and_stale_temps_but_spares_in_flight_and_fresh() {
+    // LG-R18-006: quarantined leftovers always go; '.nupkg.download' temps
+    // go only when stale AND not the in-flight download's own temp name.
+    let dir = temp_dir("orphan_sweep");
+    let quarantined = dir.join("LeanGet.App-0.1.9-full.nupkg.quarantined");
+    let fresh_temp = dir.join("LeanGet.App-0.1.11-full.nupkg.download");
+    let in_flight_temp = dir.join("LeanGet.App-0.1.12-full.nupkg.download");
+    let keep_pkg = dir.join("LeanGet.App-0.1.12-full.nupkg");
+    let keep_other = dir.join("keep.txt");
+    for path in [
+        &quarantined,
+        &fresh_temp,
+        &in_flight_temp,
+        &keep_pkg,
+        &keep_other,
+    ] {
+        std::fs::write(path, b"x").expect("seed orphan sweep candidate");
+    }
+
+    let now = std::time::SystemTime::now();
+    let (quarantined_deleted, stale_deleted) =
+        sweep_orphan_update_artifacts(&dir, Some("LeanGet.App-0.1.12-full.nupkg"), now);
+    assert_eq!((quarantined_deleted, stale_deleted), (1, 0));
+    assert!(!quarantined.exists(), "quarantined leftover must be swept");
+    assert!(
+        fresh_temp.exists(),
+        "a fresh '.nupkg.download' temp is spared by the age guard"
+    );
+    assert!(in_flight_temp.exists(), "the in-flight temp must be spared");
+    assert!(keep_pkg.exists(), "a real package is never swept");
+    assert!(keep_other.exists(), "unrelated files are never swept");
+
+    // Sweeping at a later 'now' ages the fresh temp past the guard without
+    // backdating any file: it is deleted, the named in-flight temp is not.
+    let quarantined2 = dir.join("LeanGet.App-0.1.10-full.nupkg.quarantined");
+    std::fs::write(&quarantined2, b"x").expect("seed second quarantined leftover");
+    let later = now + std::time::Duration::from_secs(2 * 60 * 60);
+    let (quarantined_deleted, stale_deleted) =
+        sweep_orphan_update_artifacts(&dir, Some("LeanGet.App-0.1.12-full.nupkg"), later);
+    assert_eq!((quarantined_deleted, stale_deleted), (1, 1));
+    assert!(!fresh_temp.exists(), "a stale unrelated temp must be swept");
+    assert!(
+        !quarantined2.exists(),
+        "quarantined leftovers are always swept"
+    );
+    assert!(
+        in_flight_temp.exists(),
+        "the in-flight temp is spared by name even when stale"
+    );
+    assert!(keep_pkg.exists() && keep_other.exists());
+
+    // A missing packages dir sweeps nothing and does not fail.
+    assert_eq!(
+        sweep_orphan_update_artifacts(&dir.join("missing"), None, later),
+        (0, 0)
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn clear_restart_intent_resets_both_intent_and_running_flags() {
     note_restart_intent();
     assert!(restart_intent_pending());

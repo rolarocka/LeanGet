@@ -20,7 +20,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use futures_util::StreamExt;
 use reqwest::Client;
@@ -57,6 +57,9 @@ const FEED_TIMEOUT: Duration = Duration::from_secs(15);
 /// Whole-file budget for a package download (a full package is about 3 MB).
 const PACKAGE_TIMEOUT: Duration = Duration::from_secs(600);
 const MAX_PACKAGE_BYTES: u64 = 128 * 1024 * 1024;
+/// A '.nupkg.download' temp younger than this may still belong to a crashed
+/// or running download; the orphan sweep (LG-R18-006) only deletes older ones.
+const STALE_DOWNLOAD_TEMP_AGE: Duration = Duration::from_secs(60 * 60);
 
 /// Set once an updater was told to apply a package when LeanGet exits, so a later
 /// [`apply_pending_on_exit`] does not start a second one.
@@ -589,6 +592,151 @@ fn is_plain_asset_name(file_name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'+'))
 }
 
+/// The only way update code may build a path inside the Velopack packages
+/// directory (LG-R18-005): `file_name` must be a plain asset name (so a
+/// crafted feed or staged manifest cannot aim a read/delete/rename outside
+/// the packages dir with `../`, an absolute path or a separator) and the
+/// packages dir's final component itself must not be a symlink or reparse
+/// point (a junctioned packages dir would silently redirect every join).
+fn checked_package_path(packages_dir: &Path, file_name: &str) -> Result<PathBuf, String> {
+    if !is_plain_asset_name(file_name) {
+        return Err(format!(
+            "invalid package name {file_name:?} in the update feed; refusing to use it as a package path"
+        ));
+    }
+    if crate::core::archive::is_reparse_or_symlink(packages_dir) {
+        return Err(format!(
+            "update packages directory {} is a symlink or reparse point; refusing to follow it",
+            packages_dir.display()
+        ));
+    }
+    Ok(packages_dir.join(file_name))
+}
+
+/// Deletes one quarantined package/record file. `false` only for a real
+/// failure: an already-missing file has reached the goal state and counts
+/// as removed, so a raced-cleanup `NotFound` is not a failure (LG-R18-006).
+fn remove_quarantine_file(path: &Path) -> bool {
+    match std::fs::remove_file(path) {
+        Ok(()) => true,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => true,
+        Err(_) => false,
+    }
+}
+
+/// Surfaces a counted quarantine-delete failure instead of the old silent
+/// `let _ =` (LG-R18-006): the apply/download is still refused, but the
+/// leftover on disk is visible in the diagnostics.
+fn note_quarantine_delete_failures(context: &str, failures: usize) {
+    if failures > 0 {
+        crate::io::diag::note(&format!(
+            "quarantine cleanup for {context}: {failures} file(s) could not be deleted; leaving them in place (they must not be applied)"
+        ));
+    }
+}
+
+/// Orphan sweep at check/download start (LG-R18-006): deletes every
+/// `*.nupkg.quarantined` leftover in the packages dir (by definition failed
+/// quarantines; there is no cap — the count is logged) and every stale
+/// (`> [`STALE_DOWNLOAD_TEMP_AGE`]`) `*.nupkg.download` temp that is not the
+/// in-flight download's own temp name. A candidate whose final component is
+/// a symlink/reparse point is skipped and logged, never unlinked through
+/// the link, and the whole sweep is skipped when the packages dir itself
+/// is a reparse point. Returns `(quarantined_deleted, stale_temps_deleted)`.
+fn sweep_orphan_update_artifacts(
+    packages_dir: &Path,
+    in_flight_file_name: Option<&str>,
+    now: SystemTime,
+) -> (usize, usize) {
+    if crate::core::archive::is_reparse_or_symlink(packages_dir) {
+        crate::io::diag::note(&format!(
+            "orphan update sweep skipped: packages directory {} is a symlink or reparse point",
+            packages_dir.display()
+        ));
+        return (0, 0);
+    }
+    let Ok(entries) = std::fs::read_dir(packages_dir) else {
+        return (0, 0);
+    };
+    let in_flight_temp = in_flight_file_name.and_then(|name| {
+        Path::new(name)
+            .with_extension("nupkg.download")
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+    });
+    let mut quarantined_deleted = 0usize;
+    let mut stale_temps_deleted = 0usize;
+    let mut failures = 0usize;
+    for entry in entries.flatten() {
+        let file_name = entry.file_name().to_string_lossy().into_owned();
+        let is_quarantined = file_name.ends_with(".nupkg.quarantined");
+        let is_download_temp = file_name.ends_with(".nupkg.download");
+        if !is_quarantined && !is_download_temp {
+            continue;
+        }
+        let path = entry.path();
+        if crate::core::archive::is_reparse_or_symlink(&path) {
+            crate::io::diag::note(&format!(
+                "orphan update sweep skipping reparse candidate {}; keeping it",
+                path.display()
+            ));
+            continue;
+        }
+        if is_quarantined {
+            if remove_quarantine_file(&path) {
+                quarantined_deleted += 1;
+            } else {
+                failures += 1;
+            }
+            continue;
+        }
+        // '.nupkg.download': the current download's own temp (by name) and
+        // any fresh temp (age guard, maybe another crashed-but-recent run)
+        // are spared; only an older, unrelated temp is an orphan.
+        if in_flight_temp.as_deref() == Some(file_name.as_str()) {
+            continue;
+        }
+        let is_stale = entry
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .ok()
+            .and_then(|modified| now.duration_since(modified).ok())
+            .is_some_and(|age| age >= STALE_DOWNLOAD_TEMP_AGE);
+        if is_stale {
+            if remove_quarantine_file(&path) {
+                stale_temps_deleted += 1;
+            } else {
+                failures += 1;
+            }
+        }
+    }
+    if quarantined_deleted > 0 || stale_temps_deleted > 0 || failures > 0 {
+        crate::io::diag::note(&format!(
+            "orphan update sweep: deleted {quarantined_deleted} quarantined package(s) and {stale_temps_deleted} stale download temp(s); {failures} delete(s) failed"
+        ));
+    }
+    (quarantined_deleted, stale_temps_deleted)
+}
+
+/// Best-effort sweep against the installed copy's packages dir, locating it
+/// the same way the verify/measure paths do. Never fails the caller: a
+/// missing install or unreadable dir just leaves the orphans for next time.
+fn sweep_orphans_at_install(in_flight_file_name: Option<&str>) {
+    match velopack::locator::auto_locate_app_manifest(
+        velopack::locator::LocationContext::FromCurrentExe,
+    ) {
+        Ok(locator) => {
+            let packages_dir = locator.get_packages_dir();
+            sweep_orphan_update_artifacts(&packages_dir, in_flight_file_name, SystemTime::now());
+        }
+        Err(err) => {
+            crate::io::diag::note(&format!(
+                "orphan update sweep skipped: could not locate the Velopack install: {err}"
+            ));
+        }
+    }
+}
+
 fn asset_url(asset: &VelopackAsset) -> Result<String, velopack::Error> {
     let file_name = &asset.FileName;
     let valid = is_plain_asset_name(file_name);
@@ -732,6 +880,9 @@ fn pending_has_matching_record(pending: &VelopackAsset) -> bool {
 /// Checks the feed. A package that was downloaded earlier (and not applied yet) wins, so the user
 /// is not asked to download it again.
 pub fn check(manager: &UpdateManager) -> Result<InstalledCheck, String> {
+    // LG-R18-006: clear failed-quarantine and crashed-download leftovers
+    // before they pile up; no download is in flight under this call.
+    sweep_orphans_at_install(None);
     if let Some(pending) = manager.get_update_pending_restart()
         && pending_has_matching_record(&pending)
     {
@@ -763,6 +914,8 @@ pub fn download(
     progress: Sender<i16>,
 ) -> Result<(), String> {
     let _in_flight = DownloadInFlight::enter()?;
+    // LG-R18-006: sweep orphans first, sparing this download's own temp name.
+    sweep_orphans_at_install(Some(&update.TargetFullRelease.FileName));
     if staged_package_for(update).is_none() {
         return Err(
             "Update feed carries no valid SHA-256 for the package; refusing to download an update that could not be verified before applying."
@@ -783,18 +936,52 @@ pub fn download(
             // next check short-circuit to Ready and apply it without the digest
             // record this download failed to persist. Removal is verified;
             // if it fails, rename aside so the final path is never Ready.
-            if let Ok(locator) = velopack::locator::auto_locate_app_manifest(
+            match velopack::locator::auto_locate_app_manifest(
                 velopack::locator::LocationContext::FromCurrentExe,
             ) {
-                let pkg = locator
-                    .get_packages_dir()
-                    .join(&update.TargetFullRelease.FileName);
-                if std::fs::remove_file(&pkg).is_err() {
-                    let aside = pkg.with_extension("nupkg.quarantined");
-                    let _ = std::fs::rename(&pkg, &aside);
+                Ok(locator) => {
+                    let packages_dir = locator.get_packages_dir();
+                    // LG-R18-005: the quarantine delete/rename goes through
+                    // the same checked join as measure/verify — a crafted
+                    // file name or a junctioned packages dir must not aim
+                    // the delete outside the packages dir.
+                    match checked_package_path(&packages_dir, &update.TargetFullRelease.FileName) {
+                        Ok(pkg) => {
+                            if std::fs::remove_file(&pkg)
+                                .is_err_and(|err| err.kind() != std::io::ErrorKind::NotFound)
+                            {
+                                let aside = pkg.with_extension("nupkg.quarantined");
+                                // LG-R18-006: keep the rename-aside behaviour
+                                // (never remove the destination first), but
+                                // surface a failed rename loudly — e.g. when
+                                // the aside name already exists — instead of
+                                // silently leaving the unverified package at
+                                // its final path.
+                                if let Err(rename_err) = std::fs::rename(&pkg, &aside) {
+                                    crate::io::diag::note(&format!(
+                                        "update quarantine rename-aside failed for {} -> {}: {rename_err}; the unverified package was left at its final path and must not be applied",
+                                        pkg.display(),
+                                        aside.display()
+                                    ));
+                                }
+                            }
+                        }
+                        Err(check_err) => {
+                            crate::io::diag::note(&format!(
+                                "update quarantine skipped: {check_err}"
+                            ));
+                        }
+                    }
+                }
+                Err(locator_err) => {
+                    crate::io::diag::note(&format!(
+                        "update quarantine skipped: could not locate the Velopack install: {locator_err}"
+                    ));
                 }
             }
-            let _ = std::fs::remove_file(staged_package_path());
+            if !remove_quarantine_file(&staged_package_path()) {
+                note_quarantine_delete_failures("failed download", 1);
+            }
             Err(err)
         }
     }
@@ -899,16 +1086,13 @@ fn open_staged_package(path: &Path) -> std::io::Result<std::fs::File> {
 /// and turns it into the record the apply step re-checks against.
 fn measure_staged_package(update: &PackageUpdate) -> Result<StagedPackage, String> {
     let name = &update.TargetFullRelease.FileName;
-    if !is_plain_asset_name(name) {
-        return Err(format!(
-            "invalid package name {name:?} in the update feed; refusing to stage it"
-        ));
-    }
     let locator = velopack::locator::auto_locate_app_manifest(
         velopack::locator::LocationContext::FromCurrentExe,
     )
     .map_err(|err| format!("could not locate the Velopack install: {err}"))?;
-    let package = locator.get_packages_dir().join(name);
+    // LG-R18-005: plain-name + non-reparse packages-dir check before joining.
+    let packages_dir = locator.get_packages_dir();
+    let package = checked_package_path(&packages_dir, name)?;
     // One locked handle for digest and size (P1-1): the size is the hashed byte count
     // from the same locked-handle pass, so digest and size cannot be desynchronised by
     // a path swap or a mid-read rewrite, and there is no path TOCTOU between them.
@@ -957,6 +1141,12 @@ fn staged_record_from_download(
         // the swapped bytes, recorded faithfully. The lock binds digest and size to one
         // file object; it does not authenticate which package Velopack staged, and no
         // manifest validation is invented here to close that pre-open window.
+        // Accepted residual (LG-R18-004): this delta digest is self-attested
+        // from the measured repacked bytes — the trust chain ends at
+        // Velopack's internal delta checksum, not at an independently signed
+        // full-package digest. The same-user packages-dir write boundary is
+        // trusted (anti-corruption, not anti-malware); a manifest-verification
+        // improvement is deferred pending PC Velopack semantics.
         return Ok(StagedPackage {
             version: feed.version,
             file_name: feed.file_name,
@@ -1073,27 +1263,29 @@ fn verify_staged_package(
 /// alone. The feed itself is authenticated by the pinned Ed25519 signature
 /// (LG-002, verified in 'get_release_feed').
 fn verify_pending_package(pending: &VelopackAsset) -> Result<(), String> {
-    // Re-validate before joining: a crafted staged manifest must never aim
-    // the hash read (or the quarantine deletes below) outside the packages dir.
-    if !is_plain_asset_name(&pending.FileName) {
-        return Err(format!(
-            "invalid package name {:?} in the staged update",
-            pending.FileName
-        ));
-    }
     // Same public locator Velopack's own manager builds from the current exe.
     let locator = velopack::locator::auto_locate_app_manifest(
         velopack::locator::LocationContext::FromCurrentExe,
     )
     .map_err(|err| format!("could not locate the Velopack install: {err}"))?;
-    let path = locator.get_packages_dir().join(&pending.FileName);
+    // LG-R18-005: re-validate before joining — a crafted staged manifest must
+    // never aim the hash read (or the quarantine deletes below) outside the
+    // packages dir, and a junctioned packages dir must not redirect them.
+    let packages_dir = locator.get_packages_dir();
+    let path = checked_package_path(&packages_dir, &pending.FileName)?;
     let record = match read_staged_package_strict() {
         Ok(record) => record,
         Err(err) => {
             // Existing-but-corrupt record: quarantine package + record so
             // the next start does not loop, and refuse this apply.
-            let _ = std::fs::remove_file(&path);
-            let _ = std::fs::remove_file(staged_package_path());
+            let mut failures = 0usize;
+            if !remove_quarantine_file(&path) {
+                failures += 1;
+            }
+            if !remove_quarantine_file(&staged_package_path()) {
+                failures += 1;
+            }
+            note_quarantine_delete_failures("corrupt staged-package record", failures);
             return Err(err);
         }
     };
@@ -1108,8 +1300,14 @@ fn verify_pending_package(pending: &VelopackAsset) -> Result<(), String> {
     {
         // Package too: deleting only the record would let the next check
         // short-circuit to Ready and apply it with no digest at all.
-        let _ = std::fs::remove_file(&path);
-        let _ = std::fs::remove_file(staged_package_path());
+        let mut failures = 0usize;
+        if !remove_quarantine_file(&path) {
+            failures += 1;
+        }
+        if !remove_quarantine_file(&staged_package_path()) {
+            failures += 1;
+        }
+        note_quarantine_delete_failures("mismatched staged-package record", failures);
         return Err(
             "staged-package digest record does not match the pending update; refusing to apply unverified"
                 .to_string(),
@@ -1119,7 +1317,9 @@ fn verify_pending_package(pending: &VelopackAsset) -> Result<(), String> {
         // No digest record at all: discard the unverifiable package so the
         // next check re-downloads it through the signed feed instead of
         // short-circuiting to Ready / auto-applying on quit.
-        let _ = std::fs::remove_file(&path);
+        if !remove_quarantine_file(&path) {
+            note_quarantine_delete_failures("pending package without a digest record", 1);
+        }
         return Err(
             "no signed-feed digest recorded for the pending update; refusing to apply unverified"
                 .to_string(),
@@ -1132,8 +1332,14 @@ fn verify_pending_package(pending: &VelopackAsset) -> Result<(), String> {
         // Digest mismatch: the staged bytes are not what the signed feed
         // announced. Quarantine package + record so the next check does not
         // loop Ready→fail on the same bad bytes.
-        let _ = std::fs::remove_file(&path);
-        let _ = std::fs::remove_file(staged_package_path());
+        let mut failures = 0usize;
+        if !remove_quarantine_file(&path) {
+            failures += 1;
+        }
+        if !remove_quarantine_file(&staged_package_path()) {
+            failures += 1;
+        }
+        note_quarantine_delete_failures("digest-mismatched pending package", failures);
     }
     result
 }
