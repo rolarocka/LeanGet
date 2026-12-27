@@ -101,6 +101,15 @@ async function initPopup() {
           set.delete(siteHost);
         }
         await chrome.storage.local.set({ disabledSites: Array.from(set) });
+        if (!siteDisabledEl.checked) {
+          // Un-pausing supersedes a recorded site-paused denial: clear the
+          // popup's "last download not taken" notice along with the pause.
+          try {
+            await chrome.storage.session.remove("lastDenyReason");
+          } catch {
+            // Ignore session-storage errors.
+          }
+        }
       });
     }
   } catch {

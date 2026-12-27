@@ -22,6 +22,7 @@
       now,
       batchApi,
       getTabUrl,
+      clearDenyReason,
     } = deps;
 
     return function onMessage(message, sender, sendResponse) {
@@ -168,6 +169,11 @@
             // deduped (already-queued) URLs were not fresh downloads. Older hosts
             // omit `alreadyQueuedCount`, which batch.js normalizes to 0 above.
             const freshCount = Math.max(0, acceptedCount - alreadyQueuedCount);
+            // A fully successful batch supersedes the last recorded denial
+            // (the worker's `clearDenyReason` dep clears the popup notice).
+            if (result.ok && typeof clearDenyReason === "function") {
+              await clearDenyReason();
+            }
             if (result.ok && acceptedCount > 0 && alreadyQueuedCount >= acceptedCount) {
               await flashBadge("=", "#64748b", 0);
             } else if (result.ok) {

@@ -4,7 +4,13 @@
 const assert = require("node:assert");
 const fs = require("node:fs");
 const path = require("node:path");
-const { PROTOCOL_VERSION, withVersion, describeHost } = require("./protocol.js");
+const {
+  PROTOCOL_VERSION,
+  withVersion,
+  describeHost,
+  isAmbiguousExchangeTimeout,
+  shouldResumePausedDownload,
+} = require("./protocol.js");
 
 // The extension and the app must agree on the protocol number.
 const ipc = fs.readFileSync(path.join(__dirname, "..", "src", "io", "ipc.rs"), "utf8");
@@ -35,5 +41,48 @@ assert.strictEqual(
 // No host at all.
 assert.strictEqual(describeHost({ ok: false, error: "Specified native messaging host not found." }).text, "Host offline");
 assert.strictEqual(describeHost(undefined).cls, "status err");
+
+// Protocol gate (R16 003): only an integer in [1, PROTOCOL_VERSION] is a clean
+// "Connected". protocol 1 is that clean case.
+assert.deepStrictEqual(
+  describeHost({ ok: true, error: null, protocol: 1, app_version: crateVersion }),
+  { text: `Connected · ${crateVersion}`, cls: "status ok", title: "" }
+);
+// Newer than this extension: warn/Update, mirroring the Rust ipc.rs guard
+// ("LeanGet answered with protocol {n}, this LeanGet speaks {v}; update LeanGet").
+{
+  const host = describeHost({ ok: true, error: null, protocol: 999, app_version: "9.9.9" });
+  assert.strictEqual(host.text, "Update LeanGet");
+  assert.strictEqual(host.cls, "status warn");
+  assert.strictEqual(
+    host.title,
+    `LeanGet answered with protocol 999, this LeanGet speaks ${PROTOCOL_VERSION}; update LeanGet`
+  );
+}
+// Zero / fractional protocols: older/unknown warn branch, never clean Connected.
+for (const bad of [0, 1.5]) {
+  const host = describeHost({ ok: true, error: null, protocol: bad, app_version: crateVersion });
+  assert.strictEqual(host.cls, "status warn", `protocol ${bad} must not read clean`);
+  assert.strictEqual(host.text, "Connected · update LeanGet");
+}
+
+// Resume decision (R16 001): ambiguous exchange timeout => never resume (the
+// host may have queued the download); definitive failure => resume; a
+// confirmed handoff / ok reply => no resume.
+const ambiguousResp = { ok: false, error: "Timed out waiting for LeanGet", ambiguous: true, exchangeTimeout: true };
+const definitiveResp = { ok: false, error: "Specified native messaging host not found." };
+assert.strictEqual(isAmbiguousExchangeTimeout(ambiguousResp), true);
+assert.strictEqual(isAmbiguousExchangeTimeout({ ok: false, exchangeTimeout: true }), true);
+assert.strictEqual(isAmbiguousExchangeTimeout(definitiveResp), false);
+assert.strictEqual(isAmbiguousExchangeTimeout(null), false);
+assert.strictEqual(shouldResumePausedDownload(ambiguousResp, false), false);
+assert.strictEqual(shouldResumePausedDownload(definitiveResp, false), true);
+assert.strictEqual(shouldResumePausedDownload({ ok: false, error: "nope" }, false), true);
+assert.strictEqual(shouldResumePausedDownload({ ok: true }, false), false);
+assert.strictEqual(shouldResumePausedDownload(definitiveResp, true), false);
+assert.strictEqual(shouldResumePausedDownload(null, true), false);
+// Nothing was dispatched before the failure (e.g. settings read failed): resume.
+assert.strictEqual(shouldResumePausedDownload(null, false), true);
+assert.strictEqual(shouldResumePausedDownload(undefined, false), true);
 
 console.log("protocol.test.js: ok");

@@ -167,8 +167,18 @@ async function sendNative(payload, timeoutMs = NATIVE_TIMEOUT_MS) {
   let timer;
   try {
     // A wedged host/app must not leave callers (and a paused browser download) waiting forever.
+    // Only THIS timer expiry is tagged ambiguous: by then the host process was started and
+    // the request may have crossed the pipe exchange (LeanGet may have queued it), whereas
+    // a `sendNativeMessage` rejection (host not found / disconnected) is a connect/discovery
+    // failure where nothing was dispatched. Callers must not treat the two alike
+    // (see `LeanGetProtocol.shouldResumePausedDownload`).
     const timeout = new Promise((_, reject) => {
-      timer = setTimeout(() => reject(new Error("Timed out waiting for LeanGet")), timeoutMs);
+      timer = setTimeout(() => {
+        const err = new Error("Timed out waiting for LeanGet");
+        err.exchangeTimeout = true;
+        err.ambiguous = true;
+        reject(err);
+      }, timeoutMs);
     });
     const response = await Promise.race([
       chrome.runtime.sendNativeMessage(NATIVE_HOST_NAME, LeanGetProtocol.withVersion(payload)),
@@ -176,9 +186,11 @@ async function sendNative(payload, timeoutMs = NATIVE_TIMEOUT_MS) {
     ]);
     return response ?? { ok: false, error: "Empty response from native host" };
   } catch (err) {
+    const ambiguous = !!(err && (err.exchangeTimeout === true || err.ambiguous === true));
     return {
       ok: false,
       error: err instanceof Error ? err.message : String(err),
+      ...(ambiguous ? { ambiguous: true, exchangeTimeout: true } : {}),
     };
   } finally {
     clearTimeout(timer);
@@ -260,7 +272,7 @@ async function isBadgeFeedbackEnabled() {
   return cachedSettings ? cachedSettings.badgeFeedback !== false : true;
 }
 
-async function flashBadgeUnlocked(text, color, acceptedCount) {
+async function flashBadgeUnlocked(text, color, acceptedCount, title) {
   if (!(await isBadgeFeedbackEnabled())) {
     await clearBadgeUnlocked();
     return;
@@ -269,6 +281,13 @@ async function flashBadgeUnlocked(text, color, acceptedCount) {
     Number.isFinite(acceptedCount) && acceptedCount > 0 ? Math.floor(acceptedCount) : 0;
   const count = delta > 0 ? await addToBadgeCount(delta) : await readBadgeCount();
   const isError = text === "ERR";
+  // Schedule the restore alarm first, in its own try, so a throwing action call
+  // below can never strand the flash (no alarm => ERR badge never restored).
+  try {
+    await chrome.alarms.create(CLEAR_BADGE_ALARM, { delayInMinutes: CLEAR_BADGE_DELAY_MINUTES });
+  } catch {
+    // Ignore alarm errors if alarms are unavailable.
+  }
   try {
     await chrome.action.setBadgeBackgroundColor({
       color: isError ? BADGE_ERROR_COLOR : color,
@@ -276,10 +295,15 @@ async function flashBadgeUnlocked(text, color, acceptedCount) {
     await chrome.action.setBadgeText({
       text: isError ? text : formatBadgeCount(count) || text,
     });
-    if (delta > 0) {
+    // A caller-supplied title (host-failure reason) is set here, inside the
+    // serialized badge operation, so a racing restore/clear cannot land after
+    // it and silently drop the reason. Without one, a counted flash keeps the
+    // queued-count title as before.
+    if (typeof title === "string" && title !== "") {
+      await chrome.action.setTitle({ title });
+    } else if (delta > 0) {
       await chrome.action.setTitle({ title: badgeTitleForCount(count) });
     }
-    await chrome.alarms.create(CLEAR_BADGE_ALARM, { delayInMinutes: CLEAR_BADGE_DELAY_MINUTES });
   } catch {
     // Ignore badge errors if action is unavailable.
   }
@@ -287,23 +311,28 @@ async function flashBadgeUnlocked(text, color, acceptedCount) {
 
 // `acceptedCount` is how many downloads this flash hands to LeanGet (0 for a pure error):
 // a partial batch increments by the accepted part but still shows the error flash.
-async function flashBadge(text, color, acceptedCount = 0) {
-  return withBadgeOperation(() => flashBadgeUnlocked(text, color, acceptedCount));
+// `title`, when given, is applied inside the same badge operation (see above).
+async function flashBadge(text, color, acceptedCount = 0, title) {
+  return withBadgeOperation(() => flashBadgeUnlocked(text, color, acceptedCount, title));
 }
 
 // UX-012: a bare "ERR" badge cannot say WHY the host send failed. The badge text stays
 // short, but the action title carries the protocol.js host text ("Update LeanGet" /
-// "Host offline") until the next popup open / successful flash resets it.
+// "Host offline") until the next popup open / successful flash resets it. The title is
+// passed INTO `flashBadge` so it is set inside the serialized badge operation, not raced
+// after it. An ambiguous exchange timeout gets the "check LeanGet" title instead: the
+// download may already be queued there, so nothing may claim the host is simply offline.
 async function flashHostFailure(resp) {
-  await flashBadge("ERR", "#dc2626");
-  try {
+  let title;
+  if (LeanGetProtocol.isAmbiguousExchangeTimeout(resp)) {
+    title = "LeanGet – check LeanGet";
+  } else {
     const hostState = LeanGetProtocol.describeHost(resp);
     if (hostState && hostState.text) {
-      await chrome.action.setTitle({ title: `LeanGet – ${hostState.text}` });
+      title = `LeanGet – ${hostState.text}`;
     }
-  } catch {
-    // Ignore badge title errors if action is unavailable.
   }
+  await flashBadge("ERR", "#dc2626", 0, title);
 }
 
 const LAST_DENY_REASON_KEY = "lastDenyReason";
@@ -324,6 +353,16 @@ async function rememberDenyReason(decisionArgs) {
   }
 }
 
+// A successful handoff supersedes the last denial: the popup must not keep
+// telling the user a download was "not taken" after downloads flow again.
+async function clearLastDenyReason() {
+  try {
+    await chrome.storage.session.remove(LAST_DENY_REASON_KEY);
+  } catch {
+    // Session storage unavailable: the stale notice simply survives this session.
+  }
+}
+
 async function restoreBadgeUnlocked() {
   try {
     if (!(await isBadgeFeedbackEnabled())) {
@@ -337,6 +376,9 @@ async function restoreBadgeUnlocked() {
       await chrome.action.setTitle({ title: badgeTitleForCount(count) });
     } else {
       await chrome.action.setBadgeText({ text: "" });
+      // Also drop any error/count title a flash left behind: resetting the
+      // title to the default (empty string) returns to the manifest title.
+      await chrome.action.setTitle({ title: "" });
     }
   } catch {
     // Ignore badge errors if action is unavailable.
@@ -443,6 +485,10 @@ chrome.downloads.onCreated.addListener(async (item) => {
   }
 
   let handedOff = false;
+  // Kept outside the try so the finally below can classify the outcome: an
+  // ambiguous exchange timeout (`ambiguous`/`exchangeTimeout` tag from
+  // `sendNative`) must NOT resume Chrome's copy (LeanGet may have queued it).
+  let nativeResp = null;
   try {
     let settings = cachedSettings;
     if (!settings) {
@@ -494,8 +540,10 @@ chrome.downloads.onCreated.addListener(async (item) => {
     };
 
     const resp = await sendNative(payload);
+    nativeResp = resp;
     if (resp && resp.ok === true) {
       handedOff = true;
+      await clearLastDenyReason();
       await dropBrowserDownload(item.id);
       // LG-R15-006: LeanGet already had this queued — the Chrome copy is
       // still dropped, but no green new-download badge/counter bump.
@@ -508,8 +556,14 @@ chrome.downloads.onCreated.addListener(async (item) => {
       await flashHostFailure(resp);
     }
   } finally {
-    if (pausedByUs && !handedOff) {
-      // Native host unavailable, disabled, below threshold, or settings read failed: resume Chrome.
+    // Resume Chrome's copy only on a definitive outcome (nothing dispatched:
+    // host unreachable, ineligible, settings read failed). On an ambiguous
+    // exchange timeout the download stays paused — LeanGet may already have
+    // queued it — and `flashHostFailure` has flashed ERR / "check LeanGet".
+    if (
+      pausedByUs &&
+      LeanGetProtocol.shouldResumePausedDownload(nativeResp, handedOff)
+    ) {
       try {
         await chrome.downloads.resume(item.id);
       } catch {}
@@ -538,6 +592,7 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
   });
 
   if (resp && resp.ok === true) {
+    await clearLastDenyReason();
     // LG-R15-006: deduped adds flash neutral, without the new-download bump.
     if (resp.already_queued === true || resp.alreadyQueued === true) {
       await flashBadge("=", "#64748b", 0);
@@ -566,6 +621,8 @@ const messageRouter = LeanGetRouter.createRouter({
   userAgent: navigator.userAgent || null,
   now: () => Date.now(),
   batchApi: LeanGetBatch,
+  // A fully successful batch supersedes the last recorded denial (popup notice).
+  clearDenyReason: clearLastDenyReason,
   // SEC-003: RB-35 locality comes from the live tab URL, not popup-supplied state.
   getTabUrl: async (tabId) => {
     try {
