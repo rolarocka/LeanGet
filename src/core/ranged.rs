@@ -972,6 +972,11 @@ impl DownloadEngine {
                             let mut bytes_this_attempt = 0u64;
                             let mut healthy_guard: Option<HealthyGuard> = None;
                             let mut pending: Option<PendingSegmentWrite> = None;
+                            // One pinned idle timer for the whole transfer, reset on each
+                            // chunk receipt, instead of a fresh timeout future per chunk.
+                            // The idle-deadline semantics are unchanged.
+                            let mut idle_sleep =
+                                Box::pin(tokio::time::sleep(read_idle_timeout));
 
                             loop {
                                 tokio::select! {
@@ -1011,25 +1016,25 @@ impl DownloadEngine {
                                             ));
                                         }
                                     }
-                                    chunk_res = tokio::time::timeout(read_idle_timeout, stream.next()) => {
-                                        let chunk_res = match chunk_res {
-                                            Ok(value) => value,
-                                            Err(_) => {
-                                                // Commit the bytes received so far before retrying;
-                                                // otherwise a trickling server makes no progress and
-                                                // the same bytes are downloaded forever.
-                                                drain_pending_write(&mut pending, &mut spare_buf)
-                                                    .await
-                                                    .map_err(AttemptFailure::Fatal)?;
-                                                flush_segment_buf(&file, &seg, &mut write_buf, &total_live)
-                                                    .await
-                                                    .map_err(AttemptFailure::Fatal)?;
-                                                return Err(AttemptFailure::Retry {
-                                                    msg: "read idle timeout".to_string(),
-                                                    delay: None,
-                                                });
-                                            }
-                                        };
+                                    _ = &mut idle_sleep => {
+                                        // Commit the bytes received so far before retrying;
+                                        // otherwise a trickling server makes no progress and
+                                        // the same bytes are downloaded forever.
+                                        drain_pending_write(&mut pending, &mut spare_buf)
+                                            .await
+                                            .map_err(AttemptFailure::Fatal)?;
+                                        flush_segment_buf(&file, &seg, &mut write_buf, &total_live)
+                                            .await
+                                            .map_err(AttemptFailure::Fatal)?;
+                                        return Err(AttemptFailure::Retry {
+                                            msg: "read idle timeout".to_string(),
+                                            delay: None,
+                                        });
+                                    }
+                                    chunk_res = stream.next() => {
+                                        idle_sleep
+                                            .as_mut()
+                                            .reset(tokio::time::Instant::now() + read_idle_timeout);
                                         let Some(chunk_res) = chunk_res else {
                                             break;
                                         };
@@ -1455,6 +1460,10 @@ impl DownloadEngine {
         let mut write_buf = Vec::with_capacity(WRITE_BUF_BYTES);
         let mut spare_buf = Vec::with_capacity(WRITE_BUF_BYTES);
         let mut pending: Option<PendingSingleStreamWrite> = None;
+        // One pinned idle timer for the whole transfer, reset on each chunk
+        // receipt, instead of a fresh timeout future per chunk. The
+        // idle-deadline semantics are unchanged.
+        let mut idle_sleep = Box::pin(tokio::time::sleep(self.read_idle_timeout));
 
         loop {
             // P-14: commit a finished in-flight write as soon as it lands instead of waiting for
@@ -1501,23 +1510,23 @@ impl DownloadEngine {
                         StopReason::Running | StopReason::CancelPostProcessing => {}
                     }
                 }
-                chunk_res = tokio::time::timeout(self.read_idle_timeout, stream.next()) => {
-                    let chunk_res = match chunk_res {
-                        Ok(value) => value,
-                        Err(_) => {
-                            drain_and_flush_single_stream(
-                                &file,
-                                &mut pending,
-                                &mut write_buf,
-                                &mut spare_buf,
-                                &mut offset,
-                                live_bytes,
-                            )
-                            .await?;
-                            item.downloaded_bytes = offset;
-                            return Err(TaskAbort::Failed("read idle timeout".to_string()));
-                        }
-                    };
+                _ = &mut idle_sleep => {
+                    drain_and_flush_single_stream(
+                        &file,
+                        &mut pending,
+                        &mut write_buf,
+                        &mut spare_buf,
+                        &mut offset,
+                        live_bytes,
+                    )
+                    .await?;
+                    item.downloaded_bytes = offset;
+                    return Err(TaskAbort::Failed("read idle timeout".to_string()));
+                }
+                chunk_res = stream.next() => {
+                    idle_sleep
+                        .as_mut()
+                        .reset(tokio::time::Instant::now() + self.read_idle_timeout);
                     let Some(chunk_res) = chunk_res else {
                         break;
                     };
