@@ -6,7 +6,8 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{
-    CloseHandle, HANDLE, HWND, LPARAM, LRESULT, POINT, WAIT_FAILED, WAIT_OBJECT_0, WPARAM,
+    CloseHandle, ERROR_SUCCESS, GetLastError, HANDLE, HWND, LPARAM, LRESULT, POINT, SetLastError,
+    WAIT_FAILED, WAIT_OBJECT_0, WPARAM,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{CreateEventW, INFINITE, SetEvent};
@@ -29,6 +30,9 @@ use windows::core::{PCWSTR, w};
 use crate::io::win32_window::SleepInhibitor;
 
 const TRAY_ICON_ID: u32 = 1;
+// Accepted residual: any local process that finds this hidden HWND can post
+// these `WM_APP` messages; effects stay limited to tray icon/menu/balloons
+// (shutdown is separately gated on our own stop flag).
 const WM_TRAY_CALLBACK: u32 = WM_APP + 1;
 const WM_TRAY_UPDATE: u32 = WM_APP + 2;
 const WM_TRAY_SHUTDOWN: u32 = WM_APP + 3;
@@ -540,11 +544,25 @@ fn run_tray_loop(
         // null check makes any late dispatch harmless. Skipped entirely when
         // WM_DESTROY already ran — a second DestroyWindow on a recycled HWND
         // value could hit a stranger's window.
-        if !shared.destroyed.load(Ordering::Acquire) && DestroyWindow(hwnd).is_err() {
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+        // Only reclaim the `Arc` once nothing can dereference the userdata pointer
+        // any more: either the window is destroyed, or the userdata was verifiably
+        // zeroed (its wndproc null-checks before borrowing). If zeroing fails, the
+        // window may still hold the raw pointer — leak the clone via `forget`
+        // instead of leaving a dangling pointer behind (mirrors the read-back
+        // verification at startup above).
+        let userdata_cleared =
+            shared.destroyed.load(Ordering::Acquire) || DestroyWindow(hwnd).is_ok() || {
+                SetLastError(ERROR_SUCCESS);
+                let previous = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                (previous != 0 || GetLastError() == ERROR_SUCCESS)
+                    && GetWindowLongPtrW(hwnd, GWLP_USERDATA) == 0
+            };
+        if userdata_cleared {
+            // Reclaim the `Arc` stored in `GWLP_USERDATA` directly (HWND may already be destroyed).
+            drop(Arc::from_raw(shared_ptr));
+        } else {
+            std::mem::forget(shared_ptr);
         }
-        // Reclaim the `Arc` stored in `GWLP_USERDATA` directly (HWND may already be destroyed).
-        drop(Arc::from_raw(shared_ptr));
     }
 }
 

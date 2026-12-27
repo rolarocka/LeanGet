@@ -144,35 +144,13 @@ pub(in crate::core) fn create_new_delete_capable(path: &Path) -> std::io::Result
 /// leaves the still-empty file to the staging cleanup.
 pub(in crate::core) fn delete_file_via_handle(file: &File) -> bool {
     #[cfg(windows)]
-    let deleted = delete_file_via_handle_windows(file);
+    let deleted = crate::io::win32_file::delete_via_handle(file);
     #[cfg(not(windows))]
     let deleted = {
         let _ = file;
         false
     };
     deleted
-}
-
-#[cfg(windows)]
-fn delete_file_via_handle_windows(file: &File) -> bool {
-    use std::os::windows::io::AsRawHandle;
-    use windows::Win32::Foundation::HANDLE;
-    use windows::Win32::Storage::FileSystem::{
-        FILE_DISPOSITION_INFO, FileDispositionInfo, SetFileInformationByHandle,
-    };
-    let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
-    let handle = HANDLE(file.as_raw_handle());
-    // SAFETY: `handle` is an open handle owned by `file` with `DELETE` access;
-    // `disposition` outlives the call and matches `FileDispositionInfo`'s layout.
-    unsafe {
-        SetFileInformationByHandle(
-            handle,
-            FileDispositionInfo,
-            (&raw const disposition).cast(),
-            std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32,
-        )
-    }
-    .is_ok()
 }
 
 /// Verifies that the file behind `file` really lives below `root`: compares the handle's
@@ -195,34 +173,9 @@ pub(in crate::core) fn verify_handle_inside_root(file: &File, root: &Path) -> bo
 
 #[cfg(windows)]
 fn verify_handle_inside_root_windows(file: &File, root: &Path) -> bool {
-    use std::os::windows::io::AsRawHandle;
-    use windows::Win32::Foundation::HANDLE;
-    use windows::Win32::Storage::FileSystem::FILE_NAME_NORMALIZED;
-    // FILE_NAME_NORMALIZED: the returned path resolves junctions and symlinks.
-    let mut buf = vec![0u16; 1024];
-    let handle = HANDLE(file.as_raw_handle());
-    let len = loop {
-        // SAFETY: `handle` is a valid open file handle owned by `file` for the call;
-        // `buf` is a writable UTF-16 buffer of `buf.len()` elements.
-        let written = unsafe {
-            windows::Win32::Storage::FileSystem::GetFinalPathNameByHandleW(
-                handle,
-                &mut buf,
-                FILE_NAME_NORMALIZED,
-            )
-        };
-        if written == 0 {
-            return false;
-        }
-        if (written as usize) < buf.len() {
-            break written as usize;
-        }
-        if buf.len() >= 32768 {
-            return false;
-        }
-        buf.resize((written as usize + 1).max(buf.len() * 2), 0);
+    let Some(final_file) = crate::io::win32_file::final_path_of(file) else {
+        return false;
     };
-    let final_file = String::from_utf16_lossy(&buf[..len]);
     let Ok(final_root) = fs::canonicalize(root) else {
         return false;
     };
@@ -700,9 +653,6 @@ pub(in crate::core) fn open_downloaded_archive_handle(path: &Path) -> std::io::R
 #[cfg(windows)]
 fn open_downloaded_archive_handle_windows(path: &Path) -> std::io::Result<File> {
     use std::os::windows::fs::OpenOptionsExt;
-    use std::os::windows::io::AsRawHandle;
-    use windows::Win32::Foundation::HANDLE;
-    use windows::Win32::Storage::FileSystem::BY_HANDLE_FILE_INFORMATION;
 
     const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
@@ -735,22 +685,12 @@ fn open_downloaded_archive_handle_windows(path: &Path) -> std::io::Result<File> 
     };
 
     let file = open(true)?;
-    let mut info = BY_HANDLE_FILE_INFORMATION::default();
-    // SAFETY: `file` is a valid open handle owned by this scope for the call; `info` is a
-    // valid out-parameter.
-    unsafe {
-        windows::Win32::Storage::FileSystem::GetFileInformationByHandle(
-            HANDLE(file.as_raw_handle()),
-            &mut info,
-        )
-    }
-    .map_err(std::io::Error::from)?;
-    if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT == 0 {
+    let attributes = crate::io::win32_file::file_attributes_of(&file)?;
+    if attributes & FILE_ATTRIBUTE_REPARSE_POINT == 0 {
         verify_inside_parent(&file)?;
         return Ok(file);
     }
-    let handle = HANDLE(file.as_raw_handle());
-    let tag = archive_reparse_tag_of(handle)?;
+    let tag = crate::io::win32_file::reparse_tag_of(&file)?;
     if tag == IO_REPARSE_TAG_SYMLINK || tag == IO_REPARSE_TAG_MOUNT_POINT {
         return Err(refuse_link());
     }
@@ -760,21 +700,16 @@ fn open_downloaded_archive_handle_windows(path: &Path) -> std::io::Result<File> 
             "archive path is an unsupported reparse point; refusing to follow it",
         ));
     }
-    let first_id = (
-        info.dwVolumeSerialNumber,
-        info.nFileIndexHigh,
-        info.nFileIndexLow,
-    );
+    let first_id = crate::io::win32_file::file_id_of(&file)?;
     drop(file);
     let reopened = open(false)?;
-    let reopened_handle = HANDLE(reopened.as_raw_handle());
-    if archive_file_id_of(reopened_handle)? != first_id {
+    if crate::io::win32_file::file_id_of(&reopened)? != first_id {
         return Err(std::io::Error::new(
             std::io::ErrorKind::AlreadyExists,
             "archive path changed identity while opening; refusing to follow it",
         ));
     }
-    let reopened_tag = archive_reparse_tag_of(reopened_handle)?;
+    let reopened_tag = crate::io::win32_file::reparse_tag_of(&reopened)?;
     if reopened_tag == IO_REPARSE_TAG_SYMLINK || reopened_tag == IO_REPARSE_TAG_MOUNT_POINT {
         return Err(refuse_link());
     }
@@ -788,38 +723,13 @@ fn open_downloaded_archive_handle_windows(path: &Path) -> std::io::Result<File> 
 /// when the final path cannot be read.
 #[cfg(windows)]
 fn verify_archive_handle_inside_parent(file: &File, archive_path: &Path) -> bool {
-    use std::os::windows::io::AsRawHandle;
-    use windows::Win32::Foundation::HANDLE;
-    use windows::Win32::Storage::FileSystem::FILE_NAME_NORMALIZED;
-
     let root = archive_path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    let mut buf = vec![0u16; 1024];
-    let handle = HANDLE(file.as_raw_handle());
-    let len = loop {
-        // SAFETY: `handle` is a valid open file handle owned by `file` for the call;
-        // `buf` is a writable UTF-16 buffer of `buf.len()` elements.
-        let written = unsafe {
-            windows::Win32::Storage::FileSystem::GetFinalPathNameByHandleW(
-                handle,
-                &mut buf,
-                FILE_NAME_NORMALIZED,
-            )
-        };
-        if written == 0 {
-            return false;
-        }
-        if (written as usize) < buf.len() {
-            break written as usize;
-        }
-        if buf.len() >= 32768 {
-            return false;
-        }
-        buf.resize((written as usize + 1).max(buf.len() * 2), 0);
+    let Some(final_file) = crate::io::win32_file::final_path_of(file) else {
+        return false;
     };
-    let final_file = String::from_utf16_lossy(&buf[..len]);
     let Ok(final_root) = fs::canonicalize(root) else {
         return false;
     };
@@ -836,46 +746,6 @@ fn verify_archive_handle_inside_parent(file: &File, archive_path: &Path) -> bool
 #[cfg(windows)]
 fn is_cloud_archive_tag(tag: u32) -> bool {
     tag & 0xFFFF_0FFF == 0x9000_001A
-}
-
-/// Reparse tag of an open handle, via `GetFileInformationByHandleEx`.
-#[cfg(windows)]
-fn archive_reparse_tag_of(handle: windows::Win32::Foundation::HANDLE) -> std::io::Result<u32> {
-    use windows::Win32::Storage::FileSystem::{
-        FILE_ATTRIBUTE_TAG_INFO, FileAttributeTagInfo, GetFileInformationByHandleEx,
-    };
-    let mut info = FILE_ATTRIBUTE_TAG_INFO::default();
-    // SAFETY: `handle` is a valid open file handle; `info` is a correctly sized
-    // out-parameter for `FileAttributeTagInfo`.
-    unsafe {
-        GetFileInformationByHandleEx(
-            handle,
-            FileAttributeTagInfo,
-            &mut info as *mut _ as *mut std::ffi::c_void,
-            std::mem::size_of_val(&info) as u32,
-        )
-    }
-    .map_err(std::io::Error::from)?;
-    Ok(info.ReparseTag)
-}
-
-/// `(volume serial, file index high, file index low)` of an open handle.
-#[cfg(windows)]
-fn archive_file_id_of(
-    handle: windows::Win32::Foundation::HANDLE,
-) -> std::io::Result<(u32, u32, u32)> {
-    use windows::Win32::Storage::FileSystem::{
-        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
-    };
-    let mut info = BY_HANDLE_FILE_INFORMATION::default();
-    // SAFETY: `handle` is a valid open file handle; `info` is a valid out-parameter
-    // for `GetFileInformationByHandle`.
-    unsafe { GetFileInformationByHandle(handle, &mut info) }.map_err(std::io::Error::from)?;
-    Ok((
-        info.dwVolumeSerialNumber,
-        info.nFileIndexHigh,
-        info.nFileIndexLow,
-    ))
 }
 
 fn extract_archive_with_limits_cancellable(
