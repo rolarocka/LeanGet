@@ -21,6 +21,7 @@
       userAgent,
       now,
       batchApi,
+      getTabUrl,
     } = deps;
 
     return function onMessage(message, sender, sendResponse) {
@@ -49,15 +50,37 @@
       if (message && message.type === "add_batch") {
         (async () => {
           try {
-            const rawItems = Array.isArray(message.items)
-              ? message.items.slice(0, batchApi.MAX_BATCH_ITEMS)
-              : [];
+            const allItems = Array.isArray(message.items) ? message.items : [];
+            const rawItems = allItems.slice(0, batchApi.MAX_BATCH_ITEMS);
+            // Items past the 200 cap are never attempted; report them so the popup can
+            // say so instead of silently looking like a partial host failure.
+            const droppedOverCap = Math.max(0, allItems.length - rawItems.length);
             // Mirror eligibility.js (RB-35 / LG-005): a public page must not route
             // loopback/LAN targets through the native helper via Batch Link Grabber.
-            const referrerIsLocal =
+            // Locality is derived from the LIVE tab URL (`getTabUrl` dep, backed by
+            // `chrome.tabs.get` in the worker), never from the popup-supplied
+            // `message.referrer`: any popup/content caller could otherwise claim a
+            // private referrer to smuggle loopback/LAN targets onto a public page.
+            // `message.referrer` is kept only as the payload's legacy referrer/log
+            // field below. Lookup failure/throw (tab closed, no tabId, dep absent)
+            // fails closed: treated as public, so private targets are dropped.
+            let referrerIsLocal = false;
+            if (
+              typeof getTabUrl === "function" &&
               typeof isLocalOrPrivateHost === "function" &&
-              isLocalOrPrivateHost(message.referrer || "");
+              typeof message.tabId === "number" &&
+              message.tabId >= 0
+            ) {
+              try {
+                const liveUrl = await getTabUrl(message.tabId);
+                referrerIsLocal =
+                  typeof liveUrl === "string" && liveUrl !== "" && isLocalOrPrivateHost(liveUrl);
+              } catch {
+                referrerIsLocal = false;
+              }
+            }
             const filteredEntries = [];
+            let droppedLocal = 0;
             for (const entry of rawItems) {
               if (!entry || !isHttpUrl(entry.url)) continue;
               if (
@@ -65,12 +88,18 @@
                 isLocalOrPrivateHost(entry.url) &&
                 !referrerIsLocal
               ) {
+                droppedLocal += 1;
                 continue;
               }
               filteredEntries.push(entry);
             }
             if (filteredEntries.length === 0) {
-              sendResponse({ ok: false, error: "No valid HTTP/HTTPS URLs selected" });
+              sendResponse({
+                ok: false,
+                error: "No valid HTTP/HTTPS URLs selected",
+                droppedLocal,
+                droppedOverCap,
+              });
               return;
             }
             // Resolve the cookie store once per batch instead of repeating
@@ -134,7 +163,7 @@
             } else {
               await flashBadge("ERR", "#dc2626", acceptedCount);
             }
-            sendResponse({ ...result, count: attemptedCount });
+            sendResponse({ ...result, count: attemptedCount, droppedLocal, droppedOverCap });
           } catch (err) {
             sendResponse({
               ok: false,

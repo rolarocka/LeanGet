@@ -291,6 +291,39 @@ async function flashBadge(text, color, acceptedCount = 0) {
   return withBadgeOperation(() => flashBadgeUnlocked(text, color, acceptedCount));
 }
 
+// UX-012: a bare "ERR" badge cannot say WHY the host send failed. The badge text stays
+// short, but the action title carries the protocol.js host text ("Update LeanGet" /
+// "Host offline") until the next popup open / successful flash resets it.
+async function flashHostFailure(resp) {
+  await flashBadge("ERR", "#dc2626");
+  try {
+    const hostState = LeanGetProtocol.describeHost(resp);
+    if (hostState && hostState.text) {
+      await chrome.action.setTitle({ title: `LeanGet – ${hostState.text}` });
+    }
+  } catch {
+    // Ignore badge title errors if action is unavailable.
+  }
+}
+
+const LAST_DENY_REASON_KEY = "lastDenyReason";
+
+// UX-012: remember only the two user-actionable eligibility denials (site paused,
+// RB-35 private target) in session storage for the popup's one-line notice.
+// Global-off / below-min-size / Alt-bypass denials stay silent by design.
+async function rememberDenyReason(decisionArgs) {
+  try {
+    const code = LeanGetEligibility.denyReason(decisionArgs);
+    if (code !== "site-paused" && code !== "private-target") return;
+    const text = LeanGetEligibility.denyReasonText(code);
+    if (text) {
+      await chrome.storage.session.set({ [LAST_DENY_REASON_KEY]: text });
+    }
+  } catch {
+    // Session storage unavailable: the download simply proceeds without the notice.
+  }
+}
+
 async function restoreBadgeUnlocked() {
   try {
     if (!(await isBadgeFeedbackEnabled())) {
@@ -369,7 +402,7 @@ chrome.downloads.onCreated.addListener(async (item) => {
 
   // Decide before pausing: pausing and resuming a download that LeanGet ignores can break
   // non-resumable transfers (single-use tokens) even though Chrome never hands it to us.
-  const eligibleBeforePause = LeanGetEligibility.shouldIntercept({
+  const decisionBeforePause = {
     settings: cachedSettings,
     targetUrl,
     referrer: item.referrer,
@@ -378,8 +411,10 @@ chrome.downloads.onCreated.addListener(async (item) => {
     tabId: item.tabId,
     now: Date.now(),
     altBypass,
-  });
+  };
+  const eligibleBeforePause = LeanGetEligibility.shouldIntercept(decisionBeforePause);
   if (!eligibleBeforePause) {
+    void rememberDenyReason(decisionBeforePause);
     return;
   }
 
@@ -425,7 +460,7 @@ chrome.downloads.onCreated.addListener(async (item) => {
         settings = await getSettings();
       }
     }
-    const eligible = LeanGetEligibility.shouldIntercept({
+    const decision = {
       settings,
       targetUrl,
       referrer: item.referrer,
@@ -434,8 +469,10 @@ chrome.downloads.onCreated.addListener(async (item) => {
       tabId: item.tabId,
       now: Date.now(),
       altBypass,
-    });
+    };
+    const eligible = LeanGetEligibility.shouldIntercept(decision);
     if (!eligible) {
+      await rememberDenyReason(decision);
       return;
     }
 
@@ -462,7 +499,7 @@ chrome.downloads.onCreated.addListener(async (item) => {
       await dropBrowserDownload(item.id);
       await flashBadge("↓", "#16a34a", 1);
     } else {
-      await flashBadge("ERR", "#dc2626");
+      await flashHostFailure(resp);
     }
   } finally {
     if (pausedByUs && !handedOff) {
@@ -497,7 +534,7 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
   if (resp && resp.ok === true) {
     await flashBadge("↓", "#16a34a", 1);
   } else {
-    await flashBadge("ERR", "#dc2626");
+    await flashHostFailure(resp);
   }
 });
 
@@ -518,5 +555,14 @@ const messageRouter = LeanGetRouter.createRouter({
   userAgent: navigator.userAgent || null,
   now: () => Date.now(),
   batchApi: LeanGetBatch,
+  // SEC-003: RB-35 locality comes from the live tab URL, not popup-supplied state.
+  getTabUrl: async (tabId) => {
+    try {
+      const tab = await chrome.tabs.get(tabId);
+      return tab && typeof tab.url === "string" ? tab.url : null;
+    } catch {
+      return null;
+    }
+  },
 });
 chrome.runtime.onMessage.addListener(messageRouter);

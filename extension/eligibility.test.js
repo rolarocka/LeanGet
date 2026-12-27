@@ -2,7 +2,7 @@
 
 // Node test for the pause-before-eligibility decision. Run: node extension/eligibility.test.js
 const assert = require("node:assert");
-const { normalizeHost, isLocalOrPrivateHost, shouldIntercept } = require("./eligibility.js");
+const { normalizeHost, isLocalOrPrivateHost, shouldIntercept, denyReason, denyReasonText } = require("./eligibility.js");
 
 const settings = { enabled: true, minSizeMB: 1, disabledSites: [] };
 
@@ -202,5 +202,37 @@ assert.strictEqual(
   false
 );
 assert.strictEqual(isLocalOrPrivateHost("not a url"), false);
+
+// UX-012 deny reasons: only site-paused / RB-35 (private-target) get popup text;
+// global-off, below-min-size and alt-bypass stay silent.
+assert.strictEqual(denyReason({ settings, targetUrl: "https://example.com/a.zip", totalBytes: 2 * 1024 * 1024, now: 1, altBypass: null }), null);
+assert.strictEqual(
+  denyReason({ settings: { ...settings, disabledSites: ["example.com"] }, targetUrl: "https://example.com/a.zip", totalBytes: 0, now: 1, altBypass: null }),
+  "site-paused"
+);
+assert.strictEqual(
+  denyReason({ settings, targetUrl: "http://192.168.1.10/a.zip", referrer: "https://public.example/", totalBytes: 0, now: 1, altBypass: null }),
+  "private-target"
+);
+assert.strictEqual(
+  denyReason({ settings: { ...settings, enabled: false }, targetUrl: "https://example.com/a.zip", totalBytes: 0, now: 1, altBypass: null }),
+  "global-off"
+);
+assert.strictEqual(
+  denyReason({ settings, targetUrl: "https://example.com/a.bin", totalBytes: 1, now: 1, altBypass: null }),
+  "below-min-size"
+);
+assert.strictEqual(
+  denyReason({ settings, targetUrl: "https://example.com/a.zip", tabId: 7, totalBytes: 0, now: 100, altBypass: bypass }),
+  "alt-bypass"
+);
+// Cold settings: intercepted defensively, so no deny reason.
+assert.strictEqual(denyReason({ settings: null, targetUrl: "https://example.com/a.zip", totalBytes: 1, now: 1, altBypass: null }), null);
+assert.strictEqual(denyReasonText("site-paused"), "this site is paused");
+assert.strictEqual(denyReasonText("private-target"), "local/private target from a public page");
+assert.strictEqual(denyReasonText("global-off"), "");
+assert.strictEqual(denyReasonText("below-min-size"), "");
+assert.strictEqual(denyReasonText("alt-bypass"), "");
+assert.strictEqual(denyReasonText(null), "");
 
 console.log("eligibility.test.js: ok");

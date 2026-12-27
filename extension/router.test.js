@@ -156,7 +156,12 @@ async function main() {
     const r = invoke(router, { type: "add_batch", items: [{ url: "ftp://bad/x" }] }, popup);
     assert.strictEqual(r.returned, true);
     await waitFor(() => r.called);
-    assert.deepStrictEqual(r.response, { ok: false, error: "No valid HTTP/HTTPS URLs selected" });
+    assert.deepStrictEqual(r.response, {
+      ok: false,
+      error: "No valid HTTP/HTTPS URLs selected",
+      droppedLocal: 0,
+      droppedOverCap: 0,
+    });
     assert.strictEqual(calls.gather.length, 0);
     assert.strictEqual(calls.native.length, 0);
   }
@@ -183,10 +188,18 @@ async function main() {
       .reduce((sum, entry) => sum + entry.payload.items.length, 0);
     assert.strictEqual(sent, batchApi.MAX_BATCH_ITEMS);
     assert.strictEqual(r.response.count, batchApi.MAX_BATCH_ITEMS);
+    assert.strictEqual(r.response.droppedOverCap, 250 - batchApi.MAX_BATCH_ITEMS);
+    assert.strictEqual(r.response.droppedLocal, 0);
   }
   // LG-005: PNA parity — public pages must not route loopback/LAN URLs through add_batch.
+  // SEC-003: locality comes from the LIVE tab URL (getTabUrl dep), asserted here.
   {
-    const { router, calls } = buildRouter();
+    const { router, calls } = buildRouter({
+      getTabUrl: async (tabId) => {
+        assert.strictEqual(tabId, 3);
+        return `https://${"public.example"}/page`;
+      },
+    });
     const loopbackUrl = `http://${"127.0.0.1"}:8080/secret.zip`;
     const lanUrl = `http://${"192.168.1.10"}/lan.zip`;
     const publicUrl = `https://${"public.example"}/ok.zip`;
@@ -211,9 +224,82 @@ async function main() {
     assert.strictEqual(add.payload.items.length, 1);
     assert.strictEqual(add.payload.items[0].url, publicUrl);
     assert.strictEqual(r.response.count, 1);
+    assert.strictEqual(r.response.droppedLocal, 2, "both private targets counted as droppedLocal");
+    assert.strictEqual(r.response.droppedOverCap, 0);
+  }
+  // SEC-003: a popup-supplied private message.referrer must NOT rescue private targets
+  // when the live tab is public; the referrer survives only as the payload log field.
+  {
+    const { router, calls } = buildRouter({
+      getTabUrl: async () => `https://${"public.example"}/page`,
+    });
+    const localTarget = `http://${"127.0.0.1"}:8080/local.zip`;
+    const publicUrl = `https://${"public.example"}/ok.zip`;
+    const r = invoke(
+      router,
+      {
+        type: "add_batch",
+        items: [
+          { url: localTarget, filename: "local.zip" },
+          { url: publicUrl, filename: "ok.zip" },
+        ],
+        tabId: 5,
+        incognito: false,
+        referrer: `http://${"127.0.0.1"}:3000/`,
+      },
+      popup
+    );
+    assert.strictEqual(r.returned, true);
+    await waitFor(() => r.called);
+    assert.deepStrictEqual(
+      calls.gather.map((c) => c.url),
+      [publicUrl],
+      "spoofed private message.referrer must be dropped when the live tab is public"
+    );
+    assert.strictEqual(r.response.droppedLocal, 1);
+    const add = calls.native.find((entry) => entry.payload.cmd === "add_batch");
+    assert.strictEqual(
+      add.payload.items[0].referrer,
+      `http://${"127.0.0.1"}:3000/`,
+      "message.referrer stays as the legacy payload/log field only"
+    );
+  }
+  // SEC-003: live lookup throwing (tab closed) fails closed to public.
+  {
+    const { router, calls } = buildRouter({
+      getTabUrl: async () => {
+        throw new Error("tab gone");
+      },
+    });
+    const localTarget = `http://${"192.168.1.10"}/lan.zip`;
+    const r = invoke(
+      router,
+      {
+        type: "add_batch",
+        items: [{ url: localTarget, filename: "lan.zip" }],
+        tabId: 6,
+        incognito: false,
+        referrer: `http://${"192.168.1.10"}/`,
+      },
+      popup
+    );
+    assert.strictEqual(r.returned, true);
+    await waitFor(() => r.called);
+    assert.deepStrictEqual(r.response, {
+      ok: false,
+      error: "No valid HTTP/HTTPS URLs selected",
+      droppedLocal: 1,
+      droppedOverCap: 0,
+    });
+    assert.strictEqual(calls.native.length, 0, "nothing may be sent when the live lookup throws");
   }
   {
-    const { router, calls } = buildRouter();
+    const { router, calls } = buildRouter({
+      getTabUrl: async (tabId) => {
+        assert.strictEqual(tabId, 4);
+        return `http://${"127.0.0.1"}:3000/`;
+      },
+    });
     const localTarget = `http://${"127.0.0.1"}:8080/local.zip`;
     const items = [{ url: localTarget, filename: "local.zip" }];
     const r = invoke(
@@ -230,6 +316,7 @@ async function main() {
     );
     assert.strictEqual(r.response.ok, true);
     assert.strictEqual(r.response.count, 1);
+    assert.strictEqual(r.response.droppedLocal, 0, "live private tab keeps same-zone targets");
   }
   // Cookie store resolution runs once per batch, not once per item.
   {

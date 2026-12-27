@@ -101,15 +101,19 @@
     return sameUrl(altBypass.url, targetUrl) || sameUrl(altBypass.url, downloadUrl);
   }
 
-  function shouldIntercept({ settings, targetUrl, downloadUrl, referrer, totalBytes, now, altBypass, tabId }) {
+  // Why a download is NOT intercepted, or `null` when it is. `shouldIntercept` is exactly
+  // `denyReason(...) === null`; the code lets the worker surface the two user-actionable
+  // denials (site paused, RB-35 private target) without inventing reasons for the silent
+  // ones (global off, below min size, Alt bypass). Order matters and matches the old chain.
+  function denyReason({ settings, targetUrl, downloadUrl, referrer, totalBytes, now, altBypass, tabId }) {
     if (altBypassApplies({ altBypass, tabId, targetUrl, downloadUrl, now })) {
-      return false;
+      return "alt-bypass";
     }
     if (settings === null || settings === undefined) {
-      return true;
+      return null;
     }
     if (!settings.enabled) {
-      return false;
+      return "global-off";
     }
     const disabledSites = Array.isArray(settings.disabledSites) ? settings.disabledSites : [];
     const referrerHost = normalizeHost(referrer || "");
@@ -118,24 +122,39 @@
       (referrerHost && disabledSites.includes(referrerHost)) ||
       (targetHost && disabledSites.includes(targetHost))
     ) {
-      return false;
+      return "site-paused";
     }
     // RB-35: a public page (or a download with no usable initiator) must not route a
     // loopback/LAN request through the native helper, which bypasses Chrome's own Private
     // Network Access policy. Leave those downloads to Chrome; explicit context-menu downloads
     // and same-zone (private -> private) downloads stay intercepted.
     if (isLocalOrPrivateHost(targetUrl || "") && !isLocalOrPrivateHost(referrer || "")) {
-      return false;
+      return "private-target";
     }
     const minBytes = Math.max(0, Number(settings.minSizeMB) || 0) * 1024 * 1024;
     // Unknown size (-1 in Chromium, or 0 in tests/fallbacks) is intercepted; only known-small downloads are skipped.
     if (typeof totalBytes === "number" && totalBytes > 0 && totalBytes < minBytes) {
-      return false;
+      return "below-min-size";
     }
-    return true;
+    return null;
   }
 
-  const api = { normalizeHost, isLocalOrPrivateHost, shouldIntercept, altBypassApplies };
+  function shouldIntercept(args) {
+    return denyReason(args) === null;
+  }
+
+  // Human text for the only two denials the popup surfaces ("Last download not taken: …").
+  // Every other code stays silent ("") so global-off/min-size denials never nag.
+  const DENY_REASON_TEXT = {
+    "site-paused": "this site is paused",
+    "private-target": "local/private target from a public page",
+  };
+
+  function denyReasonText(code) {
+    return DENY_REASON_TEXT[code] || "";
+  }
+
+  const api = { normalizeHost, isLocalOrPrivateHost, shouldIntercept, altBypassApplies, denyReason, denyReasonText };
   root.LeanGetEligibility = api;
   if (typeof module !== "undefined" && module.exports) {
     module.exports = api;
