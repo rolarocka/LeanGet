@@ -165,6 +165,7 @@ async fn check_latest_release_at(
     // The guarded-redirect loop does not carry the builder timeout onto
     // later hops, so send + body read share one explicit budget (LG-008):
     // prompt headers followed by a stalled body cannot hang unbounded.
+    let expected_origin = url::Url::parse(api_url).map(|u| u.origin());
     let body = tokio::time::timeout(std::time::Duration::from_secs(10), async {
         let resp = crate::core::http::send_with_origin_guarded_redirects(
             client,
@@ -172,6 +173,26 @@ async fn check_latest_release_at(
         )
         .await
         .map_err(|e| format!("Update check failed: {}", redact_log_text(&e.to_string())))?;
+        // LG-R20-006: the guarded-redirect loop follows same-scheme hops to
+        // ANY origin; release metadata is only trustworthy from the origin
+        // that was asked. A redirect chain ending on a foreign origin
+        // (different scheme/host/port) is rejected before the body is read,
+        // so a hostile redirector cannot feed a forged "latest release".
+        let actual_origin = resp.url().origin();
+        if expected_origin.as_ref() != Some(&actual_origin) {
+            crate::io::diag::note(&format!(
+                "update check: release metadata redirected to a different origin (expected {}, got {})",
+                expected_origin
+                    .as_ref()
+                    .map(|o| o.ascii_serialization())
+                    .unwrap_or_else(|| "<invalid api url>".to_string()),
+                actual_origin.ascii_serialization()
+            ));
+            return Err(
+                "Update check failed: release metadata redirected to a different origin"
+                    .to_string(),
+            );
+        }
         if !resp.status().is_success() {
             return Err(format!(
                 "GitHub returned HTTP {}{}",
@@ -407,6 +428,48 @@ mod tests {
             " (release assets must be public)"
         );
         assert_eq!(status_hint(reqwest::StatusCode::INTERNAL_SERVER_ERROR), "");
+    }
+
+    // LG-R20-006: a redirect chain that ends on a different origin (here a
+    // second loopback port) is rejected before the body is read — even when
+    // the foreign origin serves perfectly valid strict v9.9.9 JSON, no
+    // UpdateInfo (and therefore no prompt) may come out of it. The existing
+    // same-origin redirect test above covers the still-accepted path.
+    #[tokio::test]
+    async fn update_check_rejects_redirect_to_a_different_origin() {
+        use crate::core::http::build_redirectless_http_client;
+        use crate::core::test_support::{Handler, ParsedReq, Step, head_ok, spawn_script_server};
+        use std::sync::Arc;
+
+        let body: Vec<u8> =
+            br#"{"tag_name":"v9.9.9","html_url":"https://github.com/rolarocka/LeanGet/releases/tag/v9.9.9"}"#
+                .to_vec();
+        let foreign_body = body.clone();
+        let (foreign_url, _log2, foreign_server) =
+            spawn_script_server(Arc::new(move |_req: &ParsedReq| {
+                vec![
+                    Step::Write(head_ok(foreign_body.len(), "")),
+                    Step::Write(foreign_body.clone()),
+                ]
+            }) as Handler)
+            .await;
+
+        let redirect = format!(
+            "HTTP/1.1 302 Found\r\nLocation: {foreign_url}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        )
+        .into_bytes();
+        let (url, _log, server) = spawn_script_server(Arc::new(move |_req: &ParsedReq| {
+            vec![Step::Write(redirect.clone())]
+        }) as Handler)
+        .await;
+
+        let client = build_redirectless_http_client(None).expect("client");
+        let err = check_latest_release_at(&client, &url, "0.1.0")
+            .await
+            .expect_err("cross-origin redirect must be rejected despite valid v9.9.9 JSON");
+        assert!(err.contains("different origin"), "unexpected error: {err}");
+        server.abort();
+        foreign_server.abort();
     }
 
     #[test]
