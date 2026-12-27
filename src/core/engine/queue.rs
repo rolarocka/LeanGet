@@ -134,6 +134,9 @@ impl DownloadEngine {
             .unwrap_or(initial_name);
         let part_path = part_path_for(&target_path);
         let meta_path = meta_path_for(&target_path);
+        // LG-R13-013: warn-only surface for an overlong download target while
+        // long paths are disabled; creation/outcome semantics are unchanged.
+        crate::io::long_path::note_if_overlong_path(&target_path);
 
         let cookies = req
             .cookies

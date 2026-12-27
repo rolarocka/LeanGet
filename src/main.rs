@@ -495,6 +495,16 @@ fn main() -> ExitCode {
         }
     }
 
+    // LG-R13-013: once per startup, warn when the system-wide long-path
+    // policy is off so >260-unit target paths may fail later (paths are not
+    // shortened in this slice).
+    if !leanget::io::long_path::long_paths_enabled() {
+        diag::note(
+            "WARNING: Windows long paths are disabled (LongPathsEnabled missing/0); \
+             target paths over 260 UTF-16 units may fail",
+        );
+    }
+
     let show_dialog = cli.smoke_exit_ms.is_none();
     let runtime = match build_engine_runtime() {
         Ok(runtime) => runtime,
