@@ -104,6 +104,15 @@ fn parse_cli_args_from(mut args: impl Iterator<Item = String>) -> CliArgs {
     }
 }
 
+/// LG-R18-003: a smoke run (`--smoke-exit-ms`, including 0) skips the
+/// single-instance claim, so it can run parallel to a live primary on the
+/// same config/state files. It must therefore never intake downloads or
+/// persist anything: a write here is last-writer-wins against the primary.
+/// Pure predicate over the parsed smoke flag so every gate agrees.
+fn smoke_suppresses_intake_and_flush(smoke_exit_ms: Option<u64>) -> bool {
+    smoke_exit_ms.is_some()
+}
+
 /// Outcome of the single-instance gate.
 enum InstanceRole {
     /// This process owns the IPC pipe and must run the application.
@@ -601,6 +610,9 @@ fn main() -> ExitCode {
     }
 
     let show_dialog = cli.smoke_exit_ms.is_none();
+    // LG-R18-003: in smoke mode every intake/persist site below checks this
+    // flag instead of re-deriving it (see `smoke_suppresses_intake_and_flush`).
+    let smoke_suppress_writes = smoke_suppresses_intake_and_flush(cli.smoke_exit_ms);
     let runtime = match build_engine_runtime() {
         Ok(runtime) => runtime,
         Err(err) => {
@@ -646,11 +658,18 @@ fn main() -> ExitCode {
         engine.sweep_stale_download_artifacts();
     }
 
+    // LG-R18-003: a smoke run never intakes a CLI URL. It holds no
+    // single-instance claim, so the queued row (and the state flush at quit)
+    // would clobber a live primary's state.toml last-writer-wins.
     if let Some(url) = cli.initial_url {
-        let _ = engine.add_download(AddDownloadRequest {
-            url,
-            ..Default::default()
-        });
+        if smoke_suppress_writes {
+            diag::note("smoke: ignoring CLI download URL (smoke runs never intake downloads)");
+        } else {
+            let _ = engine.add_download(AddDownloadRequest {
+                url,
+                ..Default::default()
+            });
+        }
     }
 
     // `--tray` also applies to smoke runs (LG-009 tray smoke): a smoke run must be able to
@@ -687,7 +706,9 @@ fn main() -> ExitCode {
     for notice in startup_corrupt_notices {
         shared.notify_corrupt_backup(notice.kind, notice.backup_path);
     }
-    if had_staged_notices {
+    // LG-R18-003: never mark config dirty from a smoke run; the drained
+    // pending list stays in config.toml and the next primary re-delivers it.
+    if had_staged_notices && !smoke_suppress_writes {
         shared.config_persister.mark_dirty();
     }
 
@@ -1093,7 +1114,11 @@ fn main() -> ExitCode {
                         }
                     }
                 }
-                if last_schedule_tick.elapsed() >= Duration::from_secs(30) {
+                // LG-R18-003: the schedule tick can start queued downloads
+                // (and persist their progress); a smoke run must stay inert
+                // even past the first 30 s tick, like resume/sweep above.
+                if !smoke_suppress_writes && last_schedule_tick.elapsed() >= Duration::from_secs(30)
+                {
                     last_schedule_tick = std::time::Instant::now();
                     shared_monitor.engine.tick_schedule();
                 }
@@ -1166,12 +1191,17 @@ fn main() -> ExitCode {
     if let Some(server) = &ipc_server {
         server.begin_shutdown();
     }
-    if shared.config_snapshot().auto_clear_completed_on_exit {
+    // LG-R18-003: clear_completed and pause_all both mark state dirty
+    // (request_persist_state); in smoke mode they are pure clobber risk
+    // against a parallel primary, and there is no transfer to pause.
+    if !smoke_suppress_writes && shared.config_snapshot().auto_clear_completed_on_exit {
         engine.clear_completed();
     }
     engine.begin_shutdown();
     let shutdown_deadline = Instant::now() + QUIT_TOTAL_BUDGET;
-    engine.pause_all();
+    if !smoke_suppress_writes {
+        engine.pause_all();
+    }
     engine.wait_for_active_tasks(QUIT_GRACE);
     if engine.snapshot().running_tasks > 0 {
         diag::note("quit: work still running after the grace period; it resumes at the next start");
@@ -1189,7 +1219,14 @@ fn main() -> ExitCode {
             );
         }
     }
-    if let Err(err) = shared.flush_config() {
+    // LG-R18-003: a smoke run holds no single-instance claim; persisting
+    // config or state here would be last-writer-wins against a live
+    // primary. The persister threads still shut down cleanly below (and
+    // on drop) and write nothing while no dirty mark reached them.
+    if smoke_suppress_writes {
+        diag::note("smoke: skipping final config/state flush (parallel-instance clobber guard)");
+    }
+    if !smoke_suppress_writes && let Err(err) = shared.flush_config() {
         diag::note(&format!(
             "final config save failed: {}",
             redact_log_text(&err)
@@ -1212,7 +1249,7 @@ fn main() -> ExitCode {
     )) {
         diag::note("quit: relink still running after the bounded wait; flushing anyway");
     }
-    if let Err(err) = engine.flush_state() {
+    if !smoke_suppress_writes && let Err(err) = engine.flush_state() {
         diag::note(&format!(
             "final state save failed: {}",
             redact_log_text(&err)
@@ -1945,5 +1982,14 @@ mod tests {
             Some("https://example.com/a.zip")
         );
         assert!(!cli.register_native_host);
+    }
+
+    // LG-R18-003: every smoke duration (including an immediate 0) suppresses
+    // intake and persistence; only a non-smoke run may write.
+    #[test]
+    fn smoke_suppresses_intake_and_flush_only_for_smoke_runs() {
+        assert!(smoke_suppresses_intake_and_flush(Some(0)));
+        assert!(smoke_suppresses_intake_and_flush(Some(1200)));
+        assert!(!smoke_suppresses_intake_and_flush(None));
     }
 }
