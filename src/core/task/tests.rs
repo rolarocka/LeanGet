@@ -300,6 +300,25 @@ fn startup_sweep_keeps_planted_symlink_claim_and_placeholder_targets() {
     set_age(&victim_claim, old);
     let link_claim = dir.join("a.bin.leanget.claim");
     std::os::windows::fs::symlink_file(&victim_claim, &link_claim).expect("plant claim symlink");
+    // R12: age the links themselves (nofollow — `set_age` above only aged the
+    // targets), so their survival can only be attributed to the reparse
+    // guard, not to a still-fresh link mtime.
+    fs::set_times_nofollow(
+        &link_claim,
+        fs::FileTimes::new().set_modified(SystemTime::now() - old),
+    )
+    .expect("age planted claim link");
+    let link_age = SystemTime::now()
+        .duration_since(
+            fs::symlink_metadata(&link_claim)
+                .and_then(|m| m.modified())
+                .expect("link mtime"),
+        )
+        .expect("link mtime in the past");
+    assert!(
+        link_age >= STALE_DOWNLOAD_ARTIFACT_AGE,
+        "planted link itself must be aged past the sweep threshold (aged {link_age:?})"
+    );
 
     let real_claim = dir.join("b.bin.leanget.claim");
     fs::write(
@@ -314,6 +333,22 @@ fn startup_sweep_keeps_planted_symlink_claim_and_placeholder_targets() {
     let link_placeholder = dir.join("b.bin");
     std::os::windows::fs::symlink_file(&victim_placeholder, &link_placeholder)
         .expect("plant placeholder symlink");
+    fs::set_times_nofollow(
+        &link_placeholder,
+        fs::FileTimes::new().set_modified(SystemTime::now() - old),
+    )
+    .expect("age planted placeholder link");
+    let placeholder_link_age = SystemTime::now()
+        .duration_since(
+            fs::symlink_metadata(&link_placeholder)
+                .and_then(|m| m.modified())
+                .expect("link mtime"),
+        )
+        .expect("link mtime in the past");
+    assert!(
+        placeholder_link_age >= STALE_DOWNLOAD_ARTIFACT_AGE,
+        "planted placeholder link itself must be aged past the sweep threshold (aged {placeholder_link_age:?})"
+    );
 
     sweep_stale_download_artifacts(&dir);
 

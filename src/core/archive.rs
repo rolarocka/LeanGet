@@ -674,7 +674,16 @@ fn open_downloaded_archive_handle_windows(path: &Path) -> std::io::Result<File> 
         opts.open(path)
     };
     let verify_inside_parent = |handle_file: &File| -> std::io::Result<()> {
-        if verify_archive_handle_inside_parent(handle_file, path) {
+        // P21 unified with fixF (R12): one fail-closed, separator-boundary
+        // final-path check (`verify_handle_inside_root_windows`) serves both
+        // callers; here the root is the archive's parent folder (falling back
+        // to "." when the path has no non-empty parent, as the deleted
+        // `verify_archive_handle_inside_parent` duplicate did).
+        let root = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        if verify_handle_inside_root_windows(handle_file, root) {
             Ok(())
         } else {
             Err(std::io::Error::new(
@@ -715,30 +724,6 @@ fn open_downloaded_archive_handle_windows(path: &Path) -> std::io::Result<File> 
     }
     verify_inside_parent(&reopened)?;
     Ok(reopened)
-}
-
-/// Verifies that the file behind `file` really lives below `archive_path`'s parent
-/// folder: compares the handle's final (junction-resolved) path against the parent's
-/// canonical path via `GetFinalPathNameByHandleW` (`FILE_NAME_NORMALIZED`). Fails closed
-/// when the final path cannot be read.
-#[cfg(windows)]
-fn verify_archive_handle_inside_parent(file: &File, archive_path: &Path) -> bool {
-    let root = archive_path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let Some(final_file) = crate::io::win32_file::final_path_of(file) else {
-        return false;
-    };
-    let Ok(final_root) = fs::canonicalize(root) else {
-        return false;
-    };
-    let root_text = final_root
-        .to_string_lossy()
-        .trim_end_matches('\\')
-        .to_lowercase();
-    let file_text = final_file.to_lowercase();
-    file_text.starts_with(&root_text) && file_text[root_text.len()..].starts_with('\\')
 }
 
 /// Microsoft cloud-filter reparse tags (`IO_REPARSE_TAG_CLOUD*`): masking bits 12-15
@@ -1105,6 +1090,54 @@ mod tests {
             "extraction must yield the opened handle's bytes, not the swapped path's"
         );
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Measurement harness for MED-4 (R12 stretch): wall time of the sha256
+    /// verdict hash plus extraction on a synthetic zip fixture, so a PC-side
+    /// run can attribute hash-vs-extract cost before any optimization.
+    /// Patterned (highly compressible) payload: timings cover the pipeline
+    /// mechanics, not deflate's worst case.
+    /// Run with: cargo test --release --lib measure_hash_extract_cost -- --ignored --nocapture
+    #[test]
+    #[ignore = "measurement harness; run with --ignored --nocapture"]
+    fn measure_hash_extract_cost() {
+        let dir = fresh_dir("hash_extract_measure");
+        for (files, bytes_each) in [(4usize, 256 * 1024usize), (16, 1024 * 1024)] {
+            let owned: Vec<(String, Vec<u8>)> = (0..files)
+                .map(|i| {
+                    let mut data = vec![0u8; bytes_each];
+                    for (j, b) in data.iter_mut().enumerate() {
+                        *b = ((i * 31 + j * 7) % 251) as u8;
+                    }
+                    (format!("entry-{i}.bin"), data)
+                })
+                .collect();
+            let refs: Vec<(&str, &[u8])> = owned
+                .iter()
+                .map(|(name, data)| (name.as_str(), data.as_slice()))
+                .collect();
+            let zip_path = dir.join(format!("bundle-{files}x{bytes_each}.zip"));
+            write_test_zip(&zip_path, &refs, &[]);
+            let zip_bytes = fs::metadata(&zip_path).expect("zip metadata").len();
+
+            let hash_start = std::time::Instant::now();
+            let hash = crate::core::hash::compute_sha256_hex(&zip_path).expect("hash zip");
+            let hash_elapsed = hash_start.elapsed();
+
+            let extract_start = std::time::Instant::now();
+            let outcome = extract_archive_safely(&zip_path, None).expect("extract zip");
+            let extract_elapsed = extract_start.elapsed();
+
+            assert!(outcome.extracted, "synthetic zip must extract");
+            assert_eq!(hash.len(), 64, "sha256 hex digest");
+            println!(
+                "MED-4 measure: entries={files} bytes_each={bytes_each} zip_bytes={zip_bytes} \
+                 hash={hash_elapsed:?} extract={extract_elapsed:?} total={:?}",
+                hash_elapsed + extract_elapsed
+            );
+            let _ = fs::remove_file(&zip_path);
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 

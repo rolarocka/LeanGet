@@ -169,6 +169,28 @@ try {
             Remove-Item -LiteralPath $smoke -Recurse -Force -ErrorAction SilentlyContinue
         }
     }
+    # Static-CRT import scan (LG-R11-009, mirrors release.yml 'Check static C runtime'):
+    # fail if a release exe textually imports the dynamic MSVC runtime, i.e. the
+    # crt-static setting in .cargo/config.toml was not applied to this build.
+    Invoke-QuietGate 'crt-static' {
+        $crtFailed = $false
+        foreach ($exe in 'leanget.exe', 'leanget-host.exe') {
+            $exePath = "target\release\$exe"
+            if (-not (Test-Path -LiteralPath $exePath)) {
+                Write-Output "crt-static: $exe missing at $exePath (release build did not produce it)"
+                $crtFailed = $true
+                continue
+            }
+            $text = [Text.Encoding]::Latin1.GetString([IO.File]::ReadAllBytes($exePath))
+            foreach ($dll in 'VCRUNTIME140.dll', 'VCRUNTIME140_1.dll', 'MSVCP140.dll') {
+                if ($text.Contains($dll)) {
+                    Write-Output "crt-static: $exe imports $dll (crt-static not applied; mirrors release.yml)"
+                    $crtFailed = $true
+                }
+            }
+        }
+        $global:LASTEXITCODE = $(if ($crtFailed) { 9 } else { 0 })
+    }
 } finally {
     Pop-Location
 }

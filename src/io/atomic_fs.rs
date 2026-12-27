@@ -1168,6 +1168,25 @@ mod tests {
         set_age(&victim, Duration::from_secs(3 * 3600));
         let link = dir.join("state.toml.tmp.99997.3");
         std::os::windows::fs::symlink_file(&victim, &link).expect("plant symlink");
+        // R12: age the link itself (nofollow — plain `set_age` would follow to
+        // the victim), so the link's survival can only be attributed to the
+        // reparse guard, not to its mtime still being fresh.
+        fs::set_times_nofollow(
+            &link,
+            fs::FileTimes::new().set_modified(SystemTime::now() - Duration::from_secs(3 * 3600)),
+        )
+        .expect("age planted link");
+        let link_age = SystemTime::now()
+            .duration_since(
+                fs::symlink_metadata(&link)
+                    .and_then(|m| m.modified())
+                    .expect("link mtime"),
+            )
+            .expect("link mtime in the past");
+        assert!(
+            link_age >= STALE_TMP_AGE,
+            "planted link itself must be aged past the sweep threshold (aged {link_age:?})"
+        );
         let stale = dir.join("state.toml.tmp.99996.4");
         fs::write(&stale, b"partial").expect("seed tmp");
         set_age(&stale, Duration::from_secs(3 * 3600));
