@@ -2,6 +2,8 @@
 //! closed/replaced preview, and the watch sender cancels in-flight Range requests on close.
 
 use std::collections::HashSet;
+use std::ops::Range;
+use std::sync::Arc;
 
 use gpui::{Task, UniformListScrollHandle};
 use reqwest::header::HeaderMap;
@@ -106,12 +108,15 @@ impl ZipPreview {
     }
 
     /// The sanitized, deduped final relative path for the entry at `index`, or the raw
-    /// archive name when no fate was computed (LG-R13-008).
-    pub(crate) fn entry_display_name(&self, index: usize) -> Option<String> {
+    /// archive name when no fate was computed (LG-R13-008). The precomputed path is an
+    /// `Arc<str>` refcount clone, never a fresh `String` copy (LG-R16-010).
+    pub(crate) fn entry_display_name(&self, index: usize) -> Option<Arc<str>> {
         if let Some(info) = self.preview_infos.get(index) {
             return Some(info.display_path.clone());
         }
-        self.entries.get(index).map(|entry| entry.name.clone())
+        self.entries
+            .get(index)
+            .map(|entry| Arc::from(entry.name.as_str()))
     }
 
     /// The unselectable reason for the entry at `index`, if one was computed.
@@ -119,6 +124,29 @@ impl ZipPreview {
         self.preview_infos
             .get(index)
             .and_then(|info| info.unselectable_reason)
+    }
+
+    /// Per-row projection of `range` for the `overlays.rs` row processor
+    /// (LG-R16-010): Copy scalars plus an `Arc<str>` display-name refcount per
+    /// visible row, so rendering never clones a full [`RemoteZipEntry`] or a
+    /// display-path `String` per frame. Indices without an entry are skipped,
+    /// exactly as the former `filter_map` clone in the processor did.
+    pub(crate) fn row_projections(&self, range: Range<usize>) -> Vec<ZipPreviewRowProjection> {
+        range
+            .filter_map(|index| {
+                let entry = self.entries.get(index)?;
+                Some(ZipPreviewRowProjection {
+                    index,
+                    uncompressed_size: entry.uncompressed_size,
+                    checked: self.selected.contains(&index),
+                    selectable: self.entry_selectable(index),
+                    display_name: self
+                        .entry_display_name(index)
+                        .unwrap_or_else(|| Arc::from(entry.name.as_str())),
+                    unselectable_reason: self.entry_unselectable_reason(index),
+                })
+            })
+            .collect()
     }
 
     pub(crate) fn selected_entries(&self) -> Vec<RemoteZipEntry> {
@@ -149,6 +177,19 @@ impl ZipPreview {
     fn cancel(&self) {
         self.cancel_tx.send_replace(());
     }
+}
+
+/// One visible preview row's render inputs (LG-R16-010), projected by
+/// [`ZipPreview::row_projections`] before the row closure runs so the closure
+/// holds no borrow of the preview state and clones no entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ZipPreviewRowProjection {
+    pub(crate) index: usize,
+    pub(crate) uncompressed_size: u64,
+    pub(crate) checked: bool,
+    pub(crate) selectable: bool,
+    pub(crate) display_name: Arc<str>,
+    pub(crate) unselectable_reason: Option<&'static str>,
 }
 
 /// Inline label shown next to an unselectable preview row (LG-R15-004a), e.g.
@@ -347,6 +388,68 @@ mod tests {
         assert!(preview.selected.is_empty());
         preview.select_all();
         assert_eq!(preview.selected, HashSet::from([1, 2]));
+    }
+
+    // LG-R16-010: the row projection carries Copy scalars plus the shared display
+    // path (no entry clone), skips indices without entries, and shares the
+    // allocation with `preview_infos`.
+    #[test]
+    fn row_projections_carry_scalars_and_shared_display_names() {
+        let mut controller = ZipPreviewController::new();
+        let (_, _) = controller.open("u".into(), "a.zip".into(), HeaderMap::new());
+        let preview = controller.current_mut().expect("preview");
+        preview.set_entries(vec![
+            entry("../evil.txt", true),
+            entry("a.txt", true),
+            entry("a.txt", true),
+        ]);
+        preview.entries[0].uncompressed_size = 10;
+        preview.entries[1].uncompressed_size = 20;
+        preview.entries[2].uncompressed_size = 30;
+        preview.selected.insert(2);
+        let rows = preview.row_projections(0..3);
+        assert_eq!(
+            rows,
+            vec![
+                ZipPreviewRowProjection {
+                    index: 0,
+                    uncompressed_size: 10,
+                    checked: false,
+                    selectable: false,
+                    display_name: Arc::from("../evil.txt"),
+                    unselectable_reason: Some("Unsafe path"),
+                },
+                ZipPreviewRowProjection {
+                    index: 1,
+                    uncompressed_size: 20,
+                    checked: false,
+                    selectable: true,
+                    display_name: Arc::from("a.txt"),
+                    unselectable_reason: None,
+                },
+                ZipPreviewRowProjection {
+                    index: 2,
+                    uncompressed_size: 30,
+                    checked: true,
+                    selectable: true,
+                    display_name: Arc::from("a (1).txt"),
+                    unselectable_reason: None,
+                },
+            ]
+        );
+        assert!(Arc::ptr_eq(
+            &rows[1].display_name,
+            &preview.preview_infos[1].display_path
+        ));
+        assert_eq!(
+            preview
+                .row_projections(1..3)
+                .iter()
+                .map(|row| row.index)
+                .collect::<Vec<_>>(),
+            vec![1, 2]
+        );
+        assert!(preview.row_projections(3..5).is_empty());
     }
 
     // LG-R15-004a: the visible inline reason label.

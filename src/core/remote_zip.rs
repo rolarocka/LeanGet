@@ -3,6 +3,7 @@ use std::fs::{self, OpenOptions};
 use std::future::Future;
 use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -108,7 +109,7 @@ pub struct PreviewEntryInfo {
     /// already contains a file with this name, extraction's claim loop will add its
     /// ` (1)` suffix on disk. The raw archive name when the target is unsafe, so the
     /// user sees what the archive claimed.
-    pub display_path: String,
+    pub display_path: Arc<str>,
     /// `Some(reason)` when the entry must not be selectable in the preview.
     pub unselectable_reason: Option<&'static str>,
 }
@@ -328,10 +329,10 @@ pub fn preview_entry_infos(entries: &[RemoteZipEntry]) -> Vec<PreviewEntryInfo> 
         .iter()
         .map(|entry| {
             let target = safe_archive_target(Path::new(""), Path::new(&entry.name));
-            let display_path = target
+            let display_path: Arc<str> = target
                 .as_ref()
-                .map(|path| path.to_string_lossy().into_owned())
-                .unwrap_or_else(|| entry.name.clone());
+                .map(|path| path.to_string_lossy().into_owned().into())
+                .unwrap_or_else(|| Arc::from(entry.name.as_str()));
             let inherent = inherent_unselectable_reason(entry);
             if inherent.is_some() {
                 return PreviewEntryInfo {
@@ -360,7 +361,7 @@ pub fn preview_entry_infos(entries: &[RemoteZipEntry]) -> Vec<PreviewEntryInfo> 
             dedup.register_claimed(&claimed);
             accepted_total = accepted_total.saturating_add(entry.uncompressed_size);
             PreviewEntryInfo {
-                display_path: claimed.to_string_lossy().into_owned(),
+                display_path: claimed.to_string_lossy().into_owned().into(),
                 unselectable_reason: None,
             }
         })
