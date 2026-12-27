@@ -475,7 +475,8 @@ fn main() -> ExitCode {
     let cfg_path = config_path();
     let st_path = state_path();
     let (config, config_corruption) = Config::load_from_with_notice(&cfg_path);
-    let (persisted, state_corruption) = PersistedState::load_from_with_notice(&st_path);
+    let (persisted, state_corruption, seal_seed) =
+        PersistedState::load_from_with_notice_and_seal_seed(&st_path);
     // LG-R13-010: a corrupt config/state file was backed up as `.corrupt`
     // and defaults/empty state loaded; the next save overwrites the
     // original path. Surface it loudly here (diag log + stderr) — there
@@ -513,7 +514,13 @@ fn main() -> ExitCode {
         }
     };
 
-    let engine = match DownloadEngine::new(runtime.handle().clone(), &config, persisted, st_path) {
+    let engine = match DownloadEngine::new_with_seal_seed(
+        runtime.handle().clone(),
+        &config,
+        persisted,
+        st_path,
+        seal_seed,
+    ) {
         Ok(engine) => engine,
         Err(err) => {
             return startup_failed("failed to start the download engine", &err, show_dialog);

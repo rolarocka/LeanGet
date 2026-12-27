@@ -826,6 +826,54 @@ fn load_unseals_identical_referrer_blobs_once() {
 }
 
 #[test]
+fn load_returns_seal_seed_for_sealed_referrers_only() {
+    // LG-R15-003b: the load unseal cache inverts into a plaintext -> blob seal seed
+    // for genuinely sealed (`dpapi1:`) referrers only. A legacy plaintext referrer
+    // must never be seeded (its "blob" is itself; the seal cache would persist it
+    // verbatim instead of sealing it on the next save).
+    let dir = std::env::temp_dir().join(format!("leanget_seal_seed_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("mkdir");
+    let path = dir.join("state.toml");
+    let mut state = state_with_referrer(&dir, Some("dpapi1:same-blob"));
+    let mut row2 = state.items[0].clone();
+    row2.id = DownloadId(2);
+    row2.filename = "file2.zip".to_string();
+    row2.target_path = dir.join("file2.zip");
+    row2.part_path = dir.join("file2.zip.leanget.part");
+    row2.meta_path = dir.join("file2.zip.leanget.meta");
+    row2.referrer = Some("dpapi1:same-blob".to_string());
+    let mut row3 = row2.clone();
+    row3.id = DownloadId(3);
+    row3.filename = "file3.zip".to_string();
+    row3.target_path = dir.join("file3.zip");
+    row3.part_path = dir.join("file3.zip.leanget.part");
+    row3.meta_path = dir.join("file3.zip.leanget.meta");
+    row3.referrer = Some("https://example.com/page?token=LEGACY".to_string());
+    state.items.push(row2);
+    state.items.push(row3);
+    fs::write(&path, toml::to_string_pretty(&state).expect("serialize")).expect("write");
+
+    let (_loaded, _notice, seed) = PersistedState::load_from_with_unsealer(&path, |blob| {
+        if let Some(rest) = blob.strip_prefix("dpapi1:") {
+            Ok(Some(format!("plain:dpapi1:{rest}")))
+        } else {
+            Ok(Some(blob.to_string()))
+        }
+    });
+    assert_eq!(
+        seed,
+        HashMap::from([(
+            "plain:dpapi1:same-blob".to_string(),
+            "dpapi1:same-blob".to_string()
+        )]),
+        "only the sealed blob seeds the persister (once, despite two rows); plaintext never seeds"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn seal_cache_reuses_ciphertext_and_refreshes_changed_referrers() {
     let dir = std::env::temp_dir().join(format!("leanget_seal_cache_{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);

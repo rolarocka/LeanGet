@@ -377,6 +377,27 @@ impl DownloadEngine {
         Self::new_with_read_timeout(runtime, config, persisted, state_path, READ_IDLE_TIMEOUT)
     }
 
+    /// Like [`new`](Self::new), but seeds the persister's seal cache with `seal_seed`
+    /// (plaintext referrer -> loaded `dpapi1:` blob; LG-R15-003b, see
+    /// `PersistedState::load_from_with_notice_and_seal_seed`).
+    pub fn new_with_seal_seed(
+        runtime: tokio::runtime::Handle,
+        config: &Config,
+        persisted: PersistedState,
+        state_path: PathBuf,
+        seal_seed: HashMap<String, String>,
+    ) -> Result<Arc<Self>, EngineError> {
+        Self::new_with_timeouts_seeded(
+            runtime,
+            config,
+            persisted,
+            state_path,
+            READ_IDLE_TIMEOUT,
+            REQUEST_HEADER_TIMEOUT,
+            seal_seed,
+        )
+    }
+
     pub(in crate::core) fn new_with_read_timeout(
         runtime: tokio::runtime::Handle,
         config: &Config,
@@ -401,6 +422,26 @@ impl DownloadEngine {
         state_path: PathBuf,
         read_idle_timeout: Duration,
         header_timeout: Duration,
+    ) -> Result<Arc<Self>, EngineError> {
+        Self::new_with_timeouts_seeded(
+            runtime,
+            config,
+            persisted,
+            state_path,
+            read_idle_timeout,
+            header_timeout,
+            HashMap::new(),
+        )
+    }
+
+    pub(in crate::core) fn new_with_timeouts_seeded(
+        runtime: tokio::runtime::Handle,
+        config: &Config,
+        persisted: PersistedState,
+        state_path: PathBuf,
+        read_idle_timeout: Duration,
+        header_timeout: Duration,
+        seal_seed: HashMap<String, String>,
     ) -> Result<Arc<Self>, EngineError> {
         let proxy_url = config.proxy_url.as_deref();
         let (transfer_client, proxy_error) = match build_redirectless_http_client(proxy_url) {
@@ -479,8 +520,12 @@ impl DownloadEngine {
         let (snapshot_tx, _) = watch::channel(initial_snapshot);
         let state = Arc::new(Mutex::new(initial_state));
         let state_save_lock = Arc::new(Mutex::new(()));
-        let state_persister =
-            StatePersister::new(Arc::clone(&state), state_path, Arc::clone(&state_save_lock))?;
+        let state_persister = StatePersister::new_with_seal_seed(
+            Arc::clone(&state),
+            state_path,
+            Arc::clone(&state_save_lock),
+            seal_seed,
+        )?;
 
         Ok(Arc::new(Self {
             runtime,
