@@ -37,6 +37,75 @@ pub fn valid_pipe_name(name: &str) -> bool {
         .is_some_and(|suffix| suffix.len() == 32 && suffix.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
+/// Parsed discovery-file content (LG-R17-002, discovery format v2).
+///
+/// Format: line 1 is the pipe name (unchanged since v1, so a v1 reader that
+/// takes the first line still finds it); optional appended lines
+/// `pid=<owner pid>` and `start=<owner process start, Windows FILETIME>`
+/// follow. A v1 file (pipe name only) parses with both owner fields `None`
+/// and keeps the legacy pipe-liveness stale judgment. Unknown appended
+/// lines are ignored (forward compatibility); a malformed `pid=`/`start=`
+/// value leaves that field `None` instead of rejecting the whole claim.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscoveryClaim {
+    pub pipe_name: String,
+    pub owner_pid: Option<u32>,
+    pub owner_start_filetime: Option<u64>,
+}
+
+/// Parses discovery-file content into a [`DiscoveryClaim`]. Deliberately
+/// lenient about the pipe-name shape (first line, trimmed, non-empty):
+/// `published_pipe_name` additionally requires [`valid_pipe_name`], while
+/// the stale checks compare against the expected name anyway and must not
+/// change behavior for names they already handled. `None` only when there
+/// is no first line at all.
+pub fn parse_discovery_content(raw: &str) -> Option<DiscoveryClaim> {
+    let mut lines = raw.lines();
+    let pipe_name = lines.next()?.trim();
+    if pipe_name.is_empty() {
+        return None;
+    }
+    let mut claim = DiscoveryClaim {
+        pipe_name: pipe_name.to_string(),
+        owner_pid: None,
+        owner_start_filetime: None,
+    };
+    for line in lines {
+        let line = line.trim();
+        if claim.owner_pid.is_none()
+            && let Some(value) = line.strip_prefix("pid=")
+        {
+            claim.owner_pid = value.trim().parse::<u32>().ok().filter(|pid| *pid > 0);
+        } else if claim.owner_start_filetime.is_none()
+            && let Some(value) = line.strip_prefix("start=")
+        {
+            claim.owner_start_filetime =
+                value.trim().parse::<u64>().ok().filter(|start| *start > 0);
+        }
+    }
+    Some(claim)
+}
+
+/// Formats discovery-file content (LG-R17-002): the pipe name on line 1,
+/// then `pid=`/`start=` for whichever owner facts are known. No trailing
+/// newline is added beyond the separators, matching the v1 single-line
+/// shape when both owner fields are absent.
+#[allow(dead_code)] // host build includes this file but never publishes a claim
+pub fn format_discovery_content(
+    pipe_name: &str,
+    owner_pid: Option<u32>,
+    owner_start_filetime: Option<u64>,
+) -> String {
+    let mut content = pipe_name.to_string();
+    if let Some(pid) = owner_pid.filter(|pid| *pid > 0) {
+        content.push_str(&format!("\npid={pid}"));
+    }
+    if let Some(start) = owner_start_filetime.filter(|start| *start > 0) {
+        content.push_str(&format!("\nstart={start}"));
+    }
+    content
+}
+
 /// Normalized form for process-image comparison (LG-010): no extended-length
 /// prefix, forward slashes folded to backslashes, case folded.
 pub fn normalize_image_path(path: &str) -> String {
@@ -303,6 +372,79 @@ pub fn process_image_path(process: HANDLE) -> Result<String, windows::core::Erro
             }
         }
     }
+}
+
+/// Creation FILETIME (100 ns ticks since 1601) of the process behind
+/// `process`, via `GetProcessTimes`. `None` on any Win32 failure.
+#[allow(dead_code)] // host build includes this file but never checks owner liveness
+pub fn process_start_filetime(process: HANDLE) -> Option<u64> {
+    use windows::Win32::Foundation::FILETIME;
+    use windows::Win32::System::Threading::GetProcessTimes;
+
+    let mut creation = FILETIME::default();
+    let mut exit = FILETIME::default();
+    let mut kernel = FILETIME::default();
+    let mut user = FILETIME::default();
+    // SAFETY: `process` is a valid process handle per this function's contract;
+    // all four out-parameters are valid stack FILETIMEs.
+    unsafe { GetProcessTimes(process, &mut creation, &mut exit, &mut kernel, &mut user) }.ok()?;
+    Some(((creation.dwHighDateTime as u64) << 32) | u64::from(creation.dwLowDateTime))
+}
+
+/// Creation FILETIME of the current process (`None` on Win32 failure).
+#[allow(dead_code)] // host build includes this file but never publishes a claim
+pub fn current_process_start_filetime() -> Option<u64> {
+    // SAFETY: `GetCurrentProcess` returns a valid pseudo-handle for this process.
+    process_start_filetime(unsafe { GetCurrentProcess() })
+}
+
+/// `true` only when the owner behind `pid` is definitively dead (LG-R17-002):
+/// the PID no longer exists (`OpenProcess` -> `ERROR_INVALID_PARAMETER`), the
+/// process exited (`GetExitCodeProcess` != `STILL_ACTIVE`), or — when
+/// `expected_start` is known — the live process at that PID started at a
+/// different time (the PID was reused by an unrelated process). Any other
+/// outcome (access denied on a protected process, a failed query) proves
+/// nothing and counts as alive, so a live owner is never declared stale on
+/// a transient error. A claim without a PID is never proven dead here; its
+/// caller falls back to the legacy pipe-liveness judgment.
+#[allow(dead_code)] // host build includes this file but never judges claims stale
+pub fn owner_pid_is_dead(pid: u32, expected_start: Option<u64>) -> bool {
+    use windows::Win32::Foundation::ERROR_INVALID_PARAMETER;
+    use windows::Win32::System::Threading::GetExitCodeProcess;
+
+    if pid == 0 {
+        return true;
+    }
+    // SAFETY: every opened HANDLE is closed by the guard; the pid is a plain number.
+    unsafe {
+        match OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+            Err(err) => err.code() == ERROR_INVALID_PARAMETER.to_hresult(),
+            Ok(handle) => {
+                let process = OwnedProcessHandle(handle);
+                if let Some(expected) = expected_start.filter(|start| *start > 0)
+                    && let Some(actual) = process_start_filetime(process.0)
+                {
+                    // PID reuse: whoever lives at this PID now is not the claim's owner.
+                    return actual != expected;
+                }
+                let mut exit_code = 0u32;
+                match GetExitCodeProcess(process.0, &mut exit_code) {
+                    // 259 = STILL_ACTIVE.
+                    Ok(()) => exit_code != 259,
+                    Err(_) => false,
+                }
+            }
+        }
+    }
+}
+
+/// Definitive-death verdict for a parsed discovery claim (LG-R17-002);
+/// `false` for legacy claims without a PID (see [`owner_pid_is_dead`]).
+#[allow(dead_code)] // host build includes this file but never judges claims stale
+pub fn discovery_owner_is_dead(claim: &DiscoveryClaim) -> bool {
+    claim
+        .owner_pid
+        .is_some_and(|pid| owner_pid_is_dead(pid, claim.owner_start_filetime))
 }
 
 /// Rejects a pipe served by another user's process or by an image other than `expected`.
@@ -797,6 +939,46 @@ mod tests {
         ]);
         // SAFETY: `dacl` is a well-formed ACL allocation for the call duration.
         assert!(unsafe { allow_sids_of_dacl(dacl.as_ptr().cast()) }.is_none());
+    }
+
+    const PIPE: &str = r"\\.\pipe\LeanGet.IPC.0123456789abcdef0123456789abcdef";
+
+    #[test]
+    fn discovery_v2_format_roundtrips_pid_and_start() {
+        let content = format_discovery_content(PIPE, Some(4212), Some(133_700_000_000_000_000));
+        let parsed = parse_discovery_content(&content).expect("v2 content parses");
+        assert_eq!(parsed.pipe_name, PIPE);
+        assert_eq!(parsed.owner_pid, Some(4212));
+        assert_eq!(parsed.owner_start_filetime, Some(133_700_000_000_000_000));
+        // The pipe name stays on line 1 (v1 first-line readers keep working).
+        assert_eq!(content.lines().next(), Some(PIPE));
+    }
+
+    #[test]
+    fn discovery_v1_single_line_parses_as_legacy_claim() {
+        let parsed = parse_discovery_content(PIPE).expect("v1 content parses");
+        assert_eq!(parsed.pipe_name, PIPE);
+        assert_eq!(parsed.owner_pid, None);
+        assert_eq!(parsed.owner_start_filetime, None);
+        // Formatting without owner facts reproduces the exact v1 shape.
+        assert_eq!(format_discovery_content(PIPE, None, None), PIPE);
+        assert_eq!(format_discovery_content(PIPE, Some(0), Some(0)), PIPE);
+    }
+
+    #[test]
+    fn discovery_parse_ignores_unknown_lines_and_bad_values() {
+        let raw = format!("{PIPE}\npid=notanumber\nstart=12345\nfuture=v9\npid=77");
+        let parsed = parse_discovery_content(&raw).expect("content parses");
+        assert_eq!(parsed.pipe_name, PIPE);
+        // Malformed first pid= leaves the field open for the later valid one.
+        assert_eq!(parsed.owner_pid, Some(77));
+        assert_eq!(parsed.owner_start_filetime, Some(12345));
+    }
+
+    #[test]
+    fn discovery_parse_rejects_empty_content() {
+        assert!(parse_discovery_content("").is_none());
+        assert!(parse_discovery_content("   \n").is_none());
     }
 
     #[test]
