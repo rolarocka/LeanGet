@@ -398,16 +398,33 @@ impl MainView {
                 let mut zip_row_elements = Vec::new();
                 // Clone the visible range up front: `state` borrows `this`,
                 // and `control_handle` below needs `&mut this`.
-                let range_entries: Vec<(usize, crate::core::remote_zip::RemoteZipEntry, bool)> =
-                    range
-                        .filter_map(|index| {
-                            let entry = state.entries.get(index)?;
-                            Some((index, entry.clone(), state.selected.contains(&index)))
-                        })
-                        .collect();
-                for (index, entry, checked) in range_entries {
-                    let selectable = entry.is_selectable();
-                    let name = entry.name.clone();
+                // LG-R13-007/008: rows show the sanitized, deduped final relative path
+                // and follow the preview fate (unsafe/over-budget entries unselectable),
+                // not the raw archive name or the inherent check alone.
+                let range_entries: Vec<(
+                    usize,
+                    crate::core::remote_zip::RemoteZipEntry,
+                    bool,
+                    bool,
+                    String,
+                    Option<&'static str>,
+                )> = range
+                    .filter_map(|index| {
+                        let entry = state.entries.get(index)?;
+                        Some((
+                            index,
+                            entry.clone(),
+                            state.selected.contains(&index),
+                            state.entry_selectable(index),
+                            state
+                                .entry_display_name(index)
+                                .unwrap_or_else(|| entry.name.clone()),
+                            state.entry_unselectable_reason(index),
+                        ))
+                    })
+                    .collect();
+                for (index, entry, checked, selectable, name, unselectable_reason) in range_entries
+                {
                     let size = format_bytes(entry.uncompressed_size);
                     let handle = this.control_handle(format!("zip-entry-{index}"), cx);
                     let focused = handle.is_focused(window);
@@ -460,7 +477,13 @@ impl MainView {
                                     .line_clamp(1)
                                     .text_ellipsis()
                                     .id(("zip-entry-name", index))
-                                    .tooltip(text_tooltip(theme, name.clone()))
+                                    .tooltip(text_tooltip(
+                                        theme,
+                                        match unselectable_reason {
+                                            Some(reason) => format!("{name} ({reason})"),
+                                            None => name.clone(),
+                                        },
+                                    ))
                                     .child(name),
                             )
                             .child(

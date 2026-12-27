@@ -36,6 +36,67 @@ fn rate_limit_delay_backs_off_and_honors_retry_after() {
 }
 
 #[test]
+fn rate_limited_probe_errors_are_recognized_by_status_prefix() {
+    assert!(is_rate_limited_probe_error("HTTP 429 Too Many Requests"));
+    assert!(is_rate_limited_probe_error(
+        "HTTP 503 Service Unavailable (Cloudflare/anti-bot block)"
+    ));
+    assert!(!is_rate_limited_probe_error("HTTP 404 Not Found"));
+    assert!(!is_rate_limited_probe_error("HTTP 401 Unauthorized"));
+    assert!(!is_rate_limited_probe_error("connection reset by peer"));
+}
+
+// LG-R13-002: the later probe total wins over the stale HEAD Content-Length.
+#[test]
+fn probe_merge_prefers_the_fresher_probe_total() {
+    let head = ProbeResult {
+        final_url: "http://x/f".into(),
+        total_bytes: Some(111_000),
+        supports_ranges: false,
+        etag: Some("\"head\"".into()),
+        last_modified: None,
+        date: None,
+        content_disposition: None,
+        content_type: None,
+    };
+    let probe = ProbeResult {
+        final_url: "http://x/f".into(),
+        total_bytes: Some(100_000),
+        supports_ranges: false,
+        etag: Some("\"probe\"".into()),
+        last_modified: None,
+        date: None,
+        content_disposition: None,
+        content_type: None,
+    };
+    let merged = merge_probe_results(head.clone(), probe);
+    assert_eq!(merged.total_bytes, Some(100_000));
+    assert_eq!(merged.etag.as_deref(), Some("\"head\""));
+    // A probe without a total keeps the HEAD one.
+    let merged = merge_probe_results(
+        head,
+        ProbeResult {
+            total_bytes: None,
+            ..probe_no_total()
+        },
+    );
+    assert_eq!(merged.total_bytes, Some(111_000));
+}
+
+fn probe_no_total() -> ProbeResult {
+    ProbeResult {
+        final_url: "http://x/f".into(),
+        total_bytes: None,
+        supports_ranges: false,
+        etag: None,
+        last_modified: None,
+        date: None,
+        content_disposition: None,
+        content_type: None,
+    }
+}
+
+#[test]
 fn retry_after_allows_up_to_two_minutes() {
     let mut headers = reqwest::header::HeaderMap::new();
     headers.insert(reqwest::header::RETRY_AFTER, "90".parse().unwrap());
@@ -603,6 +664,91 @@ async fn head_and_get_probe_failure_reports_get_status() {
         DownloadStatus::Failed { error } => assert!(error.contains("404"), "{error}"),
         other => panic!("expected failure, got {other:?}"),
     }
+    server.abort();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// LG-R13-001: HEAD advertises ranges but omits Content-Length; the one-byte range
+// probe must still run and adopt the 206 total, so the download goes segmented.
+#[tokio::test]
+async fn head_without_content_length_but_accept_ranges_is_range_probed() {
+    let dir = fresh_dir("r13_001");
+    let body = payload(100_000);
+    let inner = ranged_handler(body.clone(), "");
+    let handler: Handler = Arc::new(move |req: &ParsedReq| {
+        if req.method.eq_ignore_ascii_case("HEAD") {
+            return vec![Step::Write(
+                b"HTTP/1.1 200 OK\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n".to_vec(),
+            )];
+        }
+        inner(req)
+    });
+    let (url, log, server) = spawn_script_server(handler).await;
+    let engine = engine_for(&dir, |_| {});
+    let mut rx = engine.subscribe();
+    let id = add_url(&engine, &url);
+    let done = wait_within(&mut rx, id, is_final, 10).await.expect("final");
+    assert!(
+        matches!(done.status, DownloadStatus::Completed),
+        "{:?}",
+        done.status
+    );
+    assert_eq!(fs::read(&done.target_path).expect("read"), body);
+    assert!(
+        log.lock()
+            .expect("log")
+            .iter()
+            .any(|req| req.range() == Some((0, 0))),
+        "a bytes=0-0 confirmation probe must have run despite the missing HEAD length"
+    );
+    server.abort();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// LG-R13-002: a 429 on the confirmation probe backs off once (never an instant body
+// GET) and the retried probe adopts the 206.
+#[tokio::test]
+async fn rate_limited_range_probe_backs_off_before_retrying() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let dir = fresh_dir("r13_002");
+    let body = payload(100_000);
+    let inner = ranged_handler(body.clone(), "");
+    let probe_attempts = Arc::new(AtomicUsize::new(0));
+    let handler: Handler = {
+        let probe_attempts = Arc::clone(&probe_attempts);
+        Arc::new(move |req: &ParsedReq| {
+            if req.method.eq_ignore_ascii_case("HEAD") {
+                // No Accept-Ranges: forces the confirmation probe.
+                return vec![Step::Write(head_ok(body.len(), ""))];
+            }
+            if req.range() == Some((0, 0)) && probe_attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                return vec![Step::Write(
+                    b"HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_vec(),
+                )];
+            }
+            inner(req)
+        })
+    };
+    let (url, _log, server) = spawn_script_server(handler).await;
+    let engine = engine_for(&dir, |_| {});
+    let mut rx = engine.subscribe();
+    let id = add_url(&engine, &url);
+    let started = Instant::now();
+    let done = wait_within(&mut rx, id, is_final, 15).await.expect("final");
+    assert!(
+        matches!(done.status, DownloadStatus::Completed),
+        "{:?}",
+        done.status
+    );
+    assert_eq!(fs::read(&done.target_path).expect("read"), body);
+    assert_eq!(probe_attempts.load(Ordering::SeqCst), 2);
+    assert!(
+        started.elapsed() >= Duration::from_secs(4),
+        "the 429 probe must back off before retrying, elapsed {:?}",
+        started.elapsed()
+    );
     server.abort();
     let _ = fs::remove_dir_all(&dir);
 }

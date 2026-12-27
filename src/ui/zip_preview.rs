@@ -7,7 +7,7 @@ use gpui::{Task, UniformListScrollHandle};
 use reqwest::header::HeaderMap;
 use tokio::sync::watch;
 
-use crate::core::remote_zip::RemoteZipEntry;
+use crate::core::remote_zip::{PreviewEntryInfo, RemoteZipEntry, preview_entry_infos};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ZipRequestId(pub(crate) u64);
@@ -18,6 +18,10 @@ pub(crate) struct ZipPreview {
     pub(crate) headers: HeaderMap,
     pub(crate) request_id: ZipRequestId,
     pub(crate) entries: Vec<RemoteZipEntry>,
+    /// Preview fate per entry (LG-R13-007/008), parallel to `entries`; computed by
+    /// [`ZipPreview::set_entries`]. Empty when entries were assigned directly (tests),
+    /// in which case selection falls back to [`RemoteZipEntry::is_selectable`].
+    pub(crate) preview_infos: Vec<PreviewEntryInfo>,
     /// `If-Range` value of the inspected archive, forwarded to extraction.
     pub(crate) validator: Option<String>,
     /// Tail `Content-Range` total of the inspected archive (LG-R12-002), forwarded to
@@ -48,6 +52,7 @@ impl ZipPreview {
             headers,
             request_id,
             entries: Vec::new(),
+            preview_infos: Vec::new(),
             validator: None,
             total_bytes: None,
             selected: HashSet::new(),
@@ -66,22 +71,55 @@ impl ZipPreview {
         self.cancel_tx.subscribe()
     }
 
+    /// Assigns the inspected entries and computes their preview fates (LG-R13-007/008).
+    /// Clears any previous selection; callers select afterwards (e.g. [`Self::select_all`]).
+    pub(crate) fn set_entries(&mut self, entries: Vec<RemoteZipEntry>) {
+        self.preview_infos = preview_entry_infos(&entries);
+        self.entries = entries;
+        self.selected.clear();
+    }
+
+    /// True when the entry at `index` may be selected in the preview: its preview fate
+    /// carries no unselectable reason (unsafe target, over the cumulative budget, or an
+    /// inherent `is_selectable` failure). Falls back to the inherent check when no fate
+    /// was computed for the index.
+    pub(crate) fn entry_selectable(&self, index: usize) -> bool {
+        match self.preview_infos.get(index) {
+            Some(info) => info.unselectable_reason.is_none(),
+            None => self
+                .entries
+                .get(index)
+                .is_some_and(RemoteZipEntry::is_selectable),
+        }
+    }
+
+    /// The sanitized, deduped final relative path for the entry at `index`, or the raw
+    /// archive name when no fate was computed (LG-R13-008).
+    pub(crate) fn entry_display_name(&self, index: usize) -> Option<String> {
+        if let Some(info) = self.preview_infos.get(index) {
+            return Some(info.display_path.clone());
+        }
+        self.entries.get(index).map(|entry| entry.name.clone())
+    }
+
+    /// The unselectable reason for the entry at `index`, if one was computed.
+    pub(crate) fn entry_unselectable_reason(&self, index: usize) -> Option<&'static str> {
+        self.preview_infos
+            .get(index)
+            .and_then(|info| info.unselectable_reason)
+    }
+
     pub(crate) fn selected_entries(&self) -> Vec<RemoteZipEntry> {
         self.entries
             .iter()
             .enumerate()
-            .filter(|(index, entry)| self.selected.contains(index) && entry.is_selectable())
+            .filter(|(index, _)| self.selected.contains(index) && self.entry_selectable(*index))
             .map(|(_, entry)| entry.clone())
             .collect()
     }
 
     pub(crate) fn toggle(&mut self, index: usize) {
-        if self
-            .entries
-            .get(index)
-            .is_some_and(RemoteZipEntry::is_selectable)
-            && !self.selected.remove(&index)
-        {
+        if self.entry_selectable(index) && !self.selected.remove(&index) {
             self.selected.insert(index);
         }
     }
@@ -91,7 +129,7 @@ impl ZipPreview {
             .entries
             .iter()
             .enumerate()
-            .filter(|(_, entry)| entry.is_selectable())
+            .filter(|(index, _)| self.entry_selectable(*index))
             .map(|(index, _)| index)
             .collect();
     }
@@ -236,5 +274,34 @@ mod tests {
                 .is_ok(),
             "closing the preview must release in-flight cancellation waiters"
         );
+    }
+
+    // LG-R13-007/008: unsafe targets are unselectable with a reason, and rows
+    // render the sanitized, deduped final path instead of the raw archive name.
+    #[test]
+    fn preview_marks_unsafe_entries_unselectable_and_shows_final_paths() {
+        let mut controller = ZipPreviewController::new();
+        let (_, _) = controller.open("u".into(), "a.zip".into(), HeaderMap::new());
+        let preview = controller.current_mut().expect("preview");
+        preview.set_entries(vec![
+            entry("../evil.txt", true),
+            entry("a<b>\u{1}c.txt", true),
+            entry("a.txt", true),
+            entry("a.txt", true),
+        ]);
+        assert!(!preview.entry_selectable(0));
+        assert_eq!(preview.entry_unselectable_reason(0), Some("Unsafe path"));
+        assert_eq!(
+            preview.entry_display_name(0).as_deref(),
+            Some("../evil.txt")
+        );
+        assert!(preview.entry_selectable(1));
+        assert_eq!(preview.entry_display_name(1).as_deref(), Some("a_b__c.txt"));
+        assert_eq!(preview.entry_display_name(2).as_deref(), Some("a.txt"));
+        assert_eq!(preview.entry_display_name(3).as_deref(), Some("a (1).txt"));
+        preview.select_all();
+        assert_eq!(preview.selected, HashSet::from([1, 2, 3]));
+        preview.toggle(0);
+        assert!(!preview.selected.contains(&0));
     }
 }

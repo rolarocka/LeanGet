@@ -838,3 +838,55 @@ fn deflated_entry_surfaces_trailing_body_length_mismatch() {
     assert!(!dir.join("out.txt").exists());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// LG-R13-007/008: preview fates mark unsafe/over-budget entries unselectable and
+// render the sanitized, deduped final relative path.
+#[test]
+fn preview_infos_reject_traversal_and_over_deep_targets() {
+    let deep = format!("{}/leaf.txt", vec!["d"; 65].join("/"));
+    let infos = preview_entry_infos(&[
+        stored_entry("../evil.txt", 1),
+        stored_entry(&deep, 2),
+        stored_entry("ok.txt", 3),
+    ]);
+    assert_eq!(infos[0].unselectable_reason, Some("Unsafe path"));
+    assert_eq!(infos[0].display_path, "../evil.txt");
+    assert_eq!(infos[1].unselectable_reason, Some("Unsafe path"));
+    assert_eq!(infos[2].unselectable_reason, None);
+    assert_eq!(infos[2].display_path, "ok.txt");
+}
+
+#[test]
+fn preview_infos_enforce_the_cumulative_extraction_budget() {
+    let entries: Vec<RemoteZipEntry> = (0..34)
+        .map(|i| {
+            let mut entry = stored_entry(&format!("f{i}.bin"), 0);
+            entry.uncompressed_size = MAX_SELECTIVE_ENTRY_BYTES;
+            entry
+        })
+        .collect();
+    // The 32nd..33rd entries fill the 16 GiB budget exactly; the 34th overflows.
+    assert_eq!(entries.len(), 34);
+    let infos = preview_entry_infos(&entries);
+    assert_eq!(infos[32].unselectable_reason, None);
+    assert_eq!(
+        infos[33].unselectable_reason,
+        Some("Over the 16 GiB extraction budget")
+    );
+}
+
+#[test]
+fn preview_infos_sanitize_names_and_dedupe_collisions() {
+    let infos = preview_entry_infos(&[
+        stored_entry("a<b>\u{1}c.txt", 1),
+        stored_entry("a.txt", 2),
+        stored_entry("a.txt", 3),
+        stored_entry("a (1).txt", 4),
+    ]);
+    assert_eq!(infos[0].unselectable_reason, None);
+    assert_eq!(infos[0].display_path, "a_b__c.txt");
+    assert_eq!(infos[1].display_path, "a.txt");
+    assert_eq!(infos[2].display_path, "a (1).txt");
+    assert_eq!(infos[2].unselectable_reason, None);
+    assert_eq!(infos[3].display_path, "a (2).txt");
+}
