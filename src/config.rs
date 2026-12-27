@@ -374,6 +374,21 @@ pub struct Config {
     /// (bypassing an intended proxy = IP leak) until the user reconfigures.
     #[serde(skip)]
     pub proxy_unseal_failed: bool,
+    /// LG-R17-004 one-time migration marker: absent/false in files written
+    /// before sealing was enforced (legacy plaintext accepted on load, then
+    /// sealed on the next save); `true` once a save of this file has run
+    /// through the sealing save path. With the marker set, a *credentialed*
+    /// plaintext proxy (userinfo / raw `@`) is treated as an unseal failure
+    /// (dropped + `proxy_unseal_failed` sentinel) instead of being trusted,
+    /// so a hand-downgraded config cannot reintroduce a plaintext password.
+    /// A proxy without userinfo carries no credentials and stays plaintext
+    /// by design (LG-009), including after the marker. The `.leanget.meta`
+    /// sidecar URL is deliberately OUT of scope: resume metadata is
+    /// unauthenticated plaintext by status quo (no sealing/integrity promise
+    /// to downgrade from), so this marker guards only the credentialed
+    /// fields that `save_to` actually seals — proxy here, referrers in state.
+    #[serde(default)]
+    pub sealed_v1: bool,
     /// Automatically extract supported archives (`.zip`, `.tar.gz`, `.tgz`, `.tar`) on completion.
     #[serde(alias = "auto_extract_archives")]
     pub auto_extract_zip: bool,
@@ -445,6 +460,7 @@ impl Default for Config {
             mini_opacity_enabled: false,
             proxy_url: None,
             proxy_unseal_failed: false,
+            sealed_v1: false,
             auto_extract_zip: false,
             recycle_archive_after_extract: false,
             write_zone_identifier: true,
@@ -496,6 +512,15 @@ pub(crate) fn normalize_proxy_url(raw: &str) -> Result<Option<String>, String> {
 /// that must not sit in plaintext in 'config.toml' (LG-009).
 fn proxy_url_has_userinfo(raw: &str) -> bool {
     Url::parse(raw).is_ok_and(|u| !u.username().is_empty() || u.password().is_some())
+}
+
+/// LG-R17-004: true when a *stored* proxy value is unsealed plaintext yet
+/// credentialed (userinfo, or merely a raw `@` — the same predicate
+/// `save_to` seals by, so an unparseable credentialed value kept verbatim
+/// by `normalize` cannot slip past either check).
+fn stored_proxy_is_plaintext_credentialed(raw: &str) -> bool {
+    !raw.starts_with(crate::io::dpapi::SEALED_PREFIX)
+        && (proxy_url_has_userinfo(raw) || raw.contains('@'))
 }
 
 impl Config {
@@ -655,14 +680,27 @@ impl Config {
                 // 'save_to'); unseal before normalizing. A value sealed for another
                 // user/machine is dropped instead of failing the whole load.
                 if let Some(raw) = cfg.proxy_url.clone() {
-                    match crate::io::dpapi::unseal_from_storage(&raw) {
-                        Ok(value) => cfg.proxy_url = value,
-                        Err(_) => {
-                            cfg.proxy_url = None;
-                            cfg.proxy_unseal_failed = true;
-                            crate::io::diag::note(
-                                "dropped the proxy URL sealed for a different Windows user or machine",
-                            );
+                    // LG-R17-004: post-marker, a credentialed plaintext proxy can
+                    // only be a hand edit/downgrade of a sealed file — treat it
+                    // exactly like an unseal failure (drop + sentinel) instead of
+                    // trusting it. Pre-marker legacy plaintext passes through the
+                    // unsealer below and is sealed on the next save.
+                    if cfg.sealed_v1 && stored_proxy_is_plaintext_credentialed(&raw) {
+                        cfg.proxy_url = None;
+                        cfg.proxy_unseal_failed = true;
+                        crate::io::diag::note(
+                            "dropped the plaintext credentialed proxy URL stored despite the sealed_v1 marker (hand-edited or downgraded config?); reconfigure the proxy so it can be sealed",
+                        );
+                    } else {
+                        match crate::io::dpapi::unseal_from_storage(&raw) {
+                            Ok(value) => cfg.proxy_url = value,
+                            Err(_) => {
+                                cfg.proxy_url = None;
+                                cfg.proxy_unseal_failed = true;
+                                crate::io::diag::note(
+                                    "dropped the proxy URL sealed for a different Windows user or machine",
+                                );
+                            }
                         }
                     }
                 }
@@ -694,6 +732,14 @@ impl Config {
                 crate::io::dpapi::seal_for_storage,
             )?);
         }
+        // LG-R17-004 save rule: any save that reaches encoding stamps the
+        // migration marker on the stored clone (in-memory `self` is
+        // untouched). A seal failure above aborts via `?` before this point,
+        // so the marker is only persisted when no credentialed plaintext was
+        // written — for a credentialed proxy that means the seal succeeded;
+        // with no credentialed proxy there is nothing plaintext to protect
+        // and the marker arms the downgrade check for future hand edits.
+        normalized.sealed_v1 = true;
         let encoded = toml::to_string_pretty(&normalized)?;
         atomic_fs::write_atomic(path, encoded.as_bytes())?;
         Ok(())
@@ -712,6 +758,12 @@ fn apply_state_item_cap(state: &mut PersistedState, cap: usize) -> usize {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PersistedState {
+    /// LG-R17-004 migration marker, state-file twin of `Config::sealed_v1`
+    /// (see there for the full rule and the `.meta` out-of-scope note):
+    /// absent/false = legacy file (plaintext referrers accepted, sealed on
+    /// next save); `true` = plaintext referrers are dropped as downgrades.
+    #[serde(default)]
+    pub sealed_v1: bool,
     pub items: Vec<DownloadItem>,
     pub stats: PersistedStats,
     /// Rows to finish post-processing for at the next start.
@@ -853,6 +905,9 @@ impl PersistedState {
                 // with one log line instead of failing the whole load. Identical stored
                 // blobs are unsealed once (P-07): every DPAPI call is an LSASS RPC.
                 let mut unseal_failures = 0u32;
+                // LG-R17-004: hoisted before the `&mut state.items` loop.
+                let sealed_v1_marker = state.sealed_v1;
+                let mut plaintext_post_marker = 0u32;
                 let mut unseal_cache: HashMap<String, (Option<String>, bool)> = HashMap::new();
                 // LG-R15-003c: pending ids built once, consulted per Finalizing row
                 // below instead of an O(pending) scan per row.
@@ -870,20 +925,34 @@ impl PersistedState {
                 };
                 for item in &mut state.items {
                     if let Some(referrer) = &item.referrer {
-                        let (decoded, failed) = if let Some(cached) = unseal_cache.get(referrer) {
-                            cached.clone()
+                        // LG-R17-004: post-marker plaintext referrers are a
+                        // hand-downgrade of a sealed file — drop like an unseal
+                        // failure, without trusting/passing them through the
+                        // unsealer. Empty referrers carry no credential and keep
+                        // the legacy passthrough. Pre-marker plaintext migrates.
+                        if sealed_v1_marker
+                            && !referrer.is_empty()
+                            && !referrer.starts_with(crate::io::dpapi::SEALED_PREFIX)
+                        {
+                            plaintext_post_marker += 1;
+                            item.referrer = None;
                         } else {
-                            let entry = match unseal(referrer.as_str()) {
-                                Ok(value) => (value, false),
-                                Err(_) => (None, true),
+                            let (decoded, failed) = if let Some(cached) = unseal_cache.get(referrer)
+                            {
+                                cached.clone()
+                            } else {
+                                let entry = match unseal(referrer.as_str()) {
+                                    Ok(value) => (value, false),
+                                    Err(_) => (None, true),
+                                };
+                                unseal_cache.insert(referrer.clone(), entry.clone());
+                                entry
                             };
-                            unseal_cache.insert(referrer.clone(), entry.clone());
-                            entry
-                        };
-                        if failed {
-                            unseal_failures += 1;
+                            if failed {
+                                unseal_failures += 1;
+                            }
+                            item.referrer = decoded;
                         }
-                        item.referrer = decoded;
                     }
                     sanitize_loaded_item_paths(item);
                     // Stored row error texts are display strings, not data:
@@ -961,6 +1030,11 @@ impl PersistedState {
                         "dropped {unseal_failures} sealed referrer(s) that could not be unsealed (different Windows user or machine?)"
                     ));
                 }
+                if plaintext_post_marker > 0 {
+                    crate::io::diag::note(&format!(
+                        "dropped {plaintext_post_marker} plaintext referrer(s) stored despite the sealed_v1 marker (hand-edited or downgraded state file?)"
+                    ));
+                }
                 // LG-R15-003b: invert the successful unseals of genuinely sealed blobs
                 // into a plaintext -> blob seal seed for the persister. Plaintext
                 // passthrough entries (blob == plain, no `dpapi1:` prefix) are excluded:
@@ -1021,6 +1095,12 @@ impl PersistedState {
         // never exceed the row/pending caps on disk even if a caller bypassed intake.
         apply_state_item_cap(&mut sealed, MAX_STATE_ITEMS);
         seal_referrers_with_cache(&mut sealed.items, cache, seal);
+        // LG-R17-004 save rule (mirror of `Config::save_to`): this save ran
+        // the sealing pass — referrers are sealed or dropped on failure,
+        // never written plaintext — so stamp the marker on the stored clone.
+        // Unconditional (even with no referrers) to arm the downgrade check
+        // for future hand edits; in-memory `self` is untouched.
+        sealed.sealed_v1 = true;
         let encoded = toml::to_string_pretty(&sealed)?;
         atomic_fs::write_atomic(path, encoded.as_bytes())?;
         Ok(())
