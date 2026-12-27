@@ -434,24 +434,28 @@ pub(in crate::core) fn safe_archive_target(dest_root: &Path, rel: &Path) -> Opti
 
 /// Copies one archive entry into `writer`, aborting once the remaining extraction budget is
 /// exhausted. Accounting uses bytes actually written, so a lying entry header cannot bypass it.
+/// `scratch` is the caller's reused 256 KiB copy buffer (P-13 size; grown here if a caller
+/// passes a smaller one), so the extraction loops allocate it once, not once per entry.
 pub(in crate::core) fn copy_entry_bounded<R: std::io::Read, W: std::io::Write>(
     reader: R,
     writer: &mut W,
     remaining: &mut u64,
     entry_name: &str,
     cancelled: &AtomicBool,
+    scratch: &mut Vec<u8>,
 ) -> Result<(), String> {
     // Manual chunked copy (instead of `io::copy`) so a cancel request is honoured between
     // chunks instead of only after the whole entry lands (LG-011).
     let mut limited = reader.take(remaining.saturating_add(1));
     let mut written: u64 = 0;
-    // P-13: 256 KiB copy buffer (was 64 KiB on the stack); the cancel flag is a plain poll.
-    let mut buf = vec![0u8; 256 * 1024];
+    if scratch.len() < 256 * 1024 {
+        scratch.resize(256 * 1024, 0);
+    }
     loop {
         if cancelled.load(Ordering::Relaxed) {
             return Err("extraction cancelled".to_string());
         }
-        let n = limited.read(&mut buf).map_err(|e| e.to_string())?;
+        let n = limited.read(scratch).map_err(|e| e.to_string())?;
         if n == 0 {
             break;
         }
@@ -460,7 +464,9 @@ pub(in crate::core) fn copy_entry_bounded<R: std::io::Read, W: std::io::Write>(
         let budget_left = *remaining - written;
         let fits = (n as u64).min(budget_left) as usize;
         if fits > 0 {
-            writer.write_all(&buf[..fits]).map_err(|e| e.to_string())?;
+            writer
+                .write_all(&scratch[..fits])
+                .map_err(|e| e.to_string())?;
             written = written.saturating_add(fits as u64);
         }
         if (n as u64) > budget_left {
@@ -485,6 +491,8 @@ pub(in crate::core) fn extract_tar_reader<R: std::io::Read>(
     let entries = archive.entries().map_err(|e| e.to_string())?;
     let mut entry_count = 0usize;
     let mut remaining = limits.max_total_bytes;
+    // One reused copy buffer for the whole extraction (was allocated per entry).
+    let mut copy_scratch = vec![0u8; 256 * 1024];
     for entry_res in entries {
         if cancelled.load(Ordering::Relaxed) {
             return Err("extraction cancelled".to_string());
@@ -533,6 +541,7 @@ pub(in crate::core) fn extract_tar_reader<R: std::io::Read>(
                 &mut remaining,
                 &rel.to_string_lossy(),
                 cancelled,
+                &mut copy_scratch,
             )?;
             out_buf.flush().map_err(|e| e.to_string())?;
         } else {
@@ -870,6 +879,8 @@ fn extract_into(
         fs::create_dir_all(dest_root).map_err(|e| e.to_string())?;
         let mut remaining = limits.max_total_bytes;
         let mut skipped_entries = 0usize;
+        // One reused copy buffer for the whole extraction (was allocated per entry).
+        let mut copy_scratch = vec![0u8; 256 * 1024];
 
         for idx in 0..archive.len() {
             if cancelled.load(Ordering::Relaxed) {
@@ -909,6 +920,7 @@ fn extract_into(
                 &mut remaining,
                 &raw_name,
                 cancelled,
+                &mut copy_scratch,
             )?;
             out_buf.flush().map_err(|e| e.to_string())?;
         }
@@ -1391,6 +1403,7 @@ mod tests {
             &mut remaining,
             "big.txt",
             &AtomicBool::new(false),
+            &mut Vec::new(),
         )
         .expect_err("over-budget entry must be rejected");
         assert!(err.contains("exceeds the extraction size limit"), "{err}");
@@ -1405,6 +1418,7 @@ mod tests {
             &mut remaining,
             "big.txt",
             &AtomicBool::new(false),
+            &mut Vec::new(),
         )
         .expect("in-budget copy");
         assert_eq!(written, data);
