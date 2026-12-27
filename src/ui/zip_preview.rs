@@ -84,8 +84,12 @@ impl ZipPreview {
 
     /// Assigns the inspected entries and computes their preview fates (LG-R13-007/008).
     /// Clears any previous selection; callers select afterwards (e.g. [`Self::select_all`]).
-    pub(crate) fn set_entries(&mut self, entries: Vec<RemoteZipEntry>) {
-        let preview_infos = preview_entry_infos(&entries);
+    pub(crate) fn set_entries(
+        &mut self,
+        entries: Vec<RemoteZipEntry>,
+        dest_root_prefix_len: usize,
+    ) {
+        let preview_infos = preview_entry_infos(&entries, dest_root_prefix_len);
         self.set_entries_precomputed(entries, preview_infos);
     }
 
@@ -471,12 +475,15 @@ mod tests {
         let mut controller = ZipPreviewController::new();
         let (_, _) = controller.open("u".into(), "a.zip".into(), HeaderMap::new());
         let preview = controller.current_mut().expect("preview");
-        preview.set_entries(vec![
-            entry("../evil.txt", true),
-            entry("a<b>\u{1}c.txt", true),
-            entry("a.txt", true),
-            entry("a.txt", true),
-        ]);
+        preview.set_entries(
+            vec![
+                entry("../evil.txt", true),
+                entry("a<b>\u{1}c.txt", true),
+                entry("a.txt", true),
+                entry("a.txt", true),
+            ],
+            0,
+        );
         assert!(!preview.entry_selectable(0));
         assert_eq!(preview.entry_unselectable_reason(0), Some("Unsafe path"));
         assert_eq!(
@@ -501,7 +508,7 @@ mod tests {
         let mut controller = ZipPreviewController::new();
         let (_, _) = controller.open("u".into(), "a.zip".into(), HeaderMap::new());
         let preview = controller.current_mut().expect("preview");
-        preview.set_entries(vec![entry("a.txt", true), entry("a.txt", true)]);
+        preview.set_entries(vec![entry("a.txt", true), entry("a.txt", true)], 0);
         preview.select_all();
         preview.toggle(0);
         let picked = preview.selected_entries();
@@ -522,7 +529,7 @@ mod tests {
             entry("a.txt", true),
             entry("a.txt", true),
         ];
-        let infos = preview_entry_infos(&entries);
+        let infos = preview_entry_infos(&entries, 0);
         let mut controller = ZipPreviewController::new();
         let (_, _) = controller.open("u".into(), "a.zip".into(), HeaderMap::new());
         let preview = controller.current_mut().expect("preview");
@@ -543,11 +550,14 @@ mod tests {
         let mut controller = ZipPreviewController::new();
         let (_, _) = controller.open("u".into(), "a.zip".into(), HeaderMap::new());
         let preview = controller.current_mut().expect("preview");
-        preview.set_entries(vec![
-            entry("../evil.txt", true),
-            entry("a.txt", true),
-            entry("a.txt", true),
-        ]);
+        preview.set_entries(
+            vec![
+                entry("../evil.txt", true),
+                entry("a.txt", true),
+                entry("a.txt", true),
+            ],
+            0,
+        );
         preview.entries[0].uncompressed_size = 10;
         preview.entries[1].uncompressed_size = 20;
         preview.entries[2].uncompressed_size = 30;

@@ -826,6 +826,7 @@ impl DownloadEngine {
         validator: Option<&str>,
         expected_total: Option<u64>,
         dest_root: PathBuf,
+        trusted_base: PathBuf,
     ) -> Result<Vec<PathBuf>, String> {
         if self.shutting_down.load(Ordering::SeqCst) || self.power_firing.load(Ordering::SeqCst) {
             return Err("shutting down".to_string());
@@ -867,6 +868,7 @@ impl DownloadEngine {
         });
         let destination = ExtractDestination {
             root: &dest_root,
+            trusted_base: &trusted_base,
             zone: zone.as_ref(),
         };
         remote_zip::extract_entries_with_display_paths(

@@ -653,7 +653,14 @@ fn a_streamed_crc_failure_removes_the_tmp_file_and_target() {
         .expect("send");
     drop(tx);
 
-    let result = write_entry_from_stream(&entry, &dir, dir.join("bad.txt"), None, rx);
+    let result = write_entry_from_stream(
+        &entry,
+        &dir,
+        dir.parent().unwrap(),
+        dir.join("bad.txt"),
+        None,
+        rx,
+    );
     assert!(matches!(result, Err(RemoteZipError::CrcMismatch { .. })));
     assert!(!dir.join("bad.txt").exists());
     let leftovers: Vec<_> = std::fs::read_dir(&dir)
@@ -676,7 +683,14 @@ fn a_cancelled_stream_removes_the_tmp_file_and_target() {
     tx.try_send(Err(RemoteZipError::Cancelled)).expect("send");
     drop(tx);
 
-    let result = write_entry_from_stream(&entry, &dir, dir.join("cancelled.txt"), None, rx);
+    let result = write_entry_from_stream(
+        &entry,
+        &dir,
+        dir.parent().unwrap(),
+        dir.join("cancelled.txt"),
+        None,
+        rx,
+    );
     assert!(matches!(result, Err(RemoteZipError::Cancelled)));
     assert!(!dir.join("cancelled.txt").exists());
     let leftovers: Vec<_> = std::fs::read_dir(&dir)
@@ -710,8 +724,9 @@ fn a_file_created_during_the_stream_is_never_overwritten() {
     });
     let target = dir.join("entry.txt");
     let root = dir.clone();
-    let consumer =
-        std::thread::spawn(move || write_entry_from_stream(&entry, &root, target, None, rx));
+    let consumer = std::thread::spawn(move || {
+        write_entry_from_stream(&entry, &root, root.parent().unwrap(), target, None, rx)
+    });
     started_rx.recv().expect("stream started");
     // The file appears at the originally requested target while the entry is
     // still streaming in (the LG-008 race).
@@ -827,7 +842,15 @@ fn deflated_entry_surfaces_trailing_body_length_mismatch() {
     .unwrap();
     drop(tx);
 
-    let err = write_entry_from_stream(&entry, &dir, dir.join("out.txt"), None, rx).unwrap_err();
+    let err = write_entry_from_stream(
+        &entry,
+        &dir,
+        dir.parent().unwrap(),
+        dir.join("out.txt"),
+        None,
+        rx,
+    )
+    .unwrap_err();
     assert!(matches!(
         err,
         RemoteZipError::BodyLengthMismatch {
@@ -844,11 +867,14 @@ fn deflated_entry_surfaces_trailing_body_length_mismatch() {
 #[test]
 fn preview_infos_reject_traversal_and_over_deep_targets() {
     let deep = format!("{}/leaf.txt", vec!["d"; 65].join("/"));
-    let infos = preview_entry_infos(&[
-        stored_entry("../evil.txt", 1),
-        stored_entry(&deep, 2),
-        stored_entry("ok.txt", 3),
-    ]);
+    let infos = preview_entry_infos(
+        &[
+            stored_entry("../evil.txt", 1),
+            stored_entry(&deep, 2),
+            stored_entry("ok.txt", 3),
+        ],
+        0,
+    );
     assert_eq!(infos[0].unselectable_reason, Some("Unsafe path"));
     assert_eq!(&*infos[0].display_path, "../evil.txt");
     assert_eq!(infos[1].unselectable_reason, Some("Unsafe path"));
@@ -868,7 +894,7 @@ fn preview_infos_enforce_the_cumulative_extraction_budget() {
     // Exactly 32 entries of 512 MiB fill the 16 GiB budget (indices 0..31 accepted);
     // index 32 already overflows, as does every entry after it.
     assert_eq!(entries.len(), 34);
-    let infos = preview_entry_infos(&entries);
+    let infos = preview_entry_infos(&entries, 0);
     assert_eq!(infos[31].unselectable_reason, None);
     assert_eq!(
         infos[32].unselectable_reason,
@@ -882,12 +908,15 @@ fn preview_infos_enforce_the_cumulative_extraction_budget() {
 
 #[test]
 fn preview_infos_sanitize_names_and_dedupe_collisions() {
-    let infos = preview_entry_infos(&[
-        stored_entry("a<b>\u{1}c.txt", 1),
-        stored_entry("a.txt", 2),
-        stored_entry("a.txt", 3),
-        stored_entry("a (1).txt", 4),
-    ]);
+    let infos = preview_entry_infos(
+        &[
+            stored_entry("a<b>\u{1}c.txt", 1),
+            stored_entry("a.txt", 2),
+            stored_entry("a.txt", 3),
+            stored_entry("a (1).txt", 4),
+        ],
+        0,
+    );
     assert_eq!(infos[0].unselectable_reason, None);
     assert_eq!(&*infos[0].display_path, "a_b__c.txt");
     assert_eq!(&*infos[1].display_path, "a.txt");
@@ -902,29 +931,32 @@ fn preview_infos_sanitize_names_and_dedupe_collisions() {
 #[test]
 fn preview_infos_dedup_matches_linear_probe_on_collision_sequences() {
     let path = |relative: &str| Path::new(relative).to_string_lossy().into_owned();
-    let infos = preview_entry_infos(&[
-        stored_entry("a (2).txt", 1),
-        stored_entry("a.txt", 2),
-        stored_entry("a.txt", 3),
-        stored_entry("a.txt", 4),
-        stored_entry("a (3).txt", 5),
-        stored_entry("a (1).txt", 6),
-        stored_entry("A.TXT", 7),
-        stored_entry("b<c.txt", 8),
-        stored_entry("b?c.txt", 9),
-        stored_entry("b_c.txt", 10),
-        stored_entry("b>c.txt", 20),
-        stored_entry("b_c.txt", 21),
-        stored_entry("c (001).txt", 11),
-        stored_entry("c.txt", 12),
-        stored_entry("c.txt", 13),
-        stored_entry("c.txt", 14),
-        stored_entry("noext", 15),
-        stored_entry("noext", 16),
-        stored_entry("noext (1)", 17),
-        stored_entry("sub/a.txt", 18),
-        stored_entry("SUB/a.txt", 19),
-    ]);
+    let infos = preview_entry_infos(
+        &[
+            stored_entry("a (2).txt", 1),
+            stored_entry("a.txt", 2),
+            stored_entry("a.txt", 3),
+            stored_entry("a.txt", 4),
+            stored_entry("a (3).txt", 5),
+            stored_entry("a (1).txt", 6),
+            stored_entry("A.TXT", 7),
+            stored_entry("b<c.txt", 8),
+            stored_entry("b?c.txt", 9),
+            stored_entry("b_c.txt", 10),
+            stored_entry("b>c.txt", 20),
+            stored_entry("b_c.txt", 21),
+            stored_entry("c (001).txt", 11),
+            stored_entry("c.txt", 12),
+            stored_entry("c.txt", 13),
+            stored_entry("c.txt", 14),
+            stored_entry("noext", 15),
+            stored_entry("noext", 16),
+            stored_entry("noext (1)", 17),
+            stored_entry("sub/a.txt", 18),
+            stored_entry("SUB/a.txt", 19),
+        ],
+        0,
+    );
     let expected = [
         "a (2).txt",
         "a.txt",
@@ -997,4 +1029,62 @@ fn revalidation_unchanged_requires_a_confirming_identity() {
     // Neither cached: never reusable (splice-safe gate).
     assert!(!revalidation_unchanged(None, None, None, None));
     assert!(!revalidation_unchanged(None, None, Some("v1"), Some(10)));
+}
+// LG-R20-003: an entry that fits under an empty root but not once the real
+// destination root's length is counted is unselectable in the preview.
+#[test]
+fn preview_over_cap_with_long_root_prefix_is_unselectable() {
+    let long = "a".repeat(200);
+    let infos = preview_entry_infos(&[stored_entry(&long, 1), stored_entry("ok.txt", 2)], 900);
+    assert_eq!(infos[0].unselectable_reason, Some("Unsafe path"));
+    assert_eq!(infos[1].unselectable_reason, None);
+    let infos = preview_entry_infos(&[stored_entry(&long, 1)], 0);
+    assert_eq!(infos[0].unselectable_reason, None);
+}
+
+// LG-R20-002: the claim still atomically dedupes to the next free name and the
+// returned placeholder is the verified one.
+#[test]
+fn claim_write_target_dedupes_and_creates_the_placeholder() {
+    let dir = temp_zip_dir("claim_verify");
+    let claimed = claim_write_target(&dir, &dir.join("a.txt"), &dir).expect("claim");
+    assert!(claimed.exists());
+    let claimed2 = claim_write_target(&dir, &dir.join("a.txt"), &dir).expect("second claim");
+    assert_ne!(claimed, claimed2);
+    assert!(claimed2.exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// LG-R20-001: a symlinked destination-root component below the trusted base
+// refuses the entry before anything is written.
+#[cfg(unix)]
+#[test]
+fn a_symlinked_dest_root_is_refused_before_writing() {
+    let dir = temp_zip_dir("ziproot_refuse");
+    let base = dir.join("base");
+    let outside = dir.join("outside");
+    std::fs::create_dir_all(&base).expect("base");
+    std::fs::create_dir_all(&outside).expect("outside");
+    std::os::unix::fs::symlink(&outside, base.join("stem")).expect("stem link");
+    let root = base.join("stem");
+    let mut crc = flate2::Crc::new();
+    crc.update(b"abcd");
+    let entry = stored_entry("x.txt", crc.sum());
+    let (tx, rx) = mpsc::channel(2);
+    tx.try_send(Ok(bytes::Bytes::from_static(b"abcd")))
+        .expect("send");
+    drop(tx);
+    let result = write_entry_from_stream(&entry, &root, &base, root.join("x.txt"), None, rx);
+    assert!(
+        matches!(result, Err(RemoteZipError::Write(..))),
+        "{result:?}"
+    );
+    assert!(!outside.join("x.txt").exists());
+    assert_eq!(
+        std::fs::read_dir(&outside).expect("outside").count(),
+        0,
+        "nothing may be written through a reparse dest root"
+    );
+    let _ = std::fs::remove_file(base.join("stem"));
+    let _ = std::fs::remove_dir_all(&dir);
 }
