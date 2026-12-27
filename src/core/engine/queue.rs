@@ -16,7 +16,9 @@ use crate::core::hash::extract_sha256_from_text;
 use crate::core::http::{
     canonical_url, header_value_is_valid, strip_url_userinfo, strip_url_userinfo_str,
 };
-use crate::core::model::{AddDownloadRequest, DownloadId, DownloadItem, DownloadStatus};
+use crate::core::model::{
+    AddDownloadRequest, AddOutcome, DownloadId, DownloadItem, DownloadStatus,
+};
 use crate::core::part_file::unix_now;
 use crate::io::win32_window;
 
@@ -28,13 +30,23 @@ impl DownloadEngine {
         req: AddDownloadRequest,
     ) -> Result<DownloadId, EngineError> {
         self.add_download_inner(req, None)
+            .map(|outcome| outcome.id())
+    }
+
+    /// LG-R15-006: like [`Self::add_download`], but surfaces whether the add
+    /// created a row or was absorbed by an already-queued duplicate.
+    pub fn add_download_detailed(
+        self: &Arc<Self>,
+        req: AddDownloadRequest,
+    ) -> Result<AddOutcome, EngineError> {
+        self.add_download_inner(req, None)
     }
 
     pub(super) fn add_download_inner(
         self: &Arc<Self>,
         req: AddDownloadRequest,
         reserved_in: Option<&mut HashSet<String>>,
-    ) -> Result<DownloadId, EngineError> {
+    ) -> Result<AddOutcome, EngineError> {
         if self.shutting_down.load(Ordering::SeqCst) {
             return Err(EngineError::ShuttingDown);
         }
@@ -78,7 +90,7 @@ impl DownloadEngine {
                 find_unfinished_duplicate(&guard.items, &canonical)
             };
             if let Some(id) = existing {
-                return Ok(id);
+                return Ok(AddOutcome::AlreadyQueued(id));
             }
         }
         // Name deduplication probes the disk, so it runs outside the state lock: snapshot the
@@ -198,7 +210,7 @@ impl DownloadEngine {
             && let Some(existing) = find_unfinished_duplicate(&guard.items, &canonical)
         {
             reserved.remove(&target_path.to_string_lossy().to_lowercase());
-            return Ok(existing);
+            return Ok(AddOutcome::AlreadyQueued(existing));
         }
         let item_cap = guard.item_cap;
         guard.prune_oldest_terminal_for_capacity(item_cap)?;
@@ -209,7 +221,7 @@ impl DownloadEngine {
         self.request_persist_state();
         self.publish_snapshot();
         self.schedule_queue();
-        Ok(id)
+        Ok(AddOutcome::Created(id))
     }
 
     pub fn pause(self: &Arc<Self>, id: DownloadId) {
@@ -671,6 +683,9 @@ impl DownloadEngine {
     }
 
     /// Batch intake with coalesced publishing (see `publish_hold`).
+    /// LG-R15-006: `added` counts only newly created rows; duplicates absorbed
+    /// by an already-queued row are not additions (see the detailed path for
+    /// the per-URL split).
     pub fn add_downloads_batch(
         self: &Arc<Self>,
         requests: Vec<AddDownloadRequest>,
@@ -681,11 +696,13 @@ impl DownloadEngine {
         let mut first_err = None;
         for (url, result) in results {
             match result {
-                Ok(()) => {
+                Ok(outcome) => {
                     if first_url.is_none() {
                         first_url = Some(url);
                     }
-                    added += 1;
+                    if !outcome.is_already_queued() {
+                        added += 1;
+                    }
                 }
                 Err(err) => {
                     if first_err.is_none() {
@@ -699,11 +716,13 @@ impl DownloadEngine {
 
     /// Batch intake with per-URL results (UI paste path): one reserved-name
     /// set and one publish for the whole batch, but every URL keeps its own
-    /// outcome so failures can be shown/retried individually.
+    /// outcome so failures can be shown/retried individually. LG-R15-006:
+    /// each success is an [`AddOutcome`] — `Created` for a new row,
+    /// `AlreadyQueued(existing_id)` for a URL absorbed by dedup.
     pub fn add_downloads_batch_detailed(
         self: &Arc<Self>,
         requests: Vec<AddDownloadRequest>,
-    ) -> Vec<(String, Result<(), EngineError>)> {
+    ) -> Vec<(String, Result<AddOutcome, EngineError>)> {
         self.publish_hold.fetch_add(1, Ordering::SeqCst);
         let mut reserved: HashSet<String> = match self.state.lock() {
             Ok(guard) => guard
@@ -716,9 +735,7 @@ impl DownloadEngine {
         let mut results = Vec::with_capacity(requests.len());
         for req in requests {
             let url = req.url.clone();
-            let result = self
-                .add_download_inner(req, Some(&mut reserved))
-                .map(|_| ());
+            let result = self.add_download_inner(req, Some(&mut reserved));
             results.push((url, result));
         }
         self.publish_hold.fetch_sub(1, Ordering::SeqCst);

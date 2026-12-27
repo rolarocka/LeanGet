@@ -918,16 +918,68 @@ impl MainView {
                 .background_executor()
                 .spawn(async move { engine.add_downloads_batch_detailed(requests) })
                 .await;
-            let failed: Vec<(String, String)> = results
-                .into_iter()
-                .filter_map(|(url, result)| result.err().map(|err| (url, err.to_string())))
-                .collect();
+            let mut failed: Vec<(String, String)> = Vec::new();
+            let mut deduped_ids: Vec<crate::core::model::DownloadId> = Vec::new();
+            let mut created = 0usize;
+            for (url, result) in results {
+                match result {
+                    Ok(outcome) if outcome.is_already_queued() => {
+                        deduped_ids.push(outcome.id());
+                    }
+                    Ok(_) => created += 1,
+                    Err(err) => failed.push((url, err.to_string())),
+                }
+            }
             let _ = weak.update(cx, |this, cx| {
                 if update_input && this.url_submit_epoch != epoch {
                     return;
                 }
+                // LG-R15-006: name the already-queued row(s) instead of
+                // clearing the URL bar silently; a paused row gets a resume
+                // hint (text only — resume stays the row's own action).
+                let deduped_status: Option<String> = if deduped_ids.is_empty() {
+                    None
+                } else {
+                    let snapshot = this.shared.engine.snapshot();
+                    let describe = |id: crate::core::model::DownloadId| {
+                        snapshot
+                            .items
+                            .iter()
+                            .find(|item| item.id == id)
+                            .map(|item| {
+                                if matches!(item.status, crate::core::model::DownloadStatus::Paused)
+                                {
+                                    format!(
+                                        "Already queued (paused): {} — resume it from the list to continue.",
+                                        item.filename
+                                    )
+                                } else {
+                                    format!("Already downloading: {}", item.filename)
+                                }
+                            })
+                    };
+                    let first = deduped_ids.first().and_then(|id| describe(*id));
+                    match (first, deduped_ids.len()) {
+                        (Some(text), 1) => Some(text),
+                        (Some(text), n) => {
+                            Some(format!("{text} (+{} more already queued)", n - 1))
+                        }
+                        _ => Some(format!("{} already queued", deduped_ids.len())),
+                    }
+                };
                 this.status_error = match failed.as_slice() {
-                    [] => None,
+                    [] => {
+                        if created == 0 {
+                            deduped_status.clone()
+                        } else if !deduped_ids.is_empty() {
+                            Some(format!(
+                                "{created} queued ({} already queued)",
+                                deduped_ids.len()
+                            ))
+                        } else {
+                            None
+                        }
+                    }
                     [(_, err)] => Some(err.clone()),
                     [(_, err), rest @ ..] => Some(format!("{err} (+{} more failed)", rest.len())),
                 };

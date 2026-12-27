@@ -19,7 +19,7 @@ use leanget::config::{
 use leanget::core::engine::{DownloadEngine, build_engine_runtime};
 use leanget::core::filename::resolve_filename;
 use leanget::core::log_redact::redact_log_text;
-use leanget::core::model::{AddDownloadRequest, DownloadId, DownloadStatus};
+use leanget::core::model::{AddDownloadRequest, AddOutcome, DownloadId, DownloadStatus};
 use leanget::io::diag;
 use leanget::io::ipc::{
     HandlerSlot, IpcCommand, IpcError, IpcResponse, IpcServer, discard_stale_discovery_file,
@@ -613,6 +613,20 @@ fn main() -> ExitCode {
         }
     };
 
+    // LG-R15-006: a deduped add started nothing new — balloon only, honest
+    // text, and no intake chip / mode popup as if a fresh download arrived.
+    let notify_already_queued =
+        |shared_ipc: &SharedAppContext, tray_ipc: &OnceLock<Arc<TrayController>>, text: &str| {
+            if leanget::io::win32_window::is_user_do_not_disturb() {
+                return;
+            }
+            if shared_ipc.current_mode() == AppMode::Tray
+                && let Some(t) = tray_ipc.get()
+            {
+                t.show_balloon("LeanGet · Already queued", text);
+            }
+        };
+
     // Named Pipe IPC handler (Chrome extension native host + secondary instances). Installed before
     // `TrayController::start` so early-held requests are dispatched as soon as the engine is ready.
     if let Some(slot) = ipc_slot.as_ref() {
@@ -637,10 +651,18 @@ fn main() -> ExitCode {
             IpcCommand::AddDownload(req) => {
                 let url = req.url.clone();
                 let display_name = resolve_filename(None, &url, req.filename.as_deref());
-                match shared_ipc.engine.add_download(req) {
-                    Ok(_) => {
+                match shared_ipc.engine.add_download_detailed(req) {
+                    Ok(AddOutcome::Created(_)) => {
                         notify_intake_mode(&shared_ipc, &tray_ipc, &url, &display_name);
                         IpcResponse::ok()
+                    }
+                    Ok(AddOutcome::AlreadyQueued(_)) => {
+                        notify_already_queued(
+                            &shared_ipc,
+                            &tray_ipc,
+                            &format!("Already queued: {display_name}"),
+                        );
+                        IpcResponse::already_queued()
                     }
                     Err(err) => IpcResponse::err(err.to_string()),
                 }
@@ -649,17 +671,22 @@ fn main() -> ExitCode {
                 let results = shared_ipc.engine.add_downloads_batch_detailed(items);
                 let total = results.len();
                 let mut added = 0usize;
+                let mut already_queued_count = 0usize;
                 let mut queued_urls: Vec<String> = Vec::new();
                 let mut first_url: Option<String> = None;
                 let mut first_err: Option<String> = None;
                 for (url, result) in results {
                     match result {
-                        Ok(()) => {
+                        Ok(outcome) => {
                             if first_url.is_none() {
                                 first_url = Some(url.clone());
                             }
                             queued_urls.push(url);
-                            added += 1;
+                            if outcome.is_already_queued() {
+                                already_queued_count += 1;
+                            } else {
+                                added += 1;
+                            }
                         }
                         Err(err) => {
                             if first_err.is_none() {
@@ -669,24 +696,40 @@ fn main() -> ExitCode {
                     }
                 }
                 let first_url = first_url.unwrap_or_default();
-                let failed = total.saturating_sub(added);
+                let landed = added + already_queued_count;
+                let failed = total.saturating_sub(landed);
                 if added > 0 {
-                    let label = if failed > 0 {
+                    let label = if already_queued_count > 0 {
+                        format!("{added} downloads queued ({already_queued_count} already queued)")
+                    } else if failed > 0 {
                         format!("{added} of {total} downloads queued")
                     } else {
                         format!("{added} downloads queued")
                     };
                     notify_intake_mode(&shared_ipc, &tray_ipc, &first_url, &label);
+                } else if already_queued_count > 0 {
+                    notify_already_queued(
+                        &shared_ipc,
+                        &tray_ipc,
+                        &format!("Already queued: {already_queued_count} download(s)"),
+                    );
                 }
-                if added > 0 && failed == 0 {
-                    IpcResponse::batch_result_with_queued_urls(added, 0, None, queued_urls)
-                } else if added > 0 {
-                    let reason = first_err.map(|e| format!(": {e}")).unwrap_or_default();
-                    IpcResponse::batch_result_with_queued_urls(
+                if landed > 0 && failed == 0 {
+                    IpcResponse::batch_result_with_dedup(
                         added,
+                        already_queued_count,
+                        0,
+                        None,
+                        queued_urls,
+                    )
+                } else if landed > 0 {
+                    let reason = first_err.map(|e| format!(": {e}")).unwrap_or_default();
+                    IpcResponse::batch_result_with_dedup(
+                        added,
+                        already_queued_count,
                         failed,
                         Some(format!(
-                            "queued {added} of {total} downloads ({failed} failed{reason})"
+                            "queued {landed} of {total} downloads ({failed} failed{reason})"
                         )),
                         queued_urls,
                     )

@@ -460,7 +460,13 @@ chrome.downloads.onCreated.addListener(async (item) => {
     if (resp && resp.ok === true) {
       handedOff = true;
       await dropBrowserDownload(item.id);
-      await flashBadge("↓", "#16a34a", 1);
+      // LG-R15-006: LeanGet already had this queued — the Chrome copy is
+      // still dropped, but no green new-download badge/counter bump.
+      if (resp.already_queued === true || resp.alreadyQueued === true) {
+        await flashBadge("=", "#64748b", 0);
+      } else {
+        await flashBadge("↓", "#16a34a", 1);
+      }
     } else {
       await flashBadge("ERR", "#dc2626");
     }
@@ -495,7 +501,12 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
   });
 
   if (resp && resp.ok === true) {
-    await flashBadge("↓", "#16a34a", 1);
+    // LG-R15-006: deduped adds flash neutral, without the new-download bump.
+    if (resp.already_queued === true || resp.alreadyQueued === true) {
+      await flashBadge("=", "#64748b", 0);
+    } else {
+      await flashBadge("↓", "#16a34a", 1);
+    }
   } else {
     await flashBadge("ERR", "#dc2626");
   }

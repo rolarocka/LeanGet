@@ -268,13 +268,23 @@ async function initBatchGrabber(activeTab) {
       if (resp && resp.ok === true) {
         const total = resp.count ?? chosen.length;
         const accepted = typeof resp.accepted === "number" ? resp.accepted : total;
+        // LG-R15-006: name the already-queued share instead of counting it
+        // silently as freshly queued.
+        const alreadyQueued =
+          typeof resp.alreadyQueuedCount === "number" && Number.isFinite(resp.alreadyQueuedCount)
+            ? Math.max(0, Math.floor(resp.alreadyQueuedCount))
+            : 0;
+        const alreadySuffix = alreadyQueued > 0 ? ` (${alreadyQueued} already queued)` : "";
         if (accepted < total) {
           statusEl.className = "status err";
           statusEl.textContent =
-            resp.error || `Queued ${accepted} of ${total} downloads in LeanGet.`;
+            resp.error || `Queued ${accepted} of ${total} downloads in LeanGet.${alreadySuffix}`;
+        } else if (alreadyQueued > 0 && alreadyQueued >= accepted) {
+          statusEl.className = "status";
+          statusEl.textContent = `Already queued: ${accepted} download(s) in LeanGet.`;
         } else {
           statusEl.className = "status ok";
-          statusEl.textContent = `Queued ${accepted} downloads in LeanGet.`;
+          statusEl.textContent = `Queued ${accepted} downloads in LeanGet.${alreadySuffix}`;
         }
       } else {
         statusEl.className = "status err";
@@ -285,7 +295,12 @@ async function initBatchGrabber(activeTab) {
           renderLinks();
           const reported =
             typeof resp.accepted === "number" ? resp.accepted : queued.length;
-          statusEl.textContent = `Queued ${reported} of ${resp.count}. ${resp.error} The rest stays selected.`;
+          const alreadyQueued =
+            typeof resp.alreadyQueuedCount === "number" && Number.isFinite(resp.alreadyQueuedCount)
+              ? Math.max(0, Math.floor(resp.alreadyQueuedCount))
+              : 0;
+          const alreadySuffix = alreadyQueued > 0 ? ` (${alreadyQueued} already queued)` : "";
+          statusEl.textContent = `Queued ${reported} of ${resp.count}.${alreadySuffix} ${resp.error} The rest stays selected.`;
         } else {
           statusEl.textContent = resp?.error || "Batch send failed.";
         }

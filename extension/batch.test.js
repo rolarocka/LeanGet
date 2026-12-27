@@ -59,6 +59,7 @@ assert.deepStrictEqual(withHuge.skippedUrls, ["https://example.com/huge.bin"]);
     ok: false,
     error: "pipe busy",
     accepted: 3,
+        alreadyQueuedCount: 0,
     queuedUrls: ["https://a/1", "https://a/2", "https://a/4"],
   });
   const all = await sendBatches(parts, async () => ({ ok: true }));
@@ -87,6 +88,7 @@ assert.deepStrictEqual(withHuge.skippedUrls, ["https://example.com/huge.bin"]);
     ok: false,
     error: "queued 2 of 3 downloads (1 failed: bad url)",
     accepted: 2,
+        alreadyQueuedCount: 0,
     queuedUrls: ["https://a/1", "https://a/2"],
   });
   assert.strictEqual(serverPartial.accepted, serverPartial.queuedUrls.length);
@@ -99,6 +101,7 @@ assert.deepStrictEqual(withHuge.skippedUrls, ["https://example.com/huge.bin"]);
     ok: false,
     error: "1 item(s) could not be queued",
     accepted: 1,
+        alreadyQueuedCount: 0,
     queuedUrls: ["https://a/1"],
   });
   assert.strictEqual(okWithFailed.accepted, okWithFailed.queuedUrls.length);
@@ -117,6 +120,7 @@ assert.deepStrictEqual(withHuge.skippedUrls, ["https://example.com/huge.bin"]);
     ok: false,
     error: "queued 2 of 3 downloads (1 failed: bad url)",
     accepted: 2,
+        alreadyQueuedCount: 0,
     queuedUrls: [],
   });
   // The snake_case wire spelling is accepted too.
@@ -135,6 +139,7 @@ assert.deepStrictEqual(withHuge.skippedUrls, ["https://example.com/huge.bin"]);
     ok: true,
     error: null,
     accepted: 2,
+        alreadyQueuedCount: 0,
     queuedUrls: ["https://a/1", "https://a/2"],
   });
   // Hostile list: a foreign URL and an over-count duplicate are dropped by
@@ -153,6 +158,7 @@ assert.deepStrictEqual(withHuge.skippedUrls, ["https://example.com/huge.bin"]);
     ok: false,
     error: "1 item(s) could not be queued",
     accepted: 1,
+        alreadyQueuedCount: 0,
     queuedUrls: ["https://a/1"],
   });
   assert.strictEqual(hostile.accepted, hostile.queuedUrls.length);
@@ -185,8 +191,38 @@ assert.deepStrictEqual(withHuge.skippedUrls, ["https://example.com/huge.bin"]);
     ok: false,
     error: "queued 1 of 3 downloads (2 failed)",
     accepted: 1,
+        alreadyQueuedCount: 0,
     queuedUrls: [],
   });
+  // LG-R15-006: newer host splits added (created) from already_queued_count
+  // (deduped). accepted stays the confirmed-queued total and queuedUrls
+  // still names every landed URL, but the dedup share is reported apart.
+  const dedupedBatch = await sendBatches(
+    [[{ url: "https://a/1" }, { url: "https://a/2" }, { url: "https://a/3" }]],
+    async () => ({
+      ok: true,
+      added: 1,
+      already_queued_count: 2,
+      failed: 0,
+      queuedUrls: ["https://a/1", "https://a/2", "https://a/3"],
+    })
+  );
+  assert.deepStrictEqual(dedupedBatch, {
+    ok: true,
+    error: null,
+    accepted: 3,
+    alreadyQueuedCount: 2,
+    queuedUrls: ["https://a/1", "https://a/2", "https://a/3"],
+  });
+  // Counts-only dedup reply (no URL list): accepted is added+already, and an
+  // all-duplicates batch is still a full success.
+  const dedupOnly = await sendBatches(
+    [[{ url: "https://a/1" }]],
+    async () => ({ ok: true, added: 0, alreadyQueuedCount: 1, failed: 0 })
+  );
+  assert.strictEqual(dedupOnly.ok, true);
+  assert.strictEqual(dedupOnly.accepted, 1);
+  assert.strictEqual(dedupOnly.alreadyQueuedCount, 1);
   console.log("batch send test PASS");
 })().catch((err) => {
   console.error(err);

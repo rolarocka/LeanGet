@@ -8,6 +8,27 @@ use serde::{Deserialize, Serialize};
 #[serde(transparent)]
 pub struct DownloadId(pub u64);
 
+/// LG-R15-006: outcome of an add that may have been absorbed by URL dedup
+/// (LG-R13-005). `AlreadyQueued` carries the pre-existing row's id — callers
+/// must not present it as a newly started download.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AddOutcome {
+    Created(DownloadId),
+    AlreadyQueued(DownloadId),
+}
+
+impl AddOutcome {
+    pub fn id(self) -> DownloadId {
+        match self {
+            Self::Created(id) | Self::AlreadyQueued(id) => id,
+        }
+    }
+
+    pub fn is_already_queued(self) -> bool {
+        matches!(self, Self::AlreadyQueued(_))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DownloadStatus {
     Queued,
