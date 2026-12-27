@@ -78,7 +78,8 @@ async function getSettings() {
       stored.badgeFeedback === undefined
         ? DEFAULT_SETTINGS.badgeFeedback
         : Boolean(stored.badgeFeedback),
-    minSizeMB: Number.isFinite(Number(stored.minSizeMB)) ? Math.max(0, Number(stored.minSizeMB)) : 1,
+    // LG-R18-008: shared parser/fallback with the popup (invalid stored value -> default 1 MB).
+    minSizeMB: LeanGetEligibility.parseMinSizeMB(stored.minSizeMB) ?? LeanGetEligibility.DEFAULT_MIN_SIZE_MB,
     disabledSites,
   };
 }
@@ -158,8 +159,10 @@ chrome.storage.onChanged.addListener((changes, area) => {
         : Boolean(changes.badgeFeedback.newValue);
   }
   if ("minSizeMB" in changes) {
-    const value = Number(changes.minSizeMB.newValue);
-    next.minSizeMB = Number.isFinite(value) ? Math.max(0, value) : 1;
+    // LG-R18-008: same shared fallback as getSettings() (removed/invalid -> default).
+    next.minSizeMB =
+      LeanGetEligibility.parseMinSizeMB(changes.minSizeMB.newValue) ??
+      LeanGetEligibility.DEFAULT_MIN_SIZE_MB;
   }
   if ("disabledSites" in changes) {
     const list = changes.disabledSites.newValue;
@@ -500,7 +503,7 @@ chrome.runtime.onInstalled.addListener(async () => {
   if (
     typeof current.enabled !== "boolean" ||
     typeof current.badgeFeedback !== "boolean" ||
-    typeof current.minSizeMB !== "number"
+    LeanGetEligibility.parseMinSizeMB(current.minSizeMB) === null
   ) {
     await chrome.storage.local.set({
       enabled: typeof current.enabled === "boolean" ? current.enabled : DEFAULT_SETTINGS.enabled,
@@ -508,7 +511,10 @@ chrome.runtime.onInstalled.addListener(async () => {
         typeof current.badgeFeedback === "boolean"
           ? current.badgeFeedback
           : DEFAULT_SETTINGS.badgeFeedback,
-      minSizeMB: typeof current.minSizeMB === "number" ? current.minSizeMB : DEFAULT_SETTINGS.minSizeMB,
+      // LG-R18-008: also reject NaN/Infinity/negative/over-cap stored numbers here.
+      minSizeMB:
+        LeanGetEligibility.parseMinSizeMB(current.minSizeMB) ??
+        LeanGetEligibility.DEFAULT_MIN_SIZE_MB,
     });
   }
 

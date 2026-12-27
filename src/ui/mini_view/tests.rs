@@ -415,6 +415,65 @@ fn compute_resized_dimensions_respects_active_edges_and_bounds() {
 }
 
 #[test]
+fn keyboard_resize_delta_maps_arrows_and_shift_fine_step() {
+    // LG-R18-009: Left/Right = width, Up/Down = height; plain = 8 px, Shift = 1 px.
+    assert_eq!(keyboard_resize_delta("left", false), Some((-8.0, 0.0)));
+    assert_eq!(keyboard_resize_delta("right", false), Some((8.0, 0.0)));
+    assert_eq!(keyboard_resize_delta("up", false), Some((0.0, -8.0)));
+    assert_eq!(keyboard_resize_delta("down", false), Some((0.0, 8.0)));
+    assert_eq!(keyboard_resize_delta("right", true), Some((1.0, 0.0)));
+    assert_eq!(keyboard_resize_delta("down", true), Some((0.0, 1.0)));
+    assert_eq!(keyboard_resize_delta("enter", false), None);
+    assert_eq!(keyboard_resize_delta("escape", false), None);
+}
+
+#[test]
+fn keyboard_resized_dimensions_reuses_mouse_clamps() {
+    // One coarse step each way, clamped by the same bounds as compute_resized_dimensions.
+    assert_eq!(
+        keyboard_resized_dimensions(300.0, 200.0, "right", false),
+        Some((308.0, 200.0))
+    );
+    assert_eq!(
+        keyboard_resized_dimensions(300.0, 200.0, "down", true),
+        Some((300.0, 201.0))
+    );
+    assert_eq!(
+        keyboard_resized_dimensions(MINI_MAX_WIDTH, 200.0, "right", false),
+        Some((MINI_MAX_WIDTH, 200.0))
+    );
+    assert_eq!(
+        keyboard_resized_dimensions(300.0, MINI_MIN_HEIGHT, "up", false),
+        Some((300.0, MINI_MIN_HEIGHT))
+    );
+    assert_eq!(keyboard_resized_dimensions(300.0, 200.0, "x", false), None);
+}
+
+#[test]
+fn mini_detail_scroll_target_index_moves_row_or_page() {
+    // LG-R18-010: top=2, bottom=5 -> page span is 4 rows.
+    assert_eq!(mini_detail_scroll_target_index("up", 2, 5), Some(1));
+    assert_eq!(mini_detail_scroll_target_index("up", 0, 5), Some(0));
+    assert_eq!(mini_detail_scroll_target_index("down", 2, 5), Some(6));
+    assert_eq!(mini_detail_scroll_target_index("pageup", 2, 5), Some(0));
+    assert_eq!(mini_detail_scroll_target_index("pageup", 10, 13), Some(6));
+    assert_eq!(mini_detail_scroll_target_index("pagedown", 2, 5), Some(9));
+    assert_eq!(mini_detail_scroll_target_index("enter", 2, 5), None);
+    assert_eq!(mini_detail_scroll_target_index("escape", 2, 5), None);
+}
+
+#[test]
+fn mini_detail_scroll_applies_only_for_list_focus_in_detail_mode() {
+    // LG-R18-010 guard: visible detail list + root/list focus only; a focused button
+    // (opacity arrows) or a non-detail bar must never scroll the list.
+    assert!(mini_detail_scroll_applies("down", true, true));
+    assert!(mini_detail_scroll_applies("pageup", true, true));
+    assert!(!mini_detail_scroll_applies("down", true, false));
+    assert!(!mini_detail_scroll_applies("down", false, true));
+    assert!(!mini_detail_scroll_applies("enter", true, true));
+}
+
+#[test]
 fn collapsed_pill_takes_focus_even_when_a_bar_handle_is_still_marked_focused() {
     // LG-006 live walk: after auto-collapse the bar root keeps its FocusHandle even
     // though the bar is no longer rendered, so the pill must claim focus itself.

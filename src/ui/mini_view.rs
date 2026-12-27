@@ -4,7 +4,8 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     App, Context, CursorStyle, ExternalPaths, FocusHandle, KeyBinding, MouseButton, Pixels, Point,
-    ScrollDelta, SharedString, Window, canvas, div, prelude::*, px, size,
+    ScrollDelta, ScrollHandle, SharedString, Subscription, Window, canvas, div, prelude::*, px,
+    size,
 };
 
 use crate::ui::main_view::{FocusNext, FocusPrev};
@@ -84,6 +85,75 @@ fn compute_resized_dimensions(
     (new_w, new_h)
 }
 
+/// LG-R18-009: keyboard resize steps for the focusable grip — coarse 8 px per arrow
+/// press, fine 1 px with Shift held. (No pre-existing mini resize step constant; the
+/// mouse path clamps at 1 px granularity in `compute_resized_dimensions`.)
+const MINI_KEYBOARD_RESIZE_STEP_PX: f32 = 8.0;
+const MINI_KEYBOARD_RESIZE_FINE_STEP_PX: f32 = 1.0;
+
+/// LG-R18-009: pure arrow-key -> (dx, dy) map for keyboard resizing. Left/Right change
+/// width, Up/Down change height; Shift selects the fine step. `None` for any other key.
+fn keyboard_resize_delta(key: &str, shift: bool) -> Option<(f32, f32)> {
+    let step = if shift {
+        MINI_KEYBOARD_RESIZE_FINE_STEP_PX
+    } else {
+        MINI_KEYBOARD_RESIZE_STEP_PX
+    };
+    match key {
+        "left" => Some((-step, 0.0)),
+        "right" => Some((step, 0.0)),
+        "up" => Some((0.0, -step)),
+        "down" => Some((0.0, step)),
+        _ => None,
+    }
+}
+
+/// LG-R18-009: dimensions after one keyboard resize step from (`cur_w`, `cur_h`),
+/// reusing the mouse path's clamp/round so both inputs land on identical bounds.
+fn keyboard_resized_dimensions(
+    cur_w: f32,
+    cur_h: f32,
+    key: &str,
+    shift: bool,
+) -> Option<(f32, f32)> {
+    let (dx, dy) = keyboard_resize_delta(key, shift)?;
+    Some(compute_resized_dimensions(
+        cur_w,
+        cur_h,
+        dx,
+        dy,
+        ResizeEdges {
+            right: true,
+            bottom: true,
+        },
+    ))
+}
+
+/// LG-R18-010: pure scroll-key -> target child index map for the detail list.
+/// Up/Down move one row from the first/last visible row; PageUp/PageDown move one
+/// page (the visible-row span). `None` for keys that are not scroll keys.
+fn mini_detail_scroll_target_index(key: &str, top: usize, bottom: usize) -> Option<usize> {
+    let page = bottom.saturating_sub(top).saturating_add(1).max(1);
+    match key {
+        "up" => Some(top.saturating_sub(1)),
+        "down" => Some(bottom.saturating_add(1)),
+        "pageup" => Some(top.saturating_sub(page)),
+        "pagedown" => Some(bottom.saturating_add(page)),
+        _ => None,
+    }
+}
+
+/// LG-R18-010 guard: detail scrolling from the root key handler applies only when the
+/// detail list is actually visible AND focus sits on the root or the list itself —
+/// never while a button owns focus (e.g. the opacity button's Up/Down adjusts opacity).
+fn mini_detail_scroll_applies(
+    key: &str,
+    detail_visible: bool,
+    focus_on_root_or_list: bool,
+) -> bool {
+    detail_visible && focus_on_root_or_list && mini_detail_scroll_target_index(key, 0, 0).is_some()
+}
+
 pub struct MiniView {
     shared: Arc<SharedAppContext>,
     snapshot: EngineSnapshot,
@@ -106,6 +176,13 @@ pub struct MiniView {
     last_requested_size: Option<(f32, f32)>,
     /// Stable tab-stop handles for the compact/pill buttons (LG-010 keyboard operation).
     focus_handles: HashMap<SharedString, FocusHandle>,
+    /// LG-R18-009: keeps the grip's blur subscription alive so losing grip focus
+    /// persists a keyboard resize exactly like a mouse resize release does.
+    _resize_grip_blur_subscription: Subscription,
+    /// LG-R18-010: programmatic scroll state for the `overflow_y_scroll` detail list
+    /// (GPUI `ScrollHandle::scroll_to_item` on a div; the uniform-list handle does
+    /// not apply to a plain scrolling div).
+    detail_scroll: ScrollHandle,
     /// Per-row detail list caches (P-19): prebuilt element IDs, filename, percent and status
     /// strings, refreshed only when their inputs change and pruned when rows disappear.
     mini_row_caches: HashMap<DownloadId, MiniRowCache>,
@@ -236,6 +313,19 @@ impl MiniView {
         window.focus(&root_handle);
         let mut focus_handles: HashMap<SharedString, FocusHandle> = HashMap::new();
         focus_handles.insert(SharedString::from("mini-root"), root_handle);
+        // LG-R18-009: the resize grip is a real tab stop; blur persists its keyboard
+        // resize through the same save path a mouse-resize release uses.
+        let resize_grip_handle = cx.focus_handle().tab_stop(true);
+        focus_handles.insert(
+            SharedString::from("mini-resize-grip"),
+            resize_grip_handle.clone(),
+        );
+        let resize_grip_blur_subscription =
+            cx.on_blur(&resize_grip_handle, window, |this, window, _cx| {
+                if !this.pill_collapsed {
+                    save_mini_position(&this.shared, window);
+                }
+            });
         let mini_row_caches: HashMap<DownloadId, MiniRowCache> = snapshot
             .items
             .iter()
@@ -258,6 +348,8 @@ impl MiniView {
             resize_origin: None,
             last_requested_size: None,
             focus_handles,
+            _resize_grip_blur_subscription: resize_grip_blur_subscription,
+            detail_scroll: ScrollHandle::new(),
             mini_row_caches,
             pruned_ids_revision,
         }
@@ -458,6 +550,49 @@ impl MiniView {
             self.last_requested_size = Some((w, h));
         }
     }
+
+    /// LG-R18-009: persist the current window size/position through the exact path a
+    /// mouse-resize release uses (`save_mini_position` on mouse-up, above).
+    fn persist_mini_size(&self, window: &Window) {
+        if !self.pill_collapsed {
+            save_mini_position(&self.shared, window);
+        }
+    }
+
+    /// LG-R18-009: one keyboard resize step from the focusable grip. Returns true when
+    /// the key was a resize arrow (already resized); Enter/Escape are handled by the
+    /// caller. The mouse grip/edge behavior is untouched.
+    fn mini_keyboard_resize(
+        &mut self,
+        key: &str,
+        shift: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let size = window.bounds().size;
+        let Some((new_w, new_h)) =
+            keyboard_resized_dimensions(f32::from(size.width), f32::from(size.height), key, shift)
+        else {
+            return false;
+        };
+        self.last_requested_size = Some((new_w, new_h));
+        window.resize(size(px(new_w), px(new_h)));
+        cx.notify();
+        true
+    }
+
+    /// LG-R18-010: scroll the detail list by one row/page via the div `ScrollHandle`.
+    /// Rows stay informational (no per-row tab stops — the list container is the single
+    /// tab stop); this only moves the viewport. Returns true for scroll keys.
+    fn mini_scroll_detail(&mut self, key: &str) -> bool {
+        let top = self.detail_scroll.top_item();
+        let bottom = self.detail_scroll.bottom_item();
+        let Some(index) = mini_detail_scroll_target_index(key, top, bottom) else {
+            return false;
+        };
+        self.detail_scroll.scroll_to_item(index);
+        true
+    }
 }
 
 impl Render for MiniView {
@@ -613,6 +748,10 @@ impl Render for MiniView {
         let expand_focused = expand_handle.is_focused(window);
         let hide_handle = self.mini_handle("mini-hide", cx);
         let hide_focused = hide_handle.is_focused(window);
+        let resize_grip_handle = self.mini_handle("mini-resize-grip", cx);
+        let resize_grip_focused = resize_grip_handle.is_focused(window);
+        let detail_handle = self.mini_handle("mini-detail-list", cx);
+        let detail_list_focused = detail_handle.is_focused(window);
 
         let can_toggle_pause =
             self.snapshot.all_paused || self.snapshot.active_count > 0 || self.snapshot.has_queued;
@@ -687,9 +826,24 @@ impl Render for MiniView {
             .key_context("LeanGetMini")
             .on_action(cx.listener(Self::on_focus_next))
             .on_action(cx.listener(Self::on_focus_prev))
-            .on_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, window, _cx| {
-                if ev.keystroke.key.as_str() == "escape" {
-                    this.mini_hide_to_tray(window);
+            .on_key_down(cx.listener({
+                let root_handle_for_key = root_handle.clone();
+                let detail_handle_for_key = detail_handle.clone();
+                move |this, ev: &gpui::KeyDownEvent, window, cx| {
+                    let key = ev.keystroke.key.as_str();
+                    if key == "escape" {
+                        this.mini_hide_to_tray(window);
+                    } else if mini_detail_scroll_applies(
+                        key,
+                        detail_mode,
+                        root_handle_for_key.is_focused(window)
+                            || detail_handle_for_key.is_focused(window),
+                    ) && this.mini_scroll_detail(key)
+                    {
+                        // LG-R18-010: root/list-focused PageUp/PageDown/arrow scrolling.
+                        // Guarded above so button-owned arrows (opacity ↑/↓) never scroll.
+                        cx.stop_propagation();
+                    }
                 }
             }))
             .px_3()
@@ -1030,9 +1184,13 @@ impl Render for MiniView {
                     ),
             )
             .when(detail_mode, |el| {
+                let detail_scroll_handle = self.detail_scroll.clone();
                 let row_caches = &mut self.mini_row_caches;
                 let speed_display = &self.speed_display;
                 el.child(
+                    // LG-R18-010: the list container is the single tab stop for the
+                    // detail rows. Rows remain informational only (no per-row tab
+                    // stops); PageUp/PageDown/↑/↓ scroll the viewport while focused.
                     div()
                         .id("mini-detail-list")
                         .flex()
@@ -1040,7 +1198,21 @@ impl Render for MiniView {
                         .flex_1()
                         .min_h_0()
                         .overflow_y_scroll()
+                        .track_scroll(&detail_scroll_handle)
                         .gap_2()
+                        .track_focus(&detail_handle)
+                        .tab_stop(true)
+                        .when(detail_list_focused, |el| {
+                            el.border_1().border_color(theme.accent)
+                        })
+                        .on_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, window, cx| {
+                            let key = ev.keystroke.key.as_str();
+                            if key == "escape" {
+                                this.mini_hide_to_tray(window);
+                            } else if this.mini_scroll_detail(key) {
+                                cx.stop_propagation();
+                            }
+                        }))
                         .when(
                             detail_fallback && detail_snapshot_items.is_empty(),
                             |list| {
@@ -1107,7 +1279,38 @@ impl Render for MiniView {
                             .px_1()
                             .text_size(metrics::TEXT_BODY)
                             .text_color(theme.text_muted)
+                            .when(resize_grip_focused, |el| el.text_color(theme.text_primary))
                             .cursor(CursorStyle::ResizeUpLeftDownRight)
+                            // LG-R18-009: the grip is also a keyboard control —
+                            // arrows resize (Shift = fine 1 px step, else 8 px),
+                            // Enter persists (blur persists too, via the subscription
+                            // registered in `new`), Escape hides to tray. Mouse drag
+                            // below is unchanged.
+                            .tooltip(text_tooltip(
+                                theme,
+                                "Resize — arrow keys (Shift = fine step), Enter saves size",
+                            ))
+                            .track_focus(&resize_grip_handle)
+                            .tab_stop(true)
+                            .on_key_down(cx.listener(
+                                |this, ev: &gpui::KeyDownEvent, window, cx| {
+                                    let key = ev.keystroke.key.as_str();
+                                    if key == "escape" {
+                                        this.persist_mini_size(window);
+                                        this.mini_hide_to_tray(window);
+                                    } else if this.mini_keyboard_resize(
+                                        key,
+                                        ev.keystroke.modifiers.shift,
+                                        window,
+                                        cx,
+                                    ) {
+                                        cx.stop_propagation();
+                                    } else if is_activation_key(ev) {
+                                        this.persist_mini_size(window);
+                                        cx.stop_propagation();
+                                    }
+                                },
+                            ))
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, ev: &gpui::MouseDownEvent, window, cx| {
