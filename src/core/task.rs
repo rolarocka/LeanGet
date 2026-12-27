@@ -647,7 +647,12 @@ impl DownloadEngine {
                     item.total_bytes = None;
                     item.supports_ranges = false;
                     self.sync_item_metadata(item);
-                    let fallback_url = final_url.unwrap_or_else(|| probe.final_url.clone());
+                    // LG-R19 rider: `final_url` is now `Option<Arc<str>>` from the
+                    // redirect cell; materialize a `String` only at this fallback
+                    // boundary (the common path stays refcount-cheap).
+                    let fallback_url = final_url
+                        .map(|url| url.to_string())
+                        .unwrap_or_else(|| probe.final_url.clone());
                     self.run_single_stream_fallback(item, &fallback_url, cancel_rx, live_bytes)
                         .await?;
                 }

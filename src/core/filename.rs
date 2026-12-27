@@ -267,6 +267,12 @@ fn hex_val(b: u8) -> Option<u8> {
 /// - Trims trailing dots and spaces
 /// - Prefixes `_` if the stem matches a reserved Windows device name (`CON`, `NUL`, `COM1`..`9`, etc.)
 pub fn sanitize_windows_filename(raw: &str) -> String {
+    // LG-R19 rider: fast path - `filename_needs_sanitize` is proven identity
+    // (LG-R16-007), so predicate-clean names return unchanged without the
+    // allocating sanitize pass; every other name takes the full path below.
+    if !filename_needs_sanitize(raw) {
+        return raw.to_string();
+    }
     let leaf = raw.rsplit(['/', '\\']).next().unwrap_or(raw).trim();
 
     let mut cleaned = String::with_capacity(leaf.len());
@@ -881,6 +887,28 @@ mod tests {
         let long = format!("{}.zip", "\u{1F600}".repeat(150));
         assert!(filename_needs_sanitize(&long));
         assert_ne!(sanitize_windows_filename(&long), long);
+    }
+
+    // LG-R19 rider: the fast path in `sanitize_windows_filename` must be a
+    // pure identity for every predicate-clean sample (dirty paths are covered
+    // by the tests above and by `needs_sanitize_fast_check_is_exact_...`).
+    #[test]
+    fn sanitize_fast_path_is_identity_for_predicate_clean_samples() {
+        for clean in [
+            "report-2026.pdf",
+            "archive.tar.gz",
+            "My File (final) v2.zip",
+            ".gitignore",
+            "_hidden.txt",
+            "a@b-c_d.txt",
+        ] {
+            assert!(!filename_needs_sanitize(clean), "clean: {clean:?}");
+            assert_eq!(
+                sanitize_windows_filename(clean),
+                clean,
+                "fast path must not alter predicate-clean name: {clean:?}"
+            );
+        }
     }
 
     // LG-R16-007: OsString suffix derivation preserves the former outputs for

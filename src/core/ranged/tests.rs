@@ -1913,7 +1913,7 @@ fn redirect_target_cell_outcome_fill_prefers_coordinator_fresh() {
         Some("https://example.test/worker")
     );
     assert_eq!(
-        cell.outcome_final_url(Some((generation, "https://example.test/fresh".to_string())))
+        cell.outcome_final_url(Some((generation, Arc::from("https://example.test/fresh"))))
             .as_deref(),
         Some("https://example.test/fresh"),
         "the coordinator's differ-branch fresh target must win the outcome fill"
@@ -1923,12 +1923,91 @@ fn redirect_target_cell_outcome_fill_prefers_coordinator_fresh() {
     let newer_generation = cell.observe_fresh("https://example.test/fresh-2");
     assert_eq!(newer_generation, 2);
     assert_eq!(
-        cell.outcome_final_url(Some((generation, "https://example.test/fresh".to_string())))
+        cell.outcome_final_url(Some((generation, Arc::from("https://example.test/fresh"))))
             .as_deref(),
         Some("https://example.test/fresh-2")
     );
     assert_eq!(
         cell.outcome_final_url(None).as_deref(),
         Some("https://example.test/fresh-2")
+    );
+}
+
+// LG-R19 rider (LOW-7): ignored micro-harness timing the per-attempt header
+// setup. Compares (a) the legacy inline sequence - `same_origin` twice (cookie
+// + auth gates) plus `referer_for_request` plus `header_value_is_valid` on the
+// ua/referer/cookie/auth/validator values - against (b) the factored
+// `attempt_header_setup` (one `same_origin`, one referer, spawn-fixed validity
+// bools passed in) and (c) the cache-hit path of
+// `cached_attempt_header_setup` (full active-URL string equality only, after
+// the first fill). Run explicitly:
+//   cargo test --release measure_attempt_header_setup -- --ignored --nocapture
+#[test]
+#[ignore = "micro-harness: run explicitly with --ignored --nocapture"]
+fn measure_attempt_header_setup() {
+    const ITERATIONS: usize = 100_000;
+    let original_url = "https://example.test/file.zip?token=secret";
+    let active_url = "https://cdn.example.test/file.zip";
+    let referrer = "https://example.test/watch?v=1";
+    let user_agent = "LeanGet/1.0";
+    let cookies = "session=abc";
+    let auth = "Bearer xyz";
+    let validator = "\"etag123\"";
+    // Spawn-fixed validity bools, as precomputed once per worker spawn.
+    let ua_valid = header_value_is_valid(user_agent);
+    let cookie_valid = header_value_is_valid(cookies);
+    let auth_valid = header_value_is_valid(auth);
+    let validator_valid = header_value_is_valid(validator);
+
+    // (a) legacy inline sequence
+    let legacy_start = Instant::now();
+    for _ in 0..ITERATIONS {
+        let _ua = header_value_is_valid(user_agent);
+        let send_referer = referer_for_request(referrer, active_url);
+        let _referer = send_referer.as_deref().is_some_and(header_value_is_valid);
+        let _cookie_gate = same_origin(original_url, active_url) && header_value_is_valid(cookies);
+        let _auth_gate = same_origin(original_url, active_url) && header_value_is_valid(auth);
+        let _validator = header_value_is_valid(validator);
+        std::hint::black_box((send_referer, _cookie_gate, _auth_gate));
+    }
+    let legacy = legacy_start.elapsed();
+
+    // (b) factored fn, recomputed every attempt
+    let factored_start = Instant::now();
+    for _ in 0..ITERATIONS {
+        let setup = attempt_header_setup(
+            original_url,
+            active_url,
+            Some(referrer),
+            ua_valid,
+            cookie_valid,
+            auth_valid,
+            validator_valid,
+        );
+        std::hint::black_box(&setup.send_referer);
+    }
+    let factored = factored_start.elapsed();
+
+    // (c) factored fn with the worker cache (same active URL every attempt)
+    let mut cache: Option<AttemptHeaderCache> = None;
+    let cached_start = Instant::now();
+    for _ in 0..ITERATIONS {
+        let setup = cached_attempt_header_setup(
+            &mut cache,
+            original_url,
+            active_url,
+            Some(referrer),
+            ua_valid,
+            cookie_valid,
+            auth_valid,
+            validator_valid,
+        );
+        std::hint::black_box(&setup.send_referer);
+    }
+    let cached = cached_start.elapsed();
+
+    eprintln!(
+        "attempt header setup x{ITERATIONS}: legacy={:?} factored={:?} cached={:?}",
+        legacy, factored, cached
     );
 }
