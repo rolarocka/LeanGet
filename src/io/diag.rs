@@ -12,7 +12,7 @@ use std::fs;
 use std::io::Write;
 use std::panic::PanicHookInfo;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MB_SYSTEMMODAL, MessageBoxW};
@@ -41,6 +41,36 @@ const TRUNCATION_MARKER: &str = "…[truncated]";
 /// worst race a peer's rotation (the line then lands in the `.old` file,
 /// never following a renamed path).
 const CROSS_PROCESS_LOCK_TIMEOUT_MS: u32 = 2_000;
+
+/// LG-R20-005: negative-cache window after a failed cross-process lock
+/// acquisition (timeout or mutex-create failure). Without it every `note`
+/// call — hot paths, retry loops, and the panic hook in particular — would
+/// pay the full [`CROSS_PROCESS_LOCK_TIMEOUT_MS`] wait again while the peer
+/// stays wedged. 10 s is long enough to cut that repeated stall, short
+/// enough that a transiently busy peer does not lose cross-process
+/// exclusion for a meaningful span: the first `note` after the window
+/// retries acquisition, and success clears the stamp.
+const LOCK_FAILURE_COOLDOWN_MS: u64 = 10_000;
+
+/// Epoch-ms stamp (see [`epoch_ms_now`]) of the last failed cross-process
+/// lock acquisition; `0` means "no recent failure" (never failed, or the
+/// last acquisition succeeded and cleared it).
+static LAST_LOCK_FAILURE_EPOCH_MS: AtomicU64 = AtomicU64::new(0);
+
+fn epoch_ms_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// `true` while `now` is still inside the negative-cache window opened by a
+/// failure at `failed_at_epoch_ms`. A backwards clock jump saturates to 0
+/// elapsed, i.e. still inside the window — the safe direction for a cooldown.
+fn lock_failure_cooldown_active(failed_at_epoch_ms: u64, now_epoch_ms: u64) -> bool {
+    failed_at_epoch_ms != 0
+        && now_epoch_ms.saturating_sub(failed_at_epoch_ms) < LOCK_FAILURE_COOLDOWN_MS
+}
 
 /// Characters of the panic message kept in the dialog; the full text always goes to the log.
 const MAX_DIALOG_CHARS: usize = 400;
@@ -132,6 +162,13 @@ fn append_line(path: &Path, message: &str) -> std::io::Result<()> {
     // completes; on timeout the guard holds nothing and we append unlocked
     // (see CROSS_PROCESS_LOCK_TIMEOUT_MS).
     let _xproc_guard = acquire_cross_process_lock();
+    append_line_with_lock_state(path, message, _xproc_guard.is_held())
+}
+
+/// The rotate/open/write tail of [`append_line`], factored on the
+/// cross-process lock state so the unlocked fallback (LG-R20-004) is
+/// testable without a contended named mutex.
+fn append_line_with_lock_state(path: &Path, message: &str, lock_held: bool) -> std::io::Result<()> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -150,16 +187,28 @@ fn append_line(path: &Path, message: &str) -> std::io::Result<()> {
     // app dir and is accepted/documented rather than re-verified per note.
     if path_is_reparse_or_symlink(path) {
         let _ = fs::remove_file(path);
-    } else {
+    } else if lock_held {
         rotate_if_needed(path);
     }
+    // LG-R20-004: when the cross-process guard is NOT held (lock timeout or
+    // create failure), rotation is skipped entirely — a peer in another
+    // process may be rotating concurrently, and renaming under it could
+    // misdirect lines; rotation resumes on the next locked append. The
+    // unlocked line is also composed into ONE buffer and written with a
+    // single `write_all`, so a racing peer append cannot interleave
+    // mid-line pieces. The locked path (rotate + `writeln!`) is unchanged.
     let mut file = open_append(path)?;
-    writeln!(
-        file,
-        "{} {}",
-        timestamp(),
-        cap_line(&redact_log_text(message))
-    )
+    if lock_held {
+        writeln!(
+            file,
+            "{} {}",
+            timestamp(),
+            cap_line(&redact_log_text(message))
+        )
+    } else {
+        let line = format!("{} {}\n", timestamp(), cap_line(&redact_log_text(message)));
+        file.write_all(line.as_bytes())
+    }
 }
 
 /// `true` when the final component of `path` itself (per `symlink_metadata`,
@@ -235,6 +284,12 @@ impl CrossProcessGuard {
     fn unlocked() -> Self {
         Self { handle: None }
     }
+
+    /// `true` when this guard actually holds the named mutex (including the
+    /// `WAIT_ABANDONED` case, which counts as acquired).
+    fn is_held(&self) -> bool {
+        self.handle.is_some()
+    }
 }
 
 #[cfg(windows)]
@@ -259,6 +314,17 @@ fn acquire_cross_process_lock() -> CrossProcessGuard {
     use windows::Win32::System::Threading::{CreateMutexW, WaitForSingleObject};
     use windows::core::PCWSTR;
 
+    // LG-R20-005: negative cache — while the cooldown from the last failed
+    // acquisition is still running, skip the create+wait entirely and let
+    // this append proceed unlocked instead of stalling the caller (the
+    // panic hook included) for another full timeout.
+    if lock_failure_cooldown_active(
+        LAST_LOCK_FAILURE_EPOCH_MS.load(Ordering::Acquire),
+        epoch_ms_now(),
+    ) {
+        return CrossProcessGuard::unlocked();
+    }
+
     let name = HSTRING::from("Local\\LeanGetDiagLog");
     // SAFETY: `name` is a valid NUL-terminated UTF-16 string owned for the
     // call; no security attributes are needed for a same-user local mutex.
@@ -266,7 +332,10 @@ fn acquire_cross_process_lock() -> CrossProcessGuard {
         Ok(handle) => handle,
         // Best-effort diagnostics: no mutex, proceed unlocked (the
         // in-process lock and append-anyway rotation still apply).
-        Err(_) => return CrossProcessGuard::unlocked(),
+        Err(_) => {
+            LAST_LOCK_FAILURE_EPOCH_MS.store(epoch_ms_now(), Ordering::Release);
+            return CrossProcessGuard::unlocked();
+        }
     };
     // SAFETY: `handle` is a valid mutex owned by this scope for the call.
     let waited = unsafe { WaitForSingleObject(handle, CROSS_PROCESS_LOCK_TIMEOUT_MS) };
@@ -274,6 +343,9 @@ fn acquire_cross_process_lock() -> CrossProcessGuard {
     // left no partial state we depend on (rotation is idempotent-safe and
     // appends are whole lines), so refusing would stall diagnostics forever.
     if waited == WAIT_OBJECT_0 || waited == WAIT_ABANDONED {
+        // Success (abandoned counts as acquired): clear any failure stamp
+        // so later appends take the normal locked path again.
+        LAST_LOCK_FAILURE_EPOCH_MS.store(0, Ordering::Release);
         CrossProcessGuard {
             handle: Some(handle),
         }
@@ -284,6 +356,7 @@ fn acquire_cross_process_lock() -> CrossProcessGuard {
         unsafe {
             let _ = windows::Win32::Foundation::CloseHandle(handle);
         }
+        LAST_LOCK_FAILURE_EPOCH_MS.store(epoch_ms_now(), Ordering::Release);
         CrossProcessGuard::unlocked()
     }
 }
@@ -381,7 +454,7 @@ mod tests {
         fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
         fs::write(&path, "x".repeat(MAX_LOG_BYTES as usize + 1)).expect("seed full log");
 
-        append_line(&path, "after rotation").expect("append");
+        append_line_with_lock_state(&path, "after rotation", true).expect("append");
 
         let text = fs::read_to_string(&path).expect("read log");
         assert_eq!(text.lines().count(), 1, "fresh log after rotation: {text}");
@@ -448,7 +521,8 @@ mod tests {
         let previous = path.with_extension("log.old");
         fs::create_dir_all(&previous).expect("plant .old as directory");
 
-        append_line(&path, "despite rotation failure").expect("append anyway");
+        append_line_with_lock_state(&path, "despite rotation failure", true)
+            .expect("append anyway");
 
         let text = fs::read_to_string(&path).expect("read log");
         assert!(
@@ -456,6 +530,57 @@ mod tests {
             "over-cap log kept when rotation fails"
         );
         assert!(text.contains("despite rotation failure"), "{text:.80}…");
+        cleanup(&path);
+    }
+
+    // LG-R20-004: without the cross-process guard the append is append-only
+    // — an over-cap log is NOT rotated (a peer may be rotating concurrently)
+    // and the new line still lands intact at the end of the existing file.
+    #[test]
+    fn append_line_unlocked_skips_rotation_and_appends() {
+        let path = temp_log("unlocked_no_rotate");
+        fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+        let seed = "x".repeat(MAX_LOG_BYTES as usize + 1);
+        fs::write(&path, &seed).expect("seed full log");
+
+        append_line_with_lock_state(&path, "unlocked line", false).expect("append");
+
+        let text = fs::read_to_string(&path).expect("read log");
+        assert!(text.starts_with(&seed), "over-cap log kept when unlocked");
+        assert!(
+            text.ends_with("unlocked line\n"),
+            "line appended whole: {text:.40}…"
+        );
+        assert!(
+            !path.with_extension("log.old").exists(),
+            "unlocked append must not rotate"
+        );
+        cleanup(&path);
+    }
+
+    // LG-R20-005: the negative-cache window is 10 s from the failure stamp,
+    // inactive with no stamp, and a backwards clock stays inside it.
+    #[test]
+    fn lock_failure_cooldown_window_boundaries() {
+        assert_eq!(LOCK_FAILURE_COOLDOWN_MS, 10_000);
+        assert!(!lock_failure_cooldown_active(0, 5_000));
+        assert!(lock_failure_cooldown_active(1_000, 1_000));
+        assert!(lock_failure_cooldown_active(1_000, 1_000 + 9_999));
+        assert!(!lock_failure_cooldown_active(1_000, 1_000 + 10_000));
+        assert!(!lock_failure_cooldown_active(1_000, 1_000 + 60_000));
+        assert!(lock_failure_cooldown_active(1_000, 500));
+    }
+
+    // LG-R20-004: the unlocked path composes one buffer (timestamp + capped
+    // redacted text + newline) — asserted here as the exact line shape the
+    // single `write_all` emits, independent of filesystem timing.
+    #[test]
+    fn append_line_unlocked_writes_one_complete_line() {
+        let path = temp_log("unlocked_line");
+        append_line_with_lock_state(&path, "hello", false).expect("append");
+        let text = fs::read_to_string(&path).expect("read log");
+        assert_eq!(text.lines().count(), 1, "one line: {text}");
+        assert!(text.ends_with(" hello\n"), "complete line: {text}");
         cleanup(&path);
     }
 
