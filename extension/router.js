@@ -48,73 +48,99 @@
       }
       if (message && message.type === "add_batch") {
         (async () => {
-          const rawItems = Array.isArray(message.items)
-            ? message.items.slice(0, batchApi.MAX_BATCH_ITEMS)
-            : [];
-          // Mirror eligibility.js (RB-35 / LG-005): a public page must not route
-          // loopback/LAN targets through the native helper via Batch Link Grabber.
-          const referrerIsLocal =
-            typeof isLocalOrPrivateHost === "function" &&
-            isLocalOrPrivateHost(message.referrer || "");
-          const filteredEntries = [];
-          for (const entry of rawItems) {
-            if (!entry || !isHttpUrl(entry.url)) continue;
-            if (
+          try {
+            const rawItems = Array.isArray(message.items)
+              ? message.items.slice(0, batchApi.MAX_BATCH_ITEMS)
+              : [];
+            // Mirror eligibility.js (RB-35 / LG-005): a public page must not route
+            // loopback/LAN targets through the native helper via Batch Link Grabber.
+            const referrerIsLocal =
               typeof isLocalOrPrivateHost === "function" &&
-              isLocalOrPrivateHost(entry.url) &&
-              !referrerIsLocal
-            ) {
-              continue;
+              isLocalOrPrivateHost(message.referrer || "");
+            const filteredEntries = [];
+            for (const entry of rawItems) {
+              if (!entry || !isHttpUrl(entry.url)) continue;
+              if (
+                typeof isLocalOrPrivateHost === "function" &&
+                isLocalOrPrivateHost(entry.url) &&
+                !referrerIsLocal
+              ) {
+                continue;
+              }
+              filteredEntries.push(entry);
             }
-            filteredEntries.push(entry);
-          }
-          if (filteredEntries.length === 0) {
-            sendResponse({ ok: false, error: "No valid HTTP/HTTPS URLs selected" });
-            return;
-          }
-          // Resolve the cookie store once per batch instead of repeating
-          // `getAllCookieStores()` / `tabs.get()` for up to 200 items.
-          const baseStoreCtx = {
-            tabId: message.tabId,
-            incognito: message.incognito,
-          };
-          const storeCtx =
-            typeof resolveCookieStoreId === "function"
-              ? {
-                  ...baseStoreCtx,
-                  hasResolvedStoreId: true,
-                  storeId: await resolveCookieStoreId(baseStoreCtx),
-                }
-              : baseStoreCtx;
-          const payloadItems = new Array(filteredEntries.length);
-          for (let i = 0; i < filteredEntries.length; i += BATCH_COOKIE_CONCURRENCY) {
-            const slice = filteredEntries.slice(i, i + BATCH_COOKIE_CONCURRENCY);
-            const resolved = await Promise.all(
-              slice.map(async (entry) => {
-                const cookies = await gatherCookies(entry.url, storeCtx);
-                return {
-                  url: entry.url,
-                  filename: entry.filename || null,
-                  referrer: message.referrer || null,
-                  user_agent: userAgent || null,
-                  cookies,
-                };
-              })
+            if (filteredEntries.length === 0) {
+              sendResponse({ ok: false, error: "No valid HTTP/HTTPS URLs selected" });
+              return;
+            }
+            // Resolve the cookie store once per batch instead of repeating
+            // `getAllCookieStores()` / `tabs.get()` for up to 200 items.
+            const baseStoreCtx = {
+              tabId: message.tabId,
+              incognito: message.incognito,
+            };
+            const storeCtx =
+              typeof resolveCookieStoreId === "function"
+                ? {
+                    ...baseStoreCtx,
+                    hasResolvedStoreId: true,
+                    storeId: await resolveCookieStoreId(baseStoreCtx),
+                  }
+                : baseStoreCtx;
+            const payloadItems = new Array(filteredEntries.length);
+            for (let i = 0; i < filteredEntries.length; i += BATCH_COOKIE_CONCURRENCY) {
+              const slice = filteredEntries.slice(i, i + BATCH_COOKIE_CONCURRENCY);
+              const resolved = await Promise.all(
+                slice.map(async (entry) => {
+                  const cookies = await gatherCookies(entry.url, storeCtx);
+                  return {
+                    url: entry.url,
+                    filename: entry.filename || null,
+                    referrer: message.referrer || null,
+                    user_agent: userAgent || null,
+                    cookies,
+                  };
+                })
+              );
+              for (let j = 0; j < resolved.length; j += 1) {
+                payloadItems[i + j] = resolved[j];
+              }
+            }
+            const batches = batchApi.splitBatchBySize(
+              payloadItems,
+              batchApi.BATCH_BUDGET_BYTES
             );
-            for (let j = 0; j < resolved.length; j += 1) {
-              payloadItems[i + j] = resolved[j];
+            // Honest denominator: items dropped as oversize by the splitter were never
+            // attempted, so they must not inflate the popup's "accepted of total" count.
+            const skippedCount =
+              batches && Array.isArray(batches.skippedUrls) ? batches.skippedUrls.length : 0;
+            const attemptedCount = Math.max(0, payloadItems.length - skippedCount);
+            const result = await batchApi.sendBatches(batches, (items) =>
+              sendNative({ cmd: "add_batch", items })
+            );
+            // `result.accepted` is the count LeanGet confirmed (HEAD batch semantics); a
+            // partial batch still increments the badge counter by what landed, while the
+            // error flash takes display precedence until the alarm restores the counter.
+            const acceptedCount =
+              typeof result.accepted === "number" && Number.isFinite(result.accepted)
+                ? Math.max(0, Math.floor(result.accepted))
+                : Array.isArray(result.queuedUrls)
+                  ? result.queuedUrls.length
+                  : result.ok
+                    ? attemptedCount
+                    : 0;
+            if (result.ok) {
+              await flashBadge("↓", "#16a34a", acceptedCount);
+            } else {
+              await flashBadge("ERR", "#dc2626", acceptedCount);
             }
+            sendResponse({ ...result, count: attemptedCount });
+          } catch (err) {
+            sendResponse({
+              ok: false,
+              error: err instanceof Error ? err.message : String(err),
+            });
           }
-          const result = await batchApi.sendBatches(
-            batchApi.splitBatchBySize(payloadItems, batchApi.BATCH_BUDGET_BYTES),
-            (items) => sendNative({ cmd: "add_batch", items })
-          );
-          if (result.ok) {
-            await flashBadge("↓", "#0284c7");
-          } else {
-            await flashBadge("ERR", "#dc2626");
-          }
-          sendResponse({ ...result, count: payloadItems.length });
         })();
         return true;
       }

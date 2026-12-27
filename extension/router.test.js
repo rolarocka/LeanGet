@@ -30,8 +30,8 @@ function buildRouter(overrides = {}) {
       calls.native.push({ payload, timeout });
       return { ok: true, protocol: 1 };
     },
-    flashBadge: async (text, color) => {
-      calls.badges.push({ text, color });
+    flashBadge: async (text, color, accepted) => {
+      calls.badges.push({ text, color, accepted });
     },
     setAltBypass: (value) => {
       calls.alt.push(value);
@@ -149,7 +149,7 @@ async function main() {
     });
     assert.strictEqual(r.response.ok, true);
     assert.strictEqual(r.response.count, 2);
-    assert.deepStrictEqual(calls.badges, [{ text: "↓", color: "#0284c7" }]);
+    assert.deepStrictEqual(calls.badges, [{ text: "↓", color: "#16a34a", accepted: 2 }]);
   }
   {
     const { router, calls } = buildRouter();
@@ -261,6 +261,63 @@ async function main() {
     }
     assert.strictEqual(r.response.ok, true);
     assert.strictEqual(r.response.count, 3);
+  }
+
+  // Partial batch: the accepted part still counts towards the badge, the error
+  // flash takes display precedence (background restores the counter on alarm).
+  {
+    const { router, calls } = buildRouter({
+      sendNative: async (payload) => {
+        calls.native.push({ payload });
+        return { ok: true, added: 1, failed: 1, error: "1 item(s) could not be queued" };
+      },
+    });
+    const items = [
+      { url: "https://a.test/1.zip", filename: "1.zip" },
+      { url: "https://b.test/2.zip", filename: "2.zip" },
+    ];
+    const r = invoke(router, { type: "add_batch", items, referrer: "https://ref.test/" }, popup);
+    assert.strictEqual(r.returned, true);
+    await waitFor(() => r.called);
+    assert.strictEqual(r.response.ok, false);
+    assert.strictEqual(r.response.accepted, 1);
+    assert.strictEqual(r.response.count, 2);
+    assert.deepStrictEqual(calls.badges, [{ text: "ERR", color: "#dc2626", accepted: 1 }]);
+  }
+  // Oversize items skipped by the splitter are not "attempted": count excludes them.
+  {
+    const { router, calls } = buildRouter({
+      gatherCookies: async (url) =>
+        url.includes("big") ? "x".repeat(200 * 1024) : `c=${url}`,
+    });
+    const items = [
+      { url: "https://a.test/1.zip", filename: "1.zip" },
+      { url: "https://big.test/2.zip", filename: "2.zip" },
+      { url: "https://b.test/3.zip", filename: "3.zip" },
+    ];
+    const r = invoke(router, { type: "add_batch", items, referrer: "https://ref.test/" }, popup);
+    assert.strictEqual(r.returned, true);
+    await waitFor(() => r.called);
+    assert.strictEqual(r.response.count, 2, "oversize-skipped item must not inflate count");
+    const add = calls.native.find((entry) => entry.payload.cmd === "add_batch");
+    assert.ok(add, "the attempted items must be sent");
+    assert.strictEqual(add.payload.items.length, 2);
+  }
+  // A throwing dependency must answer instead of leaving the popup hanging.
+  {
+    const { router } = buildRouter({
+      gatherCookies: async () => {
+        throw new Error("cookies boom");
+      },
+    });
+    const r = invoke(
+      router,
+      { type: "add_batch", items: [{ url: "https://a.test/1.zip" }], referrer: "https://ref.test/" },
+      popup
+    );
+    assert.strictEqual(r.returned, true);
+    await waitFor(() => r.called);
+    assert.deepStrictEqual(r.response, { ok: false, error: "cookies boom" });
   }
 
   console.log("router.test.js: ok");

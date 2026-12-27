@@ -91,6 +91,31 @@ assert.strictEqual(
 
 assert.strictEqual(normalizeHost("https://www.Example.COM/a"), "example.com");
 assert.strictEqual(normalizeHost("not a url"), "");
+// Trailing dot(s) are the same host: `example.com.` must match a disabled `example.com`.
+assert.strictEqual(normalizeHost("https://example.com./a"), "example.com");
+assert.strictEqual(normalizeHost("https://www.example.com./a"), "example.com");
+assert.strictEqual(normalizeHost("https://example.com../a"), "example.com");
+assert.strictEqual(
+  shouldIntercept({
+    settings: { ...settings, disabledSites: ["example.com"] },
+    targetUrl: "https://example.com./a.zip",
+    totalBytes: 0,
+    now: 1,
+    altBypass: null,
+  }),
+  false
+);
+assert.strictEqual(
+  shouldIntercept({
+    settings: { ...settings, disabledSites: ["news.test"] },
+    targetUrl: "https://cdn.example.com/a.zip",
+    referrer: "https://news.test./page",
+    totalBytes: 0,
+    now: 1,
+    altBypass: null,
+  }),
+  false
+);
 
 // RB-35: public initiators must not route private/loopback targets through the native helper;
 // private -> private (LAN sites) and explicit context-menu downloads still work.

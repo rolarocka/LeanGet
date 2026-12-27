@@ -6,7 +6,10 @@
 
   function normalizeHost(rawUrl) {
     try {
-      return new URL(rawUrl).hostname.replace(/^www\./i, "").toLowerCase();
+      return new URL(rawUrl).hostname
+        .replace(/\.+$/, "")
+        .replace(/^www\./i, "")
+        .toLowerCase();
     } catch {
       return "";
     }
@@ -64,7 +67,7 @@
       return false;
     }
     if (url.protocol !== "http:" && url.protocol !== "https:") return false;
-    let host = url.hostname.toLowerCase().replace(/\.$/, "");
+    let host = url.hostname.toLowerCase().replace(/\.+$/, "");
     if (host.startsWith("[") && host.endsWith("]")) host = host.slice(1, -1);
     if (!host) return false;
     if (host === "localhost" || host.endsWith(".localhost")) return true;
