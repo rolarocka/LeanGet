@@ -895,3 +895,78 @@ fn preview_infos_sanitize_names_and_dedupe_collisions() {
     assert_eq!(infos[2].unselectable_reason, None);
     assert_eq!(infos[3].display_path, "a (2).txt");
 }
+
+// LG-R15-001: the next-index dedup must emit exactly the paths the old linear probe did,
+// including taken suffixes claimed out of order, case-folded collisions, sanitized-name
+// collisions, and non-canonical ` (001)` lookalikes that do not occupy index 1.
+#[test]
+fn preview_infos_dedup_matches_linear_probe_on_collision_sequences() {
+    let path = |relative: &str| Path::new(relative).to_string_lossy().into_owned();
+    let infos = preview_entry_infos(&[
+        stored_entry("a (2).txt", 1),
+        stored_entry("a.txt", 2),
+        stored_entry("a.txt", 3),
+        stored_entry("a.txt", 4),
+        stored_entry("a (3).txt", 5),
+        stored_entry("a (1).txt", 6),
+        stored_entry("A.TXT", 7),
+        stored_entry("b<c.txt", 8),
+        stored_entry("b?c.txt", 9),
+        stored_entry("b_c.txt", 10),
+        stored_entry("b>c.txt", 20),
+        stored_entry("b_c.txt", 21),
+        stored_entry("c (001).txt", 11),
+        stored_entry("c.txt", 12),
+        stored_entry("c.txt", 13),
+        stored_entry("c.txt", 14),
+        stored_entry("noext", 15),
+        stored_entry("noext", 16),
+        stored_entry("noext (1)", 17),
+        stored_entry("sub/a.txt", 18),
+        stored_entry("SUB/a.txt", 19),
+    ]);
+    let expected = [
+        "a (2).txt",
+        "a.txt",
+        "a (1).txt",
+        "a (3).txt",
+        "a (4).txt",
+        "a (5).txt",
+        "A (6).TXT",
+        "b_c.txt",
+        "b_c (1).txt",
+        "b_c (2).txt",
+        "b_c (3).txt",
+        "b_c (4).txt",
+        "c (001).txt",
+        "c.txt",
+        "c (1).txt",
+        "c (2).txt",
+        "noext",
+        "noext (1)",
+        "noext (2)",
+    ];
+    for (info, expected) in infos[..expected.len()].iter().zip(expected) {
+        assert_eq!(info.unselectable_reason, None);
+        assert_eq!(info.display_path, expected);
+    }
+    assert_eq!(infos[19].display_path, path("sub/a.txt"));
+    assert_eq!(infos[20].display_path, path("SUB/a (1).txt"));
+}
+
+#[test]
+fn preview_next_free_skips_taken_runs_and_keeps_gaps_free() {
+    let mut next: std::collections::HashMap<u32, u32> =
+        [(1, 2), (2, 3), (3, 4)].into_iter().collect();
+    assert_eq!(find_next_free(&mut next, 1), 4);
+    assert_eq!(find_next_free(&mut next, 2), 4);
+    assert_eq!(find_next_free(&mut next, 4), 4);
+    assert_eq!(find_next_free(&mut next, 5), 5);
+    assert_eq!(next.get(&1), Some(&4));
+
+    // A taken run starting at 2 leaves 1 (and 3, before the run is reached) free.
+    let mut next: std::collections::HashMap<u32, u32> = [(2, 4)].into_iter().collect();
+    assert_eq!(find_next_free(&mut next, 1), 1);
+    assert_eq!(find_next_free(&mut next, 3), 3);
+    assert_eq!(find_next_free(&mut next, 2), 4);
+}
