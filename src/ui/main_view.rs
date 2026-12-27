@@ -29,7 +29,7 @@ use crate::ui::zip_preview::{ZipPreviewController, zip_preview_headers_hash};
 use crate::ui::{
     AppMode, SharedAppContext, SpeedDisplay, detect_direct_download_url, extract_http_urls,
     extract_urls_from_external_paths, format_speed, hwnd_from_window, is_activation_key,
-    text_tooltip, tnum, unix_now_secs,
+    push_format_speed, text_tooltip, tnum, unix_now_secs,
 };
 
 actions!(
@@ -179,6 +179,13 @@ pub struct MainView {
     /// bumps on every status/filename/membership change, so a hit is never stale and
     /// the O(N) scan runs only when one of those inputs actually changed.
     row_index_cache: Option<(RowIndexCacheKey, RowIndexMap)>,
+    /// LG-R20-002: cached footer speed-limit label keyed by
+    /// `(speed_limit_bps, focus_active)`; both change rarely, so the
+    /// `format_speed` allocation runs only on an actual change.
+    speed_label_cache: Option<((u64, bool), SharedString)>,
+    /// LG-R20-002: cached filter hit-count text keyed by `(visible, total)`;
+    /// avoids a `format!` + clone + convert on every frame.
+    hit_count_cache: Option<((usize, usize), SharedString)>,
     /// Digest LeanGet last put on the clipboard via the explicit Copy action.
     last_copied_hash: Option<String>,
     speed_input_error: Option<String>,
@@ -515,6 +522,8 @@ impl MainView {
             clipboard_candidate: None,
             clipboard_listed_cache: None,
             row_index_cache: None,
+            speed_label_cache: None,
+            hit_count_cache: None,
             last_copied_hash: None,
             speed_input_error: None,
             armed_delete: None,
@@ -1763,7 +1772,17 @@ impl Render for MainView {
         }
         let list_indices = list_indices.expect("cache hit or just built");
         let has_rows = !list_indices.is_empty();
-        let hit_count_text = filter_hit_count_text(list_indices.len(), self.snapshot.items.len());
+        // LG-R20-002: cached by (visible, total) — hit ~every frame.
+        let hit_count_key = (list_indices.len(), self.snapshot.items.len());
+        let hit_count_hit =
+            matches!(&self.hit_count_cache, Some((key, _)) if *key == hit_count_key);
+        let hit_count_text: SharedString = if hit_count_hit {
+            self.hit_count_cache.as_ref().expect("cache hit").1.clone()
+        } else {
+            let label = SharedString::from(filter_hit_count_text(hit_count_key.0, hit_count_key.1));
+            self.hit_count_cache = Some((hit_count_key, label.clone()));
+            label
+        };
         // R15 P3: only count status-hidden filename matches when the empty state can
         // actually show the message (non-empty query, no visible rows).
         let hidden_by_status = if !search_query.is_empty() && !has_rows {
@@ -1914,12 +1933,30 @@ impl Render for MainView {
         } else {
             "Clear completed"
         };
-        let speed_label = if self.snapshot.speed_limit_bps == 0 {
-            "Unlimited".to_string()
-        } else if focus_active {
-            format!("Focus · {}", format_speed(self.snapshot.speed_limit_bps))
+        // LG-R20-002: cached by (speed_limit_bps, focus_active) — hit
+        // ~always; the miss path builds one buffer via `push_format_speed`.
+        let speed_label_key = (self.snapshot.speed_limit_bps, focus_active);
+        let speed_label_hit =
+            matches!(&self.speed_label_cache, Some((key, _)) if *key == speed_label_key);
+        let speed_label: SharedString = if speed_label_hit {
+            self.speed_label_cache
+                .as_ref()
+                .expect("cache hit")
+                .1
+                .clone()
         } else {
-            format_speed(self.snapshot.speed_limit_bps)
+            let mut buf = String::new();
+            if self.snapshot.speed_limit_bps == 0 {
+                buf.push_str("Unlimited");
+            } else {
+                if focus_active {
+                    buf.push_str("Focus · ");
+                }
+                push_format_speed(&mut buf, self.snapshot.speed_limit_bps);
+            }
+            let label = SharedString::from(buf);
+            self.speed_label_cache = Some((speed_label_key, label.clone()));
+            label
         };
 
         div()
@@ -2565,7 +2602,7 @@ impl Render for MainView {
                             })
                             .child(
                                 tnum(
-                                    status_button(theme, "speed-pill", "icons/gauge.svg", SharedString::from(speed_label))
+                                    status_button(theme, "speed-pill", "icons/gauge.svg", speed_label)
                                         .tooltip(text_tooltip(theme, "Speed limit"))
                                         .when(speed_handle.is_focused(window), |el| {
                                             el.border_color(theme.text_primary)

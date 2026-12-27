@@ -428,10 +428,47 @@ pub fn deduplicate_path_avoiding(
     filename: &str,
     reserved_lower: &HashSet<String>,
 ) -> PathBuf {
+    deduplicate_path_avoiding_snapshot(dir, filename, reserved_lower, None)
+}
+
+/// LG-R20-001: like [`deduplicate_path_avoiding`], but when `disk_snapshot`
+/// is present it replaces the per-candidate `exists()` probes: the snapshot
+/// holds the lowercased file names present in `dir` when it was built, so
+/// taken-ness is two hash lookups (name, name + `.leanget.part`) instead of
+/// two filesystem stats per candidate. `None` keeps the original probe
+/// behavior exactly (single-add and task finalize callers). The snapshot is
+/// advisory only — the finalize `create_new` claim in `task.rs` stays the
+/// authoritative collision check.
+pub fn deduplicate_path_avoiding_snapshot(
+    dir: &Path,
+    filename: &str,
+    reserved_lower: &HashSet<String>,
+    disk_snapshot: Option<&HashSet<String>>,
+) -> PathBuf {
     let safe_name = sanitize_windows_filename(filename);
     dedup_with(dir, &safe_name, |p| {
-        path_or_part_exists(p) || reserved_lower.contains(&p.to_string_lossy().to_lowercase())
+        let reserved_taken = || reserved_lower.contains(&p.to_string_lossy().to_lowercase());
+        match disk_snapshot {
+            Some(snapshot) => {
+                reserved_taken()
+                    || match p.file_name() {
+                        Some(name) => snapshot_name_taken(snapshot, &name.to_string_lossy()),
+                        None => path_or_part_exists(p),
+                    }
+            }
+            None => path_or_part_exists(p) || reserved_taken(),
+        }
     })
+}
+
+/// LG-R20-001: snapshot taken-ness for one candidate file name. The part
+/// check mirrors `part_path_for` (single `.leanget.part` OsString suffix push
+/// on the NAME): `lower(name + ".leanget.part")` equals
+/// `lower(name) + ".leanget.part"` because the suffix is already lowercase
+/// ASCII. Pure, so it is unit-testable without a filesystem.
+fn snapshot_name_taken(snapshot: &HashSet<String>, file_name: &str) -> bool {
+    let lower = file_name.to_lowercase();
+    snapshot.contains(&lower) || snapshot.contains(&format!("{lower}.leanget.part"))
 }
 
 fn dedup_with(dir: &Path, safe_name: &str, is_taken: impl Fn(&Path) -> bool) -> PathBuf {
@@ -794,6 +831,47 @@ mod tests {
             s.contains(" (") || s.ends_with("x.zip")
         });
         assert_eq!(found, dir.join(format!("x.zip.{pid}")));
+    }
+
+    // LG-R20-001: snapshot taken-ness is by lowercased name or its
+    // `.leanget.part` sibling (mirroring `part_path_for`); a miss is not
+    // taken, which is exactly the probe-fallback signal for the caller.
+    #[test]
+    fn snapshot_name_taken_by_name_part_and_miss() {
+        let snapshot: HashSet<String> = [
+            "report.zip".to_string(),
+            "data.bin.leanget.part".to_string(),
+        ]
+        .into_iter()
+        .collect();
+        assert!(snapshot_name_taken(&snapshot, "report.zip"));
+        assert!(snapshot_name_taken(&snapshot, "REPORT.ZIP"));
+        assert!(snapshot_name_taken(&snapshot, "data.bin"));
+        assert!(snapshot_name_taken(&snapshot, "Data.BIN"));
+        assert!(!snapshot_name_taken(&snapshot, "other.zip"));
+        assert!(!snapshot_name_taken(&snapshot, "report.zip.leanget.part"));
+    }
+
+    // LG-R20-001: with a snapshot present, dedup never touches the disk (the
+    // dir does not exist), so a snapshot hit advances to ` (1)`; without one
+    // the original probes run and the nonexistent dir yields the plain name.
+    #[test]
+    fn snapshot_dedup_uses_snapshot_instead_of_probes() {
+        let dir = Path::new("C:\\leanget_nonexistent_snapshot_dir");
+        let snapshot: HashSet<String> = ["x.zip".to_string()].into_iter().collect();
+        assert_eq!(
+            deduplicate_path_avoiding_snapshot(dir, "x.zip", &HashSet::new(), Some(&snapshot)),
+            dir.join("x (1).zip")
+        );
+        let part_only: HashSet<String> = ["x.zip.leanget.part".to_string()].into_iter().collect();
+        assert_eq!(
+            deduplicate_path_avoiding_snapshot(dir, "x.zip", &HashSet::new(), Some(&part_only)),
+            dir.join("x (1).zip")
+        );
+        assert_eq!(
+            deduplicate_path_avoiding(dir, "x.zip", &HashSet::new()),
+            dir.join("x.zip")
+        );
     }
 
     // R-06: re-dedup continues an existing ` (n)` counter instead of nesting a new one.

@@ -9,7 +9,7 @@ use url::Url;
 
 use crate::config::SiteRule;
 use crate::core::filename::{
-    category_subfolder_for, deduplicate_path_avoiding, meta_path_for, part_path_for,
+    category_subfolder_for, deduplicate_path_avoiding_snapshot, meta_path_for, part_path_for,
     resolve_filename, sanitize_windows_filename,
 };
 use crate::core::hash::extract_sha256_from_text;
@@ -40,6 +40,15 @@ pub(super) struct BatchIntake {
     unfinished: HashMap<String, DownloadId>,
     revivable_failed: HashSet<String>,
     unfinished_revision: u64,
+    /// LG-R20-001: per-directory lowercased on-disk file names, built lazily
+    /// outside the state lock on first use per directory. Only populated when
+    /// `use_disk_snapshot` is set (batch of >= 32 requests, known at batch
+    /// entry); a directory whose `read_dir` fails lands in `disk_failed` and
+    /// falls back to the per-candidate `exists()` probes. Advisory only: the
+    /// finalize `create_new` claim in `task.rs` remains authoritative.
+    disk: HashMap<PathBuf, HashSet<String>>,
+    disk_failed: HashSet<PathBuf>,
+    use_disk_snapshot: bool,
 }
 
 impl BatchIntake {
@@ -54,6 +63,9 @@ impl BatchIntake {
             unfinished: HashMap::new(),
             revivable_failed: HashSet::new(),
             unfinished_revision: guard.ids_revision,
+            disk: HashMap::new(),
+            disk_failed: HashSet::new(),
+            use_disk_snapshot: false,
         };
         rebuild_batch_unfinished(&mut built, guard);
         built
@@ -179,10 +191,20 @@ impl DownloadEngine {
         // authoritative either way.
         let (mut guard, target_path) = {
             let mut owned_reserved: HashSet<String> = HashSet::new();
+            let mut owned_disk: HashMap<PathBuf, HashSet<String>> = HashMap::new();
+            let mut owned_disk_failed: HashSet<PathBuf> = HashSet::new();
             let mut reserved_built = batch_in.is_some();
-            let reserved: &mut HashSet<String> = match batch_in.as_deref_mut() {
-                Some(batch) => &mut batch.reserved,
-                None => &mut owned_reserved,
+            let mut use_disk_snapshot = false;
+            let (reserved, disk, disk_failed): (
+                &mut HashSet<String>,
+                &mut HashMap<PathBuf, HashSet<String>>,
+                &mut HashSet<PathBuf>,
+            ) = match batch_in.as_deref_mut() {
+                Some(batch) => {
+                    use_disk_snapshot = batch.use_disk_snapshot;
+                    (&mut batch.reserved, &mut batch.disk, &mut batch.disk_failed)
+                }
+                None => (&mut owned_reserved, &mut owned_disk, &mut owned_disk_failed),
             };
             loop {
                 let dir = {
@@ -193,7 +215,28 @@ impl DownloadEngine {
                     }
                     new_download_dir(&guard, req.target_dir.as_deref(), &parsed, &initial_name)
                 };
-                let candidate = deduplicate_path_avoiding(&dir, &initial_name, reserved);
+                // LG-R20-001: lazily snapshot this directory's on-disk names
+                // here, at the existing outside-lock site (the guard above is
+                // already dropped), once per directory per batch. A `read_dir`
+                // failure marks the directory failed and keeps the
+                // per-candidate probe fallback for the rest of the batch.
+                if use_disk_snapshot && !disk.contains_key(&dir) && !disk_failed.contains(&dir) {
+                    match read_disk_snapshot(&dir) {
+                        Some(names) => {
+                            disk.insert(dir.clone(), names);
+                        }
+                        None => {
+                            disk_failed.insert(dir.clone());
+                        }
+                    }
+                }
+                let snapshot = if use_disk_snapshot {
+                    disk.get(&dir)
+                } else {
+                    None
+                };
+                let candidate =
+                    deduplicate_path_avoiding_snapshot(&dir, &initial_name, reserved, snapshot);
                 let key = candidate.to_string_lossy().to_lowercase();
                 let guard = self.state.lock().map_err(|_| poisoned())?;
                 // LG-R16-001 hybrid commit recheck. Reserved-set flow: the
@@ -900,6 +943,10 @@ impl DownloadEngine {
         self.publish_hold.fetch_add(1, Ordering::SeqCst);
         // LG-R16-002A: build the reserved-name set and the unfinished-URL map
         // once, from the same snapshot; both are maintained per batch insert.
+        // LG-R20-001: the batch length is known here, so the disk-snapshot
+        // gate (>= 32 requests) is decided once at batch entry; the snapshot
+        // itself is built lazily per directory in `add_download_inner`.
+        let use_disk_snapshot = requests.len() >= 32;
         let mut batch: BatchIntake = match self.state.lock() {
             Ok(guard) => {
                 let mut built = BatchIntake {
@@ -907,6 +954,9 @@ impl DownloadEngine {
                     unfinished: HashMap::new(),
                     revivable_failed: HashSet::new(),
                     unfinished_revision: guard.ids_revision,
+                    disk: HashMap::new(),
+                    disk_failed: HashSet::new(),
+                    use_disk_snapshot,
                 };
                 rebuild_batch_unfinished(&mut built, &guard);
                 built
@@ -916,6 +966,9 @@ impl DownloadEngine {
                 unfinished: HashMap::new(),
                 revivable_failed: HashSet::new(),
                 unfinished_revision: 0,
+                disk: HashMap::new(),
+                disk_failed: HashSet::new(),
+                use_disk_snapshot,
             },
         };
         let mut results = Vec::with_capacity(requests.len());
@@ -962,6 +1015,19 @@ fn is_unfinished_status(status: &DownloadStatus) -> bool {
             | DownloadStatus::Paused
             | DownloadStatus::Finalizing
     )
+}
+
+/// LG-R20-001: lowercased file names in `dir` for the batch disk snapshot.
+/// `None` on any `read_dir`/entry error — the caller marks the directory
+/// failed and falls back to per-candidate probes (current behavior).
+fn read_disk_snapshot(dir: &Path) -> Option<HashSet<String>> {
+    let entries = std::fs::read_dir(dir).ok()?;
+    let mut names = HashSet::new();
+    for entry in entries {
+        let entry = entry.ok()?;
+        names.insert(entry.file_name().to_string_lossy().to_lowercase());
+    }
+    Some(names)
 }
 
 /// Lowercased reserved target paths for `items` (the unit the reserved-name
