@@ -244,7 +244,11 @@ async fn measure_state_load_cost() {
 /// `intake_cap_*` tests set it the same way), so neither pruning nor a
 /// `QueueFull` refusal occurs — pure intake-into-history cost. (At the
 /// default cap an all-`Paused` 10k queue would refuse every add, timing
-/// only the refusal path, so it is not measured as-is.)
+/// only the refusal path, so it is not measured as-is).
+/// Variant C (LG-R20-001): empty queue, download dir prefilled with 1000
+/// files (the 200 batch names collide, 800 filler), batch 200 — exercises
+/// the >= 32 disk snapshot (one `read_dir` per directory, then hash
+/// lookups) that replaced per-candidate `exists()` probes.
 /// Run with: cargo test --release --lib measure_batch_intake_cost -- --ignored --nocapture
 #[tokio::test]
 #[ignore = "measurement harness; run with --ignored --nocapture"]
@@ -315,6 +319,42 @@ async fn measure_batch_intake_cost() {
             engine.snapshot().items.len()
         );
     }
+    // Variant C (LG-R20-001): 1000 prefilled files, batch 200 colliding names.
+    for i in 0..1000 {
+        let name = if i < 200 {
+            format!("intake-c-{i}.bin")
+        } else {
+            format!("prefill-{i}.bin")
+        };
+        fs::write(dir.join(name), b"x").expect("prefill");
+    }
+    let engine = DownloadEngine::new(
+        tokio::runtime::Handle::current(),
+        &test_config(&dir),
+        PersistedState::default(),
+        dir.join("state.toml"),
+    )
+    .expect("engine");
+    let requests: Vec<AddDownloadRequest> = (0..200)
+        .map(|i| AddDownloadRequest {
+            url: format!("http://127.0.0.1:1/intake-c-{i}.bin"),
+            filename: Some(format!("intake-c-{i}.bin")),
+            ..Default::default()
+        })
+        .collect();
+    let start = std::time::Instant::now();
+    let results = engine.add_downloads_batch_detailed(requests);
+    let elapsed = start.elapsed();
+    let created = results
+        .iter()
+        .filter(|(_, r)| matches!(r, Ok(AddOutcome::Created(_))))
+        .count();
+    let errors = results.iter().filter(|(_, r)| r.is_err()).count();
+    eprintln!(
+        "batch-intake[C 1000 prefilled files, batch 200 colliding] total={elapsed:?} per-add avg={:?} created={created} errors={errors} snapshot_rows={}",
+        elapsed / 200,
+        engine.snapshot().items.len()
+    );
     let _ = fs::remove_dir_all(&dir);
 }
 
