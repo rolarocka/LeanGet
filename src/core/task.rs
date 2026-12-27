@@ -1077,6 +1077,16 @@ pub(in crate::core) fn sweep_stale_download_artifacts(dir: &Path) {
         if !file_name.ends_with(".leanget.claim") {
             continue;
         }
+        // P3-1 (same pattern as the tmp sweep): never judge a candidate by
+        // its target's age or unlink a name whose final component is a
+        // symlink/reparse point planted under the claim name.
+        if is_reparse_or_symlink(&entry.path()) {
+            crate::io::diag::note(&format!(
+                "skipping stale-claim sweep for reparse candidate {}; keeping it",
+                entry.path().display()
+            ));
+            continue;
+        }
         let is_stale = entry
             .metadata()
             .and_then(|m| m.modified())
@@ -1090,7 +1100,11 @@ pub(in crate::core) fn sweep_stale_download_artifacts(dir: &Path) {
             // is removed; a real user file is never touched.
             if let Some(target_name) = file_name.strip_suffix(".leanget.claim") {
                 let target = entry.path().with_file_name(target_name);
-                if fs::metadata(&target).is_ok_and(|m| m.is_file() && m.len() == 0) {
+                // Describe the placeholder itself: a symlink/junction target
+                // (even to a 0-byte file) is not our crash placeholder.
+                if !is_reparse_or_symlink(&target)
+                    && fs::symlink_metadata(&target).is_ok_and(|m| m.is_file() && m.len() == 0)
+                {
                     let _ = fs::remove_file(&target);
                 }
             }

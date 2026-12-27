@@ -203,9 +203,44 @@ pub(in crate::core) async fn save_part_meta_presealed_async(
     .unwrap_or(false)
 }
 
+/// Returns the first component of `path` (final component first, then each
+/// ancestor) that is a symlink or reparse point, per
+/// [`is_reparse_or_symlink`](crate::core::archive::is_reparse_or_symlink).
+fn reparse_component(path: &Path) -> Option<PathBuf> {
+    path.ancestors()
+        .find(|&component| {
+            !component.as_os_str().is_empty()
+                && crate::core::archive::is_reparse_or_symlink(component)
+        })
+        .map(Path::to_path_buf)
+}
+
 /// Best-effort removal off the async worker threads.
+///
+/// P2-3: refuses (logs, keeps the file) when the final component or any
+/// ancestor is a symlink/reparse point. Callers pass only LeanGet's own
+/// part/meta paths and, for `delete_target_on_remove`, the finished
+/// download itself — all expected to be regular files in the download
+/// folder. A plain final symlink would make `remove_file` unlink only the
+/// link (never its target), and a junction swapped in as an ancestor would
+/// redirect the removal into a foreign folder; in both cases the path no
+/// longer identifies the expected regular file, so fail closed instead of
+/// unlinking a swapped name and masking the identity change. Regular-file
+/// paths (the normal case, including the existing meta round-trip test)
+/// are unaffected.
 pub(in crate::core) async fn remove_file_async(path: PathBuf) {
-    let _ = tokio::task::spawn_blocking(move || fs::remove_file(path)).await;
+    let _ = tokio::task::spawn_blocking(move || {
+        if let Some(component) = reparse_component(&path) {
+            crate::io::diag::note(&format!(
+                "refusing to remove {}: path component {} is a symlink or reparse point; keeping the file",
+                path.display(),
+                component.display()
+            ));
+            return;
+        }
+        let _ = fs::remove_file(path);
+    })
+    .await;
 }
 
 /// `fs::create_dir_all` on the blocking pool.
@@ -439,6 +474,53 @@ mod tests {
         remove_file_async(path.clone()).await;
         assert!(!path.exists(), "remove_file_async must delete the file");
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // P2-3: remove_file_async must refuse a final-component symlink and a
+    // path under a symlinked ancestor, keeping link and target files, while
+    // a regular file beside them is still removed normally.
+    #[tokio::test]
+    async fn remove_file_async_refuses_reparse_paths_and_keeps_regular_delete_working() {
+        let dir = temp_dir("reparse");
+        fs::create_dir_all(&dir).expect("mkdir");
+        let victim = dir.join("victim.bin");
+        fs::write(&victim, b"victim").expect("seed victim");
+        let link = dir.join("download.leanget.part");
+        std::os::windows::fs::symlink_file(&victim, &link).expect("plant symlink");
+
+        remove_file_async(link.clone()).await;
+        assert!(
+            fs::symlink_metadata(&link).is_ok_and(|m| m.file_type().is_symlink()),
+            "the planted symlink must survive remove_file_async"
+        );
+        assert_eq!(
+            fs::read(&victim).expect("read victim"),
+            b"victim",
+            "the symlink target must not be deleted through the link"
+        );
+
+        let real = dir.join("real");
+        fs::create_dir_all(&real).expect("mkdir");
+        let victim2 = real.join("download.bin");
+        fs::write(&victim2, b"victim2").expect("seed victim2");
+        let link_dir = dir.join("linkdir");
+        std::os::windows::fs::symlink_dir(&real, &link_dir).expect("plant dir symlink");
+
+        remove_file_async(link_dir.join("download.bin")).await;
+        assert_eq!(
+            fs::read(&victim2).expect("read victim2"),
+            b"victim2",
+            "a file under a reparse ancestor must not be deleted through the link"
+        );
+
+        let regular = dir.join("regular.bin");
+        fs::write(&regular, b"regular").expect("seed regular");
+        remove_file_async(regular.clone()).await;
+        assert!(!regular.exists(), "a regular file must still be removed");
+
+        let _ = fs::remove_file(&link);
+        let _ = fs::remove_dir(&link_dir);
         let _ = fs::remove_dir_all(&dir);
     }
 
