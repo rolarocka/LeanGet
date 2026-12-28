@@ -1456,6 +1456,7 @@ async fn validatorless_fresh_single_segment_uses_rangeless_single_stream() {
     let dir = fresh_dir("validatorless_single");
     let body = payload(100_000);
     let total = body.len();
+    let handler_body = body.clone();
     let handler: Handler = Arc::new(move |req: &ParsedReq| {
         if req.method.eq_ignore_ascii_case("HEAD") {
             return vec![Step::Write(head_ok(total, "Accept-Ranges: bytes\r\n"))];
@@ -1470,7 +1471,7 @@ async fn validatorless_fresh_single_segment_uses_rangeless_single_stream() {
         }
         let mut out = head_ok(total, "");
         // head_ok is a 200 head; reuse it as the GET response head.
-        out.extend_from_slice(&body);
+        out.extend_from_slice(&handler_body);
         vec![Step::Write(out)]
     });
     let (url, log, server) = spawn_script_server(handler).await;

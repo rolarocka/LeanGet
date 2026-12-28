@@ -2166,7 +2166,7 @@ mod tests {
         );
 
         // Control: a regular file below the root verifies inside it.
-        let inside = create_extracted_file(&root.join("ok.txt"), &root, None).expect("create");
+        let (inside, _) = create_extracted_file(&root.join("ok.txt"), &root, None).expect("create");
         assert!(verify_handle_inside_root(&inside, &root));
 
         let _ = fs::remove_dir_all(&dir);

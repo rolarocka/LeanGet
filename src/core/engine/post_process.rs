@@ -55,7 +55,7 @@ impl DownloadEngine {
                 })
                 .map(|entry| entry.id)
                 .collect();
-            let candidates: Vec<(PendingPostProcessing, PathBuf, bool)> = deduped
+            let candidates: Vec<(PendingPostProcessing, PathBuf, bool, bool)> = deduped
                 .iter()
                 .filter_map(|entry| {
                     guard
