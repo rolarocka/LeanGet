@@ -80,6 +80,12 @@ velopack = { version = "=1.2.161", features = ["public-utils"] }
 # LG-002: Ed25519 verification of the update feed. 'ring' is already in the graph via
 # reqwest/rustls; this makes the direct use explicit (and license-visible).
 ring = "0.17"
+# The #[windows::core::implement] macro (RecycleSink in src/io/win32_shell.rs)
+# expands to ::windows_core paths, so windows-core must be a direct dependency
+# even though all handwritten code goes through windows::core. Pinned to the
+# 0.61 line matching windows 0.61 above; already in the graph at 0.61.2, so
+# this adds no new crate to the lockfile graph.
+windows-core = "0.61"
 
 [target.'cfg(target_os = "windows")'.build-dependencies]
 embed-resource = "3.0"
