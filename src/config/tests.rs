@@ -1303,10 +1303,7 @@ fn row_url_is_sealed_and_roundtrips_unchanged() {
         !saved.contains("https://example.com/file.zip"),
         "row URL must not stay plaintext: {saved}"
     );
-    assert!(
-        saved.contains("dpapi1:"),
-        "row URL must be sealed: {saved}"
-    );
+    assert!(saved.contains("dpapi1:"), "row URL must be sealed: {saved}");
 
     let reloaded = PersistedState::load_from(&path);
     assert_eq!(reloaded.items[0].url, "https://example.com/file.zip");
