@@ -1,4 +1,3 @@
-use std::fs;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -146,11 +145,49 @@ impl DownloadEngine {
 
     /// Runs best-effort file deletions on the blocking pool, counted so the
     /// quit path can wait boundedly for them (see `deletion_jobs_in_flight`).
+    #[allow(dead_code)]
     pub(super) fn spawn_tracked_deletions(&self, paths: Vec<std::path::PathBuf>) {
-        // Mirror the persist latch: after the final flush a deletion job
-        // must not spawn unseen past quit's bounded wait.
+        self.spawn_tracked_deletions_inner(paths, false);
+    }
+
+    /// Deletions an explicit `cancel_remove` ordered: they run even after
+    /// the final flush (the row is always removed, so its files must not
+    /// be left behind either), still counted for quit's bounded wait.
+    #[allow(dead_code)]
+    pub(super) fn spawn_tracked_deletions_forced(&self, paths: Vec<std::path::PathBuf>) {
+        self.spawn_tracked_deletions_inner(paths, true);
+    }
+
+    /// Identity-checked variant for `cancel_remove`: the async job deletes
+    /// only the exact file objects captured at removal time, so a re-added
+    /// download that recreated `.part`/`.meta` at the same paths (or a
+    /// planted link) is never deleted by the stale job. `None` identity =
+    /// missing/link at capture: nothing is deleted.
+    pub(super) fn spawn_tracked_deletions_identified_forced(
+        &self,
+        paths: Vec<(
+            std::path::PathBuf,
+            Option<crate::io::atomic_fs::FileIdentity>,
+        )>,
+    ) {
         self.deletion_jobs_in_flight.fetch_add(1, Ordering::SeqCst);
-        if self.final_flush_done.load(Ordering::SeqCst) {
+        let counter = Arc::clone(&self.deletion_jobs_in_flight);
+        self.runtime.spawn_blocking(move || {
+            let _dec = Decrement(counter);
+            for (path, identity) in paths {
+                if let Some(identity) = identity {
+                    let _ = crate::io::atomic_fs::delete_path_if_identity(&path, identity);
+                }
+            }
+        });
+    }
+
+    fn spawn_tracked_deletions_inner(&self, paths: Vec<std::path::PathBuf>, forced: bool) {
+        // Mirror the persist latch: after the final flush a deletion job
+        // must not spawn unseen past quit's bounded wait (forced
+        // cancel_remove deletions are the explicit exception).
+        self.deletion_jobs_in_flight.fetch_add(1, Ordering::SeqCst);
+        if !forced && self.final_flush_done.load(Ordering::SeqCst) {
             self.deletion_jobs_in_flight.fetch_sub(1, Ordering::SeqCst);
             return;
         }
@@ -158,7 +195,48 @@ impl DownloadEngine {
         self.runtime.spawn_blocking(move || {
             let _dec = Decrement(counter);
             for path in paths {
-                let _ = fs::remove_file(path);
+                crate::io::atomic_fs::remove_file_verified(&path);
+            }
+        });
+    }
+
+    /// Recycles a removed row's finished file (never a permanent delete),
+    /// counted like the deletion jobs so quit waits boundedly. The identity
+    /// was captured when the user asked for the delete; a swapped file is
+    /// kept and the failure is logged honestly instead of silently
+    /// deleting whatever now sits at the path.
+    pub(super) fn spawn_tracked_recycle(
+        &self,
+        target: std::path::PathBuf,
+        identity: Option<crate::io::atomic_fs::FileIdentity>,
+    ) {
+        self.deletion_jobs_in_flight.fetch_add(1, Ordering::SeqCst);
+        if self.final_flush_done.load(Ordering::SeqCst) {
+            self.deletion_jobs_in_flight.fetch_sub(1, Ordering::SeqCst);
+            crate::io::diag::note(&format!(
+                "finished-file recycle for {} skipped during shutdown; file kept",
+                target.display()
+            ));
+            return;
+        }
+        let counter = Arc::clone(&self.deletion_jobs_in_flight);
+        self.runtime.spawn_blocking(move || {
+            let _dec = Decrement(counter);
+            let Some(identity) = identity else {
+                crate::io::diag::note(&format!(
+                    "finished-file recycle for {} refused: the file could not be identified (missing or a link); file kept",
+                    target.display()
+                ));
+                return;
+            };
+            if let Err(err) =
+                crate::io::win32_shell::recycle_file_with_identity(&target, Some(identity))
+            {
+                crate::io::diag::note(&format!(
+                    "finished-file recycle failed for {}: {}; file kept",
+                    target.display(),
+                    crate::core::log_redact::redact_log_text(&err.to_string())
+                ));
             }
         });
     }

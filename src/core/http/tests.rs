@@ -71,7 +71,9 @@ fn probe_merge_prefers_the_fresher_probe_total() {
     };
     let merged = merge_probe_results(head.clone(), probe);
     assert_eq!(merged.total_bytes, Some(100_000));
-    assert_eq!(merged.etag.as_deref(), Some("\"head\""));
+    // Identity conflict (validator + total disagree): the GET identity
+    // wins wholesale, never HEAD's validator with the GET's total.
+    assert_eq!(merged.etag.as_deref(), Some("\"probe\""));
     // A probe without a total keeps the HEAD one.
     let merged = merge_probe_results(
         head,
@@ -93,6 +95,50 @@ fn probe_no_total() -> ProbeResult {
         date: None,
         content_disposition: None,
         content_type: None,
+    }
+}
+
+#[test]
+fn private_host_ranges_cover_special_purpose_registries() {
+    for host in [
+        "192.0.0.1",
+        "192.0.2.1",
+        "198.51.100.1",
+        "203.0.113.1",
+        "198.18.0.1",
+        "198.19.255.1",
+        "192.88.99.1",
+        "224.0.0.1",
+        "239.1.1.1",
+        "240.0.0.1",
+        "255.255.255.255",
+        "[2001:db8::1]",
+        "[100::1]",
+        "[ff02::1]",
+        "[fec0::1]",
+        "[64:ff9b::a00:1]",
+        "[64:ff9b:1::1]",
+        "[2002:0a00:0001::1]",
+        "[2001:0:0a00:0001::1]",
+        "[::ffff:0:0a00:0001]",
+        "[5f00::1]",
+    ] {
+        assert!(is_private_or_linklocal_host(host), "{host} must be private");
+    }
+    for host in [
+        "8.8.8.8",
+        "192.0.0.9",
+        "192.0.0.10",
+        "198.20.0.1",
+        "223.255.255.1",
+        "[2606:4700:4700::1111]",
+        "[64:ff9b::808:808]",
+        "example.com",
+    ] {
+        assert!(
+            !is_private_or_linklocal_host(host),
+            "{host} must stay public"
+        );
     }
 }
 
@@ -189,6 +235,46 @@ fn origin_policy_helpers_are_strict_and_origin_only_for_cross_origin_referrers()
         ),
         Some("https://example.com".to_string())
     );
+    // A fragment is never forwarded, even same-origin.
+    assert_eq!(
+        referer_for_request(
+            "https://example.com/page#token=SECRET",
+            "https://example.com/file"
+        ),
+        Some("https://example.com/page".to_string())
+    );
+}
+
+// A stop-watch transition that does not stop transfers (Running,
+// CancelPostProcessing) must not fail an in-flight request.
+#[tokio::test]
+async fn send_with_cancel_ignores_non_stopping_transitions() {
+    use crate::core::engine::StopReason;
+    let dir = fresh_dir("send_cancel_transitions");
+    let (url, _log, server) = spawn_script_server(Arc::new(|_req| {
+        vec![
+            Step::Sleep(Duration::from_millis(400)),
+            Step::Write(head_ok(0, "")),
+        ]
+    }))
+    .await;
+    let engine = engine_for(&dir, |_| {});
+    let (tx, rx) = tokio::sync::watch::channel(StopReason::Running);
+    let request = engine.transfer_http_client().get(&url);
+    let task = {
+        let engine = Arc::clone(&engine);
+        tokio::spawn(async move { engine.send_with_cancel_redirectless(request, &rx).await })
+    };
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let _ = tx.send_replace(StopReason::CancelPostProcessing);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let _ = tx.send_replace(StopReason::Running);
+    match task.await.expect("send task") {
+        Ok(resp) => assert_eq!(resp.status(), StatusCode::OK),
+        Err(_) => panic!("non-stopping transitions must not fail the request"),
+    }
+    server.abort();
+    let _ = fs::remove_dir_all(&dir);
 }
 
 // LG-019: URL userinfo credentials are extracted into a memory-only Authorization
@@ -237,8 +323,9 @@ fn basic_auth_splits_before_decoding_percent_encoded_separators() {
     let mut parsed = Url::parse("https://user:p%FFss@127.0.0.1:1/x.bin").expect("parse");
     assert_eq!(
         strip_url_userinfo(&mut parsed).as_deref(),
-        Some("Basic dXNlcjpw77+9c3M="),
-        "a non-UTF8 password byte decodes lossily without moving the split"
+        // base64("user:p\xffss"): the raw credential byte, not U+FFFD.
+        Some("Basic dXNlcjpw/3Nz"),
+        "a non-UTF8 password byte reaches the Basic value unchanged"
     );
 }
 
@@ -400,6 +487,7 @@ fn resume_requires_a_strong_validator() {
         total_bytes: Some(1024),
         supports_ranges: true,
         segments: Vec::new(),
+        integrity: None,
     };
     let probe = ProbeResult {
         final_url: "https://example.com/file.bin".to_string(),
@@ -457,6 +545,7 @@ fn lm_only_resume_requires_a_usable_if_range_validator() {
         total_bytes: Some(1024),
         supports_ranges: true,
         segments: Vec::new(),
+        integrity: None,
     };
     let probe_with_date = |date: &str| ProbeResult {
         final_url: "https://example.com/file.bin".to_string(),
@@ -1701,6 +1790,24 @@ fn private_or_linklocal_host_classifier_covers_the_documented_ranges() {
         // IPv4-mapped forms inherit the embedded IPv4 verdict.
         "::ffff:127.0.0.1",
         "::ffff:10.0.0.1",
+        // NAT64 (well-known + local-use), SIIT and 6to4 embedding a
+        // private IPv4 inherit its verdict.
+        "64:ff9b::a00:1",
+        "64:ff9b::10.0.0.1",
+        "64:ff9b:1:a00:1::",
+        "::ffff:0:a00:1",
+        "2002:a00:1::",
+        "2002:c0a8:101::",
+        // Local hostnames name loopback / the mDNS LAN without DNS:
+        // localhost and subdomains, *.local, any case, trailing root dot.
+        "localhost",
+        "LOCALHOST",
+        "localhost.",
+        "dev.localhost",
+        "nas.local",
+        "NAS.LOCAL",
+        "printer.local.",
+        "a.b.local",
     ] {
         assert!(is_private_or_linklocal_host(host), "{host}");
     }
@@ -1724,11 +1831,20 @@ fn private_or_linklocal_host_classifier_covers_the_documented_ranges() {
         "2001:4860:4860::8888",
         "2606:4700:4700::1111",
         "::ffff:8.8.8.8",
-        // Hostnames pass through unresolved (no DNS), even suspicious ones.
+        // The same translation prefixes embedding a public IPv4 stay public.
+        "64:ff9b::808:808",
+        "64:ff9b:1:808:808::808:808",
+        "::ffff:0:808:808",
+        "2002:808:808::",
+        // Other hostnames pass through unresolved (no DNS), even
+        // suspicious ones; lookalikes of the local names stay public.
         "example.com",
         "cdn.example.com",
-        "localhost",
-        "nas.local",
+        "localhost.example.com",
+        "notlocalhost",
+        "nas.local.example.com",
+        "example.localx",
+        "local",
         "127.0.0.1.nip.io",
         "",
         "999.1.1.1",
@@ -1762,6 +1878,27 @@ fn redirect_to_private_host_is_rejected_only_from_a_public_original() {
             Url::parse("http://169.254.1.1/file.bin").expect("link-local url"),
             "169.254.1.1",
         ),
+        // Local hostnames are refused exactly like private IP literals.
+        (
+            public.clone(),
+            Url::parse("http://localhost:8080/file.bin").expect("localhost url"),
+            "localhost",
+        ),
+        (
+            public.clone(),
+            Url::parse("http://dev.localhost/file.bin").expect("localhost subdomain url"),
+            "dev.localhost",
+        ),
+        (
+            public.clone(),
+            Url::parse("http://nas.local/file.bin").expect("mdns url"),
+            "nas.local",
+        ),
+        (
+            public_ip.clone(),
+            Url::parse("http://printer.local.:631/file.bin").expect("mdns root-dot url"),
+            "printer.local.",
+        ),
     ] {
         assert_eq!(
             redirect_private_host_rejection(&from, &to).as_deref(),
@@ -1779,6 +1916,9 @@ fn redirect_to_private_host_is_rejected_only_from_a_public_original() {
         ("http://192.168.1.5/start", "http://127.0.0.1:8080/file.bin"),
         ("http://127.0.0.1:9/start", "http://10.0.0.1/file.bin"),
         ("http://[fd00::1]/start", "http://[fe80::1]/file.bin"),
+        // An originally local hostname is a LAN download too.
+        ("http://localhost:9/start", "http://nas.local/file.bin"),
+        ("http://nas.local/start", "http://localhost/file.bin"),
     ] {
         let from = Url::parse(from_raw).expect("private original");
         let to = Url::parse(to_raw).expect("private target");

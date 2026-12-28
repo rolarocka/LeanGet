@@ -102,7 +102,13 @@ assert.deepStrictEqual(unicodeSplit.skippedUrls, ["https://example.com/unicode.b
   const all = await sendBatches(parts, async () => ({ ok: true }));
   assert.deepStrictEqual([all.ok, all.error, all.accepted], [true, null, 4]);
   const none = await sendBatches(parts, async () => undefined);
-  assert.deepStrictEqual([none.ok, none.error, none.accepted], [false, "LeanGet rejected the batch", 0]);
+  // A malformed (missing) reply is ambiguous: every URL is reported as
+  // possibly queued so a retry cannot duplicate a batch that may have landed.
+  assert.strictEqual(none.ok, false);
+  assert.ok(none.error.includes("malformed"), none.error);
+  assert.strictEqual(none.accepted, 0);
+  assert.strictEqual(none.ambiguous, true);
+  assert.deepStrictEqual(none.queuedUrls, ["https://a/1", "https://a/2", "https://a/3", "https://a/4"]);
   const skippedParts = [[{ url: "https://a/1" }]];
   skippedParts.skippedUrls = ["https://a/huge"];
   const skippedResult = await sendBatches(skippedParts, async () => ({ ok: true }));
@@ -142,8 +148,9 @@ assert.deepStrictEqual(unicodeSplit.skippedUrls, ["https://example.com/unicode.b
     queuedUrls: ["https://a/1"],
   });
   assert.strictEqual(okWithFailed.accepted, okWithFailed.queuedUrls.length);
-  // Old-host fallback: counts only, no queued-URL list — the accepted URLs
-  // cannot be named, so only the count is reported (all-or-nothing URLs).
+  // Old-host fallback: counts only, no queued-URL list — the landed URLs
+  // cannot be named, so the batch is ambiguous and every URL is reported
+  // possibly-queued (a retry must not duplicate the landed share).
   const oldHostPartial = await sendBatches(
     [[{ url: "https://a/1" }, { url: "https://a/2" }, { url: "https://a/3" }]],
     async () => ({
@@ -158,7 +165,8 @@ assert.deepStrictEqual(unicodeSplit.skippedUrls, ["https://example.com/unicode.b
     error: "queued 2 of 3 downloads (1 failed: bad url)",
     accepted: 2,
         alreadyQueuedCount: 0,
-    queuedUrls: [],
+    queuedUrls: ["https://a/1", "https://a/2", "https://a/3"],
+    ambiguous: true,
   });
   // The snake_case wire spelling is accepted too.
   const snakePartial = await sendBatches(
@@ -212,8 +220,8 @@ assert.deepStrictEqual(unicodeSplit.skippedUrls, ["https://example.com/unicode.b
   );
   assert.deepStrictEqual(duplicateBatch.queuedUrls, ["https://a/1", "https://a/1"]);
   assert.strictEqual(duplicateBatch.accepted, 2);
-  // Count/list mismatch: distrust the list entirely and fall back to counts
-  // (queuedUrls stays empty on a partial, accepted comes from resp.added).
+  // Count/list mismatch: distrust the list; the landed share cannot be
+  // named, so the batch is ambiguous and all URLs stay deselected.
   const mismatch = await sendBatches(
     [[{ url: "https://a/1" }, { url: "https://a/2" }, { url: "https://a/3" }]],
     async () => ({
@@ -229,7 +237,8 @@ assert.deepStrictEqual(unicodeSplit.skippedUrls, ["https://example.com/unicode.b
     error: "queued 1 of 3 downloads (2 failed)",
     accepted: 1,
         alreadyQueuedCount: 0,
-    queuedUrls: [],
+    queuedUrls: ["https://a/1", "https://a/2", "https://a/3"],
+    ambiguous: true,
   });
   // LG-R15-006: newer host splits added (created) from already_queued_count
   // (deduped). accepted stays the confirmed-queued total and queuedUrls
@@ -260,6 +269,39 @@ assert.deepStrictEqual(unicodeSplit.skippedUrls, ["https://example.com/unicode.b
   assert.strictEqual(dedupOnly.ok, true);
   assert.strictEqual(dedupOnly.accepted, 1);
   assert.strictEqual(dedupOnly.alreadyQueuedCount, 1);
+  // Ambiguous timeout: nothing is confirmed, everything is possibly queued.
+  const timedOut = await sendBatches(
+    [[{ url: "https://a/1" }, { url: "https://a/2" }]],
+    async () => ({ ok: false, ambiguous: true, exchangeTimeout: true, error: "Timed out waiting for LeanGet" })
+  );
+  assert.strictEqual(timedOut.ambiguous, true);
+  assert.strictEqual(timedOut.accepted, 0);
+  assert.deepStrictEqual(timedOut.queuedUrls, ["https://a/1", "https://a/2"]);
+  // Malformed counts (negative, fractional, over-total, unaccounted) are
+  // never trusted as a clean partial.
+  for (const bad of [
+    { ok: false, added: -1, failed: 1 },
+    { ok: false, added: 1.5, failed: 1 },
+    { ok: false, added: 3, failed: 0 },
+    { ok: false, added: 1, failed: 0 },
+    { ok: "yes", added: 2, failed: 0 },
+    { ok: false, added: 1, failed: 1, queuedUrls: "https://a/1" },
+    { ok: false, added: 1, already_queued_count: 2, failed: 0 },
+  ]) {
+    const result = await sendBatches(
+      [[{ url: "https://a/1" }, { url: "https://a/2" }]],
+      async () => bad
+    );
+    assert.strictEqual(result.ok, false, JSON.stringify(bad));
+    assert.strictEqual(result.ambiguous, true, JSON.stringify(bad));
+    assert.deepStrictEqual(result.queuedUrls, ["https://a/1", "https://a/2"], JSON.stringify(bad));
+  }
+  // A throwing send is ambiguous too (dispatch state unknown).
+  const threw = await sendBatches([[{ url: "https://a/1" }]], async () => {
+    throw new Error("pipe exploded");
+  });
+  assert.strictEqual(threw.ambiguous, true);
+  assert.deepStrictEqual(threw.queuedUrls, ["https://a/1"]);
   console.log("batch send test PASS");
 })().catch((err) => {
   console.error(err);

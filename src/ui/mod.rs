@@ -22,7 +22,7 @@ use url::Url;
 
 use crate::config::{AfterCompletionAction, Config, LastVisibleMode};
 use crate::core::engine::DownloadEngine;
-use crate::core::model::{DownloadId, DownloadItem, EngineSnapshot, PostPhase};
+use crate::core::model::{DownloadId, DownloadItem, DownloadStatus, EngineSnapshot, PostPhase};
 use crate::io::persist::{ConfigPersister, last_config_error};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -874,22 +874,88 @@ pub fn format_eta(secs: Option<u64>) -> String {
     out
 }
 
+/// Why a `Completed` row is not a clean success, if it is not: a failed or
+/// mismatched SHA-256 check, a requested check that never ran (cancelled
+/// post-processing leaves `expected_sha256` without a verdict), or an
+/// extraction error. One shared wording for the row, the mini bar and the
+/// completion balloon, so no surface calls such a row a plain success.
+pub fn completed_issue(item: &DownloadItem) -> Option<String> {
+    if !matches!(item.status, DownloadStatus::Completed) {
+        return None;
+    }
+    let mut issues: Vec<String> = Vec::new();
+    match (item.sha256_verified, item.sha256_error.as_deref()) {
+        (Some(false), _) => issues.push("SHA-256 mismatch".to_string()),
+        (_, Some(error)) => issues.push(format!("SHA-256 check failed: {error}")),
+        (None, None) if item.expected_sha256.is_some() => {
+            issues.push("SHA-256 check skipped (cancelled)".to_string())
+        }
+        _ => {}
+    }
+    if let Some(error) = &item.extract_error {
+        issues.push(format!("Extract: {error}"));
+    }
+    if let Some(error) = &item.recycle_error {
+        issues.push(format!("Recycle: {error}"));
+    }
+    (!issues.is_empty()).then(|| issues.join(" · "))
+}
+
+/// Exact batch-intake counts: every non-zero outcome is named, so a mixed
+/// created / already-queued / failed batch never hides one of its parts.
+/// `None` when nothing happened at all.
+pub fn batch_counts_label(created: usize, already_queued: usize, failed: usize) -> Option<String> {
+    let mut parts: Vec<String> = Vec::new();
+    if created > 0 {
+        parts.push(format!("{created} queued"));
+    }
+    if already_queued > 0 {
+        parts.push(format!("{already_queued} already queued"));
+    }
+    if failed > 0 {
+        parts.push(format!("{failed} failed"));
+    }
+    (!parts.is_empty()).then(|| parts.join(" · "))
+}
+
 pub fn format_tray_tooltip(snap: &EngineSnapshot) -> String {
+    // Failed/queued rows stay visible in every state, not only when idle:
+    // a tooltip that only says "2 active" hides the row that needs action.
+    let mut counts = String::new();
+    if snap.has_queued {
+        let queued = snap
+            .items
+            .iter()
+            .filter(|i| matches!(i.status, DownloadStatus::Queued))
+            .count();
+        let _ = write!(counts, " · {queued} queued");
+    }
+    if snap.has_error {
+        let failed = snap
+            .items
+            .iter()
+            .filter(|i| matches!(i.status, DownloadStatus::Failed { .. }))
+            .count();
+        let _ = write!(counts, " · {failed} failed");
+    }
     if snap.active_count > 0 {
         let pct = snap
             .aggregate_progress
             .map(|p| format!(" · {}%", (p * 100.0).round() as u32))
             .unwrap_or_default();
         format!(
-            "LeanGet · {} active · {}{}",
+            "LeanGet · {} active · {}{}{}",
             snap.active_count,
             format_speed(snap.total_speed_bps),
-            pct
+            pct,
+            counts
         )
     } else if snap.all_paused {
-        "LeanGet · Paused".to_string()
-    } else {
+        format!("LeanGet · Paused{counts}")
+    } else if counts.is_empty() {
         "LeanGet · Idle".to_string()
+    } else {
+        format!("LeanGet{counts}")
     }
 }
 
@@ -917,10 +983,35 @@ pub fn detect_direct_download_url(text: &str) -> Option<(String, String)> {
         "mp4", "mkv", "dmg", "deb", "appimage",
     ];
     let trimmed = text.trim();
-    if trimmed.contains(char::is_whitespace) {
-        return None;
-    }
-    let parsed = Url::parse(trimmed).ok()?;
+    // A copied "URL + SHA-256 digest" pair (the download-page shape) is the
+    // one multi-token clipboard text that still counts as a direct download:
+    // exactly one URL token, and every other token is the digest or its
+    // label. Any prose around the link keeps the chip away.
+    let url_token = if trimmed.contains(char::is_whitespace) {
+        let mut found: Option<&str> = None;
+        for token in trimmed.split_whitespace() {
+            let token = token.trim_matches(|c: char| matches!(c, '"' | '\'' | '<' | '>' | ','));
+            if token.starts_with("http://") || token.starts_with("https://") {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(token);
+            } else if (token.len() == 64 && token.bytes().all(|b| b.is_ascii_hexdigit()))
+                || matches!(
+                    token.trim_end_matches(':').to_ascii_lowercase().as_str(),
+                    "sha256" | "sha-256" | "checksum" | "hash"
+                )
+            {
+                continue;
+            } else {
+                return None;
+            }
+        }
+        found?
+    } else {
+        trimmed
+    };
+    let parsed = Url::parse(url_token).ok()?;
     if !matches!(parsed.scheme(), "http" | "https") {
         return None;
     }
@@ -1273,6 +1364,51 @@ mod tests {
             format_tray_tooltip(&active),
             "LeanGet · 2 active · 14.0 MB/s · 64%"
         );
+
+        // Failed/queued counts stay visible next to active downloads and
+        // replace the misleading bare "Idle" when nothing is running.
+        let mut mixed = snapshot_of(
+            vec![
+                running_item(1, DownloadStatus::Downloading, MIB),
+                running_item(2, DownloadStatus::Queued, 0),
+                running_item(
+                    3,
+                    DownloadStatus::Failed {
+                        error: "boom".to_string(),
+                    },
+                    0,
+                ),
+            ],
+            1,
+        );
+        mixed.has_queued = true;
+        mixed.has_error = true;
+        assert_eq!(
+            format_tray_tooltip(&mixed),
+            "LeanGet · 1 active · 1.0 MB/s · 1 queued · 1 failed"
+        );
+        mixed.active_count = 0;
+        assert_eq!(format_tray_tooltip(&mixed), "LeanGet · 1 queued · 1 failed");
+    }
+
+    #[test]
+    fn completed_issue_names_hash_and_extract_problems() {
+        let mut item = running_item(1, DownloadStatus::Completed, 0);
+        assert_eq!(completed_issue(&item), None);
+        item.expected_sha256 = Some("a".repeat(64));
+        assert_eq!(
+            completed_issue(&item).as_deref(),
+            Some("SHA-256 check skipped (cancelled)")
+        );
+        item.sha256_verified = Some(false);
+        item.extract_error = Some("corrupt".to_string());
+        assert_eq!(
+            completed_issue(&item).as_deref(),
+            Some("SHA-256 mismatch · Extract: corrupt")
+        );
+        item.sha256_verified = Some(true);
+        item.extract_error = None;
+        assert_eq!(completed_issue(&item), None);
     }
 
     #[test]
@@ -1289,6 +1425,37 @@ mod tests {
             None
         );
         assert_eq!(detect_direct_download_url("not a url"), None);
+        // URL + digest pair from a download page is detected; prose is not.
+        let digest = "a".repeat(64);
+        assert_eq!(
+            detect_direct_download_url(&format!("https://example.com/app.zip\nSHA-256: {digest}")),
+            Some((
+                "https://example.com/app.zip".to_string(),
+                "app.zip".to_string()
+            ))
+        );
+        assert_eq!(
+            detect_direct_download_url(&format!("get https://example.com/app.zip {digest}")),
+            None
+        );
+        assert_eq!(
+            detect_direct_download_url("https://example.com/app.zip https://example.com/other.zip"),
+            None
+        );
+    }
+
+    #[test]
+    fn batch_counts_label_names_every_nonzero_outcome() {
+        assert_eq!(batch_counts_label(0, 0, 0), None);
+        assert_eq!(batch_counts_label(3, 0, 0).as_deref(), Some("3 queued"));
+        assert_eq!(
+            batch_counts_label(2, 1, 4).as_deref(),
+            Some("2 queued · 1 already queued · 4 failed")
+        );
+        assert_eq!(
+            batch_counts_label(0, 2, 1).as_deref(),
+            Some("2 already queued · 1 failed")
+        );
     }
 
     const MIB: u64 = 1024 * 1024;
@@ -1557,6 +1724,10 @@ mod tests {
             sha256_error: None,
             extract_error: None,
             post_extract_done: false,
+            extracted_dir: None,
+            extracted_dir_identity: None,
+            recycle_pending: false,
+            recycle_error: None,
         }
     }
 

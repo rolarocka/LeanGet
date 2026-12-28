@@ -351,6 +351,10 @@ fn persisted_downloading_row_loads_as_paused() {
             sha256_error: None,
             extract_error: None,
             post_extract_done: false,
+            extracted_dir: None,
+            extracted_dir_identity: None,
+            recycle_pending: false,
+            recycle_error: None,
         }],
         ..Default::default()
     };

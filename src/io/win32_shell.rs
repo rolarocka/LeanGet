@@ -8,8 +8,8 @@ use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
     FOF_NO_UI, FOFX_ADDUNDORECORD, FOFX_RECYCLEONDELETE, FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS,
     FileOpenDialog, FileOperation, IFileOpenDialog, IFileOperation, IFileOperationProgressSink,
-    IShellItem, SHCreateItemFromParsingName, SHGetDesktopFolder, SHOpenFolderAndSelectItems,
-    SIGDN_FILESYSPATH, ShellExecuteW,
+    IFileOperationProgressSink_Impl, IShellItem, SHCreateItemFromParsingName, SHGetDesktopFolder,
+    SHOpenFolderAndSelectItems, SIGDN_FILESYSPATH, ShellExecuteW, TSF_DELETE_RECYCLE_IF_POSSIBLE,
 };
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWDEFAULT;
 use windows::core::{HSTRING, PCWSTR, PWSTR, w};
@@ -268,47 +268,249 @@ fn encode_double_nul_utf16(path: &Path) -> Vec<u16> {
     wide
 }
 
-/// Returns the first component of `path` (the final component first, then
-/// each ancestor) that is a symlink or NTFS reparse point, judged by
-/// `symlink_metadata` so the component itself is described, not its target.
-/// `SHFileOperationW` follows junctions/symlinks, so a swapped-in link in
-/// `target` or anywhere above it must stop a recycle before the shell runs.
-fn reparse_component(path: &Path) -> Option<PathBuf> {
-    path.ancestors()
-        .find(|&component| !component.as_os_str().is_empty() && path_is_reparse(component))
-        .map(Path::to_path_buf)
+/// Cloud-filter (`IO_REPARSE_TAG_CLOUD*`, provider digit in bits 12-15) and
+/// WOF (`IO_REPARSE_TAG_WOF`, compact/compressed files) reparse points name
+/// the file itself, not another location: recycling through them is the
+/// normal Explorer path for OneDrive placeholders and compressed files.
+/// Every other reparse tag (symlink, junction/mount, dedup, …) is refused.
+fn is_cloud_or_wof_tag(tag: u32) -> bool {
+    tag & 0xFFFF_0FFF == 0x9000_001A || tag == 0x8000_0017
 }
 
-fn path_is_reparse(component: &Path) -> bool {
+/// Reparse tag of `component` itself (opened without following it), or
+/// `None` when it cannot be proven — callers fail closed on `None`.
+fn component_reparse_tag(component: &Path) -> Option<u32> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(component)
+        .ok()?;
+    crate::io::win32_file::reparse_tag_of(&file).ok()
+}
+
+/// Returns the first component of `path` (the final component first, then
+/// each ancestor) that must stop a recycle: a symlink/junction/other
+/// non-cloud reparse point, or a component whose metadata cannot be read
+/// at all (fail closed — an unreadable ancestor is not proof of safety).
+/// Cloud/WOF reparse points are the file itself and pass.
+fn reparse_component(path: &Path) -> Option<PathBuf> {
     use std::os::windows::fs::MetadataExt;
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
-    let Ok(meta) = component.symlink_metadata() else {
-        return false;
-    };
-    meta.file_type().is_symlink() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    for component in path.ancestors() {
+        if component.as_os_str().is_empty() {
+            continue;
+        }
+        let meta = match component.symlink_metadata() {
+            Ok(meta) => meta,
+            // The root/prefix of an absolute path may not answer metadata on
+            // every volume; anything below it failing is fail-closed.
+            Err(_) if component.parent().is_none() => continue,
+            Err(_) => return Some(component.to_path_buf()),
+        };
+        if meta.file_type().is_symlink()
+            || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        {
+            match component_reparse_tag(component) {
+                Some(tag) if is_cloud_or_wof_tag(tag) && !meta.file_type().is_symlink() => {}
+                _ => return Some(component.to_path_buf()),
+            }
+        }
+    }
+    None
 }
 
-/// Moves `target` to the Windows Recycle Bin (`FO_DELETE` + `FOF_ALLOWUNDO`).
-/// Moves `target` to the Windows Recycle Bin via `IFileOperation` (LG-014).
-///
-/// `FOFX_RECYCLEONDELETE` is the safety-critical flag: the operation only
-/// ever moves the item to the Recycle Bin and fails (HRESULT or aborted)
-/// when it cannot, instead of the old `SHFileOperationW` + `FOF_ALLOWUNDO`
-/// behaviour of silently permanently deleting on volumes without a
-/// Recycle Bin (network/FAT/removable, quota overflow). `FOF_NO_UI` keeps
-/// the old silent background contract (no modal from the `spawn_blocking`
-/// caller; failures surface as `Err` for the caller to log). A failed or
-/// aborted operation is propagated, mirroring the old
-/// `fAnyOperationsAborted` check.
-pub fn recycle_file(target: &Path) -> Result<(), ShellError> {
-    if !target.exists() {
-        return Ok(());
+/// Progress sink that makes the recycle-or-abort contract explicit:
+/// `FOFX_RECYCLEONDELETE` alone is documented to *request* recycling, so
+/// the sink inspects the `TSF_DELETE_RECYCLE_IF_POSSIBLE` flag the shell
+/// actually passes to `PreDeleteItem` and aborts the operation when it is
+/// absent (the delete would be permanent: no Recycle Bin on the volume,
+/// quota, …). It also re-verifies the file identity at delete time when
+/// the caller captured one, so a swap after the pre-check aborts instead
+/// of recycling a foreign file.
+#[windows::core::implement(IFileOperationProgressSink)]
+struct RecycleSink {
+    target: PathBuf,
+    expected_identity: Option<crate::io::atomic_fs::FileIdentity>,
+    saw_recycle_flag: std::sync::atomic::AtomicBool,
+    aborted: std::sync::atomic::AtomicBool,
+}
+
+impl RecycleSink {
+    fn abort(&self) -> windows::core::Result<()> {
+        self.aborted
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        Err(ERROR_CANCELLED.to_hresult().into())
     }
-    // P2-3: refuse before the shell sees the path when the final component
-    // or any ancestor is a symlink/reparse point (e.g. a junction swapped
-    // into the download folder): SHFileOperationW would act on the link
-    // target instead of the file LeanGet means to recycle. The file is
-    // kept and the refusal logged; the caller logs the returned error too.
+}
+
+impl IFileOperationProgressSink_Impl for RecycleSink_Impl {
+    fn StartOperations(&self) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn FinishOperations(&self, _hrresult: windows::core::HRESULT) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn PreRenameItem(
+        &self,
+        _dwflags: u32,
+        _psiitem: windows::core::Ref<'_, IShellItem>,
+        _psznewname: &windows::core::PCWSTR,
+    ) -> windows::core::Result<()> {
+        self.abort()
+    }
+    fn PostRenameItem(
+        &self,
+        _dwflags: u32,
+        _psiitem: windows::core::Ref<'_, IShellItem>,
+        _psznewname: &windows::core::PCWSTR,
+        _hrrename: windows::core::HRESULT,
+        _psinewlycreated: windows::core::Ref<'_, IShellItem>,
+    ) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn PreMoveItem(
+        &self,
+        _dwflags: u32,
+        _psiitem: windows::core::Ref<'_, IShellItem>,
+        _psidestinationfolder: windows::core::Ref<'_, IShellItem>,
+        _psznewname: &windows::core::PCWSTR,
+    ) -> windows::core::Result<()> {
+        self.abort()
+    }
+    fn PostMoveItem(
+        &self,
+        _dwflags: u32,
+        _psiitem: windows::core::Ref<'_, IShellItem>,
+        _psidestinationfolder: windows::core::Ref<'_, IShellItem>,
+        _psznewname: &windows::core::PCWSTR,
+        _hrmove: windows::core::HRESULT,
+        _psinewlycreated: windows::core::Ref<'_, IShellItem>,
+    ) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn PreCopyItem(
+        &self,
+        _dwflags: u32,
+        _psiitem: windows::core::Ref<'_, IShellItem>,
+        _psidestinationfolder: windows::core::Ref<'_, IShellItem>,
+        _psznewname: &windows::core::PCWSTR,
+    ) -> windows::core::Result<()> {
+        self.abort()
+    }
+    fn PostCopyItem(
+        &self,
+        _dwflags: u32,
+        _psiitem: windows::core::Ref<'_, IShellItem>,
+        _psidestinationfolder: windows::core::Ref<'_, IShellItem>,
+        _psznewname: &windows::core::PCWSTR,
+        _hrcopy: windows::core::HRESULT,
+        _psinewlycreated: windows::core::Ref<'_, IShellItem>,
+    ) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn PreDeleteItem(
+        &self,
+        dwflags: u32,
+        _psiitem: windows::core::Ref<'_, IShellItem>,
+    ) -> windows::core::Result<()> {
+        if dwflags & TSF_DELETE_RECYCLE_IF_POSSIBLE.0 as u32 == 0 {
+            crate::io::diag::note(&format!(
+                "refusing to delete {} permanently: the shell did not offer recycling (TSF_DELETE_RECYCLE_IF_POSSIBLE absent); keeping the file",
+                self.target.display()
+            ));
+            return self.abort();
+        }
+        if let Some(expected) = self.expected_identity
+            && crate::io::atomic_fs::path_identity_no_reparse(&self.target) != Some(expected)
+        {
+            crate::io::diag::note(&format!(
+                "refusing to recycle {}: the file changed identity before the delete; keeping it",
+                self.target.display()
+            ));
+            return self.abort();
+        }
+        self.saw_recycle_flag
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    }
+    fn PostDeleteItem(
+        &self,
+        _dwflags: u32,
+        _psiitem: windows::core::Ref<'_, IShellItem>,
+        _hrdelete: windows::core::HRESULT,
+        _psinewlycreated: windows::core::Ref<'_, IShellItem>,
+    ) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn PreNewItem(
+        &self,
+        _dwflags: u32,
+        _psidestinationfolder: windows::core::Ref<'_, IShellItem>,
+        _psznewname: &windows::core::PCWSTR,
+    ) -> windows::core::Result<()> {
+        self.abort()
+    }
+    fn PostNewItem(
+        &self,
+        _dwflags: u32,
+        _psidestinationfolder: windows::core::Ref<'_, IShellItem>,
+        _psznewname: &windows::core::PCWSTR,
+        _psztemplatename: &windows::core::PCWSTR,
+        _dwfileattributes: u32,
+        _hrnew: windows::core::HRESULT,
+        _psinewitem: windows::core::Ref<'_, IShellItem>,
+    ) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn UpdateProgress(&self, _iworktotal: u32, _iworksofar: u32) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn ResetTimer(&self) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn PauseTimer(&self) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn ResumeTimer(&self) -> windows::core::Result<()> {
+        Ok(())
+    }
+}
+
+/// Moves `target` to the Windows Recycle Bin via `IFileOperation`, or
+/// fails without deleting anything. Scope is fail-closed: the target must
+/// exist and be a regular file (a directory is never recycled through
+/// this path), no path component may be a non-cloud reparse point, and
+/// the progress sink aborts when the shell would delete permanently
+/// instead of recycling. A missing target is an error, not a silent
+/// success — callers that treat "already gone" as done check first.
+pub fn recycle_file(target: &Path) -> Result<(), ShellError> {
+    recycle_file_with_identity(target, None)
+}
+
+/// [`recycle_file`] with the file identity the caller captured when it
+/// decided this exact file should go: a swap before (or during) the
+/// shell operation aborts instead of recycling the replacement.
+pub fn recycle_file_with_identity(
+    target: &Path,
+    expected_identity: Option<crate::io::atomic_fs::FileIdentity>,
+) -> Result<(), ShellError> {
+    let meta = target.symlink_metadata().map_err(|err| {
+        ShellError::OpenFolder(format!(
+            "refusing to recycle {}: cannot inspect it ({err})",
+            target.display()
+        ))
+    })?;
+    // Cloud/WOF placeholders report as reparse points whose file type is
+    // still a file; directories and devices never pass.
+    if meta.is_dir() || (!meta.is_file() && !meta.file_type().is_symlink()) {
+        return Err(ShellError::OpenFolder(format!(
+            "refusing to recycle {}: not a regular file",
+            target.display()
+        )));
+    }
     if let Some(component) = reparse_component(target) {
         crate::io::diag::note(&format!(
             "refusing to recycle {}: path component {} is a symlink or reparse point; keeping the file",
@@ -321,26 +523,56 @@ pub fn recycle_file(target: &Path) -> Result<(), ShellError> {
             component.display()
         )));
     }
+    if !meta.is_file() {
+        return Err(ShellError::OpenFolder(format!(
+            "refusing to recycle {}: not a regular file",
+            target.display()
+        )));
+    }
+    if let Some(expected) = expected_identity
+        && crate::io::atomic_fs::path_identity_no_reparse(target) != Some(expected)
+    {
+        return Err(ShellError::OpenFolder(format!(
+            "refusing to recycle {}: the file changed identity; keeping it",
+            target.display()
+        )));
+    }
     let _com = ComStaGuard::init()?;
     let wide = encode_double_nul_utf16(&shell_path(target));
+    let sink: IFileOperationProgressSink = RecycleSink {
+        target: target.to_path_buf(),
+        expected_identity,
+        saw_recycle_flag: std::sync::atomic::AtomicBool::new(false),
+        aborted: std::sync::atomic::AtomicBool::new(false),
+    }
+    .into();
     // SAFETY: Runs on the initialized COM STA thread above. `wide` stays
     // alive until `SHCreateItemFromParsingName` has copied/parsed it and
-    // ends with two NUL UTF-16 code units. `operation` and `item` are
-    // owned COM references released on drop, including on error paths.
+    // ends with two NUL UTF-16 code units. `operation`, `item` and `sink`
+    // are owned COM references released on drop, including on error paths.
     unsafe {
         let operation: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL)?;
         operation.SetOperationFlags(FOFX_RECYCLEONDELETE | FOFX_ADDUNDORECORD | FOF_NO_UI)?;
         let item: IShellItem =
             SHCreateItemFromParsingName(PCWSTR(wide.as_ptr()), None::<&IBindCtx>)?;
-        operation.DeleteItem(&item, None::<&IFileOperationProgressSink>)?;
+        operation.DeleteItem(&item, Some(&sink))?;
         operation.PerformOperations()?;
         if operation.GetAnyOperationsAborted()?.as_bool() {
             return Err(ShellError::OpenFolder(
-                "IFileOperation recycle was aborted".to_string(),
+                "IFileOperation recycle was aborted; the file was kept".to_string(),
             ));
         }
-        Ok(())
     }
+    // Honest outcome: success means the file is actually gone from its
+    // path. A shell that reported success but left it in place (or never
+    // offered the recycle flag) is an error the caller must surface.
+    if target.symlink_metadata().is_ok() {
+        return Err(ShellError::OpenFolder(format!(
+            "recycle of {} reported success but the file is still there; keeping it",
+            target.display()
+        )));
+    }
+    Ok(())
 }
 
 /// Strips the verbatim \\?\ prefix (mapping \\?\UNC\ back to \\) for shell
@@ -350,13 +582,19 @@ pub fn recycle_file(target: &Path) -> Result<(), ShellError> {
 /// shell's own handling, which is the best the shell APIs can do.
 fn shell_path(path: &Path) -> PathBuf {
     let text = path.to_string_lossy();
-    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
-        return PathBuf::from(format!(r"\\{rest}"));
+    // Long paths keep the verbatim prefix: stripping it would hand the
+    // shell a >MAX_PATH name it rejects outright, while the verbatim form
+    // at least reaches the filesystem through long-path-aware shell code.
+    // Short paths strip it because several shell verbs reject `\\?\`.
+    let stripped = if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        Some(format!(r"\\{rest}"))
+    } else {
+        text.strip_prefix(r"\\?\").map(str::to_string)
+    };
+    match stripped {
+        Some(short) if short.encode_utf16().count() <= 240 => PathBuf::from(short),
+        _ => path.to_path_buf(),
     }
-    if let Some(rest) = text.strip_prefix(r"\\?\") {
-        return PathBuf::from(rest);
-    }
-    path.to_path_buf()
 }
 
 fn open_with_shell(path: &Path) -> Result<(), ShellError> {
@@ -393,6 +631,36 @@ mod tests {
             shell_path(Path::new(r"C:\Downloads\file.zip")),
             PathBuf::from(r"C:\Downloads\file.zip")
         );
+    }
+
+    #[test]
+    fn shell_path_keeps_verbatim_prefix_for_long_paths() {
+        let long = format!(r"\\?\C:\Downloads\{}\file.zip", "a".repeat(260));
+        assert_eq!(shell_path(Path::new(&long)), PathBuf::from(&long));
+        let long_unc = format!(r"\\?\UNC\server\share\{}\file.zip", "a".repeat(260));
+        assert_eq!(shell_path(Path::new(&long_unc)), PathBuf::from(&long_unc));
+    }
+
+    #[test]
+    fn cloud_and_wof_tags_pass_but_link_tags_do_not() {
+        assert!(is_cloud_or_wof_tag(0x9000_001A));
+        assert!(is_cloud_or_wof_tag(0x9000_F01A));
+        assert!(is_cloud_or_wof_tag(0x8000_0017));
+        assert!(!is_cloud_or_wof_tag(0xA000_000C)); // symlink
+        assert!(!is_cloud_or_wof_tag(0xA000_0003)); // mount point/junction
+        assert!(!is_cloud_or_wof_tag(0));
+    }
+
+    #[test]
+    fn recycle_file_refuses_missing_and_directory_targets() {
+        let dir =
+            std::env::temp_dir().join(format!("leanget_recycle_scope_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        assert!(recycle_file(&dir.join("missing.bin")).is_err());
+        assert!(recycle_file(&dir).is_err(), "a directory is never recycled");
+        assert!(dir.is_dir(), "the directory must survive");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

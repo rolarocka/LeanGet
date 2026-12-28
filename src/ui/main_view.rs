@@ -16,7 +16,9 @@ use crate::core::hash::{compute_sha256_hex, extract_sha256_from_text};
 use crate::core::model::{
     AddDownloadRequest, DownloadId, DownloadItem, DownloadStatus, EngineSnapshot,
 };
-use crate::core::remote_zip::{RemoteZipIndex, extraction_success_notice, preview_entry_infos};
+use crate::core::remote_zip::{
+    RemoteZipIndex, extraction_success_notice_with_motw, preview_entry_infos,
+};
 use crate::io::win32_window::{
     TaskbarProgress, TaskbarProgressState, apply_window_backdrop, extend_frame_into_client_area,
     flash_taskbar_icon, is_window_minimized, set_immersive_dark_mode,
@@ -27,9 +29,9 @@ use crate::ui::text_input::TextInput;
 use crate::ui::theme::{ThemeCache, ThemeTokens, metrics};
 use crate::ui::zip_preview::{ZipPreviewController, zip_preview_headers_hash};
 use crate::ui::{
-    AppMode, SharedAppContext, SpeedDisplay, detect_direct_download_url, extract_http_urls,
-    extract_urls_from_external_paths, format_speed, hwnd_from_window, push_format_speed,
-    text_tooltip, tnum, unix_now_secs,
+    AppMode, SharedAppContext, SpeedDisplay, batch_counts_label, detect_direct_download_url,
+    extract_http_urls, extract_urls_from_external_paths, format_speed, hwnd_from_window,
+    push_format_speed, text_tooltip, tnum, unix_now_secs,
 };
 
 actions!(
@@ -169,8 +171,11 @@ pub struct MainView {
     /// Fingerprint (length + head/tail hash) of the last clipboard text:
     /// the full text -- possibly large or sensitive -- is never retained.
     last_clipboard_fingerprint: Option<(usize, u64)>,
-    /// SHA-256 digest extracted from the last clipboard text, if any.
-    last_clipboard_hash: Option<String>,
+    /// SHA-256 digest from the same clipboard snapshot as
+    /// `clipboard_candidate`, if that snapshot carried one unambiguous
+    /// digest next to the candidate URL. Never an ambient clipboard digest:
+    /// it is only ever applied to that candidate (and shown on its chip).
+    clipboard_bound_hash: Option<String>,
     /// Direct-download URL (url, file name) detected in the clipboard.
     clipboard_candidate: Option<(String, String)>,
     /// Cached `clipboard_url_is_listed` result keyed by `(fingerprint, ids_revision)` (P-10).
@@ -558,7 +563,7 @@ impl MainView {
             clipboard_busy: false,
             last_clipboard_seq: None,
             last_clipboard_fingerprint: None,
-            last_clipboard_hash: None,
+            clipboard_bound_hash: None,
             clipboard_candidate: None,
             clipboard_listed_cache: None,
             row_index_cache: None,
@@ -696,7 +701,7 @@ impl MainView {
         // drop any pending suggestion so its chip disappears too.
         if !self.shared.config_arc().clipboard_monitor {
             self.clipboard_candidate = None;
-            self.last_clipboard_hash = None;
+            self.clipboard_bound_hash = None;
             return;
         }
         if self.clipboard_busy {
@@ -743,7 +748,7 @@ impl MainView {
         // resurrect a suggestion.
         if !self.shared.config_arc().clipboard_monitor {
             self.clipboard_candidate = None;
-            self.last_clipboard_hash = None;
+            self.clipboard_bound_hash = None;
             return;
         }
         let fingerprint = text.as_deref().map(clipboard_fingerprint);
@@ -754,7 +759,18 @@ impl MainView {
         // only those two results (plus the fingerprint) are retained.
         let scan = text.as_deref().map(clipboard_scan_prefix);
         self.clipboard_candidate = scan.and_then(detect_direct_download_url);
-        self.last_clipboard_hash = scan.and_then(extract_sha256_from_text);
+        // Bind only a digest from this same snapshot, and only when it has a
+        // candidate URL to belong to; a digest-only clipboard binds nothing.
+        self.clipboard_bound_hash = if self.clipboard_candidate.is_some() {
+            scan.and_then(extract_sha256_from_text).filter(|hash| {
+                !self
+                    .last_copied_hash
+                    .as_deref()
+                    .is_some_and(|own| own.eq_ignore_ascii_case(hash))
+            })
+        } else {
+            None
+        };
         self.last_clipboard_fingerprint = fingerprint;
         cx.notify();
     }
@@ -994,7 +1010,7 @@ impl MainView {
                     return;
                 }
                 if let Some(existing) = existing {
-                    this.duplicate_prompt = Some((existing, url));
+                    this.duplicate_prompt = Some((existing, text.clone()));
                     this.status_error = None;
                     if update_input {
                         this.clear_submitted_url_if_unchanged(&text, cx);
@@ -1035,11 +1051,11 @@ impl MainView {
             return;
         }
         self.duplicate_prompt = None;
-        let expected_sha = expected_hash_for_urls(
-            urls.len(),
-            self.last_clipboard_hash.as_deref(),
-            self.last_copied_hash.as_deref(),
-        );
+        // The digest must come from the submitted text itself (paste of
+        // "URL + SHA-256", URL bar with both, chip snapshot): an ambient
+        // clipboard digest would silently bind to an unrelated typed URL.
+        let expected_sha =
+            expected_hash_for_urls(urls.len(), Some(&text), self.last_copied_hash.as_deref());
         let engine = Arc::clone(&self.shared.engine);
         // Batch intake (one reserved-name set, one publish) instead of a
         // singular add per URL, which rebuilt the reserved set O(n) each.
@@ -1121,21 +1137,28 @@ impl MainView {
                         _ => Some(format!("{} already queued", deduped_ids.len())),
                     }
                 };
-                this.status_error = match failed.as_slice() {
-                    [] => {
-                        if created == 0 {
-                            deduped_status.clone()
-                        } else if !deduped_ids.is_empty() {
-                            Some(format!(
-                                "{created} queued ({} already queued)",
-                                deduped_ids.len()
-                            ))
-                        } else {
-                            None
+                // Exact counts for every mixed outcome; the single-dedup
+                // name/hint and the first failure text ride along instead of
+                // replacing the counts.
+                this.status_error = match (created, deduped_ids.len(), failed.as_slice()) {
+                    (0, 0, []) => None,
+                    (_, _, []) if created > 0 && deduped_ids.is_empty() => None,
+                    (0, _, []) => deduped_status.clone(),
+                    _ => {
+                        let counts =
+                            batch_counts_label(created, deduped_ids.len(), failed.len())
+                                .unwrap_or_default();
+                        let mut text = counts;
+                        if created == 0
+                            && let Some(named) = &deduped_status
+                        {
+                            text = format!("{text} \u{00B7} {named}");
                         }
+                        if let Some((_, err)) = failed.first() {
+                            text = format!("{text}: {err}");
+                        }
+                        Some(text)
                     }
-                    [(_, err)] => Some(err.clone()),
-                    [(_, err), rest @ ..] => Some(format!("{err} (+{} more failed)", rest.len())),
                 };
                 if let Some(submitted) = submitted.as_deref() {
                     let failed_urls = failed.iter().map(|(url, _)| url.clone()).collect();
@@ -1680,9 +1703,10 @@ impl MainView {
                 // main layout and kept until the next action replaces it).
                 let main_notice = match &result {
                     Ok(outcome) if !outcome.written.is_empty() || outcome.skipped_existing > 0 => {
-                        Some(extraction_success_notice(
+                        Some(extraction_success_notice_with_motw(
                             outcome.written.len(),
                             outcome.skipped_existing,
+                            outcome.motw_failures,
                             &dest_for_result,
                         ))
                     }
@@ -1694,9 +1718,10 @@ impl MainView {
                         state.extracting = false;
                         match result {
                             Ok(outcome) => {
-                                state.result = Some(extraction_success_notice(
+                                state.result = Some(extraction_success_notice_with_motw(
                                     outcome.written.len(),
                                     outcome.skipped_existing,
+                                    outcome.motw_failures,
                                     &dest_for_result,
                                 ));
                             }
@@ -2253,7 +2278,7 @@ impl Render for MainView {
                         listed
                     }
                 };
-                (!listed).then_some(candidate)
+                (!listed).then(|| (candidate, self.clipboard_bound_hash.clone()))
             }
             _ => None,
         };
@@ -2672,8 +2697,18 @@ impl Render for MainView {
                                 )),
                         )
                     })
-                    .when_some(clipboard_suggestion, |el, (clip_url, clip_name)| {
-                        let url_add = clip_url.clone();
+                    .when_some(clipboard_suggestion, |el, ((clip_url, clip_name), bound_hash)| {
+                        // Submit the snapshot pair as one text so the digest
+                        // binding is the visible one the chip announces.
+                        let url_add = match &bound_hash {
+                            Some(hash) => format!("{clip_url}\nSHA-256: {hash}"),
+                            None => clip_url.clone(),
+                        };
+                        let clip_label = if bound_hash.is_some() {
+                            format!("\u{2193} Download {clip_name} \u{00B7} SHA-256 check")
+                        } else {
+                            format!("\u{2193} Download {clip_name}")
+                        };
                         let url_dismiss = clip_url.clone();
                         el.child(
                             div()
@@ -2704,9 +2739,9 @@ impl Render for MainView {
                                             this.pending_focus_restore =
                                                 Some(this.url_input.read(cx).focus_handle(cx));
                                             this.add_urls_from_text_async(&url_add, false, cx);
-                                            this.dismiss_clipboard_url(url_add.clone(), cx);
+                                            this.dismiss_clipboard_url(clip_url.clone(), cx);
                                         }))
-                                        .child(format!("↓ Download {clip_name}")),
+                                        .child(clip_label),
                                     &clip_add_handle,
                                     clip_add_handle.is_focused(window),
                                     theme,

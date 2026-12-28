@@ -100,8 +100,13 @@ fn main() {
 }
 
 fn run() -> Result<(), String> {
-    let mut stdin = std::io::stdin().lock();
-    let payload = read_native_message(&mut stdin)?;
+    // Read deadline: Chrome writes the whole message at once; a trickling
+    // or wedged stdin must not hang the host (and the extension) forever.
+    let payload = run_with_timeout(Duration::from_secs(5), move || {
+        let mut stdin = std::io::stdin().lock();
+        read_native_message(&mut stdin)
+    })
+    .map_err(|err| format!("failed to read native message: {err}"))?;
     // Chrome Native Messaging sends compact JSON, so an unescaped line break can only be a
     // framing attack against the newline-delimited LeanGet pipe.
     if payload_has_line_break(&payload) {
@@ -154,18 +159,25 @@ fn read_native_message(reader: &mut impl Read) -> Result<Vec<u8>, String> {
 }
 
 fn write_native_message(payload: &[u8]) -> Result<(), String> {
-    let len = u32::try_from(payload.len()).map_err(|_| "response too large".to_string())?;
-    let mut stdout = std::io::stdout().lock();
-    stdout
-        .write_all(&len.to_le_bytes())
-        .map_err(|e| format!("failed to write stdout length: {e}"))?;
-    stdout
-        .write_all(payload)
-        .map_err(|e| format!("failed to write stdout payload: {e}"))?;
-    stdout
-        .flush()
-        .map_err(|e| format!("failed to flush stdout: {e}"))?;
-    Ok(())
+    if payload.len() as u64 > MAX_RESPONSE_BYTES {
+        return Err("response too large".to_string());
+    }
+    let payload = payload.to_vec();
+    // Write deadline: a browser that stopped reading must not pin the host.
+    run_with_timeout(Duration::from_secs(5), move || {
+        let len = u32::try_from(payload.len()).map_err(|_| "response too large".to_string())?;
+        let mut stdout = std::io::stdout().lock();
+        stdout
+            .write_all(&len.to_le_bytes())
+            .map_err(|e| format!("failed to write stdout length: {e}"))?;
+        stdout
+            .write_all(&payload)
+            .map_err(|e| format!("failed to write stdout payload: {e}"))?;
+        stdout
+            .flush()
+            .map_err(|e| format!("failed to flush stdout: {e}"))?;
+        Ok(())
+    })
 }
 
 /// Reads the pipe name that LeanGet published for this user. The file lives under
@@ -218,6 +230,13 @@ where
 /// budget-expired `NotRunning` outcome triggers the launch/retry path; a `Fatal` outcome (bad
 /// server identity or a failed exchange after connecting) is reported straight back to the browser.
 fn forward_with_discovery(payload: &[u8]) -> Result<String, ForwardError> {
+    // Overall budget across probe + discovery + exchange, so a late
+    // discovery attempt cannot stack a full exchange past the extension's
+    // timeout on top of already-spent stage budgets.
+    let overall_deadline = Instant::now()
+        + Duration::from_secs(
+            INITIAL_PROBE_TIMEOUT_SECS + DISCOVERY_TIMEOUT_SECS + PIPE_EXCHANGE_TIMEOUT_SECS,
+        );
     // F8a: a transient listener gap (name published but pipe not bound yet, or the name
     // appearing a moment later) must not spawn a spurious leanget.exe that then pops
     // ShowMain. Probe within the existing initial-probe budget first; each attempt gets the
@@ -229,7 +248,7 @@ fn forward_with_discovery(payload: &[u8]) -> Result<String, ForwardError> {
     match probe_initial_within_budget(
         Duration::from_secs(INITIAL_PROBE_TIMEOUT_SECS),
         |remaining| match published_pipe_name() {
-            Some(name) => forward_to_pipe(&name, payload, remaining, true),
+            Some(name) => forward_to_pipe(&name, payload, remaining, true, overall_deadline),
             None => Err(ForwardError::NotRunning(
                 "LeanGet did not publish an IPC pipe".to_string(),
             )),
@@ -245,7 +264,9 @@ fn forward_with_discovery(payload: &[u8]) -> Result<String, ForwardError> {
     let mut last_connect_err = None;
     loop {
         if let Some(name) = published_pipe_name() {
-            match forward_to_pipe(&name, payload, Duration::from_millis(300), true) {
+            let open_budget =
+                Duration::from_millis(300).min(deadline.saturating_duration_since(Instant::now()));
+            match forward_to_pipe(&name, payload, open_budget, true, overall_deadline) {
                 Ok(response) => return Ok(response),
                 Err(ForwardError::Fatal(message)) => return Err(ForwardError::Fatal(message)),
                 Err(ForwardError::ConnectFailed(message)) => {
@@ -262,7 +283,9 @@ fn forward_with_discovery(payload: &[u8]) -> Result<String, ForwardError> {
                 "LeanGet did not publish an IPC pipe".to_string(),
             ));
         }
-        std::thread::sleep(Duration::from_millis(50));
+        std::thread::sleep(
+            Duration::from_millis(50).min(deadline.saturating_duration_since(Instant::now())),
+        );
     }
 }
 
@@ -293,6 +316,7 @@ fn forward_to_pipe(
     payload: &[u8],
     open_timeout: Duration,
     retry_not_found: bool,
+    overall_deadline: Instant,
 ) -> Result<String, ForwardError> {
     let mut pipe = open_pipe_with_retry(pipe_name, open_timeout, retry_not_found)?;
     verify_pipe_server(&pipe).map_err(ForwardError::Fatal)?;
@@ -300,7 +324,14 @@ fn forward_to_pipe(
     // Blocking pipe I/O has no timeout in std: bound the whole exchange so a wedged LeanGet can
     // never leave the browser extension waiting forever (the process exits right after).
     let payload = payload.to_vec();
-    run_with_timeout(PIPE_EXCHANGE_TIMEOUT, move || {
+    let exchange_budget =
+        PIPE_EXCHANGE_TIMEOUT.min(overall_deadline.saturating_duration_since(Instant::now()));
+    if exchange_budget.is_zero() {
+        return Err(ForwardError::Fatal(
+            "timed out waiting for LeanGet to answer".to_string(),
+        ));
+    }
+    run_with_timeout(exchange_budget, move || {
         pipe.write_all(&payload)
             .map_err(|e| format!("pipe write failed: {e}"))?;
         pipe.write_all(b"\n")
@@ -316,9 +347,41 @@ fn forward_to_pipe(
         reader
             .read_line(&mut line)
             .map_err(|e| format!("pipe read failed: {e}"))?;
-        validate_pipe_response(&line)
+        let validated = validate_pipe_response(&line)?;
+        // Extra data after the response line (a second smuggled message)
+        // refuses the reply instead of being silently dropped. Check the
+        // reader's buffer plus a non-blocking pipe peek: the server waits
+        // for us to close, so a blocking read would stall the exchange.
+        if reader.buffer().iter().any(|&byte| byte != b'\r')
+            || pipe_has_pending_bytes(reader.get_ref().get_ref())
+        {
+            return Err("extra data after LeanGet response".to_string());
+        }
+        Ok(validated)
     })
     .map_err(ForwardError::Fatal)
+}
+
+/// Non-blocking check for bytes still queued on the pipe.
+fn pipe_has_pending_bytes(pipe: &std::fs::File) -> bool {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::Pipes::PeekNamedPipe;
+
+    let mut available = 0u32;
+    // SAFETY: `pipe` is a live connected pipe handle owned by the caller;
+    // only the available-bytes out-pointer is provided.
+    unsafe {
+        PeekNamedPipe(
+            HANDLE(pipe.as_raw_handle()),
+            None,
+            0,
+            None,
+            Some(&mut available),
+            None,
+        )
+    }
+    .is_ok_and(|()| available > 0)
 }
 
 /// Runs `work` on a helper thread and waits at most `timeout` for its result.
@@ -381,7 +444,10 @@ fn open_pipe_with_retry(
                 if Instant::now() >= deadline {
                     return Err(classify_open_error(&current_name, &err));
                 }
-                std::thread::sleep(Duration::from_millis(50));
+                std::thread::sleep(
+                    Duration::from_millis(50)
+                        .min(deadline.saturating_duration_since(Instant::now())),
+                );
             }
         }
     }

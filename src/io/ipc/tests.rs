@@ -1270,32 +1270,53 @@ fn corpus_protocol_version_shapes_are_refused_without_panic() {
 }
 
 #[test]
-fn corpus_duplicate_keys_keep_last_wins_and_never_panic() {
-    // serde_json::Value keeps the last duplicate (decode_request documents
-    // this); pin both orders so a parser swap cannot silently flip the winner.
-    assert!(matches!(
-        corpus_pipeline_line(r#"{"cmd":"ping","v":2,"v":1}"#),
-        Ok(IpcCommand::Ping)
-    ));
-    let err = corpus_pipeline_line(r#"{"cmd":"ping","v":1,"v":2}"#)
-        .expect_err("the last v (2) must win and be refused as newer");
-    assert!(err.contains("protocol"), "{err}");
-    assert!(matches!(
-        corpus_pipeline_line(r#"{"cmd":"ping","cmd":"show_main","v":1}"#),
-        Ok(IpcCommand::ShowMain)
-    ));
-    assert!(matches!(
-        corpus_pipeline_line(r#"{"cmd":"show_main","cmd":"ping","v":1}"#),
-        Ok(IpcCommand::Ping)
-    ));
-    match corpus_pipeline_line(
+fn corpus_duplicate_keys_are_refused_at_any_level() {
+    // Duplicate keys (including escaped spellings and nested objects) are
+    // refused instead of serde_json last-wins: a smuggled second cmd/url
+    // must never silently replace the first.
+    for line in [
+        r#"{"cmd":"ping","v":2,"v":1}"#,
+        r#"{"cmd":"ping","cmd":"show_main","v":1}"#,
         r#"{"cmd":"add_download","v":1,"url":"https://example.com/first.zip","url":"https://example.com/second.zip"}"#,
-    ) {
-        Ok(IpcCommand::AddDownload(req)) => {
-            assert_eq!(req.url, "https://example.com/second.zip")
-        }
-        other => panic!("unexpected {other:?}"),
+        r#"{"cmd":"ping","\u0063md":"show_main"}"#,
+        r#"{"cmd":"add_batch","items":[{"url":"https://a/1","url":"https://a/2"}]}"#,
+    ] {
+        let err = corpus_pipeline_line(line).expect_err("duplicate keys must be refused");
+        assert!(err.contains("duplicate"), "{line}: {err}");
     }
+    // The same key in sibling objects is not a duplicate.
+    assert!(matches!(
+        corpus_pipeline_line(
+            r#"{"cmd":"add_batch","items":[{"url":"https://a/1"},{"url":"https://a/2"}]}"#
+        ),
+        Ok(IpcCommand::AddBatch { .. })
+    ));
+    // A colon inside a string value is not a key.
+    assert!(matches!(
+        corpus_pipeline_line(
+            r#"{"cmd":"add_download","url":"https://example.com/a.zip","filename":"x:\\y.zip"}"#
+        ),
+        Ok(IpcCommand::AddDownload(_))
+    ));
+}
+
+#[test]
+fn extra_data_after_request_line_is_refused() {
+    let mut acc = Vec::new();
+    assert!(
+        append_request_chunk(&mut acc, b"{\"cmd\":\"ping\"}\n{\"cmd\":\"show_main\"}").is_err()
+    );
+    let mut acc = Vec::new();
+    assert!(append_request_chunk(&mut acc, b"{\"cmd\":\"ping\"}\r\n").is_ok());
+}
+
+#[test]
+fn sid_template_shape_is_strict() {
+    assert!(valid_sid_string("S-1-5-21-1-2-3-1001"));
+    assert!(!valid_sid_string("S-1-5-21-1-2-3-1001)(A;;GA;;;WD"));
+    assert!(!valid_sid_string("WD"));
+    assert!(!valid_sid_string("S-1-"));
+    assert!(!valid_sid_string("S--1-5"));
 }
 
 #[test]

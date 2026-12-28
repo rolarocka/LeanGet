@@ -21,6 +21,12 @@ pub const MAX_SITE_RULES: usize = 256;
 /// recent paths are kept, so a repeatedly corrupting file cannot grow the
 /// config without bound.
 pub const MAX_DISMISSED_CORRUPT_BACKUPS: usize = 32;
+pub const MAX_PENDING_CORRUPT_NOTICES: usize = 32;
+/// On-disk format versions. Written on every save; a higher version than
+/// this build knows still loads field-wise (unknown keys are preserved in
+/// `extra`), never resets to defaults.
+pub const CONFIG_FORMAT_VERSION: u32 = 1;
+pub const STATE_FORMAT_VERSION: u32 = 1;
 /// Bounds for the persisted global speed limit (LG-R18-007), mirroring the
 /// custom-speed UI in `ui/main_view.rs`: `0` means unlimited, any other
 /// value must be at least 10 KiB/s and at most 1_000_000 MB/s (the UI cap,
@@ -351,6 +357,9 @@ pub fn normalize_site_domain(raw: &str) -> Result<String, String> {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
+    /// Format version of the file this was loaded from / will be saved as.
+    #[serde(default)]
+    pub config_version: u32,
     pub download_dir: PathBuf,
     pub global_speed_limit_bps: u64,
     pub max_concurrent_downloads: usize,
@@ -460,11 +469,21 @@ pub struct Config {
     /// into the app context at startup.
     #[serde(default)]
     pub pending_corrupt_notices: Vec<PendingCorruptNotice>,
+    /// Unknown keys from a newer/other build, preserved verbatim on save
+    /// instead of being silently dropped (downgrade data loss).
+    #[serde(flatten)]
+    pub extra: toml::Table,
+    /// Transient: the file existed but could not be read (lock/symlink).
+    /// Defaults are in memory, but `save_to` refuses to overwrite the
+    /// unread original with them.
+    #[serde(skip)]
+    pub load_blocked: bool,
 }
 
 impl Default for Config {
     fn default() -> Self {
         Self {
+            config_version: CONFIG_FORMAT_VERSION,
             download_dir: default_download_dir(),
             global_speed_limit_bps: 0,
             max_concurrent_downloads: 3,
@@ -509,6 +528,8 @@ impl Default for Config {
             focus_active: None,
             dismissed_corrupt_backups: Vec::new(),
             pending_corrupt_notices: Vec::new(),
+            extra: toml::Table::new(),
+            load_blocked: false,
         }
     }
 }
@@ -576,7 +597,17 @@ fn normalize_custom_hex(field: &str, value: &Option<String>) -> Option<String> {
 
 impl Config {
     pub fn normalize(&mut self) {
-        if self.extension_id.trim().is_empty() {
+        if self.config_version == 0 {
+            self.config_version = CONFIG_FORMAT_VERSION;
+        }
+        // Pfad/Wert-Validierung: a malformed extension id (registry path
+        // component!) falls back to the pinned default instead of being
+        // persisted and later interpolated into a registry key.
+        self.extension_id = self.extension_id.trim().to_string();
+        if !crate::io::native_host_reg::validate_extension_id(&self.extension_id) {
+            if !self.extension_id.is_empty() {
+                crate::io::diag::note("dropped invalid extension_id; using the default");
+            }
             self.extension_id = crate::io::native_host_reg::DEFAULT_EXTENSION_ID.to_string();
         }
         // LG-R18-006: every clamp/drop below leaves a diagnostic trail (one
@@ -689,6 +720,15 @@ impl Config {
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
+                .filter(|s| {
+                    // No traversal/absolute/ADS subfolders persisted: the
+                    // intake sanitizer would reject them at use time, but a
+                    // stored escape must not survive normalization either.
+                    s.len() <= 512
+                        && !s.contains(':')
+                        && !s.starts_with(['/', '\\'])
+                        && !s.split(['/', '\\']).any(|part| part == "..")
+                })
                 .map(str::to_string);
             if let Some(c) = rule.max_connections {
                 let clamped = c.clamp(1, 8);
@@ -703,8 +743,45 @@ impl Config {
             kept_rules.push(rule);
         }
         self.site_rules = kept_rules;
-        if self.download_dir.as_os_str().is_empty() {
+        if self.download_dir.as_os_str().is_empty()
+            || self.download_dir.to_string_lossy().len() > 1024
+            || self
+                .download_dir
+                .components()
+                .any(|c| matches!(c, Component::ParentDir))
+        {
+            crate::io::diag::note("reset invalid download_dir to the default");
             self.download_dir = default_download_dir();
+        }
+        if let Some(pos) = self.mini_window_pos
+            && (pos.x.abs() > 100_000
+                || pos.y.abs() > 100_000
+                || pos.width.is_some_and(|w| !(80..=7680).contains(&w))
+                || pos.height.is_some_and(|h| !(40..=4320).contains(&h)))
+        {
+            crate::io::diag::note("dropped implausible mini_window_pos");
+            self.mini_window_pos = None;
+        }
+        if let Some(limit) = self.pre_focus_limit_bps
+            && limit != 0
+            && !(MIN_GLOBAL_SPEED_LIMIT_BPS..=MAX_GLOBAL_SPEED_LIMIT_BPS).contains(&limit)
+        {
+            self.pre_focus_limit_bps =
+                Some(limit.clamp(MIN_GLOBAL_SPEED_LIMIT_BPS, MAX_GLOBAL_SPEED_LIMIT_BPS));
+        }
+        // Pending notices: dedup + cap like dismissed backups.
+        {
+            let mut seen = std::collections::HashSet::new();
+            self.pending_corrupt_notices.retain(|notice| {
+                !notice.backup_path.trim().is_empty()
+                    && notice.backup_path.len() <= 1024
+                    && matches!(notice.kind.as_str(), "config" | "state")
+                    && seen.insert((notice.kind.clone(), notice.backup_path.clone()))
+            });
+            if self.pending_corrupt_notices.len() > MAX_PENDING_CORRUPT_NOTICES {
+                let excess = self.pending_corrupt_notices.len() - MAX_PENDING_CORRUPT_NOTICES;
+                self.pending_corrupt_notices.drain(..excess);
+            }
         }
         // LG-R15-008 notices: drop empty/duplicate dismissal paths and cap
         // the list (oldest first-out), mirroring the site-rule hygiene above.
@@ -748,6 +825,10 @@ impl Config {
         if !self.pending_corrupt_notices.contains(&notice) {
             self.pending_corrupt_notices.push(notice);
         }
+        if self.pending_corrupt_notices.len() > MAX_PENDING_CORRUPT_NOTICES {
+            let excess = self.pending_corrupt_notices.len() - MAX_PENDING_CORRUPT_NOTICES;
+            self.pending_corrupt_notices.drain(..excess);
+        }
     }
 
     /// Drains staged corrupt-backup notices (LG-R15-008).
@@ -776,12 +857,33 @@ impl Config {
     }
 
     fn load_from_inner(path: &Path) -> (Self, Option<PathBuf>) {
-        let (raw, mut notice) = read_text_or_preserve(path);
+        let (raw, mut notice, load_blocked) = read_text_or_preserve(path);
         let Some(raw) = raw else {
-            return (Self::default(), notice.take());
+            let mut cfg = Self::default();
+            cfg.load_blocked = load_blocked;
+            return (cfg, notice.take());
         };
 
-        match toml::from_str::<Self>(&raw) {
+        let parsed = match toml::from_str::<Self>(&raw) {
+            Ok(cfg) => Ok(cfg),
+            Err(err) => {
+                // Feldweises Retten: preserve the original as .corrupt,
+                // then keep every field that individually parses.
+                let backup = backup_corrupt_file(path, &err.to_string());
+                notice = backup.or(notice.take());
+                match salvage_toml::<Self>(&raw) {
+                    Some((cfg, dropped)) => {
+                        crate::io::diag::note(&format!(
+                            "salvaged config field-wise; dropped broken field(s): {}",
+                            dropped.join(", ")
+                        ));
+                        Ok(cfg)
+                    }
+                    None => Err(err),
+                }
+            }
+        };
+        match parsed {
             Ok(mut cfg) => {
                 // LG-009: a proxy URL with userinfo is DPAPI-sealed at rest (see
                 // 'save_to'); unseal before normalizing. A value sealed for another
@@ -839,16 +941,23 @@ impl Config {
                 cfg.normalize();
                 (cfg, notice.take())
             }
-            Err(err) => {
-                let backup = backup_corrupt_file(path, &err.to_string());
-                (Self::default(), backup.or(notice.take()))
-            }
+            Err(_) => (Self::default(), notice.take()),
         }
     }
 
     pub fn save_to(&self, path: &Path) -> Result<(), ConfigError> {
+        if self.load_blocked {
+            return Err(ConfigError::Fs(FsError::Io {
+                path: path.to_path_buf(),
+                source: std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "config file could not be read at load; refusing to overwrite it with defaults",
+                ),
+            }));
+        }
         let mut normalized = self.clone();
         normalized.normalize();
+        normalized.config_version = normalized.config_version.max(CONFIG_FORMAT_VERSION);
         // LG-009: seal a proxy URL that carries credentials (userinfo) so the password
         // never sits in plaintext in 'config.toml'. In memory the value stays plaintext;
         // only the stored clone is sealed (same pattern as referrers in 'state.toml').
@@ -884,6 +993,17 @@ impl Config {
         // and the marker arms the downgrade check for future hand edits.
         normalized.sealed_v1 = true;
         let encoded = toml::to_string_pretty(&normalized)?;
+        // Save-Größen-Guard: never write a file our own loader would
+        // reject as oversized/corrupt on the next start.
+        if encoded.len() > MAX_CONFIG_BYTES {
+            return Err(ConfigError::Fs(FsError::Io {
+                path: path.to_path_buf(),
+                source: std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "encoded config exceeds the size cap; refusing to write an unloadable file",
+                ),
+            }));
+        }
         atomic_fs::write_atomic(path, encoded.as_bytes())?;
         Ok(())
     }
@@ -901,17 +1021,32 @@ fn apply_state_item_cap(state: &mut PersistedState, cap: usize) -> usize {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PersistedState {
+    #[serde(default)]
+    pub state_version: u32,
     /// LG-R17-004 migration marker, state-file twin of `Config::sealed_v1`
     /// (see there for the full rule and the `.meta` out-of-scope note):
     /// absent/false = legacy file (plaintext referrers accepted, sealed on
     /// next save); `true` = plaintext referrers are dropped as downgrades.
     #[serde(default)]
     pub sealed_v1: bool,
+    /// Migration marker for DPAPI-sealed row URLs (signed query tokens):
+    /// absent/false = legacy file (plaintext URLs accepted, sealed on next
+    /// save); `true` = a plaintext URL is a hand-downgrade and is dropped.
+    /// Separate from `sealed_v1`, which predates URL sealing and is already
+    /// set in files whose URLs are still plaintext.
+    #[serde(default)]
+    pub sealed_url_v1: bool,
     pub items: Vec<DownloadItem>,
     pub stats: PersistedStats,
     /// Rows to finish post-processing for at the next start.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub post_processing: Vec<PendingPostProcessing>,
+    /// Unknown keys preserved verbatim on save (see `Config::extra`).
+    #[serde(flatten)]
+    pub extra: toml::Table,
+    /// Transient unread-original guard (see `Config::load_blocked`).
+    #[serde(skip)]
+    pub load_blocked: bool,
 }
 
 /// Re-sanitize one loaded row's stored filename/target (LG-010): a tampered
@@ -921,17 +1056,79 @@ pub struct PersistedState {
 /// `file (1).zip`) is left 100% untouched; anything else with a valid
 /// parent is rebuilt with its sanitized leaf, and rows without one are
 /// reset under the default download directory.
-/// RB-36: only a drive-letter absolute parent (`C:\...`) is accepted from persisted state.
-/// UNC/network shares, verbatim/device paths and root-relative forms are not trusted: a
-/// tampered `state.toml` must not make startup probe `\\share\...` or write under a system
-/// path it can name.
+/// RB-36: a drive-letter absolute parent (`C:\...`) or a plain UNC share
+/// parent (`\\server\share\...`) is accepted from persisted state: a UNC
+/// download folder is a legitimate user choice (config already persists
+/// it), and rejecting it here silently reset every row to the default
+/// folder on restart, orphaning .part/.meta on the share. Verbatim
+/// (`\\?\`), device (`\\.\`) and root-relative forms stay untrusted: a
+/// tampered `state.toml` must not write under a system path it can name.
 fn parent_is_local_disk_path(parent: &Path) -> bool {
     let mut components = parent.components();
-    matches!(
-        components.next(),
-        Some(Component::Prefix(prefix))
-            if matches!(prefix.kind(), std::path::Prefix::Disk(_))
-    ) && matches!(components.next(), Some(Component::RootDir))
+    let Some(Component::Prefix(prefix)) = components.next() else {
+        return false;
+    };
+    match prefix.kind() {
+        std::path::Prefix::Disk(_) => matches!(components.next(), Some(Component::RootDir)),
+        std::path::Prefix::UNC(server, share) => !server.is_empty() && !share.is_empty(),
+        _ => false,
+    }
+}
+
+/// Row-Plausibilität: implausible stored values degrade the row (clamp,
+/// drop the bad field, or pause/fail it) instead of being trusted into
+/// progress math, header sends, or resume decisions.
+fn degrade_implausible_row(item: &mut DownloadItem) {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    if item.created_at_unix > now.saturating_add(86_400) {
+        item.created_at_unix = now;
+    }
+    if let Some(total) = item.total_bytes
+        && item.downloaded_bytes > total
+    {
+        item.downloaded_bytes = total;
+        if matches!(
+            item.status,
+            DownloadStatus::Queued | DownloadStatus::Probing | DownloadStatus::Downloading
+        ) {
+            item.status = DownloadStatus::Paused;
+        }
+    }
+    item.segment_progress.retain(|p| p.is_finite());
+    item.segment_progress.truncate(8);
+    for progress in &mut item.segment_progress {
+        *progress = progress.clamp(0.0, 1.0);
+    }
+    if let Some(hash) = &item.expected_sha256
+        && !(hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        item.expected_sha256 = None;
+        item.sha256_verified = None;
+        item.sha256_error = Some("stored expected SHA-256 was invalid and was dropped".into());
+    }
+    for header in [
+        &mut item.etag,
+        &mut item.last_modified,
+        &mut item.user_agent,
+    ] {
+        if header
+            .as_deref()
+            .is_some_and(|v| v.len() > 8192 || v.chars().any(|c| c.is_control()))
+        {
+            *header = None;
+        }
+    }
+    let url_ok = item.url.len() <= 8192
+        && Url::parse(&item.url)
+            .is_ok_and(|u| matches!(u.scheme(), "http" | "https") && u.host_str().is_some());
+    if !url_ok && !matches!(item.status, DownloadStatus::Completed) {
+        item.status = DownloadStatus::Failed {
+            error: "stored download URL is invalid".to_string(),
+        };
+    }
 }
 
 fn sanitize_loaded_item_paths(item: &mut DownloadItem) {
@@ -1026,12 +1223,31 @@ impl PersistedState {
     where
         F: Fn(&str) -> Result<Option<String>, String>,
     {
-        let (raw, mut notice) = read_text_or_preserve(path);
+        let (raw, mut notice, load_blocked) = read_text_or_preserve(path);
         let Some(raw) = raw else {
-            return (Self::default(), notice.take(), HashMap::new());
+            let mut state = Self::default();
+            state.load_blocked = load_blocked;
+            return (state, notice.take(), HashMap::new());
         };
 
-        match toml::from_str::<Self>(&raw) {
+        let parsed = match toml::from_str::<Self>(&raw) {
+            Ok(state) => Ok(state),
+            Err(err) => {
+                let backup = backup_corrupt_file(path, &err.to_string());
+                notice = backup.or(notice.take());
+                match salvage_toml::<Self>(&raw) {
+                    Some((state, dropped)) => {
+                        crate::io::diag::note(&format!(
+                            "salvaged state field-wise; dropped broken field(s): {}",
+                            dropped.join(", ")
+                        ));
+                        Ok(state)
+                    }
+                    None => Err(err),
+                }
+            }
+        };
+        match parsed {
             Ok(mut state) => {
                 // LG-R15-003a: enforce the row cap before the sanitize/unseal loop so
                 // dropped (oldest-tail) rows cost no unseal RPCs and no sanitize work.
@@ -1050,7 +1266,10 @@ impl PersistedState {
                 let mut unseal_failures = 0u32;
                 // LG-R17-004: hoisted before the `&mut state.items` loop.
                 let sealed_v1_marker = state.sealed_v1;
+                let sealed_url_v1_marker = state.sealed_url_v1;
                 let mut plaintext_post_marker = 0u32;
+                let mut plaintext_url_post_marker = 0u32;
+                let mut url_unseal_failures = 0u32;
                 let mut unseal_cache: HashMap<String, (Option<String>, bool)> = HashMap::new();
                 // LG-R15-003c: pending ids built once, consulted per Finalizing row
                 // below instead of an O(pending) scan per row.
@@ -1067,6 +1286,52 @@ impl PersistedState {
                     std::collections::HashSet::new()
                 };
                 for item in &mut state.items {
+                    // Credentials are memory-only: a legacy or hand-planted
+                    // `cookies`/`url_auth_header` key in state.toml must never
+                    // resurrect them at load (they would be sent on resume).
+                    // Only the `had_*` markers survive — upgraded when a
+                    // legacy file carried the credential without the marker,
+                    // so resume still fails cleanly instead of probing
+                    // unauthenticated.
+                    // LG-R22: an empty/whitespace legacy value is no
+                    // credential (intake filters those out); upgrading
+                    // the marker for it would block resume forever with
+                    // "login cookies expired" for a public download.
+                    item.had_cookies |= item
+                        .cookies
+                        .take()
+                        .is_some_and(|value| !value.trim().is_empty());
+                    item.had_url_auth |= item
+                        .url_auth_header
+                        .take()
+                        .is_some_and(|value| !value.trim().is_empty());
+                    if !item.url.is_empty() {
+                        if sealed_url_v1_marker
+                            && !item.url.starts_with(crate::io::dpapi::SEALED_PREFIX)
+                        {
+                            plaintext_url_post_marker += 1;
+                            item.url.clear();
+                        } else if item.url.starts_with(crate::io::dpapi::SEALED_PREFIX) {
+                            let stored = item.url.clone();
+                            let (decoded, failed) = if let Some(cached) = unseal_cache.get(&stored)
+                            {
+                                cached.clone()
+                            } else {
+                                let entry = match unseal(stored.as_str()) {
+                                    Ok(value) => (value, false),
+                                    Err(_) => (None, true),
+                                };
+                                unseal_cache.insert(stored, entry.clone());
+                                entry
+                            };
+                            if failed {
+                                url_unseal_failures += 1;
+                            }
+                            item.url = decoded.unwrap_or_default();
+                        }
+                        // Pre-marker plaintext URLs migrate: accepted here,
+                        // sealed on the next save.
+                    }
                     if let Some(referrer) = &item.referrer {
                         // LG-R17-004: post-marker plaintext referrers are a
                         // hand-downgrade of a sealed file — drop like an unseal
@@ -1098,6 +1363,7 @@ impl PersistedState {
                         }
                     }
                     sanitize_loaded_item_paths(item);
+                    degrade_implausible_row(item);
                     // Stored row error texts are display strings, not data:
                     // cap them so a tampered state cannot bloat every row.
                     for error in [&mut item.sha256_error, &mut item.extract_error] {
@@ -1167,10 +1433,40 @@ impl PersistedState {
                 // Duplicate ids would make finish/cancel hit the wrong row;
                 // corrupt state keeps the first occurrence of each id.
                 let mut seen_ids = std::collections::HashSet::new();
+                let items_before = state.items.len();
                 state.items.retain(|item| seen_ids.insert(item.id));
+                let duplicate_items = items_before - state.items.len();
+                if duplicate_items > 0 {
+                    crate::io::diag::note(&format!(
+                        "dropped {duplicate_items} duplicate download row(s) with repeated ids from persisted state"
+                    ));
+                }
+                // Pending post-processing follows the same rule: one entry
+                // per id, and only for a row that survived.
+                let mut seen_pending = std::collections::HashSet::new();
+                let pending_before = state.post_processing.len();
+                state.post_processing.retain(|pending| {
+                    seen_ids.contains(&pending.id) && seen_pending.insert(pending.id)
+                });
+                let dropped_pending = pending_before - state.post_processing.len();
+                if dropped_pending > 0 {
+                    crate::io::diag::note(&format!(
+                        "dropped {dropped_pending} duplicate/orphaned post-processing entr(ies) from persisted state"
+                    ));
+                }
                 if unseal_failures > 0 {
                     crate::io::diag::note(&format!(
                         "dropped {unseal_failures} sealed referrer(s) that could not be unsealed (different Windows user or machine?)"
+                    ));
+                }
+                if url_unseal_failures > 0 {
+                    crate::io::diag::note(&format!(
+                        "dropped {url_unseal_failures} sealed download URL(s) that could not be unsealed (different Windows user or machine?)"
+                    ));
+                }
+                if plaintext_url_post_marker > 0 {
+                    crate::io::diag::note(&format!(
+                        "dropped {plaintext_url_post_marker} plaintext download URL(s) stored despite the sealed_url_v1 marker (hand-edited or downgraded state file?)"
                     ));
                 }
                 if plaintext_post_marker > 0 {
@@ -1196,10 +1492,7 @@ impl PersistedState {
                 }
                 (state, notice.take(), seal_seed)
             }
-            Err(err) => {
-                let backup = backup_corrupt_file(path, &err.to_string());
-                (Self::default(), backup.or(notice.take()), HashMap::new())
-            }
+            Err(_) => (Self::default(), notice.take(), HashMap::new()),
         }
     }
 
@@ -1231,9 +1524,19 @@ impl PersistedState {
     where
         F: Fn(&str) -> Result<String, String>,
     {
+        if self.load_blocked {
+            return Err(ConfigError::Fs(FsError::Io {
+                path: path.to_path_buf(),
+                source: std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "state file could not be read at load; refusing to overwrite it with defaults",
+                ),
+            }));
+        }
         // DPAPI-seal referrers on a clone so the in-memory state (and the caller's copy)
         // always carries plaintext; only the bytes on disk are sealed.
         let mut sealed = self.clone();
+        sealed.state_version = sealed.state_version.max(STATE_FORMAT_VERSION);
         // Save-side defense in depth for the LG-001 intake cap: a state file can
         // never exceed the row/pending caps on disk even if a caller bypassed intake.
         apply_state_item_cap(&mut sealed, MAX_STATE_ITEMS);
@@ -1244,7 +1547,17 @@ impl PersistedState {
         // Unconditional (even with no referrers) to arm the downgrade check
         // for future hand edits; in-memory `self` is untouched.
         sealed.sealed_v1 = true;
+        sealed.sealed_url_v1 = true;
         let encoded = toml::to_string_pretty(&sealed)?;
+        if encoded.len() > MAX_CONFIG_BYTES {
+            return Err(ConfigError::Fs(FsError::Io {
+                path: path.to_path_buf(),
+                source: std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "encoded state exceeds the size cap; refusing to write an unloadable file",
+                ),
+            }));
+        }
         atomic_fs::write_atomic(path, encoded.as_bytes())?;
         Ok(())
     }
@@ -1296,9 +1609,37 @@ where
 {
     let present: std::collections::HashSet<String> = items
         .iter()
-        .filter_map(|item| item.referrer.clone())
+        .flat_map(|item| {
+            [
+                item.referrer.clone(),
+                (!item.url.is_empty()).then(|| item.url.clone()),
+            ]
+        })
+        .flatten()
         .collect();
     let mut failures = 0u32;
+    for item in items.iter_mut() {
+        // Row URLs carry signed query tokens exactly like referrers, so
+        // they are sealed the same way; a sealing failure drops the URL
+        // for this save instead of persisting the token in plaintext.
+        if !item.url.is_empty() {
+            if let Some(sealed) = cache.get(&item.url) {
+                item.url = sealed.clone();
+            } else {
+                let plain = item.url.clone();
+                match seal(&plain) {
+                    Ok(sealed) => {
+                        cache.insert(plain, sealed.clone());
+                        item.url = sealed;
+                    }
+                    Err(_) => {
+                        item.url.clear();
+                        failures += 1;
+                    }
+                }
+            }
+        }
+    }
     for item in items {
         let Some(referrer) = item.referrer.clone() else {
             continue;
@@ -1321,7 +1662,7 @@ where
     cache.retain(|plain, _| present.contains(plain));
     if failures > 0 {
         crate::io::diag::note(&format!(
-            "DPAPI sealing failed for {failures} referrer(s); dropped instead of stored unsealed"
+            "DPAPI sealing failed for {failures} referrer/URL value(s); dropped instead of stored unsealed"
         ));
     }
     failures
@@ -1335,53 +1676,39 @@ const READ_ATTEMPTS: u32 = 2;
 const MAX_CONFIG_BYTES: usize = 16 * 1024 * 1024;
 const READ_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(500);
 
-/// Reads a config/state file as UTF-8 text. The first component is `None`
-/// for "use defaults": either the file does not exist (first run, second
-/// component also `None`) or it was corrupt/unreadable, in which case the
-/// second component carries the `.corrupt` backup path (LG-R13-010) so
-/// `main` can surface it. One short retry covers the transient
-/// sharing/permission window while an antivirus or indexer holds the file; the former ten
-/// attempts could delay every start by five seconds (P3-9). Structural errors are preserved
-/// immediately.
-fn read_text_or_preserve(path: &Path) -> (Option<String>, Option<PathBuf>) {
-    // A directory can never be a config/state file; preserve it without retry storms.
+/// Reads a config/state file as UTF-8 text without following a symlink/
+/// junction (handle-bound no-reparse open). Returns `(text, backup,
+/// load_blocked)`:
+/// - missing file: `(None, None, false)` — first run, defaults may save.
+/// - corrupt/oversized/non-UTF8: `(None, backup, false)` — moved aside.
+/// - transient lock, symlink, directory, other read error:
+///   `(None, None, true)` — defaults in memory, but saving over the
+///   unread original is refused (`load_blocked`), so a momentary AV lock
+///   can never reset the user's config/state to defaults.
+fn read_text_or_preserve(path: &Path) -> (Option<String>, Option<PathBuf>, bool) {
     if path.is_dir() {
-        let backup = backup_corrupt_file(path, "path is a directory");
-        return (None, backup);
-    }
-    // Length precheck before reading: fs::read would allocate the whole file
-    // even when it is far beyond the cap checked after the read.
-    if fs::metadata(path).map(|m| m.len()).unwrap_or(0) > MAX_CONFIG_BYTES as u64 {
-        let backup = backup_corrupt_file(path, "file exceeds the size cap");
-        return (None, backup);
+        crate::io::diag::note(&format!(
+            "{} is a directory, not a config/state file; leaving it untouched and blocking saves over it",
+            path.display()
+        ));
+        return (None, None, true);
     }
     for attempt in 1..=READ_ATTEMPTS {
-        // Bounded read: at most cap+1 bytes are ever allocated, even if the
-        // file grows between the metadata precheck above and this read.
-        let read_result = fs::File::open(path).and_then(|mut f| {
-            let mut buf = Vec::new();
-            f.by_ref()
-                .take(MAX_CONFIG_BYTES as u64 + 1)
-                .read_to_end(&mut buf)?;
-            Ok(buf)
-        });
-        match read_result {
-            Ok(bytes) if bytes.len() > MAX_CONFIG_BYTES => {
-                let backup = backup_corrupt_file(path, "file exceeds the size cap");
-                return (None, backup);
-            }
-            Ok(bytes) => match String::from_utf8(bytes) {
-                Ok(text) => return (Some(text), None),
+        match atomic_fs::read_capped_checked(path, MAX_CONFIG_BYTES) {
+            Ok(None) => return (None, None, false),
+            Ok(Some(bytes)) => match String::from_utf8(bytes) {
+                Ok(text) => return (Some(text), None, false),
                 Err(_) => {
-                    // Not valid UTF-8 can never parse as TOML: treat as corrupt, keep the bytes.
                     let backup = backup_corrupt_file(path, "file is not valid UTF-8");
-                    return (None, backup);
+                    return (None, backup, false);
                 }
             },
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return (None, None),
+            Err(err) if err.kind() == std::io::ErrorKind::InvalidData => {
+                let backup = backup_corrupt_file(path, "file exceeds the size cap");
+                return (None, backup, false);
+            }
             Err(err) => {
                 if attempt < READ_ATTEMPTS && is_retryable_read_error(&err) {
-                    // Possibly transient (antivirus / indexer holding the file).
                     crate::io::diag::note(&format!(
                         "{} is temporarily unreadable ({err}); retrying once",
                         path.display()
@@ -1389,17 +1716,85 @@ fn read_text_or_preserve(path: &Path) -> (Option<String>, Option<PathBuf>) {
                     std::thread::sleep(READ_RETRY_DELAY);
                     continue;
                 }
-                eprintln!(
-                    "[leanget] cannot read {}: {}; preserving it",
+                // Symlink/junction, persistent lock, permission: never
+                // follow, never move, never overwrite with defaults.
+                let msg = format!(
+                    "cannot read {}: {}; keeping defaults in memory and refusing to overwrite the unread file",
                     path.display(),
                     redact_log_text(&err.to_string())
                 );
-                let backup = backup_corrupt_file(path, &err.to_string());
-                return (None, backup);
+                eprintln!("[leanget] {msg}");
+                crate::io::diag::note(&msg);
+                return (None, None, true);
             }
         }
     }
-    (None, None)
+    (None, None, true)
+}
+
+/// Feldweises Retten: when the whole-file TOML parse fails (one field with
+/// a wrong type from a hand edit or a newer build), keep every top-level
+/// field that individually deserializes, salvage array elements and nested
+/// table fields one by one, and drop only the broken remainder. Returns
+/// the salvaged value plus the dropped key names for the diagnostic log.
+fn salvage_toml<T>(raw: &str) -> Option<(T, Vec<String>)>
+where
+    T: serde::de::DeserializeOwned + Serialize + Default,
+{
+    let table: toml::Table = toml::from_str(raw).ok()?;
+    let mut result = match toml::Value::try_from(T::default()).ok()? {
+        toml::Value::Table(table) => table,
+        _ => return None,
+    };
+    let mut dropped = Vec::new();
+    for (key, value) in table {
+        match salvage_value::<T>(&key, value) {
+            Some(value) => {
+                result.insert(key, value);
+            }
+            None => dropped.push(key),
+        }
+    }
+    let value = T::deserialize(toml::Value::Table(result)).ok()?;
+    Some((value, dropped))
+}
+
+fn salvage_value<T>(key: &str, value: toml::Value) -> Option<toml::Value>
+where
+    T: serde::de::DeserializeOwned,
+{
+    let mut single = toml::Table::new();
+    single.insert(key.to_string(), value.clone());
+    if T::deserialize(toml::Value::Table(single)).is_ok() {
+        return Some(value);
+    }
+    match value {
+        toml::Value::Array(items) => {
+            let kept: Vec<toml::Value> = items
+                .into_iter()
+                .filter(|item| {
+                    let mut single = toml::Table::new();
+                    single.insert(key.to_string(), toml::Value::Array(vec![item.clone()]));
+                    T::deserialize(toml::Value::Table(single)).is_ok()
+                })
+                .collect();
+            (!kept.is_empty()).then_some(toml::Value::Array(kept))
+        }
+        toml::Value::Table(fields) => {
+            let mut kept = toml::Table::new();
+            for (sub_key, sub_value) in fields {
+                let mut inner = toml::Table::new();
+                inner.insert(sub_key.clone(), sub_value.clone());
+                let mut single = toml::Table::new();
+                single.insert(key.to_string(), toml::Value::Table(inner));
+                if T::deserialize(toml::Value::Table(single)).is_ok() {
+                    kept.insert(sub_key, sub_value);
+                }
+            }
+            (!kept.is_empty()).then_some(toml::Value::Table(kept))
+        }
+        _ => None,
+    }
 }
 
 /// Sharing/lock/permission failures are commonly transient on Windows (AV scanners, indexers,
@@ -1426,35 +1821,75 @@ fn is_retryable_read_error(err: &std::io::Error) -> bool {
 /// backup path: previously a successful backup was silent and the next
 /// save overwrote the original with no trace beyond the `.corrupt` file.
 fn backup_corrupt_file(path: &Path, reason: &str) -> Option<PathBuf> {
-    // LG-R15-002: redact ONCE on entry. The reason often embeds the raw parse/read error
-    // (which can quote file content such as a proxy URL or signed token), and every sink
-    // below — the too-many-backups message, the copy-failure message, and
-    // `note_corruption_backup` — writes it to BOTH stderr and the diag log. Redacting the
-    // composed message per site would need three copies of the same guard; the sanitized
-    // reason covers all of them (and both output copies, which share the one string).
     let reason = redact_log_text(reason);
-    let base = path.with_extension("toml.corrupt");
-    let mut candidate = base.clone();
-    let mut n = 0u32;
-    while candidate.exists() {
-        n += 1;
-        if n > 999 {
-            let msg = format!(
-                "ERROR: too many backups next to {}; corrupt file left in place ({reason})",
-                path.display()
-            );
-            eprintln!("[leanget] {msg}");
-            crate::io::diag::note(&msg);
-            return None;
-        }
-        let mut name = base.as_os_str().to_owned();
-        name.push(format!(".{n}"));
-        candidate = PathBuf::from(name);
+    // Identity first: never move a directory, symlink, or junction, and
+    // verify after the move that the backup is the file we judged corrupt
+    // (a swap between read and rename must not exile a foreign file).
+    let Some(source_identity) = atomic_fs::path_identity_no_reparse(path) else {
+        let msg = format!(
+            "ERROR: {} is not a regular file; corrupt backup skipped, left in place ({reason})",
+            path.display()
+        );
+        eprintln!("[leanget] {msg}");
+        crate::io::diag::note(&msg);
+        return None;
+    };
+    if path.is_dir() {
+        return None;
     }
+    let base = path.with_extension("toml.corrupt");
+    // Claim the candidate name exclusively (create_new placeholder) so a
+    // racing process cannot plant a symlink/file there between the
+    // existence check and the rename; Windows rename replaces the
+    // placeholder, and the identity check below proves what landed.
+    let mut claimed: Option<(PathBuf, fs::File)> = None;
+    for n in 0..=999u32 {
+        let candidate = if n == 0 {
+            base.clone()
+        } else {
+            let mut name = base.as_os_str().to_owned();
+            name.push(format!(".{n}"));
+            PathBuf::from(name)
+        };
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => {
+                claimed = Some((candidate, file));
+                break;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => break,
+        }
+    }
+    let Some((candidate, placeholder)) = claimed else {
+        let msg = format!(
+            "ERROR: cannot claim a backup name next to {}; corrupt file left in place ({reason})",
+            path.display()
+        );
+        eprintln!("[leanget] {msg}");
+        crate::io::diag::note(&msg);
+        return None;
+    };
+    let placeholder_identity = atomic_fs::path_identity_no_reparse(&candidate);
+    drop(placeholder);
     match fs::rename(path, &candidate) {
         Ok(()) => {
-            note_corruption_backup(path, &candidate, &reason);
-            Some(candidate)
+            if atomic_fs::path_identity_no_reparse(&candidate) == Some(source_identity) {
+                note_corruption_backup(path, &candidate, &reason);
+                Some(candidate)
+            } else {
+                let msg = format!(
+                    "ERROR: {} changed identity during corrupt backup to {}; not treating it as the backup ({reason})",
+                    path.display(),
+                    candidate.display()
+                );
+                eprintln!("[leanget] {msg}");
+                crate::io::diag::note(&msg);
+                None
+            }
         }
         Err(err) => {
             eprintln!(
@@ -1463,24 +1898,19 @@ fn backup_corrupt_file(path: &Path, reason: &str) -> Option<PathBuf> {
                 candidate.display(),
                 redact_log_text(&err.to_string())
             );
-            // The original stays in place and the next save will replace it, so keep a copy —
-            // stream-bounded like a read (`take(cap+1)`), so a source that grows
-            // or is swapped after the metadata precheck cannot fill the disk.
+            // Copy into the claimed placeholder through its handle: bounded
+            // no-reparse read, sync before reporting success, and identity-
+            // checked removal of the partial copy on failure.
             let copy_result = (|| -> std::io::Result<()> {
-                use std::io::{Read, Write};
-                if fs::metadata(path).map(|m| m.len()).unwrap_or(0) > MAX_CONFIG_BYTES as u64 {
-                    return Err(std::io::Error::other("source exceeds the backup size cap"));
+                use std::io::Write;
+                if atomic_fs::path_identity_no_reparse(&candidate) != placeholder_identity {
+                    return Err(std::io::Error::other("backup placeholder was swapped"));
                 }
-                let src = fs::File::open(path)?;
-                let mut dst = fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(&candidate)?;
-                let copied = std::io::copy(&mut src.take(MAX_CONFIG_BYTES as u64 + 1), &mut dst)?;
-                if copied > MAX_CONFIG_BYTES as u64 {
-                    return Err(std::io::Error::other("source exceeds the backup size cap"));
-                }
-                dst.flush()
+                let bytes = atomic_fs::read_capped_checked(path, MAX_CONFIG_BYTES)?
+                    .ok_or_else(|| std::io::Error::other("source vanished"))?;
+                let mut dst = fs::OpenOptions::new().write(true).open(&candidate)?;
+                dst.write_all(&bytes)?;
+                dst.sync_data()
             })();
             match copy_result {
                 Ok(()) => {
@@ -1488,6 +1918,9 @@ fn backup_corrupt_file(path: &Path, reason: &str) -> Option<PathBuf> {
                     Some(candidate)
                 }
                 Err(copy_err) => {
+                    if let Some(identity) = placeholder_identity {
+                        let _ = atomic_fs::delete_path_if_identity(&candidate, identity);
+                    }
                     let msg = format!(
                         "ERROR: cannot back up corrupt {} to {}: {}; original left in place ({reason})",
                         path.display(),
@@ -1551,13 +1984,40 @@ pub fn resolve_app_data_dir(
     {
         return dir.join("data");
     }
-    if let Some(appdata) = appdata {
+    // Env values are only trusted when absolute and non-empty: a relative
+    // or empty APPDATA/USERPROFILE (broken launcher environment) would
+    // otherwise scatter the profile under the current working directory.
+    if let Some(appdata) = appdata.filter(|v| Path::new(v).is_absolute()) {
         return PathBuf::from(appdata).join("LeanGet");
     }
-    if let Some(profile) = userprofile {
+    if let Some(profile) = userprofile.filter(|v| Path::new(v).is_absolute()) {
         return PathBuf::from(profile).join(".leanget");
     }
     PathBuf::from(".leanget")
+}
+
+/// Warns when the resolved profile differs from another existing profile
+/// (portable flag added/removed): settings did not vanish, they are in the
+/// other directory. Pure for testability; `app_data_dir` logs it once.
+pub fn profile_switch_warning(
+    exe_dir: Option<&Path>,
+    appdata: Option<&OsStr>,
+    resolved: &Path,
+) -> Option<String> {
+    let portable_data = exe_dir.map(|dir| dir.join("data"));
+    let roaming = appdata
+        .filter(|v| Path::new(v).is_absolute())
+        .map(|v| PathBuf::from(v).join("LeanGet"));
+    for other in [portable_data, roaming].into_iter().flatten() {
+        if other != resolved && other.join("config.toml").is_file() {
+            return Some(format!(
+                "using profile {}; another LeanGet profile with settings exists at {} (portable flag added or removed?)",
+                resolved.display(),
+                other.display()
+            ));
+        }
+    }
+    None
 }
 
 pub fn app_data_dir() -> PathBuf {
@@ -1568,11 +2028,19 @@ pub fn app_data_dir() -> PathBuf {
         let exe_dir = std::env::current_exe()
             .ok()
             .and_then(|p| p.parent().map(Path::to_path_buf));
-        resolve_app_data_dir(
+        let appdata = std::env::var_os("APPDATA");
+        let resolved = resolve_app_data_dir(
             exe_dir.as_deref(),
-            std::env::var_os("APPDATA").as_deref(),
+            appdata.as_deref(),
             std::env::var_os("USERPROFILE").as_deref(),
-        )
+        );
+        if let Some(warning) =
+            profile_switch_warning(exe_dir.as_deref(), appdata.as_deref(), &resolved)
+        {
+            crate::io::diag::note(&warning);
+            eprintln!("[leanget] {warning}");
+        }
+        resolved
     })
     .clone()
 }
@@ -1592,14 +2060,17 @@ pub fn peek_extension_id(path: &Path) -> Option<String> {
     struct ExtensionIdOnly {
         extension_id: Option<String>,
     }
-    let raw = String::from_utf8(crate::io::atomic_fs::read_capped(path, 64 * 1024)?).ok()?;
+    // Same cap as the real loader: a config with many site rules easily
+    // exceeds 64 KiB, and peeking must not silently fall back to the
+    // default id (registering the native host for the wrong extension).
+    let raw = String::from_utf8(crate::io::atomic_fs::read_capped(path, MAX_CONFIG_BYTES)?).ok()?;
     let id = toml::from_str::<ExtensionIdOnly>(&raw).ok()?.extension_id?;
     let id = id.trim();
-    (!id.is_empty()).then(|| id.to_string())
+    crate::io::native_host_reg::validate_extension_id(id).then(|| id.to_string())
 }
 
 fn default_download_dir() -> PathBuf {
-    if let Some(profile) = std::env::var_os("USERPROFILE") {
+    if let Some(profile) = std::env::var_os("USERPROFILE").filter(|v| Path::new(v).is_absolute()) {
         let base = PathBuf::from(profile);
         let downloads = base.join("Downloads");
         if downloads.exists() {

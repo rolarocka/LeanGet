@@ -101,6 +101,8 @@ pub enum IpcError {
     /// helper-thread wait returns, which may already have dispatched.
     #[error("timed out before sending the command to LeanGet")]
     TimedOutBeforeSend,
+    #[error("IPC payload exceeds the maximum message size")]
+    PayloadTooLarge,
     #[error("another LeanGet instance already owns the IPC pipe")]
     AlreadyRunning,
     #[error("the IPC pipe is served by a different user")]
@@ -131,7 +133,7 @@ impl IpcError {
     /// (broken pipe etc.), so this cannot misclassify a post-write error.
     pub fn send_never_dispatched(&self) -> bool {
         match self {
-            Self::TimedOutBeforeSend => true,
+            Self::TimedOutBeforeSend | Self::PayloadTooLarge => true,
             Self::Io(err) => matches!(
                 err.raw_os_error(),
                 Some(ERROR_FILE_NOT_FOUND_CODE)
@@ -305,9 +307,16 @@ impl IpcResponse {
 pub fn decode_request(line: &str) -> Result<IpcCommand, IpcResponse> {
     let value: serde_json::Value = serde_json::from_str(line.trim())
         .map_err(|e| IpcResponse::err(format!("invalid command JSON: {e}")))?;
+    // Duplicate keys are refused at any nesting level: serde_json's
+    // last-wins would let a smuggled second "cmd"/"url" silently replace
+    // the first, and different parsers disagree on which wins.
+    if json_has_duplicate_keys(line.trim()) {
+        return Err(IpcResponse::err(
+            "invalid command JSON: duplicate object keys",
+        ));
+    }
     // F2: a present `"v"` must be an unsigned integer in range; a string, float, negative,
     // zero or out-of-u64 value must not silently collapse to version 1. A missing key stays v1.
-    // Duplicate keys keep serde_json's last-wins behaviour (no fragile raw-text scan).
     let requested = match value.get("v") {
         None => 1,
         Some(version) => match version.as_u64() {
@@ -328,6 +337,110 @@ pub fn decode_request(line: &str) -> Result<IpcCommand, IpcResponse> {
     }
     serde_json::from_value::<IpcCommand>(value)
         .map_err(|e| IpcResponse::err(format!("invalid command JSON: {e}")))
+}
+
+/// True when any JSON object in `text` repeats a key (compared after
+/// string unescaping, so `"cmd"` and `"\u0063md"` collide). Malformed
+/// JSON returns `false` here — the real parser reports that error; this
+/// scan only needs to be exact on well-formed input. Bounded by the
+/// pipe request cap, linear in the input.
+fn json_has_duplicate_keys(text: &str) -> bool {
+    fn parse_string(bytes: &[u8], start: usize) -> Option<(String, usize)> {
+        if bytes.get(start) != Some(&b'"') {
+            return None;
+        }
+        let mut out = String::new();
+        let mut i = start + 1;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'"' => return Some((out, i + 1)),
+                b'\\' => {
+                    let esc = *bytes.get(i + 1)?;
+                    match esc {
+                        b'"' => out.push('"'),
+                        b'\\' => out.push('\\'),
+                        b'/' => out.push('/'),
+                        b'b' => out.push('\u{0008}'),
+                        b'f' => out.push('\u{000C}'),
+                        b'n' => out.push('\n'),
+                        b'r' => out.push('\r'),
+                        b't' => out.push('\t'),
+                        b'u' => {
+                            let hex = std::str::from_utf8(bytes.get(i + 2..i + 6)?).ok()?;
+                            let mut code = u32::from_str_radix(hex, 16).ok()?;
+                            i += 6;
+                            // Surrogate pair: combine when a low half follows.
+                            if (0xD800..0xDC00).contains(&code)
+                                && bytes.get(i) == Some(&b'\\')
+                                && bytes.get(i + 1) == Some(&b'u')
+                                && let Some(low_hex) = bytes
+                                    .get(i + 2..i + 6)
+                                    .and_then(|b| std::str::from_utf8(b).ok())
+                                && let Ok(low) = u32::from_str_radix(low_hex, 16)
+                                && (0xDC00..0xE000).contains(&low)
+                            {
+                                code = 0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00);
+                                i += 6;
+                            }
+                            out.push(char::from_u32(code).unwrap_or('\u{FFFD}'));
+                            continue;
+                        }
+                        _ => return None,
+                    }
+                    i += 2;
+                }
+                _ => {
+                    // Copy one UTF-8 char verbatim.
+                    let rest = std::str::from_utf8(&bytes[i..]).ok()?;
+                    let ch = rest.chars().next()?;
+                    out.push(ch);
+                    i += ch.len_utf8();
+                }
+            }
+        }
+        None
+    }
+
+    let bytes = text.as_bytes();
+    // Stack of per-object key sets; `None` marks an array level.
+    let mut stack: Vec<Option<std::collections::HashSet<String>>> = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'{' => {
+                stack.push(Some(std::collections::HashSet::new()));
+                i += 1;
+            }
+            b'[' => {
+                stack.push(None);
+                i += 1;
+            }
+            b'}' | b']' => {
+                stack.pop();
+                i += 1;
+            }
+            b'"' => {
+                let Some((value, next)) = parse_string(bytes, i) else {
+                    return false;
+                };
+                // A string directly inside an object and followed by ':'
+                // is a key.
+                let mut j = next;
+                while j < bytes.len() && matches!(bytes[j], b' ' | b'\t' | b'\r' | b'\n') {
+                    j += 1;
+                }
+                if bytes.get(j) == Some(&b':')
+                    && let Some(Some(keys)) = stack.last_mut()
+                    && !keys.insert(value)
+                {
+                    return true;
+                }
+                i = next;
+            }
+            _ => i += 1,
+        }
+    }
+    false
 }
 
 fn log_ipc(msg: &str) {
@@ -421,10 +534,13 @@ where
     match create_private_claim_file(path) {
         Ok(mut file) => {
             if let Err(err) = write_claim(&mut file) {
-                // The file was created by this call, so remove the partial/empty claim. Otherwise
-                // the next start would see `AlreadyExists` and fail to claim the pipe.
+                // The file was created by this call, so remove the
+                // partial/empty claim through the still-open handle: a
+                // path-based remove could delete a successor's claim that
+                // replaced ours in the meantime. Otherwise the next start
+                // would see `AlreadyExists` and fail to claim the pipe.
+                let _ = crate::io::atomic_fs::delete_file_via_handle(&file);
                 drop(file);
-                let _ = fs::remove_file(path);
                 return Err(err);
             }
             Ok(true)
@@ -449,7 +565,9 @@ fn create_private_claim_file(path: &Path) -> std::io::Result<std::fs::File> {
     let handle = unsafe {
         CreateFileW(
             &wide,
-            GENERIC_WRITE.0,
+            // DELETE so a failed claim write can remove the partial claim
+            // through this handle (identity), never by path.
+            GENERIC_WRITE.0 | windows::Win32::Storage::FileSystem::DELETE.0,
             FILE_SHARE_READ,
             Some(&attrs),
             CREATE_NEW,
@@ -515,13 +633,10 @@ pub fn unpublish_pipe_name(pipe_name: &str) {
 }
 
 fn unpublish_pipe_name_at(path: &Path, pipe_name: &str) {
-    // LG-R17-002: compare the parsed line-1 pipe name, not the whole file
-    // (a v2 claim carries pid=/start= lines after the name).
-    if read_discovery_capped(path).is_some_and(|raw| {
-        parse_discovery_content(&raw).is_some_and(|claim| claim.pipe_name == pipe_name)
-    }) {
-        let _ = fs::remove_file(path);
-    }
+    // Delete through a handle whose content was verified on that same
+    // handle (LG-047 pattern): a path-based remove after a separate read
+    // could delete a successor's fresh claim swapped in between.
+    delete_discovery_file_via_handle(path, pipe_name);
 }
 
 /// The single claim heartbeat (LG-R17-003): stop flag + thread of the claim
@@ -594,27 +709,35 @@ fn stop_heartbeat() {
 /// replace the file, and we would bump the stealer's mtime instead — bounded
 /// harm, since the stealer is then the primary with its own heartbeat.
 fn heartbeat_touch_at(path: &Path, pipe_name: &str) -> bool {
+    use std::io::{Seek, SeekFrom};
     use std::os::windows::fs::OpenOptionsExt;
 
     use windows::Win32::Storage::FileSystem::{
-        FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FILE_SHARE_DELETE, FILE_SHARE_WRITE,
+        FILE_WRITE_ATTRIBUTES,
     };
 
-    if !read_discovery_capped(path).is_some_and(|raw| {
-        parse_discovery_content(&raw).is_some_and(|claim| claim.pipe_name == pipe_name)
-    }) {
-        return false;
-    }
-    let Ok(file) = OpenOptions::new()
-        .access_mode(FILE_WRITE_ATTRIBUTES.0)
+    // Open first, verify the content on THIS handle, then touch through
+    // it: the file object whose mtime moves is provably the claim we read,
+    // never a successor's claim swapped in after a path-based check.
+    let mut file = match OpenOptions::new()
+        .access_mode(FILE_GENERIC_READ.0 | FILE_WRITE_ATTRIBUTES.0)
         // Share delete so a stealer's removal is never blocked by our brief
         // handle; the touch then lands on the unlinked file and is harmless.
         .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0 | FILE_SHARE_DELETE.0)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
         .open(path)
-    else {
+    {
+        Ok(file) => file,
+        Err(_) => return false,
+    };
+    let Some(raw) = crate::io::ipc_trust::read_discovery_handle_safe(&mut file, 4096) else {
         return false;
     };
+    if !parse_discovery_content(&raw).is_some_and(|claim| claim.pipe_name == pipe_name) {
+        return false;
+    }
+    let _ = file.seek(SeekFrom::Start(0));
     file.set_modified(std::time::SystemTime::now()).is_ok()
 }
 
@@ -889,12 +1012,31 @@ struct PipeSecurity {
 unsafe impl Send for PipeSecurity {}
 unsafe impl Sync for PipeSecurity {}
 
+/// Canonical SID string shape (`S-<rev>-<authority>-<sub>...`, digits and
+/// dashes only, bounded length) for safe SDDL template interpolation.
+fn valid_sid_string(sid: &str) -> bool {
+    sid.len() <= 184
+        && sid.starts_with("S-")
+        && sid[2..]
+            .split('-')
+            .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+        && sid.matches('-').count() >= 2
+}
+
 impl PipeSecurity {
     fn current_user_only() -> Result<Self, windows::core::Error> {
         // SAFETY: both OS allocations are owned by this scope; the SDDL descriptor is stored in
         // `self` and freed on drop, the SID string is freed immediately after copying.
         unsafe {
             let sid = current_user_sid_string()?;
+            // The SID is interpolated into an SDDL template: accept only
+            // the canonical numeric shape so nothing else can ever widen
+            // the DACL through template injection.
+            if !valid_sid_string(&sid) {
+                return Err(windows::core::Error::from_hresult(
+                    ERROR_ACCESS_DENIED.to_hresult(),
+                ));
+            }
             let sddl = HSTRING::from(format!("D:P(A;;GA;;;{sid})(A;;GA;;;SY)"));
             let mut descriptor = PSECURITY_DESCRIPTOR::default();
             ConvertStringSecurityDescriptorToSecurityDescriptorW(
@@ -1157,9 +1299,13 @@ impl IpcServer {
 
 impl Drop for IpcServer {
     fn drop(&mut self) {
-        unpublish_pipe_name(&self.pipe_name);
-        self.shutdown.store(true, Ordering::Release);
+        // Order matters: refuse new dispatches and stop the accept loop
+        // BEFORE unpublishing the discovery claim. Unpublishing first
+        // would let a successor claim and bind while this process still
+        // dispatches — two primaries sharing one state file.
+        self.begin_shutdown();
         let Some(handle) = self.thread.take() else {
+            unpublish_pipe_name(&self.pipe_name);
             return;
         };
         // Wake a blocked `ConnectNamedPipe` by connecting to our own pipe, repeating until the
@@ -1179,6 +1325,7 @@ impl Drop for IpcServer {
         } else {
             log_ipc("accept thread did not stop in time; detaching");
         }
+        unpublish_pipe_name(&self.pipe_name);
     }
 }
 
@@ -1392,9 +1539,19 @@ fn serve_connection(
         Err(e) => IpcResponse::err(format!("failed to read IPC request: {e}")),
     };
 
+    // Response cap: an oversize reply (huge queuedUrls/error) is replaced
+    // by a small honest error — the command may already have dispatched,
+    // so the text must not claim it was refused.
+    let response = match serde_json::to_vec(&response) {
+        Ok(encoded) if encoded.len() <= MAX_PIPE_REQUEST_BYTES => response,
+        _ => IpcResponse::err(
+            "LeanGet response exceeded the message size cap; the command may already have been applied",
+        ),
+    };
     if let Ok(mut encoded) = serde_json::to_vec(&response) {
         encoded.push(b'\n');
-        if write_pipe_all(&pipe, &encoded).is_ok() {
+        if write_pipe_all_deadline(&pipe, &encoded, Instant::now() + RESPONSE_DRAIN_TIMEOUT).is_ok()
+        {
             // Replaces FlushFileBuffers (which blocks forever on a client that never reads):
             // `DisconnectNamedPipe` discards unread data, so wait (bounded) for the client to
             // read the reply and hang up.
@@ -1438,8 +1595,10 @@ fn create_pipe_instance(
             open_mode,
             PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
             MAX_PIPE_INSTANCES,
-            64 * 1024,
-            64 * 1024,
+            // Sized for one capped request/reply so a single chunk write
+            // never blocks on a reading peer.
+            (MAX_PIPE_REQUEST_BYTES + 64 * 1024) as u32,
+            (MAX_PIPE_REQUEST_BYTES + 64 * 1024) as u32,
             0,
             Some(&attributes as *const SECURITY_ATTRIBUTES),
         )
@@ -1487,7 +1646,18 @@ fn peek_available(pipe: &OwnedPipeHandle) -> std::io::Result<u32> {
 /// A line that grows past `MAX_PIPE_REQUEST_BYTES` is an error, not a silently truncated request.
 fn append_request_chunk(acc: &mut Vec<u8>, slice: &[u8]) -> std::io::Result<bool> {
     let (data, complete) = match slice.iter().position(|&byte| byte == b'\n') {
-        Some(nl) => (&slice[..nl], true),
+        Some(nl) => {
+            // One request per connection: bytes after the framing newline
+            // (a second smuggled command) refuse the whole request instead
+            // of being silently dropped.
+            if slice[nl + 1..].iter().any(|&byte| byte != b'\r') {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "extra data after IPC request line",
+                ));
+            }
+            (&slice[..nl], true)
+        }
         None => (slice, false),
     };
     if acc.len().saturating_add(data.len()) > MAX_PIPE_REQUEST_BYTES {
@@ -1617,12 +1787,27 @@ fn wait_for_client_close(pipe: &OwnedPipeHandle, deadline: Instant, shutdown: &A
     }
 }
 
-fn write_pipe_all(pipe: &OwnedPipeHandle, mut data: &[u8]) -> std::io::Result<()> {
+/// Writes the whole reply in bounded chunks, checking the deadline
+/// between chunks: a client that never reads cannot pin the worker past
+/// the drain budget (the pipe buffer holds a full capped reply, so a
+/// reading client never blocks a chunk for long).
+fn write_pipe_all_deadline(
+    pipe: &OwnedPipeHandle,
+    mut data: &[u8],
+    deadline: Instant,
+) -> std::io::Result<()> {
     while !data.is_empty() {
+        if Instant::now() >= deadline {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "timed out writing the IPC response",
+            ));
+        }
+        let chunk = &data[..data.len().min(16 * 1024)];
         let mut written = 0u32;
-        // SAFETY: `pipe.0` is connected and `data` is valid for `data.len()` bytes.
+        // SAFETY: `pipe.0` is connected and `chunk` is valid for `chunk.len()` bytes.
         unsafe {
-            WriteFile(pipe.0, Some(data), Some(&mut written), None)
+            WriteFile(pipe.0, Some(chunk), Some(&mut written), None)
                 .map_err(std::io::Error::other)?;
         }
         if written == 0 {
@@ -1631,7 +1816,7 @@ fn write_pipe_all(pipe: &OwnedPipeHandle, mut data: &[u8]) -> std::io::Result<()
                 "pipe WriteFile wrote 0 bytes",
             ));
         }
-        if written as usize > data.len() {
+        if written as usize > chunk.len() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 "WriteFile reported more bytes than requested",
@@ -1658,6 +1843,13 @@ pub fn send_ipc_command_with_timeout(
             "invalid pipe name",
         )));
     }
+    // Payload precheck before any pipe I/O: an oversize command is a
+    // provably never-dispatched refusal, not a post-write failure.
+    let mut payload = serde_json::to_vec(cmd)?;
+    if payload.len() > MAX_PIPE_REQUEST_BYTES {
+        return Err(IpcError::PayloadTooLarge);
+    }
+    payload.push(b'\n');
     let overall_deadline = Instant::now() + timeout;
     let open_deadline = overall_deadline.min(Instant::now() + Duration::from_secs(2));
     let mut pipe = loop {
@@ -1678,9 +1870,6 @@ pub fn send_ipc_command_with_timeout(
     // Never send cookies/commands to a pipe served by another user, even if a tampered
     // discovery file pointed us at it.
     verify_pipe_server(&pipe)?;
-
-    let mut payload = serde_json::to_vec(cmd)?;
-    payload.push(b'\n');
 
     let remaining = overall_deadline.saturating_duration_since(Instant::now());
     if remaining.is_zero() {
@@ -1706,6 +1895,12 @@ pub fn send_ipc_command_with_timeout(
                 let mut line = String::new();
                 reader.read_line(&mut line)?;
                 let trimmed = validate_response_line(&line)?;
+                if json_has_duplicate_keys(trimmed) {
+                    return Err(IpcError::Io(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "IPC response carries duplicate object keys",
+                    )));
+                }
                 let response: IpcResponse = serde_json::from_str(trimmed)?;
                 // F10/F2 mirror: a reply from a newer protocol must not be consumed as v1.
                 if let Some(protocol) = response.protocol

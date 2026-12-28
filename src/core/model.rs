@@ -96,9 +96,76 @@ pub struct PartMeta {
     pub total_bytes: Option<u64>,
     pub supports_ranges: bool,
     pub segments: Vec<SegmentState>,
+    /// Integrity anchor over every other field (see
+    /// [`PartMeta::compute_integrity`]), written on every save. `None` only
+    /// in meta files from builds before the anchor existed (accepted for
+    /// backward compatibility, re-anchored on the next save) and in
+    /// in-memory metas that have not been saved yet. A present-but-wrong
+    /// anchor means the offsets/validators on disk were corrupted or
+    /// tampered with after the save that claimed them: the meta is
+    /// discarded instead of resuming into a zero-filled hole.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub integrity: Option<String>,
 }
 
 impl PartMeta {
+    /// FNV-1a 64 anchor over a length-prefixed canonical encoding of every
+    /// field except `integrity` itself (the URL in its stored, sealed form
+    /// when called from the save path). Not a MAC — a same-user attacker who
+    /// can rewrite the meta can recompute it — it exists to catch the
+    /// corruption class that matters here: torn/partial writes, disk
+    /// corruption and hand-edited offsets that would otherwise resume into
+    /// a hole and publish it as complete.
+    pub fn compute_integrity(&self) -> String {
+        fn mix(hash: &mut u64, bytes: &[u8]) {
+            for &byte in bytes {
+                *hash ^= u64::from(byte);
+                *hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        }
+        fn mix_field(hash: &mut u64, bytes: &[u8]) {
+            mix(hash, &(bytes.len() as u64).to_le_bytes());
+            mix(hash, bytes);
+        }
+        fn mix_opt(hash: &mut u64, value: Option<&str>) {
+            match value {
+                Some(text) => {
+                    mix(hash, &[1]);
+                    mix_field(hash, text.as_bytes());
+                }
+                None => mix(hash, &[0]),
+            }
+        }
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        mix_field(&mut hash, self.url.as_bytes());
+        mix_opt(&mut hash, self.etag.as_deref());
+        mix_opt(&mut hash, self.last_modified.as_deref());
+        match self.total_bytes {
+            Some(total) => {
+                mix(&mut hash, &[1]);
+                mix(&mut hash, &total.to_le_bytes());
+            }
+            None => mix(&mut hash, &[0]),
+        }
+        mix(&mut hash, &[u8::from(self.supports_ranges)]);
+        mix(&mut hash, &(self.segments.len() as u64).to_le_bytes());
+        for segment in &self.segments {
+            mix(&mut hash, &[segment.index]);
+            mix(&mut hash, &segment.start.to_le_bytes());
+            mix(&mut hash, &segment.end.to_le_bytes());
+            mix(&mut hash, &segment.downloaded.to_le_bytes());
+        }
+        format!("fnv1a64:{hash:016x}")
+    }
+
+    /// True when no anchor is present (legacy meta) or the anchor matches
+    /// the current field values.
+    pub fn integrity_ok(&self) -> bool {
+        self.integrity
+            .as_deref()
+            .is_none_or(|anchor| anchor == self.compute_integrity())
+    }
+
     /// True when the recorded segments tile `0..total_bytes` without gaps or overlaps and no
     /// segment claims more downloaded bytes than its length. This validates the *claimed*
     /// progress only: it cannot prove the bytes were physically written (a planted `.meta`
@@ -161,9 +228,11 @@ pub struct DownloadItem {
     pub referrer: Option<String>,
     pub user_agent: Option<String>,
     /// Session cookies forwarded by the browser. They are credentials, so they live in memory
-    /// only: never written to `state.toml`. Consequence: a cookie-authenticated download that is
-    /// resumed after an app restart must be re-added from the browser. `default` keeps old state
-    /// files that still contain the key loadable.
+    /// only: never written to `state.toml`, and a legacy/hand-planted key is dropped at state
+    /// load (`PersistedState::load_from_with_unsealer`), keeping only `had_cookies`.
+    /// Consequence: a cookie-authenticated download that is resumed after an app restart must
+    /// be re-added from the browser. `default` keeps old state files that still contain the
+    /// key loadable.
     #[serde(default, skip_serializing)]
     pub cookies: Option<String>,
     /// True when the download was created with browser cookies, so after an app restart (when
@@ -173,7 +242,8 @@ pub struct DownloadItem {
     pub had_cookies: bool,
     /// `Authorization: Basic ...` decoded from URL userinfo at ingestion (LG-019). A
     /// credential like the session cookies, so memory-only: never written to `state.toml`
-    /// or `.leanget.meta`. The persisted `url` never carries userinfo; after a restart the
+    /// or `.leanget.meta`, and a legacy/hand-planted key is dropped at state load, keeping
+    /// only `had_url_auth`. The persisted `url` never carries userinfo; after a restart the
     /// download simply runs unauthenticated (and fails cleanly on 401) unless re-added.
     #[serde(default, skip_serializing)]
     pub url_auth_header: Option<String>,
@@ -212,6 +282,24 @@ pub struct DownloadItem {
     /// folder on the next start.
     #[serde(default)]
     pub post_extract_done: bool,
+    /// Folder auto-extraction published for this row, with its file
+    /// identity at publish time. `cancel_remove(.., true)` deletes it
+    /// (identity-checked) together with the archive instead of leaving
+    /// extract rests that a re-add then duplicates into `<name> (1)`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extracted_dir: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extracted_dir_identity: Option<[u32; 3]>,
+    /// Crash intent for the recycle-after-extract step: set (and persisted)
+    /// before the shell recycle runs, cleared only after it succeeds or
+    /// fails honestly. A crash in between resumes the recycle on the next
+    /// start instead of silently keeping the archive forever.
+    #[serde(default)]
+    pub recycle_pending: bool,
+    /// Why recycling the archive after extraction failed (redacted),
+    /// persisted so the row shows it instead of a silent success.
+    #[serde(default)]
+    pub recycle_error: Option<String>,
 }
 
 impl DownloadItem {
@@ -348,6 +436,10 @@ mod tests {
             sha256_error: None,
             extract_error: None,
             post_extract_done: false,
+            extracted_dir: None,
+            extracted_dir_identity: None,
+            recycle_pending: false,
+            recycle_error: None,
         }
     }
 
@@ -368,6 +460,7 @@ mod tests {
             total_bytes: total,
             supports_ranges: true,
             segments,
+            integrity: None,
         }
     }
 
@@ -408,7 +501,8 @@ mod tests {
     }
 
     // E12 control: non-secret fields still round-trip, and old state files that still carry a
-    // `cookies` key keep loading.
+    // `cookies` key keep parsing. The credential itself is dropped at state load, keeping only
+    // `had_cookies`/`had_url_auth` (regression test in `config::tests`).
     #[test]
     fn state_without_or_with_legacy_cookies_still_loads() {
         let item = sample_item(None);
@@ -418,7 +512,6 @@ mod tests {
         assert_eq!(decoded.cookies, None);
 
         let legacy = format!("{encoded}cookies = \"sid=old\"\n");
-        let decoded: DownloadItem = toml::from_str(&legacy).expect("legacy deserialize");
-        assert_eq!(decoded.cookies.as_deref(), Some("sid=old"));
+        let _decoded: DownloadItem = toml::from_str(&legacy).expect("legacy deserialize");
     }
 }

@@ -11,6 +11,123 @@ use std::fs;
 use std::path::Path;
 use std::sync::atomic::AtomicUsize;
 
+fn regression_row(dir: &Path, id: u64, status: DownloadStatus) -> DownloadItem {
+    DownloadItem {
+        id: DownloadId(id),
+        url: "https://example.com/file.zip".into(),
+        filename: "file.zip".into(),
+        target_path: dir.join("file.zip"),
+        part_path: dir.join("file.zip.leanget.part"),
+        meta_path: dir.join("file.zip.leanget.meta"),
+        status,
+        total_bytes: Some(4),
+        downloaded_bytes: 4,
+        speed_bps: 0,
+        eta_secs: None,
+        supports_ranges: true,
+        etag: Some("\"v1\"".into()),
+        last_modified: None,
+        referrer: None,
+        user_agent: None,
+        cookies: None,
+        had_cookies: false,
+        url_auth_header: None,
+        had_url_auth: false,
+        post_phase: None,
+        post_started_unix: None,
+        created_at_unix: 1,
+        segment_progress: Vec::new(),
+        expected_sha256: None,
+        sha256_verified: None,
+        sha256_error: None,
+        extract_error: None,
+        post_extract_done: false,
+        extracted_dir: None,
+        extracted_dir_identity: None,
+        recycle_pending: false,
+        recycle_error: None,
+    }
+}
+
+#[tokio::test]
+async fn invalid_cookies_fail_intake_loudly() {
+    let dir = fresh_dir("bad_cookies");
+    let engine = engine_for(&dir, |_| {});
+    let result = engine.add_download(AddDownloadRequest {
+        url: "https://example.com/file.zip".into(),
+        cookies: Some("session=abc\r\nInjected: yes".into()),
+        ..Default::default()
+    });
+    assert!(
+        matches!(result, Err(EngineError::InvalidCookies)),
+        "invalid cookies must not be silently dropped: {result:?}"
+    );
+    assert!(engine.snapshot().items.is_empty());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn cancel_remove_finalizing_deletes_extracted_dir_and_row_during_shutdown() {
+    let dir = fresh_dir("cancel_finalizing");
+    let engine = engine_for(&dir, |_| {});
+    let extracted = dir.join("file");
+    fs::create_dir_all(&extracted).expect("extracted dir");
+    fs::write(extracted.join("inside.txt"), b"data").expect("extracted file");
+    fs::write(dir.join("file.zip"), b"data").expect("target");
+    let mut row = regression_row(&dir, 7, DownloadStatus::Finalizing);
+    row.extracted_dir_identity =
+        crate::io::atomic_fs::path_identity_no_reparse(&extracted).map(|(a, b, c)| [a, b, c]);
+    row.extracted_dir = Some(extracted.clone());
+    {
+        let mut guard = engine.state.lock().expect("state");
+        Arc::make_mut(&mut guard.items).push_back(Arc::new(row));
+    }
+    engine.shutting_down.store(true, Ordering::SeqCst);
+    engine.cancel_remove(DownloadId(7), true);
+    assert!(
+        engine.snapshot().items.is_empty(),
+        "cancel_remove always removes the row, even during shutdown"
+    );
+    for _ in 0..50 {
+        if !extracted.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(!extracted.exists(), "extract rests must be cleaned up");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn duplicate_completed_requires_size_proof() {
+    let dir = fresh_dir("dup_proof");
+    let engine = engine_for(&dir, |cfg| cfg.max_concurrent_downloads = 0);
+    // A same-name file of the wrong size is not proof of completion.
+    fs::write(dir.join("file.zip"), b"no").expect("foreign file");
+    {
+        let mut guard = engine.state.lock().expect("state");
+        Arc::make_mut(&mut guard.items).push_back(Arc::new(regression_row(
+            &dir,
+            3,
+            DownloadStatus::Completed,
+        )));
+    }
+    assert!(
+        engine
+            .find_existing_completed("https://example.com/file.zip")
+            .is_none(),
+        "wrong-size file must not count as already-completed"
+    );
+    fs::write(dir.join("file.zip"), b"data").expect("correct-size file");
+    assert!(
+        engine
+            .find_existing_completed("https://example.com/file.zip")
+            .is_some(),
+        "size-proven file counts as already-completed"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
 /// Measurement harness (AR-038, LG-005; R17/Item 137): times one 20 Hz tick
 /// (`sample_active_progress` with active rows + `publish_snapshot`) while
 /// a published snapshot is retained. Rows are `Arc`-shared, so the tick
@@ -55,6 +172,10 @@ async fn measure_publish_snapshot_cost() {
                 sha256_error: None,
                 extract_error: None,
                 post_extract_done: false,
+                extracted_dir: None,
+                extracted_dir_identity: None,
+                recycle_pending: false,
+                recycle_error: None,
             })
             .collect();
         let persisted = PersistedState {
@@ -555,6 +676,55 @@ async fn add_during_power_action_is_refused_without_a_row() {
     let _ = fs::remove_dir_all(&dir);
 }
 #[tokio::test]
+async fn invalid_expected_sha256_is_rejected_without_a_row() {
+    // A supplied hash with no 64-hex token must not be silently dropped:
+    // the add fails and no row is created, instead of downloading without
+    // the requested verification. A valid token (any case, embedded in
+    // text) is still accepted and stored normalized to lowercase.
+    let dir = fresh_dir("invalid_expected_sha");
+    let engine = DownloadEngine::new(
+        tokio::runtime::Handle::current(),
+        &test_config(&dir),
+        PersistedState::default(),
+        dir.join("state.toml"),
+    )
+    .expect("engine");
+    for invalid in ["not-a-hash", "abcd", "", &"g".repeat(64)] {
+        let err = engine
+            .add_download(AddDownloadRequest {
+                url: "http://127.0.0.1:1/a.bin".to_string(),
+                expected_sha256: Some(invalid.to_string()),
+                ..Default::default()
+            })
+            .expect_err("invalid expected hash must be refused");
+        assert!(
+            matches!(err, EngineError::InvalidExpectedSha256),
+            "{invalid:?}: {err:?}"
+        );
+    }
+    assert!(
+        engine.snapshot().items.is_empty(),
+        "no row may be created for a refused hash"
+    );
+
+    let id = engine
+        .add_download(AddDownloadRequest {
+            url: "http://127.0.0.1:1/a.bin".to_string(),
+            expected_sha256: Some(format!("SHA-256: {}", "AB".repeat(32))),
+            ..Default::default()
+        })
+        .expect("valid expected hash must be accepted");
+    let snapshot = engine.snapshot();
+    let row = snapshot
+        .items
+        .iter()
+        .find(|item| item.id == id)
+        .expect("created row");
+    assert_eq!(row.expected_sha256, Some("ab".repeat(32)));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
 async fn invalid_proxy_keeps_the_app_reachable_but_blocks_downloads() {
     let dir = fresh_dir("proxy_invalid");
     let mut cfg = test_config(&dir);
@@ -970,6 +1140,10 @@ fn eta_is_hidden_during_warmup_then_seeded_and_zero_when_complete() {
     fresh.eta_warm_secs = 5.0;
     assert_eq!(stable_eta_secs(&mut fresh, 1000, 100, 0, now), None);
     assert_eq!(stable_eta_secs(&mut fresh, 1000, 1000, 0, now), Some(0));
+    // Remaining bytes never display as 0s: a sub-second estimate ceils to 1.
+    let mut almost = test_control();
+    almost.eta_warm_secs = 5.0;
+    assert_eq!(stable_eta_secs(&mut almost, 1000, 999, 100, now), Some(1));
 }
 use crate::config::*;
 use crate::core::hash::compute_sha256_hex;
@@ -1130,6 +1304,7 @@ async fn a_failed_relink_meta_write_restores_the_previous_url() {
         total_bytes: Some(1024),
         supports_ranges: true,
         segments: Vec::new(),
+        integrity: None,
     };
     assert!(save_part_meta(&meta_path, &meta), "seed resume metadata");
 
@@ -1424,6 +1599,10 @@ async fn wait_for_active_tasks_publishes_the_quiescent_state() {
         sha256_error: None,
         extract_error: None,
         post_extract_done: false,
+        extracted_dir: None,
+        extracted_dir_identity: None,
+        recycle_pending: false,
+        recycle_error: None,
     };
     let engine = DownloadEngine::new(
         tokio::runtime::Handle::current(),
@@ -1603,6 +1782,10 @@ async fn startup_with_200_persisted_items_restores_paused_and_does_not_block() {
             sha256_error: None,
             extract_error: None,
             post_extract_done: false,
+            extracted_dir: None,
+            extracted_dir_identity: None,
+            recycle_pending: false,
+            recycle_error: None,
         });
     }
     PersistedState {
@@ -2444,9 +2627,18 @@ async fn snapshot_reports_max_active_eta_and_ignores_inactive_rows() {
         }
         assert_eq!(build_snapshot(&guard, 0).active_eta_max, Some(90));
 
-        // An active row without an ETA stops contributing; inactive ETAs are ignored.
+        // An active row without an ETA makes the aggregate unknown (not
+        // the max of the rest); inactive ETAs are ignored.
         guard.item_mut(second).expect("second row").eta_secs = None;
-        assert_eq!(build_snapshot(&guard, 0).active_eta_max, Some(30));
+        assert_eq!(build_snapshot(&guard, 0).active_eta_max, None);
+
+        // Mixed finalizing (stored ETA 0) + unknown downloading row must
+        // not collapse to "ETA 0s" either.
+        guard.item_mut(first).expect("first row").status = DownloadStatus::Finalizing;
+        guard.item_mut(first).expect("first row").eta_secs = Some(0);
+        assert_eq!(build_snapshot(&guard, 0).active_eta_max, None);
+        guard.item_mut(first).expect("first row").status = DownloadStatus::Downloading;
+        guard.item_mut(first).expect("first row").eta_secs = Some(30);
 
         guard.item_mut(first).expect("first row").eta_secs = None;
         assert_eq!(build_snapshot(&guard, 0).active_eta_max, None);
@@ -2589,13 +2781,14 @@ async fn sample_active_progress_updates_every_active_row_in_one_pass() {
 }
 
 // P3-4: removing a row that still had a crash-left claim marker must not leave it behind.
+// The marker must be the row's own (magic + id + name): an empty/foreign file
+// at the marker name proves nothing and is kept (see the sibling test below).
 #[tokio::test]
 async fn cancel_remove_deletes_a_leftover_claim_marker() {
     let dir = fresh_dir("cancel_claim_marker");
     let target = dir.join("claimed.bin");
     let marker = DownloadEngine::claim_marker_for(&target);
     fs::write(&target, b"").expect("placeholder");
-    fs::write(&marker, b"").expect("marker");
     let engine = DownloadEngine::new(
         tokio::runtime::Handle::current(),
         &test_config(&dir),
@@ -2630,12 +2823,18 @@ async fn cancel_remove_deletes_a_leftover_claim_marker() {
                 sha256_error: None,
                 extract_error: None,
                 post_extract_done: false,
+                extracted_dir: None,
+                extracted_dir_identity: None,
+                recycle_pending: false,
+                recycle_error: None,
             }],
             ..Default::default()
         },
         dir.join("state.toml"),
     )
     .expect("engine");
+    let row = engine.snapshot().items[0].clone();
+    fs::write(&marker, DownloadEngine::claim_marker_body(&row)).expect("own marker");
 
     engine.cancel_remove(DownloadId(1), false);
     for _ in 0..100 {
@@ -2686,7 +2885,231 @@ fn capped_row(dir: &Path, id: u64, status: DownloadStatus) -> DownloadItem {
         sha256_error: None,
         extract_error: None,
         post_extract_done: false,
+        extracted_dir: None,
+        extracted_dir_identity: None,
+        recycle_pending: false,
+        recycle_error: None,
     }
+}
+
+// A foreign file at the claim-marker name (no LeanGet magic naming this row)
+// must survive cancel_remove, while the row's own part/meta are still swept.
+#[tokio::test]
+async fn cancel_remove_keeps_a_foreign_claim_marker() {
+    let dir = fresh_dir("cancel_foreign_marker");
+    let row = capped_row(&dir, 1, DownloadStatus::Completed);
+    let marker = DownloadEngine::claim_marker_for(&row.target_path);
+    fs::write(&row.part_path, b"part").expect("part");
+    fs::write(&row.meta_path, b"meta").expect("meta");
+    fs::write(&marker, b"user file, not a marker").expect("foreign marker");
+    let engine = DownloadEngine::new(
+        tokio::runtime::Handle::current(),
+        &test_config(&dir),
+        PersistedState {
+            items: vec![row],
+            ..Default::default()
+        },
+        dir.join("state.toml"),
+    )
+    .expect("engine");
+
+    engine.cancel_remove(DownloadId(1), false);
+    for _ in 0..200 {
+        if engine.deletion_jobs_in_flight.load(Ordering::SeqCst) == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        engine.deletion_jobs_in_flight.load(Ordering::SeqCst),
+        0,
+        "deletion jobs must drain"
+    );
+    assert!(
+        !dir.join("capped-1.bin.leanget.part").exists(),
+        "own part swept"
+    );
+    assert_eq!(
+        fs::read(&marker).expect("foreign marker kept"),
+        b"user file, not a marker"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// A persisted row must never (re)acquire a credential at engine start: a
+// hand-planted state URL with userinfo (or a planted header value) is
+// scrubbed and dropped, keeping only `had_url_auth`.
+#[tokio::test]
+async fn persisted_userinfo_does_not_resurrect_a_credential() {
+    let dir = fresh_dir("persisted_userinfo");
+    let mut row = capped_row(&dir, 1, DownloadStatus::Paused);
+    row.url = "https://user:pass@example.com/capped-1.bin".to_string();
+    row.url_auth_header = Some("Basic cGxhbnRlZA==".to_string());
+    let engine = DownloadEngine::new(
+        tokio::runtime::Handle::current(),
+        &test_config(&dir),
+        PersistedState {
+            items: vec![row],
+            ..Default::default()
+        },
+        dir.join("state.toml"),
+    )
+    .expect("engine");
+
+    let item = engine.snapshot().items[0].clone();
+    assert_eq!(item.url, "https://example.com/capped-1.bin");
+    assert_eq!(item.url_auth_header, None, "no credential from state");
+    assert!(item.had_url_auth, "only the had-credentials fact survives");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// Pause/pause-all must not overwrite a latched CancelRemove or
+// CancelPostProcessing on an active control.
+#[tokio::test]
+async fn pause_does_not_overwrite_a_latched_cancel() {
+    let dir = fresh_dir("pause_latch");
+    let engine = engine_for(&dir, |_| {});
+    let id = DownloadId(7);
+    let rx = {
+        let mut guard = engine.state.lock().expect("state lock");
+        let (rx, _live) = DownloadEngine::register_task(&mut guard, id, 0);
+        rx
+    };
+    engine.cancel_remove(id, true);
+    assert_eq!(*rx.borrow(), StopReason::CancelRemove);
+    engine.pause_all();
+    assert_eq!(
+        *rx.borrow(),
+        StopReason::CancelRemove,
+        "pause_all must keep the removal latch"
+    );
+    {
+        let mut guard = engine.state.lock().expect("state lock");
+        let ctrl = guard.active.get_mut(&id).expect("ctrl");
+        let _ = ctrl
+            .cancel_tx
+            .send_replace(StopReason::CancelPostProcessing);
+    }
+    engine.pause(id);
+    assert_eq!(
+        *rx.borrow(),
+        StopReason::CancelPostProcessing,
+        "pause must keep the post-processing cancel latch"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// A poisoned proxy-error lock must not make set_proxy report success while
+// the stale error stays in force.
+#[tokio::test]
+async fn set_proxy_recovers_a_poisoned_error_lock() {
+    let dir = fresh_dir("proxy_poison");
+    let engine = engine_for(&dir, |_| {});
+    {
+        let engine = Arc::clone(&engine);
+        let _ = std::thread::spawn(move || {
+            let mut guard = engine.proxy_error.write().expect("write lock");
+            *guard = Some("stale proxy error".to_string());
+            panic!("poison the proxy error lock");
+        })
+        .join();
+    }
+    assert!(engine.proxy_config_error().is_some());
+    engine.set_proxy(None).expect("set proxy");
+    assert_eq!(
+        engine.proxy_config_error(),
+        None,
+        "the cleared error must actually be stored"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// Re-adding an unfinished URL with a requested hash and fresh cookies merges
+// them into the absorbed row instead of silently dropping both.
+#[tokio::test]
+async fn absorbed_readd_merges_hash_and_cookies() {
+    let dir = fresh_dir("absorbed_merge");
+    let engine = engine_for(&dir, |cfg| cfg.max_concurrent_downloads = 0);
+    let url = "https://example.com/merge.bin";
+    let id = add_url(&engine, url);
+    {
+        let mut guard = engine.state.lock().expect("state lock");
+        guard.active.remove(&id);
+        guard.item_mut(id).expect("row").status = DownloadStatus::Paused;
+    }
+    let hash = "a".repeat(64);
+    let outcome = engine
+        .add_download_detailed(AddDownloadRequest {
+            url: url.to_string(),
+            cookies: Some("sid=fresh".to_string()),
+            expected_sha256: Some(hash.clone()),
+            ..Default::default()
+        })
+        .expect("re-add");
+    assert_eq!(outcome, AddOutcome::AlreadyQueued(id));
+    let row = engine.snapshot().items[0].clone();
+    assert_eq!(row.expected_sha256.as_deref(), Some(hash.as_str()));
+    assert_eq!(row.cookies.as_deref(), Some("sid=fresh"));
+    assert!(row.had_cookies);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// A batch add refused at the cap must release its reserved name, so a later
+// batch item for the same filename is not deduped around a phantom.
+#[tokio::test]
+async fn refused_batch_add_releases_its_reserved_name() {
+    let dir = fresh_dir("batch_reserved_release");
+    let engine = DownloadEngine::new(
+        tokio::runtime::Handle::current(),
+        &test_config(&dir),
+        PersistedState {
+            items: vec![capped_row(&dir, 1, DownloadStatus::Paused)],
+            ..Default::default()
+        },
+        dir.join("state.toml"),
+    )
+    .expect("engine");
+    engine.state.lock().expect("state lock").item_cap = 1;
+    let mut batch = {
+        let guard = engine.state.lock().expect("state lock");
+        BatchIntake::snapshot_for_test(&guard)
+    };
+    let refused = engine.add_download_inner(
+        AddDownloadRequest {
+            url: "https://example.com/refused.bin".to_string(),
+            filename: Some("refused.bin".to_string()),
+            ..Default::default()
+        },
+        Some(&mut batch),
+    );
+    assert!(
+        matches!(refused, Err(EngineError::QueueFull(1))),
+        "{refused:?}"
+    );
+    // Capacity frees up; the same batch must now hand out the plain name.
+    engine.state.lock().expect("state lock").item_cap = 10;
+    let outcome = engine
+        .add_download_inner(
+            AddDownloadRequest {
+                url: "https://example.com/other.bin".to_string(),
+                filename: Some("refused.bin".to_string()),
+                ..Default::default()
+            },
+            Some(&mut batch),
+        )
+        .expect("second batch add");
+    let row = engine
+        .snapshot()
+        .items
+        .iter()
+        .find(|item| item.id == outcome.id())
+        .expect("created row")
+        .clone();
+    assert_eq!(
+        row.filename, "refused.bin",
+        "no phantom reservation may shift the name"
+    );
+    let _ = fs::remove_dir_all(&dir);
 }
 
 // LG-001: intake must enforce the state-row cap, not only the loader. Oldest
@@ -3079,6 +3502,68 @@ async fn resume_post_processing_does_not_stamp_extraction_abandoned_when_done() 
         item.extract_error, None,
         "completed extraction must not be stamped as abandoned"
     );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn resume_post_processing_drops_stale_and_counts_finished_once() {
+    let dir = fresh_dir("pp_stale_finished");
+    // Row 1: work already done (finished) with a duplicate entry.
+    let mut done = capped_row(&dir, 1, DownloadStatus::Completed);
+    done.post_extract_done = true;
+    done.downloaded_bytes = 10;
+    // Row 2: not Completed -> its entry is stale.
+    let paused = capped_row(&dir, 2, DownloadStatus::Paused);
+    // Row 3: Completed, target missing, already at the resume cap ->
+    // given up with a marker instead of kept forever.
+    let mut missing = capped_row(&dir, 3, DownloadStatus::Completed);
+    missing.expected_sha256 = Some("0".repeat(64));
+    missing.downloaded_bytes = 20;
+    let entry = |id: u64, resumes: u8, name: &str| PendingPostProcessing {
+        id: DownloadId(id),
+        resumes,
+        target_path: dir.join(name),
+    };
+    let persisted = PersistedState {
+        items: vec![done, paused, missing],
+        post_processing: vec![
+            entry(1, 0, "capped-1.bin"),
+            entry(1, 0, "capped-1.bin"),
+            entry(2, 0, "capped-2.bin"),
+            entry(3, MAX_POST_PROCESSING_RESUMES, "capped-3.bin"),
+            entry(99, 0, "gone.bin"),
+        ],
+        ..Default::default()
+    };
+    let engine = DownloadEngine::new(
+        tokio::runtime::Handle::current(),
+        &test_config(&dir),
+        persisted,
+        dir.join("state.toml"),
+    )
+    .expect("engine");
+    let given_up = engine.resume_interrupted_post_processing();
+    assert_eq!(given_up, 1, "only the missing-at-cap entry is given up");
+    let snap = engine.snapshot();
+    // Finished + given-up counted exactly once each despite duplicates.
+    assert_eq!(snap.stats.total_completed_count, 2);
+    assert_eq!(snap.stats.total_bytes_downloaded, 30);
+    let missing_row = snap
+        .items
+        .iter()
+        .find(|i| i.id == DownloadId(3))
+        .expect("missing row");
+    assert!(
+        missing_row.sha256_error.is_some(),
+        "abandoned marker recorded"
+    );
+    let guard = engine.state.lock().expect("state lock");
+    assert!(
+        guard.deferred_post_processing.is_empty(),
+        "stale/finished/given-up entries are all dropped: {:?}",
+        guard.deferred_post_processing
+    );
+    drop(guard);
     let _ = fs::remove_dir_all(&dir);
 }
 

@@ -6,6 +6,11 @@ fn asset(version: &str, file_name: &str) -> VelopackAsset {
         // `PackageId = manifest.id`; the fixtures model LeanGet's own pack.
         PackageId: "LeanGet.App".to_string(),
         Version: version.to_string(),
+        Type: if file_name.contains("-delta") {
+            "Delta".to_string()
+        } else {
+            "Full".to_string()
+        },
         FileName: file_name.to_string(),
         ..Default::default()
     }
@@ -50,6 +55,19 @@ fn feed_stays_on_latest_but_asset_urls_are_version_specific() {
     assert!(valid_release_version("0.1.8-beta.1+build5"));
     assert!(feed_url("win/../x").is_err());
     assert!(feed_url("").is_err());
+    for bad_channel in [".", "..", "win.", ".win", "win..x", "-win", "win-"] {
+        assert!(feed_url(bad_channel).is_err(), "{bad_channel:?}");
+    }
+    assert!(feed_url(&"w".repeat(33)).is_err());
+    // Asset name must match its claim: other app, wrong version, wrong type.
+    let mut foreign = asset("0.1.8", "Other.App-0.1.8-full.nupkg");
+    assert!(asset_url(&foreign).is_err());
+    foreign.PackageId = "Other.App".to_string();
+    assert!(asset_url(&foreign).is_err());
+    assert!(asset_url(&asset("0.1.9", "LeanGet.App-0.1.8-full.nupkg")).is_err());
+    let mut wrong_type = asset("0.1.8", "LeanGet.App-0.1.8-delta.nupkg");
+    wrong_type.Type = "Full".to_string();
+    assert!(asset_url(&wrong_type).is_err());
 }
 
 #[test]
@@ -184,11 +202,39 @@ fn feed_replay_below_the_highest_seen_version_is_refused() {
     // Prerelease/build suffix: triplet for the compare, floor never lowered.
     assert_eq!(parse_version_tuple("0.6.0-beta.1"), Some((0, 6, 0)));
     assert_eq!(parse_version_tuple("0.6.0+build5"), Some((0, 6, 0)));
-    assert!(check_feed_monotonic(Some((0, 1, 7)), Some((0, 1, 8))).is_err());
-    assert!(check_feed_monotonic(Some((0, 1, 8)), Some((0, 1, 8))).is_ok());
-    assert!(check_feed_monotonic(Some((0, 2, 0)), Some((0, 1, 8))).is_ok());
-    assert!(check_feed_monotonic(Some((0, 1, 7)), None).is_ok());
-    assert!(check_feed_monotonic(None, Some((0, 1, 8))).is_ok());
+    let key = |v: &str| parse_version_key(v).expect("strict version");
+    assert!(check_feed_monotonic(Some(&key("0.1.7")), Some(&key("0.1.8"))).is_err());
+    assert!(check_feed_monotonic(Some(&key("0.1.8")), Some(&key("0.1.8"))).is_ok());
+    assert!(check_feed_monotonic(Some(&key("0.2.0")), Some(&key("0.1.8"))).is_ok());
+    assert!(check_feed_monotonic(Some(&key("0.1.7")), None).is_ok());
+    assert!(check_feed_monotonic(None, Some(&key("0.1.8"))).is_ok());
+    // Prerelease precedence: release outranks its prereleases, and a
+    // prerelease floor is not rounded up to the release.
+    assert!(check_feed_monotonic(Some(&key("0.2.0-beta.1")), Some(&key("0.2.0"))).is_err());
+    assert!(check_feed_monotonic(Some(&key("0.2.0")), Some(&key("0.2.0-beta.1"))).is_ok());
+    assert!(check_feed_monotonic(Some(&key("0.2.0-beta.2")), Some(&key("0.2.0-beta.1"))).is_ok());
+    assert!(check_feed_monotonic(Some(&key("0.2.0-beta.1")), Some(&key("0.2.0-beta.2"))).is_err());
+    // Strict semver: leading zeros / oversize components are refused.
+    for bad in [
+        "01.2.3",
+        "1.02.3",
+        "1.2.03",
+        "1.2.3-01",
+        "1234567890.2.3",
+        "1.2.3-",
+        "1.2.3+",
+        "1.2.3+a+b",
+        "1.2.3-alpha..1",
+    ] {
+        assert_eq!(parse_version_key(bad), None, "{bad}");
+        assert!(!valid_release_version(bad), "{bad}");
+    }
+    assert!(valid_release_version("1.2.3-alpha.1+001"));
+    // Big numeric prerelease identifiers compare by magnitude, not overflow.
+    assert_eq!(
+        compare_version_keys(&key("1.0.0-99999999999999999999999"), &key("1.0.0-2")),
+        std::cmp::Ordering::Greater
+    );
 }
 
 fn feed_with_versions(versions: &[&str]) -> VelopackAssetFeed {
@@ -242,9 +288,33 @@ fn missing_stored_highest_accepts_and_persists_then_refuses_replay() {
     let err = enforce_feed_monotonic_at(&feed_with_versions(&["0.1.7"]), &path)
         .expect_err("replay below persisted floor");
     assert!(err.contains("replay refused"), "{err}");
-    // Prerelease of the floor triplet does not lower it.
-    enforce_feed_monotonic_at(&feed_with_versions(&["0.2.0-beta.1"]), &path)
-        .expect("same triplet prerelease compares equal");
+    // A prerelease of the floor release is older than the floor: refused.
+    assert!(
+        enforce_feed_monotonic_at(&feed_with_versions(&["0.2.0-beta.1"]), &path).is_err(),
+        "prerelease below the release floor must be refused"
+    );
+    assert_eq!(std::fs::read_to_string(&path).expect("floor"), "0.2.0");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn prerelease_floor_persists_with_its_prerelease() {
+    let dir = temp_dir("replay_prerelease_floor");
+    let path = dir.join(FEED_HIGHEST_VERSION_FILE);
+    enforce_feed_monotonic_at(&feed_with_versions(&["0.2.0-beta.1"]), &path).expect("first seen");
+    assert_eq!(
+        std::fs::read_to_string(&path).expect("persisted"),
+        "0.2.0-beta.1",
+        "floor must not round up to the release triplet"
+    );
+    enforce_feed_monotonic_at(&feed_with_versions(&["0.2.0-beta.2"]), &path)
+        .expect("newer prerelease accepted");
+    assert_eq!(
+        std::fs::read_to_string(&path).expect("floor"),
+        "0.2.0-beta.2"
+    );
+    enforce_feed_monotonic_at(&feed_with_versions(&["0.2.0"]), &path)
+        .expect("release outranks its prereleases");
     assert_eq!(std::fs::read_to_string(&path).expect("floor"), "0.2.0");
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -669,20 +739,23 @@ fn checked_package_path_refuses_a_junctioned_packages_dir() {
 
 #[test]
 fn orphan_sweep_deletes_quarantined_and_stale_temps_but_spares_in_flight_and_fresh() {
-    // LG-R18-006: quarantined leftovers always go; '.nupkg.download' temps
-    // go only when stale AND not the in-flight download's own temp name.
+    // LG-R18-006: aged own quarantined leftovers and stale temps go; a
+    // fresh quarantine (maybe another process just created it), a foreign
+    // package's quarantine and the in-flight temp are spared.
     let dir = temp_dir("orphan_sweep");
     let quarantined = dir.join("LeanGet.App-0.1.9-full.nupkg.quarantined");
     let fresh_temp = dir.join("LeanGet.App-0.1.11-full.nupkg.download");
     let in_flight_temp = dir.join("LeanGet.App-0.1.12-full.nupkg.download");
     let keep_pkg = dir.join("LeanGet.App-0.1.12-full.nupkg");
     let keep_other = dir.join("keep.txt");
+    let foreign_quarantined = dir.join("Other.App-1.0.0-full.nupkg.quarantined");
     for path in [
         &quarantined,
         &fresh_temp,
         &in_flight_temp,
         &keep_pkg,
         &keep_other,
+        &foreign_quarantined,
     ] {
         std::fs::write(path, b"x").expect("seed orphan sweep candidate");
     }
@@ -690,8 +763,15 @@ fn orphan_sweep_deletes_quarantined_and_stale_temps_but_spares_in_flight_and_fre
     let now = std::time::SystemTime::now();
     let (quarantined_deleted, stale_deleted) =
         sweep_orphan_update_artifacts(&dir, Some("LeanGet.App-0.1.12-full.nupkg"), now);
-    assert_eq!((quarantined_deleted, stale_deleted), (1, 0));
-    assert!(!quarantined.exists(), "quarantined leftover must be swept");
+    assert_eq!((quarantined_deleted, stale_deleted), (0, 0));
+    assert!(
+        quarantined.exists(),
+        "a fresh quarantine is spared by the age guard"
+    );
+    assert!(
+        foreign_quarantined.exists(),
+        "another app's quarantine is never swept"
+    );
     assert!(
         fresh_temp.exists(),
         "a fresh '.nupkg.download' temp is spared by the age guard"
@@ -707,11 +787,13 @@ fn orphan_sweep_deletes_quarantined_and_stale_temps_but_spares_in_flight_and_fre
     let later = now + std::time::Duration::from_secs(2 * 60 * 60);
     let (quarantined_deleted, stale_deleted) =
         sweep_orphan_update_artifacts(&dir, Some("LeanGet.App-0.1.12-full.nupkg"), later);
-    assert_eq!((quarantined_deleted, stale_deleted), (1, 1));
+    assert_eq!((quarantined_deleted, stale_deleted), (2, 1));
     assert!(!fresh_temp.exists(), "a stale unrelated temp must be swept");
+    assert!(!quarantined.exists(), "an aged quarantine must be swept");
+    assert!(!quarantined2.exists(), "an aged quarantine must be swept");
     assert!(
-        !quarantined2.exists(),
-        "quarantined leftovers are always swept"
+        foreign_quarantined.exists(),
+        "another app's quarantine is never swept, even aged"
     );
     assert!(
         in_flight_temp.exists(),

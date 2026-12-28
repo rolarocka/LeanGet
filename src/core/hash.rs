@@ -70,13 +70,80 @@ fn compute_sha256_hex_reader_inner<R: Read>(
 }
 
 /// Extracts a 64-character hex SHA-256 token from clipboard or text, normalized to lowercase.
+///
+/// Only an *unambiguous* token counts: two different digests in one text
+/// (a checksum list for several files) bind to none of them, and a token
+/// inside an `http(s)://` URL span (path segment, signed query value) is
+/// part of that URL, never an expected digest for the file it names.
+/// The same digest repeated is still one unambiguous value.
 pub fn extract_sha256_from_text(text: &str) -> Option<String> {
-    for token in text.split(|c: char| !c.is_ascii_alphanumeric()) {
-        if token.len() == 64 && token.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Some(token.to_ascii_lowercase());
+    let url_spans = http_url_spans(text);
+    let mut found: Option<String> = None;
+    let mut token_start: Option<usize> = None;
+    // Iterate with a sentinel separator so a trailing token is flushed.
+    for (idx, ch) in text.char_indices().chain([(text.len(), ' ')]) {
+        if ch.is_ascii_alphanumeric() {
+            token_start.get_or_insert(idx);
+            continue;
+        }
+        let Some(start) = token_start.take() else {
+            continue;
+        };
+        let token = &text[start..idx];
+        if token.len() != 64 || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
+        if url_spans
+            .iter()
+            .any(|&(span_start, span_end)| start >= span_start && start < span_end)
+        {
+            continue;
+        }
+        let normalized = token.to_ascii_lowercase();
+        match &found {
+            None => found = Some(normalized),
+            Some(previous) if *previous == normalized => {}
+            Some(_) => return None,
         }
     }
-    None
+    found
+}
+
+/// Byte spans of `http://` / `https://` URLs in `text` (scheme matched
+/// ASCII-case-insensitively). A span ends at whitespace or a quote/bracket
+/// delimiter that cannot be part of the pasted URL token.
+fn http_url_spans(text: &str) -> Vec<(usize, usize)> {
+    let bytes = text.as_bytes();
+    let mut spans = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let scheme_len =
+            if bytes[i..].len() >= 8 && bytes[i..i + 8].eq_ignore_ascii_case(b"https://") {
+                8
+            } else if bytes[i..].len() >= 7 && bytes[i..i + 7].eq_ignore_ascii_case(b"http://") {
+                7
+            } else {
+                i += 1;
+                continue;
+            };
+        // A scheme glued to a preceding alphanumeric/`-`/`_` is part of a
+        // longer word (e.g. `xhttps://`), not a URL start.
+        if i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || matches!(bytes[i - 1], b'-' | b'_')) {
+            i += 1;
+            continue;
+        }
+        let mut end = i + scheme_len;
+        while end < bytes.len() {
+            let b = bytes[end];
+            if b.is_ascii_whitespace() || matches!(b, b'"' | b'\'' | b'<' | b'>' | b'`') {
+                break;
+            }
+            end += 1;
+        }
+        spans.push((i, end));
+        i = end;
+    }
+    spans
 }
 
 #[cfg(test)]
@@ -123,6 +190,38 @@ mod tests {
         assert_eq!(extract_sha256_from_text("not a hash"), None);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extract_requires_one_unambiguous_token_outside_urls() {
+        let a = "a".repeat(64);
+        let b = "b".repeat(64);
+        // One token, repeated identically (any case), is unambiguous.
+        assert_eq!(
+            extract_sha256_from_text(&format!("sha256: {a} again {}", a.to_ascii_uppercase())),
+            Some(a.clone())
+        );
+        // Two different digests (checksum list) bind to neither file.
+        assert_eq!(
+            extract_sha256_from_text(&format!("{a} file1\n{b} file2")),
+            None
+        );
+        // A digest-shaped path segment or signed query value is URL content.
+        assert_eq!(
+            extract_sha256_from_text(&format!("https://example.com/{a}/file.zip")),
+            None
+        );
+        assert_eq!(
+            extract_sha256_from_text(&format!("https://example.com/file.zip?token={a}")),
+            None
+        );
+        // The same digest next to its URL still counts.
+        assert_eq!(
+            extract_sha256_from_text(&format!("https://example.com/file.zip\nSHA-256: {a}")),
+            Some(a)
+        );
+        // A 65-char hex run is not a 64-char token with a spare digit.
+        assert_eq!(extract_sha256_from_text(&"a".repeat(65)), None);
     }
 
     #[test]

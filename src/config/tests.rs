@@ -2,6 +2,17 @@ use super::*;
 use crate::core::model::DownloadId;
 
 #[test]
+fn unc_download_folder_survives_state_load() {
+    assert!(parent_is_local_disk_path(Path::new(
+        r"\\nas\share\Downloads"
+    )));
+    assert!(parent_is_local_disk_path(Path::new(r"C:\Downloads")));
+    assert!(!parent_is_local_disk_path(Path::new(r"\\?\C:\Downloads")));
+    assert!(!parent_is_local_disk_path(Path::new(r"\\.\Downloads")));
+    assert!(!parent_is_local_disk_path(Path::new(r"\Downloads")));
+}
+
+#[test]
 fn config_round_trip_and_clamping() {
     let dir = std::env::temp_dir().join(format!("leanget_cfg_test_{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
@@ -378,6 +389,10 @@ fn referrer_seal_failure_drops_the_referrer() {
         sha256_error: None,
         extract_error: None,
         post_extract_done: false,
+        extracted_dir: None,
+        extracted_dir_identity: None,
+        recycle_pending: false,
+        recycle_error: None,
     }];
     seal_referrers_with(&mut items, |_| Err("boom".to_string()));
     assert_eq!(items[0].referrer, None);
@@ -421,6 +436,10 @@ fn state_load_normalizes_in_flight_to_paused() {
             sha256_error: None,
             extract_error: None,
             post_extract_done: false,
+            extracted_dir: None,
+            extracted_dir_identity: None,
+            recycle_pending: false,
+            recycle_error: None,
         }],
         stats: PersistedStats::default(),
         ..Default::default()
@@ -464,6 +483,105 @@ fn state_load_normalizes_in_flight_to_paused() {
 }
 
 #[test]
+fn state_load_drops_planted_credentials_and_keeps_had_markers() {
+    // Credentials are memory-only: a legacy/hand-planted `cookies` or
+    // `url_auth_header` key in state.toml must load as `None`, never to be
+    // sent on resume. Only the `had_*` markers survive (upgraded when a
+    // legacy file carried the credential without the marker).
+    let dir = std::env::temp_dir().join(format!("leanget_state_cred_test_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("temp dir");
+    let path = dir.join("state.toml");
+
+    let mut state = PersistedState::default();
+    state.items.push(DownloadItem {
+        id: DownloadId(1),
+        url: "https://example.com/file.zip".into(),
+        filename: "file.zip".into(),
+        target_path: dir.join("file.zip"),
+        part_path: dir.join("file.zip.leanget.part"),
+        meta_path: dir.join("file.zip.leanget.meta"),
+        status: DownloadStatus::Paused,
+        total_bytes: Some(1000),
+        downloaded_bytes: 500,
+        speed_bps: 0,
+        eta_secs: None,
+        supports_ranges: true,
+        etag: None,
+        last_modified: None,
+        referrer: None,
+        user_agent: None,
+        cookies: Some("sid=in-memory-only".into()),
+        had_cookies: true,
+        url_auth_header: Some("Basic in-memory-only".into()),
+        had_url_auth: true,
+        post_phase: None,
+        post_started_unix: None,
+        created_at_unix: 1,
+        segment_progress: Vec::new(),
+        expected_sha256: None,
+        sha256_verified: None,
+        sha256_error: None,
+        extract_error: None,
+        post_extract_done: false,
+        extracted_dir: None,
+        extracted_dir_identity: None,
+        recycle_pending: false,
+        recycle_error: None,
+    });
+    state.save_to(&path).expect("save state");
+    let saved = fs::read_to_string(&path).expect("saved text");
+    assert!(!saved.contains("in-memory-only"), "{saved}");
+
+    // Plant both credentials into the item table, as a legacy build or a
+    // hand edit would leave them.
+    let planted = saved.replacen(
+        "[[items]]\n",
+        "[[items]]\ncookies = \"sid=planted\"\nurl_auth_header = \"Basic planted\"\n",
+        1,
+    );
+    assert_ne!(planted, saved);
+    fs::write(&path, &planted).expect("plant credentials");
+    let loaded = PersistedState::load_from(&path);
+    assert_eq!(loaded.items.len(), 1);
+    assert_eq!(loaded.items[0].cookies, None);
+    assert_eq!(loaded.items[0].url_auth_header, None);
+    assert!(loaded.items[0].had_cookies);
+    assert!(loaded.items[0].had_url_auth);
+
+    // Legacy file without the markers: presence of the credential upgrades
+    // `had_*` so resume fails cleanly instead of probing unauthenticated.
+    let legacy = planted
+        .replace("had_cookies = true", "had_cookies = false")
+        .replace("had_url_auth = true", "had_url_auth = false");
+    fs::write(&path, &legacy).expect("legacy state");
+    let loaded = PersistedState::load_from(&path);
+    assert_eq!(loaded.items[0].cookies, None);
+    assert_eq!(loaded.items[0].url_auth_header, None);
+    assert!(loaded.items[0].had_cookies);
+    assert!(loaded.items[0].had_url_auth);
+
+    // LG-R22: empty legacy credential values carry no credential, so
+    // they must not upgrade the markers (resume would fail forever).
+    let empty = planted
+        .replace("cookies = \"sid=planted\"", "cookies = \"  \"")
+        .replace(
+            "url_auth_header = \"Basic planted\"",
+            "url_auth_header = \"\"",
+        )
+        .replace("had_cookies = true", "had_cookies = false")
+        .replace("had_url_auth = true", "had_url_auth = false");
+    fs::write(&path, &empty).expect("empty legacy credentials");
+    let loaded = PersistedState::load_from(&path);
+    assert_eq!(loaded.items[0].cookies, None);
+    assert_eq!(loaded.items[0].url_auth_header, None);
+    assert!(!loaded.items[0].had_cookies);
+    assert!(!loaded.items[0].had_url_auth);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn persisted_state_resanitizes_traversal_and_reserved_targets_on_load() {
     // LG-010: stored filename/target are never trusted. Legitimate custom
     // folders load unchanged; traversal, device-name and ADS leaves are
@@ -502,6 +620,10 @@ fn persisted_state_resanitizes_traversal_and_reserved_targets_on_load() {
         sha256_error: None,
         extract_error: None,
         post_extract_done: false,
+        extracted_dir: None,
+        extracted_dir_identity: None,
+        recycle_pending: false,
+        recycle_error: None,
     };
     let state = PersistedState {
         items: vec![
@@ -660,6 +782,10 @@ fn persisted_state_discards_unc_and_device_target_parents() {
         sha256_error: None,
         extract_error: None,
         post_extract_done: false,
+        extracted_dir: None,
+        extracted_dir_identity: None,
+        recycle_pending: false,
+        recycle_error: None,
     };
     let state = PersistedState {
         items: vec![
@@ -725,6 +851,10 @@ fn persisted_state_preserves_valid_custom_target_paths() {
             sha256_error: None,
             extract_error: None,
             post_extract_done: false,
+            extracted_dir: None,
+            extracted_dir_identity: None,
+            recycle_pending: false,
+            recycle_error: None,
         }],
         ..Default::default()
     };
@@ -778,6 +908,10 @@ fn state_with_referrer(dir: &Path, referrer: Option<&str>) -> PersistedState {
             sha256_error: None,
             extract_error: None,
             post_extract_done: false,
+            extracted_dir: None,
+            extracted_dir_identity: None,
+            recycle_pending: false,
+            recycle_error: None,
         }],
         stats: PersistedStats::default(),
         ..Default::default()
@@ -805,6 +939,46 @@ fn referrer_is_dpapi_sealed_on_disk_and_roundtrips() {
 
     let loaded = PersistedState::load_from(&path);
     assert_eq!(loaded.items[0].referrer.as_deref(), Some(referrer));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn download_url_is_sealed_on_disk_and_plaintext_migrates() {
+    let dir = std::env::temp_dir().join(format!("leanget_url_seal_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("mkdir");
+    let path = dir.join("state.toml");
+    let url = "https://example.com/file.zip?token=SECRET123";
+    let mut state = state_with_referrer(&dir, None);
+    state.items[0].url = url.to_string();
+
+    // Legacy plaintext (no sealed_url_v1 marker) loads as-is...
+    fs::write(&path, toml::to_string_pretty(&state).expect("serialize")).expect("write legacy");
+    let loaded = PersistedState::load_from(&path);
+    assert_eq!(loaded.items[0].url, url);
+    assert!(!loaded.sealed_url_v1);
+
+    // ...and the next save seals it and stamps the marker.
+    loaded.save_to(&path).expect("save state");
+    let saved = fs::read_to_string(&path).expect("saved text");
+    assert!(saved.contains("sealed_url_v1 = true"), "{saved}");
+    assert!(!saved.contains("SECRET123"), "url token leaked: {saved}");
+    let reloaded = PersistedState::load_from(&path);
+    assert_eq!(reloaded.items[0].url, url);
+    assert!(reloaded.sealed_url_v1);
+
+    // Post-marker plaintext is a downgrade: dropped, not trusted.
+    let mut downgraded = state_with_referrer(&dir, None);
+    downgraded.items[0].url = url.to_string();
+    downgraded.sealed_url_v1 = true;
+    fs::write(
+        &path,
+        toml::to_string_pretty(&downgraded).expect("serialize"),
+    )
+    .expect("write downgraded");
+    let loaded = PersistedState::load_from(&path);
+    assert_eq!(loaded.items[0].url, "");
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -2037,6 +2211,10 @@ fn state_item_cap_truncation_keeps_newest_rows_and_caps_pending_entries() {
         sha256_error: None,
         extract_error: None,
         post_extract_done: false,
+        extracted_dir: None,
+        extracted_dir_identity: None,
+        recycle_pending: false,
+        recycle_error: None,
     };
     let mut state = PersistedState {
         items: (1..=4).map(row).collect(),
@@ -2058,4 +2236,293 @@ fn state_item_cap_truncation_keeps_newest_rows_and_caps_pending_entries() {
     );
     assert_eq!(state.post_processing.len(), 2);
     assert_eq!(state.post_processing[0].id, DownloadId(1));
+}
+
+fn ef_temp_dir(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "leanget_ef_{tag}_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    fs::create_dir_all(&dir).expect("temp dir");
+    dir
+}
+
+#[test]
+fn unknown_config_fields_and_version_survive_a_round_trip() {
+    let dir = ef_temp_dir("unknown");
+    let path = dir.join("config.toml");
+    fs::write(
+        &path,
+        "config_version = 99\ntheme = \"dark\"\nfuture_option = \"keep-me\"\n[future_table]\nnested = 7\n",
+    )
+    .expect("write");
+    let cfg = Config::load_from(&path);
+    assert_eq!(cfg.config_version, 99);
+    cfg.save_to(&path).expect("save");
+    let raw = fs::read_to_string(&path).expect("read back");
+    assert!(raw.contains("future_option"), "unknown key dropped: {raw}");
+    assert!(raw.contains("keep-me"));
+    assert!(raw.contains("future_table"), "unknown table dropped: {raw}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn one_broken_field_salvages_the_rest_of_the_config() {
+    let dir = ef_temp_dir("salvage");
+    let path = dir.join("config.toml");
+    fs::write(
+        &path,
+        "theme = \"dark\"\nmax_concurrent_downloads = \"not-a-number\"\nglobal_speed_limit_bps = 123456\n",
+    )
+    .expect("write");
+    let (cfg, notice) = Config::load_from_with_notice(&path);
+    assert_eq!(cfg.global_speed_limit_bps, 123456, "good field salvaged");
+    assert!(notice.is_some(), "original preserved as .corrupt");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn load_blocked_config_refuses_to_overwrite_the_unread_original() {
+    let dir = ef_temp_dir("blocked");
+    let path = dir.join("config.toml");
+    fs::write(&path, "theme = \"dark\"\n").expect("write");
+    let mut cfg = Config::default();
+    cfg.load_blocked = true;
+    assert!(cfg.save_to(&path).is_err());
+    assert_eq!(
+        fs::read_to_string(&path).expect("kept"),
+        "theme = \"dark\"\n"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinked_config_is_refused_and_blocks_saves() {
+    let dir = ef_temp_dir("symlink_cfg");
+    let real = dir.join("real.toml");
+    fs::write(&real, "theme = \"dark\"\n").expect("write real");
+    let link = dir.join("config.toml");
+    std::os::unix::fs::symlink(&real, &link).expect("link");
+    let cfg = Config::load_from(&link);
+    assert!(cfg.load_blocked, "symlink load must block saves");
+    assert!(cfg.save_to(&link).is_err());
+    assert_eq!(
+        fs::read_to_string(&real).expect("kept"),
+        "theme = \"dark\"\n"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn normalize_rejects_invalid_extension_id_and_traversal_download_dir() {
+    let mut cfg = Config {
+        extension_id: "../../evil".to_string(),
+        download_dir: PathBuf::from(r"C:\Downloads\..\Windows"),
+        ..Config::default()
+    };
+    cfg.normalize();
+    assert!(crate::io::native_host_reg::validate_extension_id(
+        &cfg.extension_id
+    ));
+    assert!(
+        !cfg.download_dir
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+    );
+}
+
+#[test]
+fn pending_corrupt_notices_dedup_and_cap() {
+    let mut cfg = Config::default();
+    for i in 0..100 {
+        cfg.queue_corrupt_notice("config", Path::new(&format!("/tmp/b{i}.corrupt")));
+        cfg.queue_corrupt_notice("config", Path::new(&format!("/tmp/b{i}.corrupt")));
+    }
+    assert_eq!(
+        cfg.pending_corrupt_notices.len(),
+        MAX_PENDING_CORRUPT_NOTICES
+    );
+}
+
+#[test]
+fn implausible_state_row_is_degraded_on_load() {
+    let dir = ef_temp_dir("row_degrade");
+    let path = dir.join("state.toml");
+    let mut item = DownloadItem {
+        id: DownloadId(1),
+        url: "file:///etc/passwd".into(),
+        filename: "x.bin".into(),
+        target_path: dir.join("x.bin"),
+        part_path: dir.join("x.bin.leanget.part"),
+        meta_path: dir.join("x.bin.leanget.meta"),
+        status: DownloadStatus::Paused,
+        total_bytes: Some(10),
+        downloaded_bytes: 999,
+        speed_bps: 0,
+        eta_secs: None,
+        supports_ranges: false,
+        etag: Some("bad\r\nheader".into()),
+        last_modified: None,
+        referrer: None,
+        user_agent: None,
+        cookies: None,
+        had_cookies: false,
+        url_auth_header: None,
+        had_url_auth: false,
+        post_phase: None,
+        post_started_unix: None,
+        created_at_unix: u64::MAX,
+        segment_progress: vec![f32::NAN, 2.5],
+        expected_sha256: Some("not-hex".into()),
+        sha256_verified: Some(true),
+        sha256_error: None,
+        extract_error: None,
+        post_extract_done: false,
+        extracted_dir: None,
+        extracted_dir_identity: None,
+        recycle_pending: false,
+        recycle_error: None,
+    };
+    item.status = DownloadStatus::Paused;
+    let state = PersistedState {
+        items: vec![item],
+        ..Default::default()
+    };
+    state.save_to(&path).expect("save");
+    let loaded = PersistedState::load_from(&path);
+    let row = &loaded.items[0];
+    assert!(matches!(row.status, DownloadStatus::Failed { .. }));
+    assert_eq!(row.downloaded_bytes, 10);
+    assert_eq!(row.etag, None);
+    assert_eq!(row.expected_sha256, None);
+    assert!(row.segment_progress.iter().all(|p| (0.0..=1.0).contains(p)));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn peek_extension_id_validates_format() {
+    let dir = ef_temp_dir("peek");
+    let path = dir.join("config.toml");
+    fs::write(&path, "extension_id = \"not-a-valid-id\"\n").expect("write");
+    assert_eq!(peek_extension_id(&path), None);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn relative_env_profile_is_ignored_and_switch_warns() {
+    let resolved = resolve_app_data_dir(
+        None,
+        Some(std::ffi::OsStr::new("relative\\appdata")),
+        Some(std::ffi::OsStr::new("")),
+    );
+    assert_eq!(resolved, PathBuf::from(".leanget"));
+    let dir = ef_temp_dir("profile_switch");
+    let exe = dir.join("exe");
+    let roaming = dir.join("roaming");
+    fs::create_dir_all(exe.join("data")).expect("exe data");
+    fs::create_dir_all(roaming.join("LeanGet")).expect("roaming");
+    fs::write(roaming.join("LeanGet").join("config.toml"), "").expect("cfg");
+    let warning = profile_switch_warning(Some(&exe), Some(roaming.as_os_str()), &exe.join("data"));
+    assert!(warning.is_some(), "existing other profile must warn");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn oversized_encoded_config_is_not_written() {
+    let dir = ef_temp_dir("save_guard");
+    let path = dir.join("config.toml");
+    let mut cfg = Config::default();
+    cfg.extra.insert(
+        "blob".to_string(),
+        toml::Value::String("x".repeat(MAX_CONFIG_BYTES + 1)),
+    );
+    assert!(cfg.save_to(&path).is_err());
+    assert!(!path.exists(), "unloadable file must not be written");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn thousand_row_state_round_trip() {
+    let dir = ef_temp_dir("thousand");
+    let path = dir.join("state.toml");
+    let items = (0..1000)
+        .map(|i| DownloadItem {
+            id: DownloadId(i + 1),
+            url: format!("https://example.com/file{i}.bin"),
+            filename: format!("file{i}.bin"),
+            target_path: dir.join(format!("file{i}.bin")),
+            part_path: dir.join(format!("file{i}.bin.leanget.part")),
+            meta_path: dir.join(format!("file{i}.bin.leanget.meta")),
+            status: DownloadStatus::Paused,
+            total_bytes: Some(100),
+            downloaded_bytes: 50,
+            speed_bps: 0,
+            eta_secs: None,
+            supports_ranges: true,
+            etag: None,
+            last_modified: None,
+            referrer: None,
+            user_agent: None,
+            cookies: None,
+            had_cookies: false,
+            url_auth_header: None,
+            had_url_auth: false,
+            post_phase: None,
+            post_started_unix: None,
+            created_at_unix: 1,
+            segment_progress: Vec::new(),
+            expected_sha256: None,
+            sha256_verified: None,
+            sha256_error: None,
+            extract_error: None,
+            post_extract_done: false,
+            extracted_dir: None,
+            extracted_dir_identity: None,
+            recycle_pending: false,
+            recycle_error: None,
+        })
+        .collect();
+    let state = PersistedState {
+        items,
+        ..Default::default()
+    };
+    state.save_to(&path).expect("save 1000");
+    let loaded = PersistedState::load_from(&path);
+    assert_eq!(loaded.items.len(), 1000);
+    assert_eq!(loaded.items[999].filename, "file999.bin");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn config_toml_mutations_never_panic_and_salvage_keeps_valid_fields() {
+    // Parser-fuzz invariant (deterministic corpus): arbitrary mutations of
+    // a valid config either parse, salvage, or default — never panic, and
+    // a salvaged value always normalizes to a saveable config.
+    let base = "theme = \"dark\"\nmax_concurrent_downloads = 3\nglobal_speed_limit_bps = 9999\n";
+    let mut seed = 0x1234_5678u32;
+    let mut next = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        seed
+    };
+    for _ in 0..200 {
+        let mut mutated = base.as_bytes().to_vec();
+        for _ in 0..(next() % 8 + 1) {
+            let pos = (next() as usize) % mutated.len();
+            mutated[pos] = (next() % 128) as u8;
+        }
+        let Ok(text) = String::from_utf8(mutated) else {
+            continue;
+        };
+        if let Some((mut cfg, _)) = salvage_toml::<Config>(&text) {
+            cfg.normalize();
+            assert!(toml::to_string_pretty(&cfg).is_ok());
+        }
+    }
 }

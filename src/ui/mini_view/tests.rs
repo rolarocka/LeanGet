@@ -32,6 +32,10 @@ fn item(status: DownloadStatus) -> DownloadItem {
         sha256_error: None,
         extract_error: None,
         post_extract_done: false,
+        extracted_dir: None,
+        extracted_dir_identity: None,
+        recycle_pending: false,
+        recycle_error: None,
     }
 }
 
@@ -379,6 +383,39 @@ fn adjusted_opacity_clamps_and_disables_at_full() {
     assert_eq!(adjusted_opacity(100, -5), (95, true));
     assert_eq!(adjusted_opacity(36, -5), (35, true));
     assert_eq!(adjusted_opacity(50, 0), (50, true));
+}
+
+#[test]
+fn compact_subtitle_keeps_failed_and_queued_visible() {
+    let failed = || {
+        item(DownloadStatus::Failed {
+            error: "boom".to_string(),
+        })
+    };
+    // Idle with failures/queue is not "Ready".
+    let idle = snapshot(vec![failed(), item(DownloadStatus::Queued)]);
+    assert_eq!(compact_subtitle(&idle, 0), "1 queued · 1 failed");
+    // Active downloads do not hide them either.
+    let active = snapshot(vec![
+        item(DownloadStatus::Downloading),
+        failed(),
+        failed(),
+        item(DownloadStatus::Queued),
+    ]);
+    assert_eq!(
+        compact_subtitle(&active, 1_048_576),
+        format!(
+            "{} · ETA {} · 1 queued · 2 failed",
+            format_speed(1_048_576),
+            format_eta(None)
+        )
+    );
+    // A second failure changes the visible text (notify gate).
+    let mut one = snapshot(vec![failed()]);
+    one.has_error = true;
+    let mut two = snapshot(vec![failed(), failed()]);
+    two.has_error = true;
+    assert!(mini_visible_changed(&one, &two));
 }
 
 #[test]

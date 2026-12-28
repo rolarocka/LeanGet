@@ -39,6 +39,10 @@ fn map_item(id: u64, status: DownloadStatus, filename: &str) -> Arc<DownloadItem
         sha256_error: None,
         extract_error: None,
         post_extract_done: false,
+        extracted_dir: None,
+        extracted_dir_identity: None,
+        recycle_pending: false,
+        recycle_error: None,
     })
 }
 
@@ -637,6 +641,7 @@ fn zip_entry(name: &str, method: u16, flags: u16, is_dir: bool) -> RemoteZipEntr
         uncompressed_size: 10,
         is_dir,
         is_symlink: false,
+        is_non_file: false,
         method,
         local_header_offset: 0,
         flags,

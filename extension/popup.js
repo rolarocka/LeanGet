@@ -359,7 +359,24 @@ async function initBatchGrabber(activeTab) {
     statusEl.textContent = "Scanning page…";
     try {
       const resp = await chrome.tabs.sendMessage(activeTab.id, { type: "collect_links" });
-      collected = Array.isArray(resp?.links) ? resp.links : [];
+      // The content-script reply is page-influenced input: keep only
+      // well-formed, bounded entries (string http(s) URL, capped label/name).
+      collected = (Array.isArray(resp?.links) ? resp.links : [])
+        .filter(
+          (l) =>
+            !!l &&
+            typeof l === "object" &&
+            typeof l.url === "string" &&
+            l.url.length <= 32768 &&
+            /^https?:\/\//i.test(l.url)
+        )
+        .slice(0, MAX_RENDER_LINKS)
+        .map((l) => ({
+          url: l.url,
+          label: typeof l.label === "string" ? Array.from(l.label).slice(0, 200).join("") : "",
+          ext: typeof l.ext === "string" ? l.ext.slice(0, 16).toLowerCase() : "",
+          name: typeof l.name === "string" ? Array.from(l.name).slice(0, 1024).join("") : "",
+        }));
       if (collected.length === 0) {
         panelEl.style.display = "none";
         statusEl.textContent = "No downloadable HTTP/HTTPS links found.";
@@ -398,12 +415,18 @@ async function initBatchGrabber(activeTab) {
       // ok:true and ok:false branches below append the suffix.
       const alreadyQueued =
         typeof resp?.alreadyQueuedCount === "number" && Number.isFinite(resp?.alreadyQueuedCount)
-          ? Math.max(0, Math.floor(resp.alreadyQueuedCount))
+          ? Math.min(chosen.length, Math.max(0, Math.floor(resp.alreadyQueuedCount)))
           : 0;
       const alreadySuffix = alreadyQueued > 0 ? ` (${alreadyQueued} already queued)` : "";
       if (resp && resp.ok === true) {
-        const total = resp.count ?? chosen.length;
-        const accepted = typeof resp.accepted === "number" ? resp.accepted : total;
+        const total =
+          typeof resp.count === "number" && Number.isFinite(resp.count)
+            ? Math.min(chosen.length, Math.max(0, Math.floor(resp.count)))
+            : chosen.length;
+        const accepted =
+          typeof resp.accepted === "number" && Number.isFinite(resp.accepted)
+            ? Math.min(total, Math.max(0, Math.floor(resp.accepted)))
+            : total;
         const hasDrops =
           (typeof resp.droppedLocal === "number" && resp.droppedLocal > 0) ||
           (typeof resp.droppedOverCap === "number" && resp.droppedOverCap > 0);
@@ -439,7 +462,9 @@ async function initBatchGrabber(activeTab) {
           for (const url of queued) selected.delete(url);
           renderLinks();
           const reported =
-            typeof resp.accepted === "number" ? resp.accepted : queued.length;
+            typeof resp.accepted === "number" && Number.isFinite(resp.accepted)
+              ? Math.min(chosen.length, Math.max(0, Math.floor(resp.accepted)))
+              : queued.length;
           const base = formatQueuedText(reported, resp.count, resp);
           statusEl.textContent = `${base}${alreadySuffix}${resp.error ? ` ${resp.error}` : ""} The rest stays selected.`;
         } else {

@@ -18,15 +18,33 @@
   const HOST_TEXT_MAX_CHARS = 200;
   function sanitizeHostText(raw) {
     if (typeof raw !== "string") return "";
-    return raw
-      .replace(/[\u0000-\u001f\u007f-\u009f\u061c\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g, "")
-      .slice(0, HOST_TEXT_MAX_CHARS);
+    // Cap by code point, not UTF-16 unit: slicing at 200 units could
+    // split a surrogate pair and leave a lone surrogate in the title.
+    return Array.from(
+      raw.replace(
+        /[\u0000-\u001f\u007f-\u009f\u061c\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g,
+        ""
+      )
+    )
+      .slice(0, HOST_TEXT_MAX_CHARS)
+      .join("");
   }
 
   // True when the answering app speaks a protocol newer than this extension:
   // its replies must not be presented (or acted on) as if they were current.
+  // Strictly typed: a string/float protocol is never "newer", it is invalid.
   function protocolTooNew(resp) {
     return Boolean(resp) && typeof resp.protocol === "number" && Number.isInteger(resp.protocol) && resp.protocol > PROTOCOL_VERSION;
+  }
+
+  // True when a reply carries a `protocol` field that is not a plausible
+  // version at all: a string ("1", "2"), a float (1.5), 0, a negative, NaN,
+  // null or a boolean. Such a reply must be rejected, never acted on as a
+  // current-protocol success. A *missing* field is not invalid: apps before
+  // 0.1.5 answer without `protocol` and stay usable (describeHost warns).
+  function protocolInvalid(resp) {
+    if (!resp || resp.protocol === undefined) return false;
+    return typeof resp.protocol !== "number" || !Number.isInteger(resp.protocol) || resp.protocol < 1;
   }
 
   // Popup status line for a ping reply. Apps before 0.1.5 answer without `protocol`.
@@ -46,11 +64,10 @@
       return { text: "Host offline", cls: "status err", title: error };
     }
     const version = sanitizeHostText(resp.app_version);
-    const protocol = resp.protocol;
     // A clean "Connected" needs a plausible protocol this extension speaks: an
     // integer in [1, PROTOCOL_VERSION]. Anything else is a warn, never clean.
-    if (typeof protocol !== "number" || !Number.isInteger(protocol) || protocol < 1) {
-      // Missing (pre-0.1.5), zero, negative or fractional: older/unknown host.
+    if (resp.protocol === undefined || protocolInvalid(resp)) {
+      // Missing (pre-0.1.5), string, zero, negative or fractional: older/unknown host.
       return {
         text: "Connected · update LeanGet",
         cls: "status warn",
@@ -90,7 +107,45 @@
     return true;
   }
 
-  const api = { PROTOCOL_VERSION, withVersion, describeHost, protocolTooNew, isAmbiguousExchangeTimeout, shouldResumePausedDownload };
+  // A native reply must be a plain object with a boolean `ok`; anything else
+  // (array, string, ok:"yes") is malformed and must never be acted on as a
+  // success. Counts, when present, are non-negative integers.
+  function isWellFormedResponse(resp) {
+    if (!resp || typeof resp !== "object" || Array.isArray(resp)) return false;
+    if (typeof resp.ok !== "boolean") return false;
+    if (resp.error !== undefined && resp.error !== null && typeof resp.error !== "string") return false;
+    for (const key of ["added", "failed", "already_queued_count", "alreadyQueuedCount"]) {
+      const value = resp[key];
+      if (value !== undefined && (!Number.isInteger(value) || value < 0)) return false;
+    }
+    return true;
+  }
+
+  const NATIVE_MESSAGE_CAP_BYTES = 256 * 1024;
+  // Single-message precheck: a payload over the native/pipe cap must be
+  // shrunk BEFORE dispatch (dropping cookies first, then referrer/UA, then
+  // capping the filename) or refused definitively — sending it anyway earns
+  // a host error after dispatch, which reads as ambiguous and strands the
+  // paused Chrome download. Returns the fitted payload, or null when even
+  // the bare URL cannot fit.
+  function fitNativePayload(payload, capBytes = NATIVE_MESSAGE_CAP_BYTES) {
+    const encoder = new TextEncoder();
+    const size = (value) => encoder.encode(JSON.stringify(value)).length;
+    let fitted = { ...payload };
+    if (typeof fitted.filename === "string" && fitted.filename.length > 1024) {
+      fitted.filename = Array.from(fitted.filename).slice(0, 1024).join("");
+    }
+    if (size(fitted) <= capBytes) return fitted;
+    for (const key of ["cookies", "referrer", "user_agent", "filename"]) {
+      if (fitted[key] !== undefined && fitted[key] !== null) {
+        fitted = { ...fitted, [key]: null };
+        if (size(fitted) <= capBytes) return fitted;
+      }
+    }
+    return null;
+  }
+
+  const api = { PROTOCOL_VERSION, withVersion, describeHost, protocolTooNew, protocolInvalid, isAmbiguousExchangeTimeout, shouldResumePausedDownload, isWellFormedResponse, fitNativePayload, NATIVE_MESSAGE_CAP_BYTES };
   root.LeanGetProtocol = api;
   if (typeof module !== "undefined" && module.exports) {
     module.exports = api;

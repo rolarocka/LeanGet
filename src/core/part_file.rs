@@ -148,8 +148,59 @@ pub(in crate::core) fn load_part_meta(path: &Path) -> Option<PartMeta> {
     // Resume metadata is a few KiB of JSON (≤64 segment records); never load
     // a huge/corrupt file whole, and reject absurd segment counts before
     // any downstream sort/partition work runs on them.
-    let raw = crate::io::atomic_fs::read_capped(path, 256 * 1024)?;
-    let mut meta: PartMeta = serde_json::from_slice(&raw).ok()?;
+    let raw = match crate::io::atomic_fs::read_capped(path, 256 * 1024) {
+        Some(raw) => raw,
+        None => {
+            // Missing meta is the normal fresh start (silent); a meta that
+            // exists but cannot be read (oversized, reparse-planted, locked)
+            // is corruption the user should be able to find in the log.
+            if path.symlink_metadata().is_ok() {
+                crate::io::diag::note(&format!(
+                    "discarding unreadable resume metadata for {}; starting fresh",
+                    path.display()
+                ));
+            }
+            return None;
+        }
+    };
+    let mut meta: PartMeta = match serde_json::from_slice(&raw) {
+        Ok(meta) => meta,
+        Err(err) => {
+            crate::io::diag::note(&format!(
+                "discarding corrupt resume metadata for {}: {err}; starting fresh",
+                path.display()
+            ));
+            return None;
+        }
+    };
+    // Integrity anchor over the stored form (sealed URL included), checked
+    // before any repair/unseal: a mismatch means the claimed segment
+    // offsets were corrupted or edited after the save, and resuming from
+    // them could publish a zero-filled hole as complete. Legacy metas
+    // without an anchor are accepted and re-anchored on the next save.
+    if !meta.integrity_ok() {
+        crate::io::diag::note(&format!(
+            "discarding resume metadata for {}: integrity anchor mismatch (corrupt segment offsets?); starting fresh",
+            path.display()
+        ));
+        return None;
+    }
+    // The anchor covers the stored (sealed) form only; in-memory metas
+    // carry no anchor, so equality/round-trip semantics stay unchanged
+    // and the next save re-anchors whatever it writes.
+    meta.integrity = None;
+    // Duplicate segment indices make the layout ambiguous even when the
+    // spans happen to tile; no writer produces them.
+    {
+        let mut seen = std::collections::HashSet::new();
+        if meta.segments.iter().any(|seg| !seen.insert(seg.index)) {
+            crate::io::diag::note(&format!(
+                "discarding resume metadata for {}: duplicate segment index; starting fresh",
+                path.display()
+            ));
+            return None;
+        }
+    }
     // LG-R13-012: drop only individually-invalid segment records
     // (`start > end`, or `downloaded` beyond the segment length incl. the
     // overflow case) and keep the valid ones, instead of discarding the
@@ -274,42 +325,17 @@ pub(in crate::core) async fn save_part_meta_presealed_async(
     .unwrap_or(false)
 }
 
-/// Returns the first component of `path` (final component first, then each
-/// ancestor) that is a symlink or reparse point, per
-/// [`is_reparse_or_symlink`](crate::core::archive::is_reparse_or_symlink).
-fn reparse_component(path: &Path) -> Option<PathBuf> {
-    path.ancestors()
-        .find(|&component| {
-            !component.as_os_str().is_empty()
-                && crate::core::archive::is_reparse_or_symlink(component)
-        })
-        .map(Path::to_path_buf)
-}
-
 /// Best-effort removal off the async worker threads.
 ///
-/// P2-3: refuses (logs, keeps the file) when the final component or any
-/// ancestor is a symlink/reparse point. Callers pass only LeanGet's own
-/// part/meta paths and, for `delete_target_on_remove`, the finished
-/// download itself — all expected to be regular files in the download
-/// folder. A plain final symlink would make `remove_file` unlink only the
-/// link (never its target), and a junction swapped in as an ancestor would
-/// redirect the removal into a foreign folder; in both cases the path no
-/// longer identifies the expected regular file, so fail closed instead of
-/// unlinking a swapped name and masking the identity change. Regular-file
-/// paths (the normal case, including the existing meta round-trip test)
-/// are unaffected.
+/// Identity-verified (`atomic_fs::remove_file_verified`): the parent
+/// directory is anchored and the file deleted through a handle that
+/// proved it lives directly in that directory and is not a planted
+/// final-component link. A legitimately junctioned download folder and
+/// cloud-placeholder files delete normally; a swapped ancestor or final
+/// symlink is refused and logged instead of unlinking through it.
 pub(in crate::core) async fn remove_file_async(path: PathBuf) {
     let _ = tokio::task::spawn_blocking(move || {
-        if let Some(component) = reparse_component(&path) {
-            crate::io::diag::note(&format!(
-                "refusing to remove {}: path component {} is a symlink or reparse point; keeping the file",
-                path.display(),
-                component.display()
-            ));
-            return;
-        }
-        let _ = fs::remove_file(path);
+        atomic_fs::remove_file_verified(&path);
     })
     .await;
 }
@@ -369,7 +395,7 @@ fn save_part_meta_owned_presealed(
         && stored.url == presealed.plain
     {
         stored.url = presealed.sealed.clone();
-        return encode_and_write_part_meta(path, &stored);
+        return encode_and_write_part_meta(path, &mut stored);
     }
     save_part_meta_with(path, stored, crate::io::dpapi::seal_for_storage)
 }
@@ -463,12 +489,16 @@ where
             return false;
         }
     };
-    encode_and_write_part_meta(path, &stored)
+    encode_and_write_part_meta(path, &mut stored)
 }
 
 /// Serializes and atomically writes a meta whose URL is already sealed.
-fn encode_and_write_part_meta(path: &Path, stored: &PartMeta) -> bool {
-    let bytes = match serde_json::to_vec(stored) {
+fn encode_and_write_part_meta(path: &Path, stored: &mut PartMeta) -> bool {
+    // Anchor the exact stored form (sealed URL) so load can prove the
+    // offsets it resumes from are the offsets this save claimed. Set in
+    // place on the caller's owned copy: still exactly one clone per save.
+    stored.integrity = Some(stored.compute_integrity());
+    let bytes = match serde_json::to_vec(&*stored) {
         Ok(bytes) => bytes,
         Err(err) => {
             note_throttled_save_failure(path, format!("failed to encode resume metadata: {err}"));
@@ -516,6 +546,7 @@ mod tests {
                 end: 511,
                 downloaded: 128,
             }],
+            integrity: None,
         }
     }
 
@@ -578,11 +609,14 @@ mod tests {
         let link_dir = dir.join("linkdir");
         std::os::windows::fs::symlink_dir(&real, &link_dir).expect("plant dir symlink");
 
+        // A junctioned ancestor is a legitimate download-folder spelling:
+        // the anchored, identity-verified delete removes exactly the named
+        // file inside the real directory (a swap after anchoring is what
+        // the anchor refuses, not the junction itself).
         remove_file_async(link_dir.join("download.bin")).await;
-        assert_eq!(
-            fs::read(&victim2).expect("read victim2"),
-            b"victim2",
-            "a file under a reparse ancestor must not be deleted through the link"
+        assert!(
+            !victim2.exists(),
+            "a file under a junctioned download folder must be removable"
         );
 
         let regular = dir.join("regular.bin");
@@ -1005,6 +1039,36 @@ mod tests {
                 downloaded: 128,
             }]
         );
+    }
+
+    #[test]
+    fn meta_integrity_anchor_rejects_tampered_offsets_and_accepts_legacy() {
+        let dir = temp_dir("integrity");
+        fs::create_dir_all(&dir).expect("mkdir");
+        let path = dir.join("download.leanget.meta");
+        let meta = sample_meta();
+        assert!(save_part_meta(&path, &meta));
+        assert_eq!(load_part_meta(&path), Some(meta.clone()));
+
+        // Tamper with the claimed progress after the save: the anchor must
+        // reject the meta instead of resuming into a hole.
+        let raw = fs::read_to_string(&path).expect("read meta");
+        assert!(raw.contains("integrity"), "anchor written: {raw}");
+        let tampered = raw.replace("\"downloaded\":128", "\"downloaded\":512");
+        assert_ne!(tampered, raw);
+        fs::write(&path, tampered).expect("tamper meta");
+        assert_eq!(load_part_meta(&path), None);
+
+        // Legacy meta without an anchor still loads (backward compatible).
+        let legacy = serde_json::to_string(&meta).expect("encode legacy");
+        assert!(!legacy.contains("integrity"));
+        fs::write(&path, legacy).expect("write legacy");
+        assert_eq!(load_part_meta(&path), Some(meta));
+
+        // Corrupt JSON is discarded (and diagnosed), never panics.
+        fs::write(&path, b"{not json").expect("write corrupt");
+        assert_eq!(load_part_meta(&path), None);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     /// AIO P2-1: a slow positional write holds the segment `bounds` lock. With both worker

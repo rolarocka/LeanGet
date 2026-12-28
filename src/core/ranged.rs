@@ -67,18 +67,64 @@ fn response_validator_missing(
 }
 
 /// LG-004: without a strong validator (ETag / Last-Modified) no ranged
-/// response can prove the representation stayed the same, so concurrent
-/// segments could splice changed same-size bytes. Fresh multi-segment
-/// downloads fall back to a single stream; a single segment, and any
-/// resumed download, keeps the ranged path (resumed bytes were already
+/// response can prove the representation stayed the same, so ranged bytes
+/// could splice a changed same-size file. That holds for a single segment
+/// too: its retry after a mid-transfer drop would splice the new
+/// representation onto the bytes already committed, with no `If-Range`
+/// ever sent. Every fresh validatorless download therefore falls back to
+/// a single stream restarting at byte 0, whatever the segment count. A
+/// resumed download keeps the ranged path (resumed bytes were already
 /// accepted under the strict total/validator checks, and a total
 /// mismatch there must keep failing instead of restarting).
-fn validatorless_multisegment_fallback(
-    validator: Option<&str>,
-    segment_count: usize,
-    had_progress: bool,
+fn validatorless_fresh_fallback(validator: Option<&str>, had_progress: bool) -> bool {
+    !had_progress && validator.is_none_or(|v| v.trim().is_empty())
+}
+
+/// True when any segment in the work table has committed bytes to the
+/// `.part`, including a sibling of the segment whose 206 is being checked
+/// and segments created by work-stealing. Once bytes are on disk, a 206
+/// that omits the `If-Range` validator must not splice into them, even
+/// when the requesting segment itself has downloaded nothing yet.
+fn any_segment_committed(segments: &[Arc<ActiveSegment>]) -> bool {
+    segments
+        .iter()
+        .any(|segment| segment.downloaded.load(Ordering::Relaxed) > 0)
+}
+
+/// True when `chunk_len` more body bytes would run past the length the
+/// 206 declared in its `Content-Range` (`end - start + 1`). Bytes beyond
+/// the declared end are not part of the announced range; accepting them
+/// would splice undeclared bytes into the `.part` at the range offset.
+fn body_exceeds_declared_range(
+    bytes_this_attempt: u64,
+    chunk_len: usize,
+    declared_range_len: u64,
 ) -> bool {
-    !had_progress && segment_count > 1 && validator.is_none_or(|v| v.trim().is_empty())
+    bytes_this_attempt
+        .checked_add(chunk_len as u64)
+        .is_none_or(|received| received > declared_range_len)
+}
+
+/// True when a single-stream chunk would push the received byte count
+/// (committed offset + in-flight write + buffered bytes + this chunk)
+/// past the known total. The transfer aborts on that chunk instead of
+/// writing an unbounded overlong body to disk and only failing the
+/// length check at EOF. An unknown total never triggers this.
+fn single_stream_exceeds_total(
+    known_total: Option<u64>,
+    committed_offset: u64,
+    pending_bytes: usize,
+    buffered_bytes: usize,
+    chunk_len: usize,
+) -> bool {
+    let Some(total) = known_total else {
+        return false;
+    };
+    committed_offset
+        .checked_add(pending_bytes as u64)
+        .and_then(|received| received.checked_add(buffered_bytes as u64))
+        .and_then(|received| received.checked_add(chunk_len as u64))
+        .is_none_or(|received| received > total)
 }
 
 /// Minimum size of the stolen half when rebalancing an unfinished segment to an idle worker.
@@ -108,6 +154,11 @@ pub(in crate::core) enum RangedOutcome {
         /// coordinator's re-probe), carried so the caller's rangeless retry GETs the fresh
         /// target instead of the stale `probe.final_url`.
         final_url: Option<Arc<str>>,
+        /// True when resumable progress existed at session start. The
+        /// caller must then keep .part/.meta and fail loudly instead of
+        /// discarding the partial data for a rangeless retry that may
+        /// itself fail (403/expired link) and leave nothing.
+        had_progress: bool,
     },
     Abort {
         abort: TaskAbort,
@@ -122,6 +173,9 @@ pub(in crate::core) struct RangedContext {
     pub(in crate::core) shared_file: Arc<File>,
     pub(in crate::core) cancel_rx: watch::Receiver<StopReason>,
     pub(in crate::core) live_bytes: Arc<AtomicU64>,
+    /// Target-directory identity captured at transfer start; periodic
+    /// meta saves refuse to recreate a renamed/deleted/swapped folder.
+    pub(in crate::core) expected_dir: Option<crate::io::win32_file::DirIdentity>,
 }
 
 /// LG-R12-004: shared redirect-target cell for one ranged session. Workers observe the final
@@ -779,6 +833,7 @@ impl DownloadEngine {
             shared_file,
             cancel_rx,
             live_bytes,
+            expected_dir,
         } = context;
         // P-02: seal the meta URL once for the whole session; periodic saves reuse the
         // ciphertext instead of one DPAPI/LSASS RPC per tick. A failed seal degrades to the
@@ -840,17 +895,17 @@ impl DownloadEngine {
         // meta right before starting the workers).
         let had_progress = meta.segments.iter().any(|segment| segment.downloaded > 0);
         // LG-004: no strong validator means a changed same-size file cannot
-        // be detected between segments; restart as a single stream instead
-        // of splicing unverifiable bytes into the .part. Fresh starts only:
-        // a resumed download with progress must keep failing on a total
-        // mismatch (RB-20) instead of discarding the partial data through
-        // this fallback.
-        if validatorless_multisegment_fallback(
-            validator.as_deref(),
-            meta.segments.len(),
-            had_progress,
-        ) {
-            return Err(RangedOutcome::RestartSingleStream { final_url: None });
+        // be detected between ranged responses; restart as a single stream
+        // from byte 0 instead of splicing unverifiable bytes into the
+        // .part. This includes a fresh single segment, whose retry would
+        // splice just the same. Fresh starts only: a resumed download with
+        // progress must keep failing on a total mismatch (RB-20) instead
+        // of discarding the partial data through this fallback.
+        if validatorless_fresh_fallback(validator.as_deref(), had_progress) {
+            return Err(RangedOutcome::RestartSingleStream {
+                final_url: None,
+                had_progress: false,
+            });
         }
         let expected_total = meta.total_bytes;
         // RB-20: only a fresh start (no saved progress) may adopt a differing 206 total by
@@ -1031,14 +1086,15 @@ impl DownloadEngine {
                         // by the segment length, so this cannot loop forever.
                         let downloaded_before = seg.downloaded.load(Ordering::Relaxed);
                         // Total bytes this attempt may accept for the requested range. Combined
-                        // with `seg.len` (which a work-steal can shrink) it caps every chunk.
+                        // with `seg.len` (which a work-steal can shrink) and the declared
+                        // Content-Range length it caps every chunk.
                         let segment_len = end_offset
                             .saturating_sub(request_offset)
                             .saturating_add(1);
 
                         let attempt_outcome: Result<(), AttemptFailure> = async {
                             enum HeaderOutcome {
-                                Stopped(StopReason),
+                                Stopped(Option<StopReason>),
                                 SiblingRestarted,
                                 TimedOut,
                                 Response(Result<Response, RedirectError>),
@@ -1049,68 +1105,78 @@ impl DownloadEngine {
                             if *seg_restart.borrow() {
                                 return Err(AttemptFailure::Fatal(SegmentErr::SiblingRestarted));
                             }
-                            let header_outcome = tokio::select! {
-                                biased;
-                                _ = seg_cancel.changed() => {
-                                    HeaderOutcome::Stopped(*seg_cancel.borrow())
-                                }
-                                _ = seg_restart.changed() => {
-                                    HeaderOutcome::SiblingRestarted
-                                }
-                                result = tokio::time::timeout(
-                                    header_timeout,
-                                    send_with_origin_guarded_redirects(&client, req),
-                                ) => {
-                                    match result {
-                                        Ok(response) => HeaderOutcome::Response(response),
-                                        Err(_) => HeaderOutcome::TimedOut,
+                            // Only Pause/CancelRemove stop the attempt: a
+                            // transition to Running/CancelPostProcessing (or a
+                            // dropped cancel sender) re-enters the select. The
+                            // request future and its deadline live outside the
+                            // loop, so re-entering neither restarts the request
+                            // nor extends the header timeout.
+                            let request = send_with_origin_guarded_redirects(&client, req);
+                            tokio::pin!(request);
+                            let deadline = tokio::time::Instant::now() + header_timeout;
+                            let mut cancel_alive = true;
+                            let resp = loop {
+                                let header_outcome = tokio::select! {
+                                    biased;
+                                    changed = seg_cancel.changed(), if cancel_alive => {
+                                        HeaderOutcome::Stopped(
+                                            changed.ok().map(|()| *seg_cancel.borrow()),
+                                        )
                                     }
-                                }
-                            };
-                            let resp = match header_outcome {
-                                HeaderOutcome::Stopped(StopReason::Pause) => {
-                                    return Err(AttemptFailure::Fatal(SegmentErr::Paused));
-                                }
-                                HeaderOutcome::Stopped(StopReason::CancelRemove) => {
-                                    return Err(AttemptFailure::Fatal(SegmentErr::Removed));
-                                }
-                                HeaderOutcome::Stopped(
-                                    StopReason::Running | StopReason::CancelPostProcessing,
-                                ) => {
-                                    return Err(AttemptFailure::Fatal(SegmentErr::Failed(
-                                        "download stop state changed unexpectedly".to_string(),
-                                    )));
-                                }
-                                HeaderOutcome::SiblingRestarted => {
-                                    return Err(AttemptFailure::Fatal(
-                                        SegmentErr::SiblingRestarted,
-                                    ));
-                                }
-                                HeaderOutcome::TimedOut => {
-                                    return Err(AttemptFailure::Retry {
-                                        msg: format!(
-                                            "request header timeout after {}s",
-                                            header_timeout.as_secs()
-                                        ),
-                                        delay: None,
-                                    });
-                                }
-                                HeaderOutcome::Response(Ok(response)) => {
-                                    // LG-R12-004: publish the final URL of every response
-                                    // before any status branch acts on it. LG-R14-P3: tagged
-                                    // with this attempt's generation; ignored if a coordinator
-                                    // re-probe refreshed the target in the meantime.
-                                    redirect_cell.observe(
-                                        Arc::from(response.url().as_str()),
-                                        attempt_generation,
-                                    );
-                                    response
-                                }
-                                HeaderOutcome::Response(Err(err)) => {
-                                    return Err(AttemptFailure::Retry {
-                                        msg: err.to_string(),
-                                        delay: None,
-                                    });
+                                    _ = seg_restart.changed() => {
+                                        HeaderOutcome::SiblingRestarted
+                                    }
+                                    result = tokio::time::timeout_at(deadline, &mut request) => {
+                                        match result {
+                                            Ok(response) => HeaderOutcome::Response(response),
+                                            Err(_) => HeaderOutcome::TimedOut,
+                                        }
+                                    }
+                                };
+                                match header_outcome {
+                                    HeaderOutcome::Stopped(Some(StopReason::Pause)) => {
+                                        return Err(AttemptFailure::Fatal(SegmentErr::Paused));
+                                    }
+                                    HeaderOutcome::Stopped(Some(StopReason::CancelRemove)) => {
+                                        return Err(AttemptFailure::Fatal(SegmentErr::Removed));
+                                    }
+                                    HeaderOutcome::Stopped(None) => {
+                                        cancel_alive = false;
+                                    }
+                                    HeaderOutcome::Stopped(Some(
+                                        StopReason::Running | StopReason::CancelPostProcessing,
+                                    )) => {}
+                                    HeaderOutcome::SiblingRestarted => {
+                                        return Err(AttemptFailure::Fatal(
+                                            SegmentErr::SiblingRestarted,
+                                        ));
+                                    }
+                                    HeaderOutcome::TimedOut => {
+                                        return Err(AttemptFailure::Retry {
+                                            msg: format!(
+                                                "request header timeout after {}s",
+                                                header_timeout.as_secs()
+                                            ),
+                                            delay: None,
+                                        });
+                                    }
+                                    HeaderOutcome::Response(Ok(response)) => {
+                                        // LG-R12-004: publish the final URL of every response
+                                        // before any status branch acts on it. LG-R14-P3: tagged
+                                        // with this attempt's generation; ignored if a coordinator
+                                        // re-probe refreshed the target in the meantime.
+                                        redirect_cell.observe(
+                                            Arc::from(response.url().as_str()),
+                                            attempt_generation,
+                                        );
+                                        break response;
+                                    }
+                                    HeaderOutcome::Response(Err(err)) => {
+                                        return Err(AttemptFailure::Retry {
+                                            msg: err.to_string(),
+                                            delay: None,
+                                        });
+                                    }
                                 }
                             };
 
@@ -1280,7 +1346,24 @@ impl DownloadEngine {
                             // An end past the requested segment end is tolerated (AR-012,
                             // pinned by tests): the write loop caps every chunk at the
                             // segment remaining, so surplus bytes are sliced off instead
-                            // of splicing into neighbouring segments.
+                            // of splicing into neighbouring segments. The body itself
+                            // must still stay inside the declared range, though: a
+                            // Content-Length or chunked body longer than
+                            // `end - start + 1` is a protocol error, never spliced.
+                            // The strict parse above guarantees `range_end` is present;
+                            // the fallback keeps the old segment cap if that changes.
+                            let declared_range_len = range_end.map_or(segment_len, |end| {
+                                end.saturating_sub(start).saturating_add(1)
+                            });
+                            if resp
+                                .content_length()
+                                .is_some_and(|len| len > declared_range_len)
+                            {
+                                return Err(AttemptFailure::Fatal(SegmentErr::Failed(
+                                    "server sent a body longer than its declared Content-Range"
+                                        .to_string(),
+                                )));
+                            }
                             // If-Range was sent, but a non-conforming server
                             // can still answer 206 for a changed file of the
                             // same size: compare its validator with ours.
@@ -1304,10 +1387,20 @@ impl DownloadEngine {
                                     SegmentErr::RestartSingleStream,
                                 ));
                             }
-                            // RB-24: a resume/retry with bytes already on disk requires the 206
-                            // to repeat the strong validator sent in If-Range; otherwise the
-                            // server may have ignored If-Range and spliced a changed file.
-                            if (had_progress || seg.downloaded.load(Ordering::Relaxed) > 0)
+                            // RB-24: once any segment has committed bytes to the .part, a
+                            // 206 must repeat the strong validator sent in If-Range;
+                            // otherwise the server may have ignored If-Range and spliced
+                            // a changed file. The check covers siblings too: this
+                            // segment may still be at zero while another segment's
+                            // committed bytes are already on disk. A poisoned table
+                            // lock fails closed (validator required).
+                            let any_committed = match table.lock() {
+                                Ok(work) => any_segment_committed(&work.segments),
+                                Err(poisoned) => {
+                                    any_segment_committed(&poisoned.into_inner().segments)
+                                }
+                            };
+                            if (had_progress || any_committed)
                                 && response_validator_missing(
                                     validator.as_deref(),
                                     response_etag,
@@ -1340,11 +1433,18 @@ impl DownloadEngine {
                             // drains) never trips the idle bound. Semantics unchanged.
                             let mut idle_sleep =
                                 Box::pin(tokio::time::sleep(read_idle_timeout));
+                            // Only real progress re-arms the idle bound: a
+                            // server dripping empty chunks forever must
+                            // still trip the read-idle timeout.
+                            let mut progress_since_idle_arm = true;
 
                             loop {
-                                idle_sleep
-                                    .as_mut()
-                                    .reset(tokio::time::Instant::now() + read_idle_timeout);
+                                if progress_since_idle_arm {
+                                    idle_sleep.as_mut().reset(
+                                        tokio::time::Instant::now() + read_idle_timeout,
+                                    );
+                                    progress_since_idle_arm = false;
+                                }
                                 tokio::select! {
                                     biased;
                                     _ = seg_cancel.changed() => {
@@ -1409,6 +1509,7 @@ impl DownloadEngine {
                                         if chunk.is_empty() {
                                             continue;
                                         }
+                                        progress_since_idle_arm = true;
                                         if healthy_guard.is_none() {
                                             healthy_guard = Some(HealthyGuard::enter(&healthy));
                                         }
@@ -1453,6 +1554,37 @@ impl DownloadEngine {
                                             ));
                                         }
 
+                                        // A chunk that runs past the declared Content-Range
+                                        // end is a protocol error: commit the declared
+                                        // bytes received so far, then fail instead of
+                                        // splicing the undeclared surplus into the .part.
+                                        // (A declared Content-Length over the range length
+                                        // was already rejected at the headers; this covers
+                                        // chunked or otherwise undeclared bodies.)
+                                        if body_exceeds_declared_range(
+                                            bytes_this_attempt,
+                                            chunk.len(),
+                                            declared_range_len,
+                                        ) {
+                                            drain_pending_write(&mut pending, &mut spare_buf)
+                                                .await
+                                                .map_err(AttemptFailure::Fatal)?;
+                                            flush_segment_buf(
+                                                &file,
+                                                &seg,
+                                                &mut write_buf,
+                                                &total_live,
+                                            )
+                                            .await
+                                            .map_err(AttemptFailure::Fatal)?;
+                                            return Err(AttemptFailure::Fatal(
+                                                SegmentErr::Failed(
+                                                    "server sent a body longer than its declared Content-Range"
+                                                        .to_string(),
+                                                ),
+                                            ));
+                                        }
+
                                         // Slice the transport chunk into the bounded write
                                         // buffer: a huge chunk must not grow it past
                                         // WRITE_BUF_BYTES. The per-attempt cap is computed
@@ -1464,7 +1596,8 @@ impl DownloadEngine {
                                             .len
                                             .load(Ordering::Acquire)
                                             .saturating_sub(downloaded_before)
-                                            .min(segment_len);
+                                            .min(segment_len)
+                                            .min(declared_range_len);
                                         let remaining_in_seg =
                                             accepted_limit.saturating_sub(bytes_this_attempt);
                                         let to_copy = chunk.len().min(remaining_in_seg as usize);
@@ -1498,7 +1631,8 @@ impl DownloadEngine {
                                                     .len
                                                     .load(Ordering::Acquire)
                                                     .saturating_sub(downloaded_before)
-                                                    .min(segment_len);
+                                                    .min(segment_len)
+                                                    .min(declared_range_len);
                                                 if prev_done {
                                                     // The previous write reached the segment
                                                     // end; the bytes buffered now lie beyond it.
@@ -1687,6 +1821,36 @@ impl DownloadEngine {
                     if !meta.segments_form_partition() {
                         continue;
                     }
+                    // Target folder renamed/deleted/junction-swapped
+                    // mid-transfer: writing meta by path would recreate
+                    // the old folder and split it from the .part (which
+                    // lives in the renamed folder via its open handle).
+                    // Skip the save; finalize detects the identity change
+                    // and fails loudly with the partial data kept.
+                    let dir_unchanged = match expected_dir {
+                        Some(expected) => {
+                            let parent = item
+                                .target_path
+                                .parent()
+                                .filter(|parent| !parent.as_os_str().is_empty())
+                                .map(std::path::Path::to_path_buf)
+                                .unwrap_or_else(|| std::path::PathBuf::from("."));
+                            tokio::task::spawn_blocking(move || {
+                                crate::io::win32_file::dir_identity(&parent)
+                                    == Some(expected)
+                            })
+                            .await
+                            .unwrap_or(false)
+                        }
+                        None => true,
+                    };
+                    if !dir_unchanged {
+                        crate::io::diag::note(&format!(
+                            "target folder for download {:?} changed during the transfer; skipping resume-metadata save instead of recreating it",
+                            item.id
+                        ));
+                        continue;
+                    }
                     if sync_part_file(&shared_file).await
                         && save_part_meta_presealed_async(
                             item.meta_path.clone(),
@@ -1814,6 +1978,7 @@ impl DownloadEngine {
         if total_conflict {
             return Err(RangedOutcome::RestartSingleStream {
                 final_url: redirect_cell.outcome_final_url(coordinator_fresh),
+                had_progress,
             });
         }
 
@@ -1899,7 +2064,16 @@ impl DownloadEngine {
             item.supports_ranges = false;
             self.sync_item_metadata(item);
         }
+        // The total this stream may not exceed: the response Content-Length
+        // when present, otherwise the probed total already on the item (a
+        // chunked body longer than that must abort mid-stream instead of
+        // filling the disk until EOF). `None` means no bound is known.
+        let known_total = item.total_bytes;
 
+        // The response passed its checks and is about to replace the
+        // .part: only now may the resume meta go (a 403/failed restart
+        // before this point kept .part/.meta intact).
+        remove_file_async(item.meta_path.clone()).await;
         // Opening/truncating the part file is blocking disk I/O: keep it off the runtime just like
         // the ranged path, which reserves files through `spawn_blocking`.
         let part_path = item.part_path.clone();
@@ -1930,6 +2104,8 @@ impl DownloadEngine {
         // select entry like the old per-iteration timeout, so chunk
         // processing between iterations never trips the idle bound.
         let mut idle_sleep = Box::pin(tokio::time::sleep(self.read_idle_timeout));
+        // Only real progress re-arms the idle bound (empty-chunk drip).
+        let mut progress_since_idle_arm = true;
 
         loop {
             // P-14: commit a finished in-flight write as soon as it lands instead of waiting for
@@ -1947,9 +2123,12 @@ impl DownloadEngine {
                 )
                 .await?;
             }
-            idle_sleep
-                .as_mut()
-                .reset(tokio::time::Instant::now() + self.read_idle_timeout);
+            if progress_since_idle_arm {
+                idle_sleep
+                    .as_mut()
+                    .reset(tokio::time::Instant::now() + self.read_idle_timeout);
+                progress_since_idle_arm = false;
+            }
             tokio::select! {
                 biased;
                 _ = cancel_watch.changed() => {
@@ -2008,6 +2187,7 @@ impl DownloadEngine {
                     if chunk.is_empty() {
                         continue;
                     }
+                    progress_since_idle_arm = true;
                     let _ = self
                         .throttle
                         .acquire_unless(chunk.len(), stop_requested(&mut cancel_watch))
@@ -2042,6 +2222,33 @@ impl DownloadEngine {
                             return Err(TaskAbort::Removed);
                         }
                         StopReason::Running | StopReason::CancelPostProcessing => {}
+                    }
+                    // Abort as soon as the body runs past the known total:
+                    // writing it all out and failing the EOF length check
+                    // would let a lying or endless chunked body fill the
+                    // disk. The bytes up to the total stay committed, the
+                    // overlong chunk is never written.
+                    if single_stream_exceeds_total(
+                        known_total,
+                        offset,
+                        pending.as_ref().map_or(0, |write| write.bytes),
+                        write_buf.len(),
+                        chunk.len(),
+                    ) {
+                        drain_and_flush_single_stream(
+                            &file,
+                            &mut pending,
+                            &mut write_buf,
+                            &mut spare_buf,
+                            &mut offset,
+                            live_bytes,
+                        )
+                        .await?;
+                        item.downloaded_bytes = offset;
+                        return Err(TaskAbort::Failed(format!(
+                            "server sent more bytes than the announced total of {} bytes",
+                            known_total.unwrap_or_default()
+                        )));
                     }
                     // Same bounded slicing as the ranged path.
                     let mut copied = 0usize;

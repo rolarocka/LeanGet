@@ -38,37 +38,112 @@ impl ZoneMark {
 /// the extraction published a folder, but it is not a complete copy of the
 /// archive, so callers must surface the count and must not recycle the
 /// original archive as if everything had landed.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(in crate::core) struct ExtractOutcome {
     pub(in crate::core) extracted: bool,
     pub(in crate::core) skipped_entries: usize,
+    /// Published extraction folder + its identity, so the row can record
+    /// exactly what it created (remove-with-delete cleans it up, identity
+    /// checked, instead of leaving extract rests behind).
+    pub(in crate::core) dest_root: Option<PathBuf>,
+    pub(in crate::core) dest_identity: Option<crate::io::atomic_fs::FileIdentity>,
+    /// Files whose Mark-of-the-Web could not be applied (non-fatal
+    /// extensions / ADS-impossible volumes). Surfaced to the user instead
+    /// of only the diag log, so an unmarked extraction never looks marked.
+    pub(in crate::core) motw_failures: usize,
+}
+
+/// `true` when a missing Mark-of-the-Web must fail closed for `path`:
+/// executable/script extensions (see `is_executable_extension`) plus
+/// active-content and container formats whose opener would otherwise lose
+/// the SmartScreen / Protected View / MOTW-propagation warning the archive
+/// or download itself carries — HTML/SVG (script in the browser), Office
+/// and OpenDocument files (macros, external links, Protected View),
+/// archives and app-installer packages (nested payloads inherit the mark
+/// only when the container carries it). Dot-only names (`.html`) count,
+/// mirroring `is_executable_extension`.
+fn motw_fail_closed_extension(path: &Path) -> bool {
+    if crate::io::atomic_fs::is_executable_extension(path) {
+        return true;
+    }
+    let ext = match path
+        .extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+    {
+        Some(ext) => ext,
+        None => {
+            let Some(name) = path.file_name().map(|n| n.to_string_lossy()) else {
+                return false;
+            };
+            let Some(suffix) = name.strip_prefix('.') else {
+                return false;
+            };
+            if suffix.contains('.') {
+                return false;
+            }
+            suffix.to_ascii_lowercase()
+        }
+    };
+    matches!(
+        ext.as_str(),
+        // Browser active content.
+        "html" | "htm" | "shtml" | "xhtml" | "mhtml" | "mht" | "svg" | "xsl" | "xslt"
+        // Office / OpenDocument / rich-text active content.
+        | "doc" | "docx" | "dot" | "xls" | "xlsx" | "xlt" | "ppt" | "pptx" | "pot" | "pps"
+        | "ppsx" | "rtf" | "odt" | "ods" | "odp" | "one" | "pub"
+        // Containers / installers whose payloads rely on MOTW propagation.
+        | "zip" | "cab" | "rar" | "7z" | "tar" | "gz" | "tgz" | "bz2" | "xz" | "zst"
+        | "appinstaller"
+    )
+}
+
+/// Whether a persistent Mark-of-the-Web failure for `ext_path` is fatal:
+/// fail-closed extensions on a volume that can carry named streams.
+/// `ads_impossible` (FAT32/exFAT) downgrades every extension to
+/// best-effort-with-log; see `apply_motw_with_retry`.
+fn motw_failure_is_fatal(ext_path: &Path, ads_impossible: bool) -> bool {
+    motw_fail_closed_extension(ext_path) && !ads_impossible
 }
 
 /// Applies Mark-of-the-Web once, retrying once after 100 ms for transient
-/// AV/indexer locks. Executable extensions (checked against `ext_path`) fail
-/// closed; other files log via `diag` and succeed so non-NTFS targets keep
+/// AV/indexer locks. Executable and active-content extensions (checked
+/// against `ext_path`, see [`motw_fail_closed_extension`]) fail closed;
+/// other files log via `diag` and succeed so non-NTFS targets keep
 /// working. Call only from a blocking thread.
+/// Returns `Ok(true)` when the mark was applied, `Ok(false)` when it was
+/// skipped best-effort (caller counts/surfaces the warning), `Err` when a
+/// fail-closed extension could not be marked.
 pub(in crate::core) fn apply_motw_with_retry<F>(
     ext_path: &Path,
     log_label: &str,
     mut apply: F,
-) -> Result<(), String>
+) -> Result<bool, String>
 where
     F: FnMut() -> Result<(), String>,
 {
     if apply().is_ok() {
-        return Ok(());
+        return Ok(true);
     }
     std::thread::sleep(std::time::Duration::from_millis(100));
     if let Err(err) = apply() {
-        if crate::io::atomic_fs::is_executable_extension(ext_path) {
+        // LG-R22: on a volume that cannot carry named streams at all
+        // (FAT32/exFAT download folder) no retry can ever succeed, so
+        // failing closed would block every executable/Office/container
+        // download and extraction on that volume permanently. There the
+        // mark is best-effort by necessity (AGENTS.md) and the miss is
+        // logged, never silent. Unknown/supporting volumes keep the
+        // fail-closed rule (transient AV locks, tampering).
+        let ads_impossible =
+            crate::io::atomic_fs::volume_supports_named_streams(ext_path) == Some(false);
+        if motw_failure_is_fatal(ext_path, ads_impossible) {
             return Err(format!("Mark-of-the-Web could not be applied: {err}"));
         }
         crate::io::diag::note(&format!(
             "Mark-of-the-Web skipped for {log_label} after retry: {err}"
         ));
+        return Ok(false);
     }
-    Ok(())
+    Ok(true)
 }
 
 /// Returns `true` when `path` is a symbolic link or (on Windows) any NTFS
@@ -100,6 +175,13 @@ pub(in crate::core) fn is_reparse_or_symlink(path: &Path) -> bool {
 /// (`safe_archive_target`), so the normal path reaches `root` exactly, and any other
 /// termination means the path is not represented below `root` at all.
 pub(in crate::core) fn ancestors_reparse_free(root: &Path, path: &Path) -> bool {
+    // The root itself is checked too: a staging/destination root swapped
+    // for a junction after creation must not pass just because the walk
+    // stops AT the root (the handle final-path check canonicalizes the
+    // root, so it would happily verify files inside the junction target).
+    if is_reparse_or_symlink(root) {
+        return false;
+    }
     let Some(mut current) = path.parent().map(Path::to_path_buf) else {
         return false;
     };
@@ -192,6 +274,9 @@ pub(in crate::core) fn delete_file_via_handle(file: &File) -> bool {
 /// re-check in [`ancestors_reparse_free`] instead (full closure there would need
 /// handle-relative opens).
 pub(in crate::core) fn verify_handle_inside_root(file: &File, root: &Path) -> bool {
+    if is_reparse_or_symlink(root) {
+        return false;
+    }
     #[cfg(windows)]
     let inside = crate::io::atomic_fs::final_path_inside_root(file, root);
     #[cfg(not(windows))]
@@ -210,12 +295,16 @@ fn verify_handle_inside_root_windows(file: &File, root: &Path) -> bool {
     let Ok(final_root) = fs::canonicalize(root) else {
         return false;
     };
-    let root_text = final_root
-        .to_string_lossy()
-        .trim_end_matches('\\')
-        .to_lowercase();
-    let file_text = final_file.to_lowercase();
-    file_text.starts_with(&root_text) && file_text[root_text.len()..].starts_with('\\')
+    // NTFS case-fold (not plain lowercase: ς/σ and ſ/S alias on disk) and a
+    // strip_prefix boundary check, so a fold that changes byte length
+    // (ſ -> s) can never slice mid-character.
+    let root_text = crate::core::filename::ntfs_casefold_key(
+        final_root.to_string_lossy().trim_end_matches('\\'),
+    );
+    let file_text = crate::core::filename::ntfs_casefold_key(&final_file);
+    file_text
+        .strip_prefix(&root_text)
+        .is_some_and(|rest| rest.starts_with('\\'))
 }
 
 /// Creates `path` for an extracted entry and marks it before any byte is written, so a file
@@ -225,11 +314,13 @@ fn verify_handle_inside_root_windows(file: &File, root: &Path) -> bool {
 /// the create and the created handle's final path is verified below `root` before anything
 /// touches the file, so a junction swapped in during extraction cannot redirect the write.
 /// A Mark-of-the-Web failure is logged, not fatal: non-NTFS targets cannot carry ADS at all.
+/// Returns the created file plus whether its Mark-of-the-Web was skipped
+/// best-effort (counted into the outcome warning, never silent).
 fn create_extracted_file(
     path: &Path,
     root: &Path,
     zone: Option<&ZoneMark>,
-) -> Result<File, String> {
+) -> Result<(File, bool), String> {
     if !ancestors_reparse_free(root, path) {
         return Err(
             "extraction path contains a symbolic link; refusing to write through it".to_string(),
@@ -252,29 +343,76 @@ fn create_extracted_file(
                 .to_string(),
         );
     }
+    let mut motw_failed = false;
     if let Some(zone) = zone {
-        apply_motw_with_retry(path, &path.display().to_string(), || {
+        motw_failed = !apply_motw_with_retry(path, &path.display().to_string(), || {
             zone.apply_to_file(&file, path)
         })?;
     }
-    Ok(file)
+    Ok((file, motw_failed))
 }
 
-/// First of `<name>`, `<name> (1)`, `<name> (2)` ... below `parent` that does not exist yet, so
-/// extraction never writes into (and overwrites files of) an existing folder. Fails closed if
-/// every candidate is already taken (LG-009).
+/// Per-entry uncompressed cap and decompression-ratio cap, on top of the
+/// total budget: one entry may not claim/write more than 4 GiB, and an
+/// entry expanding beyond 200:1 (past a 10 MiB floor + 1 MiB slack for
+/// small highly-compressible files) is a decompression bomb, not a file.
+pub(in crate::core) const MAX_ENTRY_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+const MAX_EXPANSION_RATIO: u64 = 200;
+
+pub(in crate::core) fn entry_expansion_plausible(
+    uncompressed: u64,
+    compressed: Option<u64>,
+) -> bool {
+    if uncompressed > MAX_ENTRY_BYTES {
+        return false;
+    }
+    match compressed {
+        Some(compressed) if uncompressed > 10 * 1024 * 1024 => {
+            uncompressed
+                <= compressed
+                    .saturating_mul(MAX_EXPANSION_RATIO)
+                    .saturating_add(1024 * 1024)
+        }
+        _ => true,
+    }
+}
+
+/// Counts one extraction produced: skipped entries, MOTW warnings, and
+/// files actually written (zero files = empty/non-file archive, which must
+/// not publish an empty folder or get the original recycled).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ExtractCounts {
+    skipped: usize,
+    motw_failures: usize,
+    files: usize,
+}
+
+/// First of `<name>`, `<name> (1)`, `<name> (2)` ... below `parent` whose name is not taken
+/// yet (a broken symlink counts as taken), so extraction never writes into (and overwrites
+/// files of) an existing folder. Fails closed if every candidate is already taken (LG-009).
 pub(in crate::core) fn unique_dir(parent: &Path, name: &str) -> Result<PathBuf, String> {
     unique_dir_with_limit(parent, name, 10_000)
 }
 
+/// `true` when `path`'s name is taken: anything `symlink_metadata` can see
+/// (a broken symlink included — `exists()` reports it as absent and would
+/// hand the name out as free), plus any metadata error other than
+/// not-found, which fails closed instead of guessing the name is free.
+fn path_name_taken(path: &Path) -> bool {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => true,
+        Err(err) => err.kind() != std::io::ErrorKind::NotFound,
+    }
+}
+
 fn unique_dir_with_limit(parent: &Path, name: &str, max_suffix: u32) -> Result<PathBuf, String> {
     let first = parent.join(name);
-    if std::fs::symlink_metadata(&first).is_err() {
+    if !path_name_taken(&first) {
         return Ok(first);
     }
     for idx in 1..max_suffix {
         let next = parent.join(format!("{name} ({idx})"));
-        if !next.exists() {
+        if !path_name_taken(&next) {
             return Ok(next);
         }
     }
@@ -335,18 +473,26 @@ pub(in crate::core) fn archive_dest_root(archive_path: &Path) -> Result<PathBuf,
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| "extracted".to_string())
         });
+    // Stem sanitize/CON: `CON.zip`, `.zip` (empty stem), trailing dots or
+    // ADS colons must never become the destination folder name verbatim.
+    let stem = if stem.trim().is_empty() {
+        "extracted".to_string()
+    } else {
+        sanitize_windows_filename(stem.trim())
+    };
     unique_dir(
         archive_path.parent().unwrap_or_else(|| Path::new(".")),
         &stem,
     )
 }
 
-/// Returns `path`, or the first `name (n).ext` sibling that does not exist yet. Extraction uses
+/// Returns `path`, or the first `name (n).ext` sibling whose name is not taken yet (a broken
+/// symlink counts as taken). Extraction uses
 /// this before creating a file so two archive entries that sanitize to the same Windows name
 /// (for example `CON` and `_CON`, or `a:b` and `a_b`) land under distinct targets instead of the
 /// second silently overwriting the first.
 fn unique_extracted_target(path: &Path) -> Option<PathBuf> {
-    if !path.exists() {
+    if !path_name_taken(path) {
         return Some(path.to_path_buf());
     }
     let file_name = path.file_name()?.to_string_lossy().into_owned();
@@ -361,7 +507,7 @@ fn unique_extracted_target(path: &Path) -> Option<PathBuf> {
             None => format!("{stem} ({idx})"),
         };
         let candidate = parent.join(candidate_name);
-        if !candidate.exists() {
+        if !path_name_taken(&candidate) {
             return Some(candidate);
         }
     }
@@ -483,7 +629,19 @@ pub(in crate::core) fn extract_tar_reader<R: std::io::Read>(
     zone: Option<&ZoneMark>,
     cancelled: &AtomicBool,
 ) -> Result<usize, String> {
+    Ok(extract_tar_reader_counted(reader, dest_root, limits, zone, cancelled, None)?.skipped)
+}
+
+fn extract_tar_reader_counted<R: std::io::Read>(
+    reader: R,
+    dest_root: &Path,
+    limits: ExtractLimits,
+    zone: Option<&ZoneMark>,
+    cancelled: &AtomicBool,
+    compressed_len: Option<u64>,
+) -> Result<ExtractCounts, String> {
     let mut archive = Archive::new(reader);
+    let mut counts = ExtractCounts::default();
     let mut skipped_entries = 0usize;
     let entries = archive.entries().map_err(|e| e.to_string())?;
     let mut entry_count = 0usize;
@@ -530,23 +688,58 @@ pub(in crate::core) fn extract_tar_reader<R: std::io::Read>(
                     rel.to_string_lossy()
                 )
             })?;
-            let mut out_file = create_extracted_file(&target, dest_root, zone)?;
-            let mut out_buf = BufWriter::with_capacity(256 * 1024, &mut out_file);
-            copy_entry_bounded(
-                &mut entry,
-                &mut out_buf,
-                &mut remaining,
-                &rel.to_string_lossy(),
-                cancelled,
-                &mut copy_scratch,
-            )?;
-            out_buf.flush().map_err(|e| e.to_string())?;
+            // Per-entry cap from the header, enforced again on bytes
+            // actually written via the capped remaining budget below.
+            let declared = entry.header().size().unwrap_or(u64::MAX);
+            if !entry_expansion_plausible(declared, None) {
+                return Err(format!(
+                    "archive entry '{}' exceeds the per-entry size limit",
+                    rel.to_string_lossy()
+                ));
+            }
+            let (mut out_file, motw_failed) = create_extracted_file(&target, dest_root, zone)?;
+            counts.motw_failures = counts
+                .motw_failures
+                .saturating_add(usize::from(motw_failed));
+            let mut entry_remaining = remaining.min(MAX_ENTRY_BYTES);
+            let entry_budget_start = entry_remaining;
+            {
+                let mut out_buf = BufWriter::with_capacity(256 * 1024, &mut out_file);
+                copy_entry_bounded(
+                    &mut entry,
+                    &mut out_buf,
+                    &mut entry_remaining,
+                    &rel.to_string_lossy(),
+                    cancelled,
+                    &mut copy_scratch,
+                )?;
+                out_buf.flush().map_err(|e| e.to_string())?;
+            }
+            remaining -= entry_budget_start - entry_remaining;
+            // Durability: sync before the staging folder is published (and
+            // before the original archive may be recycled).
+            out_file.sync_data().map_err(|e| e.to_string())?;
+            counts.files = counts.files.saturating_add(1);
+            // Cumulative gzip expansion ratio (tar.gz): written bytes vs
+            // the compressed archive length.
+            let written_total = limits.max_total_bytes - remaining;
+            if written_total > 10 * 1024 * 1024
+                && compressed_len.is_some_and(|compressed| {
+                    written_total
+                        > compressed
+                            .saturating_mul(MAX_EXPANSION_RATIO)
+                            .saturating_add(1024 * 1024)
+                })
+            {
+                return Err("archive expands beyond the decompression-ratio limit".to_string());
+            }
         } else {
             // Device/FIFO/other non-file types are never materialised.
             skipped_entries = skipped_entries.saturating_add(1);
         }
     }
-    Ok(skipped_entries)
+    counts.skipped = skipped_entries;
+    Ok(counts)
 }
 
 /// Suffix of the staging folder extraction writes into before it is renamed to the final
@@ -562,7 +755,9 @@ static STAGING_SEQ: AtomicU64 = AtomicU64::new(0);
 /// a user folder that happens to be called `<name>.leanget-extracting` (or a
 /// leftover from a crashed run) is therefore never recursively removed by a
 /// later extraction. Only the folder this call created is ever cleaned up.
-fn create_extract_staging_dir(dest_root: &Path) -> Result<PathBuf, String> {
+fn create_extract_staging_dir(
+    dest_root: &Path,
+) -> Result<(PathBuf, Option<crate::io::atomic_fs::FileIdentity>), String> {
     let name = dest_root
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -578,7 +773,10 @@ fn create_extract_staging_dir(dest_root: &Path) -> Result<PathBuf, String> {
             std::process::id()
         ));
         match fs::create_dir(&candidate) {
-            Ok(()) => return Ok(candidate),
+            Ok(()) => {
+                let identity = crate::io::atomic_fs::path_identity_no_reparse(&candidate);
+                return Ok((candidate, identity));
+            }
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(err) => return Err(err.to_string()),
         }
@@ -642,6 +840,9 @@ pub(in crate::core) fn extract_archive_with_limits(
 /// component between them is a symbolic link or reparse point: a junction
 /// swapped in during extraction must not redirect the writes that follow.
 pub(crate) fn create_dir_all_checked(root: &Path, path: &Path) -> Result<(), String> {
+    if is_reparse_or_symlink(root) {
+        return Err("extraction root is a symbolic link; refusing to write through it".to_string());
+    }
     let mut current = path.to_path_buf();
     loop {
         if current == *root {
@@ -661,15 +862,58 @@ pub(crate) fn create_dir_all_checked(root: &Path, path: &Path) -> Result<(), Str
     fs::create_dir_all(path).map_err(|e| e.to_string())
 }
 
-/// Removes the extraction staging directory without ever following a
-/// swapped-in junction or symlink: a link at the staging name is unlinked itself.
-fn remove_staging_dir(staging: &Path) {
+/// Removes the extraction staging directory only when it still is the
+/// folder this extraction created (`identity` captured at creation): a
+/// swapped-in junction/symlink is unlinked itself, a swapped-in foreign
+/// real folder is left untouched and logged — recursive delete by path
+/// alone would destroy whatever now sits at the staging name.
+fn remove_staging_dir(staging: &Path, identity: Option<crate::io::atomic_fs::FileIdentity>) {
     if is_reparse_or_symlink(staging) {
         if fs::remove_dir(staging).is_err() {
             let _ = fs::remove_file(staging);
         }
-    } else {
-        let _ = fs::remove_dir_all(staging);
+        return;
+    }
+    if let Some(identity) = identity
+        && crate::io::atomic_fs::path_identity_no_reparse(staging) != Some(identity)
+    {
+        crate::io::diag::note(&format!(
+            "extraction staging folder {} changed identity; leaving it in place instead of deleting a foreign folder",
+            staging.display()
+        ));
+        return;
+    }
+    let _ = fs::remove_dir_all(staging);
+}
+
+/// Deletes a previously published extraction folder only when it still
+/// is the exact directory object extraction created (identity captured
+/// at publish): a swapped/foreign folder at that name is kept and logged.
+pub(in crate::core) fn remove_extracted_dir_verified(dir: &Path, identity: Option<[u32; 3]>) {
+    if is_reparse_or_symlink(dir) {
+        crate::io::diag::note(&format!(
+            "refusing to delete extracted folder {}: it is a symlink or reparse point; keeping it",
+            dir.display()
+        ));
+        return;
+    }
+    let expected = identity.map(|[a, b, c]| (a, b, c));
+    if expected.is_some_and(|expected| {
+        crate::io::atomic_fs::path_identity_no_reparse(dir) != Some(expected)
+    }) {
+        crate::io::diag::note(&format!(
+            "refusing to delete extracted folder {}: it changed identity since extraction; keeping it",
+            dir.display()
+        ));
+        return;
+    }
+    if let Err(err) = fs::remove_dir_all(dir)
+        && err.kind() != std::io::ErrorKind::NotFound
+    {
+        crate::io::diag::note(&format!(
+            "failed to delete extracted folder {}: {err}",
+            dir.display()
+        ));
     }
 }
 
@@ -812,8 +1056,8 @@ fn extract_archive_from_file_with_limits(
     let dest_root = archive_dest_root(archive_path)?;
     // Exclusive creation is the ownership proof: cleanup below only ever
     // removes this freshly created folder, never a pre-existing one.
-    let staging = create_extract_staging_dir(&dest_root)?;
-    let skipped_entries = match extract_into_file(
+    let (staging, staging_identity) = create_extract_staging_dir(&dest_root)?;
+    let counts = match extract_into_file(
         archive_path,
         archive_file,
         &staging,
@@ -821,21 +1065,46 @@ fn extract_archive_from_file_with_limits(
         zone,
         cancelled,
     ) {
-        Ok(skipped) => skipped,
+        Ok(counts) => counts,
         Err(err) => {
-            remove_staging_dir(&staging);
+            remove_staging_dir(&staging, staging_identity);
             return Err(err);
         }
     };
+    // Empty / non-file-only archive: publishing an empty folder would let
+    // the caller recycle the only copy. Fail honestly, keep the archive.
+    if counts.files == 0 {
+        remove_staging_dir(&staging, staging_identity);
+        return Err(format!(
+            "archive contains no extractable files ({} entr{} skipped)",
+            counts.skipped,
+            if counts.skipped == 1 { "y" } else { "ies" }
+        ));
+    }
+    // Publish identity: the staging path must still be the folder we
+    // created, not a junction/foreign folder swapped in during extraction.
+    if is_reparse_or_symlink(&staging)
+        || staging_identity.is_some_and(|identity| {
+            crate::io::atomic_fs::path_identity_no_reparse(&staging) != Some(identity)
+        })
+    {
+        remove_staging_dir(&staging, staging_identity);
+        return Err(
+            "extraction staging folder changed identity; refusing to publish it".to_string(),
+        );
+    }
     // WHY: Defender or the indexer can briefly hold freshly extracted files, so publish with the
     // same transient-lock retry used for every other network-derived rename.
     if let Err(err) = crate::io::atomic_fs::rename_with_retry(&staging, &dest_root) {
-        remove_staging_dir(&staging);
+        remove_staging_dir(&staging, staging_identity);
         return Err(err.to_string());
     }
     Ok(ExtractOutcome {
         extracted: true,
-        skipped_entries,
+        skipped_entries: counts.skipped,
+        dest_identity: crate::io::atomic_fs::path_identity_no_reparse(&dest_root),
+        dest_root: Some(dest_root),
+        motw_failures: counts.motw_failures,
     })
 }
 
@@ -849,8 +1118,10 @@ fn extract_archive_from_file_with_limits(
 /// Locator immediately preceding the EOCD: a valid small ZIP64 archive (real
 /// count far below the sentinel) passes, while a sentinel without a locator,
 /// a truncated/out-of-bounds record, or real values over the limits fail
-/// closed. When no EOCD is found in the tail window this is a no-op and the
-/// zip crate's own parse error decides, as before.
+/// closed. Fail-closed throughout: no EOCD in the tail window, an unreadable
+/// tail, multi-disk fields, or a central directory whose declared
+/// offset+size does not end at or before the EOCD (ZIP64 record) are all
+/// rejected here instead of being handed to the parser on trust.
 fn precheck_zip_eocd(file: &mut File, max_entries: usize, max_cd_bytes: u64) -> Result<(), String> {
     use std::io::{Read, Seek, SeekFrom};
 
@@ -873,16 +1144,14 @@ fn precheck_zip_eocd(file: &mut File, max_entries: usize, max_cd_bytes: u64) -> 
     let file_len = file.metadata().map_err(|e| e.to_string())?.len();
     let tail_len = file_len.min(65_557);
     if tail_len < 22 {
-        return Ok(());
+        return Err("archive is too small to be a ZIP file".to_string());
     }
     let tail_start = file_len - tail_len;
-    if file.seek(SeekFrom::Start(tail_start)).is_err() {
-        return Ok(());
-    }
+    file.seek(SeekFrom::Start(tail_start))
+        .map_err(|e| format!("archive tail could not be read: {e}"))?;
     let mut tail = vec![0u8; tail_len as usize];
-    if file.read_exact(&mut tail).is_err() {
-        return Ok(());
-    }
+    file.read_exact(&mut tail)
+        .map_err(|e| format!("archive tail could not be read: {e}"))?;
 
     let mut pos = tail.len() - 22;
     let eocd_pos = loop {
@@ -898,18 +1167,37 @@ fn precheck_zip_eocd(file: &mut File, max_entries: usize, max_cd_bytes: u64) -> 
         pos -= 1;
     };
     let Some(pos) = eocd_pos else {
-        return Ok(());
+        return Err("archive has no ZIP end-of-central-directory record".to_string());
+    };
+    let eocd_abs = tail_start + pos as u64;
+    let (Some(disk_number), Some(cd_start_disk), Some(entries_this_disk)) = (
+        u16_at(&tail, pos + 4),
+        u16_at(&tail, pos + 6),
+        u16_at(&tail, pos + 8),
+    ) else {
+        return Err("archive end-of-central-directory record is truncated".to_string());
     };
     let (Some(entries_16), Some(cd_size_32), Some(cd_offset_32)) = (
         u16_at(&tail, pos + 10),
         u32_at(&tail, pos + 12),
         u32_at(&tail, pos + 16),
     ) else {
-        return Ok(());
+        return Err("archive end-of-central-directory record is truncated".to_string());
     };
     let needs_zip64 = entries_16 == u16::MAX || cd_size_32 == u32::MAX || cd_offset_32 == u32::MAX;
 
     if !needs_zip64 {
+        if disk_number != 0 || cd_start_disk != 0 || entries_this_disk != entries_16 {
+            return Err("multi-disk ZIP archives are not supported".to_string());
+        }
+        // Bounds: the declared central directory must lie inside the file
+        // and end at or before the EOCD record itself.
+        let cd_end = u64::from(cd_offset_32)
+            .checked_add(u64::from(cd_size_32))
+            .ok_or_else(|| "archive central directory bounds overflow".to_string())?;
+        if cd_end > eocd_abs {
+            return Err("archive central directory extends past its end record".to_string());
+        }
         if usize::from(entries_16) > max_entries {
             return Err(format!(
                 "archive has {entries_16} entries; limit is {max_entries}"
@@ -972,9 +1260,40 @@ fn precheck_zip_eocd(file: &mut File, max_entries: usize, max_cd_bytes: u64) -> 
     if record.get(..4) != Some(&[0x50, 0x4B, 0x06, 0x06][..]) {
         return Err("archive ZIP64 record has an invalid signature".to_string());
     }
-    let (Some(entries_64), Some(cd_size_64)) = (u64_at(&record, 32), u64_at(&record, 40)) else {
+    let (Some(entries_64), Some(cd_size_64), Some(cd_offset_64)) = (
+        u64_at(&record, 32),
+        u64_at(&record, 40),
+        u64_at(&record, 48),
+    ) else {
         return Err("archive ZIP64 record is truncated".to_string());
     };
+    // Bounds + multi-disk: record size field, disk fields, entries on this
+    // disk, and CD offset+size ending at or before the ZIP64 record.
+    let record_size = u64_at(&record, 4).unwrap_or(0);
+    let zip64_disk = u32_at(&record, 16).unwrap_or(1);
+    let zip64_cd_disk = u32_at(&record, 20).unwrap_or(1);
+    let entries_this_disk_64 = u64_at(&record, 24).unwrap_or(u64::MAX);
+    if record_size < 44
+        || zip64_disk != 0
+        || zip64_cd_disk != 0
+        || entries_this_disk_64 != entries_64
+        || record_end > locator_abs
+    {
+        return Err("archive ZIP64 record is malformed or multi-disk".to_string());
+    }
+    let cd_end_64 = cd_offset_64
+        .checked_add(cd_size_64)
+        .ok_or_else(|| "archive central directory bounds overflow".to_string())?;
+    if cd_end_64 > zip64_offset {
+        return Err("archive central directory extends past its ZIP64 record".to_string());
+    }
+    // Non-sentinel EOCD fields must agree with the ZIP64 record.
+    if (entries_16 != u16::MAX && u64::from(entries_16) != entries_64)
+        || (cd_size_32 != u32::MAX && u64::from(cd_size_32) != cd_size_64)
+        || (cd_offset_32 != u32::MAX && u64::from(cd_offset_32) != cd_offset_64)
+    {
+        return Err("archive ZIP64 and end records disagree".to_string());
+    }
     if entries_64 > max_entries as u64 {
         return Err(format!(
             "archive has {entries_64} entries; limit is {max_entries}"
@@ -995,7 +1314,7 @@ fn extract_into_file(
     limits: ExtractLimits,
     zone: Option<&ZoneMark>,
     cancelled: &AtomicBool,
-) -> Result<usize, String> {
+) -> Result<ExtractCounts, String> {
     // Re-checked at entry (the caller checked before creating it): if the
     // staging path was swapped for a junction since, refuse to write through it.
     if is_reparse_or_symlink(dest_root) {
@@ -1028,6 +1347,7 @@ fn extract_into_file(
         }
         fs::create_dir_all(dest_root).map_err(|e| e.to_string())?;
         let mut remaining = limits.max_total_bytes;
+        let mut counts = ExtractCounts::default();
         let mut skipped_entries = 0usize;
         // One reused copy buffer for the whole extraction (was allocated per entry).
         let mut copy_scratch = vec![0u8; 256 * 1024];
@@ -1057,47 +1377,74 @@ fn extract_into_file(
                 create_dir_all_checked(dest_root, &out_path)?;
                 continue;
             }
+            // Non-file entries (FIFO/device/socket unix types) are counted
+            // as skipped, never materialised as regular files.
+            if let Some(mode) = entry.unix_mode()
+                && mode & 0o170000 != 0
+                && mode & 0o170000 != 0o100000
+            {
+                skipped_entries = skipped_entries.saturating_add(1);
+                continue;
+            }
+            if !entry_expansion_plausible(entry.size(), Some(entry.compressed_size())) {
+                return Err(format!(
+                    "archive entry '{raw_name}' exceeds the per-entry size or decompression-ratio limit"
+                ));
+            }
             if let Some(parent) = out_path.parent() {
                 create_dir_all_checked(dest_root, parent)?;
             }
             let target = unique_extracted_target(&out_path)
                 .ok_or_else(|| format!("archive entry '{}' has no free target name", raw_name))?;
-            let mut out_file = create_extracted_file(&target, dest_root, zone)?;
-            let mut out_buf = BufWriter::with_capacity(256 * 1024, &mut out_file);
-            copy_entry_bounded(
-                &mut entry,
-                &mut out_buf,
-                &mut remaining,
-                &raw_name,
-                cancelled,
-                &mut copy_scratch,
-            )?;
-            out_buf.flush().map_err(|e| e.to_string())?;
+            let (mut out_file, motw_failed) = create_extracted_file(&target, dest_root, zone)?;
+            counts.motw_failures = counts
+                .motw_failures
+                .saturating_add(usize::from(motw_failed));
+            let mut entry_remaining = remaining.min(MAX_ENTRY_BYTES);
+            let entry_budget_start = entry_remaining;
+            {
+                let mut out_buf = BufWriter::with_capacity(256 * 1024, &mut out_file);
+                copy_entry_bounded(
+                    &mut entry,
+                    &mut out_buf,
+                    &mut entry_remaining,
+                    &raw_name,
+                    cancelled,
+                    &mut copy_scratch,
+                )?;
+                out_buf.flush().map_err(|e| e.to_string())?;
+            }
+            remaining -= entry_budget_start - entry_remaining;
+            out_file.sync_data().map_err(|e| e.to_string())?;
+            counts.files = counts.files.saturating_add(1);
         }
-        return Ok(skipped_entries);
+        counts.skipped = skipped_entries;
+        return Ok(counts);
     }
 
     if lower.ends_with(".tar.gz") || lower.ends_with(".tgz") {
         fs::create_dir_all(dest_root).map_err(|e| e.to_string())?;
         // Multi-member gzip is valid gzip: a plain GzDecoder would silently
         // stop after the first member and drop later TAR entries. P-13: buffered reads.
+        let compressed_len = file.metadata().map(|m| m.len()).ok();
         let buffered = BufReader::with_capacity(256 * 1024, file);
-        return extract_tar_reader(
+        return extract_tar_reader_counted(
             MultiGzDecoder::new(buffered),
             dest_root,
             limits,
             zone,
             cancelled,
+            compressed_len,
         );
     }
 
     if lower.ends_with(".tar") {
         fs::create_dir_all(dest_root).map_err(|e| e.to_string())?;
         let buffered = BufReader::with_capacity(256 * 1024, file);
-        return extract_tar_reader(buffered, dest_root, limits, zone, cancelled);
+        return extract_tar_reader_counted(buffered, dest_root, limits, zone, cancelled, None);
     }
 
-    Ok(0)
+    Ok(ExtractCounts::default())
 }
 
 #[cfg(test)]
@@ -2029,6 +2376,39 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn unique_names_treat_broken_symlinks_as_taken() {
+        // `exists()` reports a broken symlink as absent; handing its name
+        // out as free would let extraction write through/replace the link.
+        let dir = fresh_dir("unique_broken_link");
+        let missing = dir.join("no-such-target");
+        let plant = |link: &Path| {
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(&missing, link).expect("plant broken symlink");
+            #[cfg(windows)]
+            std::os::windows::fs::symlink_file(&missing, link).expect("plant broken symlink");
+        };
+        plant(&dir.join("bundle"));
+        plant(&dir.join("bundle (1)"));
+        assert_eq!(
+            unique_dir(&dir, "bundle").expect("free dir"),
+            dir.join("bundle (2)")
+        );
+
+        plant(&dir.join("a.txt"));
+        plant(&dir.join("a (1).txt"));
+        assert_eq!(
+            unique_extracted_target(&dir.join("a.txt")).expect("free target"),
+            dir.join("a (2).txt")
+        );
+        // Control: a genuinely free name is returned unchanged.
+        assert_eq!(
+            unique_extracted_target(&dir.join("free.txt")).expect("free target"),
+            dir.join("free.txt")
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     // RB-38: deterministic mutation harness over the archive extraction parsers. A fixed-seed
     // xorshift mutates valid ZIP and TAR seeds and requires that extraction always returns
     // (Ok or Err) without panicking and without publishing outside its own folder.
@@ -2142,7 +2522,7 @@ mod tests {
                 Ok(())
             }
         });
-        assert_eq!(res, Ok(()));
+        assert_eq!(res, Ok(true));
         assert_eq!(attempts, 2);
 
         let mut exe_attempts = 0usize;
@@ -2159,7 +2539,180 @@ mod tests {
             txt_attempts += 1;
             Err("ads unsupported".to_string())
         });
-        assert_eq!(res, Ok(()));
+        assert_eq!(res, Ok(false), "best-effort skip is reported, not hidden");
         assert_eq!(txt_attempts, 2);
+    }
+
+    #[test]
+    fn motw_fails_closed_on_active_content_and_containers() {
+        // Browser/Office active content and containers rely on the mark
+        // for SmartScreen / Protected View / nested-payload propagation,
+        // so a persistent MOTW failure must fail closed like executables.
+        for name in [
+            "page.html",
+            "page.htm",
+            "page.xhtml",
+            "page.mhtml",
+            "image.svg",
+            "letter.docx",
+            "sheet.xlsx",
+            "slides.pptx",
+            "legacy.doc",
+            "legacy.xls",
+            "legacy.ppt",
+            "notes.rtf",
+            "doc.odt",
+            "bundle.zip",
+            "bundle.cab",
+            "bundle.7z",
+            "setup.appinstaller",
+            "PAGE.HTML",
+            ".html",
+        ] {
+            assert!(
+                motw_fail_closed_extension(Path::new(name)),
+                "{name} must fail closed without Mark-of-the-Web"
+            );
+        }
+        // The retry wrapper turns that classification into a hard error
+        // (one representative per family; each call sleeps out the retry).
+        for name in ["page.html", "letter.docx", "bundle.zip"] {
+            let res =
+                apply_motw_with_retry(Path::new(name), name, || Err("ads unsupported".to_string()));
+            assert!(res.is_err(), "{name} MOTW failure must be fatal");
+        }
+        // Control: plain data stays best-effort (non-NTFS targets).
+        for name in ["readme.txt", "image.png", "data.json", "song.mp3", "noext"] {
+            assert!(
+                !motw_fail_closed_extension(Path::new(name)),
+                "{name} must stay best-effort"
+            );
+        }
+    }
+
+    #[test]
+    fn motw_failure_is_best_effort_only_when_ads_impossible() {
+        // FAT32/exFAT volume: even fail-closed extensions proceed (logged).
+        for name in ["setup.exe", "page.html", "letter.docx", "bundle.zip"] {
+            assert!(!motw_failure_is_fatal(Path::new(name), true), "{name}");
+            assert!(motw_failure_is_fatal(Path::new(name), false), "{name}");
+        }
+        // Plain data never fails closed, on any volume.
+        assert!(!motw_failure_is_fatal(Path::new("readme.txt"), false));
+        assert!(!motw_failure_is_fatal(Path::new("readme.txt"), true));
+    }
+
+    #[test]
+    fn expansion_ratio_and_per_entry_cap_are_enforced() {
+        assert!(entry_expansion_plausible(1024, Some(10)));
+        assert!(!entry_expansion_plausible(MAX_ENTRY_BYTES + 1, None));
+        // 100 MiB from 100 KiB is a zip bomb shape.
+        assert!(!entry_expansion_plausible(
+            100 * 1024 * 1024,
+            Some(100 * 1024)
+        ));
+        assert!(entry_expansion_plausible(
+            100 * 1024 * 1024,
+            Some(10 * 1024 * 1024)
+        ));
+    }
+
+    #[test]
+    fn archive_dest_root_sanitizes_reserved_and_empty_stems() {
+        let dir = fresh_dir("dest_root_stem");
+        let con = archive_dest_root(&dir.join("CON.zip")).expect("con root");
+        assert_eq!(con.file_name().unwrap().to_string_lossy(), "_CON");
+        let empty = archive_dest_root(&dir.join(".zip")).expect("empty root");
+        assert_eq!(empty.file_name().unwrap().to_string_lossy(), "extracted");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn empty_archive_is_an_error_not_an_empty_publish() {
+        let dir = fresh_dir("empty_archive");
+        let zip_path = dir.join("empty.zip");
+        write_test_zip(&zip_path, &[], &[]);
+        let handle = File::open(&zip_path).expect("open");
+        let result = extract_archive_safely_cancellable_from_file(
+            &zip_path,
+            handle,
+            None,
+            &AtomicBool::new(false),
+        );
+        assert!(result.is_err(), "empty archive must fail: {result:?}");
+        assert!(!dir.join("empty").exists(), "no empty folder published");
+        assert!(zip_path.exists(), "original kept");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn eocd_precheck_fails_closed_without_a_real_eocd() {
+        let dir = fresh_dir("eocd_closed");
+        for (name, bytes) in [
+            ("tiny.zip", &b"PK"[..]),
+            (
+                "garbage.zip",
+                &b"not a zip archive at all, just text padding...."[..],
+            ),
+        ] {
+            let path = dir.join(name);
+            fs::write(&path, bytes).expect("write");
+            let mut file = File::open(&path).expect("open");
+            assert!(
+                precheck_zip_eocd(&mut file, 1000, 1024 * 1024).is_err(),
+                "{name} must fail closed"
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remove_staging_dir_keeps_a_foreign_folder() {
+        let dir = fresh_dir("staging_identity");
+        let staging = dir.join("staging");
+        fs::create_dir_all(&staging).expect("staging");
+        fs::write(staging.join("keep.txt"), b"foreign").expect("keep");
+        // Identity of a different folder: removal must refuse.
+        let other = dir.join("other");
+        fs::create_dir_all(&other).expect("other");
+        let foreign_identity = crate::io::atomic_fs::path_identity_no_reparse(&other);
+        remove_staging_dir(&staging, foreign_identity);
+        assert!(staging.join("keep.txt").exists(), "foreign folder deleted");
+        // Matching identity removes recursively.
+        let own_identity = crate::io::atomic_fs::path_identity_no_reparse(&staging);
+        remove_staging_dir(&staging, own_identity);
+        assert!(!staging.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn eocd_mutations_never_panic() {
+        // Parser-fuzz invariant: mutated EOCD tails error or pass the
+        // precheck, never panic.
+        let dir = fresh_dir("eocd_fuzz");
+        let zip_path = dir.join("seed.zip");
+        write_test_zip(&zip_path, &[("a.txt", b"hello")], &[]);
+        let seed = fs::read(&zip_path).expect("seed bytes");
+        let mut state = 0x9e37_79b9u32;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state
+        };
+        for i in 0..200 {
+            let mut mutated = seed.clone();
+            for _ in 0..(next() % 8 + 1) {
+                let pos = (next() as usize) % mutated.len();
+                mutated[pos] = (next() % 256) as u8;
+            }
+            let path = dir.join(format!("mut{i}.zip"));
+            fs::write(&path, &mutated).expect("write mutant");
+            if let Ok(mut file) = File::open(&path) {
+                let _ = precheck_zip_eocd(&mut file, 1000, 1024 * 1024);
+            }
+            let _ = fs::remove_file(&path);
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 }

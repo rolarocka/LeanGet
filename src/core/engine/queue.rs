@@ -72,6 +72,39 @@ impl BatchIntake {
     }
 }
 
+/// RAII hold on `publish_hold`: a panic inside batch intake must not leak
+/// the hold and suppress every later snapshot/schedule forever. The
+/// explicit `release` on the normal path keeps publish+schedule ordering;
+/// `Drop` only decrements (publishing during unwind could re-enter state
+/// the panicking code left inconsistent).
+struct PublishHold<'a> {
+    counter: &'a std::sync::atomic::AtomicUsize,
+    released: bool,
+}
+
+impl<'a> PublishHold<'a> {
+    fn acquire(counter: &'a std::sync::atomic::AtomicUsize) -> Self {
+        counter.fetch_add(1, Ordering::SeqCst);
+        Self {
+            counter,
+            released: false,
+        }
+    }
+
+    fn release(mut self) {
+        self.counter.fetch_sub(1, Ordering::SeqCst);
+        self.released = true;
+    }
+}
+
+impl Drop for PublishHold<'_> {
+    fn drop(&mut self) {
+        if !self.released {
+            self.counter.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+}
+
 impl DownloadEngine {
     pub fn add_download(
         self: &Arc<Self>,
@@ -109,6 +142,26 @@ impl DownloadEngine {
         if !matches!(parsed.scheme(), "http" | "https") {
             return Err(EngineError::UnsupportedScheme);
         }
+        // A supplied expected hash that carries no 64-hex token is rejected
+        // here, before duplicate absorption and name probing: silently
+        // dropping it would download without the verification the caller
+        // asked for and report the row as if none was requested.
+        // Cookies that cannot be sent as a header must fail loudly at
+        // intake: silently dropping them would probe/download
+        // unauthenticated (403 or an HTML login page) and blame the server.
+        if req
+            .cookies
+            .as_deref()
+            .is_some_and(|cookies| !cookies.trim().is_empty() && !header_value_is_valid(cookies))
+        {
+            return Err(EngineError::InvalidCookies);
+        }
+        let expected_sha256 = match req.expected_sha256.as_deref() {
+            None => None,
+            Some(raw) => {
+                Some(extract_sha256_from_text(raw).ok_or(EngineError::InvalidExpectedSha256)?)
+            }
+        };
         // LG-019: credentials in URL userinfo move to a memory-only Authorization header;
         // the persisted URL never carries them.
         let url_auth_header = strip_url_userinfo(&mut parsed);
@@ -179,7 +232,19 @@ impl DownloadEngine {
                     batch.revivable_failed.remove(&canonical);
                 }
             }
-            if let Some(id) = existing {
+            // Absorption must not silently drop a requested hash or fresh
+            // credentials: when this add carries any, fall through to the
+            // commit point, which merges them into the existing row before
+            // reporting `AlreadyQueued`.
+            let carries_mergeable = expected_sha256.is_some()
+                || had_url_auth
+                || req
+                    .cookies
+                    .as_deref()
+                    .is_some_and(|cookies| !cookies.trim().is_empty());
+            if let Some(id) = existing
+                && !carries_mergeable
+            {
                 return Ok(AddOutcome::AlreadyQueued(id));
             }
         }
@@ -237,7 +302,40 @@ impl DownloadEngine {
                 };
                 let candidate =
                     deduplicate_path_avoiding_snapshot(&dir, &initial_name, reserved, snapshot);
-                let key = candidate.to_string_lossy().to_lowercase();
+                // The disk snapshot is stale the moment it is built: a
+                // file/sidecar created externally during the batch must
+                // not be adopted (its sidecars would later look foreign
+                // or, worse, be deleted as ours). Re-probe the chosen
+                // candidate on disk before committing; on a hit, fold the
+                // fresh names into the snapshot and dedup again.
+                if use_disk_snapshot && disk.contains_key(&dir) {
+                    let fresh_taken = [
+                        candidate.clone(),
+                        part_path_for(&candidate),
+                        meta_path_for(&candidate),
+                        candidate.with_file_name(format!(
+                            "{}.leanget.claim",
+                            candidate
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_default()
+                        )),
+                    ]
+                    .iter()
+                    .filter(|path| path.symlink_metadata().is_ok())
+                    .filter_map(|path| {
+                        path.file_name()
+                            .map(|n| crate::core::filename::ntfs_casefold_key(&n.to_string_lossy()))
+                    })
+                    .collect::<Vec<_>>();
+                    if !fresh_taken.is_empty() {
+                        if let Some(names) = disk.get_mut(&dir) {
+                            names.extend(fresh_taken);
+                        }
+                        continue;
+                    }
+                }
+                let key = crate::core::filename::ntfs_casefold_key(&candidate.to_string_lossy());
                 let guard = self.state.lock().map_err(|_| poisoned())?;
                 // LG-R16-001 hybrid commit recheck. Reserved-set flow: the
                 // set is built once from a snapshot of the then-current rows
@@ -289,11 +387,6 @@ impl DownloadEngine {
             .cookies
             .filter(|s| !s.trim().is_empty() && header_value_is_valid(s));
         let had_cookies = cookies.is_some();
-        let expected_sha256 = req
-            .expected_sha256
-            .as_deref()
-            .and_then(extract_sha256_from_text);
-
         let item = DownloadItem {
             id,
             url: canonical.clone(),
@@ -311,11 +404,25 @@ impl DownloadEngine {
             last_modified: None,
             referrer: req
                 .referrer
-                .filter(|s| !s.trim().is_empty() && header_value_is_valid(s))
+                .filter(|s| {
+                    let keep = !s.trim().is_empty() && header_value_is_valid(s);
+                    if !keep && !s.trim().is_empty() {
+                        crate::io::diag::note(
+                            "dropping an invalid referrer header value at download intake",
+                        );
+                    }
+                    keep
+                })
                 .map(|value| strip_url_userinfo_str(&value)),
-            user_agent: req
-                .user_agent
-                .filter(|s| !s.trim().is_empty() && header_value_is_valid(s)),
+            user_agent: req.user_agent.filter(|s| {
+                let keep = !s.trim().is_empty() && header_value_is_valid(s);
+                if !keep && !s.trim().is_empty() {
+                    crate::io::diag::note(
+                        "dropping an invalid user-agent header value at download intake",
+                    );
+                }
+                keep
+            }),
             cookies,
             had_cookies,
             url_auth_header,
@@ -329,15 +436,29 @@ impl DownloadEngine {
             sha256_error: None,
             extract_error: None,
             post_extract_done: false,
+            extracted_dir: None,
+            extracted_dir_identity: None,
+            recycle_pending: false,
+            recycle_error: None,
         };
 
         // Commit-point recheck: the entry check raced disk probes (and a
         // possible 15 s IPC gate timeout at quit) before this lock.
-        if self.shutting_down.load(Ordering::SeqCst) {
-            return Err(EngineError::ShuttingDown);
-        }
-        if self.power_firing.load(Ordering::SeqCst) {
-            return Err(EngineError::PowerActionFiring);
+        if self.shutting_down.load(Ordering::SeqCst) || self.power_firing.load(Ordering::SeqCst) {
+            // Release the batch reserved name: a refused add must not leave a
+            // phantom reservation that dedups later batch items around it.
+            if let Some(batch) = batch_in.as_deref_mut() {
+                batch
+                    .reserved
+                    .remove(&crate::core::filename::ntfs_casefold_key(
+                        &item.target_path.to_string_lossy(),
+                    ));
+            }
+            return Err(if self.shutting_down.load(Ordering::SeqCst) {
+                EngineError::ShuttingDown
+            } else {
+                EngineError::PowerActionFiring
+            });
         }
         // LG-R13-005 commit-point recheck (see the entry check above): a concurrent add of
         // the same canonical URL may have committed while this thread probed the disk.
@@ -383,12 +504,37 @@ impl DownloadEngine {
                 existing = find_unfinished_duplicate(&guard.items, &canonical);
             }
             if let Some(existing_id) = existing {
+                // Merge what this add carried into the absorbed row instead
+                // of dropping it: a requested hash (while no verdict has
+                // settled) and fresh browser cookies / URL credentials are
+                // exactly what a re-add is for.
+                if let Some(row) = guard.item_mut(existing_id) {
+                    if item.expected_sha256.is_some()
+                        && row.sha256_verified.is_none()
+                        && row.sha256_error.is_none()
+                    {
+                        row.expected_sha256 = item.expected_sha256.clone();
+                    }
+                    if item.cookies.is_some() {
+                        row.cookies = item.cookies.clone();
+                        row.had_cookies = true;
+                    }
+                    if item.url_auth_header.is_some() {
+                        row.url_auth_header = item.url_auth_header.clone();
+                        row.had_url_auth = true;
+                    }
+                }
                 if let Some(batch) = batch_in.as_deref_mut() {
                     batch.unfinished.insert(canonical.clone(), existing_id);
                     batch.revivable_failed.remove(&canonical);
-                    let reserved_key = item.target_path.to_string_lossy().to_lowercase();
+                    let reserved_key = crate::core::filename::ntfs_casefold_key(
+                        &item.target_path.to_string_lossy(),
+                    );
                     batch.reserved.remove(&reserved_key);
                 }
+                drop(guard);
+                self.request_persist_state();
+                self.publish_snapshot();
                 return Ok(AddOutcome::AlreadyQueued(existing_id));
             }
             if consult_state && let Some(batch) = batch_in.as_deref_mut() {
@@ -396,7 +542,17 @@ impl DownloadEngine {
             }
         }
         let item_cap = guard.item_cap;
-        guard.prune_oldest_terminal_for_capacity(item_cap)?;
+        if let Err(err) = guard.prune_oldest_terminal_for_capacity(item_cap) {
+            // Same phantom-reservation release as the gate refusal above.
+            if let Some(batch) = batch_in.as_deref_mut() {
+                batch
+                    .reserved
+                    .remove(&crate::core::filename::ntfs_casefold_key(
+                        &item.target_path.to_string_lossy(),
+                    ));
+            }
+            return Err(err);
+        }
         Arc::make_mut(&mut guard.items).push_front(Arc::new(item));
         guard.ids_revision = guard.ids_revision.wrapping_add(1);
         // v14r merge resolution (rev2 + intake): keep both. The batch map
@@ -423,9 +579,24 @@ impl DownloadEngine {
     pub fn pause(self: &Arc<Self>, id: DownloadId) {
         let mut changed = false;
         if let Ok(mut guard) = self.state.lock() {
+            // Pause must never abort post-processing: a Finalizing row's
+            // task only stops via cancel_post_processing/cancel_remove.
+            let is_finalizing = guard
+                .items
+                .iter()
+                .any(|i| i.id == id && matches!(i.status, DownloadStatus::Finalizing));
+            if is_finalizing {
+                return;
+            }
             if let Some(ctrl) = guard.active.get_mut(&id) {
-                ctrl.resume_after_stop = false;
-                let _ = ctrl.cancel_tx.send_replace(StopReason::Pause);
+                // A latched CancelRemove/CancelPostProcessing must survive a
+                // later pause: overwriting it would resurrect the removed
+                // row's cleanup contract (part/meta kept, target not deleted)
+                // or silently un-cancel post-processing.
+                if *ctrl.cancel_tx.borrow() == StopReason::Running {
+                    ctrl.resume_after_stop = false;
+                    let _ = ctrl.cancel_tx.send_replace(StopReason::Pause);
+                }
             } else if let Some(item) = guard.item_mut(id)
                 && matches!(item.status, DownloadStatus::Queued)
             {
@@ -499,7 +670,9 @@ impl DownloadEngine {
         }
     }
 
-    /// Immediately starts a queued, paused, or failed download, bypassing `max_concurrent`.
+    /// Immediately starts a queued, paused, or failed download, bypassing
+    /// `max_concurrent` AND the schedule window (explicit user choice;
+    /// `resume`/`download_next` respect both).
     pub fn start_now(self: &Arc<Self>, id: DownloadId) {
         if self.shutting_down.load(Ordering::SeqCst) || self.power_firing.load(Ordering::SeqCst) {
             return;
@@ -587,9 +760,22 @@ impl DownloadEngine {
     pub fn pause_all(self: &Arc<Self>) {
         let mut changed = false;
         if let Ok(mut guard) = self.state.lock() {
-            for ctrl in guard.active.values_mut() {
-                ctrl.resume_after_stop = false;
-                let _ = ctrl.cancel_tx.send_replace(StopReason::Pause);
+            let finalizing: std::collections::HashSet<DownloadId> = guard
+                .items
+                .iter()
+                .filter(|i| matches!(i.status, DownloadStatus::Finalizing))
+                .map(|i| i.id)
+                .collect();
+            for (id, ctrl) in guard.active.iter_mut() {
+                if finalizing.contains(id) {
+                    continue;
+                }
+                // Same latch rule as `pause`: quit's pause-all must not
+                // overwrite a pending CancelRemove/CancelPostProcessing.
+                if *ctrl.cancel_tx.borrow() == StopReason::Running {
+                    ctrl.resume_after_stop = false;
+                    let _ = ctrl.cancel_tx.send_replace(StopReason::Pause);
+                }
             }
             for row in Arc::make_mut(&mut guard.items).iter_mut() {
                 if matches!(row.status, DownloadStatus::Queued) {
@@ -679,21 +865,12 @@ impl DownloadEngine {
     }
 
     pub fn cancel_remove(self: &Arc<Self>, id: DownloadId, delete_completed_file: bool) {
-        // After the final flush a removal would be both unpersisted
-        // (the row resurrects next start) and file-deleting behind the
-        // successor's back — refuse during teardown/power firing.
-        if self.is_shutting_down() || self.power_firing.load(Ordering::SeqCst) {
-            return;
-        }
+        // Always removes the row (AGENTS.md invariant), including during
+        // teardown/power firing: refusing left a row the user explicitly
+        // removed to resurrect next start. Persist may be latch-blocked
+        // during teardown, but the in-memory removal and the forced,
+        // tracked file deletions below still honour the request.
         let (removed, was_active) = if let Ok(mut guard) = self.state.lock() {
-            // Under-lock recheck (blocked-on-lock across teardown): the
-            // entry gate alone misses a claim that landed while waiting.
-            if self.shutting_down.load(Ordering::SeqCst)
-                || self.power_firing.load(Ordering::SeqCst)
-                || self.final_flush_done.load(Ordering::SeqCst)
-            {
-                return;
-            }
             let was_active = if let Some(ctrl) = guard.active.get_mut(&id) {
                 ctrl.resume_after_stop = false;
                 ctrl.delete_target_on_remove = delete_completed_file;
@@ -720,24 +897,95 @@ impl DownloadEngine {
         if let Some(item) = removed {
             // Active tasks clean up `.part`/`.meta` after dropping `shared_file` to avoid sharing violations.
             if !was_active {
-                let mut stale = vec![
-                    item.part_path.clone(),
-                    item.meta_path.clone(),
-                    DownloadEngine::claim_marker_for(&item.target_path),
+                let stale = vec![
+                    (
+                        item.part_path.clone(),
+                        crate::io::atomic_fs::path_identity_no_reparse(&item.part_path),
+                    ),
+                    (
+                        item.meta_path.clone(),
+                        crate::io::atomic_fs::path_identity_no_reparse(&item.meta_path),
+                    ),
                 ];
-                if delete_completed_file && item.status.is_terminal() {
-                    stale.push(item.target_path.clone());
+                // The finished file is recycled, never permanently deleted,
+                // and only the exact file object present at click time
+                // (identity captured here, re-verified by the shell sink).
+                if delete_completed_file
+                    && (item.status.is_terminal()
+                        || matches!(item.status, DownloadStatus::Finalizing))
+                {
+                    let identity =
+                        crate::io::atomic_fs::path_identity_no_reparse(&item.target_path);
+                    self.spawn_tracked_recycle(item.target_path.clone(), identity);
                 }
                 // WHY: the callers are GPUI handlers; `remove_file` on a slow or network volume
                 // must not freeze the UI thread. Best-effort on the blocking pool, in the same
                 // order as the former synchronous cleanup (part, meta, target); tracked so
                 // quit waits boundedly instead of letting a late delete hit a successor's file.
-                self.spawn_tracked_deletions(stale);
+                self.spawn_tracked_deletions_identified_forced(stale);
+                if delete_completed_file
+                    && (item.status.is_terminal()
+                        || matches!(item.status, DownloadStatus::Finalizing))
+                    && let Some(extracted) = item.extracted_dir.clone()
+                {
+                    self.spawn_tracked_extracted_dir_deletion(
+                        extracted,
+                        item.extracted_dir_identity,
+                    );
+                }
+                // The claim marker is deleted separately, and only when it is
+                // provably this row's own (magic + id + name, checked inside
+                // the job so a swap between check and unlink cannot delete a
+                // foreign file that merely matches the marker name).
+                self.spawn_tracked_claim_marker_deletion(Arc::clone(&item));
             }
             self.request_persist_state();
             self.publish_snapshot();
             self.schedule_queue();
         }
+    }
+
+    /// Tracked deletion of a removed row's finalization claim marker. Only a
+    /// marker carrying LeanGet's magic and naming exactly this row is
+    /// unlinked; a foreign file at the marker name (or a planted link) is
+    /// kept. The identity check runs inside the blocking job, immediately
+    /// before the unlink, mirroring `spawn_tracked_deletions`' latch and
+    /// quit-wait accounting.
+    fn spawn_tracked_claim_marker_deletion(&self, item: Arc<DownloadItem>) {
+        // Forced like the cancel_remove file deletions: the row is always
+        // removed, so its marker cleanup runs even after the final flush.
+        self.deletion_jobs_in_flight.fetch_add(1, Ordering::SeqCst);
+        let counter = Arc::clone(&self.deletion_jobs_in_flight);
+        self.runtime.spawn_blocking(move || {
+            struct Decrement(Arc<std::sync::atomic::AtomicUsize>);
+            impl Drop for Decrement {
+                fn drop(&mut self) {
+                    self.0.fetch_sub(1, Ordering::SeqCst);
+                }
+            }
+            let _dec = Decrement(counter);
+            let marker = DownloadEngine::claim_marker_for(&item.target_path);
+            if !crate::core::archive::is_reparse_or_symlink(&marker)
+                && DownloadEngine::claim_marker_matches(&marker, &item)
+            {
+                crate::io::atomic_fs::remove_file_verified(&marker);
+            }
+        });
+    }
+
+    fn spawn_tracked_extracted_dir_deletion(&self, extracted: PathBuf, identity: Option<[u32; 3]>) {
+        self.deletion_jobs_in_flight.fetch_add(1, Ordering::SeqCst);
+        let counter = Arc::clone(&self.deletion_jobs_in_flight);
+        self.runtime.spawn_blocking(move || {
+            struct Decrement(Arc<std::sync::atomic::AtomicUsize>);
+            impl Drop for Decrement {
+                fn drop(&mut self) {
+                    self.0.fetch_sub(1, Ordering::SeqCst);
+                }
+            }
+            let _dec = Decrement(counter);
+            crate::core::archive::remove_extracted_dir_verified(&extracted, identity);
+        });
     }
 
     pub fn clear_completed(self: &Arc<Self>) {
@@ -762,10 +1010,20 @@ impl DownloadEngine {
             // post-processing bookkeeping, not just the persisted view.
             let live_ids: std::collections::HashSet<DownloadId> =
                 items.iter().map(|item| item.id).collect();
+            let deferred_before = state.deferred_post_processing.len();
             state
                 .deferred_post_processing
                 .retain(|entry| live_ids.contains(&entry.id));
+            let resumes_before = state.post_resumes.len();
             state.post_resumes.retain(|id, _| live_ids.contains(id));
+            let priority_before = state.priority_ids.len();
+            state.priority_ids.retain(|id| live_ids.contains(id));
+            // Bookkeeping-only pruning still persists (a stale priority id
+            // or pending entry must not resurrect from the state file).
+            changed = changed
+                || state.deferred_post_processing.len() != deferred_before
+                || state.post_resumes.len() != resumes_before
+                || state.priority_ids.len() != priority_before;
             if changed {
                 guard.ids_revision = guard.ids_revision.wrapping_add(1);
                 guard.bump_content_revision();
@@ -852,6 +1110,37 @@ impl DownloadEngine {
             let max_concurrent = guard.max_concurrent;
             let mut started = Vec::new();
             let mut selected_indices: Vec<usize> = Vec::new();
+            // Per-host cap semantics: a host in 429 backoff is capped in
+            // TOTAL, not just per download — at most one active download
+            // to it (with its segment cap applied at activation), instead
+            // of max_concurrent downloads each running one segment.
+            let backed_off_hosts: std::collections::HashSet<String> = self
+                .host_caps
+                .lock()
+                .map(|caps| {
+                    caps.iter()
+                        .filter(|(_, (_, exp))| *exp > Instant::now())
+                        .map(|(host, _)| host.clone())
+                        .collect()
+                })
+                .unwrap_or_default();
+            let mut busy_hosts: std::collections::HashSet<String> = guard
+                .items
+                .iter()
+                .filter(|item| guard.active.contains_key(&item.id))
+                .filter_map(|item| Url::parse(&item.url).ok())
+                .filter_map(|url| normalized_host(&url))
+                .filter(|host| backed_off_hosts.contains(host))
+                .collect();
+            let host_blocked = |guard: &EngineState,
+                                busy: &std::collections::HashSet<String>,
+                                idx: usize|
+             -> Option<String> {
+                let host = Url::parse(&guard.items[idx].url)
+                    .ok()
+                    .and_then(|url| normalized_host(&url))?;
+                (backed_off_hosts.contains(&host) && busy.contains(&host)).then_some(host)
+            };
 
             // Priority items requested via `download_next` go first, then oldest queued FIFO.
             let priority_snapshot = std::mem::take(&mut guard.priority_ids);
@@ -861,7 +1150,16 @@ impl DownloadEngine {
                     && matches!(guard.items[idx].status, DownloadStatus::Queued)
                     && !guard.relinking.contains(&pid)
                 {
-                    if guard.active.len() + selected_indices.len() < max_concurrent {
+                    if guard.active.len() + selected_indices.len() < max_concurrent
+                        && host_blocked(&guard, &busy_hosts, idx).is_none()
+                    {
+                        if let Some(host) = Url::parse(&guard.items[idx].url)
+                            .ok()
+                            .and_then(|url| normalized_host(&url))
+                            && backed_off_hosts.contains(&host)
+                        {
+                            busy_hosts.insert(host);
+                        }
                         selected_indices.push(idx);
                     } else {
                         remaining_priority.push(pid);
@@ -887,6 +1185,16 @@ impl DownloadEngine {
             for idx in selected_indices.into_iter().chain(queued_indices) {
                 if guard.active.len() >= max_concurrent {
                     break;
+                }
+                if host_blocked(&guard, &busy_hosts, idx).is_some() {
+                    continue;
+                }
+                if let Some(host) = Url::parse(&guard.items[idx].url)
+                    .ok()
+                    .and_then(|url| normalized_host(&url))
+                    && backed_off_hosts.contains(&host)
+                {
+                    busy_hosts.insert(host);
                 }
                 started.push(Self::activate_item(&mut guard, &self.host_caps, idx));
             }
@@ -948,7 +1256,7 @@ impl DownloadEngine {
         self: &Arc<Self>,
         requests: Vec<AddDownloadRequest>,
     ) -> Vec<(String, Result<AddOutcome, EngineError>)> {
-        self.publish_hold.fetch_add(1, Ordering::SeqCst);
+        let publish_hold = PublishHold::acquire(&self.publish_hold);
         // LG-R16-002A: build the reserved-name set and the unfinished-URL map
         // once, from the same snapshot; both are maintained per batch insert.
         // LG-R20-001: the batch length is known here, so the disk-snapshot
@@ -985,7 +1293,7 @@ impl DownloadEngine {
             let result = self.add_download_inner(req, Some(&mut batch));
             results.push((url, result));
         }
-        self.publish_hold.fetch_sub(1, Ordering::SeqCst);
+        publish_hold.release();
         self.publish_snapshot();
         self.schedule_queue();
         results
@@ -1029,11 +1337,17 @@ fn is_unfinished_status(status: &DownloadStatus) -> bool {
 /// `None` on any `read_dir`/entry error — the caller marks the directory
 /// failed and falls back to per-candidate probes (current behavior).
 fn read_disk_snapshot(dir: &Path) -> Option<HashSet<String>> {
+    const MAX_SNAPSHOT_ENTRIES: usize = 100_000;
     let entries = std::fs::read_dir(dir).ok()?;
     let mut names = HashSet::new();
     for entry in entries {
+        if names.len() >= MAX_SNAPSHOT_ENTRIES {
+            return None;
+        }
         let entry = entry.ok()?;
-        names.insert(entry.file_name().to_string_lossy().to_lowercase());
+        names.insert(crate::core::filename::ntfs_casefold_key(
+            &entry.file_name().to_string_lossy(),
+        ));
     }
     Some(names)
 }
@@ -1043,7 +1357,7 @@ fn read_disk_snapshot(dir: &Path) -> Option<HashSet<String>> {
 fn reserved_keys_from(items: &std::collections::VecDeque<Arc<DownloadItem>>) -> HashSet<String> {
     items
         .iter()
-        .map(|i| i.target_path.to_string_lossy().to_lowercase())
+        .map(|i| crate::core::filename::ntfs_casefold_key(&i.target_path.to_string_lossy()))
         .collect()
 }
 
@@ -1057,7 +1371,7 @@ fn reserved_keys_from(items: &std::collections::VecDeque<Arc<DownloadItem>>) -> 
 fn target_path_matches_reserved_key(path: &Path, key: &str) -> bool {
     match path.to_str() {
         Some(s) if s.is_ascii() => s.eq_ignore_ascii_case(key),
-        _ => path.to_string_lossy().to_lowercase() == key,
+        _ => crate::core::filename::ntfs_casefold_key(&path.to_string_lossy()) == key,
     }
 }
 
@@ -1089,12 +1403,20 @@ pub(super) fn new_download_dir(
         return dir.to_path_buf();
     }
     let base = state.download_dir.clone();
-    if let Some(sub) = matching_site_rule(&state.site_rules, url)
-        .and_then(|r| r.subfolder.as_deref())
-        .and_then(site_rule_subfolder_path)
+    if let Some(rule) = matching_site_rule(&state.site_rules, url)
+        && let Some(configured) = rule.subfolder.as_deref()
     {
-        base.join(sub)
-    } else if state.organize_by_file_type
+        match site_rule_subfolder_path(configured) {
+            Some(sub) => return base.join(sub),
+            None => {
+                // A configured subfolder that cannot be used must not
+                // silently fall back to the base folder: diagnose once
+                // per (domain, subfolder) so the user can fix the rule.
+                note_invalid_site_rule_subfolder(&rule.domain, configured);
+            }
+        }
+    }
+    if state.organize_by_file_type
         && let Some(sub) = category_subfolder_for(name)
     {
         base.join(sub)
@@ -1107,6 +1429,22 @@ pub(super) fn new_download_dir(
 /// safe components instead of collapsing it to its last path segment. Absolute/drive
 /// components and `..` are rejected; every component goes through the Windows filename
 /// sanitizer; depth is capped so a hostile state file cannot build a deep tree.
+fn note_invalid_site_rule_subfolder(domain: &str, subfolder: &str) {
+    static NOTED: std::sync::OnceLock<Mutex<HashSet<(String, String)>>> =
+        std::sync::OnceLock::new();
+    let noted = NOTED.get_or_init(|| Mutex::new(HashSet::new()));
+    let key = (domain.to_string(), subfolder.to_string());
+    let first = noted
+        .lock()
+        .map(|mut guard| guard.insert(key))
+        .unwrap_or(false);
+    if first {
+        crate::io::diag::note(&format!(
+            "site rule for {domain} configures subfolder {subfolder:?}, which is not a usable relative subfolder; downloads for this rule use the default folder instead"
+        ));
+    }
+}
+
 pub(super) fn site_rule_subfolder_path(sub: &str) -> Option<PathBuf> {
     let mut path = PathBuf::new();
     let mut depth = 0usize;
@@ -1141,16 +1479,29 @@ pub(crate) fn normalized_host(url: &Url) -> Option<String> {
         .filter(|h| !h.is_empty())
 }
 
+fn normalize_site_pattern(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_end_matches('.');
+    if trimmed.is_empty() {
+        return None;
+    }
+    // URL parsing applies IDNA/punycode + lowercasing to the host.
+    let parsed = Url::parse(&format!("https://{trimmed}/")).ok()?;
+    normalized_host(&parsed)
+}
+
 pub(crate) fn matching_site_rule<'a>(rules: &'a [SiteRule], url: &Url) -> Option<&'a SiteRule> {
     let host = normalized_host(url)?;
     let mut best: Option<(&SiteRule, usize)> = None;
     for rule in rules {
-        let pat = rule.domain.trim().trim_start_matches("www.");
-        let matches = !pat.is_empty()
-            && (host == pat
-                || (host.len() > pat.len()
-                    && host.ends_with(pat)
-                    && host.as_bytes()[host.len() - pat.len() - 1] == b'.'));
+        // Normalize the pattern exactly like the host (case, www, trailing
+        // dot, IDNA/punycode via URL parsing): a rule stored as
+        // `WWW.Example.COM.` or with a Unicode label must still match.
+        let pat = normalize_site_pattern(&rule.domain);
+        let Some(pat) = pat.as_deref() else { continue };
+        let matches = host == pat
+            || (host.len() > pat.len()
+                && host.ends_with(pat)
+                && host.as_bytes()[host.len() - pat.len() - 1] == b'.');
         if matches && best.is_none_or(|(_, len)| pat.len() > len) {
             best = Some((rule, pat.len()));
         }
@@ -1245,6 +1596,37 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn publish_hold_releases_on_panic_unwind() {
+        let counter = std::sync::atomic::AtomicUsize::new(0);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _hold = PublishHold::acquire(&counter);
+            assert_eq!(counter.load(Ordering::SeqCst), 1);
+            panic!("batch intake panic");
+        }));
+        assert!(result.is_err());
+        assert_eq!(
+            counter.load(Ordering::SeqCst),
+            0,
+            "a panicking batch must not leak the publish hold"
+        );
+    }
+
+    #[test]
+    fn reserved_key_match_ntfs_sigma_and_long_s() {
+        // NTFS aliases ς/σ and ſ/S; the reserved key must too.
+        let sigma = Path::new("Downloads/\u{39f}\u{3a3}.zip");
+        assert!(target_path_matches_reserved_key(
+            sigma,
+            &crate::core::filename::ntfs_casefold_key("Downloads/\u{3bf}\u{3c2}.zip")
+        ));
+        let long_s = Path::new("Downloads/\u{17f}ecret.zip");
+        assert!(target_path_matches_reserved_key(
+            long_s,
+            &crate::core::filename::ntfs_casefold_key("Downloads/Secret.zip")
+        ));
+    }
+
     #[cfg(unix)]
     #[test]
     fn reserved_key_match_non_utf8_uses_lossy_fallback() {
@@ -1253,5 +1635,31 @@ mod tests {
         let path = Path::new("/tmp").join(OsString::from_vec(vec![b'f', 0xff, b'.', b'z']));
         assert!(target_path_matches_reserved_key(&path, "/tmp/f\u{fffd}.z"));
         assert!(!target_path_matches_reserved_key(&path, "/tmp/f.z"));
+    }
+
+    #[test]
+    fn site_rule_pattern_is_normalized_like_the_host() {
+        let rule = |domain: &str| SiteRule {
+            domain: domain.to_string(),
+            subfolder: None,
+            max_connections: Some(2),
+            show_mini: false,
+        };
+        for pattern in [
+            "example.com",
+            "WWW.Example.COM.",
+            "www.example.com",
+            "EXAMPLE.COM",
+        ] {
+            let rules = vec![rule(pattern)];
+            let url = Url::parse("https://cdn.example.com/file.zip").expect("url");
+            assert!(
+                matching_site_rule(&rules, &url).is_some(),
+                "pattern {pattern} must match"
+            );
+        }
+        let rules = vec![rule("notexample.com")];
+        let url = Url::parse("https://example.com/file.zip").expect("url");
+        assert!(matching_site_rule(&rules, &url).is_none());
     }
 }

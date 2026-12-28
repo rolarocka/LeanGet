@@ -8,7 +8,8 @@ use crate::core::hash::extract_sha256_from_text;
 use crate::core::http::canonical_url;
 use crate::core::model::{DownloadId, DownloadItem, DownloadStatus, EngineSnapshot, PostPhase};
 use crate::ui::{
-    display_bytes_key, finalizing_label, push_format_bytes, push_format_eta, push_format_speed,
+    completed_issue, display_bytes_key, finalizing_label, push_format_bytes, push_format_eta,
+    push_format_speed,
 };
 
 use super::{MAX_CUSTOM_LIMIT_MB_S, MIN_CUSTOM_LIMIT_BPS, MainView};
@@ -659,6 +660,10 @@ pub(super) enum RowStatusCache {
         downloaded: u64,
         total: Option<u64>,
         extract_error: Option<String>,
+        sha256_verified: Option<bool>,
+        sha256_error: Option<String>,
+        recycle_error: Option<String>,
+        expected_sha256: bool,
     },
     Failed {
         error: String,
@@ -709,6 +714,10 @@ impl RowStatusCache {
                 downloaded: item.downloaded_bytes,
                 total: item.total_bytes,
                 extract_error: item.extract_error.clone(),
+                sha256_verified: item.sha256_verified,
+                sha256_error: item.sha256_error.clone(),
+                recycle_error: item.recycle_error.clone(),
+                expected_sha256: item.expected_sha256.is_some(),
             },
             DownloadStatus::Failed { error } => Self::Failed {
                 error: error.clone(),
@@ -768,12 +777,20 @@ impl RowStatusCache {
                     downloaded,
                     total,
                     extract_error,
+                    sha256_verified,
+                    sha256_error,
+                    recycle_error,
+                    expected_sha256,
                 },
                 DownloadStatus::Completed,
             ) => {
                 *downloaded == item.downloaded_bytes
                     && *total == item.total_bytes
                     && extract_error.as_deref() == item.extract_error.as_deref()
+                    && *sha256_verified == item.sha256_verified
+                    && sha256_error.as_deref() == item.sha256_error.as_deref()
+                    && recycle_error.as_deref() == item.recycle_error.as_deref()
+                    && *expected_sha256 == item.expected_sha256.is_some()
             }
             (Self::Failed { error }, DownloadStatus::Failed { error: current }) => error == current,
             _ => false,
@@ -829,9 +846,9 @@ pub(super) fn row_status_text(
         DownloadStatus::Completed => {
             out.push_str("Completed · ");
             push_format_bytes(&mut out, item.total_bytes.unwrap_or(item.downloaded_bytes));
-            if let Some(error) = &item.extract_error {
-                out.push_str(" · Extract: ");
-                out.push_str(error);
+            if let Some(issue) = completed_issue(item) {
+                out.push_str(" · ");
+                out.push_str(&issue);
             }
         }
         DownloadStatus::Failed { error } => {

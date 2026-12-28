@@ -71,6 +71,9 @@ pub struct RemoteZipEntry {
     /// Unix symlink entry (creator OS 3 + S_IFLNK external attributes):
     /// never selectable, never extracted as a file with link-target text.
     pub is_symlink: bool,
+    /// Unix non-regular entry (FIFO/device/socket): never selectable,
+    /// never materialised as a regular file.
+    pub is_non_file: bool,
     /// Central Directory compression method (`0` stored, `8` deflate).
     pub method: u16,
     /// Absolute offset of this entry's Local File Header.
@@ -100,6 +103,11 @@ impl RemoteZipEntry {
     pub fn is_selectable(&self) -> bool {
         !self.is_dir
             && !self.is_symlink
+            && !self.is_non_file
+            && crate::core::archive::entry_expansion_plausible(
+                self.uncompressed_size,
+                Some(self.compressed_size),
+            )
             && !self.name.is_empty()
             && !self.name.contains('\\')
             && !self.name.starts_with(['/', '\\'])
@@ -133,14 +141,29 @@ pub struct PreviewEntryInfo {
 /// The inherent reason an entry fails [`RemoteZipEntry::is_selectable`], if any. Kept in
 /// the same condition order as `is_selectable` so the two never disagree.
 fn inherent_unselectable_reason(entry: &RemoteZipEntry) -> Option<&'static str> {
+    // Mirrors `is_selectable` condition for condition: preview and the
+    // extractor must never disagree about an entry's fate.
     if entry.is_dir {
         return Some("Directory");
     }
     if entry.is_symlink {
         return Some("Symbolic link");
     }
+    if entry.is_non_file {
+        return Some("Not a regular file");
+    }
     if entry.name.is_empty() {
         return Some("Empty name");
+    }
+    if entry.name.contains('\\')
+        || entry.name.starts_with(['/', '\\'])
+        || entry
+            .name
+            .split(['/', '\\'])
+            .any(|segment| segment == ".." || segment.is_empty())
+        || entry.name.chars().any(|c| c.is_control())
+    {
+        return Some("Unsafe path");
     }
     if entry.flags & FLAG_ENCRYPTED != 0 {
         return Some("Encrypted");
@@ -152,6 +175,12 @@ fn inherent_unselectable_reason(entry: &RemoteZipEntry) -> Option<&'static str> 
         || entry.uncompressed_size > MAX_SELECTIVE_ENTRY_BYTES
     {
         return Some("Too large for selective extraction");
+    }
+    if !crate::core::archive::entry_expansion_plausible(
+        entry.uncompressed_size,
+        Some(entry.compressed_size),
+    ) {
+        return Some("Implausible expansion ratio");
     }
     None
 }
@@ -167,9 +196,9 @@ type PreviewSuffixKey = (String, String, Option<String>);
 
 fn preview_suffix_key(parent: &Path, base_stem: &str, ext: Option<&str>) -> PreviewSuffixKey {
     (
-        parent.to_string_lossy().to_lowercase(),
-        base_stem.to_lowercase(),
-        ext.map(|e| e.to_lowercase()),
+        crate::core::filename::ntfs_casefold_key(&parent.to_string_lossy()),
+        crate::core::filename::ntfs_casefold_key(base_stem),
+        ext.map(crate::core::filename::ntfs_casefold_key),
     )
 }
 
@@ -193,7 +222,9 @@ struct PreviewDedup {
 impl PreviewDedup {
     fn is_taken(&self, path: &Path) -> bool {
         self.reserved_lower
-            .contains(&path.to_string_lossy().to_lowercase())
+            .contains(&crate::core::filename::ntfs_casefold_key(
+                &path.to_string_lossy(),
+            ))
     }
 
     /// Records a claimed preview path: reserves its lowercased full path and, when the claim
@@ -202,7 +233,9 @@ impl PreviewDedup {
     /// must not mark index 1 taken: the probe generates `a (1).txt`, a different reserved key.
     fn register_claimed(&mut self, claimed: &Path) {
         self.reserved_lower
-            .insert(claimed.to_string_lossy().to_lowercase());
+            .insert(crate::core::filename::ntfs_casefold_key(
+                &claimed.to_string_lossy(),
+            ));
         let Some(file_name) = claimed.file_name() else {
             return;
         };
@@ -218,7 +251,9 @@ impl PreviewDedup {
             Some(e) => format!("{base_stem} ({idx}).{e}"),
             None => format!("{base_stem} ({idx})"),
         };
-        if generated.to_lowercase() != file_name.to_lowercase() {
+        if crate::core::filename::ntfs_casefold_key(&generated)
+            != crate::core::filename::ntfs_casefold_key(&file_name)
+        {
             return;
         }
         let parent = claimed.parent().unwrap_or_else(|| Path::new(""));
@@ -283,8 +318,8 @@ fn dedup_preview_path(parent: &Path, file_name: &str, state: &mut PreviewDedup) 
     // resume point is remembered per name.
     let base = format!("{file_name}.{}", std::process::id());
     let pid_key = (
-        parent.to_string_lossy().to_lowercase(),
-        file_name.to_lowercase(),
+        crate::core::filename::ntfs_casefold_key(&parent.to_string_lossy()),
+        crate::core::filename::ntfs_casefold_key(&file_name),
     );
     let mut slot = state.pid_next.get(&pid_key).copied().unwrap_or(0);
     while slot < 10_000 {
@@ -351,6 +386,13 @@ pub fn preview_entry_infos(
     dest_root_prefix_len: usize,
 ) -> Vec<PreviewEntryInfo> {
     let mut dedup = PreviewDedup::default();
+    // Datei/Dir-Kollision: claimed file paths (lowercased) so a later entry
+    // below an earlier file (`a` then `a/b`) is unselectable up front
+    // instead of failing mid-extraction when its parent cannot be created.
+    // Directory targets and file ancestors are reserved in the dedup set,
+    // so a file colliding with a folder name previews at its deduped name,
+    // exactly like the publish claim loop would rename it.
+    let mut claimed_files: HashSet<String> = HashSet::new();
     entries
         .iter()
         .map(|entry| {
@@ -365,6 +407,19 @@ pub fn preview_entry_infos(
                 .unwrap_or_else(|| Arc::from(entry.name.as_str()));
             let inherent = inherent_unselectable_reason(entry);
             if inherent.is_some() {
+                if entry.is_dir
+                    && let Some(target) = &target
+                {
+                    dedup.register_claimed(target);
+                    let mut ancestor = target.parent();
+                    while let Some(dir) = ancestor {
+                        if dir.as_os_str().is_empty() {
+                            break;
+                        }
+                        dedup.register_claimed(dir);
+                        ancestor = dir.parent();
+                    }
+                }
                 return PreviewEntryInfo {
                     display_path,
                     unselectable_reason: inherent,
@@ -376,6 +431,21 @@ pub fn preview_entry_infos(
                     unselectable_reason: Some("Unsafe path"),
                 };
             };
+            let mut ancestor = target.parent();
+            while let Some(dir) = ancestor {
+                if dir.as_os_str().is_empty() {
+                    break;
+                }
+                if claimed_files.contains(&crate::core::filename::ntfs_casefold_key(
+                    &dir.to_string_lossy(),
+                )) {
+                    return PreviewEntryInfo {
+                        display_path,
+                        unselectable_reason: Some("Path is below another file"),
+                    };
+                }
+                ancestor = dir.parent();
+            }
             let parent = target.parent().unwrap_or_else(|| Path::new(""));
             let file_name = target
                 .file_name()
@@ -383,6 +453,17 @@ pub fn preview_entry_infos(
                 .unwrap_or_default();
             let claimed = dedup_preview_path(parent, &file_name, &mut dedup);
             dedup.register_claimed(&claimed);
+            claimed_files.insert(crate::core::filename::ntfs_casefold_key(
+                &claimed.to_string_lossy(),
+            ));
+            let mut ancestor = claimed.parent();
+            while let Some(dir) = ancestor {
+                if dir.as_os_str().is_empty() {
+                    break;
+                }
+                dedup.register_claimed(dir);
+                ancestor = dir.parent();
+            }
             PreviewEntryInfo {
                 display_path: claimed.to_string_lossy().into_owned().into(),
                 unselectable_reason: None,
@@ -519,14 +600,29 @@ pub fn partial_extraction_notice(
 /// count and folder, plus the skipped-existing count when any entry was
 /// already present with matching size+CRC and needed no fetch.
 pub fn extraction_success_notice(written: usize, skipped_existing: usize, folder: &Path) -> String {
-    if skipped_existing > 0 {
+    extraction_success_notice_with_motw(written, skipped_existing, 0, folder)
+}
+
+pub fn extraction_success_notice_with_motw(
+    written: usize,
+    skipped_existing: usize,
+    motw_failures: usize,
+    folder: &Path,
+) -> String {
+    let mut notice = if skipped_existing > 0 {
         format!(
             "Extracted {written} file(s) to {} — {skipped_existing} already present and skipped",
             folder.display()
         )
     } else {
         format!("Extracted {written} file(s) to {}", folder.display())
+    };
+    if motw_failures > 0 {
+        notice.push_str(&format!(
+            " — Mark-of-the-Web could not be applied to {motw_failures} file(s)"
+        ));
     }
+    notice
 }
 
 impl ZipExtractError {
@@ -616,18 +712,35 @@ enum CentralDirLookup {
     Bounds {
         cd_offset: u64,
         cd_size: u64,
+        /// Entry count declared by the EOCD / ZIP64 EOCD record. The parsed
+        /// central directory must contain exactly this many entries.
+        declared_entries: u64,
     },
     /// The ZIP64 EOCD record lies before `tail_offset`; fetch 56 bytes at this offset.
     Zip64EocdAt(u64),
 }
 
-fn parse_zip64_eocd_record(record: &[u8]) -> Result<(u64, u64), RemoteZipError> {
+/// Parses `(central_dir_offset, central_dir_size, declared_entries)` from a
+/// 56-byte ZIP64 EOCD record.
+fn parse_zip64_eocd_record(record: &[u8]) -> Result<(u64, u64, u64), RemoteZipError> {
     if record.len() < 56 || &record[0..4] != b"PK\x06\x06" {
+        return Err(RemoteZipError::MalformedCentralDirectory);
+    }
+    // Record-size + multi-disk fields fail closed, like the local precheck.
+    let record_size = read_u64_le(record, 4).ok_or(RemoteZipError::MalformedCentralDirectory)?;
+    let disk = read_u32_le(record, 16).ok_or(RemoteZipError::MalformedCentralDirectory)?;
+    let cd_disk = read_u32_le(record, 20).ok_or(RemoteZipError::MalformedCentralDirectory)?;
+    let entries_this_disk =
+        read_u64_le(record, 24).ok_or(RemoteZipError::MalformedCentralDirectory)?;
+    if record_size < 44 || disk != 0 || cd_disk != 0 {
         return Err(RemoteZipError::MalformedCentralDirectory);
     }
     // LG-R21-003: total-entry-count field (offset 32), mirroring the local
     // `precheck_zip_eocd` ZIP64 check — refuse before any per-entry parsing.
     let entries_64 = read_u64_le(record, 32).ok_or(RemoteZipError::MalformedCentralDirectory)?;
+    if entries_this_disk != entries_64 {
+        return Err(RemoteZipError::MalformedCentralDirectory);
+    }
     if entries_64 > MAX_CENTRAL_DIR_ENTRIES as u64 {
         return Err(RemoteZipError::TooManyEntries(MAX_CENTRAL_DIR_ENTRIES));
     }
@@ -636,7 +749,7 @@ fn parse_zip64_eocd_record(record: &[u8]) -> Result<(u64, u64), RemoteZipError> 
     if cd_size_64 > MAX_CENTRAL_DIR_BYTES {
         return Err(RemoteZipError::CentralDirectoryTooLarge(cd_size_64));
     }
-    Ok((cd_offset_64, cd_size_64))
+    Ok((cd_offset_64, cd_size_64, entries_64))
 }
 
 fn locate_central_dir(tail: &[u8], tail_offset: u64) -> Result<CentralDirLookup, RemoteZipError> {
@@ -657,9 +770,13 @@ fn locate_central_dir(tail: &[u8], tail_offset: u64) -> Result<CentralDirLookup,
         })
         .ok_or(RemoteZipError::EocdNotFound)?;
 
+    let entries_16 = read_u16_le(tail, eocd_pos + 10).ok_or(RemoteZipError::EocdNotFound)?;
     let cd_size_32 = read_u32_le(tail, eocd_pos + 12).ok_or(RemoteZipError::EocdNotFound)?;
     let cd_offset_32 = read_u32_le(tail, eocd_pos + 16).ok_or(RemoteZipError::EocdNotFound)?;
-    let has_zip64_sentinel = cd_size_32 == u32::MAX || cd_offset_32 == u32::MAX;
+    // The entry count has its own ZIP64 sentinel: `u16::MAX` means the real
+    // count lives in the ZIP64 EOCD record, exactly like the size/offset.
+    let has_zip64_sentinel =
+        entries_16 == u16::MAX || cd_size_32 == u32::MAX || cd_offset_32 == u32::MAX;
 
     // Check for ZIP64 EOCD Locator immediately preceding EOCD.
     if eocd_pos >= 20 && &tail[eocd_pos - 20..eocd_pos - 16] == b"PK\x06\x07" {
@@ -672,11 +789,18 @@ fn locate_central_dir(tail: &[u8], tail_offset: u64) -> Result<CentralDirLookup,
                 && record_end <= tail.len()
                 && &tail[rel_usize..rel_usize + 4] == b"PK\x06\x06"
             {
-                let (cd_offset_64, cd_size_64) =
+                let (cd_offset_64, cd_size_64, entries_64) =
                     parse_zip64_eocd_record(&tail[rel_usize..record_end])?;
+                // A non-sentinel EOCD count must agree with the ZIP64
+                // record; two different declared counts are malformed,
+                // not a choice of which one to trust.
+                if entries_16 != u16::MAX && u64::from(entries_16) != entries_64 {
+                    return Err(RemoteZipError::MalformedCentralDirectory);
+                }
                 return Ok(CentralDirLookup::Bounds {
                     cd_offset: cd_offset_64,
                     cd_size: cd_size_64,
+                    declared_entries: entries_64,
                 });
             }
         } else if has_zip64_sentinel {
@@ -684,25 +808,43 @@ fn locate_central_dir(tail: &[u8], tail_offset: u64) -> Result<CentralDirLookup,
         }
     }
 
-    // A `u32::MAX` sentinel without an in-window ZIP64 EOCD is malformed: the real values are not
+    // A ZIP64 sentinel without an in-window ZIP64 EOCD is malformed: the real values are not
     // available here, and treating the sentinel as a literal would read the wrong directory.
     if has_zip64_sentinel {
         return Err(RemoteZipError::MalformedCentralDirectory);
     }
 
-    // LG-R21-003: like the local precheck, enforce the (non-sentinel) EOCD
-    // entry count before the caller allocates/fetches the central directory.
-    let entries_16 = read_u16_le(tail, eocd_pos + 10).ok_or(RemoteZipError::EocdNotFound)?;
-    if entries_16 != u16::MAX && usize::from(entries_16) > MAX_CENTRAL_DIR_ENTRIES {
+    // LG-R21-003: like the local precheck, enforce the EOCD entry count
+    // before the caller allocates/fetches the central directory.
+    if usize::from(entries_16) > MAX_CENTRAL_DIR_ENTRIES {
         return Err(RemoteZipError::TooManyEntries(MAX_CENTRAL_DIR_ENTRIES));
+    }
+
+    // Multi-disk archives are not supported: a nonzero disk number or a
+    // this-disk count below the total means the central directory named
+    // here is only part of the archive.
+    let disk_number = read_u16_le(tail, eocd_pos + 4).ok_or(RemoteZipError::EocdNotFound)?;
+    let cd_start_disk = read_u16_le(tail, eocd_pos + 6).ok_or(RemoteZipError::EocdNotFound)?;
+    let entries_this_disk = read_u16_le(tail, eocd_pos + 8).ok_or(RemoteZipError::EocdNotFound)?;
+    if disk_number != 0 || cd_start_disk != 0 || entries_this_disk != entries_16 {
+        return Err(RemoteZipError::MalformedCentralDirectory);
     }
     let cd_size = u64::from(cd_size_32);
     if cd_size > MAX_CENTRAL_DIR_BYTES {
         return Err(RemoteZipError::CentralDirectoryTooLarge(cd_size));
     }
+    // Bounds: CD must end at or before the EOCD record.
+    let eocd_abs = tail_offset + eocd_pos as u64;
+    if u64::from(cd_offset_32)
+        .checked_add(cd_size)
+        .is_none_or(|cd_end| cd_end > eocd_abs)
+    {
+        return Err(RemoteZipError::MalformedCentralDirectory);
+    }
     Ok(CentralDirLookup::Bounds {
         cd_offset: u64::from(cd_offset_32),
         cd_size,
+        declared_entries: u64::from(entries_16),
     })
 }
 
@@ -712,7 +854,9 @@ pub fn parse_central_dir_bounds(
     tail_offset: u64,
 ) -> Result<(u64, u64), RemoteZipError> {
     match locate_central_dir(tail, tail_offset)? {
-        CentralDirLookup::Bounds { cd_offset, cd_size } => Ok((cd_offset, cd_size)),
+        CentralDirLookup::Bounds {
+            cd_offset, cd_size, ..
+        } => Ok((cd_offset, cd_size)),
         CentralDirLookup::Zip64EocdAt(_) => Err(RemoteZipError::MalformedCentralDirectory),
     }
 }
@@ -760,6 +904,22 @@ pub fn parse_entries_from_central_dir(
     parse_entries_from_central_dir_with_limit(cd_bytes, MAX_CENTRAL_DIR_ENTRIES)
 }
 
+/// Like [`parse_entries_from_central_dir`], but the parsed count must equal
+/// the count declared by the EOCD / ZIP64 EOCD record: a central directory
+/// holding more or fewer entries than declared is malformed, not a listing
+/// to preview (the extra/missing entries would desync every later check
+/// that trusts the declared count).
+fn parse_entries_from_central_dir_declared(
+    cd_bytes: &[u8],
+    declared_entries: u64,
+) -> Result<Vec<RemoteZipEntry>, RemoteZipError> {
+    let entries = parse_entries_from_central_dir(cd_bytes)?;
+    if entries.len() as u64 != declared_entries {
+        return Err(RemoteZipError::MalformedCentralDirectory);
+    }
+    Ok(entries)
+}
+
 fn parse_entries_from_central_dir_with_limit(
     cd_bytes: &[u8],
     max_entries: usize,
@@ -768,6 +928,19 @@ fn parse_entries_from_central_dir_with_limit(
     let mut pos = 0usize;
 
     while pos < cd_bytes.len() {
+        // LG-R22: a central-directory digital signature record
+        // (`PK\x05\x05`, APPNOTE 4.3.12) trails the file headers inside
+        // the declared CD size but is not an entry. Signed archives are
+        // legitimate; accept the record only as the exact CD tail.
+        if cd_bytes[pos..].starts_with(b"PK\x05\x05") {
+            let sig_len = usize::from(
+                read_u16_le(cd_bytes, pos + 4).ok_or(RemoteZipError::MalformedCentralDirectory)?,
+            );
+            if pos + 6 + sig_len != cd_bytes.len() {
+                return Err(RemoteZipError::MalformedCentralDirectory);
+            }
+            break;
+        }
         if entries.len() >= max_entries {
             return Err(RemoteZipError::TooManyEntries(max_entries));
         }
@@ -816,8 +989,13 @@ fn parse_entries_from_central_dir_with_limit(
             read_u16_le(cd_bytes, pos + 4).ok_or(RemoteZipError::MalformedCentralDirectory)?;
         let external_attrs =
             read_u32_le(cd_bytes, pos + 38).ok_or(RemoteZipError::MalformedCentralDirectory)?;
-        let is_symlink =
-            matches!(version_made_by >> 8, 3 | 19) && (external_attrs >> 16) & 0o170000 == 0o120000;
+        let unix_type = (external_attrs >> 16) & 0o170000;
+        let is_symlink = matches!(version_made_by >> 8, 3 | 19) && unix_type == 0o120000;
+        let is_non_file = matches!(version_made_by >> 8, 3 | 19)
+            && unix_type != 0
+            && unix_type != 0o100000
+            && unix_type != 0o040000
+            && unix_type != 0o120000;
 
         entries.push(RemoteZipEntry {
             name,
@@ -825,6 +1003,7 @@ fn parse_entries_from_central_dir_with_limit(
             uncompressed_size,
             is_dir,
             is_symlink,
+            is_non_file,
             method,
             local_header_offset,
             flags,
@@ -933,10 +1112,13 @@ async fn send_range_request(
         .header(RANGE, range)
         .header(ACCEPT_ENCODING, "identity");
     // The validator can come from on-disk state; never forward header-invalid
-    // values (CR/LF would panic or error-loop the request build).
-    if let Some(validator) = validator
-        && header_value_is_valid(validator)
-    {
+    // values (CR/LF would panic or error-loop the request build) — and never
+    // silently drop one either: without If-Range a 206 proves nothing about
+    // identity, so an invalid validator fails as ArchiveChanged (re-inspect).
+    if let Some(validator) = validator {
+        if !header_value_is_valid(validator) {
+            return Err(RemoteZipError::ArchiveChanged);
+        }
         req = req.header(IF_RANGE, validator);
     }
     with_cancel(cancel, async {
@@ -1020,11 +1202,21 @@ fn ensure_partial_content(response: &Response) -> Result<(), RemoteZipError> {
 }
 
 /// `200` in answer to `If-Range` means the validator no longer matches the remote file.
+/// A `206` is not proof by itself: servers that ignore `If-Range` (Azure
+/// Blob) answer 206 for a replaced archive too, so when the response
+/// carries its own strong validator it must equal the expected one.
 fn ensure_same_archive(response: &Response, validator: Option<&str>) -> Result<(), RemoteZipError> {
     if validator.is_some() && response.status().as_u16() == 200 {
         return Err(RemoteZipError::ArchiveChanged);
     }
-    ensure_partial_content(response)
+    ensure_partial_content(response)?;
+    if let Some(expected) = validator
+        && let Some(actual) = response_validator(response)
+        && actual != expected
+    {
+        return Err(RemoteZipError::ArchiveChanged);
+    }
+    Ok(())
 }
 
 fn validate_content_range(
@@ -1095,6 +1287,40 @@ fn content_range_of(response: &Response) -> Result<(u64, u64, Option<u64>), Remo
         .ok_or(RemoteZipError::InvalidContentRange)
 }
 
+/// Anchors a suffix-range (`bytes=-N`) tail response at the end of the
+/// file, exactly like the explicit-window fallback below constructs it:
+/// a numeric total is required and `end + 1 == total`. The window may be
+/// shorter than requested (LG-R22: servers that cap a range response,
+/// e.g. at 64 KiB, still deliver an anchored tail the EOCD search can
+/// use; a missing central directory is fetched explicitly afterwards),
+/// but never longer than requested, never before the last
+/// `TAIL_FETCH_BYTES`, and never too short to hold an EOCD record.
+/// Without this a server could answer the suffix request with any earlier
+/// window and the EOCD search would run over bytes that are not the tail.
+/// Returns the expected body length.
+fn validate_suffix_tail_range(
+    offset: u64,
+    end: u64,
+    total: Option<u64>,
+) -> Result<u64, RemoteZipError> {
+    let Some(total) = total else {
+        return Err(RemoteZipError::InvalidContentRange);
+    };
+    let window = end.checked_sub(offset).and_then(|span| span.checked_add(1));
+    let Some(window) = window else {
+        return Err(RemoteZipError::InvalidContentRange);
+    };
+    if total == 0
+        || end.checked_add(1) != Some(total)
+        || window > TAIL_FETCH_BYTES.min(total)
+        || offset < total.saturating_sub(TAIL_FETCH_BYTES)
+        || (window < 22 && window != total)
+    {
+        return Err(RemoteZipError::InvalidContentRange);
+    }
+    Ok(window)
+}
+
 /// Fetches the tail window: with one suffix request, or, where the server refuses that form,
 /// by learning the size from a one-byte range and naming the window explicitly.
 async fn fetch_tail(
@@ -1117,41 +1343,63 @@ async fn fetch_tail(
     };
 
     let suffix = request(format!("bytes=-{TAIL_FETCH_BYTES}"), None).await?;
-    let (response, offset, end, validator, total) =
-        if is_suffix_range_refusal(suffix.status().as_u16()) {
-            let probe = request("bytes=0-0".to_string(), None).await?;
-            ensure_partial_content(&probe)?;
-            let validator = response_validator(&probe);
-            let (_, _, total) = content_range_of(&probe)?;
-            drop(probe);
+    let suffix_status = suffix.status().as_u16();
+    // LG-R22: a suffix answer that cannot be anchored — refused status,
+    // `200` (range ignored for the suffix form only), a `*` total, or a
+    // window that is not the file tail — falls back to the explicit
+    // probe+window path instead of failing the inspection outright.
+    // Servers differ here (Azure 501, `*` totals, suffix-blind CDNs);
+    // the explicit window is anchored by construction, so the fallback
+    // does not weaken the anti-splice check. Other statuses (401/403/
+    // 404/5xx) are definitive and never retried as a probe.
+    let suffix_anchor = if suffix_status == 206 {
+        content_range_of(&suffix)
+            .ok()
+            .and_then(|(offset, end, total)| {
+                validate_suffix_tail_range(offset, end, total)
+                    .ok()
+                    .map(|_| (offset, end, total))
+            })
+    } else {
+        None
+    };
+    let (response, offset, end, validator, total) = if suffix_anchor.is_none()
+        && (is_suffix_range_refusal(suffix_status) || suffix_status == 200 || suffix_status == 206)
+    {
+        let probe = request("bytes=0-0".to_string(), None).await?;
+        ensure_partial_content(&probe)?;
+        let validator = response_validator(&probe);
+        let (_, _, total) = content_range_of(&probe)?;
+        drop(probe);
 
-            // Without a numeric total the explicit window cannot be named; the suffix form
-            // above already failed, so there is no usable fallback for this server.
-            let Some(total) = total else {
-                return Err(RemoteZipError::InvalidContentRange);
-            };
-            let offset = total.saturating_sub(TAIL_FETCH_BYTES);
-            let end = total.saturating_sub(1);
-            let tail = request(format!("bytes={offset}-{end}"), validator.clone()).await?;
-            ensure_same_archive(&tail, validator.as_deref())?;
-            let (got_offset, got_end, got_total) = content_range_of(&tail)?;
-            // Azure Blob ignores a stale `If-Range`, so the size is checked as well.
-            if got_total.is_some_and(|t| t != total) {
-                return Err(RemoteZipError::ArchiveChanged);
-            }
-            if (got_offset, got_end) != (offset, end) {
-                return Err(RemoteZipError::ContentRangeMismatch {
-                    expected_start: offset,
-                    expected_end: end,
-                });
-            }
-            (tail, offset, end, validator, Some(total))
-        } else {
-            ensure_partial_content(&suffix)?;
-            let validator = response_validator(&suffix);
-            let (offset, end, total) = content_range_of(&suffix)?;
-            (suffix, offset, end, validator, total)
+        // Without a numeric total the explicit window cannot be named; the suffix form
+        // above already failed, so there is no usable fallback for this server.
+        let Some(total) = total else {
+            return Err(RemoteZipError::InvalidContentRange);
         };
+        let offset = total.saturating_sub(TAIL_FETCH_BYTES);
+        let end = total.saturating_sub(1);
+        let tail = request(format!("bytes={offset}-{end}"), validator.clone()).await?;
+        ensure_same_archive(&tail, validator.as_deref())?;
+        let (got_offset, got_end, got_total) = content_range_of(&tail)?;
+        // Azure Blob ignores a stale `If-Range`, so the size is checked as well.
+        if got_total.is_some_and(|t| t != total) {
+            return Err(RemoteZipError::ArchiveChanged);
+        }
+        if (got_offset, got_end) != (offset, end) {
+            return Err(RemoteZipError::ContentRangeMismatch {
+                expected_start: offset,
+                expected_end: end,
+            });
+        }
+        (tail, offset, end, validator, Some(total))
+    } else if let Some((offset, end, total)) = suffix_anchor {
+        let validator = response_validator(&suffix);
+        (suffix, offset, end, validator, total)
+    } else {
+        // Definitive non-206 status (401/403/404/5xx): no probe retry.
+        return Err(RemoteZipError::RangeUnsupported(suffix_status));
+    };
 
     let expected = end.saturating_sub(offset).saturating_add(1);
     if expected > TAIL_FETCH_BYTES {
@@ -1181,8 +1429,13 @@ pub async fn inspect_remote_zip(
         total,
     } = fetch_tail(client, url, extra_headers, cancel).await?;
 
-    let (cd_offset, cd_size) = match locate_central_dir(&tail_bytes, tail_offset)? {
-        CentralDirLookup::Bounds { cd_offset, cd_size } => (cd_offset, cd_size),
+    let (cd_offset, cd_size, declared_entries) = match locate_central_dir(&tail_bytes, tail_offset)?
+    {
+        CentralDirLookup::Bounds {
+            cd_offset,
+            cd_size,
+            declared_entries,
+        } => (cd_offset, cd_size, declared_entries),
         CentralDirLookup::Zip64EocdAt(zip64_offset) => {
             let record_end = zip64_offset
                 .checked_add(56)
@@ -1214,6 +1467,11 @@ pub async fn inspect_remote_zip(
         }
     };
     if cd_size == 0 {
+        // An empty central directory is only valid for a declared-empty
+        // archive; declared entries with no directory bytes are malformed.
+        if declared_entries != 0 {
+            return Err(RemoteZipError::MalformedCentralDirectory);
+        }
         return Ok(RemoteZipIndex {
             entries: Vec::new(),
             validator,
@@ -1227,7 +1485,10 @@ pub async fn inspect_remote_zip(
     if cd_offset >= tail_offset && cd_end <= tail_offset.saturating_add(tail_bytes.len() as u64) {
         let rel_start = (cd_offset - tail_offset) as usize;
         let rel_end = rel_start + cd_size as usize;
-        let entries = parse_entries_from_central_dir(&tail_bytes[rel_start..rel_end])?;
+        let entries = parse_entries_from_central_dir_declared(
+            &tail_bytes[rel_start..rel_end],
+            declared_entries,
+        )?;
         return Ok(RemoteZipIndex {
             entries,
             validator,
@@ -1255,7 +1516,7 @@ pub async fn inspect_remote_zip(
     validate_content_range(cr2, cd_offset, expected_end, total)?;
     let cd_bytes = read_response_body(resp2, cd_size, ZIP_BODY_TIMEOUT, cancel).await?;
     ensure_body_len(cd_size, cd_bytes.len())?;
-    let entries = parse_entries_from_central_dir(&cd_bytes)?;
+    let entries = parse_entries_from_central_dir_declared(&cd_bytes, declared_entries)?;
     Ok(RemoteZipIndex {
         entries,
         validator,
@@ -1321,6 +1582,11 @@ pub async fn revalidate_remote_zip(
     ensure_same_archive(&resp, cached_validator)?;
     let (start, end, total) = content_range_of(&resp)?;
     if end != start {
+        return Err(RemoteZipError::InvalidContentRange);
+    }
+    // Suffix-range anchoring, like `fetch_tail`: a numeric total must place
+    // this one byte at the very end of the file, not anywhere inside it.
+    if total.is_some_and(|total| end.checked_add(1) != Some(total)) {
         return Err(RemoteZipError::InvalidContentRange);
     }
     let validator = response_validator(&resp);
@@ -1410,9 +1676,18 @@ pub fn decompress_entry(
             out.extend_from_slice(compressed);
         }
         METHOD_DEFLATE => {
-            let mut decoder = flate2::read::DeflateDecoder::new(compressed)
-                .take(entry.uncompressed_size.saturating_add(1));
-            decoder.read_to_end(&mut out)?;
+            let mut decoder = flate2::read::DeflateDecoder::new(compressed);
+            let mut limited = (&mut decoder).take(entry.uncompressed_size.saturating_add(1));
+            limited.read_to_end(&mut out)?;
+            if decoder.total_in() != compressed.len() as u64
+                || compressed.len() as u64 != entry.compressed_size
+            {
+                return Err(RemoteZipError::EntrySizeMismatch(
+                    entry.name.clone(),
+                    entry.compressed_size,
+                    decoder.total_in(),
+                ));
+            }
             if out.len() as u64 > entry.uncompressed_size {
                 return Err(RemoteZipError::EntrySizeMismatch(
                     entry.name.clone(),
@@ -1498,6 +1773,64 @@ async fn open_entry_payload(
         ));
     }
 
+    let start = probe_entry_local_header(
+        client,
+        url,
+        extra_headers,
+        entry,
+        validator,
+        expected_total,
+        cancel,
+    )
+    .await?;
+    if entry.compressed_size == 0 {
+        return Err(RemoteZipError::MalformedLocalHeader(entry.name.clone()));
+    }
+    let end = start
+        .checked_add(entry.compressed_size - 1)
+        .ok_or_else(|| RemoteZipError::MalformedLocalHeader(entry.name.clone()))?;
+    if let Some(total) = expected_total
+        && end >= total
+    {
+        return Err(RemoteZipError::MalformedLocalHeader(entry.name.clone()));
+    }
+    let expected = end.saturating_sub(start).saturating_add(1);
+
+    let resp = send_range_request(
+        client,
+        url,
+        extra_headers,
+        format!("bytes={start}-{end}"),
+        validator,
+        ZIP_HEADER_TIMEOUT,
+        cancel,
+    )
+    .await?;
+    ensure_same_archive(&resp, validator)?;
+    let header = resp
+        .headers()
+        .get(CONTENT_RANGE)
+        .and_then(|v| v.to_str().ok())
+        .ok_or(RemoteZipError::InvalidContentRange)?;
+    validate_content_range(header, start, end, expected_total)?;
+    Ok((resp, expected))
+}
+
+/// Fetches and cross-validates the entry's Local File Header (name, method,
+/// flags against the Central Directory) and returns the payload start.
+/// Empty entries go through this probe too: a zero-length entry must not
+/// publish without proving the archive still holds that entry at that
+/// offset under the inspected identity.
+#[allow(clippy::too_many_arguments)]
+async fn probe_entry_local_header(
+    client: &reqwest::Client,
+    url: &str,
+    extra_headers: &HeaderMap,
+    entry: &RemoteZipEntry,
+    validator: Option<&str>,
+    expected_total: Option<u64>,
+    cancel: &watch::Receiver<()>,
+) -> Result<u64, RemoteZipError> {
     let header_end = entry
         .local_header_offset
         .checked_add(LOCAL_HEADER_LEN as u64 - 1)
@@ -1544,36 +1877,10 @@ async fn open_entry_payload(
         .await?
     };
     validate_local_header(entry, &header, &local_name)?;
-    let start = entry
+    entry
         .local_header_offset
         .checked_add(payload_offset)
-        .ok_or_else(|| RemoteZipError::MalformedLocalHeader(entry.name.clone()))?;
-    if entry.compressed_size == 0 {
-        return Err(RemoteZipError::MalformedLocalHeader(entry.name.clone()));
-    }
-    let end = start
-        .checked_add(entry.compressed_size - 1)
-        .ok_or_else(|| RemoteZipError::MalformedLocalHeader(entry.name.clone()))?;
-    let expected = end.saturating_sub(start).saturating_add(1);
-
-    let resp = send_range_request(
-        client,
-        url,
-        extra_headers,
-        format!("bytes={start}-{end}"),
-        validator,
-        ZIP_HEADER_TIMEOUT,
-        cancel,
-    )
-    .await?;
-    ensure_same_archive(&resp, validator)?;
-    let header = resp
-        .headers()
-        .get(CONTENT_RANGE)
-        .and_then(|v| v.to_str().ok())
-        .ok_or(RemoteZipError::InvalidContentRange)?;
-    validate_content_range(header, start, end, expected_total)?;
-    Ok((resp, expected))
+        .ok_or_else(|| RemoteZipError::MalformedLocalHeader(entry.name.clone()))
 }
 
 /// Fetches only one entry's compressed payload via two small HTTP Range requests.
@@ -1759,6 +2066,16 @@ fn copy_deflated<R: Read, W: Write>(
             total,
         ));
     }
+    // Deflate trailing: bytes past the deflate stream end inside the
+    // declared compressed payload are not part of the entry; accepting
+    // them would let a spliced payload hide behind a matching CRC.
+    if decoder.total_in() != entry.compressed_size {
+        return Err(RemoteZipError::EntrySizeMismatch(
+            entry.name.clone(),
+            entry.compressed_size,
+            decoder.total_in(),
+        ));
+    }
     Ok(crc.sum())
 }
 
@@ -1770,12 +2087,16 @@ fn copy_deflated<R: Read, W: Write>(
 pub struct ZipExtractionOutcome {
     pub written: Vec<PathBuf>,
     pub skipped_existing: usize,
+    /// Files (written or skipped-existing) whose Mark-of-the-Web could not
+    /// be applied best-effort; surfaced in the success notice.
+    pub motw_failures: usize,
 }
 
-/// Per-entry outcome inside the batch loop (LG-R21-002).
+/// Per-entry outcome inside the batch loop (LG-R21-002); the bool is the
+/// best-effort MOTW warning for that entry.
 enum PlannedEntryOutcome {
-    Written(PathBuf),
-    SkippedExisting(PathBuf),
+    Written(PathBuf, bool),
+    SkippedExisting(PathBuf, bool),
 }
 
 /// LG-R21-002 pre-fetch skip probe (blocking; run via `spawn_blocking`):
@@ -1785,54 +2106,74 @@ enum PlannedEntryOutcome {
 /// equals the entry's. Any doubt — missing file, wrong size, different
 /// content, I/O error, cancel — returns false and the normal fetch+claim
 /// path runs, so a same-size/different-content file is never skipped.
+/// `None` = no skip; `Some(motw_failed)` = skip, with the MOTW warning
+/// flag. A skipped existing file gets the Mark-of-the-Web (re-)applied
+/// through its verified handle first — CRC match alone must not leave an
+/// unmarked file looking extracted-and-marked.
 fn existing_file_matches_entry(
     dest_root: &Path,
     trusted_base: &Path,
     target: &Path,
     entry: &RemoteZipEntry,
+    zone: Option<&ZoneMark>,
     cancel: &watch::Receiver<()>,
-) -> bool {
-    if entry.is_dir {
-        return false;
+) -> Option<bool> {
+    if entry.is_dir || entry.is_symlink || entry.is_non_file {
+        return None;
     }
     if !dest_root_reparse_free(trusted_base, dest_root)
         || !ancestors_reparse_free(dest_root, target)
         || is_reparse_or_symlink(target)
     {
-        return false;
+        return None;
     }
     let Ok(meta) = target.symlink_metadata() else {
-        return false;
+        return None;
     };
     if !meta.is_file() || meta.len() != entry.uncompressed_size {
-        return false;
+        return None;
     }
     let Ok(mut file) = fs::File::open(target) else {
-        return false;
+        return None;
     };
     if !verify_handle_inside_root(&file, dest_root) {
-        return false;
+        return None;
     }
     let mut crc = flate2::Crc::new();
     let mut buf = [0u8; 256 * 1024];
     let mut total = 0u64;
     loop {
         if cancel_requested(cancel) {
-            return false;
+            return None;
         }
         match file.read(&mut buf) {
             Ok(0) => break,
             Ok(read) => {
                 total = total.saturating_add(read as u64);
                 if total > entry.uncompressed_size {
-                    return false;
+                    return None;
                 }
                 crc.update(&buf[..read]);
             }
-            Err(_) => return false,
+            Err(_) => return None,
         }
     }
-    total == entry.uncompressed_size && crc.sum() == entry.crc32
+    if total != entry.uncompressed_size || crc.sum() != entry.crc32 {
+        return None;
+    }
+    // Skip CRC/MOTW: re-apply the mark through the verified handle. A
+    // fail-closed MOTW error means no skip — the normal path then surfaces
+    // the error instead of silently keeping an unmarked executable.
+    let motw_failed = match zone {
+        Some(zone) => match apply_motw_with_retry(target, &target.display().to_string(), || {
+            zone.apply_to_file(&file, target)
+        }) {
+            Ok(applied) => !applied,
+            Err(_) => return None,
+        },
+        None => false,
+    };
+    Some(motw_failed)
 }
 
 static ENTRY_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -1854,7 +2195,7 @@ fn claim_write_target(
     parent: &Path,
     target: &Path,
     dest_root: &Path,
-) -> Result<PathBuf, RemoteZipError> {
+) -> Result<(PathBuf, Option<crate::io::atomic_fs::FileIdentity>), RemoteZipError> {
     let mut candidate = target.to_path_buf();
     for _ in 0..1000 {
         match create_new_delete_capable(&candidate) {
@@ -1871,7 +2212,8 @@ fn claim_write_target(
                             .to_string(),
                     ));
                 }
-                return Ok(candidate);
+                let identity = crate::io::atomic_fs::handle_identity(&file);
+                return Ok((candidate, identity));
             }
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
                 candidate = match candidate.file_name() {
@@ -1906,7 +2248,7 @@ fn write_entry_from_stream(
     zone: Option<&ZoneMark>,
     rx: mpsc::Receiver<Result<Bytes, RemoteZipError>>,
     cancel: &watch::Receiver<()>,
-) -> Result<PathBuf, RemoteZipError> {
+) -> Result<(PathBuf, bool), RemoteZipError> {
     let parent = target
         .parent()
         .ok_or_else(|| RemoteZipError::Write(target.clone(), "missing parent".to_string()))?;
@@ -1934,7 +2276,9 @@ fn write_entry_from_stream(
     // stream below and the final rename could overwrite a file created in the
     // meantime. The final name is claimed atomically at publish time instead.
     let mut tmp = entry_temp_path(&target);
-    let mut claimed: Option<PathBuf> = None;
+    let mut claimed: Option<(PathBuf, Option<crate::io::atomic_fs::FileIdentity>)> = None;
+    let mut tmp_identity: Option<crate::io::atomic_fs::FileIdentity> = None;
+    let mut motw_failed = false;
 
     let outcome = (|| -> Result<(), RemoteZipError> {
         // LG-R20-003: a cancel that landed before this entry starts must not
@@ -1977,6 +2321,7 @@ fn write_entry_from_stream(
                 "could not create a unique temp file".to_string(),
             ));
         };
+        tmp_identity = crate::io::atomic_fs::handle_identity(&file);
         let mut reader = ChannelReader::new(rx);
         // Buffer the streamed writes (256 KiB) so the copy loops do not issue a
         // syscall per 64 KiB chunk; flushed below before the existing
@@ -2039,7 +2384,7 @@ fn write_entry_from_stream(
         // Mark before the rename, so a crash cannot publish an unmarked file. A failure is
         // logged (LG-022), not fatal for non-executables; executables fail closed.
         if let Some(zone) = zone {
-            apply_motw_with_retry(&target, &tmp.display().to_string(), || {
+            motw_failed = !apply_motw_with_retry(&target, &tmp.display().to_string(), || {
                 zone.apply_to_file(&file, &tmp)
             })
             .map_err(|msg| RemoteZipError::Write(target.clone(), msg))?;
@@ -2054,27 +2399,54 @@ fn write_entry_from_stream(
         // time. A file created at the target while streaming exists by now, so the
         // claim deduplicates around it; the rename only ever replaces our own
         // placeholder, never a foreign file.
-        let claimed_path = claim_write_target(parent, &target, dest_root)?;
-        claimed = Some(claimed_path.clone());
+        let (claimed_path, claimed_identity) = claim_write_target(parent, &target, dest_root)?;
+        claimed = Some((claimed_path.clone(), claimed_identity));
+        // Publish handle-identity: both names must still be the file
+        // objects we created (tmp + placeholder). A swap of either name
+        // after the claim must not let the rename publish a foreign tmp
+        // or overwrite a foreign file at the claimed name.
+        let identity_ok = |path: &Path, identity: Option<crate::io::atomic_fs::FileIdentity>| {
+            identity.is_none_or(|identity| {
+                crate::io::atomic_fs::path_identity_no_reparse(path) == Some(identity)
+            })
+        };
+        if !identity_ok(&tmp, tmp_identity) || !identity_ok(&claimed_path, claimed_identity) {
+            return Err(RemoteZipError::Write(
+                claimed_path.clone(),
+                "entry temp or claim file changed identity before publish; refusing to publish"
+                    .to_string(),
+            ));
+        }
         rename_with_retry(&tmp, &claimed_path)
             .map_err(|err| RemoteZipError::Write(claimed_path.clone(), err.to_string()))?;
         Ok(())
     })();
 
     if outcome.is_err() {
-        // Path-based removal of only our own tmp/placeholder, guarded by the
-        // create/publish checks above (handle-verified create, pre-publish
-        // ancestor re-check, verified claim). Residual accepted: a swap racing
-        // this exact cleanup could at worst unlink our own name (remove_file
-        // on a symlink unlinks the link itself, never its target).
-        let _ = fs::remove_file(&tmp);
-        // Remove only the placeholder this call claimed (never a foreign file).
-        if let Some(path) = &claimed {
-            let _ = fs::remove_file(path);
+        // Cleanup by identity: only the tmp/placeholder file objects this
+        // call created are deleted; a swapped-in foreign file at either
+        // name survives.
+        match tmp_identity {
+            Some(identity) => {
+                crate::io::atomic_fs::delete_path_if_identity(&tmp, identity);
+            }
+            None => {
+                let _ = fs::remove_file(&tmp);
+            }
         }
-        return outcome.map(|()| target);
+        if let Some((path, identity)) = &claimed {
+            match identity {
+                Some(identity) => {
+                    crate::io::atomic_fs::delete_path_if_identity(path, *identity);
+                }
+                None => {
+                    let _ = fs::remove_file(path);
+                }
+            }
+        }
+        return outcome.map(|()| (target, motw_failed));
     }
-    Ok(claimed.unwrap_or(target))
+    Ok((claimed.map(|(path, _)| path).unwrap_or(target), motw_failed))
 }
 
 async fn stream_entry_payload(
@@ -2167,7 +2539,9 @@ pub async fn extract_entry(
     )
     .await?
     {
-        PlannedEntryOutcome::Written(path) | PlannedEntryOutcome::SkippedExisting(path) => Ok(path),
+        PlannedEntryOutcome::Written(path, _) | PlannedEntryOutcome::SkippedExisting(path, _) => {
+            Ok(path)
+        }
     }
 }
 
@@ -2205,6 +2579,18 @@ async fn extract_entry_planned(
     if entry.is_symlink {
         return Err(RemoteZipError::SymlinkEntry(entry.name.clone()));
     }
+    if entry.is_non_file || entry.is_dir {
+        return Err(RemoteZipError::UnsafeEntryPath(entry.name.clone()));
+    }
+    if !crate::core::archive::entry_expansion_plausible(
+        entry.uncompressed_size,
+        Some(entry.compressed_size),
+    ) {
+        return Err(RemoteZipError::EntryTooLarge(
+            entry.name.clone(),
+            entry.uncompressed_size,
+        ));
+    }
     let target_name = display_path.unwrap_or(entry.name.as_str());
     let target = safe_archive_target(dest_root, Path::new(target_name))
         .ok_or_else(|| RemoteZipError::UnsafeEntryPath(entry.name.clone()))?;
@@ -2238,6 +2624,7 @@ async fn extract_entry_planned(
         let owned_base = trusted_base.to_path_buf();
         let owned_target = target.clone();
         let owned_probe_entry = entry.clone();
+        let owned_zone = zone.cloned();
         let probe_cancel = cancel.clone();
         tokio::task::spawn_blocking(move || {
             existing_file_matches_entry(
@@ -2245,6 +2632,7 @@ async fn extract_entry_planned(
                 &owned_base,
                 &owned_target,
                 &owned_probe_entry,
+                owned_zone.as_ref(),
                 &probe_cancel,
             )
         })
@@ -2252,11 +2640,34 @@ async fn extract_entry_planned(
     let already_present = skip_probe
         .await
         .map_err(|err| RemoteZipError::Io(std::io::Error::other(err.to_string())))?;
-    if already_present {
+    if let Some(motw_failed) = already_present {
         if cancel_requested(cancel) {
             return Err(RemoteZipError::Cancelled);
         }
-        return Ok(PlannedEntryOutcome::SkippedExisting(target));
+        return Ok(PlannedEntryOutcome::SkippedExisting(target, motw_failed));
+    }
+
+    // Leer-Entry-Probe: a zero-compressed entry still proves its local
+    // header under the inspected identity before anything is published,
+    // and its declared size/CRC must actually be empty.
+    if entry.compressed_size == 0 {
+        if entry.uncompressed_size != 0 || entry.crc32 != 0 {
+            return Err(RemoteZipError::EntrySizeMismatch(
+                entry.name.clone(),
+                0,
+                entry.uncompressed_size,
+            ));
+        }
+        probe_entry_local_header(
+            client,
+            url,
+            extra_headers,
+            entry,
+            validator,
+            expected_total,
+            cancel,
+        )
+        .await?;
     }
 
     // Depth 16 (was 4): keeps the producer/network ahead of the blocking writer
@@ -2310,10 +2721,10 @@ async fn extract_entry_planned(
         }
     }
 
-    blocking
+    let (path, motw_failed) = blocking
         .await
-        .map_err(|err| RemoteZipError::Io(std::io::Error::other(err.to_string())))?
-        .map(PlannedEntryOutcome::Written)
+        .map_err(|err| RemoteZipError::Io(std::io::Error::other(err.to_string())))??;
+    Ok(PlannedEntryOutcome::Written(path, motw_failed))
 }
 
 /// Enforces the total uncompressed-size budget across all selected entries.
@@ -2418,6 +2829,7 @@ async fn extract_planned_entries(
     }
     let mut written = Vec::new();
     let mut skipped_existing = 0usize;
+    let mut motw_failures = 0usize;
     for (entry, display_path) in planned.iter().filter(|(entry, _)| !entry.is_dir) {
         // LG-R20-003: re-check the cancel watch before every entry. Entries
         // reached only via the zero-length shortcuts (and the writer's
@@ -2443,10 +2855,14 @@ async fn extract_planned_entries(
         )
         .await;
         match extracted {
-            Ok(PlannedEntryOutcome::Written(path)) => written.push(path),
+            Ok(PlannedEntryOutcome::Written(path, motw_failed)) => {
+                motw_failures = motw_failures.saturating_add(usize::from(motw_failed));
+                written.push(path);
+            }
             // LG-R21-002: already published by an earlier (partial) run — counted,
             // not re-fetched, and not listed as newly written.
-            Ok(PlannedEntryOutcome::SkippedExisting(_)) => {
+            Ok(PlannedEntryOutcome::SkippedExisting(_, motw_failed)) => {
+                motw_failures = motw_failures.saturating_add(usize::from(motw_failed));
                 skipped_existing = skipped_existing.saturating_add(1);
             }
             Err(cause) if written.is_empty() && skipped_existing == 0 => return Err(cause),
@@ -2464,6 +2880,7 @@ async fn extract_planned_entries(
     Ok(ZipExtractionOutcome {
         written,
         skipped_existing,
+        motw_failures,
     })
 }
 

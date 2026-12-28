@@ -40,6 +40,12 @@ pub enum EngineError {
     InvalidUrl(String),
     #[error("unsupported URL scheme (only http/https supported)")]
     UnsupportedScheme,
+    #[error("invalid expected SHA-256 hash (expected 64 hex characters)")]
+    InvalidExpectedSha256,
+    #[error(
+        "invalid session cookies (not a valid Cookie header value); refusing to download without them"
+    )]
+    InvalidCookies,
     #[error("download {0:?} not found")]
     NotFound(DownloadId),
     #[error("download id space exhausted")]
@@ -230,6 +236,11 @@ pub(in crate::core) struct EngineState {
     /// tick and stored back cleared at the end, so the 20 Hz sampler reuses
     /// its allocation instead of allocating a fresh map every tick.
     pub(in crate::core) sample_updates: HashMap<DownloadId, (u64, u64, u64)>,
+    /// Unknown state-file keys preserved verbatim across saves.
+    pub(in crate::core) persisted_extra: toml::Table,
+    /// State file was unreadable at load: persisting defaults over it is
+    /// refused for the whole session.
+    pub(in crate::core) state_load_blocked: bool,
 }
 
 impl EngineState {
@@ -504,16 +515,18 @@ impl DownloadEngine {
         let throttle = Arc::new(GlobalThrottle::new(config.global_speed_limit_bps));
 
         // LG-019: state files written before this change may still carry userinfo in the
-        // URL/referrer. Scrub them at load so the next save cannot re-persist credentials;
-        // the extracted Authorization value stays memory-only.
+        // URL/referrer. Scrub them at load so the next save cannot re-persist credentials.
+        // Fail closed: a persisted row never (re)acquires a credential here — deriving
+        // `url_auth_header` from the stored URL would resurrect exactly the credential
+        // the state loader dropped, and a hand-planted state URL could plant one.
+        // Only `had_url_auth` survives; the row then runs unauthenticated
+        // (and fails cleanly on 401) unless re-added with the credential.
         let mut persisted_items = persisted.items;
         for item in &mut persisted_items {
             let (clean_url, auth) = sanitize_stored_url(&item.url);
             item.url = clean_url;
-            if item.url_auth_header.is_none() {
-                item.url_auth_header = auth;
-            }
-            item.had_url_auth = item.had_url_auth || item.url_auth_header.is_some();
+            item.had_url_auth = item.had_url_auth || auth.is_some();
+            item.url_auth_header = None;
             if let Some(referrer) = &item.referrer {
                 item.referrer = Some(strip_url_userinfo_str(referrer));
             }
@@ -546,6 +559,8 @@ impl DownloadEngine {
             deferred_post_processing: persisted.post_processing,
             relinking: HashSet::new(),
             sample_updates: HashMap::new(),
+            persisted_extra: persisted.extra,
+            state_load_blocked: persisted.load_blocked,
         };
 
         let initial_snapshot = build_snapshot(&initial_state, throttle.limit_bps());
@@ -607,9 +622,14 @@ impl DownloadEngine {
     }
 
     fn set_proxy_error(&self, message: Option<String>) {
-        if let Ok(mut guard) = self.proxy_error.write() {
-            *guard = message;
-        }
+        // Recover a poisoned lock like `transfer_http_client` does: silently
+        // dropping the update would report success while the old error (or a
+        // stale cleared state) stays in force.
+        let mut guard = self
+            .proxy_error
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = message;
     }
 
     /// Rebuilds the underlying HTTP clients with an optional proxy URL (`http://host:port`).
@@ -624,9 +644,15 @@ impl DownloadEngine {
         let next_transfer = build_redirectless_http_client(proxy_url).inspect_err(|err| {
             self.set_proxy_error(Some(err.proxy_reason()));
         })?;
-        if let Ok(mut guard) = self.transfer_client.write() {
-            *guard = next_transfer;
-        }
+        // Same poison recovery as `set_proxy_error`: a poisoned client lock
+        // must not silently keep the old client (e.g. direct connections)
+        // while `set_proxy` reports success and clears the proxy error.
+        let mut guard = self
+            .transfer_client
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = next_transfer;
+        drop(guard);
         self.set_proxy_error(None);
         self.schedule_queue();
         Ok(())
@@ -959,9 +985,26 @@ impl DownloadEngine {
                 .cloned()
                 .collect()
         };
-        candidates
-            .into_iter()
-            .find(|item| item.target_path.is_file())
+        candidates.into_iter().find(|item| {
+            // Proof, not mere existence: a same-name foreign file, a
+            // planted symlink, or a truncated leftover must not count as
+            // "already downloaded". The target must be a regular
+            // non-reparse file whose size matches the recorded total
+            // (or downloaded count) when one is known.
+            if crate::core::archive::is_reparse_or_symlink(&item.target_path) {
+                return false;
+            }
+            let Ok(meta) = std::fs::symlink_metadata(&item.target_path) else {
+                return false;
+            };
+            if !meta.is_file() {
+                return false;
+            }
+            match item.total_bytes {
+                Some(total) => meta.len() == total,
+                None => item.downloaded_bytes == 0 || meta.len() == item.downloaded_bytes,
+            }
+        })
     }
 
     /// Returns true when an active site rule asks to surface Mini-View for `url`.

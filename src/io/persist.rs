@@ -32,6 +32,8 @@ pub(crate) struct DebouncedWriter {
     stopped_message: &'static str,
     flush_timeout_message: &'static str,
     detach_message: &'static str,
+    dirty_gate: Arc<std::sync::atomic::AtomicBool>,
+    abandoned: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl DebouncedWriter {
@@ -41,23 +43,54 @@ impl DebouncedWriter {
         stopped_message: &'static str,
         flush_timeout_message: &'static str,
         detach_message: &'static str,
-        persist: impl FnMut() -> Result<(), String> + Send + 'static,
+        mut persist: impl FnMut() -> Result<(), String> + Send + 'static,
     ) -> Result<Self, std::io::Error> {
         let (tx, rx) = mpsc::channel();
+        let dirty_gate = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let abandoned = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let worker_gate = Arc::clone(&dirty_gate);
+        let worker_abandoned = Arc::clone(&abandoned);
         let join = std::thread::Builder::new()
             .name(thread_name.to_string())
-            .spawn(move || run_debounced_worker_with(rx, debounce, persist))?;
+            .spawn(move || {
+                let mut guarded = move || {
+                    if worker_abandoned.load(std::sync::atomic::Ordering::SeqCst) {
+                        return Err(
+                            "writer was abandoned after a shutdown timeout; refusing a stale write"
+                                .to_string(),
+                        );
+                    }
+                    persist()
+                };
+                run_debounced_worker_gated(rx, debounce, Some(worker_gate), &mut guarded)
+            })?;
         Ok(Self {
             tx,
             join: Mutex::new(Some(join)),
             stopped_message,
             flush_timeout_message,
             detach_message,
+            dirty_gate,
+            abandoned,
         })
     }
 
-    pub(crate) fn mark_dirty(&self) {
-        let _ = self.tx.send(Command::Dirty);
+    pub(crate) fn mark_dirty(&self) -> bool {
+        if self
+            .dirty_gate
+            .swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            return true;
+        }
+        match self.tx.send(Command::Dirty) {
+            Ok(()) => true,
+            Err(_) => {
+                self.dirty_gate
+                    .store(false, std::sync::atomic::Ordering::SeqCst);
+                crate::io::diag::note(self.stopped_message);
+                false
+            }
+        }
     }
 
     pub(crate) fn flush(&self) -> Result<(), String> {
@@ -78,7 +111,15 @@ impl DebouncedWriter {
         let started = Instant::now();
         let deadline = started + timeout;
         let (tx, rx) = mpsc::channel();
-        let acked = self.tx.send(Command::Shutdown(tx)).is_ok() && rx.recv_timeout(timeout).is_ok();
+        let ack_result = if self.tx.send(Command::Shutdown(tx)).is_ok() {
+            rx.recv_timeout(timeout).ok()
+        } else {
+            None
+        };
+        let acked = matches!(ack_result, Some(Ok(())));
+        if let Some(Err(err)) = &ack_result {
+            crate::io::diag::note(&format!("final persist failed during shutdown: {err}"));
+        }
         loop {
             let finished = {
                 let mut join = self
@@ -93,9 +134,11 @@ impl DebouncedWriter {
             };
             if let Some(handle) = finished {
                 let _ = handle.join();
-                return true;
+                return acked || ack_result.is_none();
             }
             if Instant::now() >= deadline {
+                self.abandoned
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
                 // Record the real elapsed time so a slow-but-not-hung quit is visible too.
                 crate::io::diag::note(&format!(
                     "{}{} (waited {:.1} s)",
@@ -118,14 +161,22 @@ impl DebouncedWriter {
 impl Drop for DebouncedWriter {
     fn drop(&mut self) {
         let (tx, rx) = mpsc::channel();
-        let acknowledged =
-            self.tx.send(Command::Shutdown(tx)).is_ok() && rx.recv_timeout(FLUSH_TIMEOUT).is_ok();
+        let ack_result = if self.tx.send(Command::Shutdown(tx)).is_ok() {
+            rx.recv_timeout(FLUSH_TIMEOUT).ok()
+        } else {
+            None
+        };
+        if let Some(Err(err)) = &ack_result {
+            crate::io::diag::note(&format!("final persist failed during shutdown: {err}"));
+        }
         let handle = self.join.lock().ok().and_then(|mut join| join.take());
         if let Some(handle) = handle {
             // WHY: A wedged fsync must not hang process exit for longer than FLUSH_TIMEOUT.
-            if acknowledged || handle.is_finished() {
+            if ack_result.is_some() || handle.is_finished() {
                 let _ = handle.join();
             } else {
+                self.abandoned
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
                 crate::io::diag::note(self.detach_message);
             }
         }
@@ -153,8 +204,12 @@ impl ConfigPersister {
     }
 
     /// Marks the in-memory config as needing a write. Never touches the filesystem.
-    pub fn mark_dirty(&self) {
-        self.writer.mark_dirty();
+    pub fn mark_dirty(&self) -> bool {
+        let ok = self.writer.mark_dirty();
+        if !ok {
+            record_save_outcome(Err("config writer stopped".to_string()));
+        }
+        ok
     }
 
     /// Writes the current in-memory snapshot immediately and waits for the worker.
@@ -173,74 +228,98 @@ impl ConfigPersister {
     }
 }
 
+/// Hard cap on debounce postponement: continuous dirty marks must not
+/// starve the write forever (a crash would lose everything since start).
+pub(crate) const MAX_DEBOUNCE_DELAY: Duration = Duration::from_secs(5);
+const RETRY_BACKOFF_START: Duration = Duration::from_secs(1);
+const RETRY_BACKOFF_MAX: Duration = Duration::from_secs(30);
+
 pub(crate) fn run_debounced_worker_with(
     rx: Receiver<Command>,
     debounce: Duration,
     mut persist: impl FnMut() -> Result<(), String>,
 ) {
+    run_debounced_worker_gated(rx, debounce, None, &mut persist)
+}
+
+pub(crate) fn run_debounced_worker_gated(
+    rx: Receiver<Command>,
+    debounce: Duration,
+    dirty_gate: Option<Arc<std::sync::atomic::AtomicBool>>,
+    persist: &mut impl FnMut() -> Result<(), String>,
+) {
     let mut dirty = false;
+    let mut first_dirty: Option<Instant> = None;
+    let mut next_write: Option<Instant> = None;
+    let mut backoff = RETRY_BACKOFF_START;
     loop {
-        match rx.recv() {
-            Ok(Command::Dirty) => {
-                dirty = true;
-                let mut deadline = Instant::now() + debounce;
-                let mut shutdown = None;
-                let mut flush = None;
-                loop {
-                    let now = Instant::now();
-                    if now >= deadline {
-                        break;
-                    }
-                    match rx.recv_timeout(deadline - now) {
-                        Ok(Command::Dirty) => {
-                            dirty = true;
-                            deadline = Instant::now() + debounce;
+        let command = match next_write {
+            Some(deadline) => {
+                match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                    Ok(command) => Some(command),
+                    Err(RecvTimeoutError::Timeout) => None,
+                    Err(RecvTimeoutError::Disconnected) => {
+                        if dirty {
+                            let _ = persist();
                         }
-                        Ok(Command::Flush(ack)) => {
-                            flush = Some(ack);
-                            break;
-                        }
-                        Ok(Command::Shutdown(ack)) => {
-                            shutdown = Some(ack);
-                            break;
-                        }
-                        Err(RecvTimeoutError::Timeout) => break,
-                        Err(RecvTimeoutError::Disconnected) => return,
-                    }
-                }
-                if let Some(ack) = flush {
-                    // WHY: The debounce write is superseded by this immediate write; clearing
-                    // `dirty` prevents the timer path from writing the same snapshot twice.
-                    let result = persist();
-                    // A failed write (e.g. a transient AV lock) stays dirty so the
-                    // shutdown path retries instead of silently losing the last save.
-                    dirty = result.is_err();
-                    let _ = ack.send(result);
-                    continue;
-                }
-                if dirty {
-                    let result = persist();
-                    dirty = result.is_err();
-                    if let Some(ack) = shutdown {
-                        let _ = ack.send(result);
                         return;
                     }
-                } else if let Some(ack) = shutdown {
-                    let _ = ack.send(Ok(()));
-                    return;
                 }
             }
-            Ok(Command::Flush(ack)) => {
+            None => match rx.recv() {
+                Ok(command) => Some(command),
+                Err(_) => return,
+            },
+        };
+        match command {
+            None => {
+                // Debounce deadline or retry timer fired.
+                let result = persist();
+                if result.is_ok() {
+                    dirty = false;
+                    first_dirty = None;
+                    next_write = None;
+                    backoff = RETRY_BACKOFF_START;
+                } else {
+                    // Retry with backoff instead of waiting for the next
+                    // command/shutdown: a transient AV lock heals itself.
+                    next_write = Some(Instant::now() + backoff);
+                    backoff = (backoff * 2).min(RETRY_BACKOFF_MAX);
+                }
+            }
+            Some(Command::Dirty) => {
+                if let Some(gate) = &dirty_gate {
+                    gate.store(false, std::sync::atomic::Ordering::SeqCst);
+                }
+                dirty = true;
+                let now = Instant::now();
+                let first = *first_dirty.get_or_insert(now);
+                let capped = (now + debounce).min(first + MAX_DEBOUNCE_DELAY);
+                // A pending retry keeps its (earlier or equal) slot.
+                next_write = Some(match next_write {
+                    Some(existing) if existing <= capped => existing,
+                    _ => capped,
+                });
+            }
+            Some(Command::Flush(ack)) => {
                 let result = persist();
                 dirty = result.is_err();
+                if dirty {
+                    first_dirty.get_or_insert(Instant::now());
+                    next_write = Some(Instant::now() + backoff);
+                    backoff = (backoff * 2).min(RETRY_BACKOFF_MAX);
+                } else {
+                    first_dirty = None;
+                    next_write = None;
+                    backoff = RETRY_BACKOFF_START;
+                }
                 let _ = ack.send(result);
             }
-            Ok(Command::Shutdown(ack)) => {
+            Some(Command::Shutdown(ack)) => {
                 let result = if dirty { persist() } else { Ok(()) };
                 let _ = ack.send(result);
                 return;
             }
-            Err(_) => return,
         }
     }
 }
@@ -423,5 +502,83 @@ mod tests {
         assert!(ack_rx.recv_timeout(FLUSH_TIMEOUT).expect("ack").is_ok());
         handle.join().expect("worker exit");
         assert_eq!(writes.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn failed_write_retries_with_backoff_without_a_new_command() {
+        let (tx, rx) = mpsc::channel();
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&attempts);
+        let handle = std::thread::spawn(move || {
+            run_debounced_worker_with(rx, Duration::from_millis(10), move || {
+                let n = counter.fetch_add(1, Ordering::SeqCst) + 1;
+                if n < 2 {
+                    Err("transient lock".to_string())
+                } else {
+                    Ok(())
+                }
+            })
+        });
+        tx.send(Command::Dirty).expect("dirty");
+        // First attempt after debounce fails; the retry (1 s backoff)
+        // must happen on its own.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while attempts.load(Ordering::SeqCst) < 2 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(attempts.load(Ordering::SeqCst) >= 2, "no autonomous retry");
+        let (ack_tx, ack_rx) = mpsc::channel();
+        tx.send(Command::Shutdown(ack_tx)).expect("shutdown");
+        assert!(ack_rx.recv_timeout(FLUSH_TIMEOUT).expect("ack").is_ok());
+        handle.join().expect("worker exit");
+    }
+
+    #[test]
+    fn continuous_dirty_marks_cannot_starve_the_write_past_the_cap() {
+        // Debounce 200 ms, dirty every 50 ms: without the max-delay cap
+        // the write would never fire while marks keep coming. The cap is
+        // 5 s, so assert the write lands while still marking (bounded).
+        let (tx, rx) = mpsc::channel();
+        let writes = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&writes);
+        let handle = std::thread::spawn(move || {
+            run_debounced_worker_with(rx, Duration::from_millis(200), move || {
+                counter.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            })
+        });
+        let started = Instant::now();
+        while writes.load(Ordering::SeqCst) == 0 && started.elapsed() < Duration::from_secs(8) {
+            tx.send(Command::Dirty).expect("dirty");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(
+            writes.load(Ordering::SeqCst),
+            1,
+            "write starved by dirty flood"
+        );
+        assert!(started.elapsed() <= MAX_DEBOUNCE_DELAY + Duration::from_secs(2));
+        let (ack_tx, ack_rx) = mpsc::channel();
+        tx.send(Command::Shutdown(ack_tx)).expect("shutdown");
+        let _ = ack_rx.recv_timeout(FLUSH_TIMEOUT);
+        handle.join().expect("worker exit");
+    }
+
+    #[test]
+    fn shutdown_ack_error_is_not_a_clean_shutdown() {
+        let writer = DebouncedWriter::spawn(
+            "leanget-test-persist",
+            Duration::from_millis(10),
+            "stopped",
+            "flush timeout",
+            "detached",
+            || Err("disk full".to_string()),
+        )
+        .expect("spawn");
+        assert!(writer.mark_dirty());
+        assert!(
+            !writer.shutdown_bounded(Duration::from_secs(5), "did not stop"),
+            "an Err ack must not count as clean shutdown"
+        );
     }
 }

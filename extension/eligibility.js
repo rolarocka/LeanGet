@@ -15,8 +15,6 @@
     }
   }
 
-  // `settings === null` means the worker has not loaded settings yet (cold start). In that case
-  // the download is paused defensively and the caller re-checks after loading them.
   function isPrivateIPv4(host) {
     const parts = host.split(".");
     if (parts.length !== 4) return false;
@@ -34,31 +32,74 @@
     );
   }
 
-  function isPrivateIPv6(host) {
-    const h = host.toLowerCase();
-    if (h === "::" || h === "::1") return true;
-    if (h.startsWith("::ffff:")) {
-      const mapped = h.slice(7);
-      if (mapped.includes(".")) return isPrivateIPv4(mapped);
-      const groups = mapped.split(":");
-      if (groups.length === 2 && groups.every((g) => /^[0-9a-f]{1,4}$/.test(g))) {
-        const hi = parseInt(groups[0], 16);
-        const lo = parseInt(groups[1], 16);
-        return isPrivateIPv4(
-          `${hi >> 8}.${hi & 255}.${lo >> 8}.${lo & 255}`
-        );
+  // Expands an IPv6 literal to its 8 hextets, or null when malformed. The URL
+  // parser already normalized the host, but the translation prefixes below
+  // (NAT64/SIIT/6to4) need the embedded IPv4 at fixed hextet positions, so a
+  // prefix-string check is not enough (`64:ff9b::a00:1` vs `64:ff9b:0:0:0:0:a00:1`).
+  function parseIPv6Groups(host) {
+    let h = host.toLowerCase();
+    const zone = h.indexOf("%");
+    if (zone >= 0) h = h.slice(0, zone);
+    if (h.includes(".")) {
+      const cut = h.lastIndexOf(":");
+      if (cut < 0) return null;
+      const v4 = h.slice(cut + 1).split(".");
+      if (v4.length !== 4 || v4.some((p) => !/^\d{1,3}$/.test(p) || Number(p) > 255)) {
+        return null;
       }
+      const n = v4.map(Number);
+      h = `${h.slice(0, cut + 1)}${((n[0] << 8) | n[1]).toString(16)}:${((n[2] << 8) | n[3]).toString(16)}`;
     }
-    const first = h.split(":")[0];
-    // Unique-local fc00::/7 (first hextet fc00-fdff) and link-local fe80::/10
-    // (fe80-febf). Compare the parsed hextet value, not a nibble pattern: a regex
-    // accepting 1-3 nibbles over-matched abbreviated groups such as `fc0::`/`fe8::`,
-    // whose values (0x0fc0/0x0fe8) lie outside both ranges (LG-048).
-    if (/^[0-9a-f]{1,4}$/.test(first)) {
-      const value = parseInt(first, 16);
-      if (value >= 0xfc00 && value <= 0xfdff) return true;
-      if (value >= 0xfe80 && value <= 0xfebf) return true;
+    const halves = h.split("::");
+    if (halves.length > 2) return null;
+    const parsePart = (part) => {
+      if (part === "") return [];
+      const groups = part.split(":");
+      if (groups.some((g) => !/^[0-9a-f]{1,4}$/.test(g))) return null;
+      return groups.map((g) => parseInt(g, 16));
+    };
+    const left = parsePart(halves[0]);
+    if (left === null) return null;
+    if (halves.length === 1) return left.length === 8 ? left : null;
+    const right = parsePart(halves[1]);
+    if (right === null || left.length + right.length > 7) return null;
+    return [...left, ...Array(8 - left.length - right.length).fill(0), ...right];
+  }
+
+  function embeddedIPv4IsPrivate(hi, lo) {
+    return isPrivateIPv4(`${hi >> 8}.${hi & 255}.${lo >> 8}.${lo & 255}`);
+  }
+
+  function isPrivateIPv6(host) {
+    const g = parseIPv6Groups(host);
+    if (g === null) return false;
+    if (g.every((v) => v === 0)) return true; // ::
+    if (g.slice(0, 7).every((v) => v === 0) && g[7] === 1) return true; // ::1
+    // IPv4-mapped ::ffff:a.b.c.d and IPv4-translated (SIIT) ::ffff:0:a.b.c.d
+    // inherit the embedded IPv4 verdict.
+    if (g.slice(0, 5).every((v) => v === 0) && g[5] === 0xffff) {
+      return embeddedIPv4IsPrivate(g[6], g[7]);
     }
+    if (g.slice(0, 4).every((v) => v === 0) && g[4] === 0xffff && g[5] === 0) {
+      return embeddedIPv4IsPrivate(g[6], g[7]);
+    }
+    // NAT64 well-known 64:ff9b::/96 and local-use 64:ff9b:1::/48 embed the
+    // IPv4 target in the last 32 bits; a private embedded address reaches
+    // the LAN through the translator exactly like the literal would.
+    if (g[0] === 0x0064 && g[1] === 0xff9b && g.slice(2, 6).every((v) => v === 0)) {
+      return embeddedIPv4IsPrivate(g[6], g[7]);
+    }
+    if (g[0] === 0x0064 && g[1] === 0xff9b && g[2] === 0x0001) {
+      // RFC 6052 /48 embedding puts the IPv4 in hextets 3-4.
+      return embeddedIPv4IsPrivate(g[3], g[4]);
+    }
+    // 6to4 2002::/16 embeds the IPv4 relay/target in hextets 1-2.
+    if (g[0] === 0x2002) {
+      return embeddedIPv4IsPrivate(g[1], g[2]);
+    }
+    // Unique-local fc00::/7 and link-local fe80::/10, by hextet value (LG-048).
+    if (g[0] >= 0xfc00 && g[0] <= 0xfdff) return true;
+    if (g[0] >= 0xfe80 && g[0] <= 0xfebf) return true;
     return false;
   }
 
@@ -83,6 +124,20 @@
     if (host.endsWith(".local")) return true;
     if (!host.includes(".")) return true;
     return false;
+  }
+
+  // Normalizes one stored disabled-sites entry (bare host or pasted URL)
+  // to the `normalizeHost` form; "" for unusable entries.
+  function normalizeDisabledSite(entry) {
+    if (typeof entry !== "string") return "";
+    const trimmed = entry.trim();
+    if (!trimmed) return "";
+    if (trimmed.includes("://")) return normalizeHost(trimmed);
+    return trimmed
+      .split("/")[0]
+      .toLowerCase()
+      .replace(/\.+$/, "")
+      .replace(/^www\./, "");
   }
 
   function sameUrl(a, b) {
@@ -138,19 +193,34 @@
     if (altBypassApplies({ altBypass, tabId, targetUrl, downloadUrl, now })) {
       return "alt-bypass";
     }
+    // `settings === null` means the worker has not loaded settings yet
+    // (cold start) or the load failed. Never intercept — and therefore
+    // never pause — on unknown settings: pausing/resuming a download
+    // LeanGet then ignores can break non-resumable/single-use transfers.
+    // The download stays in Chrome; the caller loads settings before the
+    // decision when it can. Silent like global-off (no popup text).
     if (settings === null || settings === undefined) {
-      return null;
+      return "settings-not-loaded";
     }
     if (!settings.enabled) {
       return "global-off";
     }
-    const disabledSites = Array.isArray(settings.disabledSites) ? settings.disabledSites : [];
+    // LG-R22: legacy stored entries may be unnormalized ("WWW.Example.COM.",
+    // a pasted URL); normalize each entry the same way hosts are, or the
+    // pause silently never matches. A paused site also covers its
+    // subdomains (downloads.example.com), never its parent or siblings.
+    const disabledSites = (Array.isArray(settings.disabledSites)
+      ? settings.disabledSites
+      : []
+    )
+      .map(normalizeDisabledSite)
+      .filter(Boolean);
     const referrerHost = normalizeHost(referrer || "");
     const targetHost = normalizeHost(targetUrl || "");
-    if (
-      (referrerHost && disabledSites.includes(referrerHost)) ||
-      (targetHost && disabledSites.includes(targetHost))
-    ) {
+    const sitePaused = (host) =>
+      Boolean(host) &&
+      disabledSites.some((site) => host === site || host.endsWith(`.${site}`));
+    if (sitePaused(referrerHost) || sitePaused(targetHost)) {
       return "site-paused";
     }
     // RB-35: a public page (or a download with no usable initiator) must not route a

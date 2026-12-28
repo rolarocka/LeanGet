@@ -237,11 +237,10 @@ const ownSender = { id: RUNTIME_ID };
     download: `${"n".repeat(2000)}.zip`,
     text: "Long name",
   });
-  assert.strictEqual(
-    collect([longName], ownSender).links.length,
-    0,
-    "effectiveName over 1024 chars must yield no entry"
-  );
+  const longNameResult = collect([longName], ownSender);
+  assert.strictEqual(longNameResult.links.length, 1, "oversize name is truncated, link kept");
+  assert.ok(longNameResult.links[0].name.length <= 1024, longNameResult.links[0].name.length);
+  assert.ok(longNameResult.links[0].name.endsWith(".zip"), "extension preserved");
 
   const legitLong = makeEl({
     // Long signed query (URL < 32 KiB) with a short filename segment.

@@ -5,6 +5,318 @@ use url::Url;
 
 const DEFAULT_FILENAME: &str = "download.bin";
 
+/// Case-fold key matching NTFS name equivalence, for reserved/snapshot/
+/// dedup sets. Plain Unicode `to_lowercase` is NOT NTFS equivalence: NTFS
+/// upcases both `σ` (U+03C3) and final sigma `ς` (U+03C2) to `Σ`, and long
+/// s `ſ` (U+017F) to `S`, so `ΟΣ.zip`/`οσ.zip` and `ſecret.zip`/`Secret.zip`
+/// are the same NTFS name while their lowercase forms differ. Folding those
+/// two extra pairs onto the lowercase representative makes set membership
+/// agree with the filesystem; every other character keeps the existing
+/// Unicode-lowercase behaviour (which already equates e.g. `Ä`/`ä`, `K`/`k`).
+pub(crate) fn ntfs_casefold_key(value: &str) -> String {
+    // NFC and NFD spellings of one name (`caf\u{e9}.zip` vs
+    // `cafe\u{301}.zip`) are the same file on normalization-insensitive
+    // volumes and sync targets, so the key decomposes composed characters
+    // (and Hangul syllables) before folding: both spellings key alike.
+    let mut decomposed = String::with_capacity(value.len());
+    for c in value.chars() {
+        if let Some((base, mark)) = decompose_char(c) {
+            decomposed.push(base);
+            decomposed.push(mark);
+        } else if let Some((lead, vowel, tail)) = decompose_hangul(c) {
+            decomposed.push(lead);
+            decomposed.push(vowel);
+            if let Some(tail) = tail {
+                decomposed.push(tail);
+            }
+        } else {
+            decomposed.push(c);
+        }
+    }
+    decomposed
+        .to_lowercase()
+        .chars()
+        .map(|c| match c {
+            '\u{3c2}' => '\u{3c3}',
+            '\u{17f}' => 's',
+            other => other,
+        })
+        .collect()
+}
+
+/// Canonical decomposition of the composed characters that realistically
+/// occur in file names: Latin-1, Latin Extended-A, Greek tonos/dialytika
+/// and the common Cyrillic pairs. Returns `(base, combining mark)`.
+/// Characters outside these ranges key as themselves (still case-folded).
+fn decompose_char(c: char) -> Option<(char, char)> {
+    const GRAVE: char = '\u{300}';
+    const ACUTE: char = '\u{301}';
+    const CIRC: char = '\u{302}';
+    const TILDE: char = '\u{303}';
+    const MACRON: char = '\u{304}';
+    const BREVE: char = '\u{306}';
+    const DOT: char = '\u{307}';
+    const DIAER: char = '\u{308}';
+    const RING: char = '\u{30a}';
+    const DACUTE: char = '\u{30b}';
+    const CARON: char = '\u{30c}';
+    const CEDILLA: char = '\u{327}';
+    const OGONEK: char = '\u{328}';
+    let (base, mark) = match c {
+        '\u{c0}'..='\u{c5}' => (
+            'A',
+            [GRAVE, ACUTE, CIRC, TILDE, DIAER, RING][c as usize - 0xc0],
+        ),
+        '\u{c7}' => ('C', CEDILLA),
+        '\u{c8}'..='\u{cb}' => ('E', [GRAVE, ACUTE, CIRC, DIAER][c as usize - 0xc8]),
+        '\u{cc}'..='\u{cf}' => ('I', [GRAVE, ACUTE, CIRC, DIAER][c as usize - 0xcc]),
+        '\u{d1}' => ('N', TILDE),
+        '\u{d2}'..='\u{d6}' => ('O', [GRAVE, ACUTE, CIRC, TILDE, DIAER][c as usize - 0xd2]),
+        '\u{d9}'..='\u{dc}' => ('U', [GRAVE, ACUTE, CIRC, DIAER][c as usize - 0xd9]),
+        '\u{dd}' => ('Y', ACUTE),
+        '\u{e0}'..='\u{e5}' => (
+            'a',
+            [GRAVE, ACUTE, CIRC, TILDE, DIAER, RING][c as usize - 0xe0],
+        ),
+        '\u{e7}' => ('c', CEDILLA),
+        '\u{e8}'..='\u{eb}' => ('e', [GRAVE, ACUTE, CIRC, DIAER][c as usize - 0xe8]),
+        '\u{ec}'..='\u{ef}' => ('i', [GRAVE, ACUTE, CIRC, DIAER][c as usize - 0xec]),
+        '\u{f1}' => ('n', TILDE),
+        '\u{f2}'..='\u{f6}' => ('o', [GRAVE, ACUTE, CIRC, TILDE, DIAER][c as usize - 0xf2]),
+        '\u{f9}'..='\u{fc}' => ('u', [GRAVE, ACUTE, CIRC, DIAER][c as usize - 0xf9]),
+        '\u{fd}' => ('y', ACUTE),
+        '\u{ff}' => ('y', DIAER),
+        // Latin Extended-A: (upper, lower) pairs in codepoint order with
+        // their mark; bases are the ASCII letter each pair decorates.
+        '\u{100}'..='\u{17f}' => {
+            // One entry per (upper, lower) pair from U+0100; '\0' marks
+            // pairs without a canonical decomposition (\u{110} \u{126}
+            // \u{132} \u{138}).
+            const PAIRS: &[(char, char)] = &[
+                ('A', MACRON),
+                ('A', BREVE),
+                ('A', OGONEK),
+                ('C', ACUTE),
+                ('C', CIRC),
+                ('C', DOT),
+                ('C', CARON),
+                ('D', CARON),
+                ('\0', MACRON),
+                ('E', MACRON),
+                ('E', BREVE),
+                ('E', DOT),
+                ('E', OGONEK),
+                ('E', CARON),
+                ('G', CIRC),
+                ('G', BREVE),
+                ('G', DOT),
+                ('G', CEDILLA),
+                ('H', CIRC),
+                ('\0', MACRON),
+                ('I', TILDE),
+                ('I', MACRON),
+                ('I', BREVE),
+                ('I', OGONEK),
+                ('\0', MACRON),
+                ('\0', MACRON),
+                ('J', CIRC),
+                ('K', CEDILLA),
+                ('\0', MACRON),
+            ];
+            // Codepoints 0x100..=0x17F are mostly upper/lower pairs, with
+            // a few singles (\u{130} \u{131} \u{138} \u{13f}..\u{142}
+            // \u{14a} \u{14b} \u{152} \u{153} \u{166} \u{167}
+            // \u{17f}) that decompose only where listed below.
+            match c {
+                '\u{130}' => ('I', DOT),
+                '\u{139}' => ('L', ACUTE),
+                '\u{13a}' => ('l', ACUTE),
+                '\u{13b}' => ('L', CEDILLA),
+                '\u{13c}' => ('l', CEDILLA),
+                '\u{13d}' => ('L', CARON),
+                '\u{13e}' => ('l', CARON),
+                '\u{143}' => ('N', ACUTE),
+                '\u{144}' => ('n', ACUTE),
+                '\u{145}' => ('N', CEDILLA),
+                '\u{146}' => ('n', CEDILLA),
+                '\u{147}' => ('N', CARON),
+                '\u{148}' => ('n', CARON),
+                '\u{14c}' => ('O', MACRON),
+                '\u{14d}' => ('o', MACRON),
+                '\u{14e}' => ('O', BREVE),
+                '\u{14f}' => ('o', BREVE),
+                '\u{150}' => ('O', DACUTE),
+                '\u{151}' => ('o', DACUTE),
+                '\u{154}' => ('R', ACUTE),
+                '\u{155}' => ('r', ACUTE),
+                '\u{156}' => ('R', CEDILLA),
+                '\u{157}' => ('r', CEDILLA),
+                '\u{158}' => ('R', CARON),
+                '\u{159}' => ('r', CARON),
+                '\u{15a}' => ('S', ACUTE),
+                '\u{15b}' => ('s', ACUTE),
+                '\u{15c}' => ('S', CIRC),
+                '\u{15d}' => ('s', CIRC),
+                '\u{15e}' => ('S', CEDILLA),
+                '\u{15f}' => ('s', CEDILLA),
+                '\u{160}' => ('S', CARON),
+                '\u{161}' => ('s', CARON),
+                '\u{162}' => ('T', CEDILLA),
+                '\u{163}' => ('t', CEDILLA),
+                '\u{164}' => ('T', CARON),
+                '\u{165}' => ('t', CARON),
+                '\u{168}' => ('U', TILDE),
+                '\u{169}' => ('u', TILDE),
+                '\u{16a}' => ('U', MACRON),
+                '\u{16b}' => ('u', MACRON),
+                '\u{16c}' => ('U', BREVE),
+                '\u{16d}' => ('u', BREVE),
+                '\u{16e}' => ('U', RING),
+                '\u{16f}' => ('u', RING),
+                '\u{170}' => ('U', DACUTE),
+                '\u{171}' => ('u', DACUTE),
+                '\u{172}' => ('U', OGONEK),
+                '\u{173}' => ('u', OGONEK),
+                '\u{174}' => ('W', CIRC),
+                '\u{175}' => ('w', CIRC),
+                '\u{176}' => ('Y', CIRC),
+                '\u{177}' => ('y', CIRC),
+                '\u{178}' => ('Y', DIAER),
+                '\u{179}' => ('Z', ACUTE),
+                '\u{17a}' => ('z', ACUTE),
+                '\u{17b}' => ('Z', DOT),
+                '\u{17c}' => ('z', DOT),
+                '\u{17d}' => ('Z', CARON),
+                '\u{17e}' => ('z', CARON),
+                _ => {
+                    // Remaining pairs 0x100..=0x137 alternate upper/lower.
+                    let idx = (c as usize - 0x100) / 2;
+                    let (upper, mark) = *PAIRS.get(idx)?;
+                    if upper == '\0' {
+                        return None;
+                    }
+                    let base = if (c as u32) % 2 == 0 {
+                        upper
+                    } else {
+                        upper.to_ascii_lowercase()
+                    };
+                    (base, mark)
+                }
+            }
+        }
+        // Greek tonos / dialytika.
+        '\u{386}' => ('\u{391}', ACUTE),
+        '\u{388}' => ('\u{395}', ACUTE),
+        '\u{389}' => ('\u{397}', ACUTE),
+        '\u{38a}' => ('\u{399}', ACUTE),
+        '\u{38c}' => ('\u{39f}', ACUTE),
+        '\u{38e}' => ('\u{3a5}', ACUTE),
+        '\u{38f}' => ('\u{3a9}', ACUTE),
+        '\u{3aa}' => ('\u{399}', DIAER),
+        '\u{3ab}' => ('\u{3a5}', DIAER),
+        '\u{3ac}' => ('\u{3b1}', ACUTE),
+        '\u{3ad}' => ('\u{3b5}', ACUTE),
+        '\u{3ae}' => ('\u{3b7}', ACUTE),
+        '\u{3af}' => ('\u{3b9}', ACUTE),
+        '\u{3ca}' => ('\u{3b9}', DIAER),
+        '\u{3cb}' => ('\u{3c5}', DIAER),
+        '\u{3cc}' => ('\u{3bf}', ACUTE),
+        '\u{3cd}' => ('\u{3c5}', ACUTE),
+        '\u{3ce}' => ('\u{3c9}', ACUTE),
+        // Cyrillic breve / diaeresis pairs.
+        '\u{400}' => ('\u{415}', GRAVE),
+        '\u{401}' => ('\u{415}', DIAER),
+        '\u{403}' => ('\u{413}', ACUTE),
+        '\u{407}' => ('\u{406}', DIAER),
+        '\u{40c}' => ('\u{41a}', ACUTE),
+        '\u{40d}' => ('\u{418}', GRAVE),
+        '\u{40e}' => ('\u{423}', BREVE),
+        '\u{419}' => ('\u{418}', BREVE),
+        '\u{439}' => ('\u{438}', BREVE),
+        '\u{450}' => ('\u{435}', GRAVE),
+        '\u{451}' => ('\u{435}', DIAER),
+        '\u{453}' => ('\u{433}', ACUTE),
+        '\u{457}' => ('\u{456}', DIAER),
+        '\u{45c}' => ('\u{43a}', ACUTE),
+        '\u{45d}' => ('\u{438}', GRAVE),
+        '\u{45e}' => ('\u{443}', BREVE),
+        _ => return None,
+    };
+    Some((base, mark))
+}
+
+/// Hangul syllable decomposition (algorithmic, Unicode Standard Annex #15).
+fn decompose_hangul(c: char) -> Option<(char, char, Option<char>)> {
+    let s = (c as u32).checked_sub(0xac00)?;
+    if s >= 11172 {
+        return None;
+    }
+    let lead = char::from_u32(0x1100 + s / 588)?;
+    let vowel = char::from_u32(0x1161 + (s % 588) / 28)?;
+    let tail = match s % 28 {
+        0 => None,
+        t => Some(char::from_u32(0x11a7 + t)?),
+    };
+    Some((lead, vowel, tail))
+}
+
+/// Inverse of [`decompose_char`] for one base + combining-mark pair, found
+/// by scanning the (small) composed ranges; only runs when a name actually
+/// carries a combining mark.
+fn compose_pair(base: char, mark: char) -> Option<char> {
+    (0xc0..=0x17f)
+        .chain(0x370..=0x4ff)
+        .filter_map(char::from_u32)
+        .find(|&c| decompose_char(c) == Some((base, mark)))
+}
+
+/// Composes `name` towards NFC for the ranges [`decompose_char`] covers
+/// plus Hangul jamo sequences, so a handed-out target name is the composed
+/// spelling regardless of how the server encoded it.
+fn compose_nfc(name: &str) -> String {
+    if !name
+        .chars()
+        .any(|c| ('\u{300}'..='\u{36f}').contains(&c) || ('\u{1100}'..='\u{11ff}').contains(&c))
+    {
+        return name.to_string();
+    }
+    let mut out: Vec<char> = Vec::with_capacity(name.chars().count());
+    for c in name.chars() {
+        if ('\u{300}'..='\u{36f}').contains(&c)
+            && let Some(&base) = out.last()
+            && let Some(composed) = compose_pair(base, c)
+        {
+            if let Some(last) = out.last_mut() {
+                *last = composed;
+            }
+            continue;
+        }
+        // Hangul: lead + vowel, then optional tail jamo.
+        if let Some(&prev) = out.last() {
+            let composed = if (0x1100..0x1113).contains(&(prev as u32))
+                && (0x1161..0x1176).contains(&(c as u32))
+            {
+                char::from_u32(0xac00 + ((prev as u32 - 0x1100) * 21 + (c as u32 - 0x1161)) * 28)
+            } else if (0xac00..0xd7a4).contains(&(prev as u32))
+                && (prev as u32 - 0xac00) % 28 == 0
+                && (0x11a8..0x11c3).contains(&(c as u32))
+            {
+                char::from_u32(prev as u32 + (c as u32 - 0x11a7))
+            } else {
+                None
+            };
+            if let Some(composed) = composed {
+                if let Some(last) = out.last_mut() {
+                    *last = composed;
+                }
+                continue;
+            }
+        }
+        out.push(c);
+    }
+    out.into_iter().collect()
+}
+
 /// Legacy DOS device names that Windows resolves regardless of extension. Includes the console
 /// handles (`CONIN$`, `CONOUT$`) and the superscript ports (`COM¹`..`COM³`, `LPT¹`..`LPT³`).
 const RESERVED_WINDOWS_NAMES: &[&str] = &[
@@ -44,6 +356,24 @@ const RESERVED_WINDOWS_NAMES: &[&str] = &[
 /// 255 units per component; the headroom covers ` (9999)` and `.leanget.part` suffixes.
 const MAX_FILENAME_UNITS: usize = 200;
 
+/// LeanGet's own sidecar suffixes, appended to a target name for the partial
+/// download, its resume metadata, and the finalization claim marker. A target
+/// name ending in one of these would alias another download's sidecar (its
+/// `.part` could be resumed into, swept, or deleted as that download's), so
+/// sanitizing neutralizes the suffix instead of handing the name out as-is.
+const LEANGET_SIDECAR_SUFFIXES: &[&str] = &[".leanget.part", ".leanget.meta", ".leanget.claim"];
+
+/// True when `name` ends in a LeanGet sidecar suffix, ASCII-case-insensitively
+/// (NTFS name lookup is case-insensitive, so `X.LEANGET.PART` aliases too).
+fn has_leanget_sidecar_suffix(name: &str) -> bool {
+    LEANGET_SIDECAR_SUFFIXES.iter().any(|suffix| {
+        name.len() >= suffix.len()
+            && name
+                .get(name.len() - suffix.len()..)
+                .is_some_and(|tail| tail.eq_ignore_ascii_case(suffix))
+    })
+}
+
 /// Resolves the best candidate filename from `Content-Disposition` (RFC 5987 `filename*=`
 /// then `filename=`), an optional caller hint, or the URL path, then sanitizes it for Windows.
 pub fn resolve_filename(
@@ -51,16 +381,28 @@ pub fn resolve_filename(
     parsed_url: Option<&Url>,
     hint: Option<&str>,
 ) -> String {
+    // A candidate that sanitizes away to the default name (empty, dots,
+    // separators or format controls only) must not shadow a real hint/URL
+    // name: fall through instead of returning `download.bin`. A candidate
+    // that literally is `download.bin` still wins.
+    let usable = |candidate: &str| -> Option<String> {
+        let sanitized = sanitize_windows_filename(candidate);
+        (sanitized != DEFAULT_FILENAME || candidate.trim().eq_ignore_ascii_case(DEFAULT_FILENAME))
+            .then_some(sanitized)
+    };
     if let Some(cd) = content_disposition
         && let Some(parsed_cd) = parse_content_disposition(cd)
+        && let Some(name) = usable(&parsed_cd)
     {
-        return sanitize_windows_filename(&parsed_cd);
+        return name;
     }
 
     if let Some(h) = hint {
         let trimmed = h.trim();
-        if !trimmed.is_empty() {
-            return sanitize_windows_filename(trimmed);
+        if !trimmed.is_empty()
+            && let Some(name) = usable(trimmed)
+        {
+            return name;
         }
     }
 
@@ -69,15 +411,47 @@ pub fn resolve_filename(
         && let Some(last) = segments.rev().find(|s| !s.is_empty())
     {
         let decoded = percent_decode_utf8(last);
-        return sanitize_windows_filename(&decoded);
+        return sanitize_windows_filename(&strip_jsessionid_path_param(&decoded));
     }
 
     DEFAULT_FILENAME.to_string()
 }
 
+/// Strips a `;jsessionid=...` matrix parameter from a URL path segment
+/// (`file.zip;jsessionid=ABC123` from session-rewriting servers), which is
+/// session state, not part of the file name. Other matrix parameters are
+/// kept verbatim; the parameter name matches ASCII-case-insensitively.
+/// Only the URL branch of [`resolve_filename`] applies this: a
+/// `Content-Disposition` or hint name containing `;` is a literal file name.
+fn strip_jsessionid_path_param(segment: &str) -> std::borrow::Cow<'_, str> {
+    let mut parts = segment.split(';');
+    let Some(head) = parts.next() else {
+        return std::borrow::Cow::Borrowed(segment);
+    };
+    let params: Vec<&str> = parts.collect();
+    let is_jsessionid = |param: &&str| {
+        param
+            .split_once('=')
+            .is_some_and(|(name, _)| name.eq_ignore_ascii_case("jsessionid"))
+    };
+    if !params.iter().any(is_jsessionid) {
+        return std::borrow::Cow::Borrowed(segment);
+    }
+    let mut out = String::with_capacity(segment.len());
+    out.push_str(head);
+    for param in params.iter().filter(|param| !is_jsessionid(param)) {
+        out.push(';');
+        out.push_str(param);
+    }
+    std::borrow::Cow::Owned(out)
+}
+
 fn parse_content_disposition(header: &str) -> Option<String> {
     let mut filename_star: Option<String> = None;
     let mut filename_plain: Option<String> = None;
+    // RFC 2231 continuations: `filename*0*=UTF-8''...`, `filename*1*=...`
+    // (encoded segments) or `filename*0=...`, `filename*1=...` (plain).
+    let mut segments: Vec<(usize, bool, String)> = Vec::new();
 
     for part in split_header_params(header) {
         let trimmed = part.trim();
@@ -88,17 +462,7 @@ fn parse_content_disposition(header: &str) -> Option<String> {
         let val_trimmed = val.trim();
 
         if key_lower == "filename*" {
-            // RFC 5987: charset'lang'percent-encoded-value. The charset selects the decoding;
-            // an unsupported charset leaves filename_star unset so plain filename wins.
-            let unquoted = val_trimmed.trim_matches('"');
-            let (charset, encoded) = match unquoted.split_once('\'') {
-                Some((charset, rest)) => match rest.split_once('\'') {
-                    Some((_, value_part)) => (charset, value_part),
-                    None => (charset, rest),
-                },
-                None => ("", unquoted),
-            };
-            if let Some(decoded) = decode_filename_star(charset, encoded)
+            if let Some(decoded) = decode_filename_star_value(val_trimmed)
                 && !decoded.trim().is_empty()
             {
                 filename_star = Some(decoded);
@@ -109,10 +473,83 @@ fn parse_content_disposition(header: &str) -> Option<String> {
             if !unescaped.trim().is_empty() {
                 filename_plain = Some(unescaped);
             }
+        } else if let Some(rest) = key_lower.strip_prefix("filename*") {
+            let (digits, encoded) = match rest.strip_suffix('*') {
+                Some(digits) => (digits, true),
+                None => (rest, false),
+            };
+            if !digits.is_empty()
+                && digits.bytes().all(|b| b.is_ascii_digit())
+                && let Ok(index) = digits.parse::<usize>()
+                && index < 64
+            {
+                segments.push((index, encoded, val_trimmed.to_string()));
+            }
         }
     }
 
+    if filename_star.is_none() && !segments.is_empty() {
+        filename_star = assemble_continuation(&segments);
+    }
     filename_star.or(filename_plain)
+}
+
+/// Decodes one RFC 5987 `filename*` value: `charset'lang'percent-encoded`.
+/// Whitespace around the charset/language separators and one pair of
+/// surrounding quotes (balanced or a lone unbalanced quote) are tolerated,
+/// as real servers emit all of those. An unsupported charset returns
+/// `None` so the plain `filename` wins.
+fn decode_filename_star_value(raw: &str) -> Option<String> {
+    let unquoted = strip_matching_quotes(raw.trim());
+    let (charset, encoded) = match unquoted.split_once('\'') {
+        Some((charset, rest)) => match rest.split_once('\'') {
+            Some((_, value_part)) => (charset.trim(), value_part.trim()),
+            None => (charset.trim(), rest.trim()),
+        },
+        None => ("", unquoted.trim()),
+    };
+    decode_filename_star(charset, encoded)
+}
+
+/// Assembles RFC 2231 continuation segments in index order. The first
+/// encoded segment carries the charset; later encoded segments are
+/// percent-decoded under it, plain segments are taken literally (quotes
+/// stripped). A gap in the indices or an undecodable first segment
+/// rejects the whole continuation so plain `filename` can win.
+fn assemble_continuation(segments: &[(usize, bool, String)]) -> Option<String> {
+    let mut ordered: Vec<&(usize, bool, String)> = segments.iter().collect();
+    ordered.sort_by_key(|(index, _, _)| *index);
+    ordered.dedup_by_key(|(index, _, _)| *index);
+    if ordered.first().map(|(index, _, _)| *index) != Some(0) {
+        return None;
+    }
+    let mut charset = String::new();
+    let mut out = String::new();
+    for (expected, (index, encoded, value)) in ordered.iter().enumerate() {
+        if *index != expected {
+            return None;
+        }
+        if *encoded {
+            if expected == 0 {
+                let unquoted = strip_matching_quotes(value.trim());
+                let (cs, rest) = unquoted.split_once('\'')?;
+                charset = cs.trim().to_string();
+                let encoded_part = match rest.split_once('\'') {
+                    Some((_, value_part)) => value_part.trim(),
+                    None => rest.trim(),
+                };
+                out.push_str(&decode_filename_star(&charset, encoded_part)?);
+            } else {
+                out.push_str(&decode_filename_star(
+                    &charset,
+                    strip_matching_quotes(value.trim()),
+                )?);
+            }
+        } else {
+            out.push_str(&unescape_quoted_pair(strip_matching_quotes(value.trim())));
+        }
+    }
+    (!out.trim().is_empty()).then_some(out)
 }
 
 /// Splits a header on `;` outside double-quoted strings, so `filename="a;b.zip"` stays whole.
@@ -169,6 +606,12 @@ fn has_unescaped_quote(s: &str) -> bool {
 fn strip_matching_quotes(s: &str) -> &str {
     if s.len() >= 2 && s.starts_with('"') && s.ends_with('"') {
         &s[1..s.len() - 1]
+    } else if let Some(rest) = s.strip_prefix('"') {
+        // Unbalanced opening quote (`filename="report.zip`): the quote is
+        // framing, not part of the name.
+        rest
+    } else if let Some(rest) = s.strip_suffix('"') {
+        rest
     } else {
         s
     }
@@ -289,6 +732,8 @@ fn hex_val(b: u8) -> Option<u8> {
 /// - Strips directory components (`/` and `\`) to block path traversal
 /// - Replaces invalid Windows filename characters (`<>:"/\|?*` and control chars)
 /// - Trims trailing dots and spaces
+/// - Appends `_` if the name ends in a LeanGet sidecar suffix
+///   (`.leanget.part`/`.meta`/`.claim`), so a target never aliases a sidecar
 /// - Prefixes `_` if the stem matches a reserved Windows device name (`CON`, `NUL`, `COM1`..`9`, etc.)
 pub fn sanitize_windows_filename(raw: &str) -> String {
     // LG-R19 rider: fast path - `filename_needs_sanitize` is proven identity
@@ -315,12 +760,25 @@ pub fn sanitize_windows_filename(raw: &str) -> String {
     if trimmed.is_empty() {
         return DEFAULT_FILENAME.to_string();
     }
+    // Hand out the composed (NFC) spelling: an NFD server name and its NFC
+    // twin must not become two targets that collide on sync/normalizing
+    // volumes (the dedup key decomposes, this keeps the name canonical).
+    let composed = compose_nfc(trimmed);
 
     // Cap overly long filenames while preserving extension.
-    let capped = cap_filename_len(trimmed, MAX_FILENAME_UNITS);
+    let capped = cap_filename_len(&composed, MAX_FILENAME_UNITS);
     if capped.is_empty() {
         return DEFAULT_FILENAME.to_string();
     }
+    // Neutralize a sidecar suffix after the cap (the cap itself can leave a
+    // name ending in one): `x.zip.leanget.part` must not become a target
+    // that aliases `x.zip`'s partial file. The appended `_` may take the
+    // name one unit past the cap, like the reserved-name prefix below.
+    let capped = if has_leanget_sidecar_suffix(&capped) {
+        format!("{capped}_")
+    } else {
+        capped
+    };
 
     // Windows ignores trailing spaces/dots on the stem, so `CON .txt` still hits the device.
     let stem = trim_name_end(capped.split('.').next().unwrap_or(&capped));
@@ -336,10 +794,11 @@ pub fn sanitize_windows_filename(raw: &str) -> String {
 /// is provably the identity for `raw`, so callers can skip the allocating sanitize
 /// pass. Conservative by construction — any doubt (separators, leading/trailing
 /// whitespace trim, control/bidi/invalid chars, trailing dot/space, >200 UTF-16
-/// units, reserved-device stem, or empty) returns `true` and the caller runs the
-/// full sanitizer. The predicate mirrors `sanitize_windows_filename` step for step:
-/// leaf extraction (a separator makes the leaf a proper suffix), `trim`,
-/// char replacement, `trim_name_end`, the UTF-16 length cap, and the reserved
+/// units, LeanGet sidecar suffix, reserved-device stem, or empty) returns
+/// `true` and the caller runs the full sanitizer. The predicate mirrors
+/// `sanitize_windows_filename` step for step: leaf extraction (a separator
+/// makes the leaf a proper suffix), `trim`, char replacement, `trim_name_end`,
+/// the UTF-16 length cap, the sidecar-suffix neutralization, and the reserved
 /// check on the trimmed stem before the first `.`.
 pub(crate) fn filename_needs_sanitize(raw: &str) -> bool {
     if raw.is_empty() {
@@ -355,11 +814,14 @@ pub(crate) fn filename_needs_sanitize(raw: &str) -> bool {
     if raw.trim() != raw {
         return true;
     }
-    // Characters the sanitizer would replace with `_`.
+    // Characters the sanitizer would replace with `_`, plus combining
+    // marks / Hangul jamo it would compose into NFC.
     if raw.chars().any(|ch| {
         ch.is_control()
             || is_bidi_control(ch)
             || matches!(ch, '<' | '>' | ':' | '"' | '|' | '?' | '*')
+            || ('\u{300}'..='\u{36f}').contains(&ch)
+            || ('\u{1100}'..='\u{11ff}').contains(&ch)
     }) {
         return true;
     }
@@ -372,6 +834,10 @@ pub(crate) fn filename_needs_sanitize(raw: &str) -> bool {
     if utf16_len(raw) > MAX_FILENAME_UNITS {
         return true;
     }
+    // Sidecar suffix: the sanitizer appends `_` to neutralize it.
+    if has_leanget_sidecar_suffix(raw) {
+        return true;
+    }
     // Reserved device stem: `to_ascii_uppercase` in the sanitizer leaves
     // non-ASCII untouched, exactly like `eq_ignore_ascii_case` against the
     // ASCII/superscript reserved list, so no allocation is needed here.
@@ -381,19 +847,38 @@ pub(crate) fn filename_needs_sanitize(raw: &str) -> bool {
         .any(|reserved| stem.eq_ignore_ascii_case(reserved))
 }
 
-/// Unicode bidirectional controls. A server-chosen name such as `invoice<U+202E>fdp.exe` would
-/// otherwise be shown as `invoiceexe.pdf` in the list and in Explorer (extension spoofing).
+/// Unicode format controls (category Cf) and tag characters. A
+/// server-chosen name such as `invoice<U+202E>fdp.exe` would otherwise be
+/// shown as `invoiceexe.pdf` in the list and in Explorer (extension
+/// spoofing), and invisible tag/format characters can make two different
+/// names look identical. ZWNJ/ZWJ (U+200C/U+200D) stay: they are
+/// legitimate in Arabic/Persian/Indic names.
 fn is_bidi_control(ch: char) -> bool {
     matches!(
         ch,
-        '\u{061C}'
+        '\u{00AD}'
+            | '\u{034F}'
+            | '\u{061C}'
+            | '\u{115F}'
+            | '\u{1160}'
+            | '\u{17B4}'
+            | '\u{17B5}'
+            | '\u{180B}'..='\u{180F}'
             | '\u{200B}'
             | '\u{200E}'
             | '\u{200F}'
             | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{206F}'
             | '\u{FEFF}'
+            | '\u{FFF0}'..='\u{FFFB}'
+            | '\u{110BD}'
+            | '\u{110CD}'
+            | '\u{13430}'..='\u{13438}'
+            | '\u{1BCA0}'..='\u{1BCA3}'
+            | '\u{1D173}'..='\u{1D17A}'
+            | '\u{E0001}'
+            | '\u{E0020}'..='\u{E007F}'
     )
 }
 
@@ -437,8 +922,11 @@ fn cap_filename_len(name: &str, max_units: usize) -> String {
     trim_name_end(truncate_utf16(name, max_units)).to_string()
 }
 
-/// Returns a collision-free target path in `dir`, checking disk files, `.leanget.part` siblings,
-/// and an optional set of in-memory reserved paths.
+/// Returns a collision-free target path in `dir`, checking disk files, LeanGet
+/// sidecar siblings (`.leanget.part`/`.meta`/`.claim`), and an optional set of
+/// in-memory reserved paths. A lone sidecar counts as taken: handing out its
+/// target name would let a new download adopt, overwrite, or delete the
+/// sidecar state of the download that left it behind.
 pub fn deduplicate_path(dir: &Path, filename: &str) -> PathBuf {
     deduplicate_path_avoiding(dir, filename, &HashSet::new())
 }
@@ -454,8 +942,8 @@ pub fn deduplicate_path_avoiding(
 /// LG-R20-001: like [`deduplicate_path_avoiding`], but when `disk_snapshot`
 /// is present it replaces the per-candidate `exists()` probes: the snapshot
 /// holds the lowercased file names present in `dir` when it was built, so
-/// taken-ness is two hash lookups (name, name + `.leanget.part`) instead of
-/// two filesystem stats per candidate. `None` keeps the original probe
+/// taken-ness is a few hash lookups (name, name + each sidecar suffix)
+/// instead of filesystem stats per candidate. `None` keeps the original probe
 /// behavior exactly (single-add and task finalize callers). The snapshot is
 /// advisory only — the finalize `create_new` claim in `task.rs` stays the
 /// authoritative collision check.
@@ -467,28 +955,31 @@ pub fn deduplicate_path_avoiding_snapshot(
 ) -> PathBuf {
     let safe_name = sanitize_windows_filename(filename);
     dedup_with(dir, &safe_name, |p| {
-        let reserved_taken = || reserved_lower.contains(&p.to_string_lossy().to_lowercase());
+        let reserved_taken = || reserved_lower.contains(&ntfs_casefold_key(&p.to_string_lossy()));
         match disk_snapshot {
             Some(snapshot) => {
                 reserved_taken()
                     || match p.file_name() {
                         Some(name) => snapshot_name_taken(snapshot, &name.to_string_lossy()),
-                        None => path_or_part_exists(p),
+                        None => path_or_sidecar_exists(p),
                     }
             }
-            None => path_or_part_exists(p) || reserved_taken(),
+            None => path_or_sidecar_exists(p) || reserved_taken(),
         }
     })
 }
 
-/// LG-R20-001: snapshot taken-ness for one candidate file name. The part
-/// check mirrors `part_path_for` (single `.leanget.part` OsString suffix push
-/// on the NAME): `lower(name + ".leanget.part")` equals
-/// `lower(name) + ".leanget.part"` because the suffix is already lowercase
-/// ASCII. Pure, so it is unit-testable without a filesystem.
+/// LG-R20-001: snapshot taken-ness for one candidate file name. The sidecar
+/// checks mirror `part_path_for`/`meta_path_for`/`claim_path_for` (single
+/// OsString suffix push on the NAME): `lower(name + suffix)` equals
+/// `lower(name) + suffix` because every suffix is already lowercase ASCII.
+/// Pure, so it is unit-testable without a filesystem.
 fn snapshot_name_taken(snapshot: &HashSet<String>, file_name: &str) -> bool {
-    let lower = file_name.to_lowercase();
-    snapshot.contains(&lower) || snapshot.contains(&format!("{lower}.leanget.part"))
+    let lower = ntfs_casefold_key(file_name);
+    snapshot.contains(&lower)
+        || LEANGET_SIDECAR_SUFFIXES
+            .iter()
+            .any(|suffix| snapshot.contains(&format!("{lower}{suffix}")))
 }
 
 fn dedup_with(dir: &Path, safe_name: &str, is_taken: impl Fn(&Path) -> bool) -> PathBuf {
@@ -529,8 +1020,21 @@ fn dedup_with(dir: &Path, safe_name: &str, is_taken: impl Fn(&Path) -> bool) -> 
             return next;
         }
     }
-    // WHY: Unreachable in practice (>10k collisions per pid); the caller still gets a valid path.
-    first
+    // Exhaustion must never hand back a name already proven taken: the
+    // caller would adopt/overwrite that download's sidecars. A pid+counter
+    // name with a nanosecond component is checked like every other
+    // candidate; the loop only ends on a free name (each iteration is a
+    // fresh name, so a taken one cannot repeat).
+    loop {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let candidate = dir.join(format!("{safe_name}.{}.{nanos}", std::process::id()));
+        if !is_taken(&candidate) {
+            return candidate;
+        }
+    }
 }
 
 /// Splits a trailing ` (n)` counter off a filename stem and returns the base stem plus the next
@@ -563,6 +1067,10 @@ pub fn meta_path_for(target: &Path) -> PathBuf {
     with_derived_suffix(target, ".leanget.meta")
 }
 
+pub fn claim_path_for(target: &Path) -> PathBuf {
+    with_derived_suffix(target, ".leanget.claim")
+}
+
 /// Appends `suffix` to the target's file name as an `OsString` (LG-R16-007):
 /// no lossy UTF-8 conversion and no `format!`, so non-UTF-8 names survive
 /// byte-exact. For valid UTF-8 names the result is identical to the former
@@ -579,11 +1087,22 @@ fn with_derived_suffix(target: &Path, suffix: &str) -> PathBuf {
     }
 }
 
-fn path_or_part_exists(target: &Path) -> bool {
+fn path_or_sidecar_exists(target: &Path) -> bool {
     // LG-039: symlink_metadata also sees broken symlinks, which exists()
-    // reports as absent and would then be handed out as a free name.
-    std::fs::symlink_metadata(target).is_ok()
-        || std::fs::symlink_metadata(part_path_for(target)).is_ok()
+    // reports as absent and would then be handed out as a free name. Every
+    // sidecar counts, not just `.part`: a lone `.meta` would be adopted as
+    // resume state and a lone `.claim` marker blocks finalization.
+    // A metadata error other than NotFound (permission, transient lock)
+    // proves nothing about absence: fail closed and count the name taken
+    // instead of handing out a name whose sidecars could not be probed.
+    let taken = |path: &Path| match std::fs::symlink_metadata(path) {
+        Ok(_) => true,
+        Err(err) => err.kind() != std::io::ErrorKind::NotFound,
+    };
+    taken(target)
+        || taken(&part_path_for(target))
+        || taken(&meta_path_for(target))
+        || taken(&claim_path_for(target))
 }
 
 /// Maps common file extensions to clean category subfolders for optional auto-sorting.
@@ -612,6 +1131,25 @@ mod tests {
         hint: Option<&str>,
     ) -> String {
         resolve_filename(content_disposition, Url::parse(raw_url).ok().as_ref(), hint)
+    }
+
+    #[test]
+    fn ntfs_casefold_equates_sigma_and_long_s() {
+        assert_eq!(
+            ntfs_casefold_key("\u{39f}\u{3a3}.zip"),
+            ntfs_casefold_key("\u{3bf}\u{3c2}.zip")
+        );
+        assert_eq!(
+            ntfs_casefold_key("\u{17f}ecret.zip"),
+            ntfs_casefold_key("Secret.zip")
+        );
+        let snapshot: HashSet<String> = [ntfs_casefold_key("\u{3bf}\u{3c2}.zip.leanget.part")]
+            .into_iter()
+            .collect();
+        assert!(
+            snapshot_name_taken(&snapshot, "\u{39f}\u{3a3}.zip"),
+            "a sidecar under the sigma spelling must block the NTFS-alias name"
+        );
     }
 
     #[test]
@@ -694,6 +1232,103 @@ mod tests {
         assert_eq!(sanitize_windows_filename("..."), "download.bin");
     }
 
+    // A target name ending in a LeanGet sidecar suffix would alias another
+    // download's `.part`/`.meta`/`.claim`; sanitizing neutralizes it with a
+    // trailing `_` (case-insensitively, and after trailing dot/space trim).
+    #[test]
+    fn sanitize_neutralizes_leanget_sidecar_suffixes() {
+        assert_eq!(
+            sanitize_windows_filename("x.zip.leanget.part"),
+            "x.zip.leanget.part_"
+        );
+        assert_eq!(
+            sanitize_windows_filename("x.zip.leanget.meta"),
+            "x.zip.leanget.meta_"
+        );
+        assert_eq!(
+            sanitize_windows_filename("x.zip.leanget.claim"),
+            "x.zip.leanget.claim_"
+        );
+        assert_eq!(
+            sanitize_windows_filename("X.ZIP.LEANGET.PART"),
+            "X.ZIP.LEANGET.PART_"
+        );
+        assert_eq!(
+            sanitize_windows_filename("x.zip.leanget.part. "),
+            "x.zip.leanget.part_"
+        );
+        assert_eq!(
+            sanitize_windows_filename("dir/x.zip.leanget.meta"),
+            "x.zip.leanget.meta_"
+        );
+        // Valid use: near-miss suffixes are untouched.
+        assert_eq!(
+            sanitize_windows_filename("x.zip.leanget.partial"),
+            "x.zip.leanget.partial"
+        );
+        assert_eq!(sanitize_windows_filename("leanget.part"), "leanget.part");
+        assert_eq!(sanitize_windows_filename("x.leanget.txt"), "x.leanget.txt");
+        // The neutralized name is stable: sanitizing again changes nothing.
+        let once = sanitize_windows_filename("x.zip.leanget.claim");
+        assert_eq!(sanitize_windows_filename(&once), once);
+    }
+
+    // `;jsessionid=...` is session state in the URL path, not file name;
+    // other matrix parameters and literal `;` in hint/CD names stay.
+    #[test]
+    fn resolve_strips_jsessionid_url_path_param() {
+        assert_eq!(
+            resolve_for_test(
+                None,
+                "https://example.com/files/report.zip;jsessionid=ABC123",
+                None
+            ),
+            "report.zip"
+        );
+        assert_eq!(
+            resolve_for_test(
+                None,
+                "https://example.com/dl/download;JSESSIONID=xyz789",
+                None
+            ),
+            "download"
+        );
+        assert_eq!(
+            resolve_for_test(
+                None,
+                "https://example.com/report.zip;version=2;jsessionid=ABC",
+                None
+            ),
+            "report.zip;version=2"
+        );
+        assert_eq!(
+            resolve_for_test(
+                None,
+                "https://example.com/report.zip;jsessionid=ABC;version=2",
+                None
+            ),
+            "report.zip;version=2"
+        );
+        // Percent-encoded parameter is decoded first, then stripped.
+        assert_eq!(
+            resolve_for_test(
+                None,
+                "https://example.com/report.zip%3Bjsessionid%3DABC",
+                None
+            ),
+            "report.zip"
+        );
+        // Valid use: other matrix parameters and hint names keep their `;`.
+        assert_eq!(
+            resolve_for_test(None, "https://example.com/report.zip;version=2", None),
+            "report.zip;version=2"
+        );
+        assert_eq!(
+            resolve_for_test(None, "https://example.com/x", Some("a;jsessionid=keep.zip")),
+            "a;jsessionid=keep.zip"
+        );
+    }
+
     #[test]
     fn deduplicates_target_and_part_files() {
         let dir = std::env::temp_dir().join(format!("leanget_dedup_{}", std::process::id()));
@@ -710,6 +1345,28 @@ mod tests {
 
         let third = deduplicate_path(&dir, "test.zip");
         assert_eq!(third, dir.join("test (2).zip"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // A lone `.meta` or `.claim` sidecar (no target, no `.part`) still
+    // reserves its target name, exactly like a lone `.part` does.
+    #[test]
+    fn deduplicates_meta_and_claim_sidecars() {
+        let dir =
+            std::env::temp_dir().join(format!("leanget_dedup_sidecars_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+
+        fs::write(meta_path_for(&dir.join("meta.zip")), b"meta").expect("write meta");
+        assert_eq!(deduplicate_path(&dir, "meta.zip"), dir.join("meta (1).zip"));
+        fs::write(claim_path_for(&dir.join("claim.zip")), b"claim").expect("write claim");
+        assert_eq!(
+            deduplicate_path(&dir, "claim.zip"),
+            dir.join("claim (1).zip")
+        );
+        // Valid use: an unrelated name is still handed out as-is.
+        assert_eq!(deduplicate_path(&dir, "free.zip"), dir.join("free.zip"));
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -869,14 +1526,16 @@ mod tests {
         assert_eq!(found, dir.join(format!("x.zip.{pid}")));
     }
 
-    // LG-R20-001: snapshot taken-ness is by lowercased name or its
-    // `.leanget.part` sibling (mirroring `part_path_for`); a miss is not
+    // LG-R20-001: snapshot taken-ness is by lowercased name or any of its
+    // `.leanget.part`/`.meta`/`.claim` siblings; a miss is not
     // taken, which is exactly the probe-fallback signal for the caller.
     #[test]
     fn snapshot_name_taken_by_name_part_and_miss() {
         let snapshot: HashSet<String> = [
             "report.zip".to_string(),
             "data.bin.leanget.part".to_string(),
+            "meta.bin.leanget.meta".to_string(),
+            "claim.bin.leanget.claim".to_string(),
         ]
         .into_iter()
         .collect();
@@ -884,6 +1543,8 @@ mod tests {
         assert!(snapshot_name_taken(&snapshot, "REPORT.ZIP"));
         assert!(snapshot_name_taken(&snapshot, "data.bin"));
         assert!(snapshot_name_taken(&snapshot, "Data.BIN"));
+        assert!(snapshot_name_taken(&snapshot, "meta.bin"));
+        assert!(snapshot_name_taken(&snapshot, "CLAIM.BIN"));
         assert!(!snapshot_name_taken(&snapshot, "other.zip"));
         assert!(!snapshot_name_taken(&snapshot, "report.zip.leanget.part"));
     }
@@ -899,11 +1560,23 @@ mod tests {
             deduplicate_path_avoiding_snapshot(dir, "x.zip", &HashSet::new(), Some(&snapshot)),
             dir.join("x (1).zip")
         );
-        let part_only: HashSet<String> = ["x.zip.leanget.part".to_string()].into_iter().collect();
-        assert_eq!(
-            deduplicate_path_avoiding_snapshot(dir, "x.zip", &HashSet::new(), Some(&part_only)),
-            dir.join("x (1).zip")
-        );
+        for sidecar in [
+            "x.zip.leanget.part",
+            "x.zip.leanget.meta",
+            "x.zip.leanget.claim",
+        ] {
+            let sidecar_only: HashSet<String> = [sidecar.to_string()].into_iter().collect();
+            assert_eq!(
+                deduplicate_path_avoiding_snapshot(
+                    dir,
+                    "x.zip",
+                    &HashSet::new(),
+                    Some(&sidecar_only)
+                ),
+                dir.join("x (1).zip"),
+                "sidecar {sidecar} must reserve x.zip"
+            );
+        }
         assert_eq!(
             deduplicate_path_avoiding(dir, "x.zip", &HashSet::new()),
             dir.join("x.zip")
@@ -1014,6 +1687,10 @@ mod tests {
             "a\u{2066}b\u{2069}.txt",
             "na\tme.zip",
             "a.\u{a0}",
+            "x.zip.leanget.part",
+            "x.zip.leanget.meta",
+            "x.zip.leanget.claim",
+            "X.ZIP.LEANGET.CLAIM",
         ] {
             assert!(filename_needs_sanitize(dirty), "dirty: {dirty:?}");
             assert_ne!(
@@ -1086,6 +1763,149 @@ mod tests {
                 b"bad\xff.zip.leanget.meta"
             );
         }
+    }
+
+    #[test]
+    #[test]
+    fn content_disposition_empty_or_default_falls_back_to_url() {
+        // Empty / sanitizes-to-default CD names must not shadow the URL name.
+        for cd in [
+            "attachment; filename=\"\"",
+            "attachment; filename=\"...\"",
+            "attachment; filename*=UTF-8''%2E%2E%2E",
+            "attachment",
+        ] {
+            assert_eq!(
+                resolve_for_test(Some(cd), "https://example.com/real.zip", None),
+                "real.zip",
+                "{cd}"
+            );
+        }
+        // A literal download.bin from the server still wins.
+        assert_eq!(
+            resolve_for_test(
+                Some("attachment; filename=\"download.bin\""),
+                "https://example.com/real.zip",
+                None
+            ),
+            "download.bin"
+        );
+        // Hint that sanitizes away falls back to the URL too.
+        assert_eq!(
+            resolve_for_test(None, "https://example.com/real.zip", Some("...")),
+            "real.zip"
+        );
+    }
+
+    #[test]
+    fn content_disposition_continuations_charset_spaces_and_unbalanced() {
+        // RFC 2231 encoded continuations.
+        assert_eq!(
+            parse_content_disposition(
+                "attachment; filename*0*=UTF-8''%C3%9Cber%20; filename*1*=%20Datei.zip"
+            )
+            .as_deref(),
+            Some("Über  Datei.zip")
+        );
+        // Plain continuations, out of order.
+        assert_eq!(
+            parse_content_disposition(
+                "attachment; filename*1=\"part2.zip\"; filename*0=\"part1-\""
+            )
+            .as_deref(),
+            Some("part1-part2.zip")
+        );
+        // A gap rejects the continuation; plain filename wins.
+        assert_eq!(
+            parse_content_disposition(
+                "attachment; filename=\"plain.zip\"; filename*1*=UTF-8''x.zip"
+            )
+            .as_deref(),
+            Some("plain.zip")
+        );
+        // Charset/language whitespace and quoting variants.
+        for cd in [
+            "attachment; filename*= UTF-8 '' %C3%9C.zip",
+            "attachment; filename*=\"UTF-8''%C3%9C.zip\"",
+            "attachment; filename*=utf-8'de'%C3%9C.zip",
+        ] {
+            assert_eq!(
+                parse_content_disposition(cd).as_deref(),
+                Some("Ü.zip"),
+                "{cd}"
+            );
+        }
+        // Unbalanced quotes are framing, not name characters.
+        assert_eq!(
+            parse_content_disposition("attachment; filename=\"report.zip").as_deref(),
+            Some("report.zip")
+        );
+        assert_eq!(
+            parse_content_disposition("attachment; filename=report.zip\"").as_deref(),
+            Some("report.zip")
+        );
+    }
+
+    #[test]
+    fn format_and_tag_characters_are_sanitized() {
+        for ch in [
+            '\u{00AD}',
+            '\u{034F}',
+            '\u{180E}',
+            '\u{2063}',
+            '\u{206A}',
+            '\u{FFF9}',
+            '\u{E0041}',
+            '\u{E0001}',
+            '\u{1D173}',
+        ] {
+            assert_eq!(
+                sanitize_windows_filename(&format!("a{ch}b.txt")),
+                "a_b.txt",
+                "U+{:04X}",
+                ch as u32
+            );
+        }
+        // ZWNJ/ZWJ remain legitimate.
+        assert_eq!(
+            sanitize_windows_filename("a\u{200C}b.txt"),
+            "a\u{200C}b.txt"
+        );
+    }
+
+    #[test]
+    fn nfc_nfd_spellings_sanitize_and_dedup_alike() {
+        // NFD input is handed out composed (NFC).
+        assert_eq!(
+            sanitize_windows_filename("cafe\u{301}.zip"),
+            "caf\u{e9}.zip"
+        );
+        assert_eq!(
+            sanitize_windows_filename("\u{1100}\u{1161}.txt"),
+            "\u{ac00}.txt"
+        );
+        // Dedup keys equate NFC/NFD and case variants.
+        assert_eq!(
+            ntfs_casefold_key("Caf\u{e9}.ZIP"),
+            ntfs_casefold_key("cafe\u{301}.zip")
+        );
+        assert_eq!(
+            ntfs_casefold_key("\u{ac00}.txt"),
+            ntfs_casefold_key("\u{1100}\u{1161}.txt")
+        );
+        let dir = Path::new("C:\\leanget_nonexistent_nfd_dir");
+        let snapshot: HashSet<String> =
+            [ntfs_casefold_key("cafe\u{301}.zip")].into_iter().collect();
+        assert!(snapshot_name_taken(&snapshot, "caf\u{e9}.zip"));
+        assert_eq!(
+            deduplicate_path_avoiding_snapshot(
+                dir,
+                "caf\u{e9}.zip",
+                &HashSet::new(),
+                Some(&snapshot)
+            ),
+            dir.join("caf\u{e9} (1).zip")
+        );
     }
 
     #[test]

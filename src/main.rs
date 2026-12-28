@@ -39,8 +39,8 @@ use leanget::ui::main_view::{MainView, bind_main_keys};
 use leanget::ui::mini_view::{MINI_HEIGHT_PX, MINI_WIDTH_PX, MiniView, bind_mini_keys};
 use leanget::ui::text_input::bind_text_input_keys;
 use leanget::ui::{
-    AppMode, CorruptBackupNotice, CorruptFileKind, SharedAppContext, format_tray_tooltip,
-    hwnd_from_window,
+    AppMode, CorruptBackupNotice, CorruptFileKind, SharedAppContext, batch_counts_label,
+    completed_issue, format_tray_tooltip, hwnd_from_window,
 };
 
 /// How long a quit waits for running post-processing, and then for blocking work.
@@ -56,7 +56,14 @@ fn shutdown_stage_budget(deadline: Instant, stage_cap: Duration) -> Duration {
 
 struct CliArgs {
     smoke_exit_ms: Option<u64>,
-    initial_url: Option<String>,
+    /// Every http(s) URL on the command line, in order. All of them are
+    /// forwarded to a running primary or queued by this one; none is
+    /// silently dropped.
+    initial_urls: Vec<String>,
+    /// Arguments that were not understood (unknown flags, non-URL values,
+    /// a malformed `--smoke-exit-ms`), kept so startup can log them instead
+    /// of swallowing them.
+    ignored_args: Vec<String>,
     start_in_tray: bool,
     /// Opt-in: (re)write the HKCU native-messaging registration for this executable.
     register_native_host: bool,
@@ -70,17 +77,20 @@ fn parse_cli_args() -> CliArgs {
 
 fn parse_cli_args_from(mut args: impl Iterator<Item = String>) -> CliArgs {
     let mut smoke_exit_ms = None;
-    let mut initial_url = None;
+    let mut initial_urls = Vec::new();
+    let mut ignored_args = Vec::new();
     let mut start_in_tray = false;
     let mut register_native_host = false;
     let mut unregister_native_host = false;
 
     while let Some(arg) = args.next() {
         if arg == "--smoke-exit-ms" {
-            if let Some(raw) = args.next()
-                && let Ok(ms) = raw.parse::<u64>()
-            {
-                smoke_exit_ms = Some(ms);
+            match args.next() {
+                Some(raw) => match raw.parse::<u64>() {
+                    Ok(ms) => smoke_exit_ms = Some(ms),
+                    Err(_) => ignored_args.push(format!("--smoke-exit-ms {raw}")),
+                },
+                None => ignored_args.push(arg),
             }
         } else if arg == "--tray" {
             start_in_tray = true;
@@ -88,16 +98,19 @@ fn parse_cli_args_from(mut args: impl Iterator<Item = String>) -> CliArgs {
             register_native_host = true;
         } else if arg == "--unregister-native-host" {
             unregister_native_host = true;
-        } else if (arg.starts_with("http://") || arg.starts_with("https://"))
-            && initial_url.is_none()
+        } else if (arg.len() >= 7 && arg.as_bytes()[..7].eq_ignore_ascii_case(b"http://"))
+            || (arg.len() >= 8 && arg.as_bytes()[..8].eq_ignore_ascii_case(b"https://"))
         {
-            initial_url = Some(arg);
+            initial_urls.push(arg);
+        } else {
+            ignored_args.push(arg);
         }
     }
 
     CliArgs {
         smoke_exit_ms,
-        initial_url,
+        initial_urls,
+        ignored_args,
         start_in_tray,
         register_native_host,
         unregister_native_host,
@@ -276,29 +289,48 @@ fn forward_to_running_with_discovery<S: Fn(&str) -> bool, D: Fn() -> Option<Stri
 /// processes started together (or a native host spawning a second `leanget.exe`) cannot both
 /// become primary. A losing process forwards its URL / "show" request to the owner and exits.
 fn claim_single_instance(cli: &CliArgs) -> InstanceRole {
-    let forward_cmd = match cli.initial_url {
-        Some(ref url) => IpcCommand::AddDownload(AddDownloadRequest {
+    let forward_cmd = match cli.initial_urls.as_slice() {
+        [] if cli.start_in_tray => IpcCommand::Ping,
+        [] => IpcCommand::ShowMain,
+        [url] => IpcCommand::AddDownload(AddDownloadRequest {
             url: url.clone(),
             ..Default::default()
         }),
-        None if cli.start_in_tray => IpcCommand::Ping,
-        None => IpcCommand::ShowMain,
+        urls => IpcCommand::AddBatch {
+            items: urls
+                .iter()
+                .map(|url| AddDownloadRequest {
+                    url: url.clone(),
+                    ..Default::default()
+                })
+                .collect(),
+        },
     };
 
     // Every process first tries the per-user discovery file. The file is then claimed with
     // `create_new`, so two simultaneous starts cannot both become primary (the loser reads the
     // winner's name and forwards instead). Random names prevent another local user from
     // squatting the fixed global name that earlier builds used.
-    // LG-014: three attempts so a stale-empty-discovery discard (which burns one
-    // iteration via 'continue') still leaves a full claim attempt plus a forward
-    // attempt to the winner.
-    // One global deadline across attempts: a wedged forward must not burn a
-    // fresh 5 s per retry and stall startup for 15 s.
-    let global_deadline = Instant::now() + Duration::from_secs(5);
+    // One global deadline across attempts. It must exceed the primary's
+    // handler-ready hold (10 s in ipc.rs): a winner still starting holds
+    // the forwarded command that long, and a shorter client deadline
+    // would report failure for a command that then dispatches anyway.
+    // A hanging owner (alive, pipe bound or not, handler never ready)
+    // therefore fails closed after this bound instead of being stolen
+    // from or waited on forever.
+    let global_deadline = Instant::now() + Duration::from_secs(12);
     // Set only on the stale-claim path after that claim was actually removed, so the
     // post-claim re-check below knows which previous owner to probe again before binding.
     let mut stale_old_name: Option<String> = None;
-    for _attempt in 0..3 {
+    // Winner-wait: losing the claim race (or seeing the winner's claim
+    // file still empty mid-write) retries until the global deadline, not
+    // for a fixed handful of 50 ms attempts a loaded winner can outlast.
+    let mut attempt = 0usize;
+    loop {
+        attempt += 1;
+        if attempt > 1 && Instant::now() >= global_deadline {
+            break;
+        }
         let deadline = global_deadline;
         if let Some(existing) = published_pipe_name() {
             match forward_to_running(&existing, &forward_cmd, deadline) {
@@ -321,7 +353,8 @@ fn claim_single_instance(cli: &CliArgs) -> InstanceRole {
             }
         } else if discard_stale_discovery_file() {
             // A crash between `create_new` and the first write leaves an empty discovery file;
-            // the loop bound covers the retry so it cannot block every later start (LG-014).
+            // retry the claim (deadline-bounded above).
+            std::thread::sleep(Duration::from_millis(50));
             continue;
         }
 
@@ -490,14 +523,31 @@ fn main() -> ExitCode {
         )
     ));
     let cli = parse_cli_args();
+    for ignored in &cli.ignored_args {
+        diag::note(&format!(
+            "ignoring unrecognized command-line argument: {}",
+            redact_log_text(ignored)
+        ));
+    }
+    if !cli.initial_urls.is_empty() {
+        diag::note(&format!(
+            "command line carries {} download URL(s)",
+            cli.initial_urls.len()
+        ));
+    }
 
     // Native-messaging registration is opt-in. A normal start must never overwrite the user's
     // HKCU registration or repoint it at a moved/test copy; only the installer (or an explicit
     // `--register-native-host`) activates it, and that mode registers and exits without the UI.
-    if cli.register_native_host {
-        return register_native_host_and_exit();
-    }
-    if cli.unregister_native_host {
+    if cli.register_native_host || cli.unregister_native_host {
+        if !cli.initial_urls.is_empty() {
+            diag::note(
+                "download URL(s) on the command line are not queued in native-host registration mode",
+            );
+        }
+        if cli.register_native_host {
+            return register_native_host_and_exit();
+        }
         return unregister_native_host_and_exit();
     }
 
@@ -606,7 +656,8 @@ fn main() -> ExitCode {
     if !leanget::io::long_path::long_paths_enabled() {
         diag::note(
             "WARNING: Windows long paths are disabled (LongPathsEnabled missing/0); \
-             target paths over 260 UTF-16 units may fail",
+             target paths from 246 UTF-16 units may fail once the longest \
+             .leanget.claim sidecar suffix reaches the 260-unit MAX_PATH budget",
         );
     }
 
@@ -643,7 +694,7 @@ fn main() -> ExitCode {
         // window. The sweep below already runs on the blocking pool. The
         // handle is kept so quit can wait (bounded) before the final flush.
         let resume_engine = Arc::clone(&engine);
-        resume_handle = std::thread::Builder::new()
+        resume_handle = match std::thread::Builder::new()
             .name("leanget-resume".to_string())
             .spawn(move || {
                 let given_up = resume_engine.resume_interrupted_post_processing();
@@ -652,8 +703,17 @@ fn main() -> ExitCode {
                         "post-processing given up for {given_up} download(s) after repeated interruptions"
                     ));
                 }
-            })
-            .ok();
+            }) {
+            Ok(handle) => Some(handle),
+            Err(err) => {
+                // Without this thread interrupted post-processing silently
+                // never resumes; the entries stay persisted for next start.
+                diag::note(&format!(
+                    "could not spawn post-processing resume thread: {err}; interrupted post-processing stays pending for the next start"
+                ));
+                None
+            }
+        };
         // Crashed finalization/Remote-ZIP leftovers look like malware droppings; sweep them
         // only from the owning instance (a smoke run must not touch the real folder).
         engine.sweep_stale_download_artifacts();
@@ -662,17 +722,39 @@ fn main() -> ExitCode {
     // LG-R18-003: a smoke run never intakes a CLI URL. It holds no
     // single-instance claim, so the queued row (and the state flush at quit)
     // would clobber a live primary's state.toml last-writer-wins.
-    if let Some(url) = cli.initial_url {
+    if !cli.initial_urls.is_empty() {
         if smoke_suppress_writes {
-            diag::note("smoke: ignoring CLI download URL (smoke runs never intake downloads)");
-        } else if let Err(err) = engine.add_download(AddDownloadRequest {
-            url,
-            ..Default::default()
-        }) {
             diag::note(&format!(
-                "cli initial_url rejected: {}",
-                leanget::core::log_redact::redact_log_text(&err.to_string())
+                "smoke: ignoring {} CLI download URL(s) (smoke runs never intake downloads)",
+                cli.initial_urls.len()
             ));
+        } else {
+            let requests: Vec<AddDownloadRequest> = cli
+                .initial_urls
+                .iter()
+                .map(|url| AddDownloadRequest {
+                    url: url.clone(),
+                    ..Default::default()
+                })
+                .collect();
+            let (mut created, mut already, mut failed) = (0usize, 0usize, 0usize);
+            for (url, result) in engine.add_downloads_batch_detailed(requests) {
+                match result {
+                    Ok(outcome) if outcome.is_already_queued() => already += 1,
+                    Ok(_) => created += 1,
+                    Err(err) => {
+                        failed += 1;
+                        diag::note(&format!(
+                            "cli download URL rejected ({}): {}",
+                            redact_log_text(&url),
+                            redact_log_text(&err.to_string())
+                        ));
+                    }
+                }
+            }
+            if let Some(counts) = batch_counts_label(created, already, failed) {
+                diag::note(&format!("cli download URLs: {counts}"));
+            }
         }
     }
 
@@ -840,21 +922,16 @@ fn main() -> ExitCode {
                 let first_url = first_url.unwrap_or_default();
                 let landed = added + already_queued_count;
                 let failed = total.saturating_sub(landed);
+                // Exact counts in every mixed outcome (created / already
+                // queued / failed); no part is hidden behind another.
                 if added > 0 {
-                    let label = if already_queued_count > 0 {
-                        format!("{added} downloads queued ({already_queued_count} already queued)")
-                    } else if failed > 0 {
-                        format!("{added} of {total} downloads queued")
-                    } else {
-                        format!("{added} downloads queued")
-                    };
+                    let label =
+                        batch_counts_label(added, already_queued_count, failed).unwrap_or_default();
                     notify_intake_mode(&shared_ipc, &tray_ipc, &first_url, &label);
                 } else if already_queued_count > 0 {
-                    notify_already_queued(
-                        &shared_ipc,
-                        &tray_ipc,
-                        &format!("Already queued: {already_queued_count} download(s)"),
-                    );
+                    let label =
+                        batch_counts_label(0, already_queued_count, failed).unwrap_or_default();
+                    notify_already_queued(&shared_ipc, &tray_ipc, &label);
                 }
                 if landed > 0 && failed == 0 {
                     IpcResponse::batch_result_with_dedup(
@@ -1033,13 +1110,50 @@ fn main() -> ExitCode {
                 // progress-only snapshots (the 20 Hz common case) skip the O(n) pass.
                 if membership_changed || snap.stats.total_completed_count != last_completed_count {
                     last_completed_count = snap.stats.total_completed_count;
+                    // One aggregated balloon per scan: a batch finishing
+                    // together must not stack one balloon per file, and a
+                    // completion with a hash/extract problem must not read
+                    // as a clean success.
+                    let mut newly: Vec<(String, Option<String>)> = Vec::new();
                     for item in snap.items.iter() {
                         if matches!(item.status, DownloadStatus::Completed)
                             && seen_completed.insert(item.id)
                         {
                             completed_now += 1;
-                            if notify_enabled && let Some(ref t) = tray_monitor {
-                                t.show_balloon("Download completed", &item.filename);
+                            newly.push((item.filename.clone(), completed_issue(item)));
+                        }
+                    }
+                    if notify_enabled
+                        && let Some(ref t) = tray_monitor
+                        && !newly.is_empty()
+                    {
+                        let warned = newly.iter().filter(|(_, issue)| issue.is_some()).count();
+                        match newly.as_slice() {
+                            [(filename, None)] => {
+                                t.show_balloon("Download completed", filename);
+                            }
+                            [(filename, Some(issue))] => {
+                                t.show_balloon(
+                                    "Download completed with warnings",
+                                    &format!("{filename} \u{00B7} {issue}"),
+                                );
+                            }
+                            many => {
+                                let mut body = format!("{} downloads completed", many.len());
+                                if warned > 0 {
+                                    body.push_str(&format!(" ({warned} with warnings)"));
+                                }
+                                if let Some((filename, _)) = many.first() {
+                                    body.push_str(&format!(" \u{00B7} {filename}"));
+                                }
+                                t.show_balloon(
+                                    if warned > 0 {
+                                        "Downloads completed with warnings"
+                                    } else {
+                                        "Downloads completed"
+                                    },
+                                    &body,
+                                );
                             }
                         }
                     }
@@ -1997,11 +2111,35 @@ mod tests {
         ]);
         assert_eq!(cli.smoke_exit_ms, Some(1200));
         assert!(cli.start_in_tray);
-        assert_eq!(
-            cli.initial_url.as_deref(),
-            Some("https://example.com/a.zip")
-        );
+        assert_eq!(cli.initial_urls, ["https://example.com/a.zip"]);
+        assert!(cli.ignored_args.is_empty());
         assert!(!cli.register_native_host);
+    }
+
+    #[test]
+    fn cli_parsing_keeps_every_url_and_records_ignored_args() {
+        let cli = parse(&[
+            "https://example.com/a.zip",
+            "--bogus",
+            "HTTPS://example.com/b.zip",
+            "ftp://example.com/c.zip",
+            "--smoke-exit-ms",
+            "soon",
+            "http://example.com/d.zip",
+        ]);
+        assert_eq!(
+            cli.initial_urls,
+            [
+                "https://example.com/a.zip",
+                "HTTPS://example.com/b.zip",
+                "http://example.com/d.zip"
+            ]
+        );
+        assert_eq!(
+            cli.ignored_args,
+            ["--bogus", "ftp://example.com/c.zip", "--smoke-exit-ms soon"]
+        );
+        assert_eq!(cli.smoke_exit_ms, None);
     }
 
     // LG-R18-003: every smoke duration (including an immediate 0) suppresses

@@ -171,35 +171,118 @@ pub(crate) fn parse_version_tuple(raw: &str) -> Option<(u64, u64, u64)> {
     Some((major, minor, patch))
 }
 
-/// Highest strict triplet in the feed. Any asset whose version is not a
-/// strict triplet (e.g. `1.2.3.4`, `1.2`, `v1.2.3`) refuses the whole feed
-/// instead of being silently skipped by a lenient `filter_map`.
-fn feed_highest_version(feed: &VelopackAssetFeed) -> Result<Option<(u64, u64, u64)>, String> {
-    let mut highest: Option<(u64, u64, u64)> = None;
+/// A parsed strict version with its prerelease, for semver precedence.
+/// The monotonic floor stores this full form: a prerelease floor must not
+/// be rounded up to its release triplet (that would refuse the release's
+/// own later prereleases and misstate what was seen), and a release must
+/// outrank its prereleases.
+pub(crate) type VersionKey = (u64, u64, u64, Option<String>);
+
+pub(crate) fn parse_version_key(raw: &str) -> Option<VersionKey> {
+    let trimmed = raw.trim();
+    if !valid_release_version(trimmed) {
+        return None;
+    }
+    let (major, minor, patch) = parse_version_tuple(trimmed)?;
+    let before_build = trimmed.split('+').next()?;
+    let prerelease = before_build.split_once('-').map(|(_, pre)| pre.to_string());
+    Some((major, minor, patch, prerelease))
+}
+
+pub(crate) fn format_version_key(key: &VersionKey) -> String {
+    match &key.3 {
+        Some(pre) => format!("{}.{}.{}-{}", key.0, key.1, key.2, pre),
+        None => format!("{}.{}.{}", key.0, key.1, key.2),
+    }
+}
+
+/// Semver §11 precedence. Numeric prerelease identifiers compare by
+/// magnitude at any length (length-then-lexical on the digit string), so
+/// a 30-digit identifier cannot overflow into the alphanumeric class.
+pub(crate) fn compare_version_keys(a: &VersionKey, b: &VersionKey) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let core = (a.0, a.1, a.2).cmp(&(b.0, b.1, b.2));
+    if core != Ordering::Equal {
+        return core;
+    }
+    match (&a.3, &b.3) {
+        (None, None) => Ordering::Equal,
+        (None, Some(_)) => Ordering::Greater,
+        (Some(_), None) => Ordering::Less,
+        (Some(left), Some(right)) => {
+            let mut left_parts = left.split('.');
+            let mut right_parts = right.split('.');
+            loop {
+                match (left_parts.next(), right_parts.next()) {
+                    (None, None) => return Ordering::Equal,
+                    (None, Some(_)) => return Ordering::Less,
+                    (Some(_), None) => return Ordering::Greater,
+                    (Some(l), Some(r)) => {
+                        let l_num = l.bytes().all(|byte| byte.is_ascii_digit());
+                        let r_num = r.bytes().all(|byte| byte.is_ascii_digit());
+                        let ordering = match (l_num, r_num) {
+                            (true, true) => {
+                                let l_trim = l.trim_start_matches('0');
+                                let r_trim = r.trim_start_matches('0');
+                                l_trim
+                                    .len()
+                                    .cmp(&r_trim.len())
+                                    .then_with(|| l_trim.cmp(r_trim))
+                            }
+                            (true, false) => Ordering::Less,
+                            (false, true) => Ordering::Greater,
+                            (false, false) => l.cmp(r),
+                        };
+                        if ordering != Ordering::Equal {
+                            return ordering;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Highest strict version in the feed. Any asset whose version is not a
+/// strict semver (e.g. `1.2.3.4`, `1.2`, `v1.2.3`, `01.2.3`) refuses the
+/// whole feed instead of being silently skipped by a lenient `filter_map`.
+fn feed_highest_version(feed: &VelopackAssetFeed) -> Result<Option<VersionKey>, String> {
+    let mut highest: Option<VersionKey> = None;
     for asset in &feed.Assets {
-        let parsed = parse_version_tuple(&asset.Version).ok_or_else(|| {
+        let parsed = parse_version_key(&asset.Version).ok_or_else(|| {
             format!(
                 "update feed refused: asset version {:?} is not a strict MAJOR.MINOR.PATCH version",
                 asset.Version
             )
         })?;
-        highest = Some(highest.map_or(parsed, |prev| prev.max(parsed)));
+        highest = Some(match highest {
+            None => parsed,
+            Some(prev) => {
+                if compare_version_keys(&parsed, &prev) == std::cmp::Ordering::Greater {
+                    parsed
+                } else {
+                    prev
+                }
+            }
+        });
     }
     Ok(highest)
 }
 
-/// Pure replay rule: a feed whose newest asset is older than the newest
-/// feed version already seen is refused.
+/// Pure replay rule: a feed whose newest asset is older (semver
+/// precedence, prereleases included) than the newest feed version
+/// already seen is refused.
 fn check_feed_monotonic(
-    highest: Option<(u64, u64, u64)>,
-    stored: Option<(u64, u64, u64)>,
+    highest: Option<&VersionKey>,
+    stored: Option<&VersionKey>,
 ) -> Result<(), String> {
     if let (Some(highest), Some(stored)) = (highest, stored)
-        && highest < stored
+        && compare_version_keys(highest, stored) == std::cmp::Ordering::Less
     {
         return Err(format!(
-            "update feed replay refused: feed offers {}.{}.{} but {}.{}.{} was already seen",
-            highest.0, highest.1, highest.2, stored.0, stored.1, stored.2
+            "update feed replay refused: feed offers {} but {} was already seen",
+            format_version_key(highest),
+            format_version_key(stored)
         ));
     }
     Ok(())
@@ -212,7 +295,7 @@ const FEED_HIGHEST_VERSION_FILE: &str = "feed_highest_version.txt";
 /// EXISTS but is unreadable, non-UTF-8, oversized or unparseable by the
 /// strict parser is fail-closed (`Err`): the old code collapsed all of
 /// those to `stored = None` and then accepted any signed old feed.
-fn read_stored_feed_highest(path: &Path) -> Result<Option<(u64, u64, u64)>, String> {
+fn read_stored_feed_highest(path: &Path) -> Result<Option<VersionKey>, String> {
     match path.symlink_metadata() {
         // NotADirectory (a parent component is a regular file) also means
         // "no stored file can exist there" — treat as missing so the
@@ -245,7 +328,7 @@ fn read_stored_feed_highest(path: &Path) -> Result<Option<(u64, u64, u64)>, Stri
             path.display()
         )
     })?;
-    parse_version_tuple(text.trim()).map(Some).ok_or_else(|| {
+    parse_version_key(text.trim()).map(Some).ok_or_else(|| {
         format!(
             "update feed replay guard: stored highest-version file {} is corrupt ({:?}); refusing the feed",
             path.display(),
@@ -268,8 +351,8 @@ fn enforce_feed_monotonic(feed: &VelopackAssetFeed) -> Result<(), String> {
 ///   from first-seen, so a replayed old signed feed is accepted in that
 ///   case; closing it needs an embedded floor/version in the binary,
 ///   which is out of scope here.
-/// * Prerelease feed versions compare/persist as their triplet only and
-///   never lower the floor: persist only `highest > stored`.
+/// * Prerelease feed versions compare/persist with their prerelease
+///   (semver precedence) and never lower the floor.
 /// * Persist failure after a new highest was accepted -> refuse this run
 ///   (`Err`, so `get_release_feed` offers/applies nothing) instead of the
 ///   old diag-only continue that offered an update whose floor was never
@@ -277,19 +360,21 @@ fn enforce_feed_monotonic(feed: &VelopackAssetFeed) -> Result<(), String> {
 fn enforce_feed_monotonic_at(feed: &VelopackAssetFeed, path: &Path) -> Result<(), String> {
     let highest = feed_highest_version(feed)?;
     let stored = read_stored_feed_highest(path)?;
-    check_feed_monotonic(highest, stored)?;
-    if let Some(highest) = highest
-        && stored.is_none_or(|stored| highest > stored)
+    check_feed_monotonic(highest.as_ref(), stored.as_ref())?;
+    if let Some(highest) = &highest
+        && stored.as_ref().is_none_or(|stored| {
+            compare_version_keys(highest, stored) == std::cmp::Ordering::Greater
+        })
     {
-        let floor = stored.map_or(highest, |stored| stored.max(highest));
-        let text = format!("{}.{}.{}", floor.0, floor.1, floor.2);
+        // Persist the full version (prerelease included), never rounded
+        // up to the release triplet.
+        let text = format_version_key(highest);
         crate::io::atomic_fs::write_atomic(path, text.as_bytes()).map_err(|err| {
             crate::io::diag::note(&format!(
                 "could not persist highest update-feed version: {err}"
             ));
             format!(
-                "update feed replay guard: could not persist the new highest feed version {}.{}.{} ({err}); refusing to offer or apply an update this run",
-                floor.0, floor.1, floor.2
+                "update feed replay guard: could not persist the new highest feed version {text} ({err}); refusing to offer or apply an update this run"
             )
         })?;
     }
@@ -540,6 +625,10 @@ fn http_status_error(context: &str, status: reqwest::StatusCode) -> velopack::Er
 
 fn feed_url(channel: &str) -> Result<String, velopack::Error> {
     let valid = !channel.is_empty()
+        && channel.len() <= 32
+        && !channel.starts_with(['.', '-', '_'])
+        && !channel.ends_with(['.', '-', '_'])
+        && !channel.contains("..")
         && channel
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
@@ -555,30 +644,54 @@ fn feed_url(channel: &str) -> Result<String, velopack::Error> {
 /// dot-separated alphanumeric segments (LG-007). Anything else — slashes, '..', a
 /// leading 'v' — is rejected so a forged feed cannot steer the download path.
 fn valid_release_version(version: &str) -> bool {
-    let (core, suffix) = match version.split_once(['-', '+']) {
-        Some((core, suffix)) => (core, Some(suffix)),
-        None => (version, None),
-    };
-    let mut parts = core.split('.');
-    let core_ok = (0..3).all(|_| {
-        parts
-            .next()
-            .is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
-    }) && parts.next().is_none();
-    if !core_ok {
+    // Strict semver: MAJOR.MINOR.PATCH with no leading zeros and a sane
+    // magnitude cap (a 30-digit component is not a version, it is a path /
+    // comparison attack), optional -prerelease (dot-separated
+    // [0-9A-Za-z-] identifiers, numeric ones without leading zeros) and
+    // optional +build (same identifier shape, leading zeros allowed).
+    // Exactly one '+' and the prerelease '-' is the first '-' after core.
+    if version.is_empty() || version.len() > 128 {
         return false;
     }
-    match suffix {
-        None => true,
-        Some(suffix) => {
-            // '-prerelease' and '+build' segments: dot/hyphen/plus separated,
-            // every segment non-empty alphanumeric (rejects '..', trailing separators).
-            !suffix.is_empty()
-                && suffix
-                    .split(['-', '+', '.'])
-                    .all(|seg| !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_alphanumeric()))
-        }
+    let (before_build, build) = match version.split_once('+') {
+        Some((before, build)) => (before, Some(build)),
+        None => (version, None),
+    };
+    if build.is_some_and(|build| build.contains('+') || !valid_semver_identifiers(build, true)) {
+        return false;
     }
+    let (core, prerelease) = match before_build.split_once('-') {
+        Some((core, pre)) => (core, Some(pre)),
+        None => (before_build, None),
+    };
+    if prerelease.is_some_and(|pre| !valid_semver_identifiers(pre, false)) {
+        return false;
+    }
+    let mut parts = core.split('.');
+    let core_ok = (0..3).all(|_| {
+        parts.next().is_some_and(|part| {
+            !part.is_empty()
+                && part.len() <= 9
+                && part.bytes().all(|b| b.is_ascii_digit())
+                && (part.len() == 1 || !part.starts_with('0'))
+        })
+    }) && parts.next().is_none();
+    core_ok
+}
+
+fn valid_semver_identifiers(text: &str, allow_numeric_leading_zero: bool) -> bool {
+    !text.is_empty()
+        && text.split('.').all(|ident| {
+            !ident.is_empty()
+                && ident.len() <= 64
+                && ident
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                && (allow_numeric_leading_zero
+                    || !ident.bytes().all(|b| b.is_ascii_digit())
+                    || ident.len() == 1
+                    || !ident.starts_with('0'))
+        })
 }
 
 /// Asset names and versions come from the downloaded feed; only plain file names and a
@@ -587,10 +700,37 @@ fn valid_release_version(version: &str) -> bool {
 /// client updates to 0.1.9) lives in the older release, not under 'releases/latest/'.
 fn is_plain_asset_name(file_name: &str) -> bool {
     !file_name.is_empty()
+        && file_name.len() <= 255
         && !file_name.starts_with('.')
+        && !file_name.ends_with('.')
+        && !file_name.contains("..")
+        && file_name.to_ascii_lowercase().ends_with(".nupkg")
         && file_name
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'+'))
+}
+
+/// A feed asset name must also *be* the package it claims: Velopack name
+/// shape, this app's PackageId, the asset's own version, and full/delta
+/// matching `Type`. A signed feed naming another app's package (or a
+/// delta where a full was announced) is refused before any download.
+fn asset_name_matches_claim(asset: &VelopackAsset) -> bool {
+    if !asset
+        .PackageId
+        .eq_ignore_ascii_case(crate::io::velopack_hooks::PACK_ID)
+    {
+        return false;
+    }
+    let Some(entry) = parse_package_file_path(Path::new(&asset.FileName)) else {
+        return false;
+    };
+    let type_is_delta = match asset.Type.to_ascii_lowercase().as_str() {
+        "full" => false,
+        "delta" => true,
+        _ => return false,
+    };
+    entry.is_delta == type_is_delta
+        && parse_version_key(&entry.version.to_string()) == parse_version_key(&asset.Version)
 }
 
 /// The only way update code may build a path inside the Velopack packages
@@ -636,14 +776,43 @@ fn note_quarantine_delete_failures(context: &str, failures: usize) {
     }
 }
 
-/// Orphan sweep at check/download start (LG-R18-006): deletes every
-/// `*.nupkg.quarantined` leftover in the packages dir (by definition failed
-/// quarantines; there is no cap — the count is logged) and every stale
-/// (`> [`STALE_DOWNLOAD_TEMP_AGE`]`) `*.nupkg.download` temp that is not the
-/// in-flight download's own temp name. A candidate whose final component is
-/// a symlink/reparse point is skipped and logged, never unlinked through
-/// the link, and the whole sweep is skipped when the packages dir itself
-/// is a reparse point. Returns `(quarantined_deleted, stale_temps_deleted)`.
+/// Per-sweep deletion caps: a packages dir stuffed with thousands of
+/// lookalike files must not turn one update check into an unbounded
+/// delete storm; the rest is left for later sweeps and logged.
+const MAX_ORPHAN_DELETES_PER_SWEEP: usize = 64;
+const MAX_ORPHAN_DELETE_BYTES_PER_SWEEP: u64 = 512 * 1024 * 1024;
+
+/// Only LeanGet's own package artifacts are sweep candidates: the name
+/// must parse as a Velopack package of this app (quarantine asides carry
+/// `.<pid>.<seq>` before the suffix), never any `*.nupkg.quarantined`
+/// a foreign tool dropped there.
+fn is_own_orphan_artifact(file_name: &str, suffix: &str) -> bool {
+    let Some(stem) = file_name.strip_suffix(suffix) else {
+        return false;
+    };
+    // stem is `<package>.nupkg` or `<package>.nupkg.<pid>.<seq>`
+    let package_name = match stem.rfind(".nupkg") {
+        Some(idx) => &stem[..idx + ".nupkg".len()],
+        None => return false,
+    };
+    if !is_plain_asset_name(package_name) {
+        return false;
+    }
+    parse_package_file_path(Path::new(package_name)).is_some()
+        && package_name
+            .to_ascii_lowercase()
+            .starts_with(&crate::io::velopack_hooks::PACK_ID.to_ascii_lowercase())
+}
+
+/// Orphan sweep at check/download start (LG-R18-006): deletes aged
+/// `*.nupkg.quarantined` leftovers of this app's packages (the age guard
+/// spares a quarantine another process just created) and stale
+/// (`> [`STALE_DOWNLOAD_TEMP_AGE`]`) `*.nupkg.download` temps that are not
+/// the in-flight download's own temp name, capped per sweep by count and
+/// bytes. A candidate whose final component is a symlink/reparse point
+/// is skipped and logged, never unlinked through the link, and the whole
+/// sweep is skipped when the packages dir itself is a reparse point.
+/// Returns `(quarantined_deleted, stale_temps_deleted)`.
 fn sweep_orphan_update_artifacts(
     packages_dir: &Path,
     in_flight_file_name: Option<&str>,
@@ -668,11 +837,21 @@ fn sweep_orphan_update_artifacts(
     let mut quarantined_deleted = 0usize;
     let mut stale_temps_deleted = 0usize;
     let mut failures = 0usize;
+    let mut deleted_bytes = 0u64;
+    let mut capped = 0usize;
     for entry in entries.flatten() {
         let file_name = entry.file_name().to_string_lossy().into_owned();
-        let is_quarantined = file_name.ends_with(".nupkg.quarantined");
-        let is_download_temp = file_name.ends_with(".nupkg.download");
+        let is_quarantined = file_name.ends_with(".quarantined")
+            && is_own_orphan_artifact(&file_name, ".quarantined");
+        let is_download_temp = file_name.ends_with(".nupkg.download")
+            && is_own_orphan_artifact(&file_name, ".download");
         if !is_quarantined && !is_download_temp {
+            continue;
+        }
+        if quarantined_deleted + stale_temps_deleted >= MAX_ORPHAN_DELETES_PER_SWEEP
+            || deleted_bytes >= MAX_ORPHAN_DELETE_BYTES_PER_SWEEP
+        {
+            capped += 1;
             continue;
         }
         let path = entry.path();
@@ -684,8 +863,18 @@ fn sweep_orphan_update_artifacts(
             continue;
         }
         if is_quarantined {
+            let meta = entry.metadata().ok();
+            let is_aged = meta
+                .as_ref()
+                .and_then(|meta| meta.modified().ok())
+                .and_then(|modified| now.duration_since(modified).ok())
+                .is_some_and(|age| age >= STALE_DOWNLOAD_TEMP_AGE);
+            if !is_aged {
+                continue;
+            }
             if remove_quarantine_file(&path) {
                 quarantined_deleted += 1;
+                deleted_bytes += meta.map_or(0, |meta| meta.len());
             } else {
                 failures += 1;
             }
@@ -706,14 +895,15 @@ fn sweep_orphan_update_artifacts(
         if is_stale {
             if remove_quarantine_file(&path) {
                 stale_temps_deleted += 1;
+                deleted_bytes += entry.metadata().map_or(0, |meta| meta.len());
             } else {
                 failures += 1;
             }
         }
     }
-    if quarantined_deleted > 0 || stale_temps_deleted > 0 || failures > 0 {
+    if quarantined_deleted > 0 || stale_temps_deleted > 0 || failures > 0 || capped > 0 {
         crate::io::diag::note(&format!(
-            "orphan update sweep: deleted {quarantined_deleted} quarantined package(s) and {stale_temps_deleted} stale download temp(s); {failures} delete(s) failed"
+            "orphan update sweep: deleted {quarantined_deleted} quarantined package(s) and {stale_temps_deleted} stale download temp(s); {failures} delete(s) failed; {capped} candidate(s) left for a later sweep (per-sweep cap)"
         ));
     }
     (quarantined_deleted, stale_temps_deleted)
@@ -750,6 +940,11 @@ fn asset_url(asset: &VelopackAsset) -> Result<String, velopack::Error> {
         return Err(velopack::Error::Other(format!(
             "invalid package version {:?} in the update feed",
             asset.Version
+        )));
+    }
+    if !asset_name_matches_claim(asset) {
+        return Err(velopack::Error::Other(format!(
+            "package name {file_name:?} does not match its claimed id/version/type in the update feed"
         )));
     }
     Ok(format!("{RELEASE_BASE}v{}/{file_name}", asset.Version))
@@ -863,13 +1058,18 @@ fn pending_asset_matches_record(
     pending: &VelopackAsset,
     record: &Result<Option<StagedPackage>, String>,
 ) -> bool {
-    matches!(
-        record,
-        Ok(Some(record))
-            if record.version == pending.Version
-                && record.file_name == pending.FileName
-                && !record.sha256.trim().is_empty()
-    )
+    // PackageId too: a package claiming another app's identity must
+    // never read as Ready (apply would refuse it and loop Ready->fail).
+    pending
+        .PackageId
+        .eq_ignore_ascii_case(crate::io::velopack_hooks::PACK_ID)
+        && matches!(
+            record,
+            Ok(Some(record))
+                if record.version == pending.Version
+                    && record.file_name == pending.FileName
+                    && !record.sha256.trim().is_empty()
+        )
 }
 
 /// True only when LeanGet's own digest record describes exactly this
@@ -960,7 +1160,7 @@ pub fn download(
                             if std::fs::remove_file(&pkg)
                                 .is_err_and(|err| err.kind() != std::io::ErrorKind::NotFound)
                             {
-                                let aside = pkg.with_extension("nupkg.quarantined");
+                                let aside = quarantine_aside_path(&pkg);
                                 // LG-R18-006: keep the rename-aside behaviour
                                 // (never remove the destination first), but
                                 // surface a failed rename loudly — e.g. when
@@ -1078,7 +1278,7 @@ fn remove_preexisting_package(path: &Path) {
         Ok(()) => {}
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
         Err(err) => {
-            let aside = path.with_extension("nupkg.quarantined");
+            let aside = quarantine_aside_path(path);
             match std::fs::rename(path, &aside) {
                 Ok(()) => crate::io::diag::note(&format!(
                     "pre-existing staged update package {} did not match the signed feed and was quarantined aside to {} (remove failed: {err})",
@@ -1298,7 +1498,7 @@ fn manifest_identity_matches(
 
 /// Reads and parses the `*.nuspec` entry of the staged package through the
 /// same locked handle that was just hashed (rewound to the start), capped at
-/// 64 KiB like the digest-record read. The first `.nuspec` entry wins; a
+/// 64 KiB like the digest-record read. Exactly one root `.nuspec` must exist; a
 /// bundle without one, an oversized entry, non-UTF-8 bytes, or an unparsable
 /// manifest is an `Err` (fail-closed: the caller quarantines the package).
 /// `mainExe` is pinned by `manifest_identity_matches` to `leanget.exe`.
@@ -1309,6 +1509,9 @@ fn read_staged_nuspec_manifest(file: &mut std::fs::File) -> Result<Manifest, Str
     })?;
     let mut archive = zip::ZipArchive::new(&mut *file)
         .map_err(|err| format!("downloaded update package is not a readable zip bundle: {err}"))?;
+    // Only a root-level .nuspec is the package manifest; a nested one is
+    // payload. More than one root .nuspec is ambiguous — which identity
+    // Velopack would read is not ours to guess — so refuse.
     let mut nuspec_index = None;
     for idx in 0..archive.len() {
         let Ok(entry) = archive.by_index(idx) else {
@@ -1320,9 +1523,15 @@ fn read_staged_nuspec_manifest(file: &mut std::fs::File) -> Result<Manifest, Str
         let Ok(name) = entry.name() else {
             continue;
         };
-        if name.to_ascii_lowercase().ends_with(".nuspec") {
+        let is_root = !name.contains('/') && !name.contains('\\');
+        if is_root && name.to_ascii_lowercase().ends_with(".nuspec") {
+            if nuspec_index.is_some() {
+                return Err(
+                    "delta-reconstructed update package carries multiple root .nuspec manifests; refusing to stage it"
+                        .to_string(),
+                );
+            }
             nuspec_index = Some(idx);
-            break;
         }
     }
     let Some(idx) = nuspec_index else {
@@ -1532,16 +1741,31 @@ fn verify_staged_package(
 /// (LG-002, verified in 'get_release_feed').
 /// LG-037: removes a staged artifact, renaming it aside when a lock
 /// blocks the delete so the final path can never be taken for Ready.
+/// Unique quarantine-aside path: a fixed `.quarantined` name that already
+/// exists makes the rename fail and leaves the unverified package at its
+/// final (Ready) path — the quarantine/Ready loop. Pid + a monotonic
+/// counter make collisions practically impossible; the orphan sweep
+/// still recognises the `.nupkg.quarantined` suffix.
+fn quarantine_aside_path(path: &Path) -> PathBuf {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = COUNTER.fetch_add(1, Ordering::SeqCst);
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "package".to_string());
+    path.with_file_name(format!("{name}.{}.{seq}.quarantined", std::process::id()))
+}
+
 fn remove_or_quarantine(path: &Path) {
-    if std::fs::remove_file(path).is_err() {
-        let aside_name = format!(
-            "{}.quarantined",
-            path.file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "package".to_string())
-        );
-        let aside = path.with_file_name(aside_name);
-        let _ = std::fs::rename(path, &aside);
+    if std::fs::remove_file(path).is_err_and(|err| err.kind() != std::io::ErrorKind::NotFound) {
+        let aside = quarantine_aside_path(path);
+        if let Err(rename_err) = std::fs::rename(path, &aside) {
+            crate::io::diag::note(&format!(
+                "update quarantine failed for {} -> {}: {rename_err}; the unverified package was left at its final path and must not be applied",
+                path.display(),
+                aside.display()
+            ));
+        }
     }
 }
 
@@ -1594,9 +1818,22 @@ fn verify_pending_package(pending: &VelopackAsset) -> Result<(), String> {
                 .to_string(),
         );
     }
+    if !pending
+        .PackageId
+        .eq_ignore_ascii_case(crate::io::velopack_hooks::PACK_ID)
+    {
+        remove_or_quarantine(&path);
+        remove_or_quarantine(&staged_package_path());
+        return Err(format!(
+            "pending update package claims package id {:?}, not LeanGet; refusing to apply",
+            pending.PackageId
+        ));
+    }
     let result = verify_staged_package_with_record(pending, &path, record.as_ref());
     if let Err(err) = &result
-        && (err.contains("failed its integrity check") || err.contains("signed feed announced"))
+        && (err.contains("failed its integrity check")
+            || err.contains("signed feed announced")
+            || err.contains("no signed-feed digest"))
     {
         // Digest mismatch: the staged bytes are not what the signed feed
         // announced. Quarantine package + record so the next check does not

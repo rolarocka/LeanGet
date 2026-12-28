@@ -18,7 +18,7 @@ use crate::core::archive::{
 };
 use crate::core::engine::*;
 use crate::core::filename::{
-    deduplicate_path_avoiding, meta_path_for, part_path_for, resolve_filename,
+    deduplicate_path_avoiding, meta_path_for, ntfs_casefold_key, part_path_for, resolve_filename,
     sanitize_windows_filename,
 };
 use crate::core::hash::compute_sha256_hex_from_reader;
@@ -317,7 +317,31 @@ impl DownloadEngine {
             // The download finished in the instant before the removal was observed: honour the
             // caller's request to delete the finished file too.
             if finished_ok && delete_target {
-                remove_file_async(item.target_path.clone()).await;
+                // Recycle-only, identity-bound, honest on failure (the row
+                // is already gone, so the diag log is the surface).
+                let target = item.target_path.clone();
+                let identity = crate::io::atomic_fs::path_identity_no_reparse(&target);
+                let outcome = tokio::task::spawn_blocking(move || {
+                    let identity = identity.ok_or_else(|| {
+                        "the finished file could not be identified (missing or a link)".to_string()
+                    })?;
+                    crate::io::win32_shell::recycle_file_with_identity(&target, Some(identity))
+                        .map_err(|err| err.to_string())
+                })
+                .await;
+                match outcome {
+                    Ok(Ok(())) => {}
+                    Ok(Err(err)) => crate::io::diag::note(&format!(
+                        "finished-file recycle failed for {}: {}; file kept",
+                        item.target_path.display(),
+                        redact_log_text(&err)
+                    )),
+                    Err(err) => crate::io::diag::note(&format!(
+                        "finished-file recycle task failed for {}: {}; file kept",
+                        item.target_path.display(),
+                        redact_log_text(&err.to_string())
+                    )),
+                }
             }
         }
 
@@ -443,17 +467,17 @@ impl DownloadEngine {
                             .items
                             .iter()
                             .filter(|i| i.id != item.id)
-                            .map(|i| i.target_path.to_string_lossy().to_lowercase())
+                            .map(|i| ntfs_casefold_key(&i.target_path.to_string_lossy()))
                             .collect(),
                         Err(_) => break None,
                     };
                     let candidate = deduplicate_path_avoiding(&parent, &sanitized, &reserved);
-                    let candidate_key = candidate.to_string_lossy().to_lowercase();
+                    let candidate_key = ntfs_casefold_key(&candidate.to_string_lossy());
                     match self.state.lock() {
                         Ok(mut guard) => {
                             let conflict = guard.items.iter().any(|i| {
                                 i.id != item.id
-                                    && i.target_path.to_string_lossy().to_lowercase()
+                                    && ntfs_casefold_key(&i.target_path.to_string_lossy())
                                         == candidate_key
                             });
                             if conflict {
@@ -487,14 +511,78 @@ impl DownloadEngine {
                     item.part_path = part_path_for(&new_target);
                     item.meta_path = meta_path_for(&new_target);
                     item.target_path = new_target;
-                    // A resolved name starts fresh (`existing_meta` is None), so any part/meta
-                    // under the previous name is unrecoverable and must not linger on disk or
-                    // inflate the deduplication reservation set.
-                    if item.part_path != previous_part_path {
-                        remove_file_async(previous_part_path.clone()).await;
+                    // Sidecars under the previous name are NOT deleted:
+                    // this branch runs precisely when no valid meta proved
+                    // them ours (`existing_meta` is None), so they may be
+                    // another download's or a foreign file that merely
+                    // matches the name. Keeping them costs a dedup slot;
+                    // deleting them could destroy foreign partial data.
+                    let _ = (previous_part_path, previous_meta_path);
+                }
+            }
+        }
+
+        // Fresh start with sidecars that no valid meta proved ours: they
+        // may belong to another download (stale batch snapshot, external
+        // plant, corrupt own meta). Never delete them to adopt the name —
+        // deduplicate this row to the next free name instead, exactly like
+        // intake would have had the sidecars been visible then.
+        if existing_meta.is_none() {
+            let part_probe = item.part_path.clone();
+            let meta_probe = item.meta_path.clone();
+            let sidecars_exist = tokio::task::spawn_blocking(move || {
+                part_probe.symlink_metadata().is_ok() || meta_probe.symlink_metadata().is_ok()
+            })
+            .await
+            .unwrap_or(true);
+            if sidecars_exist && let Some(parent) = item.target_path.parent().map(Path::to_path_buf)
+            {
+                crate::io::diag::note(&format!(
+                    "sidecar files already exist for download {:?} without resume metadata proving ownership; keeping them and deduplicating to a new name instead of deleting foreign partial data",
+                    item.id
+                ));
+                loop {
+                    let reserved: HashSet<String> = match self.state.lock() {
+                        Ok(guard) => guard
+                            .items
+                            .iter()
+                            .filter(|i| i.id != item.id)
+                            .map(|i| ntfs_casefold_key(&i.target_path.to_string_lossy()))
+                            .collect(),
+                        Err(_) => break,
+                    };
+                    let candidate = deduplicate_path_avoiding(&parent, &item.filename, &reserved);
+                    if candidate == item.target_path {
+                        break;
                     }
-                    if item.meta_path != previous_meta_path {
-                        remove_file_async(previous_meta_path.clone()).await;
+                    let candidate_key = ntfs_casefold_key(&candidate.to_string_lossy());
+                    match self.state.lock() {
+                        Ok(mut guard) => {
+                            let conflict = guard.items.iter().any(|i| {
+                                i.id != item.id
+                                    && ntfs_casefold_key(&i.target_path.to_string_lossy())
+                                        == candidate_key
+                            });
+                            if conflict {
+                                continue;
+                            }
+                            item.filename = candidate
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| item.filename.clone());
+                            item.part_path = part_path_for(&candidate);
+                            item.meta_path = meta_path_for(&candidate);
+                            item.target_path = candidate;
+                            if let Some(entry) = guard.item_mut(item.id) {
+                                entry.filename = item.filename.clone();
+                                entry.part_path = item.part_path.clone();
+                                entry.meta_path = item.meta_path.clone();
+                                entry.target_path = item.target_path.clone();
+                            }
+                            guard.bump_content_revision();
+                            break;
+                        }
+                        Err(_) => break,
                     }
                 }
             }
@@ -528,6 +616,7 @@ impl DownloadEngine {
                     total_bytes: probe.total_bytes,
                     supports_ranges: probe.supports_ranges,
                     segments,
+                    integrity: None,
                 }
             }
         };
@@ -550,6 +639,21 @@ impl DownloadEngine {
                 .await
                 .map_err(|e| TaskAbort::Failed(e.to_string()))?;
         }
+        // Capture the target directory's identity now that it exists: a
+        // rename/delete/junction-swap of the folder mid-transfer must be
+        // detected at meta-save/finalize time instead of splitting .part
+        // (open handle, renamed folder) from .meta/target (recreated path).
+        let expected_dir = {
+            let parent = item
+                .target_path
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| PathBuf::from("."));
+            tokio::task::spawn_blocking(move || crate::io::win32_file::dir_identity(&parent))
+                .await
+                .unwrap_or(None)
+        };
 
         if meta.supports_ranges && !meta.segments.is_empty() {
             let total_bytes = meta.total_bytes.unwrap_or(0);
@@ -592,6 +696,7 @@ impl DownloadEngine {
                         shared_file: Arc::clone(&shared_file),
                         cancel_rx: cancel_rx.clone(),
                         live_bytes: Arc::clone(live_bytes),
+                        expected_dir,
                     },
                 )
                 .await;
@@ -606,10 +711,15 @@ impl DownloadEngine {
                     let stop_reason = *cancel_rx.borrow();
                     match stop_reason {
                         StopReason::Pause => {
-                            let _ = save_part_meta_async(item.meta_path.clone(), &meta).await;
                             item.downloaded_bytes =
                                 meta.segments.iter().map(|s| s.downloaded).sum();
                             self.sync_item_metadata(item);
+                            if !save_part_meta_async(item.meta_path.clone(), &meta).await {
+                                return Err(TaskAbort::Failed(
+                                    "failed to write resume metadata (.leanget.meta); partial data kept"
+                                        .to_string(),
+                                ));
+                            }
                             return Err(TaskAbort::Paused);
                         }
                         StopReason::CancelRemove => return Err(TaskAbort::Removed),
@@ -632,8 +742,10 @@ impl DownloadEngine {
                         ));
                     }
                     // Server returned 200 OK instead of 206 Partial Content (If-Range mismatch).
-                    remove_file_async(item.meta_path.clone()).await;
-                    remove_file_async(item.part_path.clone()).await;
+                    // Do not delete .part/.meta up front: the single-stream
+                    // writer truncates/removes them only after the response
+                    // passes its checks, so a failed restart keeps the
+                    // partial data instead of leaving nothing.
                     item.downloaded_bytes = 0;
                     // The file changed on the server: the old total no longer applies.
                     item.total_bytes = None;
@@ -651,26 +763,57 @@ impl DownloadEngine {
                     self.run_single_stream_from_response(item, *resp, cancel_rx, live_bytes)
                         .await?;
                 }
-                Err(RangedOutcome::RestartSingleStream { final_url }) => {
-                    // RB-20: the 206 total disagreed with the HEAD probe on a fresh start with
-                    // no saved progress. Retry once as a rangeless GET; the segment offsets built
-                    // from the stale total (and any bytes already written) are discarded.
-                    // Copy the stop reason out of the watch guard: holding the `Ref`
-                    // temporary across the file-removal awaits makes the task future non-Send.
+                Err(RangedOutcome::RestartSingleStream {
+                    final_url,
+                    had_progress,
+                }) => {
+                    // Copy the stop reason out of the watch guard: holding
+                    // the `Ref` temporary across awaits makes the task
+                    // future non-Send.
                     let stop_reason = *cancel_rx.borrow();
                     match stop_reason {
                         StopReason::Pause => {
-                            remove_file_async(item.part_path.clone()).await;
-                            remove_file_async(item.meta_path.clone()).await;
-                            item.downloaded_bytes = 0;
-                            live_bytes.store(0, Ordering::Relaxed);
+                            // A pause never deletes resumable data, even
+                            // when a restart was pending: persist the meta
+                            // snapshot and keep .part/.meta.
+                            item.downloaded_bytes =
+                                meta.segments.iter().map(|s| s.downloaded).sum();
+                            live_bytes.store(item.downloaded_bytes, Ordering::Relaxed);
                             self.sync_item_metadata(item);
+                            if !save_part_meta_async(item.meta_path.clone(), &meta).await {
+                                return Err(TaskAbort::Failed(
+                                    "failed to write resume metadata (.leanget.meta); partial data kept"
+                                        .to_string(),
+                                ));
+                            }
                             return Err(TaskAbort::Paused);
                         }
                         StopReason::CancelRemove => return Err(TaskAbort::Removed),
                         StopReason::Running | StopReason::CancelPostProcessing => {}
                     }
-                    remove_file_async(item.part_path.clone()).await;
+                    if had_progress {
+                        // The file changed under a resumable download.
+                        // Discarding the partial data for a rangeless
+                        // retry that may itself fail (403, expired link)
+                        // would leave nothing; keep .part/.meta and fail
+                        // loudly so the user can relink or restart
+                        // deliberately.
+                        item.downloaded_bytes = meta.segments.iter().map(|s| s.downloaded).sum();
+                        self.sync_item_metadata(item);
+                        if !save_part_meta_async(item.meta_path.clone(), &meta).await {
+                            return Err(TaskAbort::Failed(
+                                "failed to write resume metadata (.leanget.meta); partial data kept"
+                                    .to_string(),
+                            ));
+                        }
+                        return Err(TaskAbort::Failed(
+                            "server file changed while resuming; partial data kept".to_string(),
+                        ));
+                    }
+                    // Fresh start, no saved progress: retry once as a
+                    // rangeless GET. .part/.meta are not deleted up front;
+                    // the single-stream writer truncates/removes them only
+                    // after a successful response, so a 403 keeps them.
                     // The HEAD total was wrong; let the GET response supply the total instead.
                     item.total_bytes = None;
                     item.supports_ranges = false;
@@ -694,8 +837,17 @@ impl DownloadEngine {
                 }
                 Err(RangedOutcome::Abort { abort, part_synced }) => {
                     if part_synced {
-                        let _ = save_part_meta_async(item.meta_path.clone(), &meta).await;
                         item.downloaded_bytes = meta.segments.iter().map(|s| s.downloaded).sum();
+                        if !save_part_meta_async(item.meta_path.clone(), &meta).await
+                            && matches!(abort, TaskAbort::Paused)
+                        {
+                            // A pause that could not persist its resume
+                            // snapshot must not look resumable.
+                            return Err(TaskAbort::Failed(
+                                "failed to write resume metadata (.leanget.meta); partial data kept"
+                                    .to_string(),
+                            ));
+                        }
                     }
                     return Err(abort);
                 }
@@ -744,6 +896,7 @@ impl DownloadEngine {
                 &flush_flag,
                 &finalize_cancel_rx,
                 &*persist_claimed,
+                expected_dir,
             )
         })
         .await
@@ -782,7 +935,9 @@ impl DownloadEngine {
         cancel_rx: &watch::Receiver<StopReason>,
         live_bytes: &Arc<AtomicU64>,
     ) -> Result<(), TaskAbort> {
-        remove_file_async(item.meta_path.clone()).await;
+        // Meta is removed by the single-stream writer only after a
+        // successful response passes its checks: a 403/429 here must not
+        // destroy the resume state of the partial data still on disk.
         item.downloaded_bytes = 0;
         live_bytes.store(0, Ordering::Relaxed);
         // LG-R12-003: mirror the ranged path for rate limits — record the per-host cap and
@@ -833,12 +988,9 @@ impl DownloadEngine {
                         match *cancel.borrow() {
                             StopReason::Pause => return Err(TaskAbort::Paused),
                             StopReason::CancelRemove => return Err(TaskAbort::Removed),
-                            StopReason::Running => continue,
-                            StopReason::CancelPostProcessing => {
-                                return Err(TaskAbort::Failed(
-                                    "download stop state changed unexpectedly".to_string(),
-                                ));
-                            }
+                            // Neither Running nor CancelPostProcessing stops
+                            // a transfer; keep waiting out the retry delay.
+                            StopReason::Running | StopReason::CancelPostProcessing => continue,
                         }
                     },
                     _ = tokio::time::sleep(remaining) => break,
@@ -1035,6 +1187,82 @@ impl DownloadEngine {
             self.persist_state_off_runtime().await;
         }
 
+        // Crash-intent resume: extraction finished in an earlier run and
+        // the recycle was persisted as pending but never completed. Run
+        // only the recycle now (never re-extract). A missing file means
+        // the recycle landed before the crash; a size change means the
+        // bytes are no longer the extracted archive — keep and report.
+        if item.recycle_pending && item.post_extract_done {
+            if gate_cancelled() {
+                return false;
+            }
+            let archive_path = item.target_path.clone();
+            let still_enabled = self
+                .state
+                .lock()
+                .map(|g| g.recycle_archive_after_extract)
+                .unwrap_or(false);
+            if explicit_cancel() || !still_enabled {
+                item.recycle_pending = false;
+                self.sync_item_metadata(item);
+                self.persist_state_off_runtime().await;
+                crate::io::diag::note(&format!(
+                    "pending recycle dropped for {}: {}; archive kept",
+                    archive_path.display(),
+                    if explicit_cancel() {
+                        "cancelled"
+                    } else {
+                        "disabled in settings"
+                    }
+                ));
+                return true;
+            }
+            match archive_path.symlink_metadata() {
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    item.recycle_pending = false;
+                    item.recycle_error = None;
+                    self.sync_item_metadata(item);
+                    self.persist_state_off_runtime().await;
+                    return true;
+                }
+                Ok(meta) if item.downloaded_bytes > 0 && meta.len() != item.downloaded_bytes => {
+                    item.recycle_pending = false;
+                    item.recycle_error = Some(
+                        "recycle after extract skipped: the archive changed size since extraction; keeping it"
+                            .to_string(),
+                    );
+                    self.sync_item_metadata(item);
+                    self.persist_state_off_runtime().await;
+                    return true;
+                }
+                _ => {}
+            }
+            let identity = crate::io::atomic_fs::path_identity_no_reparse(&archive_path);
+            let recycle_path = archive_path.clone();
+            let outcome = tokio::task::spawn_blocking(move || {
+                win32_shell::recycle_file_with_identity(&recycle_path, identity)
+            })
+            .await;
+            item.recycle_pending = false;
+            item.recycle_error = match outcome {
+                Ok(Ok(())) => None,
+                Ok(Err(err)) => Some(format!(
+                    "recycle after extract failed: {}",
+                    redact_log_text(&err.to_string())
+                )),
+                Err(err) => Some(format!(
+                    "recycle after extract failed: {}",
+                    redact_log_text(&err.to_string())
+                )),
+            };
+            if let Some(message) = &item.recycle_error {
+                crate::io::diag::note(&format!("{message} ({})", archive_path.display()));
+            }
+            self.sync_item_metadata(item);
+            self.persist_state_off_runtime().await;
+            return true;
+        }
+
         if should_extract && !item.post_extract_done && is_supported_archive(&item.target_path) {
             if is_cancelled() {
                 return !gate_cancelled();
@@ -1054,7 +1282,12 @@ impl DownloadEngine {
                 self.persist_state_off_runtime().await;
                 return true;
             }
-            item.extract_error = None;
+            // Preserve a download-level MOTW warning across extraction: a
+            // clean extraction must not silently clear it.
+            let prior_motw_warning = item
+                .extract_error
+                .take()
+                .filter(|msg| msg.starts_with("Mark-of-the-Web could not be applied"));
             item.post_phase = Some(PostPhase::Extracting);
             if item.post_started_unix.is_none() {
                 item.post_started_unix = Some(unix_now());
@@ -1101,25 +1334,50 @@ impl DownloadEngine {
             // Recycle only a complete extraction: with skipped entries
             // the archive is the only copy of the missing content. The recycle
             // runs after the extraction outcome is persisted (RB-15).
+            if let Ok(Ok(outcome)) = &outcome
+                && outcome.extracted
+            {
+                item.extracted_dir = outcome.dest_root.clone();
+                item.extracted_dir_identity = outcome.dest_identity.map(|(a, b, c)| [a, b, c]);
+            }
             let recycle_after_extract = matches!(
                 &outcome,
                 Ok(Ok(outcome))
                     if outcome.extracted
                         && outcome.skipped_entries == 0
+                        && outcome.motw_failures == 0
                         && recycle_archive
                         && !was_cancelled
                         && !is_cancelled()
             );
             match outcome {
-                Ok(Ok(outcome)) if outcome.extracted && outcome.skipped_entries > 0 => {
-                    let message = skipped_entries_message(outcome.skipped_entries);
+                Ok(Ok(outcome))
+                    if outcome.extracted
+                        && (outcome.skipped_entries > 0 || outcome.motw_failures > 0) =>
+                {
+                    let mut message = skipped_entries_message(outcome.skipped_entries);
+                    if outcome.motw_failures > 0 {
+                        if outcome.skipped_entries > 0 {
+                            message.push_str("; ");
+                        } else {
+                            message.clear();
+                        }
+                        message.push_str(&format!(
+                            "Mark-of-the-Web could not be applied to {} extracted file(s)",
+                            outcome.motw_failures
+                        ));
+                    }
                     item.extract_error = Some(message.clone());
                     crate::io::diag::note(&format!(
                         "auto-extract incomplete for {}: {message}",
                         archive_path.display()
                     ));
                 }
-                Ok(Ok(_)) => {}
+                Ok(Ok(_)) => {
+                    if let Some(warning) = prior_motw_warning {
+                        item.extract_error = Some(warning);
+                    }
+                }
                 Ok(Err(err)) => {
                     if was_cancelled {
                         crate::io::diag::note(&format!(
@@ -1169,41 +1427,82 @@ impl DownloadEngine {
             // aborted after extraction — a cancel/gate claimed in that window
             // must still win. Recheck immediately before spawning the recycle;
             // when fired, the archive stays on disk for inspection.
-            if recycle_after_extract && is_cancelled() {
+            // Settings race: the toggle may have been switched off while
+            // extraction ran. The fresh value at recycle time wins, not the
+            // snapshot from post-processing start.
+            let recycle_still_enabled = self
+                .state
+                .lock()
+                .map(|g| g.recycle_archive_after_extract)
+                .unwrap_or(false);
+            if recycle_after_extract && !recycle_still_enabled {
+                crate::io::diag::note(&format!(
+                    "recycle after extract skipped for {}: disabled in settings before recycle; archive kept",
+                    archive_path.display()
+                ));
+            } else if recycle_after_extract && is_cancelled() {
                 crate::io::diag::note(&format!(
                     "recycle after extract skipped for {}: cancelled before recycle; archive kept",
                     archive_path.display()
                 ));
             } else if recycle_after_extract {
-                // SHFileOperationW is synchronous shell work; keep it off the
-                // 2-worker runtime like the hash/extract steps above.
-                // LG-R13-002 accepted residual: between the extraction handle's
-                // drop (above) and this `recycle_file(&archive_path)` there is a
-                // window in which a same-user process could swap the path, so the
-                // file recycled might not be the bytes that were extracted.
-                // Accepted: the precondition is same-user code execution, the
-                // recycle is undoable via the Recycle Bin (never a permanent
-                // delete), and anchoring the path/handle would buy nothing
-                // against an actor who can already rewrite the persisted state.
-                let recycle_path = archive_path.clone();
-                match tokio::task::spawn_blocking(move || win32_shell::recycle_file(&recycle_path))
-                    .await
-                {
-                    Ok(Ok(())) => {}
-                    Ok(Err(err)) => {
-                        crate::io::diag::note(&format!(
-                            "recycle after extract failed for {}: {}",
-                            archive_path.display(),
-                            redact_log_text(&err.to_string())
-                        ));
+                // Crash intent first: persist `recycle_pending` before the
+                // shell runs, so a crash during/before the recycle resumes
+                // it next start instead of silently keeping the archive.
+                // Identity is captured now and re-verified by the sink at
+                // delete time, so a swapped file is never recycled.
+                let identity = crate::io::atomic_fs::path_identity_no_reparse(&archive_path);
+                item.recycle_pending = true;
+                item.recycle_error = None;
+                self.sync_item_metadata(item);
+                self.persist_state_off_runtime().await;
+                if explicit_cancel() {
+                    item.recycle_pending = false;
+                    self.sync_item_metadata(item);
+                    self.persist_state_off_runtime().await;
+                    crate::io::diag::note(&format!(
+                        "recycle after extract cancelled for {}; archive kept",
+                        archive_path.display()
+                    ));
+                } else if gate_cancelled() {
+                    // Keep the persisted intent: the next start resumes it.
+                    return false;
+                } else {
+                    let recycle_path = archive_path.clone();
+                    let outcome = tokio::task::spawn_blocking(move || {
+                        win32_shell::recycle_file_with_identity(&recycle_path, identity)
+                    })
+                    .await;
+                    item.recycle_pending = false;
+                    match outcome {
+                        Ok(Ok(())) => {
+                            item.recycle_error = None;
+                        }
+                        Ok(Err(err)) => {
+                            let message = format!(
+                                "recycle after extract failed: {}",
+                                redact_log_text(&err.to_string())
+                            );
+                            crate::io::diag::note(&format!(
+                                "{message} ({})",
+                                archive_path.display()
+                            ));
+                            item.recycle_error = Some(message);
+                        }
+                        Err(err) => {
+                            let message = format!(
+                                "recycle after extract failed: {}",
+                                redact_log_text(&err.to_string())
+                            );
+                            crate::io::diag::note(&format!(
+                                "{message} ({})",
+                                archive_path.display()
+                            ));
+                            item.recycle_error = Some(message);
+                        }
                     }
-                    Err(err) => {
-                        crate::io::diag::note(&format!(
-                            "recycle task failed for {}: {}",
-                            archive_path.display(),
-                            redact_log_text(&err.to_string())
-                        ));
-                    }
+                    self.sync_item_metadata(item);
+                    self.persist_state_off_runtime().await;
                 }
             }
         }
@@ -1256,23 +1555,70 @@ impl DownloadEngine {
                 // finalizing, claim rename, post-processing): bump only when the
                 // RowIndexMap inputs actually change, so progress-only syncs keep
                 // the UI cache valid.
-                content_changed = entry.status != item.status || entry.filename != item.filename;
+                // Monotonic merge (stale-clone generation guard): the
+                // task-local clone may predate a duplicate-merge, claim
+                // persist or post-processing verdict that already landed
+                // on the row. Settled facts never regress through a sync:
+                // a known total, a hash verdict/error, an extract outcome
+                // and Finalizing/Completed status are only ever refined,
+                // never erased by an older clone.
+                let status_regresses = (matches!(entry.status, DownloadStatus::Completed)
+                    && matches!(
+                        item.status,
+                        DownloadStatus::Queued
+                            | DownloadStatus::Probing
+                            | DownloadStatus::Downloading
+                            | DownloadStatus::Paused
+                            | DownloadStatus::Finalizing
+                    ))
+                    || (matches!(entry.status, DownloadStatus::Finalizing)
+                        && matches!(
+                            item.status,
+                            DownloadStatus::Queued
+                                | DownloadStatus::Probing
+                                | DownloadStatus::Downloading
+                                | DownloadStatus::Paused
+                        ));
+                content_changed = (!status_regresses && entry.status != item.status)
+                    || entry.filename != item.filename;
                 entry.filename = item.filename.clone();
                 entry.target_path = item.target_path.clone();
                 entry.part_path = item.part_path.clone();
                 entry.meta_path = item.meta_path.clone();
-                entry.total_bytes = item.total_bytes;
+                if item.total_bytes.is_some() || entry.total_bytes.is_none() {
+                    entry.total_bytes = item.total_bytes;
+                }
                 entry.supports_ranges = item.supports_ranges;
-                entry.etag = item.etag.clone();
-                entry.last_modified = item.last_modified.clone();
-                entry.status = item.status.clone();
+                if item.etag.is_some() || entry.etag.is_none() {
+                    entry.etag = item.etag.clone();
+                }
+                if item.last_modified.is_some() || entry.last_modified.is_none() {
+                    entry.last_modified = item.last_modified.clone();
+                }
+                if !status_regresses {
+                    entry.status = item.status.clone();
+                }
+                // Progress may legitimately reset (single-stream restart),
+                // so downloaded_bytes is not monotonic.
                 entry.downloaded_bytes = item.downloaded_bytes;
                 entry.post_phase = item.post_phase;
                 entry.post_started_unix = item.post_started_unix;
-                entry.sha256_verified = item.sha256_verified;
-                entry.sha256_error = item.sha256_error.clone();
-                entry.extract_error = item.extract_error.clone();
-                entry.post_extract_done = item.post_extract_done;
+                if item.sha256_verified.is_some() || entry.sha256_verified.is_none() {
+                    entry.sha256_verified = item.sha256_verified;
+                }
+                if item.sha256_error.is_some() || entry.sha256_error.is_none() {
+                    entry.sha256_error = item.sha256_error.clone();
+                }
+                if item.extract_error.is_some() || entry.extract_error.is_none() {
+                    entry.extract_error = item.extract_error.clone();
+                }
+                entry.post_extract_done |= item.post_extract_done;
+                if item.extracted_dir.is_some() || entry.extracted_dir.is_none() {
+                    entry.extracted_dir = item.extracted_dir.clone();
+                    entry.extracted_dir_identity = item.extracted_dir_identity;
+                }
+                entry.recycle_pending = item.recycle_pending;
+                entry.recycle_error = item.recycle_error.clone();
                 if matches!(entry.status, DownloadStatus::Finalizing) {
                     entry.speed_bps = 0;
                     entry.eta_secs = Some(0);
@@ -1301,48 +1647,60 @@ const MAX_SWEEP_ENTRIES: usize = 4096;
 /// marker, so they are deliberately not swept by name pattern any more.
 /// Only the single-instance primary calls this.
 pub(in crate::core) fn sweep_stale_download_artifacts(dir: &Path) {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
+    // Downloads also land in category/site-rule subfolders, so the sweep
+    // recurses (bounded depth + total entries, reparse directories never
+    // entered) instead of only scanning the top level and leaving stale
+    // claim markers in subfolders forever.
+    const MAX_SWEEP_DEPTH: usize = 4;
     let now = SystemTime::now();
-    for entry in entries.flatten().take(MAX_SWEEP_ENTRIES) {
-        let file_name = entry.file_name();
-        let file_name = file_name.to_string_lossy();
-        if !file_name.ends_with(".leanget.claim") {
+    let mut budget = MAX_SWEEP_ENTRIES;
+    let mut stack: Vec<(PathBuf, usize)> = vec![(dir.to_path_buf(), 0)];
+    while let Some((current, depth)) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&current) else {
             continue;
-        }
-        // P3-1 (same pattern as the tmp sweep): never judge a candidate by
-        // its target's age or unlink a name whose final component is a
-        // symlink/reparse point planted under the claim name.
-        if is_reparse_or_symlink(&entry.path()) {
-            crate::io::diag::note(&format!(
-                "skipping stale-claim sweep for reparse candidate {}; keeping it",
-                entry.path().display()
-            ));
-            continue;
-        }
-        let is_stale = entry
-            .metadata()
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|modified| now.duration_since(modified).ok())
-            .is_some_and(|age| age >= STALE_DOWNLOAD_ARTIFACT_AGE);
-        if is_stale && claim_marker_has_magic(&entry.path()) {
-            // RB-17: a crash between claiming the final name and the rename leaves an empty
-            // placeholder next to our marker. Sweep both together, or the orphan blocks the
-            // name forever and the retry lands on `name (1).ext`. Only a 0-byte regular file
-            // is removed; a real user file is never touched.
-            if let Some(target_name) = file_name.strip_suffix(".leanget.claim") {
-                let target = entry.path().with_file_name(target_name);
-                // Describe the placeholder itself: a symlink/junction target
-                // (even to a 0-byte file) is not our crash placeholder.
-                if !is_reparse_or_symlink(&target)
-                    && fs::symlink_metadata(&target).is_ok_and(|m| m.is_file() && m.len() == 0)
-                {
-                    let _ = fs::remove_file(&target);
-                }
+        };
+        for entry in entries.flatten() {
+            if budget == 0 {
+                return;
             }
-            let _ = fs::remove_file(entry.path());
+            budget -= 1;
+            let entry_path = entry.path();
+            let is_dir = entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false);
+            if is_dir {
+                if depth < MAX_SWEEP_DEPTH && !is_reparse_or_symlink(&entry_path) {
+                    stack.push((entry_path, depth + 1));
+                }
+                continue;
+            }
+            let file_name = entry.file_name();
+            let file_name = file_name.to_string_lossy();
+            if !file_name.ends_with(".leanget.claim") {
+                continue;
+            }
+            if is_reparse_or_symlink(&entry_path) {
+                crate::io::diag::note(&format!(
+                    "skipping stale-claim sweep for reparse candidate {}; keeping it",
+                    entry_path.display()
+                ));
+                continue;
+            }
+            let is_stale = entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|modified| now.duration_since(modified).ok())
+                .is_some_and(|age| age >= STALE_DOWNLOAD_ARTIFACT_AGE);
+            if is_stale && claim_marker_has_magic(&entry_path) {
+                if let Some(target_name) = file_name.strip_suffix(".leanget.claim") {
+                    let target = entry_path.with_file_name(target_name);
+                    if !is_reparse_or_symlink(&target)
+                        && fs::symlink_metadata(&target).is_ok_and(|m| m.is_file() && m.len() == 0)
+                    {
+                        atomic_fs::remove_file_verified(&target);
+                    }
+                }
+                atomic_fs::remove_file_verified(&entry_path);
+            }
         }
     }
 }
@@ -1372,9 +1730,11 @@ fn skipped_entries_message(skipped: usize) -> String {
 fn allow_auto_extract(
     expected_sha256: Option<&str>,
     sha256_verified: Option<bool>,
-    _sha256_error: Option<&str>,
+    sha256_error: Option<&str>,
 ) -> bool {
-    expected_sha256.is_none() || sha256_verified == Some(true)
+    // A recorded hash error blocks even alongside a stale `Some(true)`
+    // verdict (inconsistent persisted state must fail closed, not extract).
+    expected_sha256.is_none() || (sha256_verified == Some(true) && sha256_error.is_none())
 }
 
 /// Records the requested SHA-256 verdict, or a redacted failure reason when the check could not
@@ -1429,9 +1789,47 @@ fn persist_claimed_target(
     persist_claimed();
 }
 
+/// Rollback of a claim: unlink the placeholder and marker only when the
+/// marker still proves they are this row's own (magic + id + name) and the
+/// placeholder is still the 0-byte regular file claiming created. A foreign
+/// file swapped in at either name after the claim is never deleted by name
+/// alone; the worst case is a leaked placeholder, not foreign data loss.
+fn remove_own_claim(item: &DownloadItem) {
+    let marker = DownloadEngine::claim_marker_for(&item.target_path);
+    if is_reparse_or_symlink(&marker) || !DownloadEngine::claim_marker_matches(&marker, item) {
+        return;
+    }
+    if !is_reparse_or_symlink(&item.target_path)
+        && fs::symlink_metadata(&item.target_path).is_ok_and(|m| m.is_file() && m.len() == 0)
+    {
+        atomic_fs::remove_file_verified(&item.target_path);
+    }
+    atomic_fs::remove_file_verified(&marker);
+}
+
+/// Marker-only variant for after the rename published the real target:
+/// unlink the marker only when it is still provably this row's own.
+fn remove_own_claim_marker(item: &DownloadItem) {
+    let marker = DownloadEngine::claim_marker_for(&item.target_path);
+    if !is_reparse_or_symlink(&marker) && DownloadEngine::claim_marker_matches(&marker, item) {
+        atomic_fs::remove_file_verified(&marker);
+    }
+}
+
 /// Claims the target, writes the Mark-of-the-Web onto the `.part` file (the stream moves with
 /// the rename) and publishes it. The item is returned in every case because claiming may have
 /// moved it to another name.
+///
+/// Identity discipline: the target directory is anchored (held deny-delete)
+/// for the whole sequence and must still be the directory captured when the
+/// transfer started (`expected_dir`); the `.part` is opened once
+/// (no-reparse, write+delete) and that verified handle is marked and
+/// renamed, never re-resolved by name; the claim placeholder's file
+/// identity is captured at claim time and re-proven before it is deleted
+/// to make room, and the publish rename refuses to replace an existing
+/// target. An ancestor junction swap, a folder rename/delete, or a
+/// placeholder/part swap after the claim therefore fails loudly instead
+/// of publishing or deleting a foreign file.
 #[allow(clippy::too_many_arguments)]
 fn finalize_on_disk(
     state: &Mutex<EngineState>,
@@ -1442,15 +1840,8 @@ fn finalize_on_disk(
     final_flush_done: &AtomicBool,
     cancel_rx: &watch::Receiver<StopReason>,
     persist_claimed: &(dyn Fn() + Send + Sync),
+    expected_dir: Option<crate::io::win32_file::DirIdentity>,
 ) -> (DownloadItem, Result<(), TaskAbort>) {
-    // Quit, a firing power action, or the completed final flush all mean
-    // "do not publish now": the .part + meta stay on disk and the next
-    // start re-finalizes from the persisted Finalizing state. LG-R16-004:
-    // a user Pause/CancelRemove folds into the same checkpoints — finalize
-    // itself removes only the claim placeholder + marker and publishes
-    // nothing; a CancelRemove still surfaces as Paused here because
-    // `run_download_task` re-reads the stop reason under the state lock and
-    // removes the row (and, by its own cleanup, part/meta) itself.
     let aborted = || {
         shutting_down.load(Ordering::SeqCst)
             || power_firing.load(Ordering::SeqCst)
@@ -1463,21 +1854,88 @@ fn finalize_on_disk(
     if aborted() {
         return (item, Err(TaskAbort::Paused));
     }
-    // A truncated/forged .part whose meta claims full segments must not be
-    // published as complete (zero-filled gaps would pass silently). Transient
-    // metadata errors must NOT discard a resumable .part/.meta.
+    // Anchor the target directory before touching anything in it.
+    let parent = item
+        .target_path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+    let anchor = match crate::io::win32_file::open_dir_anchor(&parent) {
+        Ok(anchor) => anchor,
+        Err(err) => {
+            return (
+                item,
+                Err(TaskAbort::Failed(format!(
+                    "target folder is no longer available; partial data kept: {err}"
+                ))),
+            );
+        }
+    };
+    if expected_dir.is_some_and(|expected| expected != anchor.identity()) {
+        crate::io::diag::note(&format!(
+            "target folder for download {:?} changed identity during the transfer (renamed, deleted or junction swapped); refusing to publish into the new folder, partial data kept",
+            item.id
+        ));
+        return (
+            item,
+            Err(TaskAbort::Failed(
+                "target folder changed during the download; partial data kept".to_string(),
+            )),
+        );
+    }
+    // Open the .part once, without following a planted link, and verify
+    // size + location on the handle. This handle is marked and renamed
+    // below, so a later name swap cannot substitute foreign bytes.
+    // Transient-lock backoff on the open itself (Defender/indexer holding
+    // the .part with no sharing): a gate claimed during the backoff must
+    // surface as Paused with .part/.meta intact, exactly like the former
+    // rename backoff did.
+    let mut open_result = atomic_fs::open_write_delete_no_reparse(&item.part_path);
+    for wait_ms in [25u64, 50, 75, 100, 150, 200, 300, 400] {
+        match &open_result {
+            Ok(_) => break,
+            Err(err)
+                if matches!(err.raw_os_error(), Some(5) | Some(32))
+                    || err.kind() == std::io::ErrorKind::PermissionDenied =>
+            {
+                if aborted() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(wait_ms));
+                if aborted() {
+                    break;
+                }
+                open_result = atomic_fs::open_write_delete_no_reparse(&item.part_path);
+            }
+            Err(_) => break,
+        }
+    }
+    let part_file = match open_result {
+        Ok(file) => file,
+        Err(err) => {
+            if aborted() {
+                return (item, Err(TaskAbort::Paused));
+            }
+            return (
+                item,
+                Err(TaskAbort::Failed(format!(
+                    "could not open part file before finalizing: {err}"
+                ))),
+            );
+        }
+    };
+    let part_len = part_file.metadata().map(|meta| meta.len());
     if let Some(total) = item.total_bytes {
-        match std::fs::metadata(&item.part_path) {
-            Ok(meta) if meta.len() == total => {}
+        match part_len {
+            Ok(len) if len == total => {}
             Ok(_) => {
-                // Re-check gates right before deleting: on a slow FS the metadata
-                // probe above can straddle a quit/power claim, and deleting the
-                // resumable part/meta is exactly what the abort path must avoid.
                 if aborted() {
                     return (item, Err(TaskAbort::Paused));
                 }
-                let _ = fs::remove_file(&item.part_path);
-                let _ = fs::remove_file(&item.meta_path);
+                drop(part_file);
+                atomic_fs::remove_file_verified(&item.part_path);
+                atomic_fs::remove_file_verified(&item.meta_path);
                 return (
                     item,
                     Err(TaskAbort::Failed(
@@ -1487,9 +1945,6 @@ fn finalize_on_disk(
                 );
             }
             Err(err) => {
-                if aborted() {
-                    return (item, Err(TaskAbort::Paused));
-                }
                 return (
                     item,
                     Err(TaskAbort::Failed(format!(
@@ -1499,71 +1954,146 @@ fn finalize_on_disk(
             }
         }
     }
+    if !handle_directly_inside(&part_file, &anchor) {
+        return (
+            item,
+            Err(TaskAbort::Failed(
+                "part file resolves outside the target folder; refusing to publish it".to_string(),
+            )),
+        );
+    }
     let pre_claim_item = item.clone();
-    let item = match claim_final_target_on_disk(state, item.clone()) {
+    let (item, placeholder_id) = match claim_final_target_on_disk(state, item.clone()) {
         Ok(claimed) => claimed,
         Err(abort) => return (item, Err(abort)),
     };
-    // LG-R13-013: surface (do not change outcome) an overlong final target
-    // while long paths are disabled; shortening is an R15+ decision.
     crate::io::long_path::note_if_overlong_path(&item.target_path);
-    // LG-R16-004: a pause/cancel/gate claimed during the claim above must
-    // stop before the MOTW write: drop only our placeholder + marker and
-    // leave .part/.meta untouched for the next start.
-    if aborted() {
-        let marker = DownloadEngine::claim_marker_for(&item.target_path);
-        let _ = fs::remove_file(&item.target_path);
-        let _ = fs::remove_file(&marker);
+    if aborted() || !anchor.still_names(&parent) {
+        remove_own_claim(&item);
         return (pre_claim_item, Err(TaskAbort::Paused));
     }
-    // LG-R19-002: the claim may have deduped the target (foreign file present).
-    // Persist that mapping NOW — synced to state.toml before the MOTW write and
-    // rename below publish it — so a crash in the rename/meta-delete window
-    // cannot resurrect the pre-claim target for a file that now lives at the
-    // deduped name. The marker already binds this id to the deduped name, and
-    // re-finalization from the persisted deduped target is idempotent (claim
-    // reuses its own placeholder or dedups again around foreign files).
     persist_claimed_target(state, &pre_claim_item, &item, persist_claimed);
     if write_motw {
-        // LG-022: one retry (after 100 ms) for a transient AV/indexer lock on
-        // the ADS, then a visible log line. Non-NTFS targets keep working;
-        // executables fail closed and leave .part/.meta for a later retry.
         if let Err(msg) = apply_motw_with_retry(&item.target_path, &item.filename, || {
-            atomic_fs::write_zone_identifier(
+            atomic_fs::write_zone_identifier_for_file(
+                &part_file,
                 &item.part_path,
                 item.referrer.as_deref(),
                 Some(&item.url),
             )
         }) {
-            let marker = DownloadEngine::claim_marker_for(&item.target_path);
-            let _ = fs::remove_file(&item.target_path);
-            let _ = fs::remove_file(&marker);
+            remove_own_claim(&item);
             return (pre_claim_item, Err(TaskAbort::Failed(msg)));
         }
     }
-    let marker = DownloadEngine::claim_marker_for(&item.target_path);
-    if aborted() {
-        let _ = fs::remove_file(&item.target_path);
-        let _ = fs::remove_file(&marker);
+    if aborted() || !anchor.still_names(&parent) {
+        remove_own_claim(&item);
         return (pre_claim_item, Err(TaskAbort::Paused));
     }
-    if let Err(err) =
-        atomic_fs::rename_with_retry_unless(&item.part_path, &item.target_path, aborted)
-    {
-        // The placeholder is the empty file claiming just created.
-        let _ = fs::remove_file(&item.target_path);
-        let _ = fs::remove_file(marker);
-        // A gate claimed during the rename backoff must stay a pause, not a
-        // failure: the .part/.meta pair is intact for the next start (LG-006).
+    // Re-prove the placeholder is still the exact 0-byte object claiming
+    // created, then delete it through its handle. A swapped-in foreign
+    // file at the target name is never deleted or overwritten: finalize
+    // fails and the .part/.meta pair stays for a retry under a deduped
+    // name.
+    match atomic_fs::open_delete_no_reparse(&item.target_path) {
+        Ok(placeholder) => {
+            let identity_ok = crate::io::win32_file::file_id_of(&placeholder)
+                .is_ok_and(|id| Some(id) == placeholder_id)
+                && placeholder.metadata().is_ok_and(|meta| meta.len() == 0);
+            if !identity_ok {
+                crate::io::diag::note(&format!(
+                    "finalization placeholder for download {:?} changed identity after the claim; refusing to delete or overwrite it, partial data kept",
+                    item.id
+                ));
+                return (
+                    pre_claim_item,
+                    Err(TaskAbort::Failed(
+                        "target file changed during finalization; partial data kept".to_string(),
+                    )),
+                );
+            }
+            if !atomic_fs::delete_file_via_handle(&placeholder) {
+                remove_own_claim(&item);
+                return (
+                    pre_claim_item,
+                    Err(TaskAbort::Failed(
+                        "could not release the finalization placeholder".to_string(),
+                    )),
+                );
+            }
+            drop(placeholder);
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            // Placeholder vanished externally; the no-replace handle rename
+            // below still cannot overwrite anything planted in its place.
+        }
+        Err(err) => {
+            return (
+                pre_claim_item,
+                Err(TaskAbort::Failed(format!(
+                    "could not verify the finalization placeholder: {err}"
+                ))),
+            );
+        }
+    }
+    // Publish by renaming the verified .part handle, refusing to replace
+    // an existing target, with the transient-lock backoff the path rename
+    // used to provide. The anchor held above keeps the directory itself
+    // from being renamed/deleted during the sequence.
+    let mut rename_result =
+        crate::io::win32_file::rename_via_handle(&part_file, &item.target_path, false);
+    for wait_ms in [25u64, 50, 75, 100, 150, 200, 300, 400] {
+        match &rename_result {
+            Ok(()) => break,
+            Err(err)
+                if matches!(err.raw_os_error(), Some(5) | Some(32))
+                    || err.kind() == std::io::ErrorKind::PermissionDenied =>
+            {
+                if aborted() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(wait_ms));
+                if aborted() {
+                    break;
+                }
+                rename_result =
+                    crate::io::win32_file::rename_via_handle(&part_file, &item.target_path, false);
+            }
+            Err(_) => break,
+        }
+    }
+    if let Err(err) = rename_result {
+        // The placeholder is already deleted; do not leave the claim
+        // marker behind to block the retry's claim.
+        remove_own_claim_marker(&item);
         if aborted() {
             return (pre_claim_item, Err(TaskAbort::Paused));
         }
-        let message = err.to_string();
-        return (pre_claim_item, Err(TaskAbort::Failed(message)));
+        return (
+            pre_claim_item,
+            Err(TaskAbort::Failed(format!(
+                "failed to publish the finished download: {err}"
+            ))),
+        );
     }
-    let _ = fs::remove_file(&item.meta_path);
-    let _ = fs::remove_file(marker);
+    drop(part_file);
+    drop(anchor);
+    atomic_fs::remove_file_verified(&item.meta_path);
+    remove_own_claim_marker(&item);
     (item, Ok(()))
+}
+
+/// True when the file behind `file` sits directly in the anchored
+/// directory (final-path comparison under NTFS case-folding).
+fn handle_directly_inside(file: &File, anchor: &crate::io::win32_file::DirAnchor) -> bool {
+    let Some(final_file) = crate::io::win32_file::final_path_of(file) else {
+        return false;
+    };
+    let dir_key = ntfs_casefold_key(anchor.final_path().trim_end_matches('\\'));
+    let file_key = ntfs_casefold_key(&final_file);
+    file_key
+        .strip_prefix(&dir_key)
+        .is_some_and(|rest| rest.starts_with('\\') && !rest[1..].contains('\\'))
 }
 
 /// Blocking half of finalization: atomically claim a free final path by creating an empty
@@ -1572,7 +2102,7 @@ fn finalize_on_disk(
 fn claim_final_target_on_disk(
     state: &Mutex<EngineState>,
     mut item: DownloadItem,
-) -> Result<DownloadItem, TaskAbort> {
+) -> Result<(DownloadItem, Option<crate::io::win32_file::DirIdentity>), TaskAbort> {
     let mut candidate = item.target_path.clone();
     for _ in 0..1000 {
         match OpenOptions::new()
@@ -1580,7 +2110,12 @@ fn claim_final_target_on_disk(
             .create_new(true)
             .open(&candidate)
         {
-            Ok(_) => {
+            Ok(placeholder) => {
+                // Capture the placeholder's identity from the create handle:
+                // finalize re-proves it before deleting the placeholder, so
+                // a swap after the claim is never deleted/overwritten.
+                let placeholder_id = crate::io::win32_file::file_id_of(&placeholder).ok();
+                drop(placeholder);
                 if candidate != item.target_path {
                     item.filename = candidate
                         .file_name()
@@ -1589,8 +2124,14 @@ fn claim_final_target_on_disk(
                     item.target_path = candidate;
                 }
                 let marker = DownloadEngine::claim_marker_for(&item.target_path);
-                // Exclusive-create the marker: on a taken name (stale or planted
-                // symlink) unlink the name itself first, never write through it.
+                // Exclusive-create the marker. A taken marker name is only
+                // unlinked when it is provably this row's own stale marker
+                // (magic + id + name, the startup sweep's identity rule,
+                // tightened to this row; a symlink/reparse point is never
+                // unlinked or written through). A foreign marker — a user
+                // file that merely matches the name, another row's marker,
+                // a planted link — is never deleted: the placeholder is
+                // released and the claim deduplicates around it instead.
                 let body = DownloadEngine::claim_marker_body(&item);
                 let write_marker = |path: &Path| {
                     use std::io::Write as _;
@@ -1599,20 +2140,34 @@ fn claim_final_target_on_disk(
                     file.sync_all()
                 };
                 let marker_result = write_marker(&marker).or_else(|err| {
-                    if err.kind() == std::io::ErrorKind::AlreadyExists {
-                        let _ = fs::remove_file(&marker);
+                    if err.kind() == std::io::ErrorKind::AlreadyExists
+                        && !is_reparse_or_symlink(&marker)
+                        && DownloadEngine::claim_marker_matches(&marker, &item)
+                    {
+                        atomic_fs::remove_file_verified(&marker);
                         write_marker(&marker)
                     } else {
                         Err(err)
                     }
                 });
                 if let Err(err) = marker_result {
-                    let _ = fs::remove_file(&item.target_path);
+                    atomic_fs::remove_file_verified(&item.target_path);
+                    if err.kind() == std::io::ErrorKind::AlreadyExists {
+                        // Foreign marker (see above): dedup around it. The
+                        // `.claim` sibling counts as taken in deduplication,
+                        // so this advances past the blocked name even though
+                        // the placeholder was just released.
+                        let next = next_claim_candidate(state, &item, &item.target_path);
+                        if next != item.target_path {
+                            candidate = next;
+                            continue;
+                        }
+                    }
                     return Err(TaskAbort::Failed(format!(
                         "failed to create finalization marker: {err}"
                     )));
                 }
-                return Ok(item);
+                return Ok((item, placeholder_id));
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                 // Only reuse a 0-byte target when our own marker proves it is a crash
@@ -1624,18 +2179,12 @@ fn claim_final_target_on_disk(
                     )
                     && fs::metadata(&candidate).is_ok_and(|m| m.is_file() && m.len() == 0)
                 {
-                    return Ok(item);
+                    let placeholder_id = atomic_fs::open_delete_no_reparse(&candidate)
+                        .ok()
+                        .and_then(|file| crate::io::win32_file::file_id_of(&file).ok());
+                    return Ok((item, placeholder_id));
                 }
-                let name = candidate
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| item.filename.clone());
-                let dir = candidate
-                    .parent()
-                    .map(Path::to_path_buf)
-                    .unwrap_or_default();
-                let reserved = reserved_target_names_in(state, item.id);
-                candidate = deduplicate_path_avoiding(&dir, &name, &reserved);
+                candidate = next_claim_candidate(state, &item, &candidate);
             }
             Err(e) => return Err(TaskAbort::Failed(e.to_string())),
         }
@@ -1645,6 +2194,23 @@ fn claim_final_target_on_disk(
     ))
 }
 
+/// Next deduplicated claim candidate after `blocked`, avoiding the target
+/// names reserved by other rows. Disk sidecars (`.part`/`.meta`/`.claim`)
+/// count as taken inside the deduplication.
+fn next_claim_candidate(
+    state: &Mutex<EngineState>,
+    item: &DownloadItem,
+    blocked: &Path,
+) -> PathBuf {
+    let name = blocked
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| item.filename.clone());
+    let dir = blocked.parent().map(Path::to_path_buf).unwrap_or_default();
+    let reserved = reserved_target_names_in(state, item.id);
+    deduplicate_path_avoiding(&dir, &name, &reserved)
+}
+
 fn reserved_target_names_in(state: &Mutex<EngineState>, except: DownloadId) -> HashSet<String> {
     state
         .lock()
@@ -1652,7 +2218,7 @@ fn reserved_target_names_in(state: &Mutex<EngineState>, except: DownloadId) -> H
             g.items
                 .iter()
                 .filter(|i| i.id != except)
-                .map(|i| i.target_path.to_string_lossy().to_lowercase())
+                .map(|i| ntfs_casefold_key(&i.target_path.to_string_lossy()))
                 .collect()
         })
         .unwrap_or_default()

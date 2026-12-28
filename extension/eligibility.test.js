@@ -6,10 +6,16 @@ const { normalizeHost, isLocalOrPrivateHost, shouldIntercept, denyReason, denyRe
 
 const settings = { enabled: true, minSizeMB: 1, disabledSites: [] };
 
-// Unknown settings (cold worker wake) are intercepted so the async settings load can decide.
+// Unknown settings (cold worker wake / failed load) are NOT intercepted:
+// pausing a download LeanGet then ignores can break non-resumable or
+// single-use-token transfers, so it stays in Chrome untouched.
 assert.strictEqual(
   shouldIntercept({ settings: null, targetUrl: "https://example.com/a.zip", totalBytes: 1, now: 1, altBypass: null }),
-  true
+  false
+);
+assert.strictEqual(
+  shouldIntercept({ settings: undefined, targetUrl: "https://example.com/a.zip", totalBytes: 2 * 1024 * 1024, now: 1, altBypass: null }),
+  false
 );
 
 // Alt+Click bypass wins before any pause, but only for the clicked tab+link.
@@ -202,6 +208,23 @@ assert.strictEqual(
   false
 );
 assert.strictEqual(isLocalOrPrivateHost("not a url"), false);
+// Translation prefixes embedding a private IPv4 are private; embedding a
+// public IPv4 stays public (NAT64 well-known/local-use, SIIT, 6to4).
+for (const [url, expected] of [
+  ["http://[64:ff9b::a00:1]/a.bin", true],
+  ["http://[64:ff9b::10.0.0.1]/a.bin", true],
+  ["http://[64:ff9b::808:808]/a.bin", false],
+  ["http://[64:ff9b:1:a00:1::]/a.bin", true],
+  ["http://[64:ff9b:1::a00:1]/a.bin", true],
+  ["http://[64:ff9b:1:808:808::808:808]/a.bin", false],
+  ["http://[::ffff:0:a00:1]/a.bin", true],
+  ["http://[::ffff:0:808:808]/a.bin", false],
+  ["http://[2002:a00:1::]/a.bin", true],
+  ["http://[2002:c0a8:101::]/a.bin", true],
+  ["http://[2002:808:808::]/a.bin", false],
+]) {
+  assert.strictEqual(isLocalOrPrivateHost(url), expected, url);
+}
 
 // UX-012 deny reasons: only site-paused / RB-35 (private-target) get popup text;
 // global-off, below-min-size and alt-bypass stay silent.
@@ -226,8 +249,12 @@ assert.strictEqual(
   denyReason({ settings, targetUrl: "https://example.com/a.zip", tabId: 7, totalBytes: 0, now: 100, altBypass: bypass }),
   "alt-bypass"
 );
-// Cold settings: intercepted defensively, so no deny reason.
-assert.strictEqual(denyReason({ settings: null, targetUrl: "https://example.com/a.zip", totalBytes: 1, now: 1, altBypass: null }), null);
+// Cold settings: denied as settings-not-loaded, silently (no popup text).
+assert.strictEqual(
+  denyReason({ settings: null, targetUrl: "https://example.com/a.zip", totalBytes: 1, now: 1, altBypass: null }),
+  "settings-not-loaded"
+);
+assert.strictEqual(denyReasonText("settings-not-loaded"), "");
 assert.strictEqual(denyReasonText("site-paused"), "this site is paused");
 assert.strictEqual(denyReasonText("private-target"), "local/private target from a public page");
 assert.strictEqual(denyReasonText("global-off"), "");
@@ -334,5 +361,43 @@ assert.deepStrictEqual(
 );
 assert.deepStrictEqual(filterSendableCookies(null, "https://example.com/f.zip", "https://example.com/"), []);
 assert.deepStrictEqual(filterSendableCookies(mixedCookies, "not a url", "https://example.com/"), []);
+
+// LG-R22: legacy unnormalized disabled-site entries still pause, and a
+// paused site covers its subdomains (not parent/siblings).
+for (const entry of ["WWW.Example.COM.", "www.example.com", "https://www.example.com/page"]) {
+  assert.strictEqual(
+    denyReason({
+      settings: { ...settings, disabledSites: [entry] },
+      targetUrl: "https://downloads.example.com/a.zip",
+      totalBytes: 0,
+      now: 1,
+      altBypass: null,
+    }),
+    "site-paused",
+    `legacy entry ${entry} pauses subdomains`
+  );
+}
+assert.strictEqual(
+  shouldIntercept({
+    settings: { ...settings, disabledSites: ["downloads.example.com"] },
+    targetUrl: "https://example.com/a.zip",
+    totalBytes: 0,
+    now: 1,
+    altBypass: null,
+  }),
+  true,
+  "pausing a subdomain does not pause the parent"
+);
+assert.strictEqual(
+  shouldIntercept({
+    settings: { ...settings, disabledSites: ["example.com"] },
+    targetUrl: "https://evil-example.com/a.zip",
+    totalBytes: 0,
+    now: 1,
+    altBypass: null,
+  }),
+  true,
+  "suffix lookalikes are not subdomains"
+);
 
 console.log("eligibility.test.js: ok");

@@ -254,7 +254,17 @@ fn sweep_stale_tmp_files(path: &Path, file_name: &str) {
         let (Some(pid), Some(seq)) = (parts.next(), parts.next()) else {
             continue;
         };
-        if parts.next().is_some() || pid.parse::<u32>().is_err() || seq.parse::<u64>().is_err() {
+        if parts.next().is_some() || seq.parse::<u64>().is_err() {
+            continue;
+        }
+        let Ok(owner_pid) = pid.parse::<u32>() else {
+            continue;
+        };
+        // Besitz: a tmp file whose owning pid is still alive may belong to a
+        // running (second) LeanGet instance mid-write, however old its mtime
+        // looks (clock skew, long write). Only a dead owner's leftover is ours
+        // to sweep; our own pid is alive by definition.
+        if owner_pid == std::process::id() || process_is_alive(owner_pid) {
             continue;
         }
         // P3-1: describe the candidate itself, never its target. A planted
@@ -277,7 +287,11 @@ fn sweep_stale_tmp_files(path: &Path, file_name: &str) {
             .and_then(|modified| now.duration_since(modified).ok())
             .is_some_and(|age| age >= STALE_TMP_AGE);
         if is_stale {
-            let _ = fs::remove_file(entry.path());
+            // Delete through a handle whose identity was just verified, so a
+            // file swapped in after the metadata check is never unlinked.
+            if let Some(identity) = path_identity_no_reparse(&entry.path()) {
+                delete_path_if_identity(&entry.path(), identity);
+            }
         }
     }
 }
@@ -298,6 +312,112 @@ pub fn read_capped(path: &Path, cap: usize) -> Option<Vec<u8>> {
         return None;
     }
     Some(buf)
+}
+
+/// Like [`read_capped`], but distinguishes a missing file (`Ok(None)`) from
+/// an unreadable / reparse / oversized one (`Err`), so config loading can
+/// tell a first run apart from a transient lock or a planted symlink
+/// instead of resetting to defaults for all three.
+pub(crate) fn read_capped_checked(path: &Path, cap: usize) -> std::io::Result<Option<Vec<u8>>> {
+    let mut file = match open_read_no_reparse(path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    let mut buf = Vec::new();
+    (&mut file)
+        .take((cap as u64).saturating_add(1))
+        .read_to_end(&mut buf)?;
+    if buf.len() > cap {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "file exceeds the size cap",
+        ));
+    }
+    Ok(Some(buf))
+}
+
+/// `(volume serial, file index high, file index low)` identity of an open
+/// handle: the proof that a path still names the same file object a caller
+/// created/verified earlier (tmp-swap and cleanup-identity checks).
+pub(crate) type FileIdentity = (u32, u32, u32);
+
+pub(crate) fn handle_identity(file: &File) -> Option<FileIdentity> {
+    use std::os::windows::io::AsRawHandle;
+    file_id_of(windows::Win32::Foundation::HANDLE(file.as_raw_handle())).ok()
+}
+
+/// Identity of the file OR directory at `path`, opened without following a
+/// symlink/junction (cloud placeholders identity-verified like
+/// [`open_read_no_reparse`]). `None` when missing, a link, or unreadable.
+pub(crate) fn path_identity_no_reparse(path: &Path) -> Option<FileIdentity> {
+    if let Ok(file) = open_read_no_reparse(path) {
+        return handle_identity(&file);
+    }
+    // Directory: needs FILE_FLAG_BACKUP_SEMANTICS to open at all.
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    let dir = OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .ok()?;
+    // A reparse directory (junction/symlink) opened this way binds the link
+    // itself; refuse it so callers never treat a link as the owned folder.
+    // Cloud-filter folders keep their identity (same rule as files).
+    let attrs = handle_file_attributes(&dir).ok()?;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+    if attrs & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        use std::os::windows::io::AsRawHandle;
+        let tag = reparse_tag_of(windows::Win32::Foundation::HANDLE(dir.as_raw_handle())).ok()?;
+        if !is_cloud_reparse_tag(tag) {
+            return None;
+        }
+    }
+    handle_identity(&dir)
+}
+
+/// Deletes `path` only when it still is the file object `identity` names:
+/// opens without following links, re-verifies the identity on the handle,
+/// and marks deletion through that handle. A swapped-in foreign file (or a
+/// link) is left untouched. Returns whether the delete was issued.
+pub(crate) fn delete_path_if_identity(path: &Path, identity: FileIdentity) -> bool {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows::Win32::Storage::FileSystem::{
+        DELETE, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    let mut opts = OpenOptions::new();
+    opts.access_mode(DELETE.0)
+        .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0 | FILE_SHARE_DELETE.0)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    let Ok(file) = opts.open(path) else {
+        return false;
+    };
+    if handle_identity(&file) != Some(identity) {
+        return false;
+    }
+    delete_file_via_handle(&file)
+}
+
+/// `true` when a process with `pid` exists (access-denied counts as alive:
+/// only a definitive not-found proves the owner is gone).
+fn process_is_alive(pid: u32) -> bool {
+    use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    // SAFETY: OpenProcess with a pid and no handle inheritance; the returned
+    // handle is closed immediately. A null result is reported as an error.
+    match unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) } {
+        Ok(handle) => {
+            // SAFETY: `handle` was just returned by OpenProcess and is owned here.
+            let _ = unsafe { windows::Win32::Foundation::CloseHandle(handle) };
+            true
+        }
+        Err(err) => {
+            // ERROR_INVALID_PARAMETER (87) is the documented not-found answer.
+            err.code().0 as u32 & 0xFFFF != 87
+        }
+    }
 }
 
 /// RB-05: read-only sibling of [`open_no_reparse`]. Opens the final path component with
@@ -603,6 +723,24 @@ where
             path: parent.to_path_buf(),
             source,
         })?;
+        // Parent-junction swap: the final parent component must be a real
+        // directory, not a symlink/junction planted (or swapped in) to
+        // redirect config/state/meta writes elsewhere. Cloud-filter folders
+        // (OneDrive) keep working via the identity-verified tag rule; a
+        // link parent fails closed instead of writing through it. Higher
+        // ancestors are the user's chosen profile/download location and
+        // stay trusted, mirroring the extraction trusted-base rule.
+        if path_identity_no_reparse(parent).is_none()
+            && fs::symlink_metadata(parent).is_ok_and(|meta| is_reparse_metadata(&meta))
+        {
+            return Err(FsError::Io {
+                path: parent.to_path_buf(),
+                source: std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    "parent folder is a symbolic link or junction; refusing to write through it",
+                ),
+            });
+        }
     }
 
     let mut seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -653,8 +791,23 @@ where
         Ok(())
     })();
 
+    // Tmp identity: everything after the exclusive create is path-based
+    // (hook, ReplaceFileW, cleanup), so capture the created file object and
+    // prove the path still names it before publishing or deleting. A
+    // swapped-in foreign file at the tmp name is neither published over
+    // the target nor unlinked by our cleanup.
+    let tmp_identity = handle_identity(&file);
+    let cleanup_tmp = |tmp_path: &Path| match tmp_identity {
+        Some(identity) => {
+            delete_path_if_identity(tmp_path, identity);
+        }
+        None => {
+            let _ = fs::remove_file(tmp_path);
+        }
+    };
     if let Err(err) = write_result {
-        let _ = fs::remove_file(&tmp_path);
+        drop(file);
+        cleanup_tmp(&tmp_path);
         return Err(err);
     }
 
@@ -663,14 +816,25 @@ where
     // our own still-open temp-file handle (LG-012).
     drop(file);
     if let Err(err) = before_rename(&tmp_path) {
-        let _ = fs::remove_file(&tmp_path);
+        cleanup_tmp(&tmp_path);
         return Err(err);
+    }
+    if let Some(identity) = tmp_identity
+        && path_identity_no_reparse(&tmp_path) != Some(identity)
+    {
+        return Err(FsError::Io {
+            path: tmp_path.clone(),
+            source: std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "temp file changed identity before publish; refusing to publish a swapped file",
+            ),
+        });
     }
     match replace_file_preserving_target(&tmp_path, path) {
         ReplaceOutcome::Replaced => {}
         ReplaceOutcome::NotReplaced => {
             if let Err(err) = rename_with_retry(&tmp_path, path) {
-                let _ = fs::remove_file(&tmp_path);
+                cleanup_tmp(&tmp_path);
                 return Err(err);
             }
         }
@@ -789,17 +953,88 @@ pub fn is_executable_extension(path: &Path) -> bool {
 
 fn zone_identifier_content(referrer: Option<&str>, host_url: Option<&str>) -> String {
     let mut content = String::from("[ZoneTransfer]\r\nZoneId=3\r\n");
-    if let Some(ref_url) = referrer.map(str::trim).filter(|s| !s.is_empty()) {
-        let safe_ref = strip_zone_control_chars(&crate::core::log_redact::redact_log_text(ref_url));
-        let safe_ref = safe_ref.split(['?', '#']).next().unwrap_or(&safe_ref);
-        content.push_str(&format!("ReferrerUrl={}\r\n", origin_only(safe_ref)));
+    // Zone-origin hygiene: only a clean http/https origin is written. A
+    // scheme-less, non-http(s), or authority-malformed value (spaces, quotes,
+    // controls, empty host) is dropped entirely instead of landing in the
+    // ADS as a misleading ReferrerUrl/HostUrl.
+    let clean_origin = |value: &str| -> Option<String> {
+        let safe = strip_zone_control_chars(&crate::core::log_redact::redact_log_text(value));
+        let safe = safe.split(['?', '#']).next().unwrap_or(&safe);
+        let origin = origin_only(safe);
+        let (scheme, authority) = origin.split_once("://")?;
+        if !matches!(scheme.to_ascii_lowercase().as_str(), "http" | "https")
+            || authority.is_empty()
+            || authority
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '"' | '<' | '>' | '|'))
+        {
+            return None;
+        }
+        Some(origin)
+    };
+    if let Some(origin) = referrer
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(clean_origin)
+    {
+        content.push_str(&format!("ReferrerUrl={origin}\r\n"));
     }
-    if let Some(host) = host_url.map(str::trim).filter(|s| !s.is_empty()) {
-        let safe_host = strip_zone_control_chars(&crate::core::log_redact::redact_log_text(host));
-        let safe_host = safe_host.split(['?', '#']).next().unwrap_or(&safe_host);
-        content.push_str(&format!("HostUrl={}\r\n", origin_only(safe_host)));
+    if let Some(origin) = host_url
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(clean_origin)
+    {
+        content.push_str(&format!("HostUrl={origin}\r\n"));
     }
     content
+}
+
+/// Whether the volume holding `path` supports named data streams
+/// (`FILE_NAMED_STREAMS`), i.e. can carry a `:Zone.Identifier` ADS at all.
+/// `Some(false)` is definitive (FAT32/exFAT and similar): Mark-of-the-Web
+/// is impossible there by filesystem design, so callers treat a marking
+/// failure as best-effort-with-log instead of failing the download or
+/// extraction closed forever. `None` means "unknown" (query failed or
+/// non-Windows) and must keep the fail-closed behaviour.
+#[cfg(windows)]
+pub(crate) fn volume_supports_named_streams(path: &Path) -> Option<bool> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::Storage::FileSystem::{GetVolumeInformationW, GetVolumePathNameW};
+    use windows::core::PCWSTR;
+
+    // FILE_NAMED_STREAMS (Win32_System_SystemServices, not in the enabled
+    // feature set): the volume supports named streams.
+    const FILE_NAMED_STREAMS: u32 = 0x0004_0000;
+
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut volume_path = vec![0u16; 1024];
+    // SAFETY: `wide` is NUL-terminated and outlives the call;
+    // `volume_path` is a writable buffer whose length the wrapper passes.
+    unsafe { GetVolumePathNameW(PCWSTR(wide.as_ptr()), &mut volume_path) }.ok()?;
+    let mut flags: u32 = 0;
+    // SAFETY: `volume_path` was filled with a NUL-terminated volume root by
+    // the call above; `flags` is a valid out-parameter.
+    unsafe {
+        GetVolumeInformationW(
+            PCWSTR(volume_path.as_ptr()),
+            None,
+            None,
+            None,
+            Some(std::ptr::addr_of_mut!(flags)),
+            None,
+        )
+    }
+    .ok()?;
+    Some(flags & FILE_NAMED_STREAMS != 0)
+}
+
+#[cfg(not(windows))]
+pub(crate) fn volume_supports_named_streams(_path: &Path) -> Option<bool> {
+    None
 }
 
 pub fn write_zone_identifier(
@@ -963,6 +1198,149 @@ pub(crate) fn delete_file_via_handle(file: &File) -> bool {
     false
 }
 
+/// Opens an existing file with `DELETE` (+ read-attributes) access without
+/// following a symlink/junction final component; cloud placeholders are
+/// re-opened only after the handle proves the same file identity (the
+/// `open_no_reparse` rule). The returned handle can delete or rename the
+/// exact object it verified via [`delete_file_via_handle`] /
+/// `win32_file::rename_via_handle`.
+pub(crate) fn open_delete_no_reparse(path: &Path) -> std::io::Result<File> {
+    open_access_no_reparse(path, false)
+}
+
+/// Like [`open_delete_no_reparse`] plus generic write: the finalize path
+/// marks the `.part` (ADS write relative to the handle) and then renames
+/// that same verified object, so one handle needs all three accesses.
+pub(crate) fn open_write_delete_no_reparse(path: &Path) -> std::io::Result<File> {
+    open_access_no_reparse(path, true)
+}
+
+fn open_access_no_reparse(path: &Path, write: bool) -> std::io::Result<File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows::Win32::Storage::FileSystem::{
+        DELETE, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE,
+    };
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+    const IO_REPARSE_TAG_SYMLINK: u32 = 0xA000_000C;
+    const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
+    let refuse_link = || {
+        std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "path is a symbolic link or junction; refusing to follow it",
+        )
+    };
+    let open = |open_reparse: bool| {
+        let mut opts = OpenOptions::new();
+        opts.access_mode(
+            DELETE.0 | FILE_GENERIC_READ.0 | if write { FILE_GENERIC_WRITE.0 } else { 0 },
+        )
+        .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0 | FILE_SHARE_DELETE.0);
+        if open_reparse {
+            opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        }
+        opts.open(path)
+    };
+    let file = open(true)?;
+    if crate::io::win32_file::file_attributes_of(&file)? & FILE_ATTRIBUTE_REPARSE_POINT == 0 {
+        return Ok(file);
+    }
+    let tag = crate::io::win32_file::reparse_tag_of(&file)?;
+    if tag == IO_REPARSE_TAG_SYMLINK || tag == IO_REPARSE_TAG_MOUNT_POINT {
+        return Err(refuse_link());
+    }
+    if !is_cloud_reparse_tag(tag) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "path is an unsupported reparse point; refusing to follow it",
+        ));
+    }
+    let first_id = crate::io::win32_file::file_id_of(&file)?;
+    drop(file);
+    let reopened = open(false)?;
+    if crate::io::win32_file::file_id_of(&reopened)? != first_id {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "path changed identity while opening; refusing to follow it",
+        ));
+    }
+    let reopened_tag = crate::io::win32_file::reparse_tag_of(&reopened)?;
+    if reopened_tag == IO_REPARSE_TAG_SYMLINK || reopened_tag == IO_REPARSE_TAG_MOUNT_POINT {
+        return Err(refuse_link());
+    }
+    Ok(reopened)
+}
+
+/// Identity-verified removal of one file: the parent directory is anchored
+/// (held deny-delete, identity + final path captured), the file is opened
+/// without following a final-component link (cloud placeholders allowed),
+/// its handle final path must sit directly in the anchored directory, and
+/// deletion happens through that handle. A junctioned download folder
+/// therefore works, a swapped ancestor or planted final symlink is
+/// refused, and the object deleted is the object verified. Returns true
+/// when the file is gone afterwards (including already-absent).
+pub(crate) fn remove_file_verified(path: &Path) -> bool {
+    let parent = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    let anchor = match crate::io::win32_file::open_dir_anchor(parent) {
+        Ok(anchor) => anchor,
+        Err(err) => {
+            if err.kind() == std::io::ErrorKind::NotFound {
+                return true;
+            }
+            crate::io::diag::note(&format!(
+                "refusing to remove {}: target directory cannot be anchored: {err}; keeping the file",
+                path.display()
+            ));
+            return false;
+        }
+    };
+    let file = match open_delete_no_reparse(path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return true,
+        Err(err) => {
+            crate::io::diag::note(&format!(
+                "refusing to remove {}: {err}; keeping the file",
+                path.display()
+            ));
+            return false;
+        }
+    };
+    let Some(final_file) = crate::io::win32_file::final_path_of(&file) else {
+        crate::io::diag::note(&format!(
+            "refusing to remove {}: final path cannot be resolved; keeping the file",
+            path.display()
+        ));
+        return false;
+    };
+    let dir_key =
+        crate::core::filename::ntfs_casefold_key(anchor.final_path().trim_end_matches('\\'));
+    let file_key = crate::core::filename::ntfs_casefold_key(&final_file);
+    let directly_inside = file_key
+        .strip_prefix(&dir_key)
+        .is_some_and(|rest| rest.starts_with('\\') && !rest[1..].contains('\\'));
+    if !directly_inside {
+        crate::io::diag::note(&format!(
+            "refusing to remove {}: it resolves outside its target directory; keeping the file",
+            path.display()
+        ));
+        return false;
+    }
+    if !delete_file_via_handle(&file) {
+        crate::io::diag::note(&format!(
+            "failed to remove {} through its verified handle; keeping the file",
+            path.display()
+        ));
+        return false;
+    }
+    drop(file);
+    drop(anchor);
+    true
+}
+
 #[cfg(windows)]
 pub(crate) fn final_path_inside_root(file: &File, root: &Path) -> bool {
     use std::os::windows::io::AsRawHandle;
@@ -995,12 +1373,16 @@ pub(crate) fn final_path_inside_root(file: &File, root: &Path) -> bool {
     let Ok(final_root) = std::fs::canonicalize(root) else {
         return false;
     };
-    let root_text = final_root
-        .to_string_lossy()
-        .trim_end_matches('\\')
-        .to_lowercase();
-    let file_text = final_file.to_lowercase();
-    file_text.starts_with(&root_text) && file_text[root_text.len()..].starts_with('\\')
+    // NTFS case-fold (not plain lowercase: ς/σ and ſ/S alias on disk) and a
+    // strip_prefix boundary check, so a fold that changes byte length
+    // (ſ -> s) can never slice mid-character.
+    let root_text = crate::core::filename::ntfs_casefold_key(
+        final_root.to_string_lossy().trim_end_matches('\\'),
+    );
+    let file_text = crate::core::filename::ntfs_casefold_key(&final_file);
+    file_text
+        .strip_prefix(&root_text)
+        .is_some_and(|rest| rest.starts_with('\\'))
 }
 
 #[cfg(windows)]
@@ -1589,6 +1971,83 @@ mod tests {
             "the symlink target must not receive the Mark-of-the-Web"
         );
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn zone_origin_hygiene_drops_malformed_origins() {
+        let clean = zone_identifier_content(
+            Some("https://example.com/page"),
+            Some("https://cdn.example.com/file.zip"),
+        );
+        assert!(
+            clean.contains("ReferrerUrl=https://example.com/"),
+            "{clean}"
+        );
+        assert!(
+            clean.contains("HostUrl=https://cdn.example.com/"),
+            "{clean}"
+        );
+        for bad in [
+            "example.com/page",
+            "ftp://example.com/file",
+            "https:///path",
+            "https://exa mple.com/",
+            "https://example.com\r\nInjected=1",
+            "javascript://example.com/",
+        ] {
+            let content = zone_identifier_content(Some(bad), Some(bad));
+            assert!(
+                !content.contains("ReferrerUrl=") && !content.contains("HostUrl="),
+                "malformed origin written for {bad:?}: {content}"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn read_capped_checked_distinguishes_missing_from_oversized() {
+        let dir = std::env::temp_dir().join(format!(
+            "leanget_atomic_checked_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        fs::create_dir_all(&dir).expect("dir");
+        assert_eq!(
+            read_capped_checked(&dir.join("missing.toml"), 16).expect("missing"),
+            None
+        );
+        let big = dir.join("big.toml");
+        fs::write(&big, vec![b'x'; 64]).expect("big");
+        assert!(read_capped_checked(&big, 16).is_err(), "oversized is Err");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn delete_path_if_identity_keeps_a_swapped_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "leanget_atomic_identity_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        fs::create_dir_all(&dir).expect("dir");
+        let path = dir.join("victim.txt");
+        fs::write(&path, b"original").expect("write");
+        let identity = path_identity_no_reparse(&path).expect("identity");
+        fs::remove_file(&path).expect("swap out");
+        fs::write(&path, b"foreign").expect("swap in");
+        assert!(!delete_path_if_identity(&path, identity));
+        assert_eq!(fs::read(&path).expect("kept"), b"foreign");
+        let own = path_identity_no_reparse(&path).expect("own identity");
+        assert!(delete_path_if_identity(&path, own));
+        assert!(!path.exists());
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -23,9 +23,9 @@ use crate::io::win32_window::{
 use crate::ui::icon;
 use crate::ui::theme::{ThemeCache, ThemeTokens, metrics};
 use crate::ui::{
-    AppMode, SharedAppContext, SpeedDisplay, display_bytes_key, extract_urls_from_external_paths,
-    finalizing_label, hwnd_from_window, push_format_bytes, push_format_eta, push_format_speed,
-    text_tooltip, tnum, unix_now_secs,
+    AppMode, SharedAppContext, SpeedDisplay, batch_counts_label, completed_issue,
+    display_bytes_key, extract_urls_from_external_paths, finalizing_label, hwnd_from_window,
+    push_format_bytes, push_format_eta, push_format_speed, text_tooltip, tnum, unix_now_secs,
 };
 
 pub const MINI_WIDTH_PX: f32 = 300.0;
@@ -377,11 +377,20 @@ impl MiniView {
                             ..Default::default()
                         })
                         .collect();
-                    engine
-                        .add_downloads_batch_detailed(requests)
-                        .into_iter()
-                        .filter_map(|(url, result)| result.err().map(|err| format!("{url}: {err}")))
-                        .collect::<Vec<_>>()
+                    let (mut created, mut already, mut errors) = (0usize, 0usize, Vec::new());
+                    for (url, result) in engine.add_downloads_batch_detailed(requests) {
+                        match result {
+                            Ok(outcome) if outcome.is_already_queued() => already += 1,
+                            Ok(_) => created += 1,
+                            Err(err) => errors.push(format!("{url}: {err}")),
+                        }
+                    }
+                    if already > 0 || !errors.is_empty() {
+                        let counts =
+                            batch_counts_label(created, already, errors.len()).unwrap_or_default();
+                        errors.insert(0, format!("dropped .url intake: {counts}"));
+                    }
+                    errors
                 })
                 .await;
             let _ = weak.update(cx, |this, cx| {
@@ -403,6 +412,8 @@ impl MiniView {
     fn wants_pill(&self, cfg: &Config, intake_pulse: bool) -> bool {
         cfg.mini_auto_collapse
             && self.snapshot.active_count == 0
+            && !self.snapshot.has_error
+            && !self.snapshot.has_queued
             && !self.hovered
             && self.drag_origin.is_none()
             && self.resize_origin.is_none()
@@ -1451,6 +1462,10 @@ enum MiniRowStatusKey {
         downloaded: u64,
         total: Option<u64>,
         extract_error: Option<String>,
+        sha256_verified: Option<bool>,
+        sha256_error: Option<String>,
+        recycle_error: Option<String>,
+        expected_sha256: bool,
     },
     Failed {
         error: String,
@@ -1481,6 +1496,10 @@ impl MiniRowStatusKey {
                 downloaded: item.downloaded_bytes,
                 total: item.total_bytes,
                 extract_error: item.extract_error.clone(),
+                sha256_verified: item.sha256_verified,
+                sha256_error: item.sha256_error.clone(),
+                recycle_error: item.recycle_error.clone(),
+                expected_sha256: item.expected_sha256.is_some(),
             },
             DownloadStatus::Failed { error } => Self::Failed {
                 error: error.clone(),
@@ -1528,12 +1547,20 @@ impl MiniRowStatusKey {
                     downloaded,
                     total,
                     extract_error,
+                    sha256_verified,
+                    sha256_error,
+                    recycle_error,
+                    expected_sha256,
                 },
                 DownloadStatus::Completed,
             ) => {
                 *downloaded == item.downloaded_bytes
                     && *total == item.total_bytes
                     && extract_error.as_deref() == item.extract_error.as_deref()
+                    && *sha256_verified == item.sha256_verified
+                    && sha256_error.as_deref() == item.sha256_error.as_deref()
+                    && recycle_error.as_deref() == item.recycle_error.as_deref()
+                    && *expected_sha256 == item.expected_sha256.is_some()
             }
             (Self::Failed { error }, DownloadStatus::Failed { error: current }) => error == current,
             _ => false,
@@ -1576,9 +1603,9 @@ fn mini_status_text(item: &DownloadItem, shown_speed_bps: u64, now_unix: u64) ->
         DownloadStatus::Completed => {
             out.push_str("Completed · ");
             push_mini_size_text(&mut out, item);
-            if let Some(error) = &item.extract_error {
-                out.push_str(" · Extract: ");
-                out.push_str(error);
+            if let Some(issue) = completed_issue(item) {
+                out.push_str(" · ");
+                out.push_str(&issue);
             }
         }
         DownloadStatus::Failed { error } => {
@@ -1682,7 +1709,9 @@ fn render_mini_detail_row(
         }
         DownloadStatus::Paused => theme.warning,
         DownloadStatus::Completed => {
-            if item.extract_error.is_some() {
+            if item.sha256_verified == Some(false) || item.sha256_error.is_some() {
+                theme.danger
+            } else if completed_issue(item).is_some() {
                 theme.warning
             } else {
                 theme.success
@@ -1692,7 +1721,12 @@ fn render_mini_detail_row(
     };
     let status_color = match &item.status {
         DownloadStatus::Failed { .. } => theme.danger,
-        DownloadStatus::Completed if item.extract_error.is_some() => theme.warning,
+        DownloadStatus::Completed
+            if item.sha256_verified == Some(false) || item.sha256_error.is_some() =>
+        {
+            theme.danger
+        }
+        DownloadStatus::Completed if completed_issue(item).is_some() => theme.warning,
         _ => theme.text_muted,
     };
     let filename_id = cache.filename_id.clone();
@@ -1919,6 +1953,31 @@ fn expansion_rect(
 /// Second line of the compact bar. Kept out of `render` so the idle, finalizing and paused
 /// wording is unit-testable without a window; a paused queue used to claim "Ready".
 fn compact_subtitle(snapshot: &EngineSnapshot, speed_bps: u64) -> String {
+    let failed = snapshot
+        .items
+        .iter()
+        .filter(|i| matches!(i.status, DownloadStatus::Failed { .. }))
+        .count();
+    let queued = snapshot
+        .items
+        .iter()
+        .filter(|i| matches!(i.status, DownloadStatus::Queued))
+        .count();
+    let paused = snapshot
+        .items
+        .iter()
+        .filter(|i| matches!(i.status, DownloadStatus::Paused))
+        .count();
+    // Failed/queued counts ride along in every state: hiding them behind
+    // the speed line (or behind "Ready") left the row that needs action
+    // invisible on the compact bar.
+    let mut suffix = String::new();
+    if queued > 0 {
+        suffix.push_str(&format!(" \u{00B7} {queued} queued"));
+    }
+    if failed > 0 {
+        suffix.push_str(&format!(" \u{00B7} {failed} failed"));
+    }
     let only_finalizing = snapshot.active_count > 0
         && snapshot
             .items
@@ -1926,76 +1985,29 @@ fn compact_subtitle(snapshot: &EngineSnapshot, speed_bps: u64) -> String {
             .filter(|i| i.status.is_active())
             .all(|i| matches!(i.status, DownloadStatus::Finalizing));
     if only_finalizing {
-        match snapshot
+        let label = match snapshot
             .items
             .iter()
             .find(|i| matches!(i.status, DownloadStatus::Finalizing))
         {
             Some(item) => finalizing_label(item, unix_now_secs()),
-            None => "Finalizing…".to_string(),
-        }
+            None => "Finalizing\u{2026}".to_string(),
+        };
+        format!("{label}{suffix}")
     } else if snapshot.active_count > 0 {
         // Single-buffer formatters instead of two intermediate strings.
         let mut out = String::new();
         push_format_speed(&mut out, speed_bps);
-        out.push_str(" · ETA ");
+        out.push_str(" \u{00B7} ETA ");
         push_format_eta(&mut out, snapshot.active_eta_max);
+        out.push_str(&suffix);
         out
-    } else if snapshot
-        .items
-        .iter()
-        .any(|i| matches!(i.status, DownloadStatus::Failed { .. }))
-    {
-        let failed = snapshot
-            .items
-            .iter()
-            .filter(|i| matches!(i.status, DownloadStatus::Failed { .. }))
-            .count();
-        format!("{failed} failed")
-    } else if snapshot
-        .items
-        .iter()
-        .any(|i| matches!(i.status, DownloadStatus::Queued))
-    {
-        let queued = snapshot
-            .items
-            .iter()
-            .filter(|i| matches!(i.status, DownloadStatus::Queued))
-            .count();
-        if queued == 0 {
-            "Scheduled".to_string()
-        } else {
-            format!("{queued} queued")
-        }
-    } else if snapshot
-        .items
-        .iter()
-        .any(|i| matches!(i.status, DownloadStatus::Failed { .. }))
-    {
-        let failed = snapshot
-            .items
-            .iter()
-            .filter(|i| matches!(i.status, DownloadStatus::Failed { .. }))
-            .count();
-        format!("{failed} failed")
-    } else if snapshot
-        .items
-        .iter()
-        .any(|i| matches!(i.status, DownloadStatus::Queued))
-    {
-        let queued = snapshot
-            .items
-            .iter()
-            .filter(|i| matches!(i.status, DownloadStatus::Queued))
-            .count();
-        format!("{queued} queued")
-    } else if snapshot.all_paused {
-        let paused = snapshot
-            .items
-            .iter()
-            .filter(|i| matches!(i.status, DownloadStatus::Paused))
-            .count();
-        format!("{paused} paused")
+    } else if snapshot.schedule_waiting && queued > 0 {
+        format!("Scheduled{suffix}")
+    } else if paused > 0 {
+        format!("{paused} paused{suffix}")
+    } else if !suffix.is_empty() {
+        suffix.trim_start_matches(" \u{00B7} ").to_string()
     } else {
         "Ready".to_string()
     }
@@ -2045,6 +2057,26 @@ fn mini_visible_changed(prev: &EngineSnapshot, next: &EngineSnapshot) -> bool {
         || prev.has_error != next.has_error
         || prev.has_queued != next.has_queued
         || prev.schedule_waiting != next.schedule_waiting
+    {
+        return true;
+    }
+    // The subtitle prints exact failed/queued counts: a second failure
+    // while one is already shown changes the text without flipping either
+    // boolean or the membership revision.
+    let count = |snap: &EngineSnapshot, failed: bool| {
+        snap.items
+            .iter()
+            .filter(|i| {
+                if failed {
+                    matches!(i.status, DownloadStatus::Failed { .. })
+                } else {
+                    matches!(i.status, DownloadStatus::Queued)
+                }
+            })
+            .count()
+    };
+    if (next.has_error && count(prev, true) != count(next, true))
+        || (next.has_queued && count(prev, false) != count(next, false))
     {
         return true;
     }

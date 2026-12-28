@@ -92,57 +92,21 @@ struct GitHubRelease {
     html_url: String,
 }
 
-/// A parsed version: (major, minor, patch, prerelease); strict triplet only.
+/// A parsed version: (major, minor, patch, prerelease); strict semver only
+/// (leading zeros and oversize components refused by the shared parser).
 fn parse_semver_triplet(raw: &str) -> Option<(u64, u64, u64, Option<String>)> {
     let trimmed = raw.trim();
     let trimmed = trimmed.strip_prefix(['v', 'V']).unwrap_or(trimmed).trim();
-    let (major, minor, patch) = crate::core::app_update::parse_version_tuple(trimmed)?;
-    let without_build = trimmed.split('+').next()?;
-    let prerelease = without_build
-        .split_once('-')
-        .map(|(_, pre)| pre.to_string());
-    Some((major, minor, patch, prerelease))
+    crate::core::app_update::parse_version_key(trimmed)
 }
-/// Semver precedence: core first; a release outranks each of its
-/// prereleases; prerelease identifiers compare numerically when both are
-/// numeric, numeric identifiers rank below alphanumeric ones, and a longer
-/// identifier list outranks a shorter prefix-equal one (semver §11).
+
+/// Semver precedence, shared with the monotonic-floor guard so the two
+/// can never disagree (including big numeric prerelease identifiers).
 fn compare_semver(
     a: &(u64, u64, u64, Option<String>),
     b: &(u64, u64, u64, Option<String>),
 ) -> std::cmp::Ordering {
-    use std::cmp::Ordering;
-    let core = (a.0, a.1, a.2).cmp(&(b.0, b.1, b.2));
-    if core != Ordering::Equal {
-        return core;
-    }
-    match (&a.3, &b.3) {
-        (None, None) => Ordering::Equal,
-        (None, Some(_)) => Ordering::Greater,
-        (Some(_), None) => Ordering::Less,
-        (Some(left), Some(right)) => {
-            let mut left_parts = left.split('.');
-            let mut right_parts = right.split('.');
-            loop {
-                match (left_parts.next(), right_parts.next()) {
-                    (None, None) => return Ordering::Equal,
-                    (None, Some(_)) => return Ordering::Less,
-                    (Some(_), None) => return Ordering::Greater,
-                    (Some(l), Some(r)) => {
-                        let ordering = match (l.parse::<u64>(), r.parse::<u64>()) {
-                            (Ok(l_num), Ok(r_num)) => l_num.cmp(&r_num),
-                            (Ok(_), Err(_)) => Ordering::Less,
-                            (Err(_), Ok(_)) => Ordering::Greater,
-                            _ => l.cmp(r),
-                        };
-                        if ordering != Ordering::Equal {
-                            return ordering;
-                        }
-                    }
-                }
-            }
-        }
-    }
+    crate::core::app_update::compare_version_keys(a, b)
 }
 
 /// result at 64 characters so a hostile tag cannot blow out the chip layout

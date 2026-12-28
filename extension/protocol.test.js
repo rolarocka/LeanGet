@@ -4,7 +4,7 @@
 const assert = require("node:assert");
 const fs = require("node:fs");
 const path = require("node:path");
-const { PROTOCOL_VERSION, withVersion, describeHost, protocolTooNew, isAmbiguousExchangeTimeout, shouldResumePausedDownload } = require("./protocol.js");
+const { PROTOCOL_VERSION, withVersion, describeHost, protocolTooNew, protocolInvalid, isAmbiguousExchangeTimeout, shouldResumePausedDownload, isWellFormedResponse, fitNativePayload } = require("./protocol.js");
 
 // The extension and the app must agree on the protocol number.
 const ipc = fs.readFileSync(path.join(__dirname, "..", "src", "io", "ipc.rs"), "utf8");
@@ -73,12 +73,22 @@ assert.deepStrictEqual(
     `This LeanGet speaks protocol 999, newer than this extension (${PROTOCOL_VERSION}). Update the browser extension.`
   );
 }
-// Zero / fractional protocols: older/unknown warn branch, never clean Connected.
-for (const bad of [0, 1.5]) {
+// String / float / zero / negative (and other non-version) protocols are
+// rejected: older/unknown warn branch, never clean Connected, never
+// "too new" either — a string "2" must not pose as a newer protocol.
+for (const bad of ["1", "2", 1.5, 0, -1, -0.5, NaN, Infinity, null, true, {}, []]) {
   const host = describeHost({ ok: true, error: null, protocol: bad, app_version: crateVersion });
-  assert.strictEqual(host.cls, "status warn", `protocol ${bad} must not read clean`);
+  assert.strictEqual(host.cls, "status warn", `protocol ${String(bad)} must not read clean`);
   assert.strictEqual(host.text, "Connected · update LeanGet");
+  assert.strictEqual(protocolInvalid({ ok: true, protocol: bad }), true, `protocol ${String(bad)} invalid`);
+  assert.strictEqual(protocolTooNew({ ok: true, protocol: bad }), false, `protocol ${String(bad)} not too-new`);
 }
+// Missing protocol (pre-0.1.5) is legacy, not invalid; current is neither.
+assert.strictEqual(protocolInvalid({ ok: true }), false);
+assert.strictEqual(protocolInvalid(undefined), false);
+assert.strictEqual(protocolInvalid(null), false);
+assert.strictEqual(protocolInvalid({ ok: true, protocol: PROTOCOL_VERSION }), false);
+assert.strictEqual(protocolInvalid({ ok: true, protocol: PROTOCOL_VERSION + 1 }), false);
 
 // Resume decision (R16 001): ambiguous exchange timeout => never resume (the
 // host may have queued the download); definitive failure => resume; a
@@ -120,6 +130,39 @@ assert.strictEqual(shouldResumePausedDownload(undefined, false), true);
   assert.strictEqual(longVersion.text, `Connected · 1${"v".repeat(199)}`);
   assert.ok(!longVersion.text.includes("\u202E"), "version text must not contain bidi controls");
   assert.ok(longVersion.text.length <= `Connected · `.length + 200);
+}
+
+// LG-R22: the 200-char cap counts code points, so an astral character at
+// the boundary is kept whole instead of leaving a lone surrogate.
+{
+  const host = describeHost({
+    ok: false,
+    error: `${"x".repeat(199)}\u{1F600}${"y".repeat(50)}`,
+  });
+  assert.strictEqual(Array.from(host.title).length, 200);
+  assert.ok(host.title.endsWith("\u{1F600}"), host.title);
+}
+
+// Malformed replies are never well-formed successes.
+for (const bad of [undefined, null, "ok", 1, [], { ok: "yes" }, { ok: true, added: -1 }, { ok: true, failed: 1.5 }, { ok: false, error: 42 }]) {
+  assert.strictEqual(isWellFormedResponse(bad), false, JSON.stringify(bad));
+}
+assert.strictEqual(isWellFormedResponse({ ok: true }), true);
+assert.strictEqual(isWellFormedResponse({ ok: false, error: "no", added: 0, failed: 2 }), true);
+
+// Single-payload precheck: cookies drop first, then referrer/UA/filename;
+// a bare oversize URL is refused (null) before dispatch.
+{
+  const small = { cmd: "add_download", url: "https://ex.test/a.zip", cookies: "s=1" };
+  assert.deepStrictEqual(fitNativePayload(small), small);
+  const cookieHeavy = { cmd: "add_download", url: "https://ex.test/a.zip", cookies: "s=" + "a".repeat(300000), referrer: "https://ex.test/" };
+  const fitted = fitNativePayload(cookieHeavy);
+  assert.strictEqual(fitted.cookies, null);
+  assert.strictEqual(fitted.referrer, "https://ex.test/");
+  const urlHeavy = { cmd: "add_download", url: "https://ex.test/" + "a".repeat(300000) };
+  assert.strictEqual(fitNativePayload(urlHeavy), null);
+  const nameHeavy = { cmd: "add_download", url: "https://ex.test/a.zip", filename: "n".repeat(5000) };
+  assert.ok(fitNativePayload(nameHeavy).filename.length <= 1024);
 }
 
 console.log("protocol.test.js: ok");

@@ -6,12 +6,24 @@
   // for cookies or queue downloads. A compromised page renderer can at most trigger the
   // Alt+Click bypass.
   function isExtensionPage(sender, runtimeId, extensionBaseUrl) {
+    if (
+      !sender ||
+      sender.id !== runtimeId ||
+      sender.tab ||
+      typeof sender.url !== "string" ||
+      typeof extensionBaseUrl !== "string"
+    ) {
+      return false;
+    }
+    // Only the popup itself, not any extension page (options/about pages or a
+    // future page must not inherit cookie/batch rights). A query/fragment on
+    // the popup URL is fine; a different path that merely starts with
+    // "popup.html" (popup.html.evil, popup.html/…) is not.
+    const popupUrl = `${extensionBaseUrl}popup.html`;
     return (
-      !!sender &&
-      sender.id === runtimeId &&
-      !sender.tab &&
-      typeof sender.url === "string" &&
-      sender.url.startsWith(extensionBaseUrl)
+      sender.url === popupUrl ||
+      sender.url.startsWith(`${popupUrl}?`) ||
+      sender.url.startsWith(`${popupUrl}#`)
     );
   }
 

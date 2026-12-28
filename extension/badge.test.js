@@ -75,6 +75,7 @@ async function loadBackground(options = {}) {
     // LG-R17: optional scripted storage hooks (delay/fail individual calls).
     localGetHook: options.localGetHook || null,
     sessionSetHook: null,
+    sessionGetHook: options.sessionGetHook || null,
   };
   const baseLocal = storageArea(env.localStore);
   const baseSession = storageArea(env.sessionStore);
@@ -86,7 +87,8 @@ async function loadBackground(options = {}) {
         remove: baseLocal.remove,
       },
       session: {
-        get: baseSession.get,
+        get: async (keys) =>
+          env.sessionGetHook ? env.sessionGetHook(keys) : baseSession.get(keys),
         set: async (obj) => {
           if (env.sessionSetHook) await env.sessionSetHook(obj);
           return baseSession.set(obj);
@@ -664,6 +666,44 @@ async function main() {
     assert.strictEqual(env.sessionStore.badgeCount, 0);
     assert.strictEqual(getCalls, 3, "badge check must use the cached fallback read, not re-read");
   }
+  // Settings never load (cold worker + storage failure): the download is
+  // neither intercepted nor paused — it stays in Chrome untouched instead
+  // of being paused defensively on unknown settings.
+  {
+    const env = await loadBackground({
+      localGetHook: async () => {
+        throw new Error("storage unavailable");
+      },
+    });
+    await env.listeners.onCreated(downloadItem(1));
+    assert.deepStrictEqual(env.pauseCalls, [], "unknown settings must not pause");
+    assert.strictEqual(env.nativeCalls.length, 0, "unknown settings must not intercept");
+    assert.deepStrictEqual(env.resumeCalls, [], "nothing was paused, nothing to resume");
+  }
+  // LG-R22: a legacy string "false" for enabled stays off (Boolean("false")
+  // would re-enable interception), and the persisted alt-bypass record is
+  // read once per worker lifetime, not before every download.
+  {
+    const env = await loadBackground({ localStore: { enabled: "false" } });
+    await env.listeners.onCreated(downloadItem(1));
+    assert.deepStrictEqual(env.pauseCalls, [], 'stored "false" must not pause');
+    assert.strictEqual(env.nativeCalls.length, 0, 'stored "false" must not intercept');
+  }
+  {
+    let altBypassReads = 0;
+    const env = await loadBackground({
+      sessionGetHook: async (keys) => {
+        if (keys && typeof keys === "object" && "altBypass" in keys) {
+          altBypassReads += 1;
+        }
+        return {};
+      },
+    });
+    await env.listeners.onCreated(downloadItem(1));
+    await env.listeners.onCreated(downloadItem(2));
+    assert.strictEqual(env.nativeCalls.length, 2, "both downloads handed off");
+    assert.strictEqual(altBypassReads, 1, "alt-bypass session record read once");
+  }
   // LG-R17-006 lock: a settings change landing during the pause (version
   // moved) is picked up before the post-pause decision.
   {
@@ -836,6 +876,19 @@ async function main() {
     assert.strictEqual(pingResponse.ok, false);
     assert.strictEqual(pingResponse.protocol, 2);
     assert.match(pingResponse.error, /update the browser extension/);
+  }
+
+  // An invalid protocol field (string here; float/0/negative are covered
+  // in protocol.test.js) is rejected like a too-new one: the download
+  // stays in Chrome and is resumed, never erased as handed off.
+  for (const badProtocol of ["1", 1.5, 0, -1]) {
+    const env = await loadBackground({
+      nativeResponder: async () => ({ ok: true, protocol: badProtocol }),
+    });
+    await env.listeners.onCreated(downloadItem(1));
+    assert.strictEqual(env.eraseCalls.length, 0, `protocol ${String(badProtocol)} must not drop the browser download`);
+    assert.deepStrictEqual(env.resumeCalls, [1], `protocol ${String(badProtocol)} resumes Chrome`);
+    assert.strictEqual(env.badge.text, "ERR");
   }
 
   console.log("badge.test.js: ok");

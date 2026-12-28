@@ -637,6 +637,7 @@ fn stored_entry(name: &str, crc32: u32) -> RemoteZipEntry {
         uncompressed_size: 4,
         is_dir: false,
         is_symlink: false,
+        is_non_file: false,
         method: METHOD_STORED,
         local_header_offset: 0,
         flags: 0,
@@ -886,13 +887,17 @@ async fn crc_verified_existing_file_is_skipped_without_fetch() {
     crc.update(b"abcd");
     let entry = stored_entry("a.txt", crc.sum());
     let (_cancel_tx, cancel) = watch::channel(());
-    assert!(existing_file_matches_entry(
-        &dir,
-        dir.parent().unwrap(),
-        &dir.join("a.txt"),
-        &entry,
-        &cancel,
-    ));
+    assert_eq!(
+        existing_file_matches_entry(
+            &dir,
+            dir.parent().unwrap(),
+            &dir.join("a.txt"),
+            &entry,
+            None,
+            &cancel,
+        ),
+        Some(false)
+    );
     let planned: Vec<(&RemoteZipEntry, Option<&str>)> = vec![(&entry, None)];
     let destination = ExtractDestination {
         root: &dir,
@@ -932,13 +937,17 @@ async fn different_content_same_size_is_not_skipped() {
     crc.update(b"abcd");
     let entry = stored_entry("a.txt", crc.sum());
     let (_cancel_tx, cancel) = watch::channel(());
-    assert!(!existing_file_matches_entry(
-        &dir,
-        dir.parent().unwrap(),
-        &dir.join("a.txt"),
-        &entry,
-        &cancel,
-    ));
+    assert_eq!(
+        existing_file_matches_entry(
+            &dir,
+            dir.parent().unwrap(),
+            &dir.join("a.txt"),
+            &entry,
+            None,
+            &cancel,
+        ),
+        None
+    );
     let planned: Vec<(&RemoteZipEntry, Option<&str>)> = vec![(&entry, None)];
     let destination = ExtractDestination {
         root: &dir,
@@ -996,7 +1005,10 @@ fn remote_caps_reuse_local_consts_and_eocd_counts_precheck() {
         Err(RemoteZipError::TooManyEntries(50_000))
     ));
     record[32..40].copy_from_slice(&50_000u64.to_le_bytes());
-    assert_eq!(parse_zip64_eocd_record(&record).unwrap(), (4096, 512));
+    assert_eq!(
+        parse_zip64_eocd_record(&record).unwrap(),
+        (4096, 512, 50_000)
+    );
 
     // Normal EOCD with 50_001 entries is refused before any CD fetch/parse.
     let mut eocd = vec![0u8; 22];
@@ -1064,10 +1076,11 @@ fn a_file_created_during_the_stream_is_never_overwritten() {
     std::fs::write(dir.join("entry.txt"), b"user file").expect("plant user file");
     go_tx.send(()).expect("release stream");
     writer.join().expect("writer");
-    let published = consumer
+    let (published, motw_failed) = consumer
         .join()
         .expect("consumer")
         .expect("extraction succeeds");
+    assert!(!motw_failed);
     assert_eq!(
         std::fs::read(dir.join("entry.txt")).expect("user file"),
         b"user file",
@@ -1135,13 +1148,300 @@ fn locate_central_dir_reports_zip64_eocd_before_tail_window_and_parses_record() 
     record[0..4].copy_from_slice(b"PK\x06\x06");
     record[40..48].copy_from_slice(&512u64.to_le_bytes());
     record[48..56].copy_from_slice(&4096u64.to_le_bytes());
-    assert_eq!(parse_zip64_eocd_record(&record).unwrap(), (4096, 512));
+    assert_eq!(parse_zip64_eocd_record(&record).unwrap(), (4096, 512, 0));
 
     record[0..4].copy_from_slice(b"BAD!");
     assert!(matches!(
         parse_zip64_eocd_record(&record),
         Err(RemoteZipError::MalformedCentralDirectory)
     ));
+}
+
+#[test]
+fn suffix_tail_range_must_anchor_at_end_of_file() {
+    // File larger than the tail window: exactly the last TAIL_FETCH_BYTES.
+    let total = TAIL_FETCH_BYTES + 1000;
+    assert_eq!(
+        validate_suffix_tail_range(1000, total - 1, Some(total)).unwrap(),
+        TAIL_FETCH_BYTES
+    );
+    // File smaller than the window: the whole file, from offset 0.
+    assert_eq!(validate_suffix_tail_range(0, 99, Some(100)).unwrap(), 100);
+    // LG-R22: a server-capped anchored window (64 KiB) is accepted.
+    assert_eq!(
+        validate_suffix_tail_range(total - 65_536, total - 1, Some(total)).unwrap(),
+        65_536
+    );
+    // Window ending before EOF, a window too short for an EOCD, a `*`
+    // total and an empty file are refused: none is the anchored tail.
+    for (offset, end, total) in [
+        (0, TAIL_FETCH_BYTES - 1, Some(total)),
+        (total - 10, total - 1, Some(total)),
+        (0, 99, None),
+        (0, 0, Some(0)),
+    ] {
+        assert!(
+            matches!(
+                validate_suffix_tail_range(offset, end, total),
+                Err(RemoteZipError::InvalidContentRange)
+            ),
+            "offset {offset} end {end} total {total:?} must be refused"
+        );
+    }
+}
+
+/// Answers each connection with the next canned response (Connection:
+/// close), for multi-request flows like the suffix fallback.
+async fn spawn_sequence_server(
+    responses: Vec<Vec<u8>>,
+) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = tokio::spawn(async move {
+        for response in responses {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            let mut request = [0u8; 1024];
+            let _ = stream.read(&mut request).await;
+            let _ = stream.write_all(&response).await;
+            let _ = stream.shutdown().await;
+        }
+    });
+    (addr, handle)
+}
+
+fn canned(status: &str, content_range: Option<&str>, body_len: usize) -> Vec<u8> {
+    let range = content_range
+        .map(|value| format!("Content-Range: {value}\r\n"))
+        .unwrap_or_default();
+    let mut response = format!(
+        "HTTP/1.1 {status}\r\n{range}Content-Length: {body_len}\r\nConnection: close\r\n\r\n"
+    )
+    .into_bytes();
+    response.extend(std::iter::repeat_n(b'x', body_len));
+    response
+}
+
+#[tokio::test]
+async fn fetch_tail_falls_back_when_suffix_answer_cannot_be_anchored() {
+    // LG-R22: suffix answers that cannot be anchored — an early window, a
+    // `*` total, or `200` (suffix form ignored) — fall back to the
+    // explicit probe+window path; the EOCD search only ever runs over
+    // the anchored explicit tail, never over the suffix bytes.
+    for suffix_response in [
+        canned("206 Partial Content", Some("bytes 0-99/1000"), 100),
+        canned("206 Partial Content", Some("bytes 900-999/*"), 100),
+        canned("200 OK", None, 1000),
+    ] {
+        let (addr, server) = spawn_sequence_server(vec![
+            suffix_response,
+            canned("206 Partial Content", Some("bytes 0-0/1000"), 1),
+            canned("206 Partial Content", Some("bytes 0-999/1000"), 1000),
+        ])
+        .await;
+        let client = Client::new();
+        let (_cancel_tx, cancel) = watch::channel(());
+        let tail = fetch_tail(
+            &client,
+            &format!("http://{addr}/tail.zip"),
+            &HeaderMap::new(),
+            &cancel,
+        )
+        .await
+        .expect("explicit fallback anchors the tail");
+        assert_eq!(tail.offset, 0);
+        assert_eq!(tail.bytes.len(), 1000);
+        assert_eq!(tail.total, Some(1000));
+        server.abort();
+    }
+}
+
+#[test]
+fn central_dir_digital_signature_record_is_not_an_entry() {
+    // LG-R22: signed archives carry a PK\x05\x05 record after the file
+    // headers inside the declared CD size; it must not reject the whole
+    // listing, and the declared entry count still applies to entries.
+    let archive = build_sample_zip();
+    let total = archive.len() as u64;
+    let tail_start = total.saturating_sub(256);
+    let (cd_offset, cd_size) =
+        parse_central_dir_bounds(&archive[tail_start as usize..], tail_start).unwrap();
+    let cd = &archive[cd_offset as usize..(cd_offset + cd_size) as usize];
+    let mut signed = cd.to_vec();
+    signed.extend_from_slice(b"PK\x05\x05");
+    signed.extend_from_slice(&4u16.to_le_bytes());
+    signed.extend_from_slice(b"SIG!");
+    assert_eq!(
+        parse_entries_from_central_dir_declared(&signed, 3)
+            .unwrap()
+            .len(),
+        3
+    );
+    // A truncated signature record (declared length past the CD) and
+    // trailing bytes after it stay malformed.
+    let mut truncated = signed.clone();
+    truncated.truncate(truncated.len() - 2);
+    assert!(matches!(
+        parse_entries_from_central_dir_declared(&truncated, 3),
+        Err(RemoteZipError::MalformedCentralDirectory)
+    ));
+    let mut trailing = signed;
+    trailing.push(0);
+    assert!(matches!(
+        parse_entries_from_central_dir_declared(&trailing, 3),
+        Err(RemoteZipError::MalformedCentralDirectory)
+    ));
+}
+
+#[test]
+fn central_dir_entry_count_must_match_declared_count() {
+    let archive = build_sample_zip();
+    let total = archive.len() as u64;
+    let tail_start = total.saturating_sub(256);
+    let (cd_offset, cd_size) =
+        parse_central_dir_bounds(&archive[tail_start as usize..], tail_start).unwrap();
+    let cd = &archive[cd_offset as usize..(cd_offset + cd_size) as usize];
+
+    // Control: the declared count (3) parses; any other declared count is
+    // malformed, in both directions, and an empty directory only matches
+    // a declared-empty archive.
+    assert_eq!(
+        parse_entries_from_central_dir_declared(cd, 3)
+            .unwrap()
+            .len(),
+        3
+    );
+    for declared in [0, 2, 4] {
+        assert!(
+            matches!(
+                parse_entries_from_central_dir_declared(cd, declared),
+                Err(RemoteZipError::MalformedCentralDirectory)
+            ),
+            "declared {declared} against 3 parsed entries must be malformed"
+        );
+    }
+    assert!(
+        parse_entries_from_central_dir_declared(&[], 0)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(matches!(
+        parse_entries_from_central_dir_declared(&[], 1),
+        Err(RemoteZipError::MalformedCentralDirectory)
+    ));
+
+    // The EOCD-declared count flows through `locate_central_dir`: mutating
+    // it (this-disk and total) changes the declared count, and the real
+    // 3-entry directory then mismatches it.
+    let mut mutated = archive.clone();
+    let eocd = mutated.len() - 22;
+    mutated[eocd + 8..eocd + 10].copy_from_slice(&2u16.to_le_bytes());
+    mutated[eocd + 10..eocd + 12].copy_from_slice(&2u16.to_le_bytes());
+    let lookup = locate_central_dir(&mutated[tail_start as usize..], tail_start).unwrap();
+    let CentralDirLookup::Bounds {
+        declared_entries, ..
+    } = lookup
+    else {
+        panic!("expected Bounds, got {lookup:?}");
+    };
+    assert_eq!(declared_entries, 2);
+    assert!(matches!(
+        parse_entries_from_central_dir_declared(cd, declared_entries),
+        Err(RemoteZipError::MalformedCentralDirectory)
+    ));
+
+    // A this-disk count below the total (multi-disk) is malformed, as is
+    // the `u16::MAX` entry sentinel without a ZIP64 record behind it.
+    let mut multi_disk = archive.clone();
+    multi_disk[eocd + 8..eocd + 10].copy_from_slice(&2u16.to_le_bytes());
+    assert!(matches!(
+        locate_central_dir(&multi_disk[tail_start as usize..], tail_start),
+        Err(RemoteZipError::MalformedCentralDirectory)
+    ));
+    let mut sentinel = vec![0u8; 22];
+    sentinel[0..4].copy_from_slice(b"PK\x05\x06");
+    sentinel[8..10].copy_from_slice(&u16::MAX.to_le_bytes());
+    sentinel[10..12].copy_from_slice(&u16::MAX.to_le_bytes());
+    sentinel[12..16].copy_from_slice(&46u32.to_le_bytes());
+    assert!(matches!(
+        locate_central_dir(&sentinel, 0),
+        Err(RemoteZipError::MalformedCentralDirectory)
+    ));
+}
+
+#[test]
+fn zip64_declared_count_must_agree_with_eocd_and_central_dir() {
+    // ZIP64 EOCD record (56) + locator (20) + EOCD (22), all in the tail.
+    let build_tail = |eocd_entries: u16, zip64_entries: u64| {
+        let mut tail = vec![0u8; 98];
+        tail[0..4].copy_from_slice(b"PK\x06\x06");
+        tail[32..40].copy_from_slice(&zip64_entries.to_le_bytes());
+        tail[40..48].copy_from_slice(&92u64.to_le_bytes());
+        tail[48..56].copy_from_slice(&0u64.to_le_bytes());
+        tail[56..60].copy_from_slice(b"PK\x06\x07");
+        // Locator offset field (64..72) already points at record offset 0.
+        tail[76..80].copy_from_slice(b"PK\x05\x06");
+        tail[84..86].copy_from_slice(&eocd_entries.to_le_bytes());
+        tail[86..88].copy_from_slice(&eocd_entries.to_le_bytes());
+        tail[88..92].copy_from_slice(&u32::MAX.to_le_bytes());
+        tail[92..96].copy_from_slice(&u32::MAX.to_le_bytes());
+        tail
+    };
+
+    // Sentinel EOCD count: the ZIP64 count is the declared one.
+    let lookup = locate_central_dir(&build_tail(u16::MAX, 2), 0).unwrap();
+    assert!(matches!(
+        lookup,
+        CentralDirLookup::Bounds {
+            declared_entries: 2,
+            ..
+        }
+    ));
+    // Agreeing non-sentinel EOCD count is fine; a disagreeing one is not.
+    assert!(locate_central_dir(&build_tail(2, 2), 0).is_ok());
+    assert!(matches!(
+        locate_central_dir(&build_tail(3, 2), 0),
+        Err(RemoteZipError::MalformedCentralDirectory)
+    ));
+}
+
+#[tokio::test]
+async fn inspect_rejects_central_dir_count_mismatch() {
+    // End to end: an anchored tail whose EOCD declares 2 entries while the
+    // central directory in the same tail holds 3.
+    let mut archive = build_sample_zip();
+    let eocd = archive.len() - 22;
+    archive[eocd + 8..eocd + 10].copy_from_slice(&2u16.to_le_bytes());
+    archive[eocd + 10..eocd + 12].copy_from_slice(&2u16.to_le_bytes());
+    let mut response = format!(
+        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-{}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        archive.len() - 1,
+        archive.len(),
+        archive.len()
+    )
+    .into_bytes();
+    response.extend_from_slice(&archive);
+    let (addr, server) = spawn_one_shot_server(response).await;
+
+    let client = Client::new();
+    let (_cancel_tx, cancel) = watch::channel(());
+    let err = inspect_remote_zip(
+        &client,
+        &format!("http://{addr}/count.zip"),
+        &HeaderMap::new(),
+        &cancel,
+    )
+    .await
+    .expect_err("declared/parsed entry count mismatch must be refused");
+    assert!(
+        matches!(err, RemoteZipError::MalformedCentralDirectory),
+        "{err}"
+    );
+    server.abort();
 }
 
 #[test]
@@ -1159,6 +1459,7 @@ fn deflated_entry_surfaces_trailing_body_length_mismatch() {
         uncompressed_size: plain.len() as u64,
         is_dir: false,
         is_symlink: false,
+        is_non_file: false,
         method: METHOD_DEFLATE,
         local_header_offset: 0,
         flags: 0,
@@ -1385,9 +1686,11 @@ fn preview_over_cap_with_long_root_prefix_is_unselectable() {
 #[test]
 fn claim_write_target_dedupes_and_creates_the_placeholder() {
     let dir = temp_zip_dir("claim_verify");
-    let claimed = claim_write_target(&dir, &dir.join("a.txt"), &dir).expect("claim");
+    let (claimed, claimed_identity) =
+        claim_write_target(&dir, &dir.join("a.txt"), &dir).expect("claim");
     assert!(claimed.exists());
-    let claimed2 = claim_write_target(&dir, &dir.join("a.txt"), &dir).expect("second claim");
+    assert!(claimed_identity.is_some());
+    let (claimed2, _) = claim_write_target(&dir, &dir.join("a.txt"), &dir).expect("second claim");
     assert_ne!(claimed, claimed2);
     assert!(claimed2.exists());
     let _ = std::fs::remove_dir_all(&dir);
@@ -1427,4 +1730,81 @@ fn a_symlinked_dest_root_is_refused_before_writing() {
     );
     let _ = std::fs::remove_file(base.join("stem"));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn preview_marks_file_dir_collisions_and_non_files_unselectable() {
+    let mut dir_entry = stored_entry("a/", 0);
+    dir_entry.is_dir = true;
+    let file_at_dir = stored_entry("a", 0);
+    let below_file = stored_entry("a/b.txt", 0);
+    let mut fifo = stored_entry("pipe", 0);
+    fifo.is_non_file = true;
+    let mut bomb = stored_entry("bomb.bin", 0);
+    bomb.compressed_size = 100 * 1024;
+    bomb.uncompressed_size = 100 * 1024 * 1024;
+    let infos = preview_entry_infos(
+        &[
+            dir_entry,
+            file_at_dir,
+            below_file,
+            fifo.clone(),
+            bomb.clone(),
+        ],
+        0,
+    );
+    assert!(
+        infos[1].display_path.contains("(1)"),
+        "file at dir name deduped: {:?}",
+        infos[1]
+    );
+    assert_eq!(
+        infos[2].unselectable_reason,
+        Some("Path is below another file")
+    );
+    assert_eq!(infos[3].unselectable_reason, Some("Not a regular file"));
+    assert!(!fifo.is_selectable());
+    assert_eq!(
+        infos[4].unselectable_reason,
+        Some("Implausible expansion ratio")
+    );
+    assert!(!bomb.is_selectable());
+}
+
+#[test]
+fn selectable_and_preview_reason_never_disagree_on_mutated_entries() {
+    // Parser-fuzz invariant over entry metadata: is_selectable() is true
+    // exactly when the inherent preview reason is None.
+    let names = [
+        "a.txt",
+        "../evil",
+        "/abs",
+        "a//b",
+        "a\\b",
+        "",
+        "dir/",
+        "ok/name.bin",
+    ];
+    let mut state = 0x2545_f491u32;
+    let mut next = move || {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        state
+    };
+    for _ in 0..500 {
+        let mut entry = stored_entry(names[(next() as usize) % names.len()], next());
+        entry.is_dir = next() % 4 == 0;
+        entry.is_symlink = next() % 5 == 0;
+        entry.is_non_file = next() % 5 == 0;
+        entry.method = [METHOD_STORED, METHOD_DEFLATE, 99][(next() as usize) % 3];
+        entry.flags = if next() % 4 == 0 { FLAG_ENCRYPTED } else { 0 };
+        entry.compressed_size = u64::from(next() % 1_000_000);
+        entry.uncompressed_size = u64::from(next() % 200_000_000);
+        assert_eq!(
+            entry.is_selectable(),
+            inherent_unselectable_reason(&entry).is_none(),
+            "disagreement for {entry:?}"
+        );
+    }
 }

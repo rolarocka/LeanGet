@@ -38,6 +38,10 @@ fn item_for_hash(filename: &str) -> DownloadItem {
         sha256_error: None,
         extract_error: None,
         post_extract_done: false,
+        extracted_dir: None,
+        extracted_dir_identity: None,
+        recycle_pending: false,
+        recycle_error: None,
     }
 }
 
@@ -94,6 +98,51 @@ fn auto_extract_gate_requires_a_verified_match_when_hash_was_requested() {
     // Still pending blocks too: the predicate must require the verified verdict itself,
     // not rely on the hash step having settled it before the extract step.
     assert!(!allow_auto_extract(Some("abcd"), None, None));
+    // Inconsistent persisted state (stale verdict plus a recorded error)
+    // fails closed instead of extracting on the verdict alone.
+    assert!(!allow_auto_extract(
+        Some("abcd"),
+        Some(true),
+        Some("access denied")
+    ));
+}
+
+// Claim rollback deletes by ownership, not by name: a foreign file swapped
+// in at the placeholder name survives, a foreign marker protects both
+// names, and only the row's own placeholder+marker pair is unlinked.
+#[test]
+fn remove_own_claim_never_deletes_foreign_files() {
+    let dir = fresh_dir("remove_own_claim");
+    let mut item = item_for_hash("claimed.bin");
+    item.target_path = dir.join("claimed.bin");
+    let marker = DownloadEngine::claim_marker_for(&item.target_path);
+
+    // Own marker, but the placeholder was replaced by a foreign file.
+    fs::write(&item.target_path, b"foreign content").expect("foreign target");
+    fs::write(&marker, DownloadEngine::claim_marker_body(&item)).expect("own marker");
+    remove_own_claim(&item);
+    assert_eq!(
+        fs::read(&item.target_path).expect("foreign target kept"),
+        b"foreign content"
+    );
+    assert!(!marker.exists(), "own marker is still cleaned up");
+
+    // Foreign marker next to an empty placeholder: neither name is touched.
+    fs::write(&item.target_path, b"").expect("placeholder");
+    fs::write(&marker, b"user file").expect("foreign marker");
+    remove_own_claim(&item);
+    assert!(item.target_path.exists(), "placeholder kept");
+    assert_eq!(
+        fs::read(&marker).expect("foreign marker kept"),
+        b"user file"
+    );
+
+    // The row's own pair is removed.
+    fs::write(&marker, DownloadEngine::claim_marker_body(&item)).expect("own marker");
+    remove_own_claim(&item);
+    assert!(!item.target_path.exists(), "own placeholder removed");
+    assert!(!marker.exists(), "own marker removed");
+    let _ = fs::remove_dir_all(&dir);
 }
 
 // LG-006: a gate claimed while the finalization rename backs off on a
@@ -159,6 +208,7 @@ async fn finalize_abort_during_rename_backoff_returns_paused_and_keeps_part() {
         &final_flush_done,
         &running_rx,
         &|| {},
+        None,
     );
     release_holder.store(true, Ordering::SeqCst);
     holder.join().expect("holder thread");
@@ -378,6 +428,68 @@ fn startup_sweep_keeps_planted_symlink_claim_and_placeholder_targets() {
 
     let _ = fs::remove_file(&link_claim);
     let _ = fs::remove_file(&link_placeholder);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// A foreign file under the claim-marker name (no magic, or another row's
+// magic marker) must never be unlinked by the claim: the placeholder is
+// released and the claim deduplicates around it. Only this row's own stale
+// marker (magic + id + name) may be replaced in place.
+#[tokio::test]
+async fn claim_never_unlinks_a_foreign_marker_and_deduplicates_around_it() {
+    for (tag, marker_body) in [
+        ("foreign", "user data".to_string()),
+        (
+            "other_row",
+            format!("{CLAIM_MARKER_MAGIC}\nid=99\nname=payload.bin\n"),
+        ),
+    ] {
+        let dir = fresh_dir(&format!("claim_foreign_marker_{tag}"));
+        let engine = engine_for(&dir, |_| {});
+        let mut item = item_for_hash("payload.bin");
+        item.target_path = dir.join("payload.bin");
+        let marker = DownloadEngine::claim_marker_for(&item.target_path);
+        fs::write(&marker, &marker_body).expect("seed foreign marker");
+
+        let (claimed, _placeholder_id) = claim_final_target_on_disk(&engine.state, item)
+            .unwrap_or_else(|_| panic!("claim must dedup around a {tag} marker"));
+        assert_eq!(
+            claimed.target_path,
+            dir.join("payload (1).bin"),
+            "{tag} marker must push the claim to the deduped name"
+        );
+        assert_eq!(claimed.filename, "payload (1).bin");
+        assert_eq!(
+            fs::read_to_string(&marker).expect("foreign marker read"),
+            marker_body,
+            "a {tag} marker must stay byte-identical"
+        );
+        assert!(
+            !dir.join("payload.bin").exists(),
+            "the released placeholder must not linger"
+        );
+        assert!(
+            DownloadEngine::claim_marker_matches(
+                &DownloadEngine::claim_marker_for(&claimed.target_path),
+                &claimed
+            ),
+            "the deduped claim must carry this row's marker"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // Valid use: this row's own stale marker (crash after marker write,
+    // placeholder already gone) is replaced and the name is kept.
+    let dir = fresh_dir("claim_own_marker");
+    let engine = engine_for(&dir, |_| {});
+    let mut item = item_for_hash("payload.bin");
+    item.target_path = dir.join("payload.bin");
+    let marker = DownloadEngine::claim_marker_for(&item.target_path);
+    fs::write(&marker, DownloadEngine::claim_marker_body(&item)).expect("seed own marker");
+    let (claimed, _placeholder_id) =
+        claim_final_target_on_disk(&engine.state, item).unwrap_or_else(|_| panic!("own claim"));
+    assert_eq!(claimed.target_path, dir.join("payload.bin"));
+    assert!(DownloadEngine::claim_marker_matches(&marker, &claimed));
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -1926,10 +2038,11 @@ async fn finalize_on_disk_keeps_meta_on_metadata_error() {
         &final_flush_done,
         &running_rx,
         &|| {},
+        None,
     );
     match result {
         Err(TaskAbort::Failed(msg)) => assert!(
-            msg.contains("could not inspect part file"),
+            msg.contains("could not open part file"),
             "unexpected message: {msg}"
         ),
         _ => panic!("expected Failed on metadata error"),
@@ -1958,6 +2071,7 @@ async fn resume_gate_uses_fresh_part_len_not_the_pre_probe_snapshot() {
         total_bytes: Some(10),
         supports_ranges: true,
         segments: Vec::new(),
+        integrity: None,
     };
     assert!(
         resume_meta_matches_part_len(&meta, fresh_part_len_of(part_path.clone()).await),
@@ -2058,6 +2172,7 @@ async fn finalize_with_pause_claimed_publishes_nothing_and_keeps_part() {
         &final_flush_done,
         &pause_rx,
         &|| {},
+        None,
     );
     assert!(
         matches!(result, Err(TaskAbort::Paused)),
@@ -2119,6 +2234,7 @@ async fn finalize_pause_claimed_after_claim_publishes_nothing_and_keeps_part() {
             &final_flush_done,
             &pause_rx,
             &|| {},
+            None,
         )
     });
     // Give the finalize thread ample time to pass the initial checkpoint and
@@ -2226,6 +2342,7 @@ async fn finalize_persists_deduped_target_before_rename() {
         &final_flush_done,
         &running_rx,
         &hook,
+        None,
     );
     assert!(result.is_ok(), "finalize must succeed");
     assert_eq!(returned.target_path, deduped_path);

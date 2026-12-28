@@ -53,6 +53,59 @@ fn response_validator_missing_requires_the_same_kind_we_sent() {
     assert!(!response_validator_missing(None, None, None));
 }
 
+fn active_segment(downloaded: u64) -> Arc<ActiveSegment> {
+    Arc::new(ActiveSegment {
+        bounds: Mutex::new(SegmentBounds {
+            start: 0,
+            pos: downloaded,
+            end: 255,
+        }),
+        downloaded: Arc::new(AtomicU64::new(downloaded)),
+        len: Arc::new(AtomicU64::new(256)),
+    })
+}
+
+// RB-24 sibling case: the segment asking for a 206 may still be at zero
+// while a sibling has already committed bytes to the .part. The validator
+// requirement must trigger on the sibling's bytes, not only on the
+// requesting segment's own progress.
+#[test]
+fn any_segment_committed_covers_sibling_progress() {
+    assert!(!any_segment_committed(&[]));
+    assert!(!any_segment_committed(&[
+        active_segment(0),
+        active_segment(0)
+    ]));
+    // Own segment (first) at zero, sibling already committed.
+    assert!(any_segment_committed(&[
+        active_segment(0),
+        active_segment(10)
+    ]));
+    assert!(any_segment_committed(&[active_segment(1)]));
+}
+
+#[test]
+fn body_exceeds_declared_range_only_past_the_declared_end() {
+    // Declared range length 100: exactly filling it is fine, one byte
+    // more is a protocol error, however the bytes are chunked.
+    assert!(!body_exceeds_declared_range(0, 100, 100));
+    assert!(!body_exceeds_declared_range(99, 1, 100));
+    assert!(body_exceeds_declared_range(0, 101, 100));
+    assert!(body_exceeds_declared_range(100, 1, 100));
+    assert!(body_exceeds_declared_range(u64::MAX, 1, 100));
+}
+
+#[test]
+fn single_stream_exceeds_total_counts_pending_and_buffered_bytes() {
+    // Unknown total: never bounded.
+    assert!(!single_stream_exceeds_total(None, 10, 5, 5, 1_000));
+    // Committed 900 + in-flight 50 + buffered 49 + chunk 1 == total.
+    assert!(!single_stream_exceeds_total(Some(1_000), 900, 50, 49, 1));
+    assert!(single_stream_exceeds_total(Some(1_000), 900, 50, 49, 2));
+    assert!(single_stream_exceeds_total(Some(1_000), 1_000, 0, 0, 1));
+    assert!(single_stream_exceeds_total(Some(1_000), u64::MAX, 0, 0, 1));
+}
+
 #[tokio::test]
 async fn multi_segment_download_completes_and_cleans_meta() {
     let dir = std::env::temp_dir().join(format!("leanget_eng_multi_{}", std::process::id()));
@@ -1041,6 +1094,45 @@ async fn single_stream_length_mismatch_fails() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+// A chunked body longer than the probed total must abort as soon as it
+// crosses the total, not write the whole overlong body and fail at EOF:
+// the server hangs after the overlong chunk, so only the early abort can
+// finish this download, and the .part must never grow past the total.
+#[tokio::test]
+async fn single_stream_overlong_chunked_body_aborts_at_known_total() {
+    let dir = fresh_dir("overlong_chunked");
+    let handler: Handler = Arc::new(move |req: &ParsedReq| {
+        if req.method.eq_ignore_ascii_case("HEAD") {
+            return vec![Step::Write(head_ok(1000, ""))];
+        }
+        let body = payload(2000);
+        let mut out =
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n".to_vec();
+        out.extend_from_slice(format!("{:x}\r\n", body.len()).as_bytes());
+        out.extend_from_slice(&body);
+        out.extend_from_slice(b"\r\n");
+        vec![Step::Write(out), Step::Hang]
+    });
+    let (url, _log, server) = spawn_script_server(handler).await;
+    let engine = engine_for(&dir, |_| {});
+    let mut rx = engine.subscribe();
+    let id = add_url(&engine, &url);
+    let done = wait_within(&mut rx, id, is_final, 5)
+        .await
+        .expect("overlong chunked body must abort without waiting for EOF");
+    assert!(is_failed(&done.status), "{:?}", done.status);
+    assert!(!done.target_path.exists());
+    if let Ok(meta) = fs::metadata(&done.part_path) {
+        assert!(
+            meta.len() <= 1000,
+            ".part grew past the known total: {} bytes",
+            meta.len()
+        );
+    }
+    server.abort();
+    let _ = fs::remove_dir_all(&dir);
+}
+
 // E8 control: a chunked body matching the advertised total still completes.
 #[tokio::test]
 async fn single_stream_matching_length_completes() {
@@ -1304,6 +1396,107 @@ async fn overlong_206_body_is_capped_to_the_requested_range() {
     );
     assert!(!done.part_path.exists());
     assert!(!done.meta_path.exists());
+
+    server.abort();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// A body longer than the declared Content-Range end is a protocol error,
+// even when the surplus would exactly fill the segment: the declared
+// range is bytes <start>-<start+99>, but Content-Length and body run to
+// EOF. Accepting the surplus would splice undeclared bytes into the
+// .part; the download must fail and publish nothing.
+#[tokio::test]
+async fn body_longer_than_declared_content_range_fails() {
+    let dir = fresh_dir("long_declared_range");
+    let body = payload(100_000);
+    let total = body.len();
+    let handler: Handler = Arc::new(move |req: &ParsedReq| {
+        if req.method.eq_ignore_ascii_case("HEAD") {
+            return vec![Step::Write(head_ok(
+                total,
+                "Accept-Ranges: bytes\r\nETag: \"v1\"\r\n",
+            ))];
+        }
+        let (s, _e) = req.range().unwrap_or((0, total - 1));
+        let head = format!(
+            "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {}-{}/{}\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n",
+            total - s,
+            s,
+            s + 99,
+            total
+        )
+        .into_bytes();
+        vec![Step::Write(head), Step::Write(body[s..].to_vec())]
+    });
+    let (url, _log, server) = spawn_script_server(handler).await;
+    let engine = engine_for(&dir, |cfg| cfg.segments_per_download = 1);
+    let mut rx = engine.subscribe();
+    let id = add_url(&engine, &url);
+
+    let done = wait_within(&mut rx, id, is_final, 10)
+        .await
+        .expect("overlong declared-range download must finish");
+    assert!(is_failed(&done.status), "{:?}", done.status);
+    assert!(
+        !done.target_path.exists(),
+        "bytes past the declared Content-Range end must not publish a target"
+    );
+
+    server.abort();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// Fresh validatorless single segment: no ETag/Last-Modified anywhere, so
+// the ranged retry could splice a changed same-size file. The download
+// must restart as a rangeless single stream instead of issuing a Range
+// request, and still complete byte-identical.
+#[tokio::test]
+async fn validatorless_fresh_single_segment_uses_rangeless_single_stream() {
+    let dir = fresh_dir("validatorless_single");
+    let body = payload(100_000);
+    let total = body.len();
+    let handler: Handler = Arc::new(move |req: &ParsedReq| {
+        if req.method.eq_ignore_ascii_case("HEAD") {
+            return vec![Step::Write(head_ok(total, "Accept-Ranges: bytes\r\n"))];
+        }
+        if req.range().is_some() {
+            // A ranged answer here would let the old single-segment path
+            // complete; fail it so only the single-stream restart can.
+            return vec![Step::Write(
+                b"HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    .to_vec(),
+            )];
+        }
+        let mut out = head_ok(total, "");
+        // head_ok is a 200 head; reuse it as the GET response head.
+        out.extend_from_slice(&body);
+        vec![Step::Write(out)]
+    });
+    let (url, log, server) = spawn_script_server(handler).await;
+    let engine = engine_for(&dir, |cfg| cfg.segments_per_download = 1);
+    let mut rx = engine.subscribe();
+    let id = add_url(&engine, &url);
+
+    let done = wait_within(&mut rx, id, is_final, 10)
+        .await
+        .expect("validatorless single-segment download must finish");
+    assert!(
+        matches!(done.status, DownloadStatus::Completed),
+        "{:?}",
+        done.status
+    );
+    assert_eq!(fs::read(&done.target_path).expect("read target"), body);
+    let ranged_gets = log
+        .lock()
+        .expect("log")
+        .iter()
+        .filter(|req| req.method.eq_ignore_ascii_case("GET") && req.range().is_some())
+        .count();
+    assert_eq!(
+        ranged_gets, 0,
+        "no Range GET may be issued without a validator"
+    );
 
     server.abort();
     let _ = fs::remove_dir_all(&dir);
@@ -2027,20 +2220,20 @@ fn measure_attempt_header_setup() {
     );
 }
 #[test]
-fn validatorless_multisegment_falls_back_but_single_segment_does_not() {
-    assert!(validatorless_multisegment_fallback(None, 2, false));
-    assert!(validatorless_multisegment_fallback(Some("  "), 4, false));
-    assert!(!validatorless_multisegment_fallback(
-        Some("\"v1\""),
-        4,
-        false
-    ));
-    assert!(!validatorless_multisegment_fallback(None, 1, false));
-    assert!(!validatorless_multisegment_fallback(None, 0, false));
+fn validatorless_fresh_download_always_falls_back_to_single_stream() {
+    // Deliberately changed from the old multi-segment-only rule: a fresh
+    // single segment splices just the same on its retry after a
+    // mid-transfer drop, because no If-Range validator exists to prove
+    // the representation stayed the same. Segment count no longer
+    // matters; every fresh validatorless download restarts at byte 0 as
+    // a single stream.
+    assert!(validatorless_fresh_fallback(None, false));
+    assert!(validatorless_fresh_fallback(Some("  "), false));
+    assert!(!validatorless_fresh_fallback(Some("\"v1\""), false));
     // LG-004: resumed downloads keep the ranged path even without a
     // validator, so the strict total-conflict failure still fires.
-    assert!(!validatorless_multisegment_fallback(None, 4, true));
-    assert!(!validatorless_multisegment_fallback(Some("  "), 4, true));
+    assert!(!validatorless_fresh_fallback(None, true));
+    assert!(!validatorless_fresh_fallback(Some("  "), true));
 }
 
 #[test]

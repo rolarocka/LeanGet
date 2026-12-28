@@ -71,8 +71,8 @@ impl StatePersister {
         })
     }
 
-    pub fn mark_dirty(&self) {
-        self.writer.mark_dirty();
+    pub fn mark_dirty(&self) -> bool {
+        self.writer.mark_dirty()
     }
 
     pub fn flush(&self) -> Result<(), String> {
@@ -152,7 +152,13 @@ fn pending_post_processing(state: &EngineState) -> Vec<PendingPostProcessing> {
         .iter()
         .filter(|entry| state.items.iter().any(|item| item.id == entry.id))
         .cloned();
-    running.chain(deferred).collect()
+    // Dedup by id (running entry wins): a row both Finalizing and still in
+    // the deferred list must not be persisted — and resumed — twice.
+    let mut seen = std::collections::HashSet::new();
+    running
+        .chain(deferred)
+        .filter(|entry| seen.insert(entry.id))
+        .collect()
 }
 
 fn persist_snapshot(
@@ -169,14 +175,18 @@ fn persist_snapshot(
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         PersistedState {
-            // LG-R17-004: snapshot does not carry the marker; the save path
-            // stamps it on the stored clone.
+            // LG-R17-004: snapshot does not carry the markers; the save path
+            // stamps them on the stored clone.
             sealed_v1: false,
+            sealed_url_v1: false,
             // Persisted format stays owned rows; this deep clone runs on the
             // debounced persist path only, never on the 20 Hz ticker (LG-005).
+            state_version: crate::config::STATE_FORMAT_VERSION,
             items: guard.items.iter().map(|i| (**i).clone()).collect(),
             stats: guard.stats,
             post_processing: pending_post_processing(&guard),
+            extra: guard.persisted_extra.clone(),
+            load_blocked: guard.state_load_blocked,
         }
     };
     let result = {
@@ -289,6 +299,10 @@ mod tests {
                 sha256_error: None,
                 extract_error: None,
                 post_extract_done: false,
+                extracted_dir: None,
+                extracted_dir_identity: None,
+                recycle_pending: false,
+                recycle_error: None,
             }
         }
 

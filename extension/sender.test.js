@@ -34,4 +34,11 @@ assert.strictEqual(
 assert.strictEqual(isOwnExtensionSender(undefined, id), false);
 assert.strictEqual(isOwnExtensionSender({ tab: { id: 7 } }, id), false);
 
+// Only popup.html itself: other extension pages and lookalike paths refuse.
+assert.strictEqual(isExtensionPage({ id, url: `${base}popup.html?x=1` }, id, base), true);
+assert.strictEqual(isExtensionPage({ id, url: `${base}options.html` }, id, base), false);
+assert.strictEqual(isExtensionPage({ id, url: `${base}popup.html.evil` }, id, base), false);
+assert.strictEqual(isExtensionPage({ id, url: `${base}popup.html/extra` }, id, base), false);
+assert.strictEqual(isExtensionPage({ id, url: `${base}sub/popup.html` }, id, base), false);
+
 console.log("sender.test.js: ok");

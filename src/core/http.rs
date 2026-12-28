@@ -108,9 +108,8 @@ pub(in crate::core) enum RedirectError {
 /// and an https -> http hop is a downgrade (the signed query token would
 /// leak and the response could be tampered with in transit). Returns the
 /// `UnsupportedScheme` payload, or `None` when the hop may proceed (LG-008).
-/// Redirects to private/link-local hosts are accepted by design: the threat
-/// model is a user-pasted URL (GET/HEAD only), and the downgrade above is the
-/// privacy boundary that matters.
+/// Private/link-local redirect targets are rejected separately by
+/// [`redirect_private_host_rejection`].
 fn redirect_scheme_rejection(from: &reqwest::Url, to: &reqwest::Url) -> Option<String> {
     if !matches!(to.scheme(), "http" | "https") {
         return Some(to.scheme().to_string());
@@ -121,16 +120,35 @@ fn redirect_scheme_rejection(from: &reqwest::Url, to: &reqwest::Url) -> Option<S
     None
 }
 
-/// True when `host` is an IP literal in a non-public range: loopback
+/// True when `host` is in a non-public range: an IP literal in loopback
 /// (127.0.0.0/8, `::1`), RFC 1918 (10/8, 172.16/12, 192.168/16), link-local
 /// (169.254/16, fe80::/10), unique-local (fc00::/7), CGNAT (100.64/10), plus the
-/// unspecified/`this network` 0.0.0.0/8 and `::` forms. Hostnames (including
-/// `localhost` and `.local` names) return `false`: no DNS resolution is done
-/// here, so a public hostname that resolves (or rebinds) to a private address at
-/// fetch time is a documented accepted residual — reqwest resolves the name
-/// internally and there is no race-free way to pin that resolution here.
+/// unspecified/`this network` 0.0.0.0/8 and `::` forms — or a hostname that
+/// names the local machine/network without DNS: `localhost` and its
+/// subdomains (RFC 6761 loopback) and `*.local` mDNS names, matched
+/// case-insensitively and ignoring a trailing root dot. Other hostnames
+/// return `false`: no DNS resolution is done here, so a public hostname that
+/// resolves (or rebinds) to a private address at fetch time is a documented
+/// accepted residual — reqwest resolves the name internally and there is no
+/// race-free way to pin that resolution here.
 pub(in crate::core) fn is_private_or_linklocal_host(host: &str) -> bool {
     let host = host.trim();
+    // Local hostnames first: they never parse as IP literals, and a public
+    // redirect onto `localhost`/`*.local` reaches the LAN/loopback exactly
+    // like a private IP literal does.
+    let name = host.trim_end_matches('.');
+    if name.eq_ignore_ascii_case("localhost")
+        || name
+            .get(name.len().saturating_sub(".localhost".len())..)
+            .is_some_and(|suffix| suffix.eq_ignore_ascii_case(".localhost"))
+        || name
+            .get(name.len().saturating_sub(".local".len())..)
+            .is_some_and(|suffix| {
+                suffix.eq_ignore_ascii_case(".local") && name.len() > ".local".len()
+            })
+    {
+        return true;
+    }
     let inner = if host.len() >= 2 && host.starts_with('[') && host.ends_with(']') {
         &host[1..host.len() - 1]
     } else {
@@ -139,13 +157,26 @@ pub(in crate::core) fn is_private_or_linklocal_host(host: &str) -> bool {
     match inner.parse::<std::net::IpAddr>() {
         Ok(std::net::IpAddr::V4(ipv4)) => {
             let o = ipv4.octets();
+            // IANA special-purpose registry, complete: this-network,
+            // RFC1918, CGNAT, loopback, link-local, IETF protocol
+            // assignments 192.0.0.0/24 (except the public anycast
+            // 192.0.0.9/10), TEST-NET-1/2/3, 6to4 relay anycast
+            // 192.88.99.0/24, benchmarking 198.18.0.0/15, multicast
+            // 224.0.0.0/4, reserved 240.0.0.0/4 (incl. broadcast).
             o[0] == 0
                 || o[0] == 10
                 || o[0] == 127
                 || (o[0] == 100 && (64..=127).contains(&o[1]))
                 || (o[0] == 169 && o[1] == 254)
                 || (o[0] == 172 && (16..=31).contains(&o[1]))
+                || (o[0] == 192 && o[1] == 0 && o[2] == 0 && !matches!(o[3], 9 | 10))
+                || (o[0] == 192 && o[1] == 0 && o[2] == 2)
+                || (o[0] == 192 && o[1] == 88 && o[2] == 99)
                 || (o[0] == 192 && o[1] == 168)
+                || (o[0] == 198 && (o[1] == 18 || o[1] == 19))
+                || (o[0] == 198 && o[1] == 51 && o[2] == 100)
+                || (o[0] == 203 && o[1] == 0 && o[2] == 113)
+                || o[0] >= 224
         }
         Ok(std::net::IpAddr::V6(ipv6)) => {
             if ipv6.is_loopback() || ipv6.is_unspecified() {
@@ -168,16 +199,93 @@ pub(in crate::core) fn is_private_or_linklocal_host(host: &str) -> bool {
                     seg[7] & 0xff
                 ));
             }
-            // fe80::/10 link-local, fc00::/7 unique-local.
-            (seg[0] & 0xffc0) == 0xfe80 || (seg[0] & 0xfe00) == 0xfc00
+            // Translation prefixes embedding an IPv4 target inherit its
+            // verdict: NAT64 well-known 64:ff9b::/96 (last 32 bits),
+            // NAT64 local-use 64:ff9b:1::/48 (RFC 6052 embedding in
+            // segments 3-4), SIIT IPv4-translated ::ffff:0:0/96, and
+            // 6to4 2002::/16 (segments 1-2). A private embedded address
+            // reaches the LAN through the translator like the literal.
+            let embedded_private = |hi: u16, lo: u16| {
+                is_private_or_linklocal_host(&format!(
+                    "{}.{}.{}.{}",
+                    hi >> 8,
+                    hi & 0xff,
+                    lo >> 8,
+                    lo & 0xff
+                ))
+            };
+            if seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2..6] == [0, 0, 0, 0] {
+                return embedded_private(seg[6], seg[7]);
+            }
+            if seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2] == 0x0001 {
+                return embedded_private(seg[3], seg[4]);
+            }
+            if seg[..4] == [0, 0, 0, 0] && seg[4] == 0xffff && seg[5] == 0 {
+                return embedded_private(seg[6], seg[7]);
+            }
+            if seg[0] == 0x2002 {
+                return embedded_private(seg[1], seg[2]);
+            }
+            // IPv4-embedding forms inherit the embedded verdict:
+            // NAT64 64:ff9b::/96, 6to4 2002::/16 (v4 in bits 16-48),
+            // Teredo 2001:0000::/32 (server v4 in bits 32-64),
+            // v4-translated ::ffff:0:0/96.
+            let embedded_v4 = if seg[0] == 0x0064
+                && seg[1] == 0xff9b
+                && seg[2] == 0
+                && seg[3] == 0
+                && seg[4] == 0
+                && seg[5] == 0
+            {
+                Some((seg[6], seg[7]))
+            } else if seg[0] == 0x2002 {
+                Some((seg[1], seg[2]))
+            } else if seg[0] == 0x2001 && seg[1] == 0 {
+                Some((seg[2], seg[3]))
+            } else if seg[0] == 0
+                && seg[1] == 0
+                && seg[2] == 0
+                && seg[3] == 0
+                && seg[4] == 0xffff
+                && seg[5] == 0
+            {
+                Some((seg[6], seg[7]))
+            } else {
+                None
+            };
+            if let Some((hi, lo)) = embedded_v4 {
+                return is_private_or_linklocal_host(&format!(
+                    "{}.{}.{}.{}",
+                    hi >> 8,
+                    hi & 0xff,
+                    lo >> 8,
+                    lo & 0xff
+                ));
+            }
+            // fe80::/10 link-local, fc00::/7 unique-local, fec0::/10
+            // site-local (deprecated), ff00::/8 multicast, 100::/64
+            // discard-only, 2001:db8::/32 documentation, 2001:10::/28 +
+            // 2001:20::/28 ORCHID, 64:ff9b:1::/48 local NAT64,
+            // 5f00::/16 SRv6 SIDs.
+            (seg[0] & 0xffc0) == 0xfe80
+                || (seg[0] & 0xfe00) == 0xfc00
+                || (seg[0] & 0xffc0) == 0xfec0
+                || (seg[0] & 0xff00) == 0xff00
+                || (seg[0] == 0x0100 && seg[1] == 0 && seg[2] == 0 && seg[3] == 0)
+                || (seg[0] == 0x2001 && seg[1] == 0x0db8)
+                || (seg[0] == 0x2001 && (seg[1] & 0xfff0) == 0x0010)
+                || (seg[0] == 0x2001 && (seg[1] & 0xfff0) == 0x0020)
+                || (seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2] == 0x0001)
+                || seg[0] == 0x5f00
         }
         Err(_) => false,
     }
 }
 
-/// Rejection for one redirect hop to a private/link-local IP-literal host when the
-/// ORIGINAL request host was public. The extension-side RB-35 check runs once on the
-/// initial URL, so without this a public URL could redirect LeanGet's native fetcher
+/// Rejection for one redirect hop to a private/link-local host (IP literal,
+/// `localhost`, or `*.local`) when the ORIGINAL request host was public. The
+/// extension-side RB-35 check runs once on the initial URL, so without this a
+/// public URL could redirect LeanGet's native fetcher
 /// onto the LAN/loopback. An originally private host keeps today's behaviour (direct
 /// LAN downloads, and hops between private targets, stay possible). Returns the target
 /// host, or `None` when the hop may proceed.
@@ -463,8 +571,10 @@ pub(in crate::core) fn header_value_is_valid(value: &str) -> bool {
     reqwest::header::HeaderValue::from_str(value).is_ok()
 }
 
-/// Percent-decodes one URL component (username/password) back to its raw bytes as text.
-fn percent_decode_component(input: &str) -> String {
+/// Percent-decodes one URL component (username/password) back to its raw
+/// bytes. Bytes, not text: a non-UTF-8 credential byte (`%FF`) must reach
+/// the Basic value unchanged instead of as a lossy U+FFFD replacement.
+fn percent_decode_component(input: &str) -> Vec<u8> {
     let bytes = input.as_bytes();
     let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -481,7 +591,7 @@ fn percent_decode_component(input: &str) -> String {
             i += 1;
         }
     }
-    String::from_utf8_lossy(&out).into_owned()
+    out
 }
 
 /// Standard-alphabet base64 with padding (for the single `Authorization: Basic` value).
@@ -522,12 +632,10 @@ pub(in crate::core) fn strip_url_userinfo(parsed: &mut Url) -> Option<String> {
     if username.is_empty() && password.is_none() {
         return None;
     }
-    let credentials = format!(
-        "{}:{}",
-        percent_decode_component(&username),
-        percent_decode_component(password.as_deref().unwrap_or(""))
-    );
-    Some(format!("Basic {}", base64_encode(credentials.as_bytes())))
+    let mut credentials = percent_decode_component(&username);
+    credentials.push(b':');
+    credentials.extend(percent_decode_component(password.as_deref().unwrap_or("")));
+    Some(format!("Basic {}", base64_encode(&credentials)))
 }
 
 /// Splits a stored URL into its persistable, comparable form plus the memory-only
@@ -742,6 +850,9 @@ pub(in crate::core) fn referer_for_request(referrer: &str, request_url: &str) ->
     }
     let _ = parsed.set_username("");
     let _ = parsed.set_password(None);
+    // A fragment is never sent on the wire by a browser; forwarding it in
+    // Referer would leak whatever token the page URL carried there.
+    parsed.set_fragment(None);
     if same_origin(parsed.as_str(), request_url) {
         Some(parsed.to_string())
     } else {
@@ -904,6 +1015,28 @@ fn is_rate_limited_probe_error(msg: &str) -> bool {
 /// on a 206) is fresher than the HEAD `Content-Length` and wins; validators keep preferring
 /// HEAD, which carried the original response's identity.
 fn merge_probe_results(head: ProbeResult, probe: ProbeResult) -> ProbeResult {
+    // Identity conflict: HEAD and the confirmation GET described different
+    // representations (validator or total disagree where both are known).
+    // Mixing HEAD's validator with the GET's total would build segments /
+    // resume gates for a file that never existed; the GET is fresher and
+    // is the body source, so its identity wins wholesale.
+    let validator_conflict = matches!(
+        (&head.etag, &probe.etag),
+        (Some(head_etag), Some(probe_etag)) if head_etag != probe_etag
+    ) || matches!(
+        (&head.last_modified, &probe.last_modified),
+        (Some(head_lm), Some(probe_lm)) if head_lm != probe_lm
+    );
+    let total_conflict = matches!(
+        (head.total_bytes, probe.total_bytes),
+        (Some(head_total), Some(probe_total)) if head_total != probe_total
+    );
+    if validator_conflict || total_conflict {
+        return ProbeResult {
+            supports_ranges: false,
+            ..probe
+        };
+    }
     ProbeResult {
         final_url: probe.final_url,
         total_bytes: probe.total_bytes.or(head.total_bytes),
@@ -934,28 +1067,38 @@ impl DownloadEngine {
 
         let client = self.transfer_http_client();
         let mut cancel = cancel_rx.clone();
-        tokio::select! {
-            biased;
-            _ = cancel.changed() => match *cancel.borrow() {
-                StopReason::Pause => Err(TaskAbort::Paused),
-                StopReason::CancelRemove => Err(TaskAbort::Removed),
-                StopReason::Running | StopReason::CancelPostProcessing => {
-                    Err(TaskAbort::Failed(
-                        "download stop state changed unexpectedly".to_string(),
-                    ))
-                }
-            },
-            result = tokio::time::timeout(
-                self.header_timeout,
-                send_with_origin_guarded_redirects(&client, request),
-            ) => {
-                match result {
-                    Ok(Ok(response)) => Ok(response),
-                    Ok(Err(err)) => Err(TaskAbort::Failed(err.to_string())),
-                    Err(_) => Err(TaskAbort::Failed(format!(
-                        "request header timeout after {}s",
-                        self.header_timeout.as_secs()
-                    ))),
+        // Only Pause/CancelRemove stop a transfer. A transition to Running
+        // or CancelPostProcessing (or a dropped sender) must not fail a
+        // legitimately in-flight request, so those wakeups re-enter the
+        // select instead of resolving it. The request future is pinned
+        // outside the loop so re-entering never restarts it.
+        let request = send_with_origin_guarded_redirects(&client, request);
+        tokio::pin!(request);
+        let deadline = tokio::time::Instant::now() + self.header_timeout;
+        let mut cancel_alive = true;
+        loop {
+            tokio::select! {
+                biased;
+                changed = cancel.changed(), if cancel_alive => {
+                    if changed.is_err() {
+                        cancel_alive = false;
+                        continue;
+                    }
+                    match *cancel.borrow() {
+                        StopReason::Pause => return Err(TaskAbort::Paused),
+                        StopReason::CancelRemove => return Err(TaskAbort::Removed),
+                        StopReason::Running | StopReason::CancelPostProcessing => continue,
+                    }
+                },
+                result = tokio::time::timeout_at(deadline, &mut request) => {
+                    return match result {
+                        Ok(Ok(response)) => Ok(response),
+                        Ok(Err(err)) => Err(TaskAbort::Failed(err.to_string())),
+                        Err(_) => Err(TaskAbort::Failed(format!(
+                            "request header timeout after {}s",
+                            self.header_timeout.as_secs()
+                        ))),
+                    };
                 }
             }
         }
@@ -1032,18 +1175,32 @@ impl DownloadEngine {
                         // second failure keeps the HEAD result.
                         self.record_host_throttle(&head_probe.final_url, 1);
                         let mut cancel = cancel_rx.clone();
-                        tokio::select! {
-                            biased;
-                            _ = cancel.changed() => match *cancel.borrow() {
-                                StopReason::Pause => return Err(TaskAbort::Paused),
-                                StopReason::CancelRemove => return Err(TaskAbort::Removed),
-                                StopReason::Running | StopReason::CancelPostProcessing => {
-                                    return Err(TaskAbort::Failed(
-                                        "download stop state changed unexpectedly".to_string(),
-                                    ));
-                                }
-                            },
-                            _ = tokio::time::sleep(rate_limit_delay(None, 0)) => {}
+                        // Running/CancelPostProcessing transitions (or a
+                        // dropped sender) do not stop the wait; only
+                        // Pause/CancelRemove do.
+                        let deadline = tokio::time::Instant::now() + rate_limit_delay(None, 0);
+                        let mut cancel_alive = true;
+                        loop {
+                            tokio::select! {
+                                biased;
+                                changed = cancel.changed(), if cancel_alive => {
+                                    if changed.is_err() {
+                                        cancel_alive = false;
+                                        continue;
+                                    }
+                                    match *cancel.borrow() {
+                                        StopReason::Pause => {
+                                            return Err(TaskAbort::Paused);
+                                        }
+                                        StopReason::CancelRemove => {
+                                            return Err(TaskAbort::Removed);
+                                        }
+                                        StopReason::Running
+                                        | StopReason::CancelPostProcessing => continue,
+                                    }
+                                },
+                                _ = tokio::time::sleep_until(deadline) => break,
+                            }
                         }
                         match self
                             .range_probe(item, Some(&head_probe.final_url), cancel_rx)
@@ -1128,7 +1285,16 @@ impl DownloadEngine {
         // A Content-Range on a 200 is not authoritative for the total
         // (the lax parse would accept any `x/<n>`); only 206/416
         // responses carry a meaningful range total.
-        let total_from_range = if status == StatusCode::OK {
+        // A 206 answer to `Range: bytes=0-0` must actually start at 0:
+        // a range starting elsewhere proves nothing about this
+        // representation's start and must not bless ranged resume.
+        let range_start_ok = status != StatusCode::PARTIAL_CONTENT
+            || headers
+                .get(CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok())
+                .and_then(parse_content_range)
+                .is_some_and(|(start, end, _)| start == 0 && end == 0);
+        let total_from_range = if status == StatusCode::OK || !range_start_ok {
             None
         } else {
             headers
@@ -1147,6 +1313,7 @@ impl DownloadEngine {
             }
         });
         let supports_ranges = status == StatusCode::PARTIAL_CONTENT
+            && range_start_ok
             && total_bytes.is_some_and(|n| n >= MULTI_SEGMENT_MIN_BYTES);
 
         Ok(ProbeResult {

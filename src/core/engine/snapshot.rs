@@ -66,7 +66,9 @@ pub(super) fn stable_eta_secs(
     if estimate.is_none() && ctrl.eta_shown.is_some_and(|secs| secs <= 0.0) {
         ctrl.eta_shown = None;
     }
-    ctrl.eta_shown.map(|secs| secs.round() as u64)
+    // Bytes remain, so the display never rounds down to "ETA 0s":
+    // ceil, with a floor of one second.
+    ctrl.eta_shown.map(|secs| (secs.ceil() as u64).max(1))
 }
 
 impl DownloadEngine {
@@ -247,6 +249,7 @@ pub(super) fn build_snapshot(state: &EngineState, speed_limit_bps: u64) -> Engin
     // capacity 8 covers that with headroom and never scans the full item list.
     let mut active_speeds: Vec<(DownloadId, u64)> = Vec::with_capacity(state.active.len().min(8));
     let mut active_eta_max: Option<u64> = None;
+    let mut active_eta_unknown = false;
     let mut sum_downloaded = 0u64;
     let mut sum_total = 0u64;
     let mut any_paused = false;
@@ -261,8 +264,21 @@ pub(super) fn build_snapshot(state: &EngineState, speed_limit_bps: u64) -> Engin
             any_running = true;
             active_speeds.push((item.id, item.speed_bps));
             total_speed_bps = total_speed_bps.saturating_add(item.speed_bps);
-            if let Some(eta) = item.eta_secs {
-                active_eta_max = Some(active_eta_max.map_or(eta, |m| m.max(eta)));
+            // Aggregate ETA is only honest when every transferring row has
+            // one. A Finalizing row's stored 0 must not turn a mixed
+            // "one finishing, one unknown" state into "ETA 0s", and a
+            // probing/warming-up row makes the total unknown, not the max
+            // of the rows that happen to have an estimate.
+            if matches!(
+                item.status,
+                DownloadStatus::Probing | DownloadStatus::Downloading
+            ) {
+                match item.eta_secs {
+                    Some(eta) => {
+                        active_eta_max = Some(active_eta_max.map_or(eta, |m| m.max(eta)));
+                    }
+                    None => active_eta_unknown = true,
+                }
             }
             if let Some(total) = item.total_bytes {
                 sum_total = sum_total.saturating_add(total);
@@ -297,7 +313,11 @@ pub(super) fn build_snapshot(state: &EngineState, speed_limit_bps: u64) -> Engin
         total_speed_bps,
         active_count,
         active_speeds,
-        active_eta_max,
+        active_eta_max: if active_eta_unknown {
+            None
+        } else {
+            active_eta_max
+        },
         running_tasks: state.active.len(),
         aggregate_progress,
         speed_limit_bps,

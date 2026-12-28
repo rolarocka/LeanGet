@@ -102,3 +102,199 @@ fn file_information_of(file: &File) -> std::io::Result<BY_HANDLE_FILE_INFORMATIO
         .map_err(std::io::Error::from)?;
     Ok(info)
 }
+
+/// Identity of a directory object: volume serial + file index. Two opens of
+/// the same directory (through any junction spelling) share it; a swapped
+/// junction or a renamed-away-and-recreated folder does not.
+pub(crate) type DirIdentity = (u32, u32, u32);
+
+/// An open handle anchoring a target directory. The share mode grants read
+/// and write but NOT delete, so while the anchor lives the directory itself
+/// cannot be renamed or deleted out from under a claim/rename/delete
+/// sequence — an ancestor junction swap or folder rename mid-finalize
+/// fails at the OS instead of silently redirecting the operation into a
+/// foreign folder. The junction (if any) is followed on open, so the
+/// identity is the real directory's.
+pub(crate) struct DirAnchor {
+    // Held purely for its share-mode semantics (deny-delete on the dir).
+    _file: File,
+    identity: DirIdentity,
+    final_path: String,
+}
+
+impl DirAnchor {
+    pub(crate) fn identity(&self) -> DirIdentity {
+        self.identity
+    }
+
+    pub(crate) fn final_path(&self) -> &str {
+        &self.final_path
+    }
+
+    /// True when `path` still names this same directory object.
+    pub(crate) fn still_names(&self, path: &std::path::Path) -> bool {
+        dir_identity(path).is_some_and(|identity| identity == self.identity)
+    }
+}
+
+pub(crate) fn open_dir_anchor(path: &std::path::Path) -> std::io::Result<DirAnchor> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0)
+        .open(path)?;
+    let identity = file_id_of(&file)?;
+    let final_path = final_path_of(&file).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "could not resolve the target directory's final path",
+        )
+    })?;
+    Ok(DirAnchor {
+        _file: file,
+        identity,
+        final_path,
+    })
+}
+
+/// Identity of the directory `path` currently names, or `None` when it
+/// cannot be opened/resolved (missing, renamed away, not a directory).
+/// The probe handle is dropped immediately; use [`open_dir_anchor`] to
+/// hold the directory still across a critical section.
+pub(crate) fn dir_identity(path: &std::path::Path) -> Option<DirIdentity> {
+    open_dir_anchor(path).ok().map(|anchor| anchor.identity)
+}
+
+/// NT-namespace spelling of an absolute Win32 path for `FileRenameInfo`
+/// (`\??\C:\...`, `\??\UNC\server\share\...`). `None` for relative or
+/// device paths, which handle-rename must never guess at.
+fn nt_rename_path(path: &std::path::Path) -> Option<String> {
+    let text = path.to_str()?;
+    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        return Some(format!(r"\??\UNC\{rest}"));
+    }
+    if let Some(rest) = text.strip_prefix(r"\\?\") {
+        return Some(format!(r"\??\{rest}"));
+    }
+    if let Some(rest) = text.strip_prefix(r"\\") {
+        // Plain UNC \\server\share\... (device \\.\ and \\?\ handled above;
+        // a leading \\.\ must not become a rename target).
+        if rest.starts_with(r".\") {
+            return None;
+        }
+        return Some(format!(r"\??\UNC\{rest}"));
+    }
+    let bytes = text.as_bytes();
+    if bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/')
+    {
+        return Some(format!(r"\??\{}", text.replace('/', "\\")));
+    }
+    None
+}
+
+/// Renames the file behind `file` to `new_path` through the handle itself
+/// (`FileRenameInfo`), so the object renamed is provably the one the
+/// caller verified — a name swapped in after the identity check is left
+/// untouched instead of being published. With `replace == false` an
+/// existing target (foreign file planted in the gap) fails the rename
+/// instead of being overwritten. `file` needs `DELETE` access.
+pub(crate) fn rename_via_handle(
+    file: &File,
+    new_path: &std::path::Path,
+    replace: bool,
+) -> std::io::Result<()> {
+    use windows::Win32::Storage::FileSystem::{FILE_RENAME_INFO, FileRenameInfo};
+    let nt_path = nt_rename_path(new_path).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "rename target is not an absolute disk or UNC path",
+        )
+    })?;
+    let name: Vec<u16> = nt_path.encode_utf16().collect();
+    let name_offset = std::mem::offset_of!(FILE_RENAME_INFO, FileName);
+    let total = name_offset + name.len() * std::mem::size_of::<u16>();
+    let mut buffer = vec![0u8; total];
+    // SAFETY: `buffer` is zeroed and sized for FILE_RENAME_INFO plus the
+    // full UTF-16 name; the header fields are written through the typed
+    // pointer and the name copied into the trailing array slot. The buffer
+    // outlives the call below.
+    unsafe {
+        let info = buffer.as_mut_ptr().cast::<FILE_RENAME_INFO>();
+        (*info).Anonymous.ReplaceIfExists = replace;
+        (*info).RootDirectory = HANDLE::default();
+        (*info).FileNameLength = (name.len() * std::mem::size_of::<u16>()) as u32;
+        std::ptr::copy_nonoverlapping(
+            name.as_ptr(),
+            buffer.as_mut_ptr().add(name_offset).cast::<u16>(),
+            name.len(),
+        );
+    }
+    // SAFETY: `file` is a valid open handle with DELETE access owned by the
+    // caller; `buffer` holds a fully initialized FILE_RENAME_INFO of
+    // `total` bytes for the call duration.
+    unsafe {
+        SetFileInformationByHandle(
+            HANDLE(file.as_raw_handle()),
+            FileRenameInfo,
+            buffer.as_ptr().cast(),
+            total as u32,
+        )
+    }
+    .map_err(std::io::Error::from)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nt_rename_path_covers_disk_unc_and_verbatim() {
+        assert_eq!(
+            nt_rename_path(std::path::Path::new(r"C:\Downloads\a.zip")).as_deref(),
+            Some(r"\??\C:\Downloads\a.zip")
+        );
+        assert_eq!(
+            nt_rename_path(std::path::Path::new(r"\\nas\share\a.zip")).as_deref(),
+            Some(r"\??\UNC\nas\share\a.zip")
+        );
+        assert_eq!(
+            nt_rename_path(std::path::Path::new(r"\\?\C:\Downloads\a.zip")).as_deref(),
+            Some(r"\??\C:\Downloads\a.zip")
+        );
+        assert_eq!(
+            nt_rename_path(std::path::Path::new(r"\\?\UNC\nas\share\a.zip")).as_deref(),
+            Some(r"\??\UNC\nas\share\a.zip")
+        );
+        assert_eq!(
+            nt_rename_path(std::path::Path::new(r"relative\a.zip")),
+            None
+        );
+        assert_eq!(
+            nt_rename_path(std::path::Path::new(r"\\.\PhysicalDrive0")),
+            None
+        );
+    }
+
+    #[test]
+    fn dir_anchor_identity_survives_reopen_and_rejects_other_dirs() {
+        let base = std::env::temp_dir().join(format!("leanget_anchor_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let one = base.join("one");
+        let two = base.join("two");
+        std::fs::create_dir_all(&one).expect("one");
+        std::fs::create_dir_all(&two).expect("two");
+        let anchor = open_dir_anchor(&one).expect("anchor");
+        assert!(anchor.still_names(&one));
+        assert!(!anchor.still_names(&two));
+        assert_eq!(dir_identity(&one), Some(anchor.identity()));
+        drop(anchor);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}

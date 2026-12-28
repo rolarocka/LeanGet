@@ -19,6 +19,10 @@ const DEFAULT_SETTINGS = {
 };
 
 let altBypass = null; // { tabId, url, until } from the Alt+Clicked link
+// LG-R22: set once the persisted record was read (or written) this worker
+// lifetime. Without it, a null RAM record re-read session storage before
+// EVERY download decision, delaying the pause of fast downloads.
+let altBypassLoaded = false;
 // LG-R17-005: the bypass also lives in session storage so it survives an MV3
 // service-worker restart inside its 3 s window; eligibility.js re-checks
 // tab/url/expiry on every decision, so a stale record can never widen it.
@@ -41,9 +45,10 @@ function validAltBypassRecord(value) {
 // An expired record is dropped from storage; a tab/url mismatch is NOT dropped
 // here — eligibility decides per download, exactly as for the RAM record.
 async function loadPersistedAltBypass() {
-  if (altBypass) return altBypass;
+  if (altBypass || altBypassLoaded) return altBypass;
   try {
     const stored = await chrome.storage.session.get({ [ALT_BYPASS_KEY]: null });
+    altBypassLoaded = true;
     const record = stored ? stored[ALT_BYPASS_KEY] : null;
     if (validAltBypassRecord(record)) {
       if (record.until <= Date.now()) {
@@ -67,17 +72,28 @@ let cachedSettings = null;
 // refresh or `storage.onChanged` update.
 let settingsVersion = 0;
 
+// Legacy stored booleans may be strings ("false" from an old popup/build):
+// Boolean("false") is true, which would silently re-enable interception.
+function storedBoolean(value, fallback) {
+  if (value === undefined) return fallback;
+  if (typeof value === "string") {
+    const normalized = value.trim().toLowerCase();
+    return normalized !== "false" && normalized !== "0" && normalized !== "";
+  }
+  return Boolean(value);
+}
+
 async function getSettings() {
   const stored = await chrome.storage.local.get(DEFAULT_SETTINGS);
   const disabledSites = Array.isArray(stored.disabledSites)
     ? stored.disabledSites.filter((s) => typeof s === "string" && s.length > 0)
     : [];
   return {
-    enabled: Boolean(stored.enabled),
-    badgeFeedback:
-      stored.badgeFeedback === undefined
-        ? DEFAULT_SETTINGS.badgeFeedback
-        : Boolean(stored.badgeFeedback),
+    enabled: storedBoolean(stored.enabled, DEFAULT_SETTINGS.enabled),
+    badgeFeedback: storedBoolean(
+      stored.badgeFeedback,
+      DEFAULT_SETTINGS.badgeFeedback
+    ),
     // LG-R18-008: shared parser/fallback with the popup (invalid stored value -> default 1 MB).
     minSizeMB: LeanGetEligibility.parseMinSizeMB(stored.minSizeMB) ?? LeanGetEligibility.DEFAULT_MIN_SIZE_MB,
     disabledSites,
@@ -147,16 +163,16 @@ chrome.storage.onChanged.addListener((changes, area) => {
   // A removed key (`newValue === undefined`) falls back to the same default
   // `getSettings()` would merge in, instead of reading as false/0.
   if ("enabled" in changes) {
-    next.enabled =
-      changes.enabled.newValue === undefined
-        ? DEFAULT_SETTINGS.enabled
-        : Boolean(changes.enabled.newValue);
+    next.enabled = storedBoolean(
+      changes.enabled.newValue,
+      DEFAULT_SETTINGS.enabled
+    );
   }
   if ("badgeFeedback" in changes) {
-    next.badgeFeedback =
-      changes.badgeFeedback.newValue === undefined
-        ? DEFAULT_SETTINGS.badgeFeedback
-        : Boolean(changes.badgeFeedback.newValue);
+    next.badgeFeedback = storedBoolean(
+      changes.badgeFeedback.newValue,
+      DEFAULT_SETTINGS.badgeFeedback
+    );
   }
   if ("minSizeMB" in changes) {
     // LG-R18-008: same shared fallback as getSettings() (removed/invalid -> default).
@@ -265,6 +281,13 @@ async function gatherCookies(url, storeContext = {}) {
 }
 
 async function sendNative(payload, timeoutMs = NATIVE_TIMEOUT_MS) {
+  // Precheck before dispatch: shrink an oversize single message (cookies
+  // first) or refuse definitively, so Chrome's paused copy can resume
+  // instead of stranding on an ambiguous post-dispatch host error.
+  const fitted = LeanGetProtocol.fitNativePayload(LeanGetProtocol.withVersion(payload));
+  if (fitted === null) {
+    return { ok: false, error: "Download URL exceeds LeanGet's message size limit" };
+  }
   let timer;
   try {
     // A wedged host/app must not leave callers (and a paused browser download) waiting forever.
@@ -282,20 +305,35 @@ async function sendNative(payload, timeoutMs = NATIVE_TIMEOUT_MS) {
       }, timeoutMs);
     });
     const response = await Promise.race([
-      chrome.runtime.sendNativeMessage(NATIVE_HOST_NAME, LeanGetProtocol.withVersion(payload)),
+      chrome.runtime.sendNativeMessage(NATIVE_HOST_NAME, fitted),
       timeout,
     ]);
     // A newer app protocol must not be acted on as v1 (LG-012): report it as a
     // failure (callers resume Chrome / flash ERR) but keep the protocol field so
     // `describeHost` can show the "update the extension" warning for pings.
-    if (LeanGetProtocol.protocolTooNew(response)) {
+    // An invalid protocol field (string/float/0/negative) is rejected the
+    // same way; only a missing field (pre-0.1.5 app) stays usable.
+    if (LeanGetProtocol.protocolTooNew(response) || LeanGetProtocol.protocolInvalid(response)) {
       return {
         ok: false,
         protocol: response.protocol,
-        error: `LeanGet answered with protocol ${response.protocol}, this extension speaks ${LeanGetProtocol.PROTOCOL_VERSION}; update the browser extension`,
+        error: LeanGetProtocol.protocolTooNew(response)
+          ? `LeanGet answered with protocol ${response.protocol}, this extension speaks ${LeanGetProtocol.PROTOCOL_VERSION}; update the browser extension`
+          : `LeanGet answered with an invalid protocol (${String(response.protocol)}), this extension speaks ${LeanGetProtocol.PROTOCOL_VERSION}; update LeanGet`,
       };
     }
-    return response ?? { ok: false, error: "Empty response from native host" };
+    if (!LeanGetProtocol.isWellFormedResponse(response)) {
+      // A reply arrived but cannot be trusted; the command may already have
+      // been dispatched, so this is ambiguous (never resume Chrome's copy
+      // into a duplicate, never claim success).
+      return {
+        ok: false,
+        ambiguous: true,
+        exchangeTimeout: true,
+        error: "Malformed response from native host; check LeanGet",
+      };
+    }
+    return response;
   } catch (err) {
     const ambiguous = !!(err && (err.exchangeTimeout === true || err.ambiguous === true));
     return {
@@ -542,11 +580,11 @@ chrome.runtime.onInstalled.addListener(async () => {
     LeanGetEligibility.parseMinSizeMB(current.minSizeMB) === null
   ) {
     await chrome.storage.local.set({
-      enabled: typeof current.enabled === "boolean" ? current.enabled : DEFAULT_SETTINGS.enabled,
-      badgeFeedback:
-        typeof current.badgeFeedback === "boolean"
-          ? current.badgeFeedback
-          : DEFAULT_SETTINGS.badgeFeedback,
+      enabled: storedBoolean(current.enabled, DEFAULT_SETTINGS.enabled),
+      badgeFeedback: storedBoolean(
+        current.badgeFeedback,
+        DEFAULT_SETTINGS.badgeFeedback
+      ),
       // LG-R18-008: also reject NaN/Infinity/negative/over-cap stored numbers here.
       minSizeMB:
         LeanGetEligibility.parseMinSizeMB(current.minSizeMB) ??
@@ -593,8 +631,22 @@ chrome.downloads.onCreated.addListener(async (item) => {
   // change landing during the pause below is detected before the second one.
   // LG-R17-005: on a cold worker the RAM bypass is null — load the persisted
   // record first (eligibility still applies its tab/url/expiry checks).
-  const versionBeforePause = settingsVersion;
+  let versionBeforePause = settingsVersion;
   const effectiveAltBypass = await loadPersistedAltBypass();
+  // Cold worker: load settings BEFORE deciding instead of pausing
+  // defensively on unknown settings (eligibility denies
+  // `settings-not-loaded`, and pausing a download LeanGet then ignores can
+  // break non-resumable transfers). A failed load leaves the cache null
+  // and the download stays in Chrome untouched. The version is recaptured
+  // after the load so only changes during the pause force a re-read.
+  if (cachedSettings === null) {
+    try {
+      await settingsForPostPauseDecision(versionBeforePause);
+    } catch {
+      // Settings load failed: cachedSettings stays null, no interception.
+    }
+    versionBeforePause = settingsVersion;
+  }
   const decisionBeforePause = {
     settings: cachedSettings,
     targetUrl,
@@ -641,9 +693,9 @@ chrome.downloads.onCreated.addListener(async (item) => {
   // `sendNative`) must NOT resume Chrome's copy (LeanGet may have queued it).
   let nativeResp = null;
   try {
-    // LG-R17-006: refresh first when the version moved during the pause or the
-    // first decision used the cold (`null`) fallback cache; a still-empty
-    // cache goes through the version-guarded read that also populates it.
+    // LG-R17-006: refresh first when the version moved during the pause; a
+    // still-empty cache goes through the version-guarded read that also
+    // populates it.
     const settings = await settingsForPostPauseDecision(versionBeforePause);
     const decision = {
       settings,
@@ -757,6 +809,7 @@ const messageRouter = LeanGetRouter.createRouter({
   flashBadge,
   setAltBypass: (value) => {
     altBypass = value;
+    altBypassLoaded = true;
     // LG-R17-005: persist alongside RAM so an SW restart inside the 3 s
     // window still honors the bypass (`loadPersistedAltBypass`).
     try {

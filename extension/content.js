@@ -41,7 +41,10 @@ function isDownloadLink(el, ext) {
 // Windows-illegal filename characters to `_`, trim trailing dots/spaces and leading dots,
 // and prefix reserved device names so a hinted filename can never be a device name.
 function cleanDownloadName(rawDownload) {
-  let name = (rawDownload || "")
+  // Bound page-supplied input before any regex work: only the tail can
+  // survive the name cap anyway (basename is at the end).
+  const bounded = typeof rawDownload === "string" ? rawDownload.slice(-4096) : "";
+  let name = bounded
     .split(/[/\\]/)
     .pop()
     .replace(/[\u0000-\u001f\u007f\u061c\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g, "")
@@ -98,8 +101,18 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     const lastSeg = parsed.pathname.split("/").filter(Boolean).pop() || "";
     const rawDownload = el.getAttribute ? el.getAttribute("download") || "" : "";
     const downloadName = cleanDownloadName(rawDownload);
-    const effectiveName = downloadName ? downloadName : lastSeg;
-    if (effectiveName.length > MAX_NAME_CHARS) continue;
+    // Oversize names are truncated (extension preserved), not dropped:
+    // losing the whole link over a long path segment is worse than a
+    // shortened suggested filename the app sanitizes again anyway.
+    let effectiveName = downloadName ? downloadName : lastSeg;
+    if (effectiveName.length > MAX_NAME_CHARS) {
+      const extMatch = effectiveName.match(/\.[a-z0-9]{1,8}$/i);
+      const ext = extMatch ? extMatch[0] : "";
+      effectiveName =
+        Array.from(effectiveName.slice(0, effectiveName.length - ext.length))
+          .slice(0, MAX_NAME_CHARS - ext.length)
+          .join("") + ext;
+    }
     const downloadExtMatch = downloadName.match(/\.([a-z0-9]{1,8})$/i);
     const pathExtMatch = lastSeg.match(/\.([a-z0-9]{1,8})$/i);
     const extMatch = downloadExtMatch || pathExtMatch;
@@ -128,11 +141,20 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       // Same bidi/control strip as cleanDownloadName: page-controlled `textContent`
       // (and a raw path segment) must not smuggle RTL-override/zero-width controls
       // into the popup label that later becomes a suggested filename.
-      const label = (entry.downloadName || entry.el.textContent || entry.lastSeg || entry.hostname)
-        .replace(/[\u0000-\u001f\u007f\u061c\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g, "")
-        .replace(/\s+/g, " ")
-        .trim()
-        .slice(0, 72);
+      // Truncate the raw label before regex work (a page can carry
+      // megabytes of textContent) and by code point, so a surrogate pair
+      // is never split at the cap.
+      const rawLabel = String(
+        entry.downloadName || entry.el.textContent || entry.lastSeg || entry.hostname || ""
+      ).slice(0, 512);
+      const label = Array.from(
+        rawLabel
+          .replace(/[\u0000-\u001f\u007f\u061c\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g, "")
+          .replace(/\s+/g, " ")
+          .trim()
+      )
+        .slice(0, 72)
+        .join("");
       return { url: entry.url, label, ext: entry.ext, name: entry.name };
     });
   sendResponse({ links });

@@ -137,14 +137,17 @@ impl MainView {
         let filename = cache.filename.clone();
         let progress = item.progress_fraction().unwrap_or(0.0);
         let pct_width = (progress * 100.0).clamp(0.0, 100.0);
-        // LG-R15-009: warn inline when the final target exceeds 260 UTF-16
-        // units while Windows long paths are off. `long_paths_enabled` is
-        // process-cached (OnceLock in the helper), so this never re-reads
-        // the registry per row per frame. Display only — no outcome change.
-        let show_long_path_warning = crate::io::long_path::overlong_row_warning(
-            &item.target_path,
-            crate::io::long_path::long_paths_enabled(),
-        );
+        // LG-R15-009: warn inline when the final target exceeds the classic
+        // MAX_PATH budget while Windows long paths are off. The budget is
+        // 260 UTF-16 units *including* the NUL terminator, and the longest
+        // LeanGet sidecar (`.leanget.claim`, 14 units) is appended to the
+        // target name during finalization, so both count against it.
+        // `long_paths_enabled` is process-cached (OnceLock in the helper),
+        // so this never re-reads the registry per row per frame. Display
+        // only — no outcome change.
+        let show_long_path_warning = !crate::io::long_path::long_paths_enabled()
+            && crate::io::long_path::path_utf16_len(&item.target_path) + 14
+                >= crate::io::long_path::LONG_PATH_LIMIT_UNITS;
 
         // The accent only depends on the status (and a present extract error), never on text.
         let accent_color = match &item.status {
@@ -154,7 +157,12 @@ impl MainView {
             DownloadStatus::Paused => theme.warning,
             DownloadStatus::Finalizing => theme.accent,
             DownloadStatus::Completed => {
-                if item.extract_error.is_some() {
+                if item.sha256_verified == Some(false) || item.sha256_error.is_some() {
+                    theme.danger
+                } else if item.extract_error.is_some()
+                    || item.recycle_error.is_some()
+                    || (item.expected_sha256.is_some() && item.sha256_verified.is_none())
+                {
                     theme.warning
                 } else {
                     theme.success
@@ -338,6 +346,12 @@ impl MainView {
                                         }
                                         (None, Some(false)) => {
                                             (SharedString::new_static("✗ Mismatch"), theme.danger)
+                                        }
+                                        // Requested check never ran (cancelled
+                                        // post-processing): say so instead of
+                                        // the neutral chip.
+                                        (None, None) if item.expected_sha256.is_some() => {
+                                            (SharedString::new_static("SHA skipped"), theme.warning)
                                         }
                                         (None, None) => {
                                             (SharedString::new_static("SHA256"), theme.text_primary)
@@ -624,7 +638,7 @@ impl MainView {
                                 .border_color(theme.warning)
                                 .text_size(px(12.0))
                                 .text_color(theme.warning)
-                                .child("Path >260 chars \u{2014} long paths off"),
+                                .child("Path too long \u{2014} long paths off"),
                         )
                     }),
             )

@@ -102,7 +102,7 @@
             const filteredEntries = [];
             let droppedLocal = 0;
             for (const entry of rawItems) {
-              if (!entry || !isHttpUrl(entry.url)) continue;
+              if (!entry || typeof entry.url !== "string" || entry.url.length > 32768 || !isHttpUrl(entry.url)) continue;
               if (
                 typeof isLocalOrPrivateHost === "function" &&
                 isLocalOrPrivateHost(entry.url) &&
@@ -144,7 +144,10 @@
                   const cookies = await gatherCookies(entry.url, storeCtx);
                   return {
                     url: entry.url,
-                    filename: entry.filename || null,
+                    filename:
+                      typeof entry.filename === "string" && entry.filename !== ""
+                        ? Array.from(entry.filename).slice(0, 1024).join("")
+                        : null,
                     referrer: message.referrer || null,
                     user_agent: userAgent || null,
                     cookies,

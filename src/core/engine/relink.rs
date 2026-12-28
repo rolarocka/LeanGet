@@ -46,6 +46,12 @@ impl DownloadEngine {
         if self.power_firing.load(Ordering::SeqCst) {
             return Err(EngineError::PowerActionFiring);
         }
+        if new_cookies
+            .as_deref()
+            .is_some_and(|cookies| !cookies.trim().is_empty() && !header_value_is_valid(cookies))
+        {
+            return Err(EngineError::InvalidCookies);
+        }
         let mut parsed =
             Url::parse(new_url.trim()).map_err(|e| EngineError::InvalidUrl(e.to_string()))?;
         if !matches!(parsed.scheme(), "http" | "https") {
@@ -214,7 +220,11 @@ impl DownloadEngine {
             if !self.final_flush_done.load(Ordering::SeqCst) {
                 if let Some(mut meta) = load_part_meta(&meta_path) {
                     meta.url = previous_url.clone();
-                    let _ = save_part_meta(&meta_path, &meta);
+                    if !save_part_meta(&meta_path, &meta) {
+                        crate::io::diag::note(&format!(
+                            "relink rollback could not restore resume metadata for download {id:?}; the .meta still names the new URL and the partial data may be discarded on the next start"
+                        ));
+                    }
                 }
                 if let Ok(mut guard) = self.state.lock() {
                     let mut restored = false;
@@ -252,7 +262,8 @@ impl DownloadEngine {
             // `.leanget.meta` behind for a row that no longer exists. WHY: `remove_file` is disk
             // I/O; the callers are GPUI handlers, so run it on the blocking pool and never make
             // them wait (tracked deletion job, same pattern as `cancel_remove`).
-            self.spawn_tracked_deletions(vec![meta_path]);
+            let identity = crate::io::atomic_fs::path_identity_no_reparse(&meta_path);
+            self.spawn_tracked_deletions_identified_forced(vec![(meta_path, identity)]);
         }
 
         self.request_persist_state();
