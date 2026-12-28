@@ -8,6 +8,11 @@ shipped in the next published release; they are kept here so the history has
 no gaps. Internal process references are intentionally omitted from new
 entries.
 
+## [Unreleased]
+
+### Added
+- **Safety documentation:** README gained a "Safety: backups and data loss" section (overwrite/extraction risk, backup advice, hash verification, Recycle Bin limits, own-risk note) and the website footer now carries the same short warning.
+
 ## [1.0.0] - 2026-12-27
 
 ### Added

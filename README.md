@@ -182,6 +182,25 @@ Packaging lives in [packaging/release-local.ps1](packaging/release-local.ps1) an
 | Portable mode | `<exe_dir>\data\` (when `portable.flag` or `leanget.portable` exists next to `leanget.exe`) |
 | IPC pipe | `\\.\pipe\LeanGet.IPC.<random>`, published in `%LOCALAPPDATA%\LeanGet\ipc-pipe` |
 
+## Safety: backups and data loss
+
+LeanGet writes files to your disk, and a download can replace an existing file
+when you choose to overwrite it. Extraction can do the same. No download
+manager can rule out data loss in every situation — a wrong target folder, a
+server that changes a file mid-download, a disk that fails at the wrong moment.
+
+- **Back up important files** before overwriting or extracting over them.
+  A backup you have never tested is a hope, not a backup.
+- Use the built-in **hash verification** when a checksum is published, and
+  treat a mismatch as a failed download, never as a usable file.
+- Deleted downloads and extracted originals go to the **Recycle Bin**, not
+  into permanent deletion — but the Recycle Bin is not a backup either.
+
+LeanGet is built to fail closed: interrupted downloads resume only when the
+server proves the file is unchanged, and a download counts as finished only
+when it is complete. Even so, you use it at your own risk; the license below
+excludes warranty and liability to the extent the law allows.
+
 ## License, privacy and third parties
 
 Copyright © 2026 rolarocka. LeanGet is free software and comes with **absolutely no warranty**.
