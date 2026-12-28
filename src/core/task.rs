@@ -1981,7 +1981,8 @@ fn finalize_on_disk(
                 item.referrer.as_deref(),
                 Some(&item.url),
             )
-        }) {
+        })
+    {
         remove_own_claim(&item);
         return (pre_claim_item, Err(TaskAbort::Failed(msg)));
     }
