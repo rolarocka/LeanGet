@@ -1210,9 +1210,7 @@ pub(crate) fn delete_file_via_handle(file: &File) -> bool {
 pub(crate) fn delete_file_posix_via_handle(file: &File) -> bool {
     use std::os::windows::io::AsRawHandle;
     use windows::Win32::Foundation::HANDLE;
-    use windows::Win32::Storage::FileSystem::{
-        FileDispositionInfoEx, SetFileInformationByHandle,
-    };
+    use windows::Win32::Storage::FileSystem::{FileDispositionInfoEx, SetFileInformationByHandle};
     // FILE_DISPOSITION_INFO_EX is a single u32 flags field:
     // FILE_DISPOSITION_FLAG_DELETE (0x1) |
     // FILE_DISPOSITION_FLAG_POSIX_SEMANTICS (0x2).

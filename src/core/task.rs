@@ -2032,8 +2032,7 @@ fn finalize_on_disk(
     // rename below (with its backoff) is the real gate — a name that
     // is still occupied fails there loudly instead of overwriting.
     // A swapped-in foreign file is never deleted or overwritten.
-    let mut placeholder_open =
-        atomic_fs::open_delete_no_reparse(&item.target_path);
+    let mut placeholder_open = atomic_fs::open_delete_no_reparse(&item.target_path);
     for wait_ms in [25u64, 50, 100, 200] {
         match &placeholder_open {
             Ok(_) => break,
@@ -2045,20 +2044,16 @@ fn finalize_on_disk(
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(wait_ms));
-                placeholder_open =
-                    atomic_fs::open_delete_no_reparse(&item.target_path);
+                placeholder_open = atomic_fs::open_delete_no_reparse(&item.target_path);
             }
             Err(_) => break,
         }
     }
     match placeholder_open {
         Ok(placeholder) => {
-            let identity_ok =
-                crate::io::win32_file::file_id_of(&placeholder)
-                    .is_ok_and(|id| Some(id) == placeholder_id)
-                    && placeholder
-                        .metadata()
-                        .is_ok_and(|meta| meta.len() == 0);
+            let identity_ok = crate::io::win32_file::file_id_of(&placeholder)
+                .is_ok_and(|id| Some(id) == placeholder_id)
+                && placeholder.metadata().is_ok_and(|meta| meta.len() == 0);
             if !identity_ok {
                 crate::io::diag::note(&format!(
                     "finalization placeholder for download {:?} changed identity after the claim; refusing to delete or overwrite it, partial data kept",
@@ -2067,8 +2062,7 @@ fn finalize_on_disk(
                 return (
                     pre_claim_item,
                     Err(TaskAbort::Failed(
-                        "target file changed during finalization; partial data kept"
-                            .to_string(),
+                        "target file changed during finalization; partial data kept".to_string(),
                     )),
                 );
             }
@@ -2076,10 +2070,8 @@ fn finalize_on_disk(
                 // Closing the issuing handle unlinks the name now.
                 drop(placeholder);
             } else {
-                static PLACEHOLDER_ASIDE_SEQ: AtomicU64 =
-                    AtomicU64::new(0);
-                let aside_seq = PLACEHOLDER_ASIDE_SEQ
-                    .fetch_add(1, Ordering::Relaxed);
+                static PLACEHOLDER_ASIDE_SEQ: AtomicU64 = AtomicU64::new(0);
+                let aside_seq = PLACEHOLDER_ASIDE_SEQ.fetch_add(1, Ordering::Relaxed);
                 let aside_nanos = SystemTime::now()
                     .duration_since(SystemTime::UNIX_EPOCH)
                     .map(|d| d.as_nanos())
@@ -2095,36 +2087,25 @@ fn finalize_on_disk(
                     aside_seq,
                     aside_nanos
                 );
-                let aside_path =
-                    PathBuf::from(anchor.final_path()).join(aside_name);
+                let aside_path = PathBuf::from(anchor.final_path()).join(aside_name);
                 let mut aside_result =
-                    crate::io::win32_file::rename_via_handle(
-                        &placeholder,
-                        &aside_path,
-                        false,
-                    );
+                    crate::io::win32_file::rename_via_handle(&placeholder, &aside_path, false);
                 for wait_ms in [25u64, 50, 100, 200] {
                     match &aside_result {
                         Ok(()) => break,
                         Err(err)
-                            if matches!(
-                                err.raw_os_error(),
-                                Some(5) | Some(32) | Some(123)
-                            ) || err.kind()
-                                == std::io::ErrorKind::PermissionDenied =>
+                            if matches!(err.raw_os_error(), Some(5) | Some(32) | Some(123))
+                                || err.kind() == std::io::ErrorKind::PermissionDenied =>
                         {
                             if aborted() {
                                 break;
                             }
-                            std::thread::sleep(
-                                Duration::from_millis(wait_ms),
+                            std::thread::sleep(Duration::from_millis(wait_ms));
+                            aside_result = crate::io::win32_file::rename_via_handle(
+                                &placeholder,
+                                &aside_path,
+                                false,
                             );
-                            aside_result =
-                                crate::io::win32_file::rename_via_handle(
-                                    &placeholder,
-                                    &aside_path,
-                                    false,
-                                );
                         }
                         Err(_) => break,
                     }
@@ -2164,25 +2145,16 @@ fn finalize_on_disk(
         .file_name()
         .map(|name| PathBuf::from(anchor.final_path()).join(name))
         .unwrap_or_else(|| item.target_path.clone());
-    let mut rename_result = crate::io::win32_file::rename_via_handle(
-        &part_file,
-        &publish_path,
-        false,
-    );
+    let mut rename_result =
+        crate::io::win32_file::rename_via_handle(&part_file, &publish_path, false);
     for wait_ms in [25u64, 50, 75, 100, 150, 200, 300, 400, 500, 700] {
         match &rename_result {
             Ok(()) => break,
             Err(err)
                 if matches!(
                     err.raw_os_error(),
-                    Some(2)
-                        | Some(3)
-                        | Some(5)
-                        | Some(32)
-                        | Some(123)
-                        | Some(183)
-                ) || err.kind()
-                    == std::io::ErrorKind::PermissionDenied =>
+                    Some(2) | Some(3) | Some(5) | Some(32) | Some(123) | Some(183)
+                ) || err.kind() == std::io::ErrorKind::PermissionDenied =>
             {
                 if aborted() {
                     break;
@@ -2192,11 +2164,7 @@ fn finalize_on_disk(
                     break;
                 }
                 rename_result =
-                    crate::io::win32_file::rename_via_handle(
-                        &part_file,
-                        &publish_path,
-                        false,
-                    );
+                    crate::io::win32_file::rename_via_handle(&part_file, &publish_path, false);
             }
             Err(_) => break,
         }
@@ -2221,13 +2189,9 @@ fn finalize_on_disk(
     let mut verified = false;
     for attempt in 0..6 {
         let handle_at_target =
-            crate::io::win32_file::final_path_of(&part_file)
-                .is_some_and(|final_path| {
-                    ntfs_casefold_key(&final_path)
-                        == ntfs_casefold_key(
-                            &publish_path.to_string_lossy(),
-                        )
-                });
+            crate::io::win32_file::final_path_of(&part_file).is_some_and(|final_path| {
+                ntfs_casefold_key(&final_path) == ntfs_casefold_key(&publish_path.to_string_lossy())
+            });
         if handle_at_target && publish_path.is_file() {
             verified = true;
             break;
@@ -2241,8 +2205,7 @@ fn finalize_on_disk(
         return (
             pre_claim_item,
             Err(TaskAbort::Failed(
-                "failed to publish the finished download: target missing after rename"
-                    .to_string(),
+                "failed to publish the finished download: target missing after rename".to_string(),
             )),
         );
     }
