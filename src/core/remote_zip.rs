@@ -319,7 +319,7 @@ fn dedup_preview_path(parent: &Path, file_name: &str, state: &mut PreviewDedup) 
     let base = format!("{file_name}.{}", std::process::id());
     let pid_key = (
         crate::core::filename::ntfs_casefold_key(&parent.to_string_lossy()),
-        crate::core::filename::ntfs_casefold_key(&file_name),
+        crate::core::filename::ntfs_casefold_key(file_name),
     );
     let mut slot = state.pid_next.get(&pid_key).copied().unwrap_or(0);
     while slot < 10_000 {

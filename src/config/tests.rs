@@ -2290,8 +2290,10 @@ fn load_blocked_config_refuses_to_overwrite_the_unread_original() {
     let dir = ef_temp_dir("blocked");
     let path = dir.join("config.toml");
     fs::write(&path, "theme = \"dark\"\n").expect("write");
-    let mut cfg = Config::default();
-    cfg.load_blocked = true;
+    let cfg = Config {
+        load_blocked: true,
+        ..Config::default()
+    };
     assert!(cfg.save_to(&path).is_err());
     assert_eq!(
         fs::read_to_string(&path).expect("kept"),

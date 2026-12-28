@@ -1973,8 +1973,8 @@ fn finalize_on_disk(
         return (pre_claim_item, Err(TaskAbort::Paused));
     }
     persist_claimed_target(state, &pre_claim_item, &item, persist_claimed);
-    if write_motw {
-        if let Err(msg) = apply_motw_with_retry(&item.target_path, &item.filename, || {
+    if write_motw
+        && let Err(msg) = apply_motw_with_retry(&item.target_path, &item.filename, || {
             atomic_fs::write_zone_identifier_for_file(
                 &part_file,
                 &item.part_path,
@@ -1982,9 +1982,8 @@ fn finalize_on_disk(
                 Some(&item.url),
             )
         }) {
-            remove_own_claim(&item);
-            return (pre_claim_item, Err(TaskAbort::Failed(msg)));
-        }
+        remove_own_claim(&item);
+        return (pre_claim_item, Err(TaskAbort::Failed(msg)));
     }
     if aborted() || !anchor.still_names(&parent) {
         remove_own_claim(&item);

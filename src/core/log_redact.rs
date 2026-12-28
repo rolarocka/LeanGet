@@ -719,10 +719,7 @@ fn mask_header_literals(text: &str) -> String {
         "set-cookie",
     ] {
         let mut search_from = 0;
-        loop {
-            let Some(name_start) = find_ascii_ci(&out, header, search_from) else {
-                break;
-            };
+        while let Some(name_start) = find_ascii_ci(&out, header, search_from) {
             // Word boundary before the name (avoid `xauthorization:`).
             if name_start > 0
                 && (out.as_bytes()[name_start - 1].is_ascii_alphanumeric()
@@ -819,10 +816,7 @@ fn mask_header_literals(text: &str) -> String {
     // and `basic_info` are ordinary identifiers, not credentials.
     for scheme in ["bearer", "basic"] {
         let mut search_from = 0;
-        loop {
-            let Some(scheme_start) = find_ascii_ci(&out, scheme, search_from) else {
-                break;
-            };
+        while let Some(scheme_start) = find_ascii_ci(&out, scheme, search_from) {
             let after = scheme_start + scheme.len();
             // Word boundary before the scheme (`notbasic: x` is prose).
             if scheme_start > 0
@@ -871,10 +865,7 @@ fn mask_header_literals(text: &str) -> String {
     }
     // Bare JWTs (three base64url segments): mask the whole token.
     let mut search_from = 0;
-    loop {
-        let Some(start) = find_ascii_ci(&out, "eyj", search_from) else {
-            break;
-        };
+    while let Some(start) = find_ascii_ci(&out, "eyj", search_from) {
         let (end, dots) = {
             let bytes = out.as_bytes();
             let mut end = start;
