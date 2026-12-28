@@ -2167,8 +2167,7 @@ fn finalize_on_disk(
         return (
             pre_claim_item,
             Err(TaskAbort::Failed(
-                "failed to publish the finished download: target missing after rename"
-                    .to_string(),
+                "failed to publish the finished download: target missing after rename".to_string(),
             )),
         );
     }
