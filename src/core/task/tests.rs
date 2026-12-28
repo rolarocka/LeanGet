@@ -227,8 +227,14 @@ async fn finalize_abort_during_rename_backoff_returns_paused_and_keeps_part() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+// Foreign-sidecar protection (task.rs, Content-Disposition rename): the rename
+// branch runs precisely when no valid meta proved the sidecars under the old
+// name are ours, so a stale .part planted there may be another download's or a
+// foreign file that merely matches the name. It must survive the rename
+// byte-for-byte; deleting it could destroy foreign partial data. (This test
+// previously asserted removal, contradicting that documented semantics.)
 #[tokio::test]
-async fn content_disposition_rename_removes_stale_part_file() {
+async fn content_disposition_rename_keeps_unproven_stale_part_file() {
     let dir = fresh_dir("cd_cleanup");
     let body = payload(4096);
     let handler_body = body.clone();
@@ -258,9 +264,10 @@ async fn content_disposition_rename_removes_stale_part_file() {
 
     let done = wait_for_status(&mut rx, id, |s| matches!(s, DownloadStatus::Completed)).await;
     assert_eq!(done.filename, "after.bin");
-    assert!(
-        !old_part.exists(),
-        "the stale .part under the pre-rename name must be removed"
+    assert_eq!(
+        fs::read(&old_part).expect("stale part must survive the rename"),
+        b"stale partial bytes",
+        "an unproven .part under the pre-rename name is foreign data and must be kept"
     );
     assert_eq!(fs::read(&done.target_path).expect("target"), body);
 

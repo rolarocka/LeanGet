@@ -1778,10 +1778,13 @@ fn private_or_linklocal_host_classifier_covers_the_documented_ranges() {
         "100.64.0.0",
         "100.127.255.255",
         // IPv6 loopback/unspecified, fe80::/10, fc00::/7, bracketed forms.
+        // fec0::/10 (deprecated site-local, IANA special-purpose registry)
+        // is non-global too, not merely the address above fe80::/10.
         "::1",
         "::",
         "fe80::1",
         "febf:ffff::1",
+        "fec0::1",
         "fc00::1",
         "fd00::1",
         "fdff:ffff::1",
@@ -1825,7 +1828,6 @@ fn private_or_linklocal_host_classifier_covers_the_documented_ranges() {
         "100.128.0.0",
         "8.8.8.8",
         "1.1.1.1",
-        "fec0::1",
         "fe00::1",
         "fbff::1",
         "2001:4860:4860::8888",

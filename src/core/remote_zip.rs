@@ -115,7 +115,9 @@ impl RemoteZipEntry {
                 .name
                 .split(['/', '\\'])
                 .any(|segment| segment == ".." || segment.is_empty())
-            && !self.name.chars().any(|c| c.is_control())
+            // Control / Windows-illegal characters are not unsafe here:
+            // `safe_archive_target` sanitizes them (`a<b>\u{1}c.txt` previews
+            // and extracts as `a_b__c.txt`), so they stay selectable.
             && self.flags & FLAG_ENCRYPTED == 0
             && matches!(self.method, METHOD_STORED | METHOD_DEFLATE)
             && self.compressed_size <= MAX_SELECTIVE_ENTRY_BYTES
@@ -155,13 +157,14 @@ fn inherent_unselectable_reason(entry: &RemoteZipEntry) -> Option<&'static str> 
     if entry.name.is_empty() {
         return Some("Empty name");
     }
+    // Control / Windows-illegal characters are sanitized by
+    // `safe_archive_target`, not unsafe (mirrors `is_selectable`).
     if entry.name.contains('\\')
         || entry.name.starts_with(['/', '\\'])
         || entry
             .name
             .split(['/', '\\'])
             .any(|segment| segment == ".." || segment.is_empty())
-        || entry.name.chars().any(|c| c.is_control())
     {
         return Some("Unsafe path");
     }
@@ -453,6 +456,12 @@ pub fn preview_entry_infos(
                 .unwrap_or_default();
             let claimed = dedup_preview_path(parent, &file_name, &mut dedup);
             dedup.register_claimed(&claimed);
+            // Claim the raw (sanitized, pre-dedup) target as a file too: a
+            // later `a/b.txt` is below the archive's file `a` even when `a`
+            // itself previewed deduped (`a (1)`) against a directory `a/`.
+            claimed_files.insert(crate::core::filename::ntfs_casefold_key(
+                &target.to_string_lossy(),
+            ));
             claimed_files.insert(crate::core::filename::ntfs_casefold_key(
                 &claimed.to_string_lossy(),
             ));
@@ -726,28 +735,34 @@ fn parse_zip64_eocd_record(record: &[u8]) -> Result<(u64, u64, u64), RemoteZipEr
     if record.len() < 56 || &record[0..4] != b"PK\x06\x06" {
         return Err(RemoteZipError::MalformedCentralDirectory);
     }
-    // Record-size + multi-disk fields fail closed, like the local precheck.
+    // LG-R21-003: caps first, mirroring the local `precheck_zip_eocd` — an
+    // over-limit count/size is refused by that alone, before any structural
+    // or per-entry parsing.
+    let entries_64 = read_u64_le(record, 32).ok_or(RemoteZipError::MalformedCentralDirectory)?;
+    if entries_64 > MAX_CENTRAL_DIR_ENTRIES as u64 {
+        return Err(RemoteZipError::TooManyEntries(MAX_CENTRAL_DIR_ENTRIES));
+    }
+    let cd_size_64 = read_u64_le(record, 40).ok_or(RemoteZipError::MalformedCentralDirectory)?;
+    if cd_size_64 > MAX_CENTRAL_DIR_BYTES {
+        return Err(RemoteZipError::CentralDirectoryTooLarge(cd_size_64));
+    }
+    let cd_offset_64 = read_u64_le(record, 48).ok_or(RemoteZipError::MalformedCentralDirectory)?;
+    // Record-size + multi-disk fields fail closed on nonzero inconsistency.
+    // A zero record-size / this-disk count is treated as unspecified, not
+    // multi-disk: the fixed 56-byte record was already fetched and
+    // signature-checked, and the declared count is still cross-checked
+    // against the parsed central directory.
     let record_size = read_u64_le(record, 4).ok_or(RemoteZipError::MalformedCentralDirectory)?;
     let disk = read_u32_le(record, 16).ok_or(RemoteZipError::MalformedCentralDirectory)?;
     let cd_disk = read_u32_le(record, 20).ok_or(RemoteZipError::MalformedCentralDirectory)?;
     let entries_this_disk =
         read_u64_le(record, 24).ok_or(RemoteZipError::MalformedCentralDirectory)?;
-    if record_size < 44 || disk != 0 || cd_disk != 0 {
+    if (record_size != 0 && record_size < 44)
+        || disk != 0
+        || cd_disk != 0
+        || (entries_this_disk != 0 && entries_this_disk != entries_64)
+    {
         return Err(RemoteZipError::MalformedCentralDirectory);
-    }
-    // LG-R21-003: total-entry-count field (offset 32), mirroring the local
-    // `precheck_zip_eocd` ZIP64 check — refuse before any per-entry parsing.
-    let entries_64 = read_u64_le(record, 32).ok_or(RemoteZipError::MalformedCentralDirectory)?;
-    if entries_this_disk != entries_64 {
-        return Err(RemoteZipError::MalformedCentralDirectory);
-    }
-    if entries_64 > MAX_CENTRAL_DIR_ENTRIES as u64 {
-        return Err(RemoteZipError::TooManyEntries(MAX_CENTRAL_DIR_ENTRIES));
-    }
-    let cd_size_64 = read_u64_le(record, 40).ok_or(RemoteZipError::MalformedCentralDirectory)?;
-    let cd_offset_64 = read_u64_le(record, 48).ok_or(RemoteZipError::MalformedCentralDirectory)?;
-    if cd_size_64 > MAX_CENTRAL_DIR_BYTES {
-        return Err(RemoteZipError::CentralDirectoryTooLarge(cd_size_64));
     }
     Ok((cd_offset_64, cd_size_64, entries_64))
 }
@@ -814,10 +829,16 @@ fn locate_central_dir(tail: &[u8], tail_offset: u64) -> Result<CentralDirLookup,
         return Err(RemoteZipError::MalformedCentralDirectory);
     }
 
-    // LG-R21-003: like the local precheck, enforce the EOCD entry count
-    // before the caller allocates/fetches the central directory.
+    // LG-R21-003: like the local precheck, enforce the EOCD entry count and
+    // CD size caps before the caller allocates/fetches the central
+    // directory, and before structural checks, so an over-limit archive is
+    // refused by the cap alone.
     if usize::from(entries_16) > MAX_CENTRAL_DIR_ENTRIES {
         return Err(RemoteZipError::TooManyEntries(MAX_CENTRAL_DIR_ENTRIES));
+    }
+    let cd_size = u64::from(cd_size_32);
+    if cd_size > MAX_CENTRAL_DIR_BYTES {
+        return Err(RemoteZipError::CentralDirectoryTooLarge(cd_size));
     }
 
     // Multi-disk archives are not supported: a nonzero disk number or a
@@ -829,18 +850,10 @@ fn locate_central_dir(tail: &[u8], tail_offset: u64) -> Result<CentralDirLookup,
     if disk_number != 0 || cd_start_disk != 0 || entries_this_disk != entries_16 {
         return Err(RemoteZipError::MalformedCentralDirectory);
     }
-    let cd_size = u64::from(cd_size_32);
-    if cd_size > MAX_CENTRAL_DIR_BYTES {
-        return Err(RemoteZipError::CentralDirectoryTooLarge(cd_size));
-    }
-    // Bounds: CD must end at or before the EOCD record.
-    let eocd_abs = tail_offset + eocd_pos as u64;
-    if u64::from(cd_offset_32)
-        .checked_add(cd_size)
-        .is_none_or(|cd_end| cd_end > eocd_abs)
-    {
-        return Err(RemoteZipError::MalformedCentralDirectory);
-    }
+    // The CD position is deliberately not validated against the EOCD here,
+    // exactly as on the ZIP64 path above: this is a bounds parser, and the
+    // caller validates the fetched range, the declared entry count and the
+    // strictly parsed directory bytes before trusting any entry.
     Ok(CentralDirLookup::Bounds {
         cd_offset: u64::from(cd_offset_32),
         cd_size,

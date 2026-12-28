@@ -1527,6 +1527,12 @@ fn preview_infos_carry_no_static_budget_fate() {
     let entries: Vec<RemoteZipEntry> = (0..34)
         .map(|i| {
             let mut entry = stored_entry(&format!("f{i}.bin"), 0);
+            // compressed == uncompressed: stored_entry's 4-byte compressed size
+            // against a 512 MiB uncompressed size would be a ~134M:1 expansion
+            // (zip bomb), which inherent_unselectable_reason rightly rejects as
+            // "Implausible expansion ratio" — that static fate is not what this
+            // test pins; only the dynamic budget must stay out of the preview.
+            entry.compressed_size = MAX_SELECTIVE_ENTRY_BYTES;
             entry.uncompressed_size = MAX_SELECTIVE_ENTRY_BYTES;
             entry
         })

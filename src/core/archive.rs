@@ -1188,6 +1188,18 @@ fn precheck_zip_eocd(file: &mut File, max_entries: usize, max_cd_bytes: u64) -> 
     let needs_zip64 = entries_16 == u16::MAX || cd_size_32 == u32::MAX || cd_offset_32 == u32::MAX;
 
     if !needs_zip64 {
+        // Caps first (LG-003): an over-limit count/size is rejected by that
+        // alone, before the structural multi-disk/bounds checks below.
+        if usize::from(entries_16) > max_entries {
+            return Err(format!(
+                "archive has {entries_16} entries; limit is {max_entries}"
+            ));
+        }
+        if u64::from(cd_size_32) > max_cd_bytes {
+            return Err(format!(
+                "archive central directory is {cd_size_32} bytes; limit is {max_cd_bytes} bytes"
+            ));
+        }
         if disk_number != 0 || cd_start_disk != 0 || entries_this_disk != entries_16 {
             return Err("multi-disk ZIP archives are not supported".to_string());
         }
@@ -1198,16 +1210,6 @@ fn precheck_zip_eocd(file: &mut File, max_entries: usize, max_cd_bytes: u64) -> 
             .ok_or_else(|| "archive central directory bounds overflow".to_string())?;
         if cd_end > eocd_abs {
             return Err("archive central directory extends past its end record".to_string());
-        }
-        if usize::from(entries_16) > max_entries {
-            return Err(format!(
-                "archive has {entries_16} entries; limit is {max_entries}"
-            ));
-        }
-        if u64::from(cd_size_32) > max_cd_bytes {
-            return Err(format!(
-                "archive central directory is {cd_size_32} bytes; limit is {max_cd_bytes} bytes"
-            ));
         }
         return Ok(());
     }
@@ -1268,6 +1270,18 @@ fn precheck_zip_eocd(file: &mut File, max_entries: usize, max_cd_bytes: u64) -> 
     ) else {
         return Err("archive ZIP64 record is truncated".to_string());
     };
+    // Caps first (LG-003), as in the non-ZIP64 branch above: an over-limit
+    // count/size is rejected by that alone.
+    if entries_64 > max_entries as u64 {
+        return Err(format!(
+            "archive has {entries_64} entries; limit is {max_entries}"
+        ));
+    }
+    if cd_size_64 > max_cd_bytes {
+        return Err(format!(
+            "archive central directory is {cd_size_64} bytes; limit is {max_cd_bytes} bytes"
+        ));
+    }
     // Bounds + multi-disk: record size field, disk fields, entries on this
     // disk, and CD offset+size ending at or before the ZIP64 record.
     let record_size = u64_at(&record, 4).unwrap_or(0);
@@ -1294,16 +1308,6 @@ fn precheck_zip_eocd(file: &mut File, max_entries: usize, max_cd_bytes: u64) -> 
         || (cd_offset_32 != u32::MAX && u64::from(cd_offset_32) != cd_offset_64)
     {
         return Err("archive ZIP64 and end records disagree".to_string());
-    }
-    if entries_64 > max_entries as u64 {
-        return Err(format!(
-            "archive has {entries_64} entries; limit is {max_entries}"
-        ));
-    }
-    if cd_size_64 > max_cd_bytes {
-        return Err(format!(
-            "archive central directory is {cd_size_64} bytes; limit is {max_cd_bytes} bytes"
-        ));
     }
     Ok(())
 }

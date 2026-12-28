@@ -1057,13 +1057,12 @@ pub struct PersistedState {
 /// `file (1).zip`) is left 100% untouched; anything else with a valid
 /// parent is rebuilt with its sanitized leaf, and rows without one are
 /// reset under the default download directory.
-/// RB-36: a drive-letter absolute parent (`C:\...`) or a plain UNC share
-/// parent (`\\server\share\...`) is accepted from persisted state: a UNC
-/// download folder is a legitimate user choice (config already persists
-/// it), and rejecting it here silently reset every row to the default
-/// folder on restart, orphaning .part/.meta on the share. Verbatim
-/// (`\\?\`), device (`\\.\`) and root-relative forms stay untrusted: a
-/// tampered `state.toml` must not write under a system path it can name.
+/// RB-36: only a drive-letter absolute parent (`C:\...`) is accepted from
+/// persisted state. UNC (`\\server\share\...`), verbatim (`\\?\`), device
+/// (`\\.\`) and root-relative parents are untrusted: a tampered
+/// `state.toml` must not resurrect a target on a share or under a system
+/// path it can name, so such rows reset to the default download directory
+/// like other hostile targets.
 fn parent_is_local_disk_path(parent: &Path) -> bool {
     let mut components = parent.components();
     let Some(Component::Prefix(prefix)) = components.next() else {
@@ -1071,7 +1070,6 @@ fn parent_is_local_disk_path(parent: &Path) -> bool {
     };
     match prefix.kind() {
         std::path::Prefix::Disk(_) => matches!(components.next(), Some(Component::RootDir)),
-        std::path::Prefix::UNC(server, share) => !server.is_empty() && !share.is_empty(),
         _ => false,
     }
 }
@@ -1543,6 +1541,7 @@ impl PersistedState {
         // Save-side defense in depth for the LG-001 intake cap: a state file can
         // never exceed the row/pending caps on disk even if a caller bypassed intake.
         apply_state_item_cap(&mut sealed, MAX_STATE_ITEMS);
+        clamp_state_u64s_for_toml(&mut sealed);
         seal_referrers_with_cache(&mut sealed.items, cache, seal);
         // LG-R17-004 save rule (mirror of `Config::save_to`): this save ran
         // the sealing pass — referrers are sealed or dropped on failure,
@@ -1564,6 +1563,30 @@ impl PersistedState {
         atomic_fs::write_atomic(path, encoded.as_bytes())?;
         Ok(())
     }
+}
+
+/// TOML integers are `i64`, so an implausible in-memory `u64` above
+/// `i64::MAX` (e.g. a `created_at_unix` of `u64::MAX`) would make the whole
+/// state save fail with a serialization `OutOfRange` error and lose every
+/// row. Clamp such values on the stored clone instead: the clamped value
+/// is still implausible, so `degrade_implausible_row` degrades it on the
+/// next load exactly as before.
+fn clamp_state_u64s_for_toml(state: &mut PersistedState) {
+    const MAX: u64 = i64::MAX as u64;
+    for item in &mut state.items {
+        item.id.0 = item.id.0.min(MAX);
+        item.total_bytes = item.total_bytes.map(|v| v.min(MAX));
+        item.downloaded_bytes = item.downloaded_bytes.min(MAX);
+        item.speed_bps = item.speed_bps.min(MAX);
+        item.eta_secs = item.eta_secs.map(|v| v.min(MAX));
+        item.created_at_unix = item.created_at_unix.min(MAX);
+    }
+    for pending in &mut state.post_processing {
+        pending.id.0 = pending.id.0.min(MAX);
+    }
+    state.stats.total_bytes_downloaded = state.stats.total_bytes_downloaded.min(MAX);
+    state.stats.total_completed_count = state.stats.total_completed_count.min(MAX);
+    state.stats.peak_speed_bps = state.stats.peak_speed_bps.min(MAX);
 }
 
 /// Seals a credentialed proxy URL for storage. A sealing failure aborts

@@ -291,7 +291,9 @@ assert.strictEqual(
   shouldIntercept({ settings: { ...settings, minSizeMB: 0 }, targetUrl: "https://example.com/a.bin", totalBytes: 1, now: 1, altBypass: null }),
   true
 );
-// LG-048: fc00::/7 and fe80::/10 are range checks on the first hextet, not nibble
+// LG-048: fc00::/7, fe80::/10 and fec0::/10 (deprecated site-local, non-global
+// per the IANA special-purpose registry — same verdict as the native classifier
+// in src/core/http.rs) are range checks on the first hextet, not nibble
 // patterns — abbreviated groups outside the ranges (fc0:: = 0x0fc0, fe8:: = 0x0fe8)
 // are NOT private, while the exact range edges are.
 for (const [url, expected] of [
@@ -302,7 +304,9 @@ for (const [url, expected] of [
   ["http://[fe7f::1]/a.bin", false],
   ["http://[fe80::1]/a.bin", true],
   ["http://[febf::1]/a.bin", true],
-  ["http://[fec0::1]/a.bin", false],
+  ["http://[fec0::1]/a.bin", true],
+  ["http://[feff::1]/a.bin", true],
+  ["http://[ff00::1]/a.bin", false],
   ["http://[fe8::1]/a.bin", false],
 ]) {
   assert.strictEqual(isLocalOrPrivateHost(url), expected, url);

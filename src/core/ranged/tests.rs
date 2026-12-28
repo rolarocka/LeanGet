@@ -892,11 +892,13 @@ async fn pausing_a_single_stream_keeps_received_progress_visible() {
 
 #[tokio::test]
 async fn multi_segment_download_survives_meta_flush_over_1s() {
-    let dir = std::env::temp_dir().join(format!("leanget_eng_slow_{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).expect("mkdir");
+    // Unique dir per run (fresh_dir), not a fixed pid name: a leftover
+    // state.toml/.part from an earlier run whose removal failed would
+    // otherwise be adopted as resume state for this download.
+    let dir = fresh_dir("slow_meta_flush");
 
-    // 160 KiB across 4 segments (~40 KiB/seg -> 5 chunks of 8 KiB * 250ms = ~1.25s > 1s meta tick).
+    // 160 KiB across 4 segments (~40 KiB/seg -> 5 chunks of 8 KiB * 250ms = ~1.25s,
+    // spanning the coordinator's periodic meta-flush bookkeeping).
     let payload: Vec<u8> = (0..160_000usize).map(|i| ((i * 13) % 251) as u8).collect();
     let (url, server) = spawn_mock_server(MockServerConfig {
         body: Arc::new(Mutex::new(payload.clone())),
@@ -1032,18 +1034,26 @@ async fn stalled_body_fails_after_read_idle_timeout() {
 async fn segment_failure_cancels_stalled_siblings() {
     let dir = fresh_dir("e3b");
     let handler: Handler = Arc::new(|req: &ParsedReq| {
+        // ETag keeps this on the ranged path (validatorless fresh downloads
+        // fall back to a single stream, which has no siblings to cancel).
         if req.method.eq_ignore_ascii_case("HEAD") {
-            return vec![Step::Write(head_ok(100_000, "Accept-Ranges: bytes\r\n"))];
+            return vec![Step::Write(head_ok(
+                100_000,
+                "Accept-Ranges: bytes\r\nETag: \"v1\"\r\n",
+            ))];
         }
         let (s, e) = req.range().unwrap_or((0, 99_999));
         if s == 0 {
             // Claims a full segment, delivers 100 bytes and closes: unexpected EOF.
             vec![
-                Step::Write(partial_head(0, 24_999, 100_000, "")),
+                Step::Write(partial_head(0, 24_999, 100_000, "ETag: \"v1\"\r\n")),
                 Step::Write(vec![9u8; 100]),
             ]
         } else {
-            vec![Step::Write(partial_head(s, e, 100_000, "")), Step::Hang]
+            vec![
+                Step::Write(partial_head(s, e, 100_000, "ETag: \"v1\"\r\n")),
+                Step::Hang,
+            ]
         }
     });
     let (url, _log, server) = spawn_script_server(handler).await;
@@ -1265,8 +1275,13 @@ async fn sibling_failure_interrupts_a_throttled_peer() {
     let dir = fresh_dir("e_throttle_restart");
     let total = 100_000usize;
     let handler: Handler = Arc::new(move |req: &ParsedReq| {
+        // ETag keeps this on the ranged path (validatorless fresh downloads
+        // fall back to a single stream, which has no throttled peer).
         if req.method.eq_ignore_ascii_case("HEAD") {
-            return vec![Step::Write(head_ok(total, "Accept-Ranges: bytes\r\n"))];
+            return vec![Step::Write(head_ok(
+                total,
+                "Accept-Ranges: bytes\r\nETag: \"v1\"\r\n",
+            ))];
         }
         let (s, e) = req.range().unwrap_or((0, total - 1));
         if s == 0 {
@@ -1281,7 +1296,7 @@ async fn sibling_failure_interrupts_a_throttled_peer() {
         }
         // Healthy range: hand over one chunk immediately, then stall while throttled.
         vec![
-            Step::Write(partial_head(s, e, total, "")),
+            Step::Write(partial_head(s, e, total, "ETag: \"v1\"\r\n")),
             Step::Write(vec![0x5Au8; 8 * 1024]),
             Step::Hang,
         ]
@@ -1313,8 +1328,13 @@ async fn sibling_restart_interrupts_a_header_wait() {
     let dir = fresh_dir("sibling_header_restart");
     let total = 100_000usize;
     let handler: Handler = Arc::new(move |req: &ParsedReq| {
+        // ETag keeps this on the ranged path (validatorless fresh downloads
+        // fall back to a single stream, which has no header-wait sibling).
         if req.method.eq_ignore_ascii_case("HEAD") {
-            return vec![Step::Write(head_ok(total, "Accept-Ranges: bytes\r\n"))];
+            return vec![Step::Write(head_ok(
+                total,
+                "Accept-Ranges: bytes\r\nETag: \"v1\"\r\n",
+            ))];
         }
         let (s, _e) = req.range().unwrap_or((0, total - 1));
         if s == 0 {
@@ -1366,13 +1386,18 @@ async fn overlong_206_body_is_capped_to_the_requested_range() {
     let body_for_handler = payload.clone();
     let total = body_for_handler.len();
     let handler: Handler = Arc::new(move |req: &ParsedReq| {
+        // ETag keeps this on the ranged path (LG-004: validatorless -> single-stream,
+        // which would never exercise the per-segment cap this test pins).
         if req.method.eq_ignore_ascii_case("HEAD") {
-            return vec![Step::Write(head_ok(total, "Accept-Ranges: bytes\r\n"))];
+            return vec![Step::Write(head_ok(
+                total,
+                "Accept-Ranges: bytes\r\nETag: \"v1\"\r\n",
+            ))];
         }
         let (s, _e) = req.range().unwrap_or((0, total - 1));
         // Content-Range and body both extend to EOF, not just to the requested end.
         vec![
-            Step::Write(partial_head(s, total - 1, total, "")),
+            Step::Write(partial_head(s, total - 1, total, "ETag: \"v1\"\r\n")),
             Step::Write(body_for_handler[s..].to_vec()),
         ]
     });

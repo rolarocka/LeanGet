@@ -97,9 +97,13 @@
     if (g[0] === 0x2002) {
       return embeddedIPv4IsPrivate(g[1], g[2]);
     }
-    // Unique-local fc00::/7 and link-local fe80::/10, by hextet value (LG-048).
+    // Unique-local fc00::/7, link-local fe80::/10 and the deprecated
+    // site-local fec0::/10 (IANA special-purpose registry, non-global),
+    // by hextet value (LG-048) — mirrors the native classifier in
+    // src/core/http.rs so extension and app never disagree.
     if (g[0] >= 0xfc00 && g[0] <= 0xfdff) return true;
     if (g[0] >= 0xfe80 && g[0] <= 0xfebf) return true;
+    if (g[0] >= 0xfec0 && g[0] <= 0xfeff) return true;
     return false;
   }
 

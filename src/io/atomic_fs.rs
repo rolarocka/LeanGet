@@ -1980,12 +1980,14 @@ mod tests {
             Some("https://example.com/page"),
             Some("https://cdn.example.com/file.zip"),
         );
+        // Origin-only means exactly `scheme://authority` (no trailing
+        // slash), as the other Zone.Identifier tests pin down.
         assert!(
-            clean.contains("ReferrerUrl=https://example.com/"),
+            clean.contains("ReferrerUrl=https://example.com\r\n"),
             "{clean}"
         );
         assert!(
-            clean.contains("HostUrl=https://cdn.example.com/"),
+            clean.contains("HostUrl=https://cdn.example.com\r\n"),
             "{clean}"
         );
         for bad in [

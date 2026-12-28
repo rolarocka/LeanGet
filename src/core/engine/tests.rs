@@ -985,12 +985,16 @@ async fn remote_zip_headers_carry_same_origin_browser_context() {
 async fn invalid_header_values_are_dropped_at_ingestion() {
     let dir = fresh_dir("bad_headers");
     let engine = engine_for(&dir, |_| {});
+    // Invalid referrer/user-agent values are dropped at ingestion. Cookies
+    // are the documented exception: they must fail intake loudly
+    // (`EngineError::InvalidCookies`, pinned by
+    // `invalid_cookies_fail_intake_loudly`) instead of silently downloading
+    // unauthenticated, so they are not part of the drop case here.
     let id = engine
         .add_download(AddDownloadRequest {
             url: "https://example.com/a.zip".to_string(),
             referrer: Some("https://example.com/p\r\nInjected: yes".to_string()),
             user_agent: Some("Bad\r\nInjected: yes".to_string()),
-            cookies: Some("sid=1\r\nInjected: yes".to_string()),
             ..Default::default()
         })
         .expect("add must not fail or panic on invalid header values");
@@ -1981,7 +1985,10 @@ async fn redirect_target_rule_caps_segments_after_probe() {
     let body = payload(64 * 1024);
     let range_gets = Arc::new(AtomicUsize::new(0));
     let counter = Arc::clone(&range_gets);
-    let inner = ranged_handler(body.clone(), "");
+    // ETag keeps this on the ranged path (LG-004: a validatorless fresh
+    // download restarts single-stream, so no Range GET would ever be sent
+    // and the segment cap could not be observed).
+    let inner = ranged_handler(body.clone(), "ETag: \"v1\"\r\n");
     let (target_url, _target_log, target_server) =
         spawn_script_server(Arc::new(move |req: &ParsedReq| {
             if req.range().is_some() {

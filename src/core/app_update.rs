@@ -728,7 +728,13 @@ fn asset_name_matches_claim(asset: &VelopackAsset) -> bool {
         "delta" => true,
         _ => return false,
     };
-    entry.is_delta == type_is_delta
+    // The id parsed out of the file name must be LeanGet's too: checking
+    // only the feed's `PackageId` field would let a feed claim
+    // `LeanGet.App` while naming another app's package file.
+    entry
+        .name
+        .eq_ignore_ascii_case(crate::io::velopack_hooks::PACK_ID)
+        && entry.is_delta == type_is_delta
         && parse_version_key(&entry.version.to_string()) == parse_version_key(&asset.Version)
 }
 
@@ -797,10 +803,13 @@ fn is_own_orphan_artifact(file_name: &str, suffix: &str) -> bool {
     if !is_plain_asset_name(package_name) {
         return false;
     }
-    parse_package_file_path(Path::new(package_name)).is_some()
-        && package_name
-            .to_ascii_lowercase()
-            .starts_with(&crate::io::velopack_hooks::PACK_ID.to_ascii_lowercase())
+    // Exact parsed id, not a prefix: `LeanGet.AppEvil-…` is a foreign
+    // package and must never be swept as LeanGet's own orphan.
+    parse_package_file_path(Path::new(package_name)).is_some_and(|entry| {
+        entry
+            .name
+            .eq_ignore_ascii_case(crate::io::velopack_hooks::PACK_ID)
+    })
 }
 
 /// Orphan sweep at check/download start (LG-R18-006): deletes aged
@@ -1492,7 +1501,12 @@ fn manifest_identity_matches(
     let Some(entry) = parse_package_file_path(Path::new(file_name)) else {
         return false;
     };
-    !entry.is_delta && parse_version_tuple(&entry.version.to_string()) == Some(feed_tuple)
+    // The id inside the file name must agree as well, not just the
+    // manifest/feed ids: `Other.App-0.1.12-full.nupkg` is not LeanGet's
+    // package however its manifest reads.
+    entry.name.eq_ignore_ascii_case(manifest_id)
+        && !entry.is_delta
+        && parse_version_tuple(&entry.version.to_string()) == Some(feed_tuple)
 }
 
 /// Reads and parses the `*.nuspec` entry of the staged package through the

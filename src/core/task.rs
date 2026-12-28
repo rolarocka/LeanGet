@@ -345,8 +345,15 @@ impl DownloadEngine {
             }
         }
 
-        self.persist_state_off_runtime().await;
+        // Publish the terminal status before awaiting the state persist:
+        // the persist job queues on the blocking pool behind other saves
+        // (and the save lock), and waiters/UI must not see a finished
+        // download as still running until that write lands. The ticker
+        // already publishes the same in-memory status, so this ordering
+        // changes no crash semantics; the persist still runs before the
+        // next queued download is scheduled.
         self.publish_snapshot();
+        self.persist_state_off_runtime().await;
         self.schedule_queue();
     }
 
@@ -473,7 +480,9 @@ impl DownloadEngine {
                     };
                     let candidate = deduplicate_path_avoiding(&parent, &sanitized, &reserved);
                     let candidate_key = ntfs_casefold_key(&candidate.to_string_lossy());
-                    match self.state.lock() {
+                    // `None` = a concurrent rename claimed the candidate
+                    // first; retry with a fresh reservation snapshot.
+                    let committed = match self.state.lock() {
                         Ok(mut guard) => {
                             let conflict = guard.items.iter().any(|i| {
                                 i.id != item.id
@@ -481,26 +490,36 @@ impl DownloadEngine {
                                         == candidate_key
                             });
                             if conflict {
-                                continue;
+                                None
+                            } else {
+                                let new_name = candidate
+                                    .file_name()
+                                    .map(|n| n.to_string_lossy().into_owned())
+                                    .unwrap_or_else(|| sanitized.clone());
+                                let mut renamed = false;
+                                if let Some(entry) = guard.item_mut(item.id) {
+                                    entry.filename = new_name;
+                                    entry.part_path = part_path_for(&candidate);
+                                    entry.meta_path = meta_path_for(&candidate);
+                                    entry.target_path = candidate.clone();
+                                    renamed = true;
+                                }
+                                if renamed {
+                                    guard.bump_content_revision();
+                                }
+                                Some(Some(candidate))
                             }
-                            let new_name = candidate
-                                .file_name()
-                                .map(|n| n.to_string_lossy().into_owned())
-                                .unwrap_or_else(|| sanitized.clone());
-                            let mut renamed = false;
-                            if let Some(entry) = guard.item_mut(item.id) {
-                                entry.filename = new_name;
-                                entry.part_path = part_path_for(&candidate);
-                                entry.meta_path = meta_path_for(&candidate);
-                                entry.target_path = candidate.clone();
-                                renamed = true;
-                            }
-                            if renamed {
-                                guard.bump_content_revision();
-                            }
-                            break Some(candidate);
                         }
-                        Err(_) => break None,
+                        Err(_) => Some(None),
+                    };
+                    match committed {
+                        Some(result) => break result,
+                        // Yield instead of tight-spinning on disk probes +
+                        // the state lock: with several concurrent renames
+                        // the spinners would starve the very tasks (and
+                        // the mock/real server tasks) that must progress
+                        // for a candidate to settle.
+                        None => tokio::task::yield_now().await,
                     }
                 };
                 if let Some(new_target) = new_target {
@@ -556,7 +575,9 @@ impl DownloadEngine {
                         break;
                     }
                     let candidate_key = ntfs_casefold_key(&candidate.to_string_lossy());
-                    match self.state.lock() {
+                    // `None` = a concurrent rename claimed the candidate
+                    // first; retry with a fresh reservation snapshot.
+                    let committed = match self.state.lock() {
                         Ok(mut guard) => {
                             let conflict = guard.items.iter().any(|i| {
                                 i.id != item.id
@@ -564,25 +585,32 @@ impl DownloadEngine {
                                         == candidate_key
                             });
                             if conflict {
-                                continue;
+                                None
+                            } else {
+                                item.filename = candidate
+                                    .file_name()
+                                    .map(|n| n.to_string_lossy().into_owned())
+                                    .unwrap_or_else(|| item.filename.clone());
+                                item.part_path = part_path_for(&candidate);
+                                item.meta_path = meta_path_for(&candidate);
+                                item.target_path = candidate;
+                                if let Some(entry) = guard.item_mut(item.id) {
+                                    entry.filename = item.filename.clone();
+                                    entry.part_path = item.part_path.clone();
+                                    entry.meta_path = item.meta_path.clone();
+                                    entry.target_path = item.target_path.clone();
+                                }
+                                guard.bump_content_revision();
+                                Some(())
                             }
-                            item.filename = candidate
-                                .file_name()
-                                .map(|n| n.to_string_lossy().into_owned())
-                                .unwrap_or_else(|| item.filename.clone());
-                            item.part_path = part_path_for(&candidate);
-                            item.meta_path = meta_path_for(&candidate);
-                            item.target_path = candidate;
-                            if let Some(entry) = guard.item_mut(item.id) {
-                                entry.filename = item.filename.clone();
-                                entry.part_path = item.part_path.clone();
-                                entry.meta_path = item.meta_path.clone();
-                                entry.target_path = item.target_path.clone();
-                            }
-                            guard.bump_content_revision();
-                            break;
                         }
-                        Err(_) => break,
+                        Err(_) => Some(()),
+                    };
+                    match committed {
+                        Some(()) => break,
+                        // Yield instead of tight-spinning (see the
+                        // Content-Disposition rename loop above).
+                        None => tokio::task::yield_now().await,
                     }
                 }
             }

@@ -889,6 +889,13 @@ impl DownloadEngine {
 
         let (restart_tx, mut restart_rx) = watch::channel(false);
         let (reprobe_tx, mut reprobe_rx) = watch::channel(false);
+        // Set by the coordinator once the one-shot re-probe has finished
+        // (successfully or not). Workers that saw a rejection on the stale
+        // target wait for this instead of retrying after a fixed delay:
+        // a retry that beats the re-probe still hits the stale target, and
+        // its rejection was fatal because the original-URL fallback was
+        // already latched.
+        let (reprobe_done_tx, reprobe_done_rx) = watch::channel(false);
         let redirect_cell = Arc::new(RedirectTargetCell::new(Arc::from(probe.final_url.as_str())));
         let validator = if_range_validator(meta, probe.date.as_deref());
         // Bytes already made durable before this session started (task.rs saves the fresh
@@ -945,6 +952,7 @@ impl DownloadEngine {
             let mut seg_restart = restart_rx.clone();
             let restart_signal = restart_tx.clone();
             let reprobe_signal = reprobe_tx.clone();
+            let mut seg_reprobe_done = reprobe_done_rx.clone();
             let mut use_original_url = false;
 
             join_set.spawn(async move {
@@ -1187,8 +1195,11 @@ impl DownloadEngine {
                             // LG-R12-004: a rejection on a non-original target may mean the
                             // redirect target expired. The first worker to see it claims the
                             // one-shot re-probe (the coordinator re-probes the original URL
-                            // and observes the fresh target into the cell); this worker keeps
-                            // the original-URL fallback below regardless of the claim outcome.
+                            // and observes the fresh target into the cell). Wait for that
+                            // re-probe to finish before retrying: retrying after a fixed
+                            // delay races it, and a retry that still lands on the stale
+                            // target (directly, or via the original URL redirecting there)
+                            // was fatal once the original-URL fallback had latched.
                             if !use_original_url
                                 && active_url != original_url.as_str()
                                 && matches!(
@@ -1202,7 +1213,55 @@ impl DownloadEngine {
                                 if redirect_cell.try_claim_reprobe() {
                                     let _ = reprobe_signal.send_replace(true);
                                 }
-                                use_original_url = true;
+                                if !*seg_reprobe_done.borrow() {
+                                    let mut cancel_alive = true;
+                                    loop {
+                                        tokio::select! {
+                                            biased;
+                                            changed = seg_cancel.changed(), if cancel_alive => {
+                                                match changed {
+                                                    Err(_) => cancel_alive = false,
+                                                    Ok(()) => match *seg_cancel.borrow() {
+                                                        StopReason::Pause => {
+                                                            return Err(AttemptFailure::Fatal(
+                                                                SegmentErr::Paused,
+                                                            ));
+                                                        }
+                                                        StopReason::CancelRemove => {
+                                                            return Err(AttemptFailure::Fatal(
+                                                                SegmentErr::Removed,
+                                                            ));
+                                                        }
+                                                        StopReason::Running
+                                                        | StopReason::CancelPostProcessing => {}
+                                                    },
+                                                }
+                                            }
+                                            _ = seg_restart.changed() => {
+                                                if *seg_restart.borrow() {
+                                                    return Err(AttemptFailure::Fatal(
+                                                        SegmentErr::SiblingRestarted,
+                                                    ));
+                                                }
+                                            }
+                                            _ = seg_reprobe_done.wait_for(|done| *done) => {
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                                // A fresh target observed by the re-probe (the cell
+                                // generation advanced past this attempt) is retried
+                                // directly; only when the re-probe produced no new
+                                // target does the original-URL fallback latch.
+                                if redirect_cell
+                                    .current_with_generation()
+                                    .is_none_or(|(generation, _)| {
+                                        generation == attempt_generation
+                                    })
+                                {
+                                    use_original_url = true;
+                                }
                                 return Err(AttemptFailure::Retry {
                                     msg: format!(
                                         "{} on redirect target",
@@ -1807,8 +1866,17 @@ impl DownloadEngine {
                     *meta = synced_meta;
                     // P-02: a tick with no new bytes would only pay a whole-file
                     // FlushFileBuffers plus a meta rewrite, so skip it entirely.
+                    // The same holds once every byte is committed: the final
+                    // sync after the join loop makes the data durable and
+                    // finalize removes the meta, so a periodic flush here
+                    // would only delay observing the finished workers (this
+                    // branch awaits the flush before `join_next` runs again).
                     let synced_bytes: u64 = meta.segments.iter().map(|s| s.downloaded).sum();
-                    if synced_bytes == last_flushed_bytes {
+                    if synced_bytes == last_flushed_bytes
+                        || meta
+                            .total_bytes
+                            .is_some_and(|total| synced_bytes >= total)
+                    {
                         continue;
                     }
                     // LG-003: never persist a snapshot that does not tile the
@@ -1899,6 +1967,11 @@ impl DownloadEngine {
                                 ));
                             }
                         }
+                        // Release workers waiting on the re-probe outcome,
+                        // whatever it was; they re-read the cell generation
+                        // to decide between the fresh target and the
+                        // original-URL fallback.
+                        let _ = reprobe_done_tx.send_replace(true);
                     }
                 }
                 res_opt = join_set.join_next() => {

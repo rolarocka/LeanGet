@@ -16,24 +16,13 @@ const DEFAULT_FILENAME: &str = "download.bin";
 pub(crate) fn ntfs_casefold_key(value: &str) -> String {
     // NFC and NFD spellings of one name (`caf\u{e9}.zip` vs
     // `cafe\u{301}.zip`) are the same file on normalization-insensitive
-    // volumes and sync targets, so the key decomposes composed characters
-    // (and Hangul syllables) before folding: both spellings key alike.
-    let mut decomposed = String::with_capacity(value.len());
-    for c in value.chars() {
-        if let Some((base, mark)) = decompose_char(c) {
-            decomposed.push(base);
-            decomposed.push(mark);
-        } else if let Some((lead, vowel, tail)) = decompose_hangul(c) {
-            decomposed.push(lead);
-            decomposed.push(vowel);
-            if let Some(tail) = tail {
-                decomposed.push(tail);
-            }
-        } else {
-            decomposed.push(c);
-        }
-    }
-    decomposed
+    // volumes and sync targets, so the key composes towards NFC (Hangul
+    // jamo included) before folding: both spellings key alike. Composing
+    // rather than decomposing keeps the key in the plain lowercase form
+    // the reserved/snapshot sets are documented and built in (`Äber.zip`
+    // keys as `äber.zip`, not `a\u{308}ber.zip`), so a key built by
+    // `to_lowercase()` still matches the folded candidate.
+    compose_nfc(value)
         .to_lowercase()
         .chars()
         .map(|c| match c {
@@ -243,21 +232,6 @@ fn decompose_char(c: char) -> Option<(char, char)> {
         _ => return None,
     };
     Some((base, mark))
-}
-
-/// Hangul syllable decomposition (algorithmic, Unicode Standard Annex #15).
-fn decompose_hangul(c: char) -> Option<(char, char, Option<char>)> {
-    let s = (c as u32).checked_sub(0xac00)?;
-    if s >= 11172 {
-        return None;
-    }
-    let lead = char::from_u32(0x1100 + s / 588)?;
-    let vowel = char::from_u32(0x1161 + (s % 588) / 28)?;
-    let tail = match s % 28 {
-        0 => None,
-        t => Some(char::from_u32(0x11a7 + t)?),
-    };
-    Some((lead, vowel, tail))
 }
 
 /// Inverse of [`decompose_char`] for one base + combining-mark pair, found

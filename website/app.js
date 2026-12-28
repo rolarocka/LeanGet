@@ -142,7 +142,7 @@
       c1: "<b>No telemetry.</b> Usage analytics, crash uploads, advertising IDs, and fingerprints are never collected.",
       c2: "<b>No account.</b> Starts offline with zero login prompts, license servers, or startup pings.",
       c3: "<b>Cookies stay in memory.</b> Session cookies from your browser never touch disk and stay on their origin domain.",
-      c4: "<b>Secrets stay sealed.</b> Signed URLs are redacted in logs; referrers and proxy credentials are DPAPI-sealed at rest.",
+      c4: "<b>Secrets stay sealed.</b> Signed URLs are redacted in logs; download URLs, referrers and proxy credentials are DPAPI-sealed at rest.",
       c5: "<b>Updates are manual.</b> Checked only when you click, verified against an Ed25519-signed feed.",
       c6: "<b>Open source.</b> GPL-3.0-only — read every line or build it yourself.",
 
@@ -353,7 +353,7 @@
       c1: "<b>Keine Telemetrie.</b> Nutzungsanalysen, Absturz-Uploads, Werbe-IDs und Fingerabdrücke werden nicht erhoben.",
       c2: "<b>Kein Konto.</b> Startet offline — ohne Login, Lizenzserver oder Start-Ping.",
       c3: "<b>Cookies bleiben im RAM.</b> Session-Cookies aus dem Browser landen nie auf der Festplatte und bleiben bei ihrer Domain.",
-      c4: "<b>Geheimnisse bleiben versiegelt.</b> Signierte URLs werden in Logs geschwärzt; Referrer und Proxy-Daten sind per DPAPI geschützt.",
+      c4: "<b>Geheimnisse bleiben versiegelt.</b> Signierte URLs werden in Logs geschwärzt; Download-URLs, Referrer und Proxy-Daten sind per DPAPI geschützt.",
       c5: "<b>Updates nur auf Wunsch.</b> Prüfung erst per Klick, verifiziert gegen einen Ed25519-signierten Feed.",
       c6: "<b>Open Source.</b> GPL-3.0-only — lies jede Zeile oder baue es selbst.",
 

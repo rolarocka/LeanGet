@@ -135,6 +135,10 @@ fn non_utf8_config_is_backed_up_not_silently_overwritten() {
 #[test]
 fn unreadable_config_that_is_not_missing_is_preserved() {
     // A directory at the config path makes `read` fail with a non-NotFound error.
+    // Documented data-loss semantics (CHANGELOG Unreleased, `load_blocked`):
+    // a config that could not be read at load is never overwritten with
+    // defaults and never moved aside — defaults live in memory, the save
+    // is refused, and the unread original stays exactly where it was.
     let dir = fresh_dir("cfg_unreadable");
     let path = dir.join("config.toml");
     fs::create_dir_all(&path).expect("dir as config");
@@ -142,10 +146,19 @@ fn unreadable_config_that_is_not_missing_is_preserved() {
 
     let loaded = Config::load_from(&path);
     assert_eq!(loaded.max_concurrent_downloads, 3);
-    loaded.save_to(&path).expect("save defaults after recovery");
+    assert!(loaded.load_blocked, "unreadable config must block saves");
     assert!(
-        dir.join("config.toml.corrupt").join("marker.txt").exists(),
-        "the unreadable original must be preserved, not overwritten"
+        loaded.save_to(&path).is_err(),
+        "save over the unread original must be refused"
+    );
+    assert_eq!(
+        fs::read(path.join("marker.txt")).expect("marker kept"),
+        b"keep me",
+        "the unreadable original must be preserved in place, not overwritten or moved"
+    );
+    assert!(
+        !dir.join("config.toml.corrupt").exists(),
+        "a directory is never exiled as a corrupt backup"
     );
 
     let _ = fs::remove_dir_all(&dir);
@@ -357,8 +370,9 @@ fn credentialed_proxy_seal_failure_aborts_the_save() {
 
 #[test]
 fn referrer_seal_failure_drops_the_referrer() {
-    // AR-009: a seal failure drops the referrer for this save; the row and
-    // its other fields survive, and no plaintext token is persisted.
+    // AR-009: a seal failure drops the referrer (and the row URL, sealed
+    // the same way) for this save; the row survives, and no plaintext
+    // token is persisted.
     let mut items = vec![DownloadItem {
         id: DownloadId(1),
         url: "https://example.com/file.zip".into(),
@@ -396,7 +410,10 @@ fn referrer_seal_failure_drops_the_referrer() {
     }];
     seal_referrers_with(&mut items, |_| Err("boom".to_string()));
     assert_eq!(items[0].referrer, None);
-    assert_eq!(items[0].url, "https://example.com/file.zip");
+    // Row URLs are sealed at rest like referrers (CHANGELOG Unreleased),
+    // so a seal failure drops the URL too instead of persisting a
+    // possibly token-bearing URL in plaintext.
+    assert_eq!(items[0].url, "");
 }
 
 #[test]
@@ -1207,18 +1224,20 @@ fn seal_cache_reuses_ciphertext_and_refreshes_changed_referrers() {
     state
         .save_to_with_sealer(&path, &mut cache, seal)
         .expect("save 1");
+    // Row URLs are sealed through the same cache (CHANGELOG Unreleased):
+    // two distinct referrers plus the one URL both rows share.
     assert_eq!(
         calls.get(),
-        2,
-        "first save seals each distinct referrer once"
+        3,
+        "first save seals each distinct referrer and the shared row URL once"
     );
-    assert_eq!(cache.len(), 2);
+    assert_eq!(cache.len(), 3);
     let first = fs::read_to_string(&path).expect("read 1");
 
     state
         .save_to_with_sealer(&path, &mut cache, seal)
         .expect("save 2");
-    assert_eq!(calls.get(), 2, "second save reuses cached ciphertexts");
+    assert_eq!(calls.get(), 3, "second save reuses cached ciphertexts");
     assert_eq!(fs::read_to_string(&path).expect("read 2"), first);
 
     // A changed referrer is sealed once; entries for removed referrers are pruned.
@@ -1228,8 +1247,11 @@ fn seal_cache_reuses_ciphertext_and_refreshes_changed_referrers() {
     changed
         .save_to_with_sealer(&path, &mut cache, seal)
         .expect("save 3");
-    assert_eq!(calls.get(), 3, "only the newly added referrer is sealed");
-    assert_eq!(cache.len(), 1);
+    assert_eq!(calls.get(), 4, "only the newly added referrer is sealed");
+    // The live entries are the new referrer and the (unchanged) row URL;
+    // both removed referrers are pruned.
+    assert_eq!(cache.len(), 2);
+    assert!(cache.contains_key("https://example.com/file.zip"));
     assert!(cache.contains_key("https://example.com/page?token=C"));
     let saved = fs::read_to_string(&path).expect("read 3");
     assert!(saved.contains("dpapi1:sealed(https://example.com/page?token=C)"));
@@ -1258,14 +1280,12 @@ fn corrupt_sealed_referrer_loads_as_none_without_losing_the_row() {
 }
 
 #[test]
-fn row_url_stays_plaintext_and_roundtrips_unchanged() {
-    // LG-SEC-01b decision (RUNBOOK section 69.0b): row URLs are NOT
-    // DPAPI-sealed - the documented portable data directory must travel
-    // across machines/users, which user/machine-bound seals would break
-    // (rows would be dropped at load elsewhere). Pin the current
-    // behavior so sealing the row URL later is a deliberate change:
-    // a legacy plaintext state loads, re-saves plaintext, and loads
-    // again with the identical URL (never a `dpapi1:` value).
+fn row_url_is_sealed_and_roundtrips_unchanged() {
+    // Supersedes the LG-SEC-01b plaintext pin (RUNBOOK section 69.0b):
+    // row URLs are now DPAPI-sealed at rest like referrers (CHANGELOG
+    // Unreleased, `sealed_url_v1` marker). Even a URL without a token is
+    // sealed: a legacy plaintext state loads, re-saves sealed (never the
+    // plaintext URL), and loads again with the identical URL.
     let dir = std::env::temp_dir().join(format!("leanget_row_url_{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).expect("mkdir");
@@ -1280,12 +1300,12 @@ fn row_url_stays_plaintext_and_roundtrips_unchanged() {
     loaded.save_to(&path).expect("save state");
     let saved = fs::read_to_string(&path).expect("saved text");
     assert!(
-        saved.contains("https://example.com/file.zip"),
-        "row URL must stay plaintext (69.0b decision): {saved}"
+        !saved.contains("https://example.com/file.zip"),
+        "row URL must not stay plaintext: {saved}"
     );
     assert!(
-        !saved.contains("dpapi1:"),
-        "row URL must not be sealed: {saved}"
+        saved.contains("dpapi1:"),
+        "row URL must be sealed: {saved}"
     );
 
     let reloaded = PersistedState::load_from(&path);
