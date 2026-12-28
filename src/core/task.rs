@@ -2019,10 +2019,18 @@ fn finalize_on_disk(
         return (pre_claim_item, Err(TaskAbort::Paused));
     }
     // Re-prove the placeholder is still the exact 0-byte object claiming
-    // created, then delete it through its handle. A swapped-in foreign
-    // file at the target name is never deleted or overwritten: finalize
-    // fails and the .part/.meta pair stays for a retry under a deduped
-    // name.
+    // created, then rename it aside through its handle instead of deleting
+    // it. Deleting and immediately reusing the name is unreliable on
+    // Windows: while another handle (antivirus/indexer) still holds the
+    // placeholder, the name stays delete-pending and the publish rename to
+    // that name fails with ERROR_INVALID_NAME (123) — or lands and then
+    // vanishes when the pending deletion completes. Renaming aside frees
+    // the target name atomically with no delete-pending window on it; the
+    // aside object is then deleted through its handle (any delete-pending
+    // state sticks to the aside name, never the target). A swapped-in
+    // foreign file at the target name is never deleted or overwritten:
+    // finalize fails and the .part/.meta pair stays for a retry under a
+    // deduped name.
     match atomic_fs::open_delete_no_reparse(&item.target_path) {
         Ok(placeholder) => {
             let identity_ok = crate::io::win32_file::file_id_of(&placeholder)
@@ -2040,8 +2048,53 @@ fn finalize_on_disk(
                     )),
                 );
             }
-            if !atomic_fs::delete_file_via_handle(&placeholder) {
+            static PLACEHOLDER_ASIDE_SEQ: AtomicU64 = AtomicU64::new(0);
+            let aside_seq = PLACEHOLDER_ASIDE_SEQ.fetch_add(1, Ordering::Relaxed);
+            // Short fixed-shape name: deriving it from a near-255-char
+            // filename could itself exceed the component limit.
+            let aside_nanos = SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let aside_name = format!(
+                "leanget-placeholder-{}-{}-{}-{}",
+                std::process::id(),
+                item.id.0,
+                aside_seq,
+                aside_nanos
+            );
+            let aside_path = parent.join(aside_name);
+            let mut aside_result =
+                crate::io::win32_file::rename_via_handle(&placeholder, &aside_path, false);
+            for wait_ms in [25u64, 50, 75, 100, 150, 200, 300, 400] {
+                match &aside_result {
+                    Ok(()) => break,
+                    Err(err)
+                        if matches!(err.raw_os_error(), Some(5) | Some(32) | Some(123))
+                            || err.kind() == std::io::ErrorKind::PermissionDenied =>
+                    {
+                        if aborted() {
+                            break;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(wait_ms));
+                        if aborted() {
+                            break;
+                        }
+                        aside_result = crate::io::win32_file::rename_via_handle(
+                            &placeholder,
+                            &aside_path,
+                            false,
+                        );
+                    }
+                    Err(_) => break,
+                }
+            }
+            if aside_result.is_err() {
+                drop(placeholder);
                 remove_own_claim(&item);
+                if aborted() {
+                    return (pre_claim_item, Err(TaskAbort::Paused));
+                }
                 return (
                     pre_claim_item,
                     Err(TaskAbort::Failed(
@@ -2049,6 +2102,7 @@ fn finalize_on_disk(
                     )),
                 );
             }
+            atomic_fs::delete_file_via_handle(&placeholder);
             drop(placeholder);
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
@@ -2066,7 +2120,9 @@ fn finalize_on_disk(
     }
     // Publish by renaming the verified .part handle, refusing to replace
     // an existing target, with the transient-lock backoff the path rename
-    // used to provide. The anchor held above keeps the directory itself
+    // used to provide. ERROR_INVALID_NAME (123) is transient here too: a
+    // delete-pending name left by an external deleter reports it until the
+    // last handle closes. The anchor held above keeps the directory itself
     // from being renamed/deleted during the sequence.
     let mut rename_result =
         crate::io::win32_file::rename_via_handle(&part_file, &item.target_path, false);
@@ -2074,7 +2130,7 @@ fn finalize_on_disk(
         match &rename_result {
             Ok(()) => break,
             Err(err)
-                if matches!(err.raw_os_error(), Some(5) | Some(32))
+                if matches!(err.raw_os_error(), Some(5) | Some(32) | Some(123))
                     || err.kind() == std::io::ErrorKind::PermissionDenied =>
             {
                 if aborted() {
@@ -2091,7 +2147,7 @@ fn finalize_on_disk(
         }
     }
     if let Err(err) = rename_result {
-        // The placeholder is already deleted; do not leave the claim
+        // The placeholder is already aside/deleted; do not leave the claim
         // marker behind to block the retry's claim.
         remove_own_claim_marker(&item);
         if aborted() {
@@ -2102,6 +2158,18 @@ fn finalize_on_disk(
             Err(TaskAbort::Failed(format!(
                 "failed to publish the finished download: {err}"
             ))),
+        );
+    }
+    // A rename that reports success must leave the target in place; never
+    // report Completed for a file that is not there.
+    if !item.target_path.is_file() {
+        remove_own_claim_marker(&item);
+        return (
+            pre_claim_item,
+            Err(TaskAbort::Failed(
+                "failed to publish the finished download: target missing after rename"
+                    .to_string(),
+            )),
         );
     }
     drop(part_file);

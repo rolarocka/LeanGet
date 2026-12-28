@@ -744,6 +744,10 @@ impl Config {
         self.site_rules = kept_rules;
         if self.download_dir.as_os_str().is_empty()
             || self.download_dir.to_string_lossy().len() > 1024
+            // Download-folder semantics (UNC NAS folder allowed, verbatim/
+            // device/root-relative/relative rejected) — deliberately not
+            // the stricter row-target rule in `sanitize_loaded_item_paths`.
+            || (cfg!(windows) && !parent_is_local_disk_path(&self.download_dir))
             || self
                 .download_dir
                 .components()
@@ -1057,13 +1061,33 @@ pub struct PersistedState {
 /// `file (1).zip`) is left 100% untouched; anything else with a valid
 /// parent is rebuilt with its sanitized leaf, and rows without one are
 /// reset under the default download directory.
-/// RB-36: only a drive-letter absolute parent (`C:\...`) is accepted from
-/// persisted state. UNC (`\\server\share\...`), verbatim (`\\?\`), device
-/// (`\\.\`) and root-relative parents are untrusted: a tampered
-/// `state.toml` must not resurrect a target on a share or under a system
-/// path it can name, so such rows reset to the default download directory
-/// like other hostile targets.
+/// Download-folder semantics: a folder the user picked may live on a NAS,
+/// so a plain UNC parent (`\\nas\share\Downloads`) is usable alongside a
+/// drive-letter parent. Verbatim (`\\?\`), device (`\\.\`) and
+/// root-relative parents are never usable folder spellings.
 fn parent_is_local_disk_path(parent: &Path) -> bool {
+    let mut components = parent.components();
+    let Some(Component::Prefix(prefix)) = components.next() else {
+        return false;
+    };
+    match prefix.kind() {
+        std::path::Prefix::Disk(_) | std::path::Prefix::UNC(..) => {
+            matches!(components.next(), Some(Component::RootDir))
+        }
+        _ => false,
+    }
+}
+
+/// RB-36 row-target semantics, deliberately stricter than the download
+/// folder above: only a drive-letter absolute parent (`C:\...`) is
+/// accepted from persisted state. UNC (`\\server\share\...`), verbatim
+/// (`\\?\`), device (`\\.\`) and root-relative parents are untrusted: a
+/// tampered `state.toml` must not resurrect a target on a share or under a
+/// system path it can name, so such rows reset to the default download
+/// directory like other hostile targets. (A UNC download *folder* chosen
+/// in settings is unaffected — new rows are built under it at intake, only
+/// a stored row parent is re-validated here.)
+fn row_parent_is_trusted_disk_path(parent: &Path) -> bool {
     let mut components = parent.components();
     let Some(Component::Prefix(prefix)) = components.next() else {
         return false;
@@ -1159,7 +1183,7 @@ fn sanitize_loaded_item_paths(item: &mut DownloadItem) {
     } else {
         item.target_path
             .parent()
-            .filter(|p| p.is_absolute() && parent_is_local_disk_path(p))
+            .filter(|p| p.is_absolute() && row_parent_is_trusted_disk_path(p))
             .map(Path::to_path_buf)
     };
     match valid_parent {
