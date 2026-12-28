@@ -219,7 +219,11 @@ pub(crate) fn rename_via_handle(
     })?;
     let name: Vec<u16> = nt_path.encode_utf16().collect();
     let name_offset = std::mem::offset_of!(FILE_RENAME_INFO, FileName);
-    let total = name_offset + name.len() * std::mem::size_of::<u16>();
+    // +1 u16: keep a NUL terminator inside the allocation after the name.
+    // The Win32 layer above NtSetInformationFile measures this field as a
+    // string in some paths; an exact-fit buffer lets it read heap garbage
+    // past FileNameLength and append it to the created name.
+    let total = name_offset + (name.len() + 1) * std::mem::size_of::<u16>();
     let mut buffer = vec![0u8; total];
     // SAFETY: `buffer` is zeroed and sized for FILE_RENAME_INFO plus the
     // full UTF-16 name; the header fields are written through the typed
@@ -280,6 +284,43 @@ mod tests {
             nt_rename_path(std::path::Path::new(r"\\.\PhysicalDrive0")),
             None
         );
+    }
+
+    #[test]
+    fn rename_via_handle_names_stay_exact_under_concurrency() {
+        let base = std::env::temp_dir().join(format!("leanget_probe_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).expect("mkdir");
+        let mut handles = Vec::new();
+        for t in 0..8u32 {
+            let base = base.clone();
+            handles.push(std::thread::spawn(move || {
+                for i in 0..100u32 {
+                    // heap churn mimicking concurrent engine allocations
+                    let mut churn = Vec::with_capacity(4096);
+                    churn.resize(4096, (i & 0xff) as u8);
+                    std::hint::black_box(&churn);
+                    let src = base.join(format!("src-{t}-{i}.bin"));
+                    std::fs::write(&src, b"x").expect("write");
+                    let file =
+                        crate::io::atomic_fs::open_write_delete_no_reparse(&src).expect("open");
+                    let dest_name = format!("payload-{t}-{i}.bin");
+                    let dest = base.join(&dest_name);
+                    rename_via_handle(&file, &dest, false).expect("rename");
+                    let fin = final_path_of(&file).expect("final path");
+                    assert!(
+                        fin.ends_with(&dest_name),
+                        "thread {t} iter {i}: final path {fin:?} does not end with {dest_name:?}"
+                    );
+                    assert!(dest.is_file(), "thread {t} iter {i}: dest missing");
+                    drop(file);
+                }
+            }));
+        }
+        for h in handles {
+            h.join().expect("worker");
+        }
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
