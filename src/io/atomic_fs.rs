@@ -1198,6 +1198,45 @@ pub(crate) fn delete_file_via_handle(file: &File) -> bool {
     false
 }
 
+/// POSIX-semantics delete through the handle
+/// (`FileDispositionInfoEx` + DELETE|POSIX_SEMANTICS, Windows 10 1709+):
+/// closing this handle removes the directory entry immediately even
+/// while other handles (antivirus/indexer) still hold the file, so the
+/// name can be reused at once without a delete-pending window that
+/// makes the next rename fail with ERROR_INVALID_NAME or vanish.
+/// Returns `false` when unsupported (older Windows, some network/FAT
+/// volumes); callers fall back to rename-aside/classic delete.
+#[cfg(windows)]
+pub(crate) fn delete_file_posix_via_handle(file: &File) -> bool {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Storage::FileSystem::{
+        FileDispositionInfoEx, SetFileInformationByHandle,
+    };
+    // FILE_DISPOSITION_INFO_EX is a single u32 flags field:
+    // FILE_DISPOSITION_FLAG_DELETE (0x1) |
+    // FILE_DISPOSITION_FLAG_POSIX_SEMANTICS (0x2).
+    let flags: u32 = 0x1 | 0x2;
+    let handle = HANDLE(file.as_raw_handle());
+    // SAFETY: handle is an open handle owned by file with DELETE access;
+    // flags outlives the call and matches FileDispositionInfoEx layout.
+    unsafe {
+        SetFileInformationByHandle(
+            handle,
+            FileDispositionInfoEx,
+            (&raw const flags).cast(),
+            std::mem::size_of::<u32>() as u32,
+        )
+    }
+    .is_ok()
+}
+
+#[cfg(not(windows))]
+pub(crate) fn delete_file_posix_via_handle(file: &File) -> bool {
+    let _ = file;
+    false
+}
+
 /// Opens an existing file with `DELETE` (+ read-attributes) access without
 /// following a symlink/junction final component; cloud placeholders are
 /// re-opened only after the handle proves the same file identity (the

@@ -2019,23 +2019,46 @@ fn finalize_on_disk(
         return (pre_claim_item, Err(TaskAbort::Paused));
     }
     // Re-prove the placeholder is still the exact 0-byte object claiming
-    // created, then rename it aside through its handle instead of deleting
-    // it. Deleting and immediately reusing the name is unreliable on
-    // Windows: while another handle (antivirus/indexer) still holds the
-    // placeholder, the name stays delete-pending and the publish rename to
-    // that name fails with ERROR_INVALID_NAME (123) — or lands and then
-    // vanishes when the pending deletion completes. Renaming aside frees
-    // the target name atomically with no delete-pending window on it; the
-    // aside object is then deleted through its handle (any delete-pending
-    // state sticks to the aside name, never the target). A swapped-in
-    // foreign file at the target name is never deleted or overwritten:
-    // finalize fails and the .part/.meta pair stays for a retry under a
-    // deduped name.
-    match atomic_fs::open_delete_no_reparse(&item.target_path) {
+    // created, then free the target name. Classic delete + immediate
+    // name reuse is unreliable on Windows: while another handle
+    // (antivirus/indexer) holds the placeholder, the name stays
+    // delete-pending and the publish rename fails with
+    // ERROR_INVALID_NAME (123) or lands and vanishes. Primary path is
+    // POSIX-semantics delete through the handle: closing it unlinks
+    // the name at once, other holders keep only the unnamed object.
+    // Fallbacks, in order: rename aside through the handle (frees the
+    // name atomically), then classic delete. Release failure is never
+    // fatal by itself: identity is proven, and the no-replace publish
+    // rename below (with its backoff) is the real gate — a name that
+    // is still occupied fails there loudly instead of overwriting.
+    // A swapped-in foreign file is never deleted or overwritten.
+    let mut placeholder_open =
+        atomic_fs::open_delete_no_reparse(&item.target_path);
+    for wait_ms in [25u64, 50, 100, 200] {
+        match &placeholder_open {
+            Ok(_) => break,
+            Err(err)
+                if matches!(err.raw_os_error(), Some(5) | Some(32))
+                    || err.kind() == std::io::ErrorKind::PermissionDenied =>
+            {
+                if aborted() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(wait_ms));
+                placeholder_open =
+                    atomic_fs::open_delete_no_reparse(&item.target_path);
+            }
+            Err(_) => break,
+        }
+    }
+    match placeholder_open {
         Ok(placeholder) => {
-            let identity_ok = crate::io::win32_file::file_id_of(&placeholder)
-                .is_ok_and(|id| Some(id) == placeholder_id)
-                && placeholder.metadata().is_ok_and(|meta| meta.len() == 0);
+            let identity_ok =
+                crate::io::win32_file::file_id_of(&placeholder)
+                    .is_ok_and(|id| Some(id) == placeholder_id)
+                    && placeholder
+                        .metadata()
+                        .is_ok_and(|meta| meta.len() == 0);
             if !identity_ok {
                 crate::io::diag::note(&format!(
                     "finalization placeholder for download {:?} changed identity after the claim; refusing to delete or overwrite it, partial data kept",
@@ -2044,70 +2067,81 @@ fn finalize_on_disk(
                 return (
                     pre_claim_item,
                     Err(TaskAbort::Failed(
-                        "target file changed during finalization; partial data kept".to_string(),
+                        "target file changed during finalization; partial data kept"
+                            .to_string(),
                     )),
                 );
             }
-            static PLACEHOLDER_ASIDE_SEQ: AtomicU64 = AtomicU64::new(0);
-            let aside_seq = PLACEHOLDER_ASIDE_SEQ.fetch_add(1, Ordering::Relaxed);
-            // Short fixed-shape name: deriving it from a near-255-char
-            // filename could itself exceed the component limit.
-            let aside_nanos = SystemTime::now()
-                .duration_since(SystemTime::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0);
-            let aside_name = format!(
-                "leanget-placeholder-{}-{}-{}-{}",
-                std::process::id(),
-                item.id.0,
-                aside_seq,
-                aside_nanos
-            );
-            let aside_path = parent.join(aside_name);
-            let mut aside_result =
-                crate::io::win32_file::rename_via_handle(&placeholder, &aside_path, false);
-            for wait_ms in [25u64, 50, 75, 100, 150, 200, 300, 400] {
-                match &aside_result {
-                    Ok(()) => break,
-                    Err(err)
-                        if matches!(err.raw_os_error(), Some(5) | Some(32) | Some(123))
-                            || err.kind() == std::io::ErrorKind::PermissionDenied =>
-                    {
-                        if aborted() {
-                            break;
-                        }
-                        std::thread::sleep(std::time::Duration::from_millis(wait_ms));
-                        if aborted() {
-                            break;
-                        }
-                        aside_result = crate::io::win32_file::rename_via_handle(
-                            &placeholder,
-                            &aside_path,
-                            false,
-                        );
-                    }
-                    Err(_) => break,
-                }
-            }
-            if aside_result.is_err() {
+            if atomic_fs::delete_file_posix_via_handle(&placeholder) {
+                // Closing the issuing handle unlinks the name now.
                 drop(placeholder);
-                remove_own_claim(&item);
-                if aborted() {
-                    return (pre_claim_item, Err(TaskAbort::Paused));
-                }
-                return (
-                    pre_claim_item,
-                    Err(TaskAbort::Failed(
-                        "could not release the finalization placeholder".to_string(),
-                    )),
+            } else {
+                static PLACEHOLDER_ASIDE_SEQ: AtomicU64 =
+                    AtomicU64::new(0);
+                let aside_seq = PLACEHOLDER_ASIDE_SEQ
+                    .fetch_add(1, Ordering::Relaxed);
+                let aside_nanos = SystemTime::now()
+                    .duration_since(SystemTime::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0);
+                // Aside name inside the anchored directory's resolved
+                // final path: `parent` may be relative or a junction
+                // spelling handle-rename cannot use. Short fixed shape
+                // so a near-255-char filename cannot overflow it.
+                let aside_name = format!(
+                    "leanget-placeholder-{}-{}-{}-{}",
+                    std::process::id(),
+                    item.id.0,
+                    aside_seq,
+                    aside_nanos
                 );
+                let aside_path =
+                    PathBuf::from(anchor.final_path()).join(aside_name);
+                let mut aside_result =
+                    crate::io::win32_file::rename_via_handle(
+                        &placeholder,
+                        &aside_path,
+                        false,
+                    );
+                for wait_ms in [25u64, 50, 100, 200] {
+                    match &aside_result {
+                        Ok(()) => break,
+                        Err(err)
+                            if matches!(
+                                err.raw_os_error(),
+                                Some(5) | Some(32) | Some(123)
+                            ) || err.kind()
+                                == std::io::ErrorKind::PermissionDenied =>
+                        {
+                            if aborted() {
+                                break;
+                            }
+                            std::thread::sleep(
+                                Duration::from_millis(wait_ms),
+                            );
+                            aside_result =
+                                crate::io::win32_file::rename_via_handle(
+                                    &placeholder,
+                                    &aside_path,
+                                    false,
+                                );
+                        }
+                        Err(_) => break,
+                    }
+                }
+                if let Err(err) = &aside_result {
+                    crate::io::diag::note(&format!(
+                        "placeholder aside-rename for download {:?} failed ({err}); falling back to classic delete, publish rename remains the gate",
+                        item.id
+                    ));
+                }
+                atomic_fs::delete_file_via_handle(&placeholder);
+                drop(placeholder);
             }
-            atomic_fs::delete_file_via_handle(&placeholder);
-            drop(placeholder);
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            // Placeholder vanished externally; the no-replace handle rename
-            // below still cannot overwrite anything planted in its place.
+            // Placeholder vanished externally; the no-replace handle
+            // rename below still cannot overwrite anything planted.
         }
         Err(err) => {
             return (
@@ -2118,37 +2152,56 @@ fn finalize_on_disk(
             );
         }
     }
-    // Publish by renaming the verified .part handle, refusing to replace
-    // an existing target, with the transient-lock backoff the path rename
-    // used to provide. ERROR_INVALID_NAME (123) is transient here too: a
-    // delete-pending name left by an external deleter reports it until the
-    // last handle closes. The anchor held above keeps the directory itself
-    // from being renamed/deleted during the sequence.
-    let mut rename_result =
-        crate::io::win32_file::rename_via_handle(&part_file, &item.target_path, false);
-    for wait_ms in [25u64, 50, 75, 100, 150, 200, 300, 400] {
+    // Publish by renaming the verified .part handle, refusing to
+    // replace an existing target. Destination is built from the
+    // anchored directory's resolved final path plus the claimed file
+    // name: item.target_path may be relative or junction-spelled,
+    // which handle-rename rejects or resolves against the wrong cwd.
+    // Transient codes: 5/32 sharing, 123 delete-pending name,
+    // 183 name not yet freed, 2/3 name/parent not yet visible.
+    let publish_path = item
+        .target_path
+        .file_name()
+        .map(|name| PathBuf::from(anchor.final_path()).join(name))
+        .unwrap_or_else(|| item.target_path.clone());
+    let mut rename_result = crate::io::win32_file::rename_via_handle(
+        &part_file,
+        &publish_path,
+        false,
+    );
+    for wait_ms in [25u64, 50, 75, 100, 150, 200, 300, 400, 500, 700] {
         match &rename_result {
             Ok(()) => break,
             Err(err)
-                if matches!(err.raw_os_error(), Some(5) | Some(32) | Some(123))
-                    || err.kind() == std::io::ErrorKind::PermissionDenied =>
+                if matches!(
+                    err.raw_os_error(),
+                    Some(2)
+                        | Some(3)
+                        | Some(5)
+                        | Some(32)
+                        | Some(123)
+                        | Some(183)
+                ) || err.kind()
+                    == std::io::ErrorKind::PermissionDenied =>
             {
                 if aborted() {
                     break;
                 }
-                std::thread::sleep(std::time::Duration::from_millis(wait_ms));
+                std::thread::sleep(Duration::from_millis(wait_ms));
                 if aborted() {
                     break;
                 }
                 rename_result =
-                    crate::io::win32_file::rename_via_handle(&part_file, &item.target_path, false);
+                    crate::io::win32_file::rename_via_handle(
+                        &part_file,
+                        &publish_path,
+                        false,
+                    );
             }
             Err(_) => break,
         }
     }
     if let Err(err) = rename_result {
-        // The placeholder is already aside/deleted; do not leave the claim
-        // marker behind to block the retry's claim.
         remove_own_claim_marker(&item);
         if aborted() {
             return (pre_claim_item, Err(TaskAbort::Paused));
@@ -2160,14 +2213,36 @@ fn finalize_on_disk(
             ))),
         );
     }
-    // A rename that reports success must leave the target in place; never
-    // report Completed for a file that is not there.
-    if !item.target_path.is_file() {
+    // A rename that reports success must leave the target in place;
+    // never report Completed for a file that is not there. Verify on
+    // the still-open handle (its final path must be the publish
+    // destination) plus a path probe, with a short settle retry for
+    // filesystem/AV visibility lag.
+    let mut verified = false;
+    for attempt in 0..6 {
+        let handle_at_target =
+            crate::io::win32_file::final_path_of(&part_file)
+                .is_some_and(|final_path| {
+                    ntfs_casefold_key(&final_path)
+                        == ntfs_casefold_key(
+                            &publish_path.to_string_lossy(),
+                        )
+                });
+        if handle_at_target && publish_path.is_file() {
+            verified = true;
+            break;
+        }
+        if attempt < 5 {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+    if !verified {
         remove_own_claim_marker(&item);
         return (
             pre_claim_item,
             Err(TaskAbort::Failed(
-                "failed to publish the finished download: target missing after rename".to_string(),
+                "failed to publish the finished download: target missing after rename"
+                    .to_string(),
             )),
         );
     }
