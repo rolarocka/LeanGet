@@ -2074,25 +2074,40 @@ pub fn app_data_dir() -> PathBuf {
     // P-08: resolved once (current_exe() + two is_file() probes + env lookups) instead of on
     // every diag note / path helper call along the startup path.
     static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
-    DIR.get_or_init(|| {
-        let exe_dir = std::env::current_exe()
-            .ok()
-            .and_then(|p| p.parent().map(Path::to_path_buf));
-        let appdata = std::env::var_os("APPDATA");
-        let resolved = resolve_app_data_dir(
-            exe_dir.as_deref(),
-            appdata.as_deref(),
-            std::env::var_os("USERPROFILE").as_deref(),
-        );
-        if let Some(warning) =
-            profile_switch_warning(exe_dir.as_deref(), appdata.as_deref(), &resolved)
-        {
-            crate::io::diag::note(&warning);
-            eprintln!("[leanget] {warning}");
-        }
-        resolved
-    })
-    .clone()
+    // The profile-switch warning must NOT be emitted inside DIR's
+    // get_or_init closure: diag::note -> log_path -> app_data_dir would
+    // re-enter DIR.get_or_init on the same thread and deadlock startup
+    // whenever a roaming profile exists beside a portable one. Park the
+    // warning here and emit it once after initialization completes.
+    static PROFILE_WARNING: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    static PROFILE_WARNING_EMITTED: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+    let dir = DIR
+        .get_or_init(|| {
+            let exe_dir = std::env::current_exe()
+                .ok()
+                .and_then(|p| p.parent().map(Path::to_path_buf));
+            let appdata = std::env::var_os("APPDATA");
+            let resolved = resolve_app_data_dir(
+                exe_dir.as_deref(),
+                appdata.as_deref(),
+                std::env::var_os("USERPROFILE").as_deref(),
+            );
+            if let Some(warning) =
+                profile_switch_warning(exe_dir.as_deref(), appdata.as_deref(), &resolved)
+            {
+                let _ = PROFILE_WARNING.set(Some(warning));
+            }
+            resolved
+        })
+        .clone();
+    if let Some(Some(warning)) = PROFILE_WARNING.get()
+        && !PROFILE_WARNING_EMITTED.swap(true, std::sync::atomic::Ordering::SeqCst)
+    {
+        crate::io::diag::note(warning);
+        eprintln!("[leanget] {warning}");
+    }
+    dir
 }
 
 pub fn config_path() -> PathBuf {
