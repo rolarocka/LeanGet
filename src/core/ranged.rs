@@ -974,11 +974,7 @@ impl DownloadEngine {
                     let mut coop_retries = 0u32;
                     let mut consecutive_failures = 0u32;
 
-                    loop {
-                        let (request_offset, end_offset) = match seg.current_range()? {
-                            Some(range) => range,
-                            None => break,
-                        };
+                    while let Some((request_offset, end_offset)) = seg.current_range()? {
                         // WHY: A sibling that failed fatally or saw `200 OK` already signalled a
                         // restart. Do not open another request (or wait on its headers) first.
                         if *seg_restart.borrow() {

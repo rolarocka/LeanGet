@@ -234,6 +234,7 @@ pub(crate) const MAX_DEBOUNCE_DELAY: Duration = Duration::from_secs(5);
 const RETRY_BACKOFF_START: Duration = Duration::from_secs(1);
 const RETRY_BACKOFF_MAX: Duration = Duration::from_secs(30);
 
+#[cfg(test)]
 pub(crate) fn run_debounced_worker_with(
     rx: Receiver<Command>,
     debounce: Duration,

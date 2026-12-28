@@ -195,7 +195,7 @@ fn decompose_char(c: char) -> Option<(char, char)> {
                     if upper == '\0' {
                         return None;
                     }
-                    let base = if (c as u32) % 2 == 0 {
+                    let base = if (c as u32).is_multiple_of(2) {
                         upper
                     } else {
                         upper.to_ascii_lowercase()
@@ -298,7 +298,7 @@ fn compose_nfc(name: &str) -> String {
             {
                 char::from_u32(0xac00 + ((prev as u32 - 0x1100) * 21 + (c as u32 - 0x1161)) * 28)
             } else if (0xac00..0xd7a4).contains(&(prev as u32))
-                && (prev as u32 - 0xac00) % 28 == 0
+                && (prev as u32 - 0xac00).is_multiple_of(28)
                 && (0x11a8..0x11c3).contains(&(c as u32))
             {
                 char::from_u32(prev as u32 + (c as u32 - 0x11a7))

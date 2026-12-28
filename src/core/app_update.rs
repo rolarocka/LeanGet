@@ -668,15 +668,14 @@ fn valid_release_version(version: &str) -> bool {
         return false;
     }
     let mut parts = core.split('.');
-    let core_ok = (0..3).all(|_| {
+    (0..3).all(|_| {
         parts.next().is_some_and(|part| {
             !part.is_empty()
                 && part.len() <= 9
                 && part.bytes().all(|b| b.is_ascii_digit())
                 && (part.len() == 1 || !part.starts_with('0'))
         })
-    }) && parts.next().is_none();
-    core_ok
+    }) && parts.next().is_none()
 }
 
 fn valid_semver_identifiers(text: &str, allow_numeric_leading_zero: bool) -> bool {

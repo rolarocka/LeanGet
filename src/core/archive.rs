@@ -622,7 +622,8 @@ pub(in crate::core) fn copy_entry_bounded<R: std::io::Read, W: std::io::Write>(
     Ok(())
 }
 
-pub(in crate::core) fn extract_tar_reader<R: std::io::Read>(
+#[cfg(test)]
+fn extract_tar_reader<R: std::io::Read>(
     reader: R,
     dest_root: &Path,
     limits: ExtractLimits,

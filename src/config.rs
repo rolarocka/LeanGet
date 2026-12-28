@@ -858,8 +858,10 @@ impl Config {
     fn load_from_inner(path: &Path) -> (Self, Option<PathBuf>) {
         let (raw, mut notice, load_blocked) = read_text_or_preserve(path);
         let Some(raw) = raw else {
-            let mut cfg = Self::default();
-            cfg.load_blocked = load_blocked;
+            let cfg = Self {
+                load_blocked,
+                ..Self::default()
+            };
             return (cfg, notice.take());
         };
 
@@ -1224,8 +1226,10 @@ impl PersistedState {
     {
         let (raw, mut notice, load_blocked) = read_text_or_preserve(path);
         let Some(raw) = raw else {
-            let mut state = Self::default();
-            state.load_blocked = load_blocked;
+            let state = Self {
+                load_blocked,
+                ..Self::default()
+            };
             return (state, notice.take(), HashMap::new());
         };
 
