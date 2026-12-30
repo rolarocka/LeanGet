@@ -15,7 +15,33 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  audit-dependencies:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: 1.100.1
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      - name: Install pinned cargo-audit
+        run: cargo install cargo-audit --version 0.23.0 --locked
+
+      - name: Audit Cargo.lock
+        run: cargo audit
+
   verify:
+    needs: audit-dependencies
     runs-on: windows-latest
     timeout-minutes: 30
     permissions:
@@ -74,7 +100,7 @@ jobs:
           if ($extensionTests.Count -eq 0) { throw "no extension test files found (extension\*.test.js)" }
           # R11: pin the expected suite filename SET in addition to the glob, so a
           # missing or renamed suite fails loudly instead of silently dropping a gate.
-          $expectedExtensionTests = @('badge.test.js', 'batch.test.js', 'content.test.js', 'eligibility.test.js', 'popup.test.js', 'protocol.test.js', 'router.test.js', 'sender.test.js', 'timeout.test.js')
+          $expectedExtensionTests = @('badge.test.js', 'batch.test.js', 'content.test.js', 'eligibility.test.js', 'popup.test.js', 'protocol.test.js', 'router.test.js', 'sender.test.js', 'timeout.test.js', 'permissions.test.js')
           $actualExtensionTests = @($extensionTests.Name | Sort-Object)
           $expectedExtensionSorted = @($expectedExtensionTests | Sort-Object)
           if (($actualExtensionTests -join ',') -ne ($expectedExtensionSorted -join ',')) { throw "extension test suite set mismatch (missing/renamed/extra suite?): expected [$($expectedExtensionSorted -join ', ')], found [$($actualExtensionTests -join ', ')]" }

@@ -15,6 +15,7 @@ The current codebase already contains substantial safeguards and automated verif
 | P0 | Browser extension permissions and data handling | Minimize privilege while preserving authenticated downloads |
 | P0 | Download integrity and recovery | Demonstrate correct behavior under hostile and unreliable HTTP conditions |
 | P1 | Filesystem, archive, and IPC security | Strengthen boundary and resource-exhaustion guarantees |
+| P1 | Network egress and DNS integrity | Prevent public hostnames from reaching private addresses through DNS rebinding |
 | P1 | Reproducible performance benchmarks | Measure throughput and resource use before optimizing |
 | P2 | Maintainability and dependency hygiene | Reduce change risk without unnecessary abstraction |
 | P2 | Diagnostics and UX | Make failures easier to understand and report safely |
@@ -103,6 +104,32 @@ LeanGet processes untrusted network responses, archive metadata, filesystem path
 
 ---
 
+## P1 — Network egress and DNS integrity
+
+### Why
+
+The HTTP layer already rejects unsafe redirect schemes and public-to-private redirect targets expressed as IP literals or local hostnames. It does not resolve ordinary hostnames itself, so a public hostname that resolves or rebinds to a private address can bypass that host-level classification. See [SECURITY-REVIEW.md](SECURITY-REVIEW.md).
+
+### Tasks
+
+- [ ] Introduce a controlled resolver abstraction for all outbound HTTP paths (downloads, probes, updates, and Remote ZIP).
+- [ ] Reject non-public DNS answers for public hostnames, including mixed answer sets; do not allow a second independent DNS lookup between validation and connection.
+- [ ] Pin the validated socket addresses to the actual connection while preserving hostname-based TLS SNI and certificate validation.
+- [ ] Apply the same validation to every manually followed redirect hop.
+- [ ] Define and document how explicitly configured proxies are trusted, since a proxy may resolve the destination remotely.
+- [ ] Preserve deliberate direct downloads from LAN hosts and add deterministic tests for those cases.
+- [ ] Cover IPv4/IPv6 special ranges, mapped/translated IPv4 forms, rebinding between lookup and connect, and redirect chains with an injected resolver.
+
+### Acceptance criteria
+
+- The address set used by the socket connection is exactly the set that passed policy validation.
+- A public hostname cannot connect to loopback, private, link-local, CGNAT, multicast, or other explicitly blocked special-purpose ranges.
+- Direct user-entered LAN destinations continue to work according to the documented policy.
+- Proxy behavior is explicit and covered by tests; no claim is made that local DNS pinning protects destinations resolved remotely by a trusted proxy.
+- Tests use deterministic local resolver/server fixtures and never depend on public DNS.
+
+---
+
 ## P1 — Reproducible performance benchmarks
 
 ### Why
@@ -111,7 +138,7 @@ Performance claims should be backed by repeatable measurements. Optimization sho
 
 ### Tasks
 
-- [ ] Create a local benchmark server that can control bandwidth, latency, range support, response timing, and per-connection throughput.
+- [ ] Audit and extend the existing local benchmark harness (`scripts/benchmark.ps1`), which already provides a controlled Range-capable HTTP server; add bandwidth/latency/response-shaping controls only where the current harness lacks them.
 - [ ] Compare single-stream and multi-segment downloads across representative file sizes and network profiles.
 - [ ] Measure work-stealing under deliberately uneven segment speeds.
 - [ ] Record CPU and memory use at idle, during one download, and under multiple concurrent downloads.
@@ -144,7 +171,8 @@ The repository already has a detailed module map, runbook, and verification work
 - [ ] Refactor only where a concrete maintenance or correctness problem is demonstrated.
 - [ ] Preserve stable interfaces and existing lifecycle, threading, and filesystem invariants.
 - [ ] Review dependency updates for security, license, binary-size, and compatibility impact.
-- [ ] Consider scheduled `cargo audit` and `cargo deny` checks if their maintenance cost and policy configuration are justified.
+- [x] Run `cargo audit` in both PR CI and release CI; keep advisory exceptions documented in `.cargo/audit.toml`.
+- [ ] Evaluate `cargo-deny` only after defining explicit license, source, and duplicate-dependency policies.
 - [ ] Keep GPUI upgrades deliberate and verify the Windows-specific behavior documented in AGENTS.md before adopting a new version.
 - [ ] Keep documentation changes in the same commit as behavior or process changes.
 
