@@ -43,7 +43,7 @@ No attempt was made to silently trade away those features. A narrower opt-in mod
 
 - Added `extension/permissions.test.js` as a manifest-level regression guard. It asserts that the `tabs` grant stays absent while `cookies`, HTTP/HTTPS host access, and HTTP/HTTPS content-script matches remain present. It does **not** simulate Chromium permission enforcement or prove runtime behavior.
 - Added the test to the pinned Node test set in CI and `scripts/verify.ps1`, and to the RUNBOOK command list.
-- The manifest test and the repository's full Node suite have **not** been executed in this session; the GitHub connector can inspect and edit repository files but does not provide a local Node/Windows runtime here. The full Windows verification suite and live Chrome/Edge/Brave behavior still need to run on a Windows host. No GitHub Actions workflow was started during this audit.
+- The manifest test and the full pinned Node suite passed in Windows PR-CI #182 on exact head `2b980b6cdc141c0492c238db85901109aed66599`. The same run passed the headless Chrome for Testing extension runtime smoke test. The opt-in live DNS-rebinding job was skipped. These CI results do not simulate Chromium permission enforcement across every browser version or prove interactive behavior in an existing user profile; Chrome/Edge/Brave profile installation, permission revocation, and native-host behavior still need a Windows-host matrix.
 
 ## References
 

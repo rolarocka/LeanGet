@@ -22,7 +22,8 @@ The HTTP layer has a guarded resolver that validates DNS answers and returns the
 - [x] Handle IPv4-mapped, IPv4-translated/SIIT, and NAT64 WKP formats; block NAT64 Local-Use, Teredo, and 6to4 according to the documented policy.
 - [x] Add table-driven IPv4/IPv6 prefix-edge and exception tests, including public exceptions within 192.0.0.0/24 and 2001::/23.
 - [x] Add an end-to-end configured-proxy test that proves proxy endpoint resolution and documents the remote-target DNS boundary (Windows PR-CI #105; current branch remains green in #115).
-- [x] Verify the resolver, redirect, and configured-proxy tests on the Windows PR runner (CI #105 and exact-current-head CI #130).
+- [x] Verify the resolver, redirect, and configured-proxy tests on the Windows PR runner (CI #105 and historical exact-head CI #130); current PR head also passes the full Windows verification gate in CI #182.
+- [ ] Run the opt-in live external DNS-rebinding job; it was skipped in PR-CI #182.
 - [ ] Run the opt-in live external DNS-rebinding workflow against `rbndr.us`.
 - [ ] Verify interactive installation and native-host behavior in existing Chrome, Edge, and Brave user profiles; headless CI smoke tests are not equivalent.
 - [ ] Run Miri on suitable platform-independent code and a dedicated fuzz campaign for parser and metadata boundaries.
@@ -41,7 +42,8 @@ The HTTP layer has a guarded resolver that validates DNS answers and returns the
 
 ### Current verification status
 
-- [x] Headless Chrome for Testing and Edge extension runtime smoke tests pass in exact-head Windows PR-CI #130 (service worker, host permission, content script, popup, and storage).
+- [x] Headless Chrome for Testing runtime smoke test passed on current PR head `2b980b6cdc141c0492c238db85901109aed66599` in Windows PR-CI #182 (service worker, host permission, content script, popup, and storage).
+- [x] Historical headless Chrome for Testing and Edge smoke tests passed in exact-head CI #130.
 - [ ] Interactive user-profile installation and the supported browser-version matrix remain open.
 
 ## P1 — Unsafe boundary contracts and FFI ownership
