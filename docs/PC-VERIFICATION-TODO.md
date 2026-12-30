@@ -2,7 +2,7 @@
 
 Status: prepared for the Windows PC follow-up.
 Target branch: `audit/browser-permissions-phase-1`
-Expected starting HEAD: `91648f7f1aae9e6ed851328baa56ac5cccdb4667`
+Expected starting HEAD: `d8ba0dbe79a04f084dbf177543006122f01eb7c1`
 PR: #2 — keep Draft; do not merge into `main`.
 
 This checklist deliberately focuses on checks that cannot be established by the existing green CI run. Do not repeat the full CI suite without a code change or a concrete reason.
@@ -61,9 +61,22 @@ A targeted source review has already examined several Windows FFI paths, but thi
 - [ ] If no defect is found, do not create a code-only or speculative fix commit. Update this checklist with evidence and report the remaining limitations.
 - [ ] Keep PR #2 in Draft until the owner explicitly decides otherwise.
 
+## 6. Release-readiness and maintenance decision
+
+This work does **not** publish a release or merge the branch. First complete the verification above and report evidence.
+
+- [ ] Review all PC results and attach concise evidence (run URLs, browser/OS versions, logs, exact pass/fail).
+- [ ] Resolve confirmed critical/high-impact findings; batch related code fixes and regression tests into one reviewed change.
+- [ ] If no such defect is found, avoid speculative code changes and close the audit with explicit residual limitations.
+- [ ] Confirm the relevant Windows verification, browser matrix, Rust tests, formatting, Clippy, dependency audit, extension tests, and packaging/license checks are green for the final candidate.
+- [ ] Prepare the 1.2.0 release notes and align version metadata only after the owner approves release preparation.
+- [ ] Keep the PR Draft and branch isolated until the owner explicitly approves merge/release.
+
+After 1.2.0, default to **minimal maintenance**: security/advisory fixes, reproducible regressions, dependency compatibility, and Windows/browser compatibility only. No feature work or architectural refactoring without a concrete need. Do not claim a percentage of security or call the full unsafe audit complete unless its inventory and evidence actually support that statement.
+
 ## Known baseline
 
-- Starting branch HEAD: `91648f7f1aae9e6ed851328baa56ac5cccdb4667` (`docs(security): align review records with current CI`).
+- Starting branch HEAD: `d8ba0dbe79a04f084dbf177543006122f01eb7c1` (`docs(security): align review records with current CI`).
 - CI run #183 on that docs commit completed successfully.
 - CI run #182 on code HEAD `2b980b6cdc141c0492c238db85901109aed66599` passed the normal Windows verification and dependency audit; the optional live DNS-rebinding job was skipped.
 - The headless Chrome for Testing runtime smoke test passed in CI #182.
