@@ -1,8 +1,14 @@
 //! HTTP probing, request building and response-header helpers.
 
+use std::future::Future;
+use std::io;
+use std::net::SocketAddr;
 use std::path::Path;
+use std::pin::Pin;
+use std::sync::Arc;
 use std::time::Duration;
 
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::header::{
     ACCEPT_ENCODING, ACCEPT_RANGES, AUTHORIZATION, CONTENT_DISPOSITION, CONTENT_LENGTH,
     CONTENT_RANGE, CONTENT_TYPE, COOKIE, DATE, ETAG, LAST_MODIFIED, LOCATION, RANGE, REFERER,
@@ -32,9 +38,26 @@ pub(in crate::core) fn build_redirectless_http_client(
     build_http_client_with_redirects(proxy_url, false)
 }
 
+type DnsLookupFuture = Pin<Box<dyn Future<Output = io::Result<Vec<SocketAddr>>> + Send>>;
+type DnsLookup = Arc<dyn Fn(String) -> DnsLookupFuture + Send + Sync>;
+
+fn system_dns_lookup() -> DnsLookup {
+    Arc::new(|host| {
+        Box::pin(async move { Ok(tokio::net::lookup_host((host.as_str(), 0)).await?.collect()) })
+    })
+}
+
 fn build_http_client_with_redirects(
     proxy_url: Option<&str>,
     follow_redirects: bool,
+) -> Result<Client, EngineError> {
+    build_http_client_with_lookup(proxy_url, follow_redirects, system_dns_lookup())
+}
+
+fn build_http_client_with_lookup(
+    proxy_url: Option<&str>,
+    follow_redirects: bool,
+    lookup: DnsLookup,
 ) -> Result<Client, EngineError> {
     let redirect_policy = if follow_redirects {
         reqwest::redirect::Policy::limited(10)
@@ -48,7 +71,17 @@ fn build_http_client_with_redirects(
         Some(raw) => crate::config::normalize_proxy_url(raw).map_err(EngineError::ProxyInvalid)?,
         None => None,
     };
+    let trusted_proxy_host = proxy_url
+        .as_deref()
+        .and_then(|raw| Url::parse(raw).ok())
+        .and_then(|url| url.host_str().map(normalize_dns_name));
     let mut builder = Client::builder()
+        // The resolver validates each DNS answer and returns that exact address set to
+        // reqwest's connector. There is no second lookup between policy and TCP connect.
+        .dns_resolver(Arc::new(GuardedResolver {
+            trusted_proxy_host,
+            lookup,
+        }))
         .connect_timeout(Duration::from_secs(15))
         // Body-read stalls are enforced per chunk via `self.read_idle_timeout` rather than
         // `reqwest::ClientBuilder::read_timeout`, which would also abort slow-first-byte
@@ -94,8 +127,10 @@ pub(in crate::core) enum RedirectError {
     Http(#[from] reqwest::Error),
     #[error("redirect to unsupported URL scheme '{0}'")]
     UnsupportedScheme(String),
-    #[error("redirect from a public host to a private or link-local host '{0}'")]
+    #[error("redirect from a public host to a non-public or blocked host '{0}'")]
     RedirectToPrivateHost(String),
+    #[error("destination IP address '{0}' is in a blocked special-purpose range")]
+    BlockedAddress(String),
     #[error("too many redirects (limit {0})")]
     TooManyRedirects(usize),
 }
@@ -109,7 +144,8 @@ pub(in crate::core) enum RedirectError {
 /// leak and the response could be tampered with in transit). Returns the
 /// `UnsupportedScheme` payload, or `None` when the hop may proceed (LG-008).
 /// Private/link-local redirect targets are rejected separately by
-/// [`redirect_private_host_rejection`].
+/// [`redirect_private_host_rejection`]. For DNS hostnames, `GuardedResolver`
+/// rejects any non-public answer and returns only the validated address set to the connector.
 fn redirect_scheme_rejection(from: &reqwest::Url, to: &reqwest::Url) -> Option<String> {
     if !matches!(to.scheme(), "http" | "https") {
         return Some(to.scheme().to_string());
@@ -120,166 +156,281 @@ fn redirect_scheme_rejection(from: &reqwest::Url, to: &reqwest::Url) -> Option<S
     None
 }
 
-/// True when `host` is in a non-public range: an IP literal in loopback
-/// (127.0.0.0/8, `::1`), RFC 1918 (10/8, 172.16/12, 192.168/16), link-local
-/// (169.254/16, fe80::/10), unique-local (fc00::/7), CGNAT (100.64/10), plus the
-/// unspecified/`this network` 0.0.0.0/8 and `::` forms — or a hostname that
-/// names the local machine/network without DNS: `localhost` and its
-/// subdomains (RFC 6761 loopback) and `*.local` mDNS names, matched
-/// case-insensitively and ignoring a trailing root dot. Other hostnames
-/// return `false`: no DNS resolution is done here, so a public hostname that
-/// resolves (or rebinds) to a private address at fetch time is a documented
-/// accepted residual — reqwest resolves the name internally and there is no
-/// race-free way to pin that resolution here.
-pub(in crate::core) fn is_private_or_linklocal_host(host: &str) -> bool {
-    let host = host.trim();
-    // Local hostnames first: they never parse as IP literals, and a public
-    // redirect onto `localhost`/`*.local` reaches the LAN/loopback exactly
-    // like a private IP literal does.
-    let name = host.trim_end_matches('.');
-    if name.eq_ignore_ascii_case("localhost")
-        || name
-            .get(name.len().saturating_sub(".localhost".len())..)
-            .is_some_and(|suffix| suffix.eq_ignore_ascii_case(".localhost"))
-        || name
-            .get(name.len().saturating_sub(".local".len())..)
-            .is_some_and(|suffix| {
-                suffix.eq_ignore_ascii_case(".local") && name.len() > ".local".len()
-            })
+/// Normalizes DNS names for policy comparisons. URL parsing has already handled IDNA.
+fn normalize_dns_name(host: &str) -> String {
+    host.trim().trim_end_matches('.').to_ascii_lowercase()
+}
+
+/// Names that intentionally identify a local network rather than a public DNS namespace.
+/// Private answers for these explicit destinations remain usable for NAS/devices and mDNS.
+fn is_explicit_local_hostname(host: &str) -> bool {
+    let name = normalize_dns_name(host);
+    name == "localhost"
+        || name.ends_with(".localhost")
+        || name.ends_with(".local")
+        || name == "home.arpa"
+        || name.ends_with(".home.arpa")
+}
+
+/// Single-label DNS names are an explicit LAN-destination convention for initial requests.
+/// They are deliberately not treated as local in redirect classification, where that would
+/// let a public origin redirect to an arbitrary single-label name and bypass the LAN guard.
+fn is_explicit_lan_destination(host: &str) -> bool {
+    let name = normalize_dns_name(host);
+    let unbracketed = name
+        .strip_prefix('[')
+        .and_then(|value| value.strip_suffix(']'))
+        .unwrap_or(&name);
+    (!name.contains('.') && name != "local" && unbracketed.parse::<std::net::IpAddr>().is_err())
+        || is_explicit_local_hostname(&name)
+}
+
+/// Validate every DNS answer before handing the same addresses to reqwest's connector.
+/// Rejecting the whole set avoids address-family fallback from a public answer to a private one.
+fn validate_dns_answers(
+    host: &str,
+    addrs: Vec<SocketAddr>,
+    trusted_proxy_host: Option<&str>,
+) -> io::Result<Vec<SocketAddr>> {
+    if addrs.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "DNS returned no addresses",
+        ));
+    }
+    let normalized = normalize_dns_name(host);
+    let is_trusted_proxy =
+        trusted_proxy_host.is_some_and(|trusted| normalized == normalize_dns_name(trusted));
+    if !is_trusted_proxy
+        && !is_explicit_lan_destination(&normalized)
+        && addrs
+            .iter()
+            .any(|addr| is_private_or_linklocal_host(&addr.ip().to_string()))
     {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("DNS for '{normalized}' returned a non-public address"),
+        ));
+    }
+    Ok(addrs)
+}
+
+/// DNS resolver used by all direct LeanGet HTTP clients. The validated addresses are also
+/// the addresses reqwest actually connects to, preserving the URL hostname for Host/TLS checks.
+struct GuardedResolver {
+    /// An explicitly configured proxy is a user-selected trust boundary. Its own endpoint may
+    /// be on the LAN; remote target resolution is performed by that proxy and cannot be pinned here.
+    trusted_proxy_host: Option<String>,
+    lookup: DnsLookup,
+}
+
+impl Resolve for GuardedResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        let host = name.as_str().to_owned();
+        let trusted_proxy_host = self.trusted_proxy_host.clone();
+        let lookup = Arc::clone(&self.lookup);
+        Box::pin(async move {
+            let resolved = lookup(host.clone()).await?;
+            let addrs = validate_dns_answers(&host, resolved, trusted_proxy_host.as_deref())?;
+            Ok(Box::new(addrs.into_iter()) as Addrs)
+        })
+    }
+}
+
+/// Address classification separates intentional local destinations from special-purpose
+/// ranges that must never be contacted, even when supplied as an IP literal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IpAddressClass {
+    Public,
+    ExplicitLan,
+    Blocked,
+}
+
+fn ipv4_in_prefix(address: std::net::Ipv4Addr, network: std::net::Ipv4Addr, prefix: u32) -> bool {
+    let shift = 32 - prefix;
+    (u32::from(address) >> shift) == (u32::from(network) >> shift)
+}
+
+fn ipv6_in_prefix(address: std::net::Ipv6Addr, network: [u16; 8], prefix: u32) -> bool {
+    let address = address.segments();
+    let full_segments = (prefix / 16) as usize;
+    let remaining_bits = prefix % 16;
+    address[..full_segments] == network[..full_segments]
+        && (remaining_bits == 0
+            || (address[full_segments] >> (16 - remaining_bits))
+                == (network[full_segments] >> (16 - remaining_bits)))
+}
+
+fn classify_ipv4_address(address: std::net::Ipv4Addr) -> IpAddressClass {
+    use IpAddressClass::{Blocked, ExplicitLan, Public};
+
+    let in_prefix = |network, prefix| ipv4_in_prefix(address, network, prefix);
+    let net = std::net::Ipv4Addr::new;
+
+    // Explicit user-entered LAN destinations remain supported.
+    if in_prefix(net(10, 0, 0, 0), 8)
+        || in_prefix(net(172, 16, 0, 0), 12)
+        || in_prefix(net(192, 168, 0, 0), 16)
+        || in_prefix(net(127, 0, 0, 0), 8)
+        || in_prefix(net(169, 254, 0, 0), 16)
+    {
+        return ExplicitLan;
+    }
+
+    // Longest-prefix exceptions inside 192.0.0.0/24 and other registered
+    // special-purpose blocks that IANA marks globally reachable.
+    if address == net(192, 0, 0, 9)
+        || address == net(192, 0, 0, 10)
+        || in_prefix(net(192, 31, 196, 0), 24)
+        || in_prefix(net(192, 52, 193, 0), 24)
+        || in_prefix(net(192, 175, 48, 0), 24)
+    {
+        return Public;
+    }
+
+    if in_prefix(net(0, 0, 0, 0), 8)
+        || in_prefix(net(100, 64, 0, 0), 10)
+        || in_prefix(net(192, 0, 0, 0), 24)
+        || in_prefix(net(192, 0, 2, 0), 24)
+        || in_prefix(net(192, 88, 99, 0), 24)
+        || in_prefix(net(198, 18, 0, 0), 15)
+        || in_prefix(net(198, 51, 100, 0), 24)
+        || in_prefix(net(203, 0, 113, 0), 24)
+        || in_prefix(net(224, 0, 0, 0), 4)
+        || in_prefix(net(240, 0, 0, 0), 4)
+    {
+        return Blocked;
+    }
+
+    Public
+}
+
+fn ipv4_from_segments(high: u16, low: u16) -> std::net::Ipv4Addr {
+    std::net::Ipv4Addr::new((high >> 8) as u8, high as u8, (low >> 8) as u8, low as u8)
+}
+
+fn classify_ipv6_address(address: std::net::Ipv6Addr) -> IpAddressClass {
+    use IpAddressClass::{Blocked, ExplicitLan, Public};
+
+    let in_prefix = |network, prefix| ipv6_in_prefix(address, network, prefix);
+
+    if address.is_loopback()
+        || in_prefix([0xfc00, 0, 0, 0, 0, 0, 0, 0], 7)
+        || in_prefix([0xfe80, 0, 0, 0, 0, 0, 0, 0], 10)
+    {
+        return ExplicitLan;
+    }
+    if address.is_unspecified() {
+        return Blocked;
+    }
+
+    let segments = address.segments();
+
+    // IPv4-mapped ::ffff:0:0/96 and IPv4-translated ::ffff:0:0:0/96
+    // have fixed, standardized 32-bit IPv4 fields.
+    if segments[..5] == [0, 0, 0, 0, 0] && segments[5] == 0xffff {
+        return classify_ipv4_address(ipv4_from_segments(segments[6], segments[7]));
+    }
+    if segments[..4] == [0, 0, 0, 0] && segments[4] == 0xffff && segments[5] == 0 {
+        return classify_ipv4_address(ipv4_from_segments(segments[6], segments[7]));
+    }
+
+    // RFC 6052's Well-Known Prefix is /96, so its final 32 bits are the
+    // IPv4 address. Do not infer operator-specific NAT64 prefixes.
+    if in_prefix([0x0064, 0xff9b, 0, 0, 0, 0, 0, 0], 96) {
+        let octets = address.octets();
+        let embedded = std::net::Ipv4Addr::new(octets[12], octets[13], octets[14], octets[15]);
+        // RFC 6052 forbids using the Well-Known Prefix for non-global IPv4
+        // destinations, so private/loopback/link-local embeddings are blocked
+        // even when a user supplies the IPv6 literal directly.
+        return match classify_ipv4_address(embedded) {
+            IpAddressClass::Public => Public,
+            IpAddressClass::ExplicitLan | IpAddressClass::Blocked => Blocked,
+        };
+    }
+
+    // RFC 8215 Local-Use, Teredo, and 6to4 have no safe generic destination
+    // interpretation for this client. Block their complete prefixes.
+    if in_prefix([0x0064, 0xff9b, 1, 0, 0, 0, 0, 0], 48)
+        || in_prefix([0x2001, 0, 0, 0, 0, 0, 0, 0], 32)
+        || in_prefix([0x2002, 0, 0, 0, 0, 0, 0, 0], 16)
+    {
+        return Blocked;
+    }
+
+    // Deprecated IPv4-compatible ::/96 addresses are not valid public
+    // destinations. The mapped and translated forms above were handled first.
+    if segments[..6] == [0, 0, 0, 0, 0, 0] {
+        return Blocked;
+    }
+
+    // More-specific globally reachable assignments override 2001::/23.
+    if address == std::net::Ipv6Addr::new(0x2001, 1, 0, 0, 0, 0, 0, 1)
+        || address == std::net::Ipv6Addr::new(0x2001, 1, 0, 0, 0, 0, 0, 2)
+        || address == std::net::Ipv6Addr::new(0x2001, 1, 0, 0, 0, 0, 0, 3)
+        || in_prefix([0x2001, 3, 0, 0, 0, 0, 0, 0], 32)
+        || in_prefix([0x2001, 4, 0x112, 0, 0, 0, 0, 0], 48)
+        || in_prefix([0x2001, 0x20, 0, 0, 0, 0, 0, 0], 28)
+        || in_prefix([0x2001, 0x30, 0, 0, 0, 0, 0, 0], 28)
+        || in_prefix([0x2620, 0x4f, 0x8000, 0, 0, 0, 0, 0], 48)
+    {
+        return Public;
+    }
+
+    if in_prefix([0x2001, 0, 0, 0, 0, 0, 0, 0], 23)
+        || in_prefix([0x2001, 2, 0, 0, 0, 0, 0, 0], 48)
+        || in_prefix([0x2001, 0x10, 0, 0, 0, 0, 0, 0], 28)
+        || in_prefix([0x2001, 0x0db8, 0, 0, 0, 0, 0, 0], 32)
+        || in_prefix([0x3fff, 0, 0, 0, 0, 0, 0, 0], 20)
+        || in_prefix([0x5f00, 0, 0, 0, 0, 0, 0, 0], 16)
+        || in_prefix([0x0100, 0, 0, 0, 0, 0, 0, 0], 64)
+        || in_prefix([0x0100, 0, 0, 1, 0, 0, 0, 0], 64)
+        || in_prefix([0xfec0, 0, 0, 0, 0, 0, 0, 0], 10)
+        || in_prefix([0xff00, 0, 0, 0, 0, 0, 0, 0], 8)
+    {
+        return Blocked;
+    }
+
+    // Global unicast space is 2000::/3. Anything else not handled above is
+    // non-global and is denied rather than assumed safe by omission.
+    if in_prefix([0x2000, 0, 0, 0, 0, 0, 0, 0], 3) {
+        Public
+    } else {
+        Blocked
+    }
+}
+
+fn classify_ip_address(address: std::net::IpAddr) -> IpAddressClass {
+    match address {
+        std::net::IpAddr::V4(ipv4) => classify_ipv4_address(ipv4),
+        std::net::IpAddr::V6(ipv6) => classify_ipv6_address(ipv6),
+    }
+}
+
+fn is_blocked_ip_literal(host: &str) -> bool {
+    let inner = host
+        .strip_prefix('[')
+        .and_then(|value| value.strip_suffix(']'))
+        .unwrap_or(host);
+    inner
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|address| classify_ip_address(address) == IpAddressClass::Blocked)
+}
+
+/// True for local or otherwise non-public IP destinations, plus explicit local DNS
+/// namespaces. Public DNS answers are evaluated individually by GuardedResolver.
+pub(in crate::core) fn is_private_or_linklocal_host(host: &str) -> bool {
+    if is_explicit_local_hostname(host) {
         return true;
     }
-    let inner = if host.len() >= 2 && host.starts_with('[') && host.ends_with(']') {
-        &host[1..host.len() - 1]
-    } else {
-        host
-    };
-    match inner.parse::<std::net::IpAddr>() {
-        Ok(std::net::IpAddr::V4(ipv4)) => {
-            let o = ipv4.octets();
-            // IANA special-purpose registry, complete: this-network,
-            // RFC1918, CGNAT, loopback, link-local, IETF protocol
-            // assignments 192.0.0.0/24 (except the public anycast
-            // 192.0.0.9/10), TEST-NET-1/2/3, 6to4 relay anycast
-            // 192.88.99.0/24, benchmarking 198.18.0.0/15, multicast
-            // 224.0.0.0/4, reserved 240.0.0.0/4 (incl. broadcast).
-            o[0] == 0
-                || o[0] == 10
-                || o[0] == 127
-                || (o[0] == 100 && (64..=127).contains(&o[1]))
-                || (o[0] == 169 && o[1] == 254)
-                || (o[0] == 172 && (16..=31).contains(&o[1]))
-                || (o[0] == 192 && o[1] == 0 && o[2] == 0 && !matches!(o[3], 9 | 10))
-                || (o[0] == 192 && o[1] == 0 && o[2] == 2)
-                || (o[0] == 192 && o[1] == 88 && o[2] == 99)
-                || (o[0] == 192 && o[1] == 168)
-                || (o[0] == 198 && (o[1] == 18 || o[1] == 19))
-                || (o[0] == 198 && o[1] == 51 && o[2] == 100)
-                || (o[0] == 203 && o[1] == 0 && o[2] == 113)
-                || o[0] >= 224
-        }
-        Ok(std::net::IpAddr::V6(ipv6)) => {
-            if ipv6.is_loopback() || ipv6.is_unspecified() {
-                return true;
-            }
-            let seg = ipv6.segments();
-            // IPv4-mapped `::ffff:a.b.c.d` inherits the embedded IPv4 verdict.
-            if seg[0] == 0
-                && seg[1] == 0
-                && seg[2] == 0
-                && seg[3] == 0
-                && seg[4] == 0
-                && seg[5] == 0xffff
-            {
-                return is_private_or_linklocal_host(&format!(
-                    "{}.{}.{}.{}",
-                    seg[6] >> 8,
-                    seg[6] & 0xff,
-                    seg[7] >> 8,
-                    seg[7] & 0xff
-                ));
-            }
-            // Translation prefixes embedding an IPv4 target inherit its
-            // verdict: NAT64 well-known 64:ff9b::/96 (last 32 bits),
-            // NAT64 local-use 64:ff9b:1::/48 (RFC 6052 embedding in
-            // segments 3-4), SIIT IPv4-translated ::ffff:0:0/96, and
-            // 6to4 2002::/16 (segments 1-2). A private embedded address
-            // reaches the LAN through the translator like the literal.
-            let embedded_private = |hi: u16, lo: u16| {
-                is_private_or_linklocal_host(&format!(
-                    "{}.{}.{}.{}",
-                    hi >> 8,
-                    hi & 0xff,
-                    lo >> 8,
-                    lo & 0xff
-                ))
-            };
-            if seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2..6] == [0, 0, 0, 0] {
-                return embedded_private(seg[6], seg[7]);
-            }
-            if seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2] == 0x0001 {
-                return embedded_private(seg[3], seg[4]);
-            }
-            if seg[..4] == [0, 0, 0, 0] && seg[4] == 0xffff && seg[5] == 0 {
-                return embedded_private(seg[6], seg[7]);
-            }
-            if seg[0] == 0x2002 {
-                return embedded_private(seg[1], seg[2]);
-            }
-            // IPv4-embedding forms inherit the embedded verdict:
-            // NAT64 64:ff9b::/96, 6to4 2002::/16 (v4 in bits 16-48),
-            // Teredo 2001:0000::/32 (server v4 in bits 32-64),
-            // v4-translated ::ffff:0:0/96.
-            let embedded_v4 = if seg[0] == 0x0064
-                && seg[1] == 0xff9b
-                && seg[2] == 0
-                && seg[3] == 0
-                && seg[4] == 0
-                && seg[5] == 0
-            {
-                Some((seg[6], seg[7]))
-            } else if seg[0] == 0x2002 {
-                Some((seg[1], seg[2]))
-            } else if seg[0] == 0x2001 && seg[1] == 0 {
-                Some((seg[2], seg[3]))
-            } else if seg[0] == 0
-                && seg[1] == 0
-                && seg[2] == 0
-                && seg[3] == 0
-                && seg[4] == 0xffff
-                && seg[5] == 0
-            {
-                Some((seg[6], seg[7]))
-            } else {
-                None
-            };
-            if let Some((hi, lo)) = embedded_v4 {
-                return is_private_or_linklocal_host(&format!(
-                    "{}.{}.{}.{}",
-                    hi >> 8,
-                    hi & 0xff,
-                    lo >> 8,
-                    lo & 0xff
-                ));
-            }
-            // fe80::/10 link-local, fc00::/7 unique-local, fec0::/10
-            // site-local (deprecated), ff00::/8 multicast, 100::/64
-            // discard-only, 2001:db8::/32 documentation, 2001:10::/28 +
-            // 2001:20::/28 ORCHID, 64:ff9b:1::/48 local NAT64,
-            // 5f00::/16 SRv6 SIDs.
-            (seg[0] & 0xffc0) == 0xfe80
-                || (seg[0] & 0xfe00) == 0xfc00
-                || (seg[0] & 0xffc0) == 0xfec0
-                || (seg[0] & 0xff00) == 0xff00
-                || (seg[0] == 0x0100 && seg[1] == 0 && seg[2] == 0 && seg[3] == 0)
-                || (seg[0] == 0x2001 && seg[1] == 0x0db8)
-                || (seg[0] == 0x2001 && (seg[1] & 0xfff0) == 0x0010)
-                || (seg[0] == 0x2001 && (seg[1] & 0xfff0) == 0x0020)
-                || (seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2] == 0x0001)
-                || seg[0] == 0x5f00
-        }
-        Err(_) => false,
-    }
+    let inner = host
+        .trim()
+        .strip_prefix('[')
+        .and_then(|value| value.strip_suffix(']'))
+        .unwrap_or(host.trim());
+    inner
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|address| classify_ip_address(address) != IpAddressClass::Public)
 }
 
 /// Rejection for one redirect hop to a private/link-local host (IP literal,
@@ -290,16 +441,16 @@ pub(in crate::core) fn is_private_or_linklocal_host(host: &str) -> bool {
 /// LAN downloads, and hops between private targets, stay possible). Returns the target
 /// host, or `None` when the hop may proceed.
 fn redirect_private_host_rejection(original: &Url, to: &Url) -> Option<String> {
-    if original
-        .host_str()
-        .is_some_and(is_private_or_linklocal_host)
-    {
+    let original_host = original.host_str()?;
+    // Explicit single-label destinations are permitted for a user-entered initial
+    // LAN URL, but must not be reachable by redirecting from a public origin.
+    if is_private_or_linklocal_host(original_host) || is_explicit_lan_destination(original_host) {
         return None;
     }
     let host = to.host_str()?;
-    // host_str keeps the brackets of an IPv6 literal; report the bare host so
-    // IPv4 and IPv6 targets read the same in the error payload.
-    is_private_or_linklocal_host(host).then(|| {
+    // Single-label names are LAN destinations in this context, even though the
+    // generic hostname classifier leaves lookalike names unresolved.
+    (is_private_or_linklocal_host(host) || is_explicit_lan_destination(host)).then(|| {
         host.strip_prefix('[')
             .and_then(|h| h.strip_suffix(']'))
             .unwrap_or(host)
@@ -319,6 +470,11 @@ pub(in crate::core) async fn send_with_origin_guarded_redirects(
     let mut hops = 0usize;
     loop {
         let url = current.url().clone();
+        if let Some(host) = url.host_str()
+            && is_blocked_ip_literal(host)
+        {
+            return Err(RedirectError::BlockedAddress(host.to_string()));
+        }
         let method = current.method().clone();
         let mut headers = current.headers().clone();
         let response = client.execute(current).await?;

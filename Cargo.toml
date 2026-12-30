@@ -56,7 +56,7 @@ windows = { version = "0.61", features = [
     "Wdk_Foundation",
     "Wdk_Storage_FileSystem",
 ] }
-tokio = { version = "1", features = ["rt-multi-thread", "time", "sync", "macros", "io-util"] }
+tokio = { version = "1", features = ["rt-multi-thread", "time", "sync", "macros", "io-util", "net"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "gzip", "http2"] }
 # Item 136 (owner-approved): direct use for zero-copy HTTP stream chunks in
 # src/core/remote_zip.rs; already in the graph at 1.12.2 via reqwest, so this

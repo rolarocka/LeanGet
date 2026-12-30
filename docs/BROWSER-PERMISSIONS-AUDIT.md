@@ -1,6 +1,6 @@
 # Browser Permissions Audit
 
-Date: 2026-12-30  
+Date: 2026-12-30
 Scope: Manifest V3 permissions, host access, content-script injection, cookie flow, and extension message boundaries.
 
 ## Result

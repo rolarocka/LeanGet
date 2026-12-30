@@ -1,6 +1,6 @@
 # LeanGet Engineering Baseline
 
-_Audited: 2026-12-30_  
+_Audited: 2026-12-30_
 _Baseline: `main` at `e169afc24eeec43a24d4551255fddd4ed78a5d6e` (1.1.0)_
 
 ## Scope and method
