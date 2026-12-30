@@ -1757,11 +1757,18 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(20));
         fs::write(&path, b"foreign").expect("write replacement");
         let replacement = path_object_identity_no_reparse(&path).expect("replacement identity");
-        assert_ne!(
-            identity.3, replacement.3,
-            "creation time must distinguish replacements"
-        );
-        assert!(!delete_path_if_object_identity(&path, identity));
+        // Some Windows filesystems expose creation timestamps at a coarse
+        // resolution, so two rapid creates may legitimately share one.
+        // When the real identities differ, the original identity must not
+        // authorize deletion. Independently force a creation-time-only
+        // mismatch to verify that this identity component is checked too.
+        if identity != replacement {
+            assert!(!delete_path_if_object_identity(&path, identity));
+            assert_eq!(fs::read(&path).expect("replacement survives"), b"foreign");
+        }
+        let mut stale_creation_identity = replacement;
+        stale_creation_identity.3 = stale_creation_identity.3.wrapping_add(1);
+        assert!(!delete_path_if_object_identity(&path, stale_creation_identity));
         assert_eq!(fs::read(&path).expect("replacement survives"), b"foreign");
         assert!(delete_path_if_object_identity(&path, replacement));
         assert!(!path.exists());
