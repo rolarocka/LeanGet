@@ -8,6 +8,21 @@ shipped in the next published release; they are kept here so the history has
 no gaps. Internal process references are intentionally omitted from new
 entries.
 
+## [1.2.0] - 2026-12-30
+
+### Security
+- **DNS-rebinding guard:** every HTTP client installs a guarded `reqwest` resolver (`src/core/http.rs`) that rejects public DNS answer sets containing any non-public address and passes validated addresses directly to the connector. Explicit local destinations (`*.local`, `*.localhost`, single-label names, `*.home.arpa`, RFC 1918/ULA, loopback, link-local) remain usable, while blocked special-purpose IP literals are rejected before socket use; a configured proxy endpoint is trusted by explicit user choice. Verified by local connector/redirect/proxy tests and a controlled live external DNS-rebinding probe in CI run `52833106053`.
+- **Targeted FFI/unsafe hardening:** fixed native-buffer alignment (`FILE_RENAME_INFO`, `TOKEN_USER`/`TOKEN_OWNER`), ACL/ACE bounds and DWORD alignment, and unique ownership of process/token `HANDLE` wrappers in `src/io/win32_file.rs` and `src/io/ipc_trust.rs`.
+- **DPAPI buffer zeroization:** plaintext buffers handled during DPAPI sealing/unsealing (`src/io/dpapi.rs`) are zeroized before release.
+
+### Fixed
+- **Chromium `Alt+Click` bypass (`9ad0cec`):** Chromium omits `tabId` on `downloads.DownloadItem`, which previously broke the `Alt+Click` bypass in Chrome, Edge, and Brave. When `tabId` is absent, the bypass now stays bound to the hash-stripped URL match, `incognito` state, origin-matched `referrer` (allowing empty `no-referrer`), and one-shot consume, while strict `tabId` matching remains active when `tabId` is provided. Verified by unit tests, `extension/browser-e2e.js`, and isolated CDP tests on Chrome for Testing `159.0.8154.59` and Edge `159.0.4402.78`.
+
+### Known limits
+- **Manual browser profile checks:** interactive real-profile browser checks (post-fix `Alt+Click` in real profiles, Brave, permission revocation, and cookie scope) remain open; `all_frames: true` stays intentionally off, so `Alt+Click` inside cross-origin iframes is out of scope.
+- **Archive extraction processing time:** `src/core/archive.rs` enforces entry count, single/total size, expansion ratio, reparse-point checks, and cooperative cancellation per 256 KiB chunk, with no blanket wall-clock timeout.
+- **Verification scope:** the FFI/unsafe review is a targeted first pass rather than a full unsafe audit; Miri is not available/applicable for Win32 FFI, and no dedicated fuzzing campaign has been run.
+
 ## [1.1.0] - 2026-12-28
 
 ### Fixed
