@@ -107,6 +107,62 @@ fn auto_extract_gate_requires_a_verified_match_when_hash_was_requested() {
     ));
 }
 
+// Claim rollback must retain the identity captured from create_new; a swapped-in file
+// at the same path is foreign and must survive cleanup.
+#[test]
+fn claim_placeholder_cleanup_requires_captured_identity() {
+    let dir = fresh_dir("claim_placeholder_identity");
+    let path = dir.join("claimed.bin");
+    let displaced = dir.join("displaced-placeholder.bin");
+    fs::write(&path, b"").expect("placeholder");
+    let identity = crate::io::win32_file::file_object_identity_of(
+        &fs::File::open(&path).expect("open placeholder"),
+    )
+    .expect("placeholder identity");
+
+    fs::rename(&path, &displaced).expect("displace original placeholder");
+    fs::write(&path, b"foreign content").expect("plant foreign replacement");
+    remove_claim_placeholder(&path, Some(identity));
+    assert_eq!(
+        fs::read(&path).expect("foreign replacement"),
+        b"foreign content"
+    );
+    assert!(
+        displaced.exists(),
+        "the original object was not deleted by its new name"
+    );
+
+    remove_claim_placeholder(&path, None);
+    assert!(
+        path.exists(),
+        "unknown identity must never trigger path-based deletion"
+    );
+
+    remove_claim_placeholder(&displaced, Some(identity));
+    assert!(
+        !displaced.exists(),
+        "the original placeholder can be safely removed"
+    );
+
+    // A replacement may reuse the file ID after deletion; creation time must
+    // still prevent cleanup from treating it as the original placeholder.
+    let reused_path = dir.join("reused.bin");
+    fs::write(&reused_path, b"").expect("seed reusable placeholder");
+    let reused_identity = crate::io::win32_file::file_object_identity_of(
+        &fs::File::open(&reused_path).expect("open reusable placeholder"),
+    )
+    .expect("reusable placeholder identity");
+    fs::remove_file(&reused_path).expect("remove original reusable placeholder");
+    std::thread::sleep(Duration::from_millis(20));
+    fs::write(&reused_path, b"foreign replacement").expect("create replacement");
+    remove_claim_placeholder(&reused_path, Some(reused_identity));
+    assert_eq!(
+        fs::read(&reused_path).expect("replacement survives"),
+        b"foreign replacement"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
 // Claim rollback deletes by ownership, not by name: a foreign file swapped
 // in at the placeholder name survives, a foreign marker protects both
 // names, and only the row's own placeholder+marker pair is unlinked.
@@ -116,11 +172,23 @@ fn remove_own_claim_never_deletes_foreign_files() {
     let mut item = item_for_hash("claimed.bin");
     item.target_path = dir.join("claimed.bin");
     let marker = DownloadEngine::claim_marker_for(&item.target_path);
+    let anchor = crate::io::win32_file::open_dir_anchor(&dir).expect("target directory anchor");
 
     // Own marker, but the placeholder was replaced by a foreign file.
+    fs::write(&item.target_path, b"").expect("placeholder");
+    let first_placeholder = fs::File::open(&item.target_path).expect("open placeholder");
+    let first_id = crate::io::win32_file::file_object_identity_of(&first_placeholder)
+        .expect("placeholder identity");
+    drop(first_placeholder);
+    fs::rename(&item.target_path, dir.join("displaced-placeholder.bin"))
+        .expect("displace original placeholder");
     fs::write(&item.target_path, b"foreign content").expect("foreign target");
-    fs::write(&marker, DownloadEngine::claim_marker_body(&item)).expect("own marker");
-    remove_own_claim(&item);
+    fs::write(
+        &marker,
+        DownloadEngine::claim_marker_body(&item, Some(first_id)),
+    )
+    .expect("own marker");
+    remove_own_claim(&item, Some(first_id), &anchor);
     assert_eq!(
         fs::read(&item.target_path).expect("foreign target kept"),
         b"foreign content"
@@ -128,20 +196,65 @@ fn remove_own_claim_never_deletes_foreign_files() {
     assert!(!marker.exists(), "own marker is still cleaned up");
 
     // Foreign marker next to an empty placeholder: neither name is touched.
+    fs::remove_file(&item.target_path).expect("remove foreign target");
     fs::write(&item.target_path, b"").expect("placeholder");
+    let placeholder_file = fs::File::open(&item.target_path).expect("open placeholder");
+    let placeholder_id = crate::io::win32_file::file_object_identity_of(&placeholder_file)
+        .expect("placeholder identity");
+    drop(placeholder_file);
     fs::write(&marker, b"user file").expect("foreign marker");
-    remove_own_claim(&item);
+    remove_own_claim(&item, Some(placeholder_id), &anchor);
     assert!(item.target_path.exists(), "placeholder kept");
     assert_eq!(
         fs::read(&marker).expect("foreign marker kept"),
         b"user file"
     );
 
-    // The row's own pair is removed.
-    fs::write(&marker, DownloadEngine::claim_marker_body(&item)).expect("own marker");
-    remove_own_claim(&item);
+    // The row's own pair is removed only with the captured identity.
+    fs::write(
+        &marker,
+        DownloadEngine::claim_marker_body(&item, Some(placeholder_id)),
+    )
+    .expect("own marker");
+    remove_own_claim(&item, Some(placeholder_id), &anchor);
     assert!(!item.target_path.exists(), "own placeholder removed");
     assert!(!marker.exists(), "own marker removed");
+    drop(anchor);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(windows)]
+#[test]
+fn claim_marker_removal_deletes_only_the_validated_handle() {
+    let dir = fresh_dir("claim_marker_handle");
+    let mut item = item_for_hash("claimed.bin");
+    item.target_path = dir.join("claimed.bin");
+    let marker = DownloadEngine::claim_marker_for(&item.target_path);
+    let displaced = dir.join("displaced-marker.bin");
+    let anchor = crate::io::win32_file::open_dir_anchor(&dir).expect("target directory anchor");
+
+    fs::write(&marker, DownloadEngine::claim_marker_body(&item, None)).expect("own marker");
+    let marker_handle =
+        open_claim_marker_if_matches(&marker, &item, &anchor).expect("validated marker handle");
+
+    // Simulate a path swap after validation: deletion must affect the opened
+    // marker object, never the foreign file now occupying the marker name.
+    fs::rename(&marker, &displaced).expect("displace validated marker");
+    fs::write(&marker, b"foreign marker").expect("foreign replacement");
+    assert!(atomic_fs::delete_file_via_handle(&marker_handle));
+    drop(marker_handle);
+    assert_eq!(
+        fs::read(&marker).expect("foreign marker survives"),
+        b"foreign marker"
+    );
+    assert!(!displaced.exists(), "validated marker object was deleted");
+
+    fs::write(&marker, b"not our marker").expect("nonmatching marker");
+    assert!(
+        open_claim_marker_if_matches(&marker, &item, &anchor).is_none(),
+        "foreign marker must not be accepted for cleanup"
+    );
+    drop(anchor);
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -295,37 +408,92 @@ fn startup_sweep_removes_only_stale_claim_and_remote_zip_temp_files() {
     let stale_claim = dir.join("a.bin.leanget.claim");
     let fresh_claim = dir.join("b.bin.leanget.claim");
     let foreign_claim = dir.join("g.bin.leanget.claim");
+    let legacy_claim = dir.join("legacy.bin.leanget.claim");
     let stale_tmp = dir.join("c.bin.tmp.123.7");
     let stale_target = dir.join("a.bin");
+    let swapped_claim = dir.join("swapped.bin.leanget.claim");
+    let swapped_target = dir.join("swapped.bin");
+    let legacy_target = dir.join("legacy.bin");
     let ordinary = dir.join("f.bin");
+
+    let mut stale_item = item_for_hash("a.bin");
+    stale_item.target_path = stale_target.clone();
+    fs::write(&stale_target, b"").expect("seed crash placeholder");
+    let stale_file = fs::File::open(&stale_target).expect("open crash placeholder");
+    let stale_identity =
+        crate::io::win32_file::file_object_identity_of(&stale_file).expect("placeholder identity");
+    drop(stale_file);
     fs::write(
         &stale_claim,
-        format!("{CLAIM_MARKER_MAGIC}\nid=1\nname=a.bin\n"),
+        DownloadEngine::claim_marker_body(&stale_item, Some(stale_identity)),
     )
     .expect("seed claim");
-    fs::write(&stale_target, b"").expect("seed crash placeholder");
+
+    let mut fresh_item = item_for_hash("b.bin");
+    fresh_item.target_path = dir.join("b.bin");
     fs::write(
         &fresh_claim,
-        format!("{CLAIM_MARKER_MAGIC}\nid=2\nname=b.bin\n"),
+        DownloadEngine::claim_marker_body(&fresh_item, None),
     )
     .expect("seed fresh claim");
+
+    // A replacement zero-byte file must survive even if the filesystem reuses
+    // the original file ID: the creation timestamp is part of the fingerprint.
+    let mut swapped_item = item_for_hash("swapped.bin");
+    swapped_item.target_path = swapped_target.clone();
+    fs::write(&swapped_target, b"").expect("seed original placeholder");
+    let original = fs::File::open(&swapped_target).expect("open original placeholder");
+    let original_identity =
+        crate::io::win32_file::file_object_identity_of(&original).expect("original identity");
+    drop(original);
+    fs::write(
+        &swapped_claim,
+        DownloadEngine::claim_marker_body(&swapped_item, Some(original_identity)),
+    )
+    .expect("seed swapped claim");
+    set_age(&swapped_claim, old);
+    fs::remove_file(&swapped_target).expect("remove original placeholder");
+    std::thread::sleep(Duration::from_millis(20));
+    fs::write(&swapped_target, b"").expect("create replacement placeholder");
+
+    // Legacy markers are swept, but without an object identity their sibling
+    // is never deleted by name alone.
+    fs::write(&legacy_target, b"").expect("seed legacy empty file");
+    fs::write(
+        &legacy_claim,
+        format!("{LEGACY_CLAIM_MARKER_MAGIC}\nid=3\nname=legacy.bin\n"),
+    )
+    .expect("seed legacy marker");
+
     for path in [&foreign_claim, &stale_tmp, &ordinary] {
         fs::write(path, b"user data").expect("seed");
     }
-    set_age(&stale_claim, old);
+    for path in [&stale_claim, &legacy_claim] {
+        set_age(path, old);
+    }
     set_age(&foreign_claim, old);
     set_age(&stale_tmp, old);
     set_age(&ordinary, old);
 
     sweep_stale_download_artifacts(&dir);
 
-    assert!(
-        !stale_claim.exists(),
-        "stale magic claim marker must be swept"
-    );
+    assert!(!stale_claim.exists(), "stale claim marker must be swept");
     assert!(
         !stale_target.exists(),
-        "the 0-byte placeholder of a swept magic claim must go with it"
+        "the original identity-matched crash placeholder must be removed"
+    );
+    assert!(
+        !swapped_claim.exists(),
+        "stale swapped claim marker must be swept"
+    );
+    assert!(
+        swapped_target.exists(),
+        "a replacement zero-byte file must survive stale-claim cleanup"
+    );
+    assert!(!legacy_claim.exists(), "legacy marker must be swept");
+    assert!(
+        legacy_target.exists(),
+        "legacy marker without a file identity must not delete its sibling"
     );
     assert!(
         foreign_claim.exists(),
@@ -381,16 +549,25 @@ fn startup_sweep_keeps_planted_symlink_claim_and_placeholder_targets() {
     );
 
     let real_claim = dir.join("b.bin.leanget.claim");
+    let link_placeholder = dir.join("b.bin");
+    fs::write(&link_placeholder, b"").expect("seed original placeholder");
+    let original_placeholder =
+        fs::File::open(&link_placeholder).expect("open original placeholder");
+    let original_identity = crate::io::win32_file::file_object_identity_of(&original_placeholder)
+        .expect("original placeholder identity");
+    drop(original_placeholder);
+    let mut real_item = item_for_hash("b.bin");
+    real_item.target_path = link_placeholder.clone();
     fs::write(
         &real_claim,
-        format!("{CLAIM_MARKER_MAGIC}\nid=2\nname=b.bin\n"),
+        DownloadEngine::claim_marker_body(&real_item, Some(original_identity)),
     )
     .expect("seed claim");
     set_age(&real_claim, old);
+    fs::remove_file(&link_placeholder).expect("remove original placeholder");
     let victim_placeholder = dir.join("victim-placeholder.bin");
     fs::write(&victim_placeholder, b"").expect("seed victim placeholder");
     set_age(&victim_placeholder, old);
-    let link_placeholder = dir.join("b.bin");
     std::os::windows::fs::symlink_file(&victim_placeholder, &link_placeholder)
         .expect("plant placeholder symlink");
     fs::set_times_nofollow(
@@ -456,9 +633,10 @@ async fn claim_never_unlinks_a_foreign_marker_and_deduplicates_around_it() {
         let mut item = item_for_hash("payload.bin");
         item.target_path = dir.join("payload.bin");
         let marker = DownloadEngine::claim_marker_for(&item.target_path);
+        let anchor = crate::io::win32_file::open_dir_anchor(&dir).expect("target directory anchor");
         fs::write(&marker, &marker_body).expect("seed foreign marker");
 
-        let (claimed, _placeholder_id) = claim_final_target_on_disk(&engine.state, item)
+        let (claimed, _placeholder_id) = claim_final_target_on_disk(&engine.state, item, &anchor)
             .unwrap_or_else(|_| panic!("claim must dedup around a {tag} marker"));
         assert_eq!(
             claimed.target_path,
@@ -475,13 +653,12 @@ async fn claim_never_unlinks_a_foreign_marker_and_deduplicates_around_it() {
             !dir.join("payload.bin").exists(),
             "the released placeholder must not linger"
         );
+        let claimed_marker = DownloadEngine::claim_marker_for(&claimed.target_path);
         assert!(
-            DownloadEngine::claim_marker_matches(
-                &DownloadEngine::claim_marker_for(&claimed.target_path),
-                &claimed
-            ),
+            open_claim_marker_if_matches(&claimed_marker, &claimed, &anchor).is_some(),
             "the deduped claim must carry this row's marker"
         );
+        drop(anchor);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -492,11 +669,44 @@ async fn claim_never_unlinks_a_foreign_marker_and_deduplicates_around_it() {
     let mut item = item_for_hash("payload.bin");
     item.target_path = dir.join("payload.bin");
     let marker = DownloadEngine::claim_marker_for(&item.target_path);
-    fs::write(&marker, DownloadEngine::claim_marker_body(&item)).expect("seed own marker");
-    let (claimed, _placeholder_id) =
-        claim_final_target_on_disk(&engine.state, item).unwrap_or_else(|_| panic!("own claim"));
+    let anchor = crate::io::win32_file::open_dir_anchor(&dir).expect("target directory anchor");
+    fs::write(&marker, DownloadEngine::claim_marker_body(&item, None)).expect("seed own marker");
+    let (claimed, _placeholder_id) = claim_final_target_on_disk(&engine.state, item, &anchor)
+        .unwrap_or_else(|_| panic!("own claim"));
     assert_eq!(claimed.target_path, dir.join("payload.bin"));
-    assert!(DownloadEngine::claim_marker_matches(&marker, &claimed));
+    assert!(open_claim_marker_if_matches(&marker, &claimed, &anchor).is_some());
+    drop(anchor);
+    let _ = fs::remove_dir_all(&dir);
+
+    // A matching row ID/name is not enough to reuse a stale marker: the
+    // marker must still identify the exact empty file object at that path.
+    let dir = fresh_dir("claim_reused_marker_identity");
+    let engine = engine_for(&dir, |_| {});
+    let mut item = item_for_hash("payload.bin");
+    item.target_path = dir.join("payload.bin");
+    let marker = DownloadEngine::claim_marker_for(&item.target_path);
+    fs::write(&item.target_path, b"").expect("seed original placeholder");
+    let original = fs::File::open(&item.target_path).expect("open original placeholder");
+    let original_identity = crate::io::win32_file::file_object_identity_of(&original)
+        .expect("original placeholder identity");
+    drop(original);
+    let anchor = crate::io::win32_file::open_dir_anchor(&dir).expect("target directory anchor");
+    fs::write(
+        &marker,
+        DownloadEngine::claim_marker_body(&item, Some(original_identity)),
+    )
+    .expect("seed old marker");
+    fs::remove_file(&item.target_path).expect("remove original placeholder");
+    std::thread::sleep(Duration::from_millis(20));
+    fs::write(&item.target_path, b"").expect("create replacement placeholder");
+    let (claimed, _placeholder_id) = claim_final_target_on_disk(&engine.state, item, &anchor)
+        .unwrap_or_else(|_| panic!("replacement must be treated as foreign"));
+    assert_eq!(claimed.target_path, dir.join("payload (1).bin"));
+    assert!(
+        dir.join("payload.bin").exists(),
+        "replacement zero-byte file must survive claim reuse"
+    );
+    drop(anchor);
     let _ = fs::remove_dir_all(&dir);
 }
 

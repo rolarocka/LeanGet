@@ -1547,11 +1547,19 @@ impl DownloadEngine {
         target.with_file_name(format!("{name}.leanget.claim"))
     }
 
-    /// Marker body binding the placeholder to one download row. An empty or
-    /// foreign `.leanget.claim` file proves nothing and is never trusted.
-    pub(in crate::core) fn claim_marker_body(item: &DownloadItem) -> String {
+    /// Marker body binding the placeholder to one download row and file object.
+    /// The file identity includes creation time to guard against file-ID reuse.
+    pub(in crate::core) fn claim_marker_body(
+        item: &DownloadItem,
+        placeholder_identity: Option<crate::io::win32_file::FileObjectIdentity>,
+    ) -> String {
+        let identity = placeholder_identity
+            .map(|(volume, high, low, created)| {
+                format!("{volume:08x}:{high:08x}:{low:08x}:{created:016x}")
+            })
+            .unwrap_or_else(|| "unknown".to_string());
         format!(
-            "{CLAIM_MARKER_MAGIC}\nid={}\nname={}\npid={}\n",
+            "{CLAIM_MARKER_MAGIC}\nid={}\nname={}\npid={}\nfile_identity={identity}\n",
             item.id.0,
             item.filename,
             std::process::id()
@@ -1560,19 +1568,23 @@ impl DownloadEngine {
 
     /// True when `marker` carries LeanGet's magic and names exactly this
     /// row/target, so its 0-byte sibling is our crash placeholder.
-    pub(in crate::core) fn claim_marker_matches(marker: &Path, item: &DownloadItem) -> bool {
-        let Some(raw) = atomic_fs::read_capped(marker, 1024) else {
+    /// Removes a row's marker only after validating and deleting the same
+    /// opened object from its anchored target directory.
+    pub(in crate::core) fn remove_claim_marker_if_matches(
+        marker: &Path,
+        item: &DownloadItem,
+    ) -> bool {
+        let parent = marker
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let Ok(anchor) = crate::io::win32_file::open_dir_anchor(parent) else {
             return false;
         };
-        let Ok(text) = String::from_utf8(raw) else {
+        let Some(marker_file) = open_claim_marker_if_matches(marker, item, &anchor) else {
             return false;
         };
-        let mut lines = text.lines();
-        lines.next() == Some(CLAIM_MARKER_MAGIC)
-            && lines.any(|line| line == format!("id={}", item.id.0))
-            && text
-                .lines()
-                .any(|line| line == format!("name={}", item.filename))
+        atomic_fs::delete_file_via_handle(&marker_file)
     }
 
     pub(in crate::core) fn sync_item_metadata(&self, item: &DownloadItem) {
@@ -1662,7 +1674,8 @@ impl DownloadEngine {
     }
 }
 
-const CLAIM_MARKER_MAGIC: &str = "leanget-claim-v1";
+const CLAIM_MARKER_MAGIC: &str = "leanget-claim-v2";
+const LEGACY_CLAIM_MARKER_MAGIC: &str = "leanget-claim-v1";
 
 /// Crashed finalization leftovers are only leftovers once they are this old.
 const STALE_DOWNLOAD_ARTIFACT_AGE: Duration = Duration::from_secs(60 * 60);
@@ -1684,6 +1697,9 @@ pub(in crate::core) fn sweep_stale_download_artifacts(dir: &Path) {
     let mut budget = MAX_SWEEP_ENTRIES;
     let mut stack: Vec<(PathBuf, usize)> = vec![(dir.to_path_buf(), 0)];
     while let Some((current, depth)) = stack.pop() {
+        let Ok(anchor) = crate::io::win32_file::open_dir_anchor(&current) else {
+            continue;
+        };
         let Ok(entries) = fs::read_dir(&current) else {
             continue;
         };
@@ -1705,38 +1721,44 @@ pub(in crate::core) fn sweep_stale_download_artifacts(dir: &Path) {
             if !file_name.ends_with(".leanget.claim") {
                 continue;
             }
-            if is_reparse_or_symlink(&entry_path) {
-                crate::io::diag::note(&format!(
-                    "skipping stale-claim sweep for reparse candidate {}; keeping it",
-                    entry_path.display()
-                ));
+            let Some((marker_file, marker_contents)) =
+                open_claim_marker_with_magic(&entry_path, &anchor)
+            else {
                 continue;
-            }
-            let is_stale = entry
+            };
+            let is_stale = marker_file
                 .metadata()
-                .and_then(|m| m.modified())
+                .and_then(|meta| meta.modified())
                 .ok()
                 .and_then(|modified| now.duration_since(modified).ok())
                 .is_some_and(|age| age >= STALE_DOWNLOAD_ARTIFACT_AGE);
-            if is_stale && claim_marker_has_magic(&entry_path) {
-                if let Some(target_name) = file_name.strip_suffix(".leanget.claim") {
+            if is_stale {
+                // A stale marker may release its sibling only when it carries
+                // the identity of the exact placeholder object. Legacy v1
+                // markers have no such identity: remove the marker, but leave
+                // the empty sibling untouched rather than guessing by name.
+                if let Some(placeholder_identity) =
+                    claim_marker_placeholder_identity(&marker_contents)
+                    && let Some(target_name) = file_name.strip_suffix(".leanget.claim")
+                {
                     let target = entry_path.with_file_name(target_name);
-                    if !is_reparse_or_symlink(&target)
-                        && fs::symlink_metadata(&target).is_ok_and(|m| m.is_file() && m.len() == 0)
+                    if let Ok(target_file) = atomic_fs::open_delete_no_reparse(&target)
+                        && handle_directly_inside(&target_file, &anchor)
+                        && atomic_fs::handle_file_attributes(&target_file)
+                            .is_ok_and(|attrs| attrs & 0x0000_0400 == 0)
+                        && target_file
+                            .metadata()
+                            .is_ok_and(|meta| meta.is_file() && meta.len() == 0)
+                        && crate::io::win32_file::file_object_identity_of(&target_file)
+                            .is_ok_and(|identity| identity == placeholder_identity)
                     {
-                        atomic_fs::remove_file_verified(&target);
+                        atomic_fs::delete_file_via_handle(&target_file);
                     }
                 }
-                atomic_fs::remove_file_verified(&entry_path);
+                atomic_fs::delete_file_via_handle(&marker_file);
             }
         }
     }
-}
-
-fn claim_marker_has_magic(marker: &Path) -> bool {
-    atomic_fs::read_capped(marker, 1024)
-        .and_then(|raw| String::from_utf8(raw).ok())
-        .is_some_and(|text| text.lines().next() == Some(CLAIM_MARKER_MAGIC))
 }
 
 /// Row-visible note for a partial extraction (singular/plural pinned by test).
@@ -1817,30 +1839,120 @@ fn persist_claimed_target(
     persist_claimed();
 }
 
+fn claim_marker_contents_match(raw: &[u8], item: &DownloadItem) -> bool {
+    let Ok(text) = std::str::from_utf8(raw) else {
+        return false;
+    };
+    let mut lines = text.lines();
+    lines.next() == Some(CLAIM_MARKER_MAGIC)
+        && lines.any(|line| line == format!("id={}", item.id.0))
+        && text
+            .lines()
+            .any(|line| line == format!("name={}", item.filename))
+}
+
+fn claim_marker_placeholder_identity(
+    raw: &[u8],
+) -> Option<crate::io::win32_file::FileObjectIdentity> {
+    let text = std::str::from_utf8(raw).ok()?;
+    if text.lines().next() != Some(CLAIM_MARKER_MAGIC) {
+        return None;
+    }
+    let value = text
+        .lines()
+        .find_map(|line| line.strip_prefix("file_identity="))?;
+    let mut parts = value.split(':');
+    let volume = u32::from_str_radix(parts.next()?, 16).ok()?;
+    let high = u32::from_str_radix(parts.next()?, 16).ok()?;
+    let low = u32::from_str_radix(parts.next()?, 16).ok()?;
+    let created = u64::from_str_radix(parts.next()?, 16).ok()?;
+    if parts.next().is_some() || created == 0 {
+        return None;
+    }
+    Some((volume, high, low, created))
+}
+
+/// Opens and validates a claim marker through one handle. The caller must
+/// delete through this handle too; re-resolving the path after validation
+/// would reintroduce a swap window.
+fn open_claim_marker_contents(
+    marker: &Path,
+    anchor: &crate::io::win32_file::DirAnchor,
+) -> Option<(File, Vec<u8>)> {
+    use std::io::Read as _;
+
+    let mut file = atomic_fs::open_delete_no_reparse(marker).ok()?;
+    if !handle_directly_inside(&file, anchor)
+        || atomic_fs::handle_file_attributes(&file).ok()? & 0x0000_0400 != 0
+    {
+        return None;
+    }
+    let mut raw = Vec::with_capacity(1025);
+    (&mut file).take(1025).read_to_end(&mut raw).ok()?;
+    if raw.len() > 1024 {
+        return None;
+    }
+    Some((file, raw))
+}
+
+fn open_claim_marker_if_matches(
+    marker: &Path,
+    item: &DownloadItem,
+    anchor: &crate::io::win32_file::DirAnchor,
+) -> Option<File> {
+    let (file, raw) = open_claim_marker_contents(marker, anchor)?;
+    claim_marker_contents_match(&raw, item).then_some(file)
+}
+
+fn open_claim_marker_with_placeholder_identity(
+    marker: &Path,
+    item: &DownloadItem,
+    anchor: &crate::io::win32_file::DirAnchor,
+) -> Option<(File, crate::io::win32_file::FileObjectIdentity)> {
+    let (file, raw) = open_claim_marker_contents(marker, anchor)?;
+    if !claim_marker_contents_match(&raw, item) {
+        return None;
+    }
+    Some((file, claim_marker_placeholder_identity(&raw)?))
+}
+
+fn open_claim_marker_with_magic(
+    marker: &Path,
+    anchor: &crate::io::win32_file::DirAnchor,
+) -> Option<(File, Vec<u8>)> {
+    let (file, raw) = open_claim_marker_contents(marker, anchor)?;
+    let text = std::str::from_utf8(&raw).ok()?;
+    let magic = text.lines().next();
+    (magic == Some(CLAIM_MARKER_MAGIC) || magic == Some(LEGACY_CLAIM_MARKER_MAGIC))
+        .then_some((file, raw))
+}
+
 /// Rollback of a claim: unlink the placeholder and marker only when the
 /// marker still proves they are this row's own (magic + id + name) and the
 /// placeholder is still the 0-byte regular file claiming created. A foreign
 /// file swapped in at either name after the claim is never deleted by name
 /// alone; the worst case is a leaked placeholder, not foreign data loss.
-fn remove_own_claim(item: &DownloadItem) {
+fn remove_own_claim(
+    item: &DownloadItem,
+    placeholder_id: Option<crate::io::win32_file::FileObjectIdentity>,
+    anchor: &crate::io::win32_file::DirAnchor,
+) {
     let marker = DownloadEngine::claim_marker_for(&item.target_path);
-    if is_reparse_or_symlink(&marker) || !DownloadEngine::claim_marker_matches(&marker, item) {
+    let Some(marker_file) = open_claim_marker_if_matches(&marker, item, anchor) else {
         return;
-    }
-    if !is_reparse_or_symlink(&item.target_path)
-        && fs::symlink_metadata(&item.target_path).is_ok_and(|m| m.is_file() && m.len() == 0)
-    {
-        atomic_fs::remove_file_verified(&item.target_path);
-    }
-    atomic_fs::remove_file_verified(&marker);
+    };
+    // A zero-byte file at the claimed name is not proof that it is our placeholder.
+    // Only the identity captured from create_new may authorize its deletion.
+    remove_claim_placeholder(&item.target_path, placeholder_id);
+    atomic_fs::delete_file_via_handle(&marker_file);
 }
 
 /// Marker-only variant for after the rename published the real target:
-/// unlink the marker only when it is still provably this row's own.
-fn remove_own_claim_marker(item: &DownloadItem) {
+/// unlink the marker only when the open file itself proves it is this row's.
+fn remove_own_claim_marker(item: &DownloadItem, anchor: &crate::io::win32_file::DirAnchor) {
     let marker = DownloadEngine::claim_marker_for(&item.target_path);
-    if !is_reparse_or_symlink(&marker) && DownloadEngine::claim_marker_matches(&marker, item) {
-        atomic_fs::remove_file_verified(&marker);
+    if let Some(marker_file) = open_claim_marker_if_matches(&marker, item, anchor) {
+        atomic_fs::delete_file_via_handle(&marker_file);
     }
 }
 
@@ -1991,13 +2103,13 @@ fn finalize_on_disk(
         );
     }
     let pre_claim_item = item.clone();
-    let (item, placeholder_id) = match claim_final_target_on_disk(state, item.clone()) {
+    let (item, placeholder_id) = match claim_final_target_on_disk(state, item.clone(), &anchor) {
         Ok(claimed) => claimed,
         Err(abort) => return (item, Err(abort)),
     };
     crate::io::long_path::note_if_overlong_path(&item.target_path);
     if aborted() || !anchor.still_names(&parent) {
-        remove_own_claim(&item);
+        remove_own_claim(&item, placeholder_id, &anchor);
         return (pre_claim_item, Err(TaskAbort::Paused));
     }
     persist_claimed_target(state, &pre_claim_item, &item, persist_claimed);
@@ -2011,11 +2123,11 @@ fn finalize_on_disk(
             )
         })
     {
-        remove_own_claim(&item);
+        remove_own_claim(&item, placeholder_id, &anchor);
         return (pre_claim_item, Err(TaskAbort::Failed(msg)));
     }
     if aborted() || !anchor.still_names(&parent) {
-        remove_own_claim(&item);
+        remove_own_claim(&item, placeholder_id, &anchor);
         return (pre_claim_item, Err(TaskAbort::Paused));
     }
     // Re-prove the placeholder is still the exact 0-byte object claiming
@@ -2051,14 +2163,15 @@ fn finalize_on_disk(
     }
     match placeholder_open {
         Ok(placeholder) => {
-            let identity_ok = crate::io::win32_file::file_id_of(&placeholder)
-                .is_ok_and(|id| Some(id) == placeholder_id)
+            let identity_ok = claim_placeholder_identity(&placeholder) == placeholder_id
                 && placeholder.metadata().is_ok_and(|meta| meta.len() == 0);
             if !identity_ok {
                 crate::io::diag::note(&format!(
                     "finalization placeholder for download {:?} changed identity after the claim; refusing to delete or overwrite it, partial data kept",
                     item.id
                 ));
+                // Remove only this row's still-verified claim objects; never touch the replacement.
+                remove_own_claim(&item, placeholder_id, &anchor);
                 return (
                     pre_claim_item,
                     Err(TaskAbort::Failed(
@@ -2125,6 +2238,9 @@ fn finalize_on_disk(
             // rename below still cannot overwrite anything planted.
         }
         Err(err) => {
+            // The placeholder could not be opened safely. Release only claim objects whose
+            // identities/marker contents still match this row; leave the target path alone.
+            remove_own_claim(&item, placeholder_id, &anchor);
             return (
                 pre_claim_item,
                 Err(TaskAbort::Failed(format!(
@@ -2170,7 +2286,7 @@ fn finalize_on_disk(
         }
     }
     if let Err(err) = rename_result {
-        remove_own_claim_marker(&item);
+        remove_own_claim_marker(&item, &anchor);
         if aborted() {
             return (pre_claim_item, Err(TaskAbort::Paused));
         }
@@ -2201,7 +2317,7 @@ fn finalize_on_disk(
         }
     }
     if !verified {
-        remove_own_claim_marker(&item);
+        remove_own_claim_marker(&item, &anchor);
         return (
             pre_claim_item,
             Err(TaskAbort::Failed(
@@ -2210,9 +2326,9 @@ fn finalize_on_disk(
         );
     }
     drop(part_file);
-    drop(anchor);
     atomic_fs::remove_file_verified(&item.meta_path);
-    remove_own_claim_marker(&item);
+    remove_own_claim_marker(&item, &anchor);
+    drop(anchor);
     (item, Ok(()))
 }
 
@@ -2229,13 +2345,44 @@ fn handle_directly_inside(file: &File, anchor: &crate::io::win32_file::DirAnchor
         .is_some_and(|rest| rest.starts_with('\\') && !rest[1..].contains('\\'))
 }
 
+/// Releases a claim placeholder only if the path still names the file created by this row.
+/// If identity capture failed, leave the path untouched rather than deleting by name.
+fn claim_placeholder_identity(file: &File) -> Option<crate::io::win32_file::FileObjectIdentity> {
+    let identity = crate::io::win32_file::file_object_identity_of(file).ok()?;
+    (identity.3 != 0).then_some(identity)
+}
+
+/// Delete only the file object captured when the claim placeholder was created.
+/// Reopen without following links and delete through that verified handle.
+fn remove_claim_placeholder(
+    path: &Path,
+    identity: Option<crate::io::win32_file::FileObjectIdentity>,
+) {
+    let Some(identity) = identity else {
+        return;
+    };
+    let Ok(file) = atomic_fs::open_delete_no_reparse(path) else {
+        return;
+    };
+    if claim_placeholder_identity(&file) == Some(identity) {
+        atomic_fs::delete_file_via_handle(&file);
+    }
+}
+
 /// Blocking half of finalization: atomically claim a free final path by creating an empty
 /// placeholder with `create_new`, write the claim marker, and deduplicate when needed. Runs on
 /// the blocking pool so the clamped-worker network runtime keeps servicing other bodies.
 fn claim_final_target_on_disk(
     state: &Mutex<EngineState>,
     mut item: DownloadItem,
-) -> Result<(DownloadItem, Option<crate::io::win32_file::DirIdentity>), TaskAbort> {
+    anchor: &crate::io::win32_file::DirAnchor,
+) -> Result<
+    (
+        DownloadItem,
+        Option<crate::io::win32_file::FileObjectIdentity>,
+    ),
+    TaskAbort,
+> {
     let mut candidate = item.target_path.clone();
     for _ in 0..1000 {
         match OpenOptions::new()
@@ -2247,7 +2394,7 @@ fn claim_final_target_on_disk(
                 // Capture the placeholder's identity from the create handle:
                 // finalize re-proves it before deleting the placeholder, so
                 // a swap after the claim is never deleted/overwritten.
-                let placeholder_id = crate::io::win32_file::file_id_of(&placeholder).ok();
+                let placeholder_id = claim_placeholder_identity(&placeholder);
                 drop(placeholder);
                 if candidate != item.target_path {
                     item.filename = candidate
@@ -2265,7 +2412,7 @@ fn claim_final_target_on_disk(
                 // file that merely matches the name, another row's marker,
                 // a planted link — is never deleted: the placeholder is
                 // released and the claim deduplicates around it instead.
-                let body = DownloadEngine::claim_marker_body(&item);
+                let body = DownloadEngine::claim_marker_body(&item, placeholder_id);
                 let write_marker = |path: &Path| {
                     use std::io::Write as _;
                     let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
@@ -2274,17 +2421,19 @@ fn claim_final_target_on_disk(
                 };
                 let marker_result = write_marker(&marker).or_else(|err| {
                     if err.kind() == std::io::ErrorKind::AlreadyExists
-                        && !is_reparse_or_symlink(&marker)
-                        && DownloadEngine::claim_marker_matches(&marker, &item)
+                        && let Some(marker_file) =
+                            open_claim_marker_if_matches(&marker, &item, anchor)
+                        && atomic_fs::delete_file_via_handle(&marker_file)
                     {
-                        atomic_fs::remove_file_verified(&marker);
+                        // FileDispositionInfo completes deletion when the handle closes.
+                        drop(marker_file);
                         write_marker(&marker)
                     } else {
                         Err(err)
                     }
                 });
                 if let Err(err) = marker_result {
-                    atomic_fs::remove_file_verified(&item.target_path);
+                    remove_claim_placeholder(&item.target_path, placeholder_id);
                     if err.kind() == std::io::ErrorKind::AlreadyExists {
                         // Foreign marker (see above): dedup around it. The
                         // `.claim` sibling counts as taken in deduplication,
@@ -2305,16 +2454,22 @@ fn claim_final_target_on_disk(
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                 // Only reuse a 0-byte target when our own marker proves it is a crash
                 // placeholder; a foreign empty file must be deduplicated instead.
+                let marker = DownloadEngine::claim_marker_for(&candidate);
                 if candidate == item.target_path
-                    && DownloadEngine::claim_marker_matches(
-                        &DownloadEngine::claim_marker_for(&candidate),
-                        &item,
-                    )
-                    && fs::metadata(&candidate).is_ok_and(|m| m.is_file() && m.len() == 0)
+                    && let Some((marker_file, marker_identity)) =
+                        open_claim_marker_with_placeholder_identity(&marker, &item, anchor)
+                    && let Ok(placeholder_file) = atomic_fs::open_delete_no_reparse(&candidate)
+                    && handle_directly_inside(&placeholder_file, anchor)
+                    && atomic_fs::handle_file_attributes(&placeholder_file)
+                        .is_ok_and(|attrs| attrs & 0x0000_0400 == 0)
+                    && placeholder_file
+                        .metadata()
+                        .is_ok_and(|meta| meta.is_file() && meta.len() == 0)
+                    && claim_placeholder_identity(&placeholder_file) == Some(marker_identity)
                 {
-                    let placeholder_id = atomic_fs::open_delete_no_reparse(&candidate)
-                        .ok()
-                        .and_then(|file| crate::io::win32_file::file_id_of(&file).ok());
+                    let placeholder_id = claim_placeholder_identity(&placeholder_file);
+                    drop(placeholder_file);
+                    drop(marker_file);
                     return Ok((item, placeholder_id));
                 }
                 candidate = next_claim_candidate(state, &item, &candidate);

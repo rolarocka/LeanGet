@@ -337,14 +337,35 @@ pub(crate) fn read_capped_checked(path: &Path, cap: usize) -> std::io::Result<Op
     Ok(Some(buf))
 }
 
-/// `(volume serial, file index high, file index low)` identity of an open
-/// handle: the proof that a path still names the same file object a caller
-/// created/verified earlier (tmp-swap and cleanup-identity checks).
+/// Persisted directory/file identity used by existing state and path checks.
 pub(crate) type FileIdentity = (u32, u32, u32);
 
 pub(crate) fn handle_identity(file: &File) -> Option<FileIdentity> {
     use std::os::windows::io::AsRawHandle;
     file_id_of(windows::Win32::Foundation::HANDLE(file.as_raw_handle())).ok()
+}
+
+/// Stronger short-lived identity for file publication and cleanup.
+/// Creation time distinguishes a replacement when the filesystem reuses a file ID.
+pub(crate) type FileObjectIdentity = crate::io::win32_file::FileObjectIdentity;
+
+pub(crate) fn handle_object_identity(file: &File) -> Option<FileObjectIdentity> {
+    crate::io::win32_file::file_object_identity_of(file).ok()
+}
+
+pub(crate) fn path_object_identity_no_reparse(path: &Path) -> Option<FileObjectIdentity> {
+    let file = open_read_no_reparse(path).ok()?;
+    handle_object_identity(&file)
+}
+
+pub(crate) fn delete_path_if_object_identity(path: &Path, identity: FileObjectIdentity) -> bool {
+    let Ok(file) = open_delete_no_reparse(path) else {
+        return false;
+    };
+    if handle_object_identity(&file) != Some(identity) {
+        return false;
+    }
+    delete_file_via_handle(&file)
 }
 
 /// Identity of the file OR directory at `path`, opened without following a
@@ -472,15 +493,11 @@ fn open_read_no_reparse(path: &Path) -> std::io::Result<File> {
             "path is an unsupported reparse point; refusing to follow it",
         ));
     }
-    let first_id = (
-        info.dwVolumeSerialNumber,
-        info.nFileIndexHigh,
-        info.nFileIndexLow,
-    );
+    let first_id = crate::io::win32_file::file_object_identity_of(&file)?;
     drop(file);
     let reopened = open(false)?;
     let reopened_handle = windows::Win32::Foundation::HANDLE(reopened.as_raw_handle());
-    if file_id_of(reopened_handle)? != first_id {
+    if crate::io::win32_file::file_object_identity_of(&reopened)? != first_id {
         return Err(std::io::Error::new(
             std::io::ErrorKind::AlreadyExists,
             "path changed identity while opening; refusing to follow it",
@@ -500,6 +517,23 @@ fn open_read_no_reparse(path: &Path) -> std::io::Result<File> {
 /// `open_no_reparse`; every other non-link tag stays refused (fail closed).
 fn is_cloud_reparse_tag(tag: u32) -> bool {
     tag & 0xFFFF_0FFF == 0x9000_001A
+}
+
+/// `(volume serial, file index high, file index low)` of an open handle:
+/// the identity used for persisted directory identity checks.
+fn file_id_of(handle: windows::Win32::Foundation::HANDLE) -> std::io::Result<(u32, u32, u32)> {
+    use windows::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+    };
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: `handle` is a valid open file handle; `info` is a valid
+    // out-parameter for `GetFileInformationByHandle`.
+    unsafe { GetFileInformationByHandle(handle, &mut info) }.map_err(std::io::Error::from)?;
+    Ok((
+        info.dwVolumeSerialNumber,
+        info.nFileIndexHigh,
+        info.nFileIndexLow,
+    ))
 }
 
 /// Reparse tag of an open handle, via `GetFileInformationByHandleEx`.
@@ -523,23 +557,6 @@ fn reparse_tag_of(handle: windows::Win32::Foundation::HANDLE) -> std::io::Result
     Ok(info.ReparseTag)
 }
 
-/// `(volume serial, file index high, file index low)` of an open handle:
-/// the identity used to prove a re-opened handle is the same file object.
-fn file_id_of(handle: windows::Win32::Foundation::HANDLE) -> std::io::Result<(u32, u32, u32)> {
-    use windows::Win32::Storage::FileSystem::{
-        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
-    };
-    let mut info = BY_HANDLE_FILE_INFORMATION::default();
-    // SAFETY: `handle` is a valid open file handle; `info` is a valid
-    // out-parameter for `GetFileInformationByHandle`.
-    unsafe { GetFileInformationByHandle(handle, &mut info) }.map_err(std::io::Error::from)?;
-    Ok((
-        info.dwVolumeSerialNumber,
-        info.nFileIndexHigh,
-        info.nFileIndexLow,
-    ))
-}
-
 /// Opens `path` for writing without ever following a symlink/junction,
 /// and verifies the opened handle itself: the decision is made on the
 /// handle, not on a path check that a racing planter could swap between
@@ -550,8 +567,8 @@ fn file_id_of(handle: windows::Win32::Foundation::HANDLE) -> std::io::Result<(u3
 /// reparse tags (e.g. OneDrive cloud placeholders, whose `.part` files
 /// would otherwise become unresumable once dehydrated) are re-opened
 /// without the flag ONLY when the new handle proves to be the same file
-/// object (volume serial + file index) and does not itself resolve to a
-/// symlink/mount-point tag — the identity check is what keeps the
+/// object (volume serial, file index, and creation time) and does not itself
+/// resolve to a symlink/mount-point tag — the identity check is what keeps the
 /// re-open from reopening the symlink-swap window (LG-010 part 2).
 /// Callers keep their cheap `symlink_metadata` pre-check as defense in depth.
 pub(crate) fn open_no_reparse(path: &Path, read: bool, truncate: bool) -> std::io::Result<File> {
@@ -647,11 +664,7 @@ fn open_verified_no_reparse(
     // Cloud placeholder tag (e.g. a dehydrated OneDrive `.part`): drop the
     // reparse-bound handle and re-open plainly, then prove the new handle
     // is the same file object before trusting it.
-    let first_id = (
-        info.dwVolumeSerialNumber,
-        info.nFileIndexHigh,
-        info.nFileIndexLow,
-    );
+    let first_id = crate::io::win32_file::file_object_identity_of(&file)?;
     drop(file);
     // LG-002: never truncate on the reopen. A same-user symlink swap between
     // the drop above and this open must not zero a victim file before the
@@ -659,7 +672,7 @@ fn open_verified_no_reparse(
     // the file-identity and reparse-tag checks pass.
     let reopened = build_opts(false, false).open(path)?;
     let reopened_handle = windows::Win32::Foundation::HANDLE(reopened.as_raw_handle());
-    if file_id_of(reopened_handle)? != first_id {
+    if crate::io::win32_file::file_object_identity_of(&reopened)? != first_id {
         return Err(std::io::Error::new(
             std::io::ErrorKind::AlreadyExists,
             "part path changed identity while opening; refusing to follow it",
@@ -796,14 +809,19 @@ where
     // prove the path still names it before publishing or deleting. A
     // swapped-in foreign file at the tmp name is neither published over
     // the target nor unlinked by our cleanup.
-    let tmp_identity = handle_identity(&file);
-    let cleanup_tmp = |tmp_path: &Path| match tmp_identity {
-        Some(identity) => {
-            delete_path_if_identity(tmp_path, identity);
-        }
-        None => {
-            let _ = fs::remove_file(tmp_path);
-        }
+    let Some(tmp_identity) = handle_object_identity(&file) else {
+        // Without a stable file identity, neither path-based publication nor cleanup is safe.
+        // Leave the uniquely named temp file behind rather than touching a potentially swapped path.
+        drop(file);
+        return Err(FsError::Io {
+            path: tmp_path,
+            source: std::io::Error::other(
+                "could not verify temp file identity; refusing to publish or clean up by path",
+            ),
+        });
+    };
+    let cleanup_tmp = |tmp_path: &Path| {
+        delete_path_if_object_identity(tmp_path, tmp_identity);
     };
     if let Err(err) = write_result {
         drop(file);
@@ -819,9 +837,7 @@ where
         cleanup_tmp(&tmp_path);
         return Err(err);
     }
-    if let Some(identity) = tmp_identity
-        && path_identity_no_reparse(&tmp_path) != Some(identity)
-    {
+    if path_object_identity_no_reparse(&tmp_path) != Some(tmp_identity) {
         return Err(FsError::Io {
             path: tmp_path.clone(),
             source: std::io::Error::new(
@@ -1293,10 +1309,10 @@ fn open_access_no_reparse(path: &Path, write: bool) -> std::io::Result<File> {
             "path is an unsupported reparse point; refusing to follow it",
         ));
     }
-    let first_id = crate::io::win32_file::file_id_of(&file)?;
+    let first_id = crate::io::win32_file::file_object_identity_of(&file)?;
     drop(file);
     let reopened = open(false)?;
-    if crate::io::win32_file::file_id_of(&reopened)? != first_id {
+    if crate::io::win32_file::file_object_identity_of(&reopened)? != first_id {
         return Err(std::io::Error::new(
             std::io::ErrorKind::AlreadyExists,
             "path changed identity while opening; refusing to follow it",
@@ -1694,6 +1710,61 @@ mod tests {
         );
         assert_eq!(fs::read(&target).expect("read"), b"payload");
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_atomic_with_rejects_a_replaced_temp_file() {
+        let dir =
+            std::env::temp_dir().join(format!("leanget_atomic_tempswap_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let target = dir.join("entry.bin");
+        let mut temp_path = None;
+
+        let result = write_atomic_with(&target, b"payload", |tmp| {
+            temp_path = Some(tmp.to_path_buf());
+            fs::remove_file(tmp).expect("remove original temp");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            fs::write(tmp, b"foreign temp").expect("replace temp");
+            Ok(())
+        });
+
+        assert!(
+            matches!(result, Err(FsError::Io { .. })),
+            "a replacement temp file must never be published"
+        );
+        assert!(!target.exists(), "the target must remain unpublished");
+        let temp_path = temp_path.expect("hook captured temp path");
+        assert_eq!(
+            fs::read(&temp_path).expect("foreign temp survives"),
+            b"foreign temp"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn delete_path_if_object_identity_keeps_a_recreated_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "leanget_atomic_object_identity_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("dir");
+        let path = dir.join("victim.txt");
+        fs::write(&path, b"original").expect("write original");
+        let identity = path_object_identity_no_reparse(&path).expect("original identity");
+        fs::remove_file(&path).expect("remove original");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        fs::write(&path, b"foreign").expect("write replacement");
+        let replacement = path_object_identity_no_reparse(&path).expect("replacement identity");
+        assert_ne!(
+            identity.3, replacement.3,
+            "creation time must distinguish replacements"
+        );
+        assert!(!delete_path_if_object_identity(&path, identity));
+        assert_eq!(fs::read(&path).expect("replacement survives"), b"foreign");
+        assert!(delete_path_if_object_identity(&path, replacement));
+        assert!(!path.exists());
         let _ = fs::remove_dir_all(&dir);
     }
 

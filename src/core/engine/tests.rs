@@ -2841,7 +2841,7 @@ async fn cancel_remove_deletes_a_leftover_claim_marker() {
     )
     .expect("engine");
     let row = engine.snapshot().items[0].clone();
-    fs::write(&marker, DownloadEngine::claim_marker_body(&row)).expect("own marker");
+    fs::write(&marker, DownloadEngine::claim_marker_body(&row, None)).expect("own marker");
 
     engine.cancel_remove(DownloadId(1), false);
     for _ in 0..100 {

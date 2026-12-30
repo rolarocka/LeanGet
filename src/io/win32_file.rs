@@ -76,6 +76,23 @@ pub(crate) fn file_id_of(file: &File) -> std::io::Result<(u32, u32, u32)> {
     ))
 }
 
+/// Stable short-lived identity for a file object, including its creation time.
+/// The timestamp prevents a recently deleted file's reused file ID from
+/// authorizing cleanup of a newly created replacement.
+pub(crate) type FileObjectIdentity = (u32, u32, u32, u64);
+
+pub(crate) fn file_object_identity_of(file: &File) -> std::io::Result<FileObjectIdentity> {
+    let info = file_information_of(file)?;
+    let created = (u64::from(info.ftCreationTime.dwHighDateTime as u32) << 32)
+        | u64::from(info.ftCreationTime.dwLowDateTime as u32);
+    Ok((
+        info.dwVolumeSerialNumber,
+        info.nFileIndexHigh,
+        info.nFileIndexLow,
+        created,
+    ))
+}
+
 /// Reparse tag of the open file behind `file`, via `GetFileInformationByHandleEx`.
 pub(crate) fn reparse_tag_of(file: &File) -> std::io::Result<u32> {
     let handle = HANDLE(file.as_raw_handle());
