@@ -6,6 +6,8 @@ LeanGet is a native Windows 11 HTTP/HTTPS download manager built with Rust, GPUI
 
 | Intent / Task | Location |
 |---|---|
+| IP address classification policy, IANA registry snapshot, IPv4/IPv6 exceptions, and required security tests | [IP-ADDRESS-POLICY.md](docs/IP-ADDRESS-POLICY.md) |
+| Security findings, residual DNS-rebinding risk, GPUI/IPC review, and follow-up gates | [SECURITY-REVIEW.md](docs/SECURITY-REVIEW.md), [ROADMAP.md](docs/ROADMAP.md) |
 | Multi-segment HTTP/HTTPS engine, `If-Range` validators, work-stealing, relink validation, `429`/`503` host backoff, site rules, schedule, proxy, archive auto-extract (`.zip`/`.tar.gz`/`.tar`), auto-SHA-256, 20 Hz snapshots | [engine.rs](src/core/engine.rs) (`engine/{lifecycle,post_process,queue,relink,snapshot,tests}.rs`) |
 | Remote ZIP Central Directory / ZIP64 inspector over HTTP Range requests (suffix-range fallback for GitHub release assets), plus selective ranged extraction (`stored`/`deflate`, `If-Range`, CRC-32, never overwrites, Mark of the Web) | [remote_zip.rs](src/core/remote_zip.rs) |
 | One download task: finalization, `Finalizing` post-processing (SHA-256, auto-extract) and its resume after a restart, single-stream fallback | [task.rs](src/core/task.rs), [ranged.rs](src/core/ranged.rs), [http.rs](src/core/http.rs), [state_persist.rs](src/core/state_persist.rs) |

@@ -157,12 +157,46 @@
     }
   }
 
-  // Alt+Click bypass is bound to the tab and the exact link that was
-  // clicked: a download in another tab, or a different URL in the same
-  // tab, inside the window is still intercepted.
-  function altBypassApplies({ altBypass, tabId, targetUrl, downloadUrl, now }) {
+  function urlOrigin(rawUrl) {
+    if (typeof rawUrl !== "string" || !rawUrl) return "";
+    try {
+      const origin = new URL(rawUrl).origin;
+      return origin && origin !== "null" ? origin : "";
+    } catch {
+      return "";
+    }
+  }
+
+  // Alt+Click bypass is bound to the exact link that was clicked (hash-stripped).
+  // When `tabId` is present (e.g. Firefox / non-Chromium), strict tabId matching
+  // applies. Chromium omits `DownloadItem.tabId`, so the fallback binds to
+  // `incognito` (when both sides report it) and `referrer` origin (when both
+  // `referrer` and `pageUrl` are present; empty `no-referrer` remains allowed).
+  function altBypassApplies({ altBypass, tabId, incognito, referrer, targetUrl, downloadUrl, now }) {
     if (!altBypass || typeof now !== "number" || now >= altBypass.until) return false;
-    if (typeof tabId !== "number" || tabId < 0 || altBypass.tabId !== tabId) return false;
+    if (typeof tabId === "number" && tabId >= 0) {
+      if (altBypass.tabId !== tabId) return false;
+    } else {
+      if (
+        typeof altBypass.incognito === "boolean" &&
+        typeof incognito === "boolean" &&
+        altBypass.incognito !== incognito
+      ) {
+        return false;
+      }
+      if (
+        typeof referrer === "string" &&
+        referrer !== "" &&
+        typeof altBypass.pageUrl === "string" &&
+        altBypass.pageUrl !== ""
+      ) {
+        const refOrigin = urlOrigin(referrer);
+        const pageOrigin = urlOrigin(altBypass.pageUrl);
+        if (!refOrigin || !pageOrigin || refOrigin !== pageOrigin) {
+          return false;
+        }
+      }
+    }
     return sameUrl(altBypass.url, targetUrl) || sameUrl(altBypass.url, downloadUrl);
   }
 
@@ -193,8 +227,8 @@
   // `denyReason(...) === null`; the code lets the worker surface the two user-actionable
   // denials (site paused, RB-35 private target) without inventing reasons for the silent
   // ones (global off, below min size, Alt bypass). Order matters and matches the old chain.
-  function denyReason({ settings, targetUrl, downloadUrl, referrer, totalBytes, now, altBypass, tabId }) {
-    if (altBypassApplies({ altBypass, tabId, targetUrl, downloadUrl, now })) {
+  function denyReason({ settings, targetUrl, downloadUrl, referrer, totalBytes, now, altBypass, tabId, incognito }) {
+    if (altBypassApplies({ altBypass, tabId, incognito, referrer, targetUrl, downloadUrl, now })) {
       return "alt-bypass";
     }
     // `settings === null` means the worker has not loaded settings yet

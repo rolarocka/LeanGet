@@ -76,6 +76,23 @@ pub(crate) fn file_id_of(file: &File) -> std::io::Result<(u32, u32, u32)> {
     ))
 }
 
+/// Stable short-lived identity for a file object, including its creation time.
+/// The timestamp prevents a recently deleted file's reused file ID from
+/// authorizing cleanup of a newly created replacement.
+pub(crate) type FileObjectIdentity = (u32, u32, u32, u64);
+
+pub(crate) fn file_object_identity_of(file: &File) -> std::io::Result<FileObjectIdentity> {
+    let info = file_information_of(file)?;
+    let created = (u64::from(info.ftCreationTime.dwHighDateTime as u32) << 32)
+        | u64::from(info.ftCreationTime.dwLowDateTime as u32);
+    Ok((
+        info.dwVolumeSerialNumber,
+        info.nFileIndexHigh,
+        info.nFileIndexLow,
+        created,
+    ))
+}
+
 /// Reparse tag of the open file behind `file`, via `GetFileInformationByHandleEx`.
 pub(crate) fn reparse_tag_of(file: &File) -> std::io::Result<u32> {
     let handle = HANDLE(file.as_raw_handle());
@@ -224,19 +241,21 @@ pub(crate) fn rename_via_handle(
     // string in some paths; an exact-fit buffer lets it read heap garbage
     // past FileNameLength and append it to the created name.
     let total = name_offset + (name.len() + 1) * std::mem::size_of::<u16>();
-    let mut buffer = vec![0u8; total];
-    // SAFETY: `buffer` is zeroed and sized for FILE_RENAME_INFO plus the
-    // full UTF-16 name; the header fields are written through the typed
-    // pointer and the name copied into the trailing array slot. The buffer
-    // outlives the call below.
+    // WHY: Vec<u8> only guarantees byte alignment; FILE_RENAME_INFO contains
+    // a HANDLE and therefore needs native-word-aligned backing storage.
+    let mut storage = vec![0usize; total.div_ceil(std::mem::size_of::<usize>())];
+    let buffer = storage.as_mut_ptr().cast::<u8>();
+    // SAFETY: `storage` is zeroed, native-word aligned, and has at least
+    // `total` bytes. The typed header and trailing UTF-16 name are initialized
+    // before the buffer is passed to Win32, and storage outlives the call.
     unsafe {
-        let info = buffer.as_mut_ptr().cast::<FILE_RENAME_INFO>();
+        let info = buffer.cast::<FILE_RENAME_INFO>();
         (*info).Anonymous.ReplaceIfExists = replace;
         (*info).RootDirectory = HANDLE::default();
         (*info).FileNameLength = (name.len() * std::mem::size_of::<u16>()) as u32;
         std::ptr::copy_nonoverlapping(
             name.as_ptr(),
-            buffer.as_mut_ptr().add(name_offset).cast::<u16>(),
+            buffer.add(name_offset).cast::<u16>(),
             name.len(),
         );
     }
@@ -247,7 +266,7 @@ pub(crate) fn rename_via_handle(
         SetFileInformationByHandle(
             HANDLE(file.as_raw_handle()),
             FileRenameInfo,
-            buffer.as_ptr().cast(),
+            buffer.cast(),
             total as u32,
         )
     }

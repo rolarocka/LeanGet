@@ -6,6 +6,12 @@ on:
       - main
   pull_request:
   workflow_dispatch:
+    inputs:
+      run_live_dns_rebind:
+        description: Run the opt-in external rbndr.us DNS-rebinding probe after the normal Windows gates
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -15,7 +21,60 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  audit-dependencies:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: 1.100.1
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      - name: Install pinned cargo-audit
+        run: cargo install cargo-audit --version 0.23.0 --locked
+
+      - name: Audit Cargo.lock
+        run: cargo audit
+
+  live-dns-rebinding:
+    if: github.event_name == 'workflow_dispatch' && inputs.run_live_dns_rebind
+    needs: verify
+    runs-on: windows-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: 1.100.1
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      - name: Controlled external DNS rebinding against the real resolver
+        shell: pwsh
+        run: |
+          cargo test --locked --lib live_external_dns_rebinding_never_reaches_loopback -- --ignored --nocapture
+          if ($LASTEXITCODE) { throw "live DNS rebinding test failed with exit code $LASTEXITCODE" }
+
   verify:
+    needs: audit-dependencies
     runs-on: windows-latest
     timeout-minutes: 30
     permissions:
@@ -74,7 +133,7 @@ jobs:
           if ($extensionTests.Count -eq 0) { throw "no extension test files found (extension\*.test.js)" }
           # R11: pin the expected suite filename SET in addition to the glob, so a
           # missing or renamed suite fails loudly instead of silently dropping a gate.
-          $expectedExtensionTests = @('badge.test.js', 'batch.test.js', 'content.test.js', 'eligibility.test.js', 'popup.test.js', 'protocol.test.js', 'router.test.js', 'sender.test.js', 'timeout.test.js')
+          $expectedExtensionTests = @('badge.test.js', 'batch.test.js', 'content.test.js', 'eligibility.test.js', 'popup.test.js', 'protocol.test.js', 'router.test.js', 'sender.test.js', 'timeout.test.js', 'permissions.test.js')
           $actualExtensionTests = @($extensionTests.Name | Sort-Object)
           $expectedExtensionSorted = @($expectedExtensionTests | Sort-Object)
           if (($actualExtensionTests -join ',') -ne ($expectedExtensionSorted -join ',')) { throw "extension test suite set mismatch (missing/renamed/extra suite?): expected [$($expectedExtensionSorted -join ', ')], found [$($actualExtensionTests -join ', ')]" }
@@ -91,6 +150,19 @@ jobs:
           if ($LASTEXITCODE) { throw "sign-release-feed.test.js failed" }
           node packaging\gen-third-party-licenses.test.js
           if ($LASTEXITCODE) { throw "gen-third-party-licenses.test.js failed" }
+
+
+      - name: Set up Chrome for Testing
+        id: chrome-for-testing
+        uses: browser-actions/setup-chrome@48ad923757ca74d66703209fe939badbdf80f2f4 # v2.2.0
+        with:
+          chrome-version: 159.0.8154.112
+
+      - name: Chromium extension runtime tests
+        shell: pwsh
+        env:
+          LEANGET_CHROME_PATH: ${{ steps.chrome-for-testing.outputs.chrome-path }}
+        run: node extension\\browser-e2e.js
 
       - name: Third-party license texts are fresh
         shell: pwsh

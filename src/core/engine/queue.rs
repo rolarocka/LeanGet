@@ -933,10 +933,9 @@ impl DownloadEngine {
                         item.extracted_dir_identity,
                     );
                 }
-                // The claim marker is deleted separately, and only when it is
-                // provably this row's own (magic + id + name, checked inside
-                // the job so a swap between check and unlink cannot delete a
-                // foreign file that merely matches the marker name).
+                // The claim marker is deleted separately, and only when the
+                // opened file itself matches this row and is removed through
+                // that same handle from the anchored target directory.
                 self.spawn_tracked_claim_marker_deletion(Arc::clone(&item));
             }
             self.request_persist_state();
@@ -965,11 +964,7 @@ impl DownloadEngine {
             }
             let _dec = Decrement(counter);
             let marker = DownloadEngine::claim_marker_for(&item.target_path);
-            if !crate::core::archive::is_reparse_or_symlink(&marker)
-                && DownloadEngine::claim_marker_matches(&marker, &item)
-            {
-                crate::io::atomic_fs::remove_file_verified(&marker);
-            }
+            DownloadEngine::remove_claim_marker_if_matches(&marker, &item);
         });
     }
 

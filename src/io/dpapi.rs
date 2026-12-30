@@ -298,9 +298,15 @@ pub(crate) fn unseal_from_storage(stored: &str) -> Result<Option<String>, String
     };
     let bytes = base64_decode(encoded)?;
     let plain = unprotect(&bytes)?;
-    String::from_utf8(plain)
-        .map(Some)
-        .map_err(|e| format!("unsealed value is not valid UTF-8: {e}"))
+    match String::from_utf8(plain) {
+        Ok(text) => Ok(Some(text)),
+        Err(error) => {
+            // WHY: FromUtf8Error owns the rejected plaintext allocation; clear it before drop.
+            let mut bytes = error.into_bytes();
+            zeroize_bytes(&mut bytes);
+            Err("unsealed value is not valid UTF-8".to_string())
+        }
+    }
 }
 
 #[cfg(test)]
@@ -342,11 +348,17 @@ mod tests {
             )
             .expect("legacy CryptProtectData");
         }
+        assert!(
+            !output.pbData.is_null() && output.cbData > 0,
+            "legacy CryptProtectData returned an empty output buffer"
+        );
         let guard = BlobGuard {
             ptr: output.pbData,
             len: output.cbData as usize,
             zeroize: false,
         };
+        // SAFETY: the successful call returned a non-null DPAPI allocation with a non-zero
+        // byte length, and the guard owns that allocation for the duration of this copy.
         let sealed =
             unsafe { std::slice::from_raw_parts(output.pbData, output.cbData as usize) }.to_vec();
         drop(guard);
@@ -378,6 +390,16 @@ mod tests {
         assert!(
             unseal_from_storage("dpapi1:aGVsbG8=").is_err(),
             "valid base64, not DPAPI"
+        );
+    }
+
+    #[test]
+    fn invalid_utf8_plaintext_is_rejected_after_unsealing() {
+        let sealed = base64_encode(&protect(&[0xff]).expect("protect arbitrary bytes"));
+        let stored = format!("{SEALED_PREFIX}{sealed}");
+        assert_eq!(
+            unseal_from_storage(&stored).expect_err("invalid UTF-8 must fail"),
+            "unsealed value is not valid UTF-8"
         );
     }
 

@@ -206,7 +206,21 @@ impl std::fmt::Display for ServerTrustError {
 
 impl std::error::Error for ServerTrustError {}
 
-pub struct OwnedProcessHandle(pub HANDLE);
+pub(crate) struct OwnedProcessHandle(HANDLE);
+
+impl OwnedProcessHandle {
+    /// Takes ownership of a process handle returned by a successful Win32 open call.
+    ///
+    /// # Safety
+    /// `handle` must be a live, uniquely owned process HANDLE that may be closed.
+    pub(crate) unsafe fn from_raw(handle: HANDLE) -> Self {
+        Self(handle)
+    }
+
+    pub(crate) fn as_handle(&self) -> HANDLE {
+        self.0
+    }
+}
 
 impl Drop for OwnedProcessHandle {
     fn drop(&mut self) {
@@ -219,7 +233,21 @@ impl Drop for OwnedProcessHandle {
     }
 }
 
-pub struct OwnedTokenHandle(pub HANDLE);
+pub(crate) struct OwnedTokenHandle(HANDLE);
+
+impl OwnedTokenHandle {
+    /// Takes ownership of a token handle returned by a successful Win32 open call.
+    ///
+    /// # Safety
+    /// `handle` must be a live, uniquely owned token HANDLE that may be closed.
+    pub(crate) unsafe fn from_raw(handle: HANDLE) -> Self {
+        Self(handle)
+    }
+
+    pub(crate) fn as_handle(&self) -> HANDLE {
+        self.0
+    }
+}
 
 // SAFETY: A Windows token `HANDLE` is a kernel object handle that can be transferred between
 // threads when ownership is moved exclusively; this wrapper only closes it once on drop.
@@ -242,24 +270,34 @@ fn token_info_buffer(
     token: HANDLE,
     class: TOKEN_INFORMATION_CLASS,
     min_size: usize,
-) -> Result<Vec<u8>, windows::core::Error> {
+) -> Result<Vec<usize>, windows::core::Error> {
     // SAFETY: the buffer is sized from the API's own length query and written only by
-    // `GetTokenInformation`, which reports the bytes used back through `needed`.
+    // `GetTokenInformation`, which reports the bytes used back through `returned`.
     unsafe {
         let mut needed = 0u32;
         let _ = GetTokenInformation(token, class, None, 0, &mut needed);
         if needed == 0 {
             return Err(windows::core::Error::from_win32());
         }
-        let mut buffer = vec![0u8; needed as usize];
+
+        // WHY: token information embeds native pointers and a SID. Vec<u8> only
+        // guarantees byte alignment; use pointer-aligned storage for the returned
+        // structures and for the SID pointer passed to Windows APIs below.
+        let word_count = (needed as usize).div_ceil(std::mem::size_of::<usize>());
+        let storage_bytes = word_count
+            .checked_mul(std::mem::size_of::<usize>())
+            .ok_or_else(windows::core::Error::from_win32)?;
+        let mut buffer = vec![0usize; word_count];
+        let mut returned = needed;
         GetTokenInformation(
             token,
             class,
             Some(buffer.as_mut_ptr().cast()),
             needed,
-            &mut needed,
+            &mut returned,
         )?;
-        if (needed as usize) < min_size {
+        let returned = returned as usize;
+        if returned < min_size || returned > storage_bytes {
             // The call succeeded, so there is no fresh last-error to report;
             // name the actual problem instead of a possibly-stale code.
             SetLastError(ERROR_INSUFFICIENT_BUFFER);
@@ -269,10 +307,17 @@ fn token_info_buffer(
     }
 }
 
-/// Copies a SID the OS handed out inside a token-information buffer into a string.
+/// Copies an OS-owned SID from a live token-information buffer or security descriptor.
 fn sid_to_string(sid: PSID) -> Result<String, windows::core::Error> {
-    // SAFETY: `sid` points into a live token-information buffer; the returned string is
-    // freed with `LocalFree` after copying it.
+    // ConvertSidToStringSidW requires a valid SID pointer. A security descriptor may
+    // legitimately have no owner SID, so reject null before crossing the FFI boundary.
+    if sid.0.is_null() {
+        return Err(windows::core::Error::from_hresult(
+            ERROR_INVALID_DATA.to_hresult(),
+        ));
+    }
+    // SAFETY: `sid` points into a live OS-owned token-information buffer or security
+    // descriptor; the returned string is freed with `LocalFree` after copying it.
     unsafe {
         let mut sid_string = PWSTR::null();
         ConvertSidToStringSidW(sid, &mut sid_string)?;
@@ -319,8 +364,8 @@ pub fn current_token_owner_sid_string() -> Result<String, windows::core::Error> 
     unsafe {
         let mut raw_token = HANDLE::default();
         OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw_token)?;
-        let token = OwnedTokenHandle(raw_token);
-        token_owner_sid_string(token.0)
+        let token = OwnedTokenHandle::from_raw(raw_token);
+        token_owner_sid_string(token.as_handle())
     }
 }
 
@@ -330,8 +375,8 @@ pub fn current_user_sid_string() -> Result<String, windows::core::Error> {
     unsafe {
         let mut raw_token = HANDLE::default();
         OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw_token)?;
-        let token = OwnedTokenHandle(raw_token);
-        token_user_sid_string(token.0)
+        let token = OwnedTokenHandle::from_raw(raw_token);
+        token_user_sid_string(token.as_handle())
     }
 }
 
@@ -420,15 +465,15 @@ pub fn owner_pid_is_dead(pid: u32, expected_start: Option<u64>) -> bool {
         match OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
             Err(err) => err.code() == ERROR_INVALID_PARAMETER.to_hresult(),
             Ok(handle) => {
-                let process = OwnedProcessHandle(handle);
+                let process = OwnedProcessHandle::from_raw(handle);
                 if let Some(expected) = expected_start.filter(|start| *start > 0)
-                    && let Some(actual) = process_start_filetime(process.0)
+                    && let Some(actual) = process_start_filetime(process.as_handle())
                 {
                     // PID reuse: whoever lives at this PID now is not the claim's owner.
                     return actual != expected;
                 }
                 let mut exit_code = 0u32;
-                match GetExitCodeProcess(process.0, &mut exit_code) {
+                match GetExitCodeProcess(process.as_handle(), &mut exit_code) {
                     // 259 = STILL_ACTIVE.
                     Ok(()) => exit_code != 259,
                     Err(_) => false,
@@ -466,19 +511,20 @@ pub fn verify_named_pipe_server(
             .map_err(ServerTrustError::Win32)?;
         let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, server_pid)
             .map_err(ServerTrustError::Win32)?;
-        let process = OwnedProcessHandle(process);
+        let process = OwnedProcessHandle::from_raw(process);
 
         let mut raw_token = HANDLE::default();
-        OpenProcessToken(process.0, TOKEN_QUERY, &mut raw_token)
+        OpenProcessToken(process.as_handle(), TOKEN_QUERY, &mut raw_token)
             .map_err(ServerTrustError::Win32)?;
-        let token = OwnedTokenHandle(raw_token);
+        let token = OwnedTokenHandle::from_raw(raw_token);
 
-        let server_sid = token_user_sid_string(token.0).map_err(ServerTrustError::Win32)?;
+        let server_sid =
+            token_user_sid_string(token.as_handle()).map_err(ServerTrustError::Win32)?;
         let own_sid = current_user_sid_string().map_err(ServerTrustError::Win32)?;
         if server_sid != own_sid {
             return Err(ServerTrustError::ForeignUser);
         }
-        let image = process_image_path(process.0).map_err(ServerTrustError::Win32)?;
+        let image = process_image_path(process.as_handle()).map_err(ServerTrustError::Win32)?;
         if pipe_server_image_is_leanget(&image, expected) {
             Ok(())
         } else {
@@ -549,7 +595,7 @@ fn ba_owned_dacl_is_expected(
 unsafe fn allow_sids_of_dacl(dacl: *const windows::Win32::Security::ACL) -> Option<Vec<String>> {
     use windows::Win32::Foundation::GENERIC_ALL;
     use windows::Win32::Security::{
-        ACCESS_ALLOWED_ACE, ACE_HEADER, ACL_SIZE_INFORMATION, AclSizeInformation, GetAce,
+        ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_SIZE_INFORMATION, AclSizeInformation, GetAce,
         GetAclInformation,
     };
     use windows::Win32::Storage::FileSystem::FILE_ALL_ACCESS;
@@ -567,6 +613,21 @@ unsafe fn allow_sids_of_dacl(dacl: *const windows::Win32::Security::ACL) -> Opti
     }
     .ok()?;
 
+    // ACLs and ACEs are DWORD-aligned; also validate the ACL header's total
+    // size before trusting AclBytesInUse as a bound for any ACE pointer.
+    let alignment = std::mem::align_of::<u32>();
+    let acl_start = dacl as usize;
+    // SAFETY: `dacl` points at the live ACL header by this function's contract.
+    let acl_header = unsafe { dacl.read_unaligned() };
+    let acl_size = usize::from(acl_header.AclSize);
+    let acl_bytes_in_use = info.AclBytesInUse as usize;
+    if !acl_start.is_multiple_of(alignment)
+        || acl_size < std::mem::size_of::<ACL>()
+        || acl_bytes_in_use < std::mem::size_of::<ACL>()
+        || acl_bytes_in_use > acl_size
+    {
+        return None;
+    }
     let mut sids = Vec::new();
     for index in 0..info.AceCount {
         let mut ace_ptr: *mut core::ffi::c_void = std::ptr::null_mut();
@@ -576,24 +637,36 @@ unsafe fn allow_sids_of_dacl(dacl: *const windows::Win32::Security::ACL) -> Opti
         if ace_ptr.is_null() {
             return None;
         }
-        // SAFETY: `ace_ptr` points at an ACE inside the live DACL, and every ACE starts
-        // with an `ACE_HEADER`; only the plain allow layout is read further below.
-        let header = unsafe { &*(ace_ptr as *const ACE_HEADER) };
+        let ace_address = ace_ptr as usize;
+        let ace_offset = ace_address.checked_sub(acl_start)?;
+        let remaining = acl_bytes_in_use.checked_sub(ace_offset)?;
+        if !ace_address.is_multiple_of(alignment)
+            || ace_offset < std::mem::size_of::<ACL>()
+            || remaining < std::mem::size_of::<ACE_HEADER>()
+        {
+            return None;
+        }
+        // SAFETY: `GetAce` returned an ACE within the live DACL, and the reported
+        // ACL byte count proves at least an `ACE_HEADER` remains at this offset.
+        let header = unsafe { (ace_ptr as *const ACE_HEADER).read_unaligned() };
         if header.AceType != 0 {
             // Not ACCESS_ALLOWED_ACE_TYPE: deny/audit/callback/object ACE — not the
             // expected template, fail closed.
             return None;
         }
-        // Validate the claimed ACE size before dereferencing the allow layout: a
-        // crafted/short `AceSize` must never let the fixed part or the SID read
-        // run past this ACE.
-        if (header.AceSize as usize) < std::mem::size_of::<ACCESS_ALLOWED_ACE>() {
+        // Bound the claimed ACE against the actual bytes-in-use reported for this ACL,
+        // not only against the SID length claimed inside the ACE. This matters for
+        // malformed descriptors whose AceSize extends beyond the containing ACL.
+        let ace_size = usize::from(header.AceSize);
+        if ace_size < std::mem::size_of::<ACCESS_ALLOWED_ACE>()
+            || ace_size > remaining
+            || !ace_size.is_multiple_of(alignment)
+        {
             return None;
         }
-        // SAFETY: the header proved a plain allow ACE and `AceSize` covers the
-        // fixed part, whose SID follows the Mask per `ACCESS_ALLOWED_ACE`; the
-        // pointer stays inside the live DACL.
-        let ace = unsafe { &*(ace_ptr as *const ACCESS_ALLOWED_ACE) };
+        // SAFETY: the ACE's fixed fields are within the validated ACL range. Read
+        // unaligned defensively; the SID itself is addressed in the original ACL below.
+        let ace = unsafe { (ace_ptr as *const ACCESS_ALLOWED_ACE).read_unaligned() };
         // Only a full-control ACE can be a template ACE. `PipeSecurity` grants
         // `GA` via SDDL, but the object maps that to `FILE_ALL_ACCESS`
         // (0x001F01FF, which lacks the `GENERIC_ALL` bit) in the stored ACE —
@@ -606,19 +679,18 @@ unsafe fn allow_sids_of_dacl(dacl: *const windows::Win32::Security::ACL) -> Opti
         {
             return None;
         }
-        // SID length from its header (revision+count, then 6-byte authority):
-        // 8 bytes + one u32 per sub-authority. Byte 9 (the count) is inside the
-        // ACE because `AceSize >= size_of::<ACCESS_ALLOWED_ACE>()` (12) above.
-        // SAFETY: `AceSize` was just validated to cover those bytes inside the
-        // live DACL, so this read stays within this ACE.
-        let sub_authority_count = unsafe { *((ace_ptr as *const u8).add(9)) } as usize;
-        let sid_len = 8 + sub_authority_count * 4;
-        if 8 + sid_len > header.AceSize as usize {
+        let sid_offset = std::mem::offset_of!(ACCESS_ALLOWED_ACE, SidStart);
+        // SAFETY: the fixed ACE header and SID offset are covered by the validated
+        // ACE size. The byte at SID+1 contains SubAuthorityCount.
+        let sid_ptr = unsafe { (ace_ptr as *const u8).add(sid_offset) };
+        let sub_authority_count = unsafe { sid_ptr.add(1).read() } as usize;
+        let sid_len = 8usize.checked_add(sub_authority_count.checked_mul(4)?)?;
+        if sid_offset.checked_add(sid_len)? > ace_size {
             return None;
         }
-        // SAFETY: `SidStart` is the first field of the ACE's SID inside the live DACL,
-        // and the SID was just validated to fit within `AceSize`.
-        let sid = PSID((&raw const ace.SidStart).cast_mut().cast());
+        // ACL ACEs begin on DWORD boundaries, and SidStart is at offset 8, so
+        // the SID pointer remains correctly aligned for ConvertSidToStringSidW.
+        let sid = PSID(sid_ptr.cast_mut().cast());
         sids.push(sid_to_string(sid).ok()?);
     }
     Some(sids)
@@ -766,6 +838,11 @@ pub fn read_discovery_file_safe(path: &Path, cap: usize) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sid_to_string_rejects_a_null_pointer_before_ffi() {
+        assert!(sid_to_string(PSID::default()).is_err());
+    }
 
     const USER: &str = "S-1-5-21-1-2-3-1001";
     const OTHER_USER: &str = "S-1-5-21-9-9-9-1001";
@@ -926,11 +1003,11 @@ mod tests {
     }
 
     #[test]
-    fn crafted_dacl_short_ace_size_is_refused() {
+    fn crafted_dacl_invalid_ace_sizes_are_refused() {
         use windows::Win32::Security::ACCESS_ALLOWED_ACE;
         use windows::Win32::Storage::FileSystem::FILE_ALL_ACCESS;
 
-        // AceSize below the fixed allow-ACE part: refused before any deref.
+        // AceSize below the fixed allow-ACE part: refused before any SID read.
         let short = (std::mem::size_of::<ACCESS_ALLOWED_ACE>() - 1) as u16;
         let dacl = crafted_dacl(&[(USER, FILE_ALL_ACCESS.0, Some(short))]);
         // SAFETY: the buffer is a well-formed ACL header + ACE bytes; only the
@@ -941,6 +1018,21 @@ mod tests {
         let fixed_only = std::mem::size_of::<ACCESS_ALLOWED_ACE>() as u16;
         let dacl = crafted_dacl(&[(USER, FILE_ALL_ACCESS.0, Some(fixed_only))]);
         // SAFETY: as above.
+        assert!(unsafe { allow_sids_of_dacl(dacl.as_ptr().cast()) }.is_none());
+
+        // The SID bytes exist in the buffer, but a non-DWORD-sized ACE is invalid.
+        let misaligned = (std::mem::size_of::<ACCESS_ALLOWED_ACE>() + 1) as u16;
+        let dacl = crafted_dacl(&[(USER, FILE_ALL_ACCESS.0, Some(misaligned))]);
+        // SAFETY: the ACL buffer is allocated and aligned; only AceSize violates
+        // the Windows DWORD-alignment requirement.
+        assert!(unsafe { allow_sids_of_dacl(dacl.as_ptr().cast()) }.is_none());
+
+        // The SID bytes exist in the buffer, but the claimed ACE extends beyond
+        // the containing ACL's actual bytes-in-use and must not be trusted.
+        let oversized = !3u16; // Largest DWORD-aligned size representable by AceSize.
+        let dacl = crafted_dacl(&[(USER, FILE_ALL_ACCESS.0, Some(oversized))]);
+        // SAFETY: the ACL buffer is allocated and aligned; the forged AceSize is
+        // deliberately larger than the ACL bytes-in-use reported by Windows.
         assert!(unsafe { allow_sids_of_dacl(dacl.as_ptr().cast()) }.is_none());
     }
 

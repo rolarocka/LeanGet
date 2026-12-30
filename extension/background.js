@@ -18,7 +18,7 @@ const DEFAULT_SETTINGS = {
   disabledSites: [],
 };
 
-let altBypass = null; // { tabId, url, until } from the Alt+Clicked link
+let altBypass = null; // { tabId, url, pageUrl, incognito, until } from the Alt+Clicked link
 // LG-R22: set once the persisted record was read (or written) this worker
 // lifetime. Without it, a null RAM record re-read session storage before
 // EVERY download decision, delaying the pause of fast downloads.
@@ -37,8 +37,22 @@ function validAltBypassRecord(value) {
     typeof value.url === "string" &&
     isHttpUrl(value.url) &&
     typeof value.until === "number" &&
-    Number.isFinite(value.until)
+    Number.isFinite(value.until) &&
+    (value.pageUrl === undefined || value.pageUrl === null || typeof value.pageUrl === "string") &&
+    (value.incognito === undefined || typeof value.incognito === "boolean")
   );
+}
+
+// One-shot consume after an Alt+Click bypass matches so a second download of
+// the same URL inside the 3 s window is intercepted again.
+async function consumeAltBypass() {
+  altBypass = null;
+  altBypassLoaded = true;
+  try {
+    await chrome.storage.session.remove(ALT_BYPASS_KEY);
+  } catch {
+    // Session storage unavailable: RAM bypass is already cleared.
+  }
 }
 
 // RAM first; on a cold worker reload the persisted record (when shape-valid).
@@ -654,11 +668,15 @@ chrome.downloads.onCreated.addListener(async (item) => {
     totalBytes: item.totalBytes,
     downloadUrl: item.url,
     tabId: item.tabId,
+    incognito: typeof item.incognito === "boolean" ? item.incognito : undefined,
     now: Date.now(),
     altBypass: effectiveAltBypass,
   };
-  const eligibleBeforePause = LeanGetEligibility.shouldIntercept(decisionBeforePause);
-  if (!eligibleBeforePause) {
+  const reasonBeforePause = LeanGetEligibility.denyReason(decisionBeforePause);
+  if (reasonBeforePause !== null) {
+    if (reasonBeforePause === "alt-bypass") {
+      await consumeAltBypass();
+    }
     void rememberDenyReason(decisionBeforePause);
     return;
   }
@@ -704,11 +722,15 @@ chrome.downloads.onCreated.addListener(async (item) => {
       totalBytes: item.totalBytes,
       downloadUrl: item.url,
       tabId: item.tabId,
+      incognito: typeof item.incognito === "boolean" ? item.incognito : undefined,
       now: Date.now(),
       altBypass,
     };
-    const eligible = LeanGetEligibility.shouldIntercept(decision);
-    if (!eligible) {
+    const reason = LeanGetEligibility.denyReason(decision);
+    if (reason !== null) {
+      if (reason === "alt-bypass") {
+        await consumeAltBypass();
+      }
       await rememberDenyReason(decision);
       return;
     }

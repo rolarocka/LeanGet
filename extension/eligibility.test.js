@@ -53,6 +53,108 @@ assert.strictEqual(
   true
 );
 
+// Chromium DownloadItem omits tabId: fallback binds to URL, incognito, and
+// referrer origin (while allowing empty no-referrer and origin-only referrer
+// from strict-origin-when-cross-origin).
+const chromeBypass = {
+  tabId: 7,
+  url: "https://cdn.example.com/a.zip#frag",
+  pageUrl: "https://page.test/downloads/list.html",
+  incognito: false,
+  until: 200,
+};
+assert.strictEqual(
+  shouldIntercept({
+    settings,
+    targetUrl: "https://cdn.example.com/a.zip",
+    referrer: "https://page.test/downloads/list.html",
+    incognito: false,
+    totalBytes: 2 * 1024 * 1024,
+    now: 100,
+    altBypass: chromeBypass,
+  }),
+  false,
+  "Chromium DownloadItem without tabId bypasses on matching URL/origin/incognito"
+);
+assert.strictEqual(
+  denyReason({
+    settings,
+    targetUrl: "https://cdn.example.com/a.zip",
+    referrer: "https://page.test/",
+    incognito: false,
+    totalBytes: 2 * 1024 * 1024,
+    now: 100,
+    altBypass: chromeBypass,
+  }),
+  "alt-bypass",
+  "cross-origin download with origin-only referrer bypasses"
+);
+assert.strictEqual(
+  shouldIntercept({
+    settings,
+    targetUrl: "https://cdn.example.com/a.zip",
+    referrer: "",
+    incognito: false,
+    totalBytes: 2 * 1024 * 1024,
+    now: 100,
+    altBypass: chromeBypass,
+  }),
+  false,
+  "empty referrer (no-referrer link) bypasses"
+);
+assert.strictEqual(
+  shouldIntercept({
+    settings,
+    targetUrl: "https://cdn.example.com/other.zip",
+    referrer: "https://page.test/",
+    incognito: false,
+    totalBytes: 2 * 1024 * 1024,
+    now: 100,
+    altBypass: chromeBypass,
+  }),
+  true,
+  "different URL without tabId is still intercepted"
+);
+assert.strictEqual(
+  shouldIntercept({
+    settings,
+    targetUrl: "https://cdn.example.com/a.zip",
+    referrer: "https://page.test/",
+    incognito: true,
+    totalBytes: 2 * 1024 * 1024,
+    now: 100,
+    altBypass: chromeBypass,
+  }),
+  true,
+  "mismatched incognito without tabId is still intercepted"
+);
+assert.strictEqual(
+  shouldIntercept({
+    settings,
+    targetUrl: "https://cdn.example.com/a.zip",
+    referrer: "https://evil.test/",
+    incognito: false,
+    totalBytes: 2 * 1024 * 1024,
+    now: 100,
+    altBypass: chromeBypass,
+  }),
+  true,
+  "mismatched referrer origin without tabId is still intercepted"
+);
+assert.strictEqual(
+  shouldIntercept({
+    settings,
+    targetUrl: "https://cdn.example.com/a.zip",
+    referrer: "https://page.test/",
+    incognito: false,
+    totalBytes: 2 * 1024 * 1024,
+    now: 200,
+    altBypass: chromeBypass,
+  }),
+  true,
+  "expired bypass without tabId is still intercepted"
+);
+
 // Disabled interception and known-small downloads never pause Chrome.
 assert.strictEqual(
   shouldIntercept({ settings: { ...settings, enabled: false }, targetUrl: "https://example.com/a.zip", totalBytes: 10, now: 1, altBypass: null }),

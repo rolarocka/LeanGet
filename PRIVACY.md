@@ -1,6 +1,6 @@
 # Privacy Policy for LeanGet
 
-_Last updated: 2026-12-28_
+_Last updated: 2026-12-30_
 
 LeanGet is a local-first Windows 11 download manager and companion Chromium Manifest V3 extension, licensed under GPL-3.0-only. It is built to perform transfers directly on your machine without accounts, telemetry, or third-party tracking.
 
@@ -32,17 +32,16 @@ The companion Chromium MV3 extension (`LeanGet`) requests the following permissi
 | Permission | Purpose |
 |---|---|
 | `downloads` | Detect newly created browser downloads above the configured size threshold, pause them while checking handoff eligibility, cancel/erase the duplicate browser item after confirmed handoff, or resume if skipped. |
-| `cookies` & `host_permissions` (`http://*/*`, `https://*/*`) | Read cookies for the specific URL being downloaded so authenticated sessions work in LeanGet. Incognito downloads query only the matching incognito cookie store and return `null` rather than falling back to the regular profile store. |
+| `cookies` & `host_permissions` (`http://*/*`, `https://*/*`) | Read cookies for the specific URL being downloaded so authenticated sessions work in LeanGet. These host permissions also expose sensitive tab URL fields for matching HTTP(S) tabs; the separate `tabs` permission is intentionally not requested. Incognito downloads query only the matching incognito cookie store and return `null` rather than falling back to the regular profile store. |
 | `contextMenus` | Provide the *"Download with LeanGet"* right-click menu on links. |
 | `nativeMessaging` | Communicate with the local `dev.rolarocka.leanget` native messaging host (`leanget-host.exe`). |
 | `storage` | Store extension settings (`enabled`, `minSizeMB`, `disabledSites`) locally in `chrome.storage.local`. |
 | `alarms` | Clear the temporary extension badge indicator (`↓` / `ERR`). |
-| `tabs` | Identify the active tab's hostname for the per-site pause toggle and pass active tab URLs/context for the popup Batch Link Grabber. Also used to classify whether a download started in an incognito window, so only the matching incognito cookie store is queried (regular-profile cookies are never used for incognito downloads). |
 | Content script (`extension/content.js`) | Listens locally for `Alt+Click` bypass on download links and, **only when you click Grab Links in the popup**, reads visible `<a href>`, `<area href>`, `<video src>`, `<audio src>`, and `<source src>` URLs on the active tab so you can choose which files to download. The list stays in the extension popup; only the links you select are sent to LeanGet. No page content is stored or sent anywhere else. |
 
 ### Accepted risk: cookies grant
 
-The extension requests `cookies` and the host permissions `http://*/*` / `https://*/*` for **all** HTTP(S) sites, not per site. This is a deliberate product decision (2026-12-14): authenticated downloads of arbitrary sites must work without a per-site approval step, and a per-site opt-in would break authenticated link harvesting for sites the user has not visited with the popup yet.
+The extension requests `cookies` and the host permissions `http://*/*` / `https://*/*` for **all** HTTP(S) sites, not per site. This is a deliberate product decision (2026-12-14): authenticated downloads of arbitrary sites must work without a per-site approval step, and a per-site opt-in would break authenticated link harvesting for sites the user has not visited with the popup yet. The separate `tabs` permission was removed in the browser-permissions audit (2026-12-30): Chromium host permissions already expose the sensitive tab fields LeanGet reads for matching HTTP(S) pages, while `tabs` would additionally expose those fields for unrelated schemes.
 
 Mitigations already in the extension and app:
 

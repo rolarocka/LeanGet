@@ -15,8 +15,7 @@
     "contextMenus",
     "nativeMessaging",
     "storage",
-    "alarms",
-    "tabs"
+    "alarms"
   ],
   "host_permissions": [
     "http://*/*",

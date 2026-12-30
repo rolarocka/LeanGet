@@ -620,17 +620,64 @@ async function main() {
     const env = await loadBackground();
     env.listeners.message(
       { type: "alt_bypass", url: "https://example.com/a.zip" },
-      { id: "testid", tab: { id: 5 } },
+      { id: "testid", url: "https://page.test/files", tab: { id: 5, incognito: false } },
       () => {}
     );
     await flush();
     assert.strictEqual(env.sessionStore.altBypass.tabId, 5);
     assert.strictEqual(env.sessionStore.altBypass.url, "https://example.com/a.zip");
+    assert.strictEqual(env.sessionStore.altBypass.pageUrl, "https://page.test/files");
+    assert.strictEqual(env.sessionStore.altBypass.incognito, false);
     assert.ok(env.sessionStore.altBypass.until > Date.now());
     const restarted = await loadBackground({ sessionStore: env.sessionStore });
     await restarted.listeners.onCreated(downloadItem(1));
     assert.strictEqual(restarted.nativeCalls.length, 0, "persisted bypass honored after restart");
     assert.deepStrictEqual(restarted.pauseCalls, [], "bypassed download is never paused");
+    assert.strictEqual(restarted.sessionStore.altBypass, undefined, "bypass is consumed after one use");
+    // Second identical download inside the 3 s window is intercepted again.
+    await restarted.listeners.onCreated(downloadItem(2));
+    assert.strictEqual(restarted.nativeCalls.length, 1, "second download after consume is intercepted");
+  }
+  // Chromium DownloadItem omits tabId: verify bypass + one-shot consume + origin/incognito gates.
+  {
+    const chromeItem = (id, overrides = {}) => {
+      const item = { ...downloadItem(id), referrer: "https://page.test/", incognito: false, ...overrides };
+      delete item.tabId;
+      return item;
+    };
+    const env = await loadBackground();
+    env.listeners.message(
+      { type: "alt_bypass", url: "https://example.com/a.zip" },
+      { id: "testid", url: "https://page.test/dir/index.html", tab: { id: 5, incognito: false } },
+      () => {}
+    );
+    await flush();
+    await env.listeners.onCreated(chromeItem(10));
+    assert.strictEqual(env.nativeCalls.length, 0, "Chromium item without tabId bypasses");
+    assert.deepStrictEqual(env.pauseCalls, [], "Chromium bypassed item is never paused");
+    assert.strictEqual(env.sessionStore.altBypass, undefined, "Chromium bypass consumed once");
+    await env.listeners.onCreated(chromeItem(11));
+    assert.strictEqual(env.nativeCalls.length, 1, "second identical Chromium item is intercepted");
+
+    // Wrong incognito or wrong referrer origin must not bypass.
+    for (const [label, overrides] of [
+      ["incognito mismatch", { incognito: true }],
+      ["referrer origin mismatch", { referrer: "https://other.test/" }],
+    ]) {
+      const mismatchEnv = await loadBackground({
+        sessionStore: {
+          altBypass: {
+            tabId: 5,
+            url: "https://example.com/a.zip",
+            pageUrl: "https://page.test/dir/index.html",
+            incognito: false,
+            until: Date.now() + 3000,
+          },
+        },
+      });
+      await mismatchEnv.listeners.onCreated(chromeItem(12, overrides));
+      assert.strictEqual(mismatchEnv.nativeCalls.length, 1, `${label} must be intercepted`);
+    }
   }
   for (const [label, record] of [
     ["wrong tab", { tabId: 8, url: "https://example.com/a.zip", until: Date.now() + 3000 }],

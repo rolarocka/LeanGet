@@ -91,7 +91,18 @@ async function main() {
     const r = invoke(router, { type: "alt_bypass", url: "https://example.com/f.zip" }, contentScript);
     assert.strictEqual(r.returned, false);
     assert.deepStrictEqual(calls.alt, [
-      { tabId: 7, url: "https://example.com/f.zip", until: 4000 },
+      { tabId: 7, url: "https://example.com/f.zip", pageUrl: "https://page.test/", incognito: false, until: 4000 },
+    ]);
+  }
+  {
+    const { router, calls } = buildRouter();
+    invoke(
+      router,
+      { type: "alt_bypass", url: "https://example.com/f.zip" },
+      { id: ID, tab: { id: 9, incognito: true } }
+    );
+    assert.deepStrictEqual(calls.alt, [
+      { tabId: 9, url: "https://example.com/f.zip", pageUrl: null, incognito: true, until: 4000 },
     ]);
   }
   {
@@ -109,7 +120,7 @@ async function main() {
     const { router, calls } = buildRouter();
     invoke(router, { type: "alt_bypass", url: "HTTPS://example.com/f.zip" }, contentScript);
     assert.deepStrictEqual(calls.alt, [
-      { tabId: 7, url: "HTTPS://example.com/f.zip", until: 4000 },
+      { tabId: 7, url: "HTTPS://example.com/f.zip", pageUrl: "https://page.test/", incognito: false, until: 4000 },
     ]);
   }
 

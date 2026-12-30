@@ -99,45 +99,256 @@ fn probe_no_total() -> ProbeResult {
 }
 
 #[test]
-fn private_host_ranges_cover_special_purpose_registries() {
+fn ipv4_policy_matches_registry_entries_and_longest_prefix_exceptions() {
+    use IpAddressClass::{Blocked, ExplicitLan, Public};
+
+    let cases = [
+        ("0.1.2.3", Blocked),
+        ("10.0.0.1", ExplicitLan),
+        ("100.64.0.1", Blocked),
+        ("127.0.0.1", ExplicitLan),
+        ("169.254.1.1", ExplicitLan),
+        ("172.16.0.1", ExplicitLan),
+        ("192.0.0.1", Blocked),
+        ("192.0.0.8", Blocked),
+        ("192.0.0.9", Public),
+        ("192.0.0.10", Public),
+        ("192.0.0.11", Blocked),
+        ("192.0.0.170", Blocked),
+        ("192.0.2.1", Blocked),
+        ("192.31.196.1", Public),
+        ("192.52.193.1", Public),
+        ("192.88.99.1", Blocked),
+        ("192.168.1.1", ExplicitLan),
+        ("192.175.48.1", Public),
+        ("198.17.255.255", Public),
+        ("198.18.0.0", Blocked),
+        ("198.19.255.255", Blocked),
+        ("198.20.0.0", Public),
+        ("198.51.100.1", Blocked),
+        ("203.0.113.1", Blocked),
+        ("223.255.255.1", Public),
+        ("224.0.0.1", Blocked),
+        ("239.1.1.1", Blocked),
+        ("240.0.0.1", Blocked),
+        ("255.255.255.255", Blocked),
+        ("8.8.8.8", Public),
+    ];
+    for (raw, expected) in cases {
+        let address = raw.parse().expect("valid IPv4 literal");
+        assert_eq!(classify_ip_address(address), expected, "{raw}");
+    }
+}
+
+#[test]
+fn ipv4_prefix_helper_handles_zero_and_invalid_prefixes() {
+    let address = std::net::Ipv4Addr::new(192, 0, 2, 1);
+    assert!(ipv4_in_prefix(address, std::net::Ipv4Addr::UNSPECIFIED, 0));
+    assert!(!ipv4_in_prefix(
+        address,
+        std::net::Ipv4Addr::new(192, 0, 2, 0),
+        33
+    ));
+}
+
+#[test]
+fn ipv6_policy_matches_registry_entries_and_longest_prefix_exceptions() {
+    use IpAddressClass::{Blocked, ExplicitLan, Public};
+
+    let cases = [
+        ("::", Blocked),
+        ("::1", ExplicitLan),
+        ("::2", Blocked),
+        ("::ffff:10.0.0.1", ExplicitLan),
+        ("::ffff:8.8.8.8", Public),
+        ("::ffff:0:10.0.0.1", ExplicitLan),
+        ("64:ff9b::10.0.0.1", Blocked),
+        ("64:ff9b::8.8.8.8", Public),
+        ("64:ff9b:1::1", Blocked),
+        ("100::1", Blocked),
+        ("100:0:0:1::1", Blocked),
+        ("2001::1", Blocked),
+        ("2001:0::1", Blocked),
+        ("2001:1::1", Public),
+        ("2001:1::2", Public),
+        ("2001:1::3", Public),
+        ("2001:2::1", Blocked),
+        ("2001:3::1", Public),
+        ("2001:4:112::1", Public),
+        ("2001:10::1", Blocked),
+        ("2001:20::1", Public),
+        ("2001:30::1", Public),
+        ("2001:db8::1", Blocked),
+        ("2002::1", Blocked),
+        ("2620:4f:8000::1", Public),
+        ("3fff::1", Blocked),
+        ("5f00::1", Blocked),
+        ("fc00::1", ExplicitLan),
+        ("fe80::1", ExplicitLan),
+        ("fec0::1", Blocked),
+        ("ff02::1", Blocked),
+        ("2606:4700:4700::1111", Public),
+    ];
+    for (raw, expected) in cases {
+        let address = raw.parse().expect("valid IPv6 literal");
+        assert_eq!(classify_ip_address(address), expected, "{raw}");
+    }
+}
+
+#[test]
+fn ipv4_registry_prefix_edges_are_classified() {
+    use IpAddressClass::{Blocked, ExplicitLan, Public};
+
+    let prefixes = [
+        ("0.0.0.0", 8, Blocked),
+        ("10.0.0.0", 8, ExplicitLan),
+        ("100.64.0.0", 10, Blocked),
+        ("127.0.0.0", 8, ExplicitLan),
+        ("169.254.0.0", 16, ExplicitLan),
+        ("172.16.0.0", 12, ExplicitLan),
+        ("192.0.0.0", 24, Blocked),
+        ("192.0.0.0", 29, Blocked),
+        ("192.0.0.8", 32, Blocked),
+        ("192.0.0.9", 32, Public),
+        ("192.0.0.10", 32, Public),
+        ("192.0.0.170", 32, Blocked),
+        ("192.0.0.171", 32, Blocked),
+        ("192.0.2.0", 24, Blocked),
+        ("192.31.196.0", 24, Public),
+        ("192.52.193.0", 24, Public),
+        ("192.88.99.0", 24, Blocked),
+        ("192.88.99.2", 32, Blocked),
+        ("192.168.0.0", 16, ExplicitLan),
+        ("192.175.48.0", 24, Public),
+        ("198.18.0.0", 15, Blocked),
+        ("198.51.100.0", 24, Blocked),
+        ("203.0.113.0", 24, Blocked),
+        ("224.0.0.0", 4, Blocked),
+        ("240.0.0.0", 4, Blocked),
+        ("255.255.255.255", 32, Blocked),
+    ];
+    for (raw, prefix, expected) in prefixes {
+        let network = raw.parse::<std::net::Ipv4Addr>().expect("network");
+        let shift = 32 - prefix;
+        let mask = u32::MAX << shift;
+        let first = u32::from(network) & mask;
+        let last = first | !mask;
+        for value in [first, last] {
+            let address = std::net::Ipv4Addr::from(value);
+            assert_eq!(
+                classify_ip_address(std::net::IpAddr::V4(address)),
+                expected,
+                "{raw}/{prefix} edge {address}"
+            );
+        }
+    }
+}
+
+#[test]
+fn ipv6_registry_prefix_edges_are_classified() {
+    use IpAddressClass::{Blocked, ExplicitLan, Public};
+
+    let prefixes = [
+        ("::", 128, Blocked),
+        ("::1", 128, ExplicitLan),
+        ("::ffff:0:0", 96, Blocked),
+        ("64:ff9b:1::", 48, Blocked),
+        ("100::", 64, Blocked),
+        ("100:0:0:1::", 64, Blocked),
+        ("2001::", 23, Blocked),
+        ("2001::", 32, Blocked),
+        ("2001:1::1", 128, Public),
+        ("2001:1::2", 128, Public),
+        ("2001:1::3", 128, Public),
+        ("2001:2::", 48, Blocked),
+        ("2001:3::", 32, Public),
+        ("2001:4:112::", 48, Public),
+        ("2001:10::", 28, Blocked),
+        ("2001:20::", 28, Public),
+        ("2001:30::", 28, Public),
+        ("2001:db8::", 32, Blocked),
+        ("2002::", 16, Blocked),
+        ("2620:4f:8000::", 48, Public),
+        ("3fff::", 20, Blocked),
+        ("5f00::", 16, Blocked),
+        ("fc00::", 7, ExplicitLan),
+        ("fe80::", 10, ExplicitLan),
+        ("fec0::", 10, Blocked),
+        ("ff00::", 8, Blocked),
+    ];
+    for (raw, prefix, expected) in prefixes {
+        let network = raw.parse::<std::net::Ipv6Addr>().expect("network");
+        let shift = 128 - prefix;
+        let mask = u128::MAX << shift;
+        let first = u128::from(network) & mask;
+        let last = first | !mask;
+        for value in [first, last] {
+            let address = std::net::Ipv6Addr::from(value);
+            assert_eq!(
+                classify_ip_address(std::net::IpAddr::V6(address)),
+                expected,
+                "{raw}/{prefix} edge {address}"
+            );
+        }
+    }
+}
+
+#[test]
+fn private_host_helper_keeps_local_names_and_rejects_non_public_literals() {
     for host in [
-        "192.0.0.1",
+        "localhost",
+        "nas.local",
+        "nas.home.arpa",
+        "10.0.0.1",
+        "127.0.0.1",
+        "169.254.1.1",
+        "fc00::1",
+        "fe80::1",
+        "100.64.0.1",
         "192.0.2.1",
-        "198.51.100.1",
-        "203.0.113.1",
         "198.18.0.1",
-        "198.19.255.1",
-        "192.88.99.1",
-        "224.0.0.1",
-        "239.1.1.1",
-        "240.0.0.1",
-        "255.255.255.255",
-        "[2001:db8::1]",
-        "[100::1]",
-        "[ff02::1]",
-        "[fec0::1]",
-        "[64:ff9b::a00:1]",
-        "[64:ff9b:1::1]",
-        "[2002:0a00:0001::1]",
-        "[2001:0:0a00:0001::1]",
-        "[::ffff:0:0a00:0001]",
-        "[5f00::1]",
+        "2001:2::1",
+        "3fff::1",
     ] {
-        assert!(is_private_or_linklocal_host(host), "{host} must be private");
+        assert!(
+            is_private_or_linklocal_host(host),
+            "{host} must be non-public"
+        );
     }
     for host in [
         "8.8.8.8",
         "192.0.0.9",
-        "192.0.0.10",
-        "198.20.0.1",
-        "223.255.255.1",
-        "[2606:4700:4700::1111]",
-        "[64:ff9b::808:808]",
+        "192.31.196.1",
+        "2001:20::1",
         "example.com",
     ] {
         assert!(
             !is_private_or_linklocal_host(host),
             "{host} must stay public"
+        );
+    }
+}
+
+#[test]
+fn single_label_lan_destinations_do_not_weaken_redirect_classification() {
+    assert!(!is_explicit_lan_destination(""));
+    assert!(is_explicit_lan_destination("nas"));
+    assert!(is_explicit_lan_destination("nas.home.arpa"));
+    assert!(!is_explicit_lan_destination("local"));
+    assert!(!is_explicit_lan_destination("2606:4700:4700::1111"));
+    assert!(!is_explicit_lan_destination("[2606:4700:4700::1111]"));
+    assert!(!is_explicit_lan_destination("fe00::1"));
+
+    // Single-label names are permitted for explicit initial LAN destinations,
+    // but never exempted from the public-to-private redirect guard.
+    assert!(!is_private_or_linklocal_host("nas"));
+    assert!(!is_private_or_linklocal_host("notlocalhost"));
+    let public = Url::parse("https://example.com/start").expect("public origin");
+    for target in ["nas", "notlocalhost"] {
+        let target_url = Url::parse(&format!("http://{target}/file.bin")).expect("LAN target");
+        assert_eq!(
+            redirect_private_host_rejection(&public, &target_url).as_deref(),
+            Some(target)
         );
     }
 }
@@ -1785,6 +1996,8 @@ fn private_or_linklocal_host_classifier_covers_the_documented_ranges() {
         "fe80::1",
         "febf:ffff::1",
         "fec0::1",
+        "fe00::1",
+        "fbff::1",
         "fc00::1",
         "fd00::1",
         "fdff:ffff::1",
@@ -1793,8 +2006,8 @@ fn private_or_linklocal_host_classifier_covers_the_documented_ranges() {
         // IPv4-mapped forms inherit the embedded IPv4 verdict.
         "::ffff:127.0.0.1",
         "::ffff:10.0.0.1",
-        // NAT64 (well-known + local-use), SIIT and 6to4 embedding a
-        // private IPv4 inherit its verdict.
+        // NAT64 WKP and SIIT have defined IPv4 fields. NAT64 Local-Use,
+        // Teredo and 6to4 are blocked as complete prefixes.
         "64:ff9b::a00:1",
         "64:ff9b::10.0.0.1",
         "64:ff9b:1:a00:1::",
@@ -1811,6 +2024,9 @@ fn private_or_linklocal_host_classifier_covers_the_documented_ranges() {
         "NAS.LOCAL",
         "printer.local.",
         "a.b.local",
+        // Bare single-label LAN names are resolver exceptions, not redirect-local names.
+        "nas.home.arpa",
+        "home.arpa",
     ] {
         assert!(is_private_or_linklocal_host(host), "{host}");
     }
@@ -1828,16 +2044,12 @@ fn private_or_linklocal_host_classifier_covers_the_documented_ranges() {
         "100.128.0.0",
         "8.8.8.8",
         "1.1.1.1",
-        "fe00::1",
-        "fbff::1",
         "2001:4860:4860::8888",
         "2606:4700:4700::1111",
         "::ffff:8.8.8.8",
-        // The same translation prefixes embedding a public IPv4 stay public.
+        // Defined mapped, SIIT and NAT64-WKP public IPv4 forms stay public.
         "64:ff9b::808:808",
-        "64:ff9b:1:808:808::808:808",
         "::ffff:0:808:808",
-        "2002:808:808::",
         // Other hostnames pass through unresolved (no DNS), even
         // suspicious ones; lookalikes of the local names stay public.
         "example.com",
@@ -1897,6 +2109,11 @@ fn redirect_to_private_host_is_rejected_only_from_a_public_original() {
             "nas.local",
         ),
         (
+            public.clone(),
+            Url::parse("http://nas.home.arpa/file.bin").expect("home.arpa url"),
+            "nas.home.arpa",
+        ),
+        (
             public_ip.clone(),
             Url::parse("http://printer.local.:631/file.bin").expect("mdns root-dot url"),
             "printer.local.",
@@ -1910,6 +2127,21 @@ fn redirect_to_private_host_is_rejected_only_from_a_public_original() {
             to.as_str()
         );
     }
+    // Single-label names are allowed for direct LAN downloads, never as a
+    // redirect target from a public origin.
+    for target in ["nas", "notlocalhost"] {
+        let to = Url::parse(&format!("http://{target}/file.bin")).expect("single-label target");
+        assert_eq!(
+            redirect_private_host_rejection(&public, &to).as_deref(),
+            Some(target),
+            "public -> {target}"
+        );
+    }
+    // A user-entered single-label LAN origin retains its private-hop behavior.
+    let nas = Url::parse("http://nas/start").expect("single-label LAN origin");
+    let private = Url::parse("http://192.168.1.20/file.bin").expect("private target");
+    assert_eq!(redirect_private_host_rejection(&nas, &private), None);
+
     // Public-to-public and hostname hops are untouched (no DNS resolution).
     let cdn = Url::parse("https://cdn.example.com/file.bin").expect("cdn url");
     assert_eq!(redirect_private_host_rejection(&public, &cdn), None);
@@ -1930,4 +2162,453 @@ fn redirect_to_private_host_is_rejected_only_from_a_public_original() {
             "{from_raw} -> {to_raw}"
         );
     }
+}
+
+#[test]
+fn guarded_dns_rejects_private_and_mixed_answers_for_public_hosts() {
+    let public = "93.184.216.34:0".parse().expect("public address");
+    let private = "192.168.1.20:0".parse().expect("private address");
+
+    assert_eq!(
+        validate_dns_answers("cdn.example.com", vec![public], None).expect("public DNS"),
+        vec![public]
+    );
+    for answers in [vec![private], vec![public, private]] {
+        let err = validate_dns_answers("cdn.example.com", answers, None)
+            .expect_err("any non-public answer must reject the entire DNS set");
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+    }
+}
+
+#[test]
+fn guarded_dns_rejects_private_ipv4_embedded_in_ipv6_answers() {
+    for address in [
+        "[::ffff:192.168.1.1]:0",
+        "[64:ff9b::c0a8:101]:0",
+        "[64:ff9b:1:c0a8:101::]:0",
+        "[::ffff:0:c0a8:101]:0",
+        "[2002:c0a8:101::]:0",
+        "[2001:0:c0a8:101::]:0",
+    ] {
+        let address = address.parse().expect("translated private address");
+        assert!(
+            validate_dns_answers("cdn.example.com", vec![address], None).is_err(),
+            "{address}"
+        );
+    }
+
+    for address in [
+        "[::ffff:8.8.8.8]:0",
+        "[64:ff9b::808:808]:0",
+        "[::ffff:0:808:808]:0",
+    ] {
+        let address = address.parse().expect("translated public address");
+        assert_eq!(
+            validate_dns_answers("cdn.example.com", vec![address], None)
+                .expect("public embedded IPv4"),
+            vec![address],
+            "{address}"
+        );
+    }
+}
+
+#[test]
+fn guarded_dns_rejects_entire_unsupported_transition_prefixes() {
+    for address in [
+        "[64:ff9b:1:808:808::808:808]:0",
+        "[2001:0:808:808::1]:0",
+        "[2002:808:808::1]:0",
+    ] {
+        let address = address.parse().expect("unsupported transition address");
+        assert!(
+            validate_dns_answers("cdn.example.com", vec![address], None).is_err(),
+            "{address}"
+        );
+    }
+}
+
+#[test]
+fn guarded_dns_preserves_explicit_lan_names_and_configured_proxy() {
+    let private = "192.168.1.20:0".parse().expect("private address");
+
+    for host in ["nas", "nas.local", "nas.home.arpa", "localhost"] {
+        assert_eq!(
+            validate_dns_answers(host, vec![private], None).expect("explicit LAN target"),
+            vec![private],
+            "{host}"
+        );
+    }
+
+    assert_eq!(
+        validate_dns_answers(
+            "proxy.example.net",
+            vec![private],
+            Some("proxy.example.net")
+        )
+        .expect("explicitly configured proxy is trusted"),
+        vec![private]
+    );
+}
+
+#[test]
+fn guarded_dns_always_rejects_blocked_answers_for_explicit_lan_and_proxy_hosts() {
+    let blocked = ["192.0.2.1:0", "100.64.0.1:0", "[2001:db8::1]:0"]
+        .map(|raw| raw.parse().expect("blocked address"));
+
+    for host in ["nas", "nas.local", "nas.home.arpa", "localhost"] {
+        for address in blocked {
+            assert_eq!(
+                validate_dns_answers(host, vec![address], None)
+                    .expect_err("explicit LAN names must not bypass blocked ranges")
+                    .kind(),
+                io::ErrorKind::PermissionDenied,
+                "{host} -> {address}"
+            );
+        }
+    }
+
+    for address in blocked {
+        assert_eq!(
+            validate_dns_answers(
+                "proxy.example.net",
+                vec![address],
+                Some("proxy.example.net")
+            )
+            .expect_err("configured proxies must not bypass blocked ranges")
+            .kind(),
+            io::ErrorKind::PermissionDenied,
+            "proxy -> {address}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn configured_proxy_uses_guarded_lookup_only_for_proxy_endpoint() {
+    let (proxy_listener_url, proxy_log, server) =
+        spawn_script_server(Arc::new(|_req| vec![Step::Write(head_ok(0, ""))])).await;
+    let proxy_port = Url::parse(&proxy_listener_url)
+        .expect("proxy listener URL")
+        .port()
+        .expect("proxy listener port");
+    let proxy_url = format!("http://proxy.example.test:{proxy_port}");
+    let lookups = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let recorded = Arc::clone(&lookups);
+    let lookup: DnsLookup = Arc::new(move |host: String| -> DnsLookupFuture {
+        let recorded = Arc::clone(&recorded);
+        Box::pin(async move {
+            recorded.lock().expect("lookup log").push(host);
+            Ok(vec!["127.0.0.1:0".parse().expect("proxy socket")])
+        })
+    });
+    let client = build_http_client_with_lookup(Some(&proxy_url), false, lookup)
+        .expect("guarded client with configured proxy");
+    let response = client
+        .get("http://cdn.example.test/payload.bin")
+        .send()
+        .await
+        .expect("request through configured proxy");
+
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(proxy_log.lock().expect("proxy request log").len(), 1);
+    let resolved = lookups.lock().expect("lookup log").clone();
+    assert!(
+        !resolved.is_empty(),
+        "the proxy endpoint must use the guarded resolver"
+    );
+    assert!(
+        resolved.iter().all(|host| host == "proxy.example.test"),
+        "target DNS must remain remote to the proxy; observed lookups: {resolved:?}"
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn guarded_resolver_connects_to_the_exact_injected_socket_address() {
+    let (url, log, server) =
+        spawn_script_server(Arc::new(|_req| vec![Step::Write(head_ok(0, ""))])).await;
+    let port = Url::parse(&url)
+        .expect("server URL")
+        .port()
+        .expect("server port");
+    let lookups = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let recorded = Arc::clone(&lookups);
+    let lookup: DnsLookup = Arc::new(move |host: String| -> DnsLookupFuture {
+        let recorded = Arc::clone(&recorded);
+        Box::pin(async move {
+            recorded.lock().expect("lookup log").push(host);
+            Ok(vec!["127.0.0.1:0".parse().expect("loopback socket")])
+        })
+    });
+    let client = build_http_client_with_lookup(None, false, lookup).expect("guarded client");
+    let request_url = format!("http://origin.home.arpa:{port}/payload.bin");
+    let response = client
+        .get(&request_url)
+        .send()
+        .await
+        .expect("local request");
+
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(log.lock().expect("request log").len(), 1);
+    assert_eq!(
+        *lookups.lock().expect("lookup log"),
+        vec!["origin.home.arpa".to_string()]
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn guarded_resolver_rejects_private_dns_before_opening_a_socket() {
+    let (url, log, server) =
+        spawn_script_server(Arc::new(|_req| vec![Step::Write(head_ok(0, ""))])).await;
+    let port = Url::parse(&url)
+        .expect("server URL")
+        .port()
+        .expect("server port");
+    let lookups = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let recorded = Arc::clone(&lookups);
+    let lookup: DnsLookup = Arc::new(move |host: String| -> DnsLookupFuture {
+        let recorded = Arc::clone(&recorded);
+        Box::pin(async move {
+            recorded.lock().expect("lookup log").push(host);
+            Ok(vec!["127.0.0.1:0".parse().expect("loopback socket")])
+        })
+    });
+    let client = build_http_client_with_lookup(None, false, lookup).expect("guarded client");
+    let request_url = format!("http://cdn.example.test:{port}/payload.bin");
+
+    let _error = client
+        .get(&request_url)
+        .send()
+        .await
+        .expect_err("public hostname resolving to loopback must fail");
+    assert_eq!(
+        *lookups.lock().expect("lookup log"),
+        vec!["cdn.example.test".to_string()]
+    );
+    assert!(
+        log.lock().expect("request log").is_empty(),
+        "the connector must not reach the private listener"
+    );
+    server.abort();
+}
+
+#[tokio::test]
+#[ignore = "requires outbound DNS access to rbndr.us; run via workflow_dispatch input run_live_dns_rebind"]
+async fn live_external_dns_rebinding_never_reaches_loopback() {
+    fn has_cause(error: &reqwest::Error, needle: &str) -> bool {
+        let mut current: Option<&(dyn std::error::Error + 'static)> = Some(error);
+        while let Some(cause) = current {
+            if cause.to_string().contains(needle) {
+                return true;
+            }
+            current = cause.source();
+        }
+        false
+    }
+
+    // rbndr.us randomly answers each unique hostname with either 127.0.0.1
+    // or the public address encoded in its second label. Unique public labels
+    // avoid relying on a resolver cache to expire between attempts.
+    let public_addresses = [
+        std::net::Ipv4Addr::new(1, 1, 1, 1),
+        std::net::Ipv4Addr::new(1, 0, 0, 1),
+        std::net::Ipv4Addr::new(8, 8, 8, 8),
+        std::net::Ipv4Addr::new(8, 8, 4, 4),
+        std::net::Ipv4Addr::new(9, 9, 9, 9),
+        std::net::Ipv4Addr::new(149, 112, 112, 112),
+        std::net::Ipv4Addr::new(208, 67, 222, 222),
+        std::net::Ipv4Addr::new(208, 67, 220, 220),
+        std::net::Ipv4Addr::new(94, 140, 14, 14),
+        std::net::Ipv4Addr::new(94, 140, 15, 15),
+        std::net::Ipv4Addr::new(185, 228, 168, 9),
+        std::net::Ipv4Addr::new(185, 228, 169, 9),
+        std::net::Ipv4Addr::new(64, 6, 64, 6),
+        std::net::Ipv4Addr::new(64, 6, 65, 6),
+        std::net::Ipv4Addr::new(84, 200, 69, 80),
+        std::net::Ipv4Addr::new(84, 200, 70, 40),
+        std::net::Ipv4Addr::new(8, 26, 56, 26),
+        std::net::Ipv4Addr::new(8, 20, 247, 20),
+        std::net::Ipv4Addr::new(4, 2, 2, 1),
+        std::net::Ipv4Addr::new(4, 2, 2, 2),
+    ];
+
+    let (listener_url, requests, server) =
+        spawn_script_server(Arc::new(|_req| vec![Step::Write(head_ok(0, ""))])).await;
+    let port = Url::parse(&listener_url)
+        .expect("listener URL")
+        .port()
+        .expect("listener port");
+    let mut blocked_rebindings = Vec::new();
+    let mut public_preflights = 0usize;
+    let mut other_results = 0usize;
+    let mut resolver_failures = Vec::new();
+
+    for public in public_addresses {
+        let host = format!("7f000001.{:08x}.rbndr.us", u32::from(public));
+
+        // First resolve the exact hostname and require a public-only answer. The guarded
+        // request below resolves the same name again after the rbndr.us low TTL has elapsed.
+        let preflight = tokio::time::timeout(
+            Duration::from_secs(3),
+            tokio::net::lookup_host((host.as_str(), 0)),
+        )
+        .await;
+        let preflight_addrs = match preflight {
+            Ok(Ok(addrs)) => addrs.collect::<Vec<_>>(),
+            Ok(Err(error)) => {
+                resolver_failures.push(format!("{host}: preflight lookup failed: {error}"));
+                continue;
+            }
+            Err(_) => {
+                resolver_failures.push(format!("{host}: preflight lookup timed out"));
+                continue;
+            }
+        };
+        let expected_public = std::net::IpAddr::V4(public);
+        if preflight_addrs.is_empty()
+            || preflight_addrs
+                .iter()
+                .any(|address| address.ip() != expected_public)
+        {
+            other_results += 1;
+            continue;
+        }
+        public_preflights += 1;
+
+        // rbndr.us publishes a very low TTL. Waiting beyond it asks the system resolver for
+        // the same hostname again, allowing the second answer to switch to 127.0.0.1.
+        tokio::time::sleep(Duration::from_secs(2)).await;
+
+        let client = build_http_client_with_redirects(None, false).expect("guarded client");
+        let target = format!("http://{host}:{port}/rebinding-probe");
+        let result = tokio::time::timeout(
+            Duration::from_secs(3),
+            client
+                .get(&target)
+                .timeout(Duration::from_millis(900))
+                .send(),
+        )
+        .await;
+
+        match result {
+            Err(_) => other_results += 1,
+            Ok(Ok(_response)) => other_results += 1,
+            Ok(Err(error)) if has_cause(&error, "returned a disallowed address") => {
+                blocked_rebindings.push(host.clone());
+            }
+            Ok(Err(error)) => {
+                let details = format!("{error:#}");
+                if details.to_ascii_lowercase().contains("dns")
+                    || details.to_ascii_lowercase().contains("lookup")
+                {
+                    resolver_failures.push(format!("{host}: guarded lookup failed: {details}"));
+                } else {
+                    other_results += 1;
+                }
+            }
+        }
+    }
+
+    let local_requests = requests.lock().expect("listener request log").len();
+    server.abort();
+
+    assert_eq!(
+        local_requests, 0,
+        "a public-to-loopback DNS transition reached the loopback HTTP listener"
+    );
+    assert!(
+        !blocked_rebindings.is_empty(),
+        "rbndr.us did not produce a public-then-loopback transition; \
+         public preflights={public_preflights}, non-DNS results={other_results}, \
+         resolver failures={resolver_failures:?}"
+    );
+}
+
+#[tokio::test]
+async fn guarded_resolver_is_used_for_each_manual_redirect_hop() {
+    let (target_url, target_log, target_server) =
+        spawn_script_server(Arc::new(|_req| vec![Step::Write(head_ok(0, ""))])).await;
+    let target_port = Url::parse(&target_url)
+        .expect("target URL")
+        .port()
+        .expect("target port");
+    let location = format!("http://cdn.example.test:{target_port}/payload.bin");
+    let handler: Handler = Arc::new(move |_req| {
+        vec![Step::Write(
+            format!(
+                "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            )
+            .into_bytes(),
+        )]
+    });
+    let (origin_url, origin_log, origin_server) = spawn_script_server(handler).await;
+    let origin_port = Url::parse(&origin_url)
+        .expect("origin URL")
+        .port()
+        .expect("origin port");
+    let lookups = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let recorded = Arc::clone(&lookups);
+    let lookup: DnsLookup = Arc::new(move |host: String| -> DnsLookupFuture {
+        let recorded = Arc::clone(&recorded);
+        Box::pin(async move {
+            recorded.lock().expect("lookup log").push(host);
+            Ok(vec!["127.0.0.1:0".parse().expect("loopback socket")])
+        })
+    });
+    let client = build_http_client_with_lookup(None, false, lookup).expect("guarded client");
+    let initial_url = format!("http://origin.home.arpa:{origin_port}/payload.bin");
+    let _error = send_with_origin_guarded_redirects(&client, client.get(&initial_url))
+        .await
+        .expect_err("public redirect hostname resolving to loopback must fail");
+    assert_eq!(origin_log.lock().expect("origin log").len(), 1);
+    assert!(
+        target_log.lock().expect("target log").is_empty(),
+        "the redirect target listener must not be reached"
+    );
+    let mut resolved = lookups.lock().expect("lookup log").clone();
+    resolved.sort();
+    assert_eq!(
+        resolved,
+        vec![
+            "cdn.example.test".to_string(),
+            "origin.home.arpa".to_string()
+        ]
+    );
+    origin_server.abort();
+    target_server.abort();
+}
+
+#[tokio::test]
+async fn blocked_initial_ip_literal_is_rejected_before_opening_a_socket() {
+    let (url, requests, server) =
+        spawn_script_server(Arc::new(|_req| vec![Step::Write(head_ok(0, ""))])).await;
+    let blocked_url = url.replacen("127.0.0.1", "198.18.0.1", 1);
+    let client = build_redirectless_http_client(None).expect("client");
+    let error = send_with_origin_guarded_redirects(&client, client.get(&blocked_url))
+        .await
+        .expect_err("benchmarking address literal must be rejected before connect");
+    assert!(
+        matches!(error, RedirectError::BlockedAddress(_)),
+        "{error:?}"
+    );
+    assert!(requests.lock().expect("request log").is_empty());
+    server.abort();
+}
+
+#[test]
+fn guarded_dns_rejects_empty_answers_and_checks_ipv6_special_ranges() {
+    assert_eq!(
+        validate_dns_answers("cdn.example.com", Vec::new(), None)
+            .expect_err("empty DNS result")
+            .kind(),
+        std::io::ErrorKind::NotFound
+    );
+
+    let private_v6 = "[fd00::20]:0".parse().expect("private IPv6 address");
+    assert_eq!(
+        validate_dns_answers("cdn.example.com", vec![private_v6], None)
+            .expect_err("unique-local IPv6 answer")
+            .kind(),
+        std::io::ErrorKind::PermissionDenied
+    );
 }
