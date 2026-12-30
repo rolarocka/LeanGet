@@ -37,7 +37,7 @@ The HTTP layer has a guarded resolver that validates DNS answers and returns the
 - Proxy behavior is explicit; no claim is made that local DNS pinning protects destinations resolved remotely by a trusted proxy.
 - CI verification refers to the exact commit containing the tests and policy implementation.
 
-## P1 — Unsafe boundary contracts and FFI ownership
+## P1 — Browser extension runtime verification
 
 ### Current verification status
 

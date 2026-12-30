@@ -181,7 +181,10 @@ fn is_explicit_lan_destination(host: &str) -> bool {
         .strip_prefix('[')
         .and_then(|value| value.strip_suffix(']'))
         .unwrap_or(&name);
-    (!name.contains('.') && name != "local" && unbracketed.parse::<std::net::IpAddr>().is_err())
+    (!name.is_empty()
+        && !name.contains('.')
+        && name != "local"
+        && unbracketed.parse::<std::net::IpAddr>().is_err())
         || is_explicit_local_hostname(&name)
 }
 
@@ -250,8 +253,14 @@ enum IpAddressClass {
 }
 
 fn ipv4_in_prefix(address: std::net::Ipv4Addr, network: std::net::Ipv4Addr, prefix: u32) -> bool {
-    let shift = 32 - prefix;
-    (u32::from(address) >> shift) == (u32::from(network) >> shift)
+    match prefix {
+        0 => true,
+        1..=32 => {
+            let shift = 32 - prefix;
+            (u32::from(address) >> shift) == (u32::from(network) >> shift)
+        }
+        _ => false,
+    }
 }
 
 fn ipv6_in_prefix(address: std::net::Ipv6Addr, network: [u16; 8], prefix: u32) -> bool {

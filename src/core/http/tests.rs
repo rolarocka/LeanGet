@@ -141,6 +141,17 @@ fn ipv4_policy_matches_registry_entries_and_longest_prefix_exceptions() {
 }
 
 #[test]
+fn ipv4_prefix_helper_handles_zero_and_invalid_prefixes() {
+    let address = std::net::Ipv4Addr::new(192, 0, 2, 1);
+    assert!(ipv4_in_prefix(address, std::net::Ipv4Addr::UNSPECIFIED, 0));
+    assert!(!ipv4_in_prefix(
+        address,
+        std::net::Ipv4Addr::new(192, 0, 2, 0),
+        33
+    ));
+}
+
+#[test]
 fn ipv6_policy_matches_registry_entries_and_longest_prefix_exceptions() {
     use IpAddressClass::{Blocked, ExplicitLan, Public};
 
@@ -320,6 +331,7 @@ fn private_host_helper_keeps_local_names_and_rejects_non_public_literals() {
 
 #[test]
 fn single_label_lan_destinations_do_not_weaken_redirect_classification() {
+    assert!(!is_explicit_lan_destination(""));
     assert!(is_explicit_lan_destination("nas"));
     assert!(is_explicit_lan_destination("nas.home.arpa"));
     assert!(!is_explicit_lan_destination("local"));
@@ -2481,7 +2493,7 @@ async fn live_external_dns_rebinding_never_reaches_loopback() {
         match result {
             Err(_) => other_results += 1,
             Ok(Ok(_response)) => other_results += 1,
-            Ok(Err(error)) if has_cause(&error, "returned a non-public address") => {
+            Ok(Err(error)) if has_cause(&error, "returned a disallowed address") => {
                 blocked_rebindings.push(host.clone());
             }
             Ok(Err(error)) => {

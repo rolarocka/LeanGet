@@ -2163,8 +2163,8 @@ fn finalize_on_disk(
     }
     match placeholder_open {
         Ok(placeholder) => {
-            let identity_ok = claim_placeholder_identity(&placeholder) == placeholder_id
-                && placeholder.metadata().is_ok_and(|meta| meta.len() == 0);
+            let identity_ok = claim_placeholder_matches(&placeholder, placeholder_id)
+                && placeholder.metadata().is_ok_and(|meta| meta.is_file() && meta.len() == 0);
             if !identity_ok {
                 crate::io::diag::note(&format!(
                     "finalization placeholder for download {:?} changed identity after the claim; refusing to delete or overwrite it, partial data kept",
@@ -2352,6 +2352,14 @@ fn claim_placeholder_identity(file: &File) -> Option<crate::io::win32_file::File
     (identity.3 != 0).then_some(identity)
 }
 
+/// A missing expected identity must never match, even when the observed identity is also unknown.
+fn claim_placeholder_matches(
+    file: &File,
+    expected: Option<crate::io::win32_file::FileObjectIdentity>,
+) -> bool {
+    expected.is_some_and(|identity| claim_placeholder_identity(file) == Some(identity))
+}
+
 /// Delete only the file object captured when the claim placeholder was created.
 /// Reopen without following links and delete through that verified handle.
 fn remove_claim_placeholder(
@@ -2364,7 +2372,11 @@ fn remove_claim_placeholder(
     let Ok(file) = atomic_fs::open_delete_no_reparse(path) else {
         return;
     };
-    if claim_placeholder_identity(&file) == Some(identity) {
+    if claim_placeholder_matches(&file, Some(identity))
+        && file
+            .metadata()
+            .is_ok_and(|meta| meta.is_file() && meta.len() == 0)
+    {
         atomic_fs::delete_file_via_handle(&file);
     }
 }

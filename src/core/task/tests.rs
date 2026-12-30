@@ -153,12 +153,53 @@ fn claim_placeholder_cleanup_requires_captured_identity() {
     )
     .expect("reusable placeholder identity");
     fs::remove_file(&reused_path).expect("remove original reusable placeholder");
-    std::thread::sleep(Duration::from_millis(20));
-    fs::write(&reused_path, b"foreign replacement").expect("create replacement");
-    remove_claim_placeholder(&reused_path, Some(reused_identity));
+    fs::write(&reused_path, b"").expect("create replacement");
+    let mut stale_identity = reused_identity;
+    stale_identity.3 = stale_identity.3.wrapping_add(2);
+    remove_claim_placeholder(&reused_path, Some(stale_identity));
+    assert!(
+        reused_path.exists(),
+        "a replacement with a different creation identity must survive"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn claim_placeholder_identity_check_fails_closed_when_unknown() {
+    let dir = fresh_dir("claim_placeholder_unknown_identity");
+    let path = dir.join("claimed.bin");
+    fs::write(&path, b"").expect("placeholder");
+    let file = fs::File::open(&path).expect("open placeholder");
+    assert!(
+        !claim_placeholder_matches(&file, None),
+        "unknown expected identity must never authorize cleanup"
+    );
+    let identity = claim_placeholder_identity(&file).expect("placeholder identity");
+    assert!(claim_placeholder_matches(&file, Some(identity)));
+    drop(file);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn claim_placeholder_cleanup_preserves_nonempty_file() {
+    use std::io::Write as _;
+
+    let dir = fresh_dir("claim_placeholder_nonempty");
+    let path = dir.join("claimed.bin");
+    fs::write(&path, b"").expect("placeholder");
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .expect("open placeholder for mutation");
+    let identity = crate::io::win32_file::file_object_identity_of(&file)
+        .expect("placeholder identity");
+    file.write_all(b"foreign data").expect("write foreign data");
+    drop(file);
+
+    remove_claim_placeholder(&path, Some(identity));
     assert_eq!(
-        fs::read(&reused_path).expect("replacement survives"),
-        b"foreign replacement"
+        fs::read(&path).expect("nonempty replacement survives"),
+        b"foreign data"
     );
     let _ = fs::remove_dir_all(&dir);
 }
@@ -446,14 +487,15 @@ fn startup_sweep_removes_only_stale_claim_and_remote_zip_temp_files() {
     let original_identity =
         crate::io::win32_file::file_object_identity_of(&original).expect("original identity");
     drop(original);
+    let mut stale_identity = original_identity;
+    stale_identity.3 = stale_identity.3.wrapping_add(2);
     fs::write(
         &swapped_claim,
-        DownloadEngine::claim_marker_body(&swapped_item, Some(original_identity)),
+        DownloadEngine::claim_marker_body(&swapped_item, Some(stale_identity)),
     )
     .expect("seed swapped claim");
     set_age(&swapped_claim, old);
     fs::remove_file(&swapped_target).expect("remove original placeholder");
-    std::thread::sleep(Duration::from_millis(20));
     fs::write(&swapped_target, b"").expect("create replacement placeholder");
 
     // Legacy markers are swept, but without an object identity their sibling
@@ -691,13 +733,14 @@ async fn claim_never_unlinks_a_foreign_marker_and_deduplicates_around_it() {
         .expect("original placeholder identity");
     drop(original);
     let anchor = crate::io::win32_file::open_dir_anchor(&dir).expect("target directory anchor");
+    let mut stale_identity = original_identity;
+    stale_identity.3 = stale_identity.3.wrapping_add(2);
     fs::write(
         &marker,
-        DownloadEngine::claim_marker_body(&item, Some(original_identity)),
+        DownloadEngine::claim_marker_body(&item, Some(stale_identity)),
     )
     .expect("seed old marker");
     fs::remove_file(&item.target_path).expect("remove original placeholder");
-    std::thread::sleep(Duration::from_millis(20));
     fs::write(&item.target_path, b"").expect("create replacement placeholder");
     let (claimed, _placeholder_id) = claim_final_target_on_disk(&engine.state, item, &anchor)
         .unwrap_or_else(|_| panic!("replacement must be treated as foreign"));
