@@ -30,7 +30,7 @@ The extension also declares a static content script for all HTTP/HTTPS pages. It
 - Cookie collection is URL-scoped and uses the matching cookie store. Incognito downloads fail closed if the incognito store cannot be resolved.
 - The context-menu path is explicitly user initiated.
 - Batch collection is initiated by the popup. `content.js` accepts `collect_links` only from this extension, and the worker's `sender.js` gate accepts cookie/batch/ping requests only from `popup.html`.
-- The content script can send only the Alt+Click bypass signal; it cannot ask the worker for cookies or queue downloads.
+- The content script can send only the Alt+Click bypass signal; it cannot ask the worker for cookies or queue downloads. Because Chromium omits `DownloadItem.tabId`, the bypass binds to `tabId` where present and otherwise to expiry, exact hash-stripped URL, `incognito`, and `pageUrl`/`referrer` origin (keeping empty `no-referrer` allowed), with one-shot consume on use. `all_frames: true` remains intentionally disabled so `collect_links` is not exposed in iframes (`Alt+Click` inside iframes is a known limit).
 - Cookies are forwarded to the native app for the selected download, remain memory-only in the app, and are not persisted with queue or resume metadata (see `PRIVACY.md`).
 
 ## Why the broad HTTP/HTTPS grants remain

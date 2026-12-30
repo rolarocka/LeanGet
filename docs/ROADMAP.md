@@ -65,7 +65,7 @@ See [SECURITY-REVIEW.md](SECURITY-REVIEW.md), section SEC-RUST-01.
 
 ## P1 — Archive extraction and filesystem boundaries
 
-- [ ] Review archive extraction limits: entry count, total expanded bytes, per-entry size, compression ratio, nesting, and processing time.
+- [ ] Review archive extraction limits: entry count, total expanded bytes, per-entry size, compression ratio, nesting, and processing time (processing time: documented as a known `1.2.0` residual limit; no blanket wall-clock timeout added to avoid aborting legitimate large archives on slow drives/AV scans).
 - [ ] Add ZIP-bomb and decompression-resource-exhaustion tests using small deterministic fixtures.
 - [ ] Verify extraction never escapes its destination and never overwrites existing user data.
 - [ ] Exercise IPC request-size limits, malformed JSON, slow clients, disconnects, concurrent clients, and shutdown races.
