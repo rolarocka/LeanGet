@@ -201,15 +201,18 @@ fn validate_dns_answers(
     let normalized = normalize_dns_name(host);
     let is_trusted_proxy =
         trusted_proxy_host.is_some_and(|trusted| normalized == normalize_dns_name(trusted));
-    if !is_trusted_proxy
-        && !is_explicit_lan_destination(&normalized)
-        && addrs
-            .iter()
-            .any(|addr| is_private_or_linklocal_host(&addr.ip().to_string()))
+    let allow_explicit_lan = is_trusted_proxy || is_explicit_lan_destination(&normalized);
+    if addrs
+        .iter()
+        .any(|addr| match classify_ip_address(addr.ip()) {
+            IpAddressClass::Blocked => true,
+            IpAddressClass::ExplicitLan => !allow_explicit_lan,
+            IpAddressClass::Public => false,
+        })
     {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            format!("DNS for '{normalized}' returned a non-public address"),
+            format!("DNS for '{normalized}' returned a disallowed address"),
         ));
     }
     Ok(addrs)

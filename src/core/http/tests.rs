@@ -2238,6 +2238,38 @@ fn guarded_dns_preserves_explicit_lan_names_and_configured_proxy() {
     );
 }
 
+#[test]
+fn guarded_dns_always_rejects_blocked_answers_for_explicit_lan_and_proxy_hosts() {
+    let blocked = ["192.0.2.1:0", "100.64.0.1:0", "[2001:db8::1]:0"]
+        .map(|raw| raw.parse().expect("blocked address"));
+
+    for host in ["nas", "nas.local", "nas.home.arpa", "localhost"] {
+        for address in blocked {
+            assert_eq!(
+                validate_dns_answers(host, vec![address], None)
+                    .expect_err("explicit LAN names must not bypass blocked ranges")
+                    .kind(),
+                io::ErrorKind::PermissionDenied,
+                "{host} -> {address}"
+            );
+        }
+    }
+
+    for address in blocked {
+        assert_eq!(
+            validate_dns_answers(
+                "proxy.example.net",
+                vec![address],
+                Some("proxy.example.net")
+            )
+            .expect_err("configured proxies must not bypass blocked ranges")
+            .kind(),
+            io::ErrorKind::PermissionDenied,
+            "proxy -> {address}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn configured_proxy_uses_guarded_lookup_only_for_proxy_endpoint() {
     let (proxy_listener_url, proxy_log, server) =
