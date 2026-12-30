@@ -35,7 +35,11 @@
         }
         const tabId = sender && sender.tab && typeof sender.tab.id === "number" ? sender.tab.id : -1;
         if (tabId >= 0 && isHttpUrl(message.url)) {
-          setAltBypass({ tabId, url: message.url, until: now() + 3000 });
+          // Chromium DownloadItem omits tabId, so also record the initiating
+          // page URL and incognito flag for origin/profile binding fallback.
+          const pageUrl = sender && typeof sender.url === "string" && sender.url !== "" ? sender.url : null;
+          const incognito = Boolean(sender && sender.tab && sender.tab.incognito);
+          setAltBypass({ tabId, url: message.url, pageUrl, incognito, until: now() + 3000 });
         }
         return false;
       }
