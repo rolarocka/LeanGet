@@ -225,10 +225,10 @@ accepts alongside the token user SID since `0.1.12` (`docs/history/2026.md` sect
 
 ## 10. Run notes - merged-tree PC gates, integration branch (2026-12-27)
 
-- **Merge:** `origin/main` (0.5.4, `1014142`) merged into `rolarocka/leanget-integration-r10`; local merge commit `6c28ef6` on DESKTOP-6V79KQF (Windows 11 IoT Enterprise LTSC, i7-12650H). No push, no merge to `main`, no tag (owner-gated).
+- **Merge:** `origin/main` (0.5.4, `1014142`) merged into `rolarocka/leanget-integration-r10`; local merge commit `6c28ef6` on the owner Windows PC (Windows 11 IoT Enterprise LTSC, i7-12650H). No push, no merge to `main`, no tag (owner-gated).
 - **Gates:** `.\scripts\verify.ps1` PASS 19/19 (fmt, clippy -D warnings, cargo test 728 lib + integration suites, 11 Node suites, whitespace, public-hygiene, release build, smoke, crt-static) in 199.9s on the merged tree. The ci.yml Node pin (9 extension + 2 packaging) matches verify.ps1, and the release.yml hero/lock asserts pass locally (Cargo.toml 0.5.4, CHANGELOG `## [0.5.4]`, website `heroMeta` v0.5.4, Velopack pin 1.2.161 in Cargo.toml/release.yml/release-local.ps1). CI/release `workflow_dispatch` dry-runs remain BLOCKED awaiting push approval.
 - **Ignored harnesses (release, this machine):** hash/extract 4x256KiB 219us/3.00ms, 16x1MiB 307us/12.96ms; publish snapshot 100 rows 2.2us, 5000 rows 52.0us, 10000 rows 120.9us; state load 10k plaintext 163ms, sealed-distinct (DPAPI per blob) 1.304s, construct 13.0ms; batch intake single-add empty 51us/add, 10000-paused single-add 2.77ms/add; state persist 1000 rows avg 19.2ms; attempt-header setup x100k legacy 242ms / factored 165ms / cached 350us; row-index 5k clone 9.9us.
-- **Live/visual items:** no new live ticks from this run except the section-2 click-path ticks above (owner-confirmed 2026-12-23). Manual section-4 checks in `docs/HANDOFF-PC-R21.md` (elevated DACL, live junction plants, tray spoof/rapid clicks, FUS two-session, Velopack delta fixture) and the remaining unchecked items above stay UNVERIFIED until observed in an isolated Sandbox/VM or redirected-profile portable copy.
+- **Live/visual items:** no new live ticks from this run except the section-2 click-path ticks above (owner-confirmed 2026-12-23). Remaining manual section-4 checks (elevated DACL, live junction plants, tray spoof/rapid clicks, FUS two-session, Velopack delta fixture) and the unchecked items above stay UNVERIFIED until observed in an isolated Sandbox/VM or redirected-profile portable copy.
 
 ## 11. Run notes - live-check readiness, no live ticks (2026-12-27)
 
