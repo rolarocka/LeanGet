@@ -1,7 +1,7 @@
 # Security Review — Network, UI, IPC, and Rust
 
 _Last reviewed: 2026-12-30_
-_Scope: static source review plus the resolver/connector integration tests present on the PR branch. The registry-based address classifier and initial IP-literal checks passed exact-commit Windows PR-CI run #103 on `f4d6e0415ad2a7607e52eeaf3131ec9734e95624`._
+_Scope: targeted static source review plus resolver, connector, proxy, selected unsafe-boundary regression tests, and headless browser runtime smoke tests on the PR branch. Exact head `4925b281dd4613bd7d670cee68b1bef37a3a9f95` passed Windows PR-CI #130: 902 Rust tests passed, 8 ignored, and Chrome for Testing 159.0.8154.112 plus Edge 159.0.4402.55 passed the extension runtime smoke test. This is not a full unsafe-code audit or an interactive user-profile/browser installation matrix._
 
 This document records confirmed controls, residual risks, and the next implementation gates. It is not a claim that every security property has been fully audited.
 
@@ -12,10 +12,11 @@ This document records confirmed controls, residual risks, and the next implement
 | IP address classification | Prefix-based IPv4/IPv6 policy, transition-format handling, and initial literal checks are implemented against the reviewed IANA snapshot. | CI #103 passed on exact branch head |
 | GPUI local-resource loading | Reported TextView and CWD-relative menu-icon patterns are not present in the inspected LeanGet UI path. | No direct exposure identified |
 | HTTP redirects | Public origins reject local and blocked targets; every hop is checked before its socket request. | Guarded; CI #103 passed |
-| DNS rebinding | DNS answers are validated and the accepted address set is passed to reqwest's connector. | Integration tests exist; Windows CI verification required |
+| DNS rebinding | DNS answers are validated and the accepted address set is passed to reqwest's connector. | Resolver, redirect, and configured-proxy integration tests passed Windows CI #105 |
 | Native Messaging / Named Pipe | Framing and size limits, JSON object parsing, typed decoding, extension registration allowlisting, pipe ACL and process trust checks exist. | Strong baseline; retain boundary tests |
-| Rust unsafe | Project rules confine Win32/COM unsafe code to src/io/ plus the documented standalone-host exception. | Full contract audit still open |
+| Rust unsafe | Targeted pointer-alignment, ACL-boundary, and owned-handle fixes are implemented and covered by Windows CI. | First-pass fixes verified in CI #115; full contract audit still open |
 | Dependency advisories | cargo audit gates release and PR CI. | Implemented; verify each PR run |
+| Browser runtime | Headless extension smoke test covers service worker, host permission, content script, popup, and storage on Chrome for Testing and Edge. | CI #130 passed on exact head |
 
 ## SEC-NET-01 — DNS rebinding and address classification
 
@@ -40,7 +41,7 @@ An explicitly configured proxy is a user-selected trust boundary: its own endpoi
 
 **Regression coverage on the branch:** table-driven IPv4 and IPv6 registry cases, first/last prefix-edge checks, 192.0.0.0/24 and 2001::/23 more-specific exceptions, mapped/SIIT/NAT64-WKP extraction, and full-prefix rejection for NAT64 Local-Use, Teredo, and 6to4. Initial blocked IP literals are rejected before `client.execute`; explicit loopback/LAN targets remain usable. Existing injected-lookup tests exercise real reqwest requests: a local listener proves that an allowed hostname reaches the injected socket, a public hostname resolving to loopback is rejected before the listener receives a request, and a manually followed redirect hop is independently resolved and rejected when its answer is private. Public-origin redirect checks remain anchored to the original URL.
 
-**Verification:** Windows PR-CI run #103 passed on exact branch head `f4d6e0415ad2a7607e52eeaf3131ec9734e95624`: dependency audit, formatting, whitespace, repository hygiene, Clippy, Rust tests, extension/feed-signing tests, and third-party license freshness. The Rust test binaries reported 898 passed and 7 ignored, with zero failures. No live external DNS-rebinding exercise, interactive Windows runtime, or Chromium matrix has been performed. The configured-proxy test covers the proxy-host exemption only; remote destination resolution remains outside LeanGet's local control. Verify CI metadata against the exact branch head before treating tests as verified.
+**Verification:** Windows PR-CI run #103 passed on exact IP-policy implementation head `f4d6e0415ad2a7607e52eeaf3131ec9734e95624`. Run #105 passed on exact proxy-test head `acb564909e9ea5796f9f3d0e0bf69be79abce28c`: dependency audit, formatting, whitespace, repository hygiene, Clippy, Rust tests (899 passed, 7 ignored), extension/feed-signing tests, and third-party license freshness all passed. The configured-proxy integration test proves that the configured proxy endpoint is resolved through the guarded resolver and that the target hostname is not resolved locally. Remote destination resolution remains outside LeanGet's local control. No live external DNS-rebinding exercise, interactive Windows runtime, or Chromium matrix has been performed. Verify CI metadata against the exact branch head before treating tests as verified.
 
 ## SEC-UI-01 — GPUI ecosystem resource-loading reports
 
@@ -67,11 +68,22 @@ A Tauri iframe/AES-GCM isolation layer is not directly applicable to Chromium Na
 
 ## SEC-RUST-01 — Unsafe contracts and parser fuzzing
 
-The repository's coding rules keep Win32/COM unsafe blocks inside src/io/, with a documented exception for the small standalone Native Messaging host. That containment is useful, but it does not prove every unsafe contract is correct.
+The repository's coding rules keep Win32/COM unsafe blocks inside `src/io/`, with a documented exception for the small standalone Native Messaging host. That containment is useful, but it does not prove every unsafe contract is correct.
 
-A complete follow-up audit should enumerate every unsafe block and record invariants for pointer validity, alignment, aliasing, ownership, lifetime, and OS handle validity. Apply Miri only to suitable platform-independent code. Fuzz parser boundaries such as archive metadata and persisted/IPC deserialization where a stable, bounded harness can be built.
+A targeted first-pass review of pointer alignment, variable-length ACL parsing, and handle ownership found and fixed four issues:
 
-No claim of a completed unsafe audit, Miri run, or fuzz campaign is made here.
+1. **Misaligned rename buffer.** `src/io/win32_file.rs::rename_via_handle` cast a `Vec<u8>` allocation to `FILE_RENAME_INFO` and dereferenced it, although `Vec<u8>` guarantees only byte alignment. Commit `3e5d612ca4398ebec7b3400dd670dc870f6b51b6` uses zeroed `Vec<usize>` backing storage, providing native-word alignment while still passing the exact byte length to Win32.
+2. **Token SID buffer alignment.** `src/io/ipc_trust.rs::token_info_buffer` allocated `TOKEN_USER` / `TOKEN_OWNER` data in `Vec<u8>`. The structures contain SID pointers into the returned buffer; using byte-aligned backing storage did not establish the alignment expected by the SID consumers. Commit `3e3e7ab0aaec1a6820961436e41c607294a6f4af` changes the backing allocation to `Vec<usize>`, preserves the API-reported byte length, and rejects inconsistent returned lengths.
+3. **ACL/ACE bounds and alignment.** `allow_sids_of_dacl` originally checked the ACE's claimed size against the embedded SID length but did not independently constrain it to the containing ACL's bytes-in-use. The parser now checks `AclBytesInUse` against `ACL.AclSize`, ensures each ACE pointer and size remain inside that range, verifies the fixed ACE and SID lengths, and rejects non-DWORD-aligned ACL/ACE addresses and `AceSize` values. Regression coverage includes undersized fixed records, truncated SIDs, misaligned ACE sizes, and ACE sizes extending past the ACL. Commits `3e3e7ab0aaec1a6820961436e41c607294a6f4af` and `34e323a9ad38e3901ead51cacf9b589b0f1e2d86` contain these changes.
+4. **Duplicable owning HANDLE wrappers.** `OwnedProcessHandle` and `OwnedTokenHandle` exposed their raw `HANDLE` as public tuple fields and allowed safe construction of multiple apparent owners. They are now crate-private with private fields, explicit unsafe `from_raw` ownership transfer, and read-only `as_handle` access. Commits `1d84b790a21fd85077a7e4ac8e31fdebcb05c3b0` through `6720805c7bb4dccfb41eb9db20be5309bc7b8af1` complete the encapsulation and update callers.
+
+5. **Rejected DPAPI plaintext copy.** `unseal_from_storage` previously passed the DPAPI plaintext `Vec<u8>` directly to `String::from_utf8`. On invalid UTF-8, `FromUtf8Error` owned the rejected secret bytes and dropping the error freed that allocation without clearing it. The error path now takes the bytes back, overwrites them with the existing volatile-zeroing helper, and returns a generic error that does not include plaintext. Commit `55fe16b589aa843b89cbb08ad7483b5c4096d486` contains the fix; commit `200a8ea2c55a4142cd1df7dcb436a064f998538c` adds a Windows DPAPI regression test using a valid sealed non-UTF-8 payload.
+
+Windows PR-CI run #130 passed on exact head `4925b281dd4613bd7d670cee68b1bef37a3a9f95`: 902 Rust tests passed, 8 were ignored, and dependency audit, formatting, hygiene, Clippy, extension/feed-signing, third-party license checks, and headless browser smoke tests all passed. The DPAPI invalid-UTF-8 zeroization regression test is included in that exact head.
+
+This remains a targeted first-pass review, not a complete audit of every unsafe block. The review also inspected the DPAPI allocation guards, clipboard global-memory lock lifetime, token/SID and ACL buffer handling, COM task-memory guards, tray-window userdata lifetime, and Named Pipe handle transfers; no additional confirmed pointer-lifetime or alignment defect was established in those inspected paths. The repository already has deterministic mutated-corpus tests in `tests/parser_fuzz.rs` for filename, ZIP, log-redaction, and IPC parsing; no separate libFuzzer/cargo-fuzz campaign or Miri run has been performed. A complete follow-up audit should still enumerate every unsafe contract and record invariants for pointer validity, alignment, aliasing, ownership, lifetime, and OS handle validity. Apply Miri only to suitable platform-independent code.
+
+No claim of a completed unsafe audit, Miri run, or dedicated fuzz campaign is made here.
 
 ## SEC-SUPPLY-01 — Dependency advisory checks
 
@@ -83,12 +95,11 @@ Do not remove advisory exceptions without checking whether the dependency path a
 
 - Static source review and the documented address-policy implementation review completed for the paths cited above. This is not a claim that the separate unsafe-code audit, Miri, or fuzzing work is complete.
 - CI run #94 historically failed at the tracked-file whitespace check; that documentation issue was corrected. CI #95 passed the corrected documentation commit, and CI #103 passed the exact IP-policy implementation head with all jobs green.
-- Windows interactive runtime, Chromium matrix, Miri, fuzzing, live external DNS rebinding, and an end-to-end configured-proxy integration test have not been performed.
+- Headless runtime smoke tests passed on Chrome for Testing 159.0.8154.112 and Edge 159.0.4402.55 in exact-head CI #130. This verifies extension loading, service worker, host permission, content script, popup, and storage; it does not verify interactive installation into an existing user profile or Brave. Miri, a dedicated fuzz campaign, and live external DNS rebinding have not been performed. The configured-proxy integration test passed in CI #105; the DPAPI invalid-UTF-8 zeroization fix and regression test passed exact-head CI #130.
 
 ## Remaining verification
 
-1. Add an end-to-end configured-proxy test or explicitly defer it with a documented rationale. Local DNS pinning does not validate target resolution performed remotely by a trusted proxy.
-2. Perform a controlled live external DNS-rebinding exercise against the pinned connector path.
-3. Verify interactive Windows runtime behavior and the supported Chromium browser matrix.
-4. Run the separate unsafe-code audit, Miri where applicable, and fuzz campaigns for parser and metadata boundaries.
-5. Keep all follow-up results tied to an exact commit; do not infer runtime coverage from the passing static and injected-resolver tests.
+1. Perform a controlled live external DNS-rebinding exercise against the pinned connector path.
+2. Verify interactive installation and native-host behavior in real user profiles on supported Chrome, Edge, and Brave versions; the headless CI smoke test is not a substitute.
+3. Complete the separate unsafe-code contract audit; run Miri where applicable and fuzz campaigns for parser and metadata boundaries.
+4. Keep all follow-up results tied to an exact commit; do not infer runtime coverage from passing injected-resolver tests or the configured-proxy integration.

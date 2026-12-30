@@ -224,19 +224,21 @@ pub(crate) fn rename_via_handle(
     // string in some paths; an exact-fit buffer lets it read heap garbage
     // past FileNameLength and append it to the created name.
     let total = name_offset + (name.len() + 1) * std::mem::size_of::<u16>();
-    let mut buffer = vec![0u8; total];
-    // SAFETY: `buffer` is zeroed and sized for FILE_RENAME_INFO plus the
-    // full UTF-16 name; the header fields are written through the typed
-    // pointer and the name copied into the trailing array slot. The buffer
-    // outlives the call below.
+    // WHY: Vec<u8> only guarantees byte alignment; FILE_RENAME_INFO contains
+    // a HANDLE and therefore needs native-word-aligned backing storage.
+    let mut storage = vec![0usize; total.div_ceil(std::mem::size_of::<usize>())];
+    let buffer = storage.as_mut_ptr().cast::<u8>();
+    // SAFETY: `storage` is zeroed, native-word aligned, and has at least
+    // `total` bytes. The typed header and trailing UTF-16 name are initialized
+    // before the buffer is passed to Win32, and storage outlives the call.
     unsafe {
-        let info = buffer.as_mut_ptr().cast::<FILE_RENAME_INFO>();
+        let info = buffer.cast::<FILE_RENAME_INFO>();
         (*info).Anonymous.ReplaceIfExists = replace;
         (*info).RootDirectory = HANDLE::default();
         (*info).FileNameLength = (name.len() * std::mem::size_of::<u16>()) as u32;
         std::ptr::copy_nonoverlapping(
             name.as_ptr(),
-            buffer.as_mut_ptr().add(name_offset).cast::<u16>(),
+            buffer.add(name_offset).cast::<u16>(),
             name.len(),
         );
     }
@@ -247,7 +249,7 @@ pub(crate) fn rename_via_handle(
         SetFileInformationByHandle(
             HANDLE(file.as_raw_handle()),
             FileRenameInfo,
-            buffer.as_ptr().cast(),
+            buffer.cast(),
             total as u32,
         )
     }

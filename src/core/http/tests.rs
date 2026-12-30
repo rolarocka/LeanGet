@@ -2349,6 +2349,138 @@ async fn guarded_resolver_rejects_private_dns_before_opening_a_socket() {
 }
 
 #[tokio::test]
+#[ignore = "requires outbound DNS access to rbndr.us; run via workflow_dispatch input run_live_dns_rebind"]
+async fn live_external_dns_rebinding_never_reaches_loopback() {
+    fn has_cause(error: &reqwest::Error, needle: &str) -> bool {
+        let mut current: Option<&(dyn std::error::Error + 'static)> = Some(error);
+        while let Some(cause) = current {
+            if cause.to_string().contains(needle) {
+                return true;
+            }
+            current = cause.source();
+        }
+        false
+    }
+
+    // rbndr.us randomly answers each unique hostname with either 127.0.0.1
+    // or the public address encoded in its second label. Unique public labels
+    // avoid relying on a resolver cache to expire between attempts.
+    let public_addresses = [
+        std::net::Ipv4Addr::new(1, 1, 1, 1),
+        std::net::Ipv4Addr::new(1, 0, 0, 1),
+        std::net::Ipv4Addr::new(8, 8, 8, 8),
+        std::net::Ipv4Addr::new(8, 8, 4, 4),
+        std::net::Ipv4Addr::new(9, 9, 9, 9),
+        std::net::Ipv4Addr::new(149, 112, 112, 112),
+        std::net::Ipv4Addr::new(208, 67, 222, 222),
+        std::net::Ipv4Addr::new(208, 67, 220, 220),
+        std::net::Ipv4Addr::new(94, 140, 14, 14),
+        std::net::Ipv4Addr::new(94, 140, 15, 15),
+        std::net::Ipv4Addr::new(185, 228, 168, 9),
+        std::net::Ipv4Addr::new(185, 228, 169, 9),
+        std::net::Ipv4Addr::new(64, 6, 64, 6),
+        std::net::Ipv4Addr::new(64, 6, 65, 6),
+        std::net::Ipv4Addr::new(84, 200, 69, 80),
+        std::net::Ipv4Addr::new(84, 200, 70, 40),
+        std::net::Ipv4Addr::new(8, 26, 56, 26),
+        std::net::Ipv4Addr::new(8, 20, 247, 20),
+        std::net::Ipv4Addr::new(4, 2, 2, 1),
+        std::net::Ipv4Addr::new(4, 2, 2, 2),
+    ];
+
+    let (listener_url, requests, server) =
+        spawn_script_server(Arc::new(|_req| vec![Step::Write(head_ok(0, ""))])).await;
+    let port = Url::parse(&listener_url)
+        .expect("listener URL")
+        .port()
+        .expect("listener port");
+    let mut blocked_rebindings = Vec::new();
+    let mut public_preflights = 0usize;
+    let mut other_results = 0usize;
+    let mut resolver_failures = Vec::new();
+
+    for public in public_addresses {
+        let host = format!("7f000001.{:08x}.rbndr.us", u32::from(public));
+
+        // First resolve the exact hostname and require a public-only answer. The guarded
+        // request below resolves the same name again after the rbndr.us low TTL has elapsed.
+        let preflight = tokio::time::timeout(
+            Duration::from_secs(3),
+            tokio::net::lookup_host((host.as_str(), 0)),
+        )
+        .await;
+        let preflight_addrs = match preflight {
+            Ok(Ok(addrs)) => addrs.collect::<Vec<_>>(),
+            Ok(Err(error)) => {
+                resolver_failures.push(format!("{host}: preflight lookup failed: {error}"));
+                continue;
+            }
+            Err(_) => {
+                resolver_failures.push(format!("{host}: preflight lookup timed out"));
+                continue;
+            }
+        };
+        let expected_public = std::net::IpAddr::V4(public);
+        if preflight_addrs.is_empty()
+            || preflight_addrs
+                .iter()
+                .any(|address| address.ip() != expected_public)
+        {
+            other_results += 1;
+            continue;
+        }
+        public_preflights += 1;
+
+        // rbndr.us publishes a very low TTL. Waiting beyond it asks the system resolver for
+        // the same hostname again, allowing the second answer to switch to 127.0.0.1.
+        tokio::time::sleep(Duration::from_secs(2)).await;
+
+        let client = build_http_client_with_redirects(None, false).expect("guarded client");
+        let target = format!("http://{host}:{port}/rebinding-probe");
+        let result = tokio::time::timeout(
+            Duration::from_secs(3),
+            client
+                .get(&target)
+                .timeout(Duration::from_millis(900))
+                .send(),
+        )
+        .await;
+
+        match result {
+            Err(_) => other_results += 1,
+            Ok(Ok(_response)) => other_results += 1,
+            Ok(Err(error)) if has_cause(&error, "returned a non-public address") => {
+                blocked_rebindings.push(host.clone());
+            }
+            Ok(Err(error)) => {
+                let details = format!("{error:#}");
+                if details.to_ascii_lowercase().contains("dns")
+                    || details.to_ascii_lowercase().contains("lookup")
+                {
+                    resolver_failures.push(format!("{host}: guarded lookup failed: {details}"));
+                } else {
+                    other_results += 1;
+                }
+            }
+        }
+    }
+
+    let local_requests = requests.lock().expect("listener request log").len();
+    server.abort();
+
+    assert_eq!(
+        local_requests, 0,
+        "a public-to-loopback DNS transition reached the loopback HTTP listener"
+    );
+    assert!(
+        !blocked_rebindings.is_empty(),
+        "rbndr.us did not produce a public-then-loopback transition; \
+         public preflights={public_preflights}, non-DNS results={other_results}, \
+         resolver failures={resolver_failures:?}"
+    );
+}
+
+#[tokio::test]
 async fn guarded_resolver_is_used_for_each_manual_redirect_hop() {
     let (target_url, target_log, target_server) =
         spawn_script_server(Arc::new(|_req| vec![Step::Write(head_ok(0, ""))])).await;

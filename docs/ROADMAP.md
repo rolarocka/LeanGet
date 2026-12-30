@@ -8,7 +8,7 @@ Keep release-critical behavior correct, reproducible, and reviewable. Current re
 
 ### Why
 
-The HTTP layer has a guarded resolver that validates DNS answers and returns the accepted address set to reqwest's connector. The branch now implements the reviewed IPv4/IPv6 registry policy, checks initial IP literals before socket use, and tests transition-format handling. Windows PR-CI run #103 passed on exact head `f4d6e0415ad2a7607e52eeaf3131ec9734e95624`. See [IP-ADDRESS-POLICY.md](IP-ADDRESS-POLICY.md) and [SECURITY-REVIEW.md](SECURITY-REVIEW.md).
+The HTTP layer has a guarded resolver that validates DNS answers and returns the accepted address set to reqwest's connector. The branch implements the reviewed IPv4/IPv6 registry policy, checks initial IP literals before socket use, exercises configured-proxy routing, and tests transition-format handling. Windows PR-CI run #130 passed on exact head `4925b281dd4613bd7d670cee68b1bef37a3a9f95` (902 passed, 8 ignored); the same run passed the headless Chrome for Testing and Edge extension smoke tests. See [IP-ADDRESS-POLICY.md](IP-ADDRESS-POLICY.md) and [SECURITY-REVIEW.md](SECURITY-REVIEW.md).
 
 ### Tasks
 
@@ -21,9 +21,11 @@ The HTTP layer has a guarded resolver that validates DNS answers and returns the
 - [x] Cover the reviewed IPv4 and IPv6 special-purpose registry rows, including more-specific exceptions.
 - [x] Handle IPv4-mapped, IPv4-translated/SIIT, and NAT64 WKP formats; block NAT64 Local-Use, Teredo, and 6to4 according to the documented policy.
 - [x] Add table-driven IPv4/IPv6 prefix-edge and exception tests, including public exceptions within 192.0.0.0/24 and 2001::/23.
-- [ ] Add an end-to-end configured-proxy test that proves proxy endpoint resolution and documents the remote-target DNS boundary.
-- [x] Verify all new and existing resolver tests on the Windows PR runner for exact head `f4d6e0415ad2a7607e52eeaf3131ec9734e95624` (CI #103).
-- [ ] Keep live external DNS rebinding, interactive Windows/Chromium verification, Miri, and fuzzing as separate follow-up activities.
+- [x] Add an end-to-end configured-proxy test that proves proxy endpoint resolution and documents the remote-target DNS boundary (Windows PR-CI #105; current branch remains green in #115).
+- [x] Verify the resolver, redirect, and configured-proxy tests on the Windows PR runner (CI #105 and exact-current-head CI #130).
+- [ ] Run the opt-in live external DNS-rebinding workflow against `rbndr.us`.
+- [ ] Verify interactive installation and native-host behavior in existing Chrome, Edge, and Brave user profiles; headless CI smoke tests are not equivalent.
+- [ ] Run Miri on suitable platform-independent code and a dedicated fuzz campaign for parser and metadata boundaries.
 
 ### Acceptance criteria
 
@@ -34,6 +36,30 @@ The HTTP layer has a guarded resolver that validates DNS answers and returns the
 - Every reviewed registry row has first/last prefix-edge tests; transition-format tests cover both allowed IPv4-decoding forms and blocked full-prefix forms.
 - Proxy behavior is explicit; no claim is made that local DNS pinning protects destinations resolved remotely by a trusted proxy.
 - CI verification refers to the exact commit containing the tests and policy implementation.
+
+## P1 — Unsafe boundary contracts and FFI ownership
+
+### Current verification status
+
+- [x] Headless Chrome for Testing and Edge extension runtime smoke tests pass in exact-head Windows PR-CI #130 (service worker, host permission, content script, popup, and storage).
+- [ ] Interactive user-profile installation and the supported browser-version matrix remain open.
+
+## P1 — Unsafe boundary contracts and FFI ownership
+
+### Targeted fixes completed
+
+- [x] Give `FILE_RENAME_INFO` and token-information buffers storage with the alignment their native structures and embedded SID pointers require.
+- [x] Bound DACL ACE parsing by both `AclBytesInUse` and the ACL header's `AclSize`; validate fixed-record/SID lengths and DWORD alignment.
+- [x] Encapsulate process and token HANDLE owners behind private fields and explicit unsafe ownership-transfer constructors.
+- [x] Verify the current targeted fixes on the Windows PR runner (CI #115; 899 Rust tests passed, 7 ignored).
+
+### Remaining
+
+- [ ] Complete a contract-by-contract review of all production unsafe blocks, including pointer validity, aliasing, lifetime, and thread/handle ownership.
+- [ ] Run Miri on portable modules if they can be separated from Win32/GPUI dependencies.
+- [ ] Extend the existing deterministic mutated-corpus tests or add dedicated fuzzing for security-sensitive parsers; do not treat the existing seed-mutation harness as a completed fuzz campaign.
+
+See [SECURITY-REVIEW.md](SECURITY-REVIEW.md), section SEC-RUST-01.
 
 ## P1 — Archive extraction and filesystem boundaries
 

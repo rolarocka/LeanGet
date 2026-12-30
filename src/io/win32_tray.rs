@@ -479,6 +479,22 @@ fn click_is_fresh(last: &AtomicU64, now_ms: u64) -> bool {
     true
 }
 
+fn clear_tray_window_userdata(hwnd: HWND) -> bool {
+    // SAFETY: callers pass this thread's still-live tray window; both APIs access only
+    // its GWLP_USERDATA slot, and no other thread dispatches its window procedure.
+    unsafe {
+        SetLastError(ERROR_SUCCESS);
+        let previous = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+        let write_succeeded = previous != 0 || GetLastError() == ERROR_SUCCESS;
+
+        // A zero return from GetWindowLongPtrW is ambiguous unless last error is cleared
+        // first: zero is also the expected value after clearing the slot.
+        SetLastError(ERROR_SUCCESS);
+        let current = GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+        write_succeeded && current == 0 && GetLastError() == ERROR_SUCCESS
+    }
+}
+
 fn run_tray_loop(
     shared: Arc<TrayShared>,
     ready_tx: std::sync::mpsc::SyncSender<Result<isize, ()>>,
@@ -528,8 +544,15 @@ fn run_tray_loop(
             // The wndproc would dereference a missing/garbage userdata pointer:
             // fail the start instead of running a tray loop with a dead proc.
             shared.destroy_initiated.store(true, Ordering::Release);
-            let _ = DestroyWindow(hwnd);
-            drop(Arc::from_raw(shared_ptr));
+            // Reclaim the raw Arc only after the window can no longer dispatch
+            // through it. If destruction fails, clear and verify userdata first;
+            // otherwise leak the clone rather than risk a dangling WndProc pointer.
+            let userdata_cleared = DestroyWindow(hwnd).is_ok() || clear_tray_window_userdata(hwnd);
+            if userdata_cleared {
+                drop(Arc::from_raw(shared_ptr));
+            } else {
+                let _ = shared_ptr;
+            }
             let _ = ready_tx.send(Err(()));
             return;
         }
@@ -620,13 +643,9 @@ fn run_tray_loop(
         // call so the resulting `WM_DESTROY` may run its icon-delete/quit tail.
         // Harmless when `destroyed` already short-circuits the call below.
         shared.destroy_initiated.store(true, Ordering::Release);
-        let userdata_cleared =
-            shared.destroyed.load(Ordering::Acquire) || DestroyWindow(hwnd).is_ok() || {
-                SetLastError(ERROR_SUCCESS);
-                let previous = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-                (previous != 0 || GetLastError() == ERROR_SUCCESS)
-                    && GetWindowLongPtrW(hwnd, GWLP_USERDATA) == 0
-            };
+        let userdata_cleared = shared.destroyed.load(Ordering::Acquire)
+            || DestroyWindow(hwnd).is_ok()
+            || clear_tray_window_userdata(hwnd);
         if userdata_cleared {
             // Reclaim the `Arc` stored in `GWLP_USERDATA` directly (HWND may already be destroyed).
             drop(Arc::from_raw(shared_ptr));

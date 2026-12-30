@@ -1095,17 +1095,17 @@ fn verify_pipe_client(pipe: &OwnedPipeHandle) -> Result<(), IpcError> {
         let mut client_pid = 0u32;
         GetNamedPipeClientProcessId(pipe.0, &mut client_pid)?;
         let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, client_pid)?;
-        let process = OwnedProcessHandle(process);
+        let process = OwnedProcessHandle::from_raw(process);
         // Same-user pinning in both directions: a dropped-in copy of the
         // native host beside a portable exe still runs as this user, but a
         // foreign user's process must never dispatch either.
         let mut raw_token = HANDLE::default();
-        OpenProcessToken(process.0, TOKEN_QUERY, &mut raw_token)?;
-        let token = OwnedTokenHandle(raw_token);
-        if token_user_sid_string(token.0)? != current_user_sid_string()? {
+        OpenProcessToken(process.as_handle(), TOKEN_QUERY, &mut raw_token)?;
+        let token = OwnedTokenHandle::from_raw(raw_token);
+        if token_user_sid_string(token.as_handle())? != current_user_sid_string()? {
             return Err(IpcError::WrongClientImage);
         }
-        let image = process_image_path(process.0)?;
+        let image = process_image_path(process.as_handle())?;
         let expected = std::env::current_exe().map_err(|_| IpcError::WrongClientImage)?;
         if pipe_server_image_is_leanget(&image, &expected) {
             return Ok(());

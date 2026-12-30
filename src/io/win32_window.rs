@@ -418,6 +418,7 @@ fn watch_registry_key(subkey: &'static str, revision: &'static AtomicU64) {
     if status != ERROR_SUCCESS {
         return;
     }
+    // SAFETY: creates an unnamed auto-reset event; the returned handle is owned here.
     let event = match unsafe { CreateEventW(None, false, false, PCWSTR::null()) } {
         Ok(handle) => handle,
         Err(_) => {
