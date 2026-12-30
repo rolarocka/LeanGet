@@ -191,8 +191,8 @@ fn claim_placeholder_cleanup_preserves_nonempty_file() {
         .write(true)
         .open(&path)
         .expect("open placeholder for mutation");
-    let identity = crate::io::win32_file::file_object_identity_of(&file)
-        .expect("placeholder identity");
+    let identity =
+        crate::io::win32_file::file_object_identity_of(&file).expect("placeholder identity");
     file.write_all(b"foreign data").expect("write foreign data");
     drop(file);
 

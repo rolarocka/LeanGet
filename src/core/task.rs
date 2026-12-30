@@ -2164,7 +2164,9 @@ fn finalize_on_disk(
     match placeholder_open {
         Ok(placeholder) => {
             let identity_ok = claim_placeholder_matches(&placeholder, placeholder_id)
-                && placeholder.metadata().is_ok_and(|meta| meta.is_file() && meta.len() == 0);
+                && placeholder
+                    .metadata()
+                    .is_ok_and(|meta| meta.is_file() && meta.len() == 0);
             if !identity_ok {
                 crate::io::diag::note(&format!(
                     "finalization placeholder for download {:?} changed identity after the claim; refusing to delete or overwrite it, partial data kept",

@@ -1768,7 +1768,10 @@ mod tests {
         }
         let mut stale_creation_identity = replacement;
         stale_creation_identity.3 = stale_creation_identity.3.wrapping_add(1);
-        assert!(!delete_path_if_object_identity(&path, stale_creation_identity));
+        assert!(!delete_path_if_object_identity(
+            &path,
+            stale_creation_identity
+        ));
         assert_eq!(fs::read(&path).expect("replacement survives"), b"foreign");
         assert!(delete_path_if_object_identity(&path, replacement));
         assert!(!path.exists());
