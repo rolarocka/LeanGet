@@ -121,21 +121,29 @@ pub(in crate::core) fn apply_motw_with_retry<F>(
 where
     F: FnMut() -> Result<(), String>,
 {
-    if apply().is_ok() {
-        return Ok(true);
+    let first_err = match apply() {
+        Ok(()) => return Ok(true),
+        Err(err) => err,
+    };
+    // LG-R22: on a volume that cannot carry named streams at all
+    // (FAT32/exFAT download folder) no retry can ever succeed, so
+    // failing closed would block every executable/Office/container
+    // download and extraction on that volume permanently. There the
+    // mark is best-effort by necessity (AGENTS.md) and the miss is
+    // logged, never silent. Check this before the retry sleep: on such
+    // a volume every extracted file would otherwise burn the 100 ms
+    // retry delay (50,000 files = up to 5,000 s of pure sleep).
+    // Unknown/supporting volumes keep the fail-closed rule (transient
+    // AV locks, tampering).
+    if crate::io::atomic_fs::volume_supports_named_streams(ext_path) == Some(false) {
+        crate::io::diag::note(&format!(
+            "Mark-of-the-Web skipped for {log_label} (volume has no named streams): {first_err}"
+        ));
+        return Ok(false);
     }
     std::thread::sleep(std::time::Duration::from_millis(100));
     if let Err(err) = apply() {
-        // LG-R22: on a volume that cannot carry named streams at all
-        // (FAT32/exFAT download folder) no retry can ever succeed, so
-        // failing closed would block every executable/Office/container
-        // download and extraction on that volume permanently. There the
-        // mark is best-effort by necessity (AGENTS.md) and the miss is
-        // logged, never silent. Unknown/supporting volumes keep the
-        // fail-closed rule (transient AV locks, tampering).
-        let ads_impossible =
-            crate::io::atomic_fs::volume_supports_named_streams(ext_path) == Some(false);
-        if motw_failure_is_fatal(ext_path, ads_impossible) {
+        if motw_failure_is_fatal(ext_path, false) {
             return Err(format!("Mark-of-the-Web could not be applied: {err}"));
         }
         crate::io::diag::note(&format!(
@@ -633,6 +641,76 @@ fn extract_tar_reader<R: std::io::Read>(
     Ok(extract_tar_reader_counted(reader, dest_root, limits, zone, cancelled, None)?.skipped)
 }
 
+/// Budget for the whole decompressed TAR stream (headers, PAX/GNU
+/// longname records, skipped-entry payloads and file data together).
+/// The per-entry and written-bytes budgets alone do not bound this
+/// stream: the `tar` crate decompresses skipped entries while seeking
+/// to the next header and reads PAX/longname records fully into RAM
+/// before LeanGet ever sees the entry, so a crafted `.tar.gz` could
+/// force unbounded decompression/RAM use with entries that are never
+/// written. The cap mirrors the written-bytes limits (total budget
+/// plus per-entry header overhead, and the 200:1 expansion ratio with
+/// the same 10 MiB floor as `entry_expansion_plausible`) so legitimate
+/// archives are unaffected.
+fn tar_stream_budget(limits: ExtractLimits, compressed_len: Option<u64>) -> u64 {
+    let header_overhead = (limits.max_entries as u64).saturating_mul(2048);
+    let total_cap = limits.max_total_bytes.saturating_add(header_overhead);
+    match compressed_len {
+        Some(compressed) => {
+            let ratio_cap = compressed
+                .saturating_mul(MAX_EXPANSION_RATIO)
+                .max(10 * 1024 * 1024)
+                .saturating_add(1024 * 1024)
+                .saturating_add(header_overhead);
+            total_cap.min(ratio_cap)
+        }
+        None => total_cap,
+    }
+}
+
+/// Reader wrapper enforcing [`tar_stream_budget`] and cooperative
+/// cancellation on every read from the (decompressed) TAR stream,
+/// including reads the `tar` crate performs internally to skip
+/// entries or load PAX/longname records.
+struct BoundedTarReader<'a, R> {
+    inner: R,
+    remaining: u64,
+    cancelled: &'a AtomicBool,
+}
+
+impl<R: Read> Read for BoundedTarReader<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.cancelled.load(Ordering::Relaxed) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "extraction cancelled",
+            ));
+        }
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        // Once the budget is spent, probe a single byte so an
+        // over-budget stream is detected instead of looking like a
+        // clean EOF (an exactly-budget-sized stream still ends cleanly).
+        let cap = if self.remaining == 0 {
+            1
+        } else {
+            usize::try_from(self.remaining)
+                .unwrap_or(usize::MAX)
+                .min(buf.len())
+        };
+        let n = self.inner.read(&mut buf[..cap])?;
+        if n as u64 > self.remaining {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "archive decompressed stream exceeds the extraction size limit",
+            ));
+        }
+        self.remaining -= n as u64;
+        Ok(n)
+    }
+}
+
 fn extract_tar_reader_counted<R: std::io::Read>(
     reader: R,
     dest_root: &Path,
@@ -641,6 +719,11 @@ fn extract_tar_reader_counted<R: std::io::Read>(
     cancelled: &AtomicBool,
     compressed_len: Option<u64>,
 ) -> Result<ExtractCounts, String> {
+    let reader = BoundedTarReader {
+        inner: reader,
+        remaining: tar_stream_budget(limits, compressed_len),
+        cancelled,
+    };
     let mut archive = Archive::new(reader);
     let mut counts = ExtractCounts::default();
     let mut skipped_entries = 0usize;
@@ -2718,6 +2801,85 @@ mod tests {
             }
             let _ = fs::remove_file(&path);
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tar_stream_budget_bounds_skipped_and_pax_bytes() {
+        // Tiny compressed archive: ratio cap with the 10 MiB floor plus
+        // header overhead, far below the 16 GiB written-bytes budget, so
+        // a crafted PAX record or skipped-entry payload cannot force
+        // unbounded decompression/RAM use.
+        let budget = tar_stream_budget(DEFAULT_EXTRACT_LIMITS, Some(1024));
+        assert_eq!(
+            budget,
+            10 * 1024 * 1024 + 1024 * 1024 + 50_000 * 2048,
+            "tiny archive stream budget"
+        );
+        // Plain .tar (no compressed length): total budget + overhead.
+        assert_eq!(
+            tar_stream_budget(DEFAULT_EXTRACT_LIMITS, None),
+            DEFAULT_EXTRACT_LIMITS.max_total_bytes + 50_000 * 2048
+        );
+        // The reader errors once the budget is exceeded instead of
+        // reporting a clean EOF, and honours cancellation per read.
+        let cancelled = AtomicBool::new(false);
+        let mut reader = BoundedTarReader {
+            inner: std::io::Cursor::new(vec![7u8; 100]),
+            remaining: 10,
+            cancelled: &cancelled,
+        };
+        let mut buf = [0u8; 64];
+        assert_eq!(reader.read(&mut buf).expect("in-budget read"), 10);
+        assert!(reader.read(&mut buf).is_err(), "over-budget read must fail");
+        cancelled.store(true, Ordering::Relaxed);
+        let mut reader = BoundedTarReader {
+            inner: std::io::Cursor::new(vec![7u8; 100]),
+            remaining: 100,
+            cancelled: &cancelled,
+        };
+        assert!(reader.read(&mut buf).is_err(), "cancelled read must fail");
+    }
+
+    #[test]
+    fn tar_gz_skipped_entry_payload_counts_against_stream_budget() {
+        // A skipped (symlink) entry with a large payload: the tar crate
+        // decompresses it while seeking to the next entry. With a small
+        // compressed length the stream budget must abort extraction
+        // instead of decompressing without bound.
+        let dir = fresh_dir("tar_gz_skip_budget");
+        let dest = dir.join("out");
+        fs::create_dir_all(&dest).expect("dest");
+        let mut tar_bytes = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut tar_bytes);
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(tar::EntryType::Symlink);
+            header.set_size(4 * 1024 * 1024);
+            header.set_cksum();
+            builder
+                .append_data(&mut header, "link", &vec![0u8; 4 * 1024 * 1024][..])
+                .expect("append symlink entry");
+            builder.finish().expect("finish tar");
+        }
+        let limits = ExtractLimits {
+            max_entries: 10,
+            max_total_bytes: 1024 * 1024,
+        };
+        let cancelled = AtomicBool::new(false);
+        let err = extract_tar_reader_counted(
+            std::io::Cursor::new(tar_bytes),
+            &dest,
+            limits,
+            None,
+            &cancelled,
+            Some(1024),
+        )
+        .expect_err("skipped payload beyond the stream budget must abort");
+        assert!(
+            err.contains("decompressed stream exceeds"),
+            "unexpected error: {err}"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }
