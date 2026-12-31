@@ -63,6 +63,8 @@ node extension\timeout.test.js
 node extension\router.test.js
 node extension\badge.test.js
 node extension\content.test.js
+node extension\permissions.test.js
+node extension\popup.test.js
 node packaging\sign-release-feed.test.js
 node packaging\gen-third-party-licenses.test.js
 git grep -nI -E '[[:blank:]]+$'

@@ -235,3 +235,39 @@ accepts alongside the token user SID since `0.1.12` (`docs/history/2026.md` sect
 - **Sandbox availability:** `C:\Windows\System32\WindowsSandbox.exe` exists on this PC; querying the DisposableClientVM feature state requires elevation, and this session is the real `Admin` profile (Console), not `WDAGUtilityAccount`. The isolated portable-copy live checks attempted earlier this day (`pc-check.ps1`) were aborted by a server restart with no usable observations (0 matching processes verified afterwards).
 - **Guard script:** `scripts/pc-live-check.ps1` (disposable-context refusal + section-4 checklist with evidence file) was run here only to verify the guard: it exits 9 with REFUSED on the real profile and writes nothing. Inside Sandbox it plants a junction probe in scratch space and records operator-attested items as ATTESTED lines, never script-fabricated PASS.
 - **Still UNVERIFIED (no new ticks):** every unchecked item above, including section 4 (elevated DACL/wrong-template refusal, live junction plants, tray spoof/rapid clicks, Mini View), the FUS two-session check, and the Velopack delta fixture (tamper quarantine, nuspec mismatch rejection, clean delta apply). Run `scripts/pc-live-check.ps1` inside Windows Sandbox or a disposable VM and tick only from its recorded evidence.
+
+## 12. Browser profile matrix - manual operator checklist (added 2026-12-31, UNVERIFIED)
+
+Headless CI smoke tests (`extension/browser-e2e.js`, Chrome for Testing + Edge) and the Node
+suites do not verify interactive installation in a real user profile, Brave, permission
+revocation, or cookie scope. Run this per browser (Chrome, Edge, Brave) in a fresh profile,
+preferably in Windows Sandbox/VM. Test files: one download above and one below the 1 MB
+threshold from a local HTTP server with header logging, so Cookie/Referer are visible in the
+server log. Record browser + version, extension version, app version, and PASS/FAIL per step
+with a `leanget.log` excerpt; never carry a PASS over from unit tests.
+
+- [ ] **Install:** LeanGet Settings -> Browser -> "Set up in ..." -> Developer Mode on, load
+      `extension/` unpacked. Expect the pinned extension ID, popup shows the connected app
+      version (ping), no error on the extensions page. Restart the browser: extension still
+      active, popup ping still OK.
+- [ ] **Intercept:** click a >1 MB download: it appears in LeanGet, the browser download
+      disappears, the badge counts up. <1 MB stays in the browser. Popup "Enabled" off and
+      per-site pause each keep the download in the browser, with the deny reason in the popup.
+- [ ] **Alt+Click (post-fix):** Alt+click a >1 MB same-origin link: the browser downloads it,
+      nothing arrives in LeanGet. Immediately click the same URL normally: LeanGet takes it
+      (one-shot consume). Alt+click, wait >3 s, click normally: LeanGet takes it (expiry).
+      Repeat cross-origin, on a `Referrer-Policy: no-referrer` page, and after >30 s browser
+      idle (service worker asleep).
+- [ ] **Context menu / Batch Grabber:** "Download with LeanGet" on a small link arrives in
+      LeanGet; Grab Links selection arrives completely with the correct count.
+- [ ] **Native Messaging:** quit LeanGet completely, trigger a download: the app auto-launches
+      and the download appears. In Sandbox, rename the host manifest: the browser download is
+      not lost (it continues), badge shows ERR; restore the manifest and repeat successfully.
+- [ ] **Cookies/Referrer:** set Secure + SameSite=Strict cookies on the test server. Same-site
+      download: server log shows Cookie + Referer. Cross-site linked file: Strict cookie
+      absent. HTTPS->HTTP downgrade: Secure cookie absent. Incognito window (extension allowed
+      there) with its own cookie: only the incognito cookie is sent, never the normal one.
+- [ ] **Permission revocation:** set site access to "On click" / revoke it for the test host,
+      reload: the >1 MB download stays in the browser, nothing hangs paused; note popup site
+      row behavior. Re-allow: intercept works again. Disable/enable the extension: no orphaned
+      paused downloads remain.

@@ -529,8 +529,9 @@ pub fn disable_direct_composition() {
     // SAFETY: `set_var` is only unsound where another thread can read the environment without
     // synchronization. LeanGet builds for Windows only, where the standard library documents it
     // as safe in multithreaded programs: reads and writes go through the Win32 environment API.
-    // The sole caller is the composition-retry path in `main`, on the startup thread before
-    // the GPUI window session.
+    // The sole caller is the composition-retry path in `main`, after the first GPUI session
+    // failed to open its window; the Tokio runtime and tray thread may already be running,
+    // which the Windows environment API tolerates.
     unsafe {
         std::env::set_var("GPUI_DISABLE_DIRECT_COMPOSITION", "1");
     }
