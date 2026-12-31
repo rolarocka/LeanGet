@@ -8,6 +8,19 @@ shipped in the next published release; they are kept here so the history has
 no gaps. Internal process references are intentionally omitted from new
 entries.
 
+## [1.2.1] - 2026-12-31
+
+### Security
+- **Archive decompression budget:** the whole decompressed tar.gz stream is now bounded by a budget/cancellation reader (total budget plus header overhead, same 200:1 ratio with 10 MiB floor). Skipped entries and PAX/longname records previously decompressed outside every budget or were read into memory unbounded; two regression tests pin the new bound.
+
+### Fixed
+- **Mark-of-the-Web retry sleep on FAT32/exFAT:** the ADS capability check now runs before the retry sleep, so extracting to a volume without named streams no longer burns 100 ms per file.
+- **Documentation accuracy:** release/security docs now record the published v1.2.0 state with exact commit and CI references, and the Node test-suite count is corrected to 10 extension + 2 packaging suites.
+
+### Known limits
+- **Manual browser profile checks** (real Chrome/Edge/Brave profiles, permission revocation, cookie scope) remain open; a reproducible checklist lives in `docs/WINDOWS-VERIFICATION.md` section 12.
+- **Live DNS-rebinding proof** remains tied to the earlier verified commit and is not re-claimed for this release; archive extraction still has no blanket wall-clock timeout by design (work is byte-bounded).
+
 ## [1.2.0] - 2026-12-30
 
 ### Security
