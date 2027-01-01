@@ -116,6 +116,8 @@ To run it anyway:
 1. Click **More info**.
 2. Click **Run anyway**.
 
+**Smart App Control is different:** on systems where Smart App Control is active, Windows can block an unsigned app outright, with no "Run anyway" option and no per-app exception. Do not turn Smart App Control off just to run LeanGet; use a signed build (for example a future Microsoft Store listing) or build from source instead.
+
 Do not take that on faith — verify the download first. Every release ships a `SHA256SUMS.txt`; compare it with the file you downloaded:
 
 ```powershell

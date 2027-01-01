@@ -555,6 +555,33 @@ function clearLastDenyReason() {
   return withSessionOperation(clearLastDenyReasonUnlocked);
 }
 
+const AMBIGUOUS_HANDOFF_KEY = "ambiguousHandoff";
+
+// Ambiguous handoff recovery: persist a popup notice (filename only, no URL
+// or cookies) so the paused browser download is never a silent strand.
+async function rememberAmbiguousHandoffUnlocked(resp, filename) {
+  try {
+    const text = LeanGetProtocol.ambiguousHandoffNotice(resp, filename);
+    if (text) {
+      await chrome.storage.session.set({ [AMBIGUOUS_HANDOFF_KEY]: text });
+    }
+  } catch {}
+}
+
+function rememberAmbiguousHandoff(resp, filename) {
+  return withSessionOperation(() => rememberAmbiguousHandoffUnlocked(resp, filename));
+}
+
+async function clearAmbiguousHandoffUnlocked() {
+  try {
+    await chrome.storage.session.remove(AMBIGUOUS_HANDOFF_KEY);
+  } catch {}
+}
+
+function clearAmbiguousHandoff() {
+  return withSessionOperation(clearAmbiguousHandoffUnlocked);
+}
+
 async function restoreBadgeUnlocked() {
   try {
     if (!(await isBadgeFeedbackEnabled())) {
@@ -758,6 +785,7 @@ chrome.downloads.onCreated.addListener(async (item) => {
     if (resp && resp.ok === true) {
       handedOff = true;
       await clearLastDenyReason();
+      await clearAmbiguousHandoff();
       await dropBrowserDownload(item.id);
       // LG-R15-006: LeanGet already had this queued — the Chrome copy is
       // still dropped, but no green new-download badge/counter bump.
@@ -767,6 +795,7 @@ chrome.downloads.onCreated.addListener(async (item) => {
         await flashBadge("↓", "#16a34a", 1);
       }
     } else {
+      await rememberAmbiguousHandoff(resp, filename);
       await flashHostFailure(resp);
     }
   } finally {
@@ -808,6 +837,7 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
 
   if (resp && resp.ok === true) {
     await clearLastDenyReason();
+    await clearAmbiguousHandoff();
     // LG-R15-006: deduped adds flash neutral, without the new-download bump.
     if (resp.already_queued === true || resp.alreadyQueued === true) {
       await flashBadge("=", "#64748b", 0);

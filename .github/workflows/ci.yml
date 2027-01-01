@@ -109,7 +109,7 @@ jobs:
       - name: Public-repo hygiene
         shell: pwsh
         run: |
-          $forbidden = '^(TODO|HANDOFF.*|STATE)\.md$|^docs/(TODO|PC_TODO.*)\.md$|\.local\.md$|^docs/archive/|^\.agents/|^externalreview\.md$|^\.env(\.|$)'
+          $forbidden = '^(TODO|HANDOFF.*|STATE)\.md$|^docs/(TODO.*|PC_TODO.*|HANDOFF.*)\.md$|\.local\.md$|^docs/archive/|^\.agents/|^externalreview\.md$|^\.env(\.|$)'
           $badPaths = @(git ls-files | Where-Object { $_ -match $forbidden })
           if ($LASTEXITCODE -ne 0) { throw "git ls-files failed with exit code $LASTEXITCODE" }
           if ($badPaths.Count -gt 0) { throw "Forbidden private/internal files tracked:`n$($badPaths -join "`n")" }

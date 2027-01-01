@@ -146,7 +146,7 @@
       c5: "<b>Updates are manual.</b> Checked only when you click, verified against an Ed25519-signed feed.",
       c6: "<b>Open source.</b> GPL-3.0-only — read every line or build it yourself.",
 
-      instTitle: "Install in under a minute",
+      instTitle: "Install LeanGet",
       instSub: "Windows 11, x64. Per-user Velopack installer or portable ZIP — both on GitHub Releases with SHA-256 checksums.",
       s1Title: "Download",
       s1Text: "Grab <code>LeanGet.App-win-Setup.exe</code> from the latest release — or choose the portable ZIP.",
@@ -179,7 +179,7 @@
       q6: "Support or bug reports?",
       a6: "Email <a href=\"mailto:rr.ai.support@gmail.com\">rr.ai.support@gmail.com</a> or open a GitHub issue. The LeanGet version and the log from <code>%APPDATA%\\LeanGet\\</code> help — check the log for URLs you would rather not share before sending it.",
       q7: "Why does Windows warn me about LeanGet?",
-      a7: "Because LeanGet is not code-signed yet, Windows SmartScreen flags the fresh download as coming from an unknown publisher: “Windows protected your PC”. Click <em>More info → Run anyway</em> to start it. Compare its SHA-256 with <code>SHA256SUMS.txt</code> from the same GitHub release first — the <a href=\"#install\">Install section</a> shows how.",
+      a7: "Because LeanGet is not code-signed yet, Windows SmartScreen flags the fresh download as coming from an unknown publisher: “Windows protected your PC”. Click <em>More info → Run anyway</em> to start it. Smart App Control is stricter: where it is active, Windows can block an unsigned app outright with no “Run anyway” and no per-app exception — do not turn it off just for LeanGet. Compare its SHA-256 with <code>SHA256SUMS.txt</code> from the same GitHub release first — the <a href=\"#install\">Install section</a> shows how.",
       q8: "Why Rust?",
       a8: "Because it compiles to small, fast native code, catches memory and concurrency bugs at compile time, and needs no garbage collector and no Electron runtime. That is how LeanGet stays around 14 MB while running up to 8 parallel segments per file.",
 
@@ -360,7 +360,7 @@
       c5: "<b>Updates nur auf Wunsch.</b> Prüfung erst per Klick, verifiziert gegen einen Ed25519-signierten Feed.",
       c6: "<b>Open Source.</b> GPL-3.0-only — lies jede Zeile oder baue es selbst.",
 
-      instTitle: "In unter einer Minute installiert",
+      instTitle: "LeanGet installieren",
       instSub: "Windows 11, x64. Velopack-Installer pro Benutzer oder portable ZIP — beides auf GitHub Releases mit SHA-256-Prüfsummen.",
       s1Title: "Herunterladen",
       s1Text: "Lade <code>LeanGet.App-win-Setup.exe</code> aus dem neuesten Release — oder wähle die portable ZIP.",
@@ -393,7 +393,7 @@
       q6: "Support oder Fehler melden?",
       a6: "Schreibe an <a href=\"mailto:rr.ai.support@gmail.com\">rr.ai.support@gmail.com</a> oder öffne ein Issue auf GitHub. Die LeanGet-Version und das Log aus <code>%APPDATA%\\LeanGet\\</code> helfen — prüfe das Log vorher auf URLs, die du lieber nicht teilen möchtest.",
       q7: "Warum warnt Windows mich vor LeanGet?",
-      a7: "Weil LeanGet noch nicht code-signiert ist, meldet Windows SmartScreen den frischen Download als von einem unbekannten Herausgeber: „Windows hat Ihren PC geschützt“. Über <em>Weitere Informationen → Trotzdem ausführen</em> startet es. Vergleiche vorher die SHA-256 mit der <code>SHA256SUMS.txt</code> desselben GitHub-Releases — der <a href=\"#install\">Installationsbereich</a> zeigt, wie.",
+      a7: "Weil LeanGet noch nicht code-signiert ist, meldet Windows SmartScreen den frischen Download als von einem unbekannten Herausgeber: „Windows hat Ihren PC geschützt“. Über <em>Weitere Informationen → Trotzdem ausführen</em> startet es. Smart App Control ist strenger: Wo sie aktiv ist, kann Windows eine unsignierte App komplett blockieren, ohne „Trotzdem ausführen“ und ohne Ausnahme pro App — schalte sie nicht nur für LeanGet ab. Vergleiche vorher die SHA-256 mit der <code>SHA256SUMS.txt</code> desselben GitHub-Releases — der <a href=\"#install\">Installationsbereich</a> zeigt, wie.",
       q8: "Warum Rust?",
       a8: "Weil es zu kleinem, schnellem nativem Code kompiliert, Speicher- und Concurrency-Fehler zur Compile-Zeit abfängt und weder Garbage Collector noch Electron-Runtime braucht. So bleibt LeanGet bei etwa 14 MB und fährt trotzdem bis zu 8 parallele Segmente pro Datei.",
 

@@ -119,7 +119,7 @@ try {
         }
     }
     Invoke-QuietGate 'public-hygiene' {
-        $forbidden = '^(TODO|HANDOFF.*|STATE)\.md$|^docs/(TODO|PC_TODO.*)\.md$|\.local\.md$|^docs/archive/|^\.agents/|^externalreview\.md$|^\.env(\.|$)'
+        $forbidden = '^(TODO|HANDOFF.*|STATE)\.md$|^docs/(TODO.*|PC_TODO.*|HANDOFF.*)\.md$|\.local\.md$|^docs/archive/|^\.agents/|^externalreview\.md$|^\.env(\.|$)'
         $badPaths = @(git ls-files | Where-Object { $_ -match $forbidden })
         if ($LASTEXITCODE -ne 0) {
             $global:LASTEXITCODE = $LASTEXITCODE
@@ -141,6 +141,8 @@ try {
             }
         }
     }
+    # The opt-in chaos seam must keep compiling; without this gate it bit-rots silently.
+    Invoke-QuietGate 'chaos-hook-check' { cargo check --locked --all-targets --features chaos-hook --message-format=short }
     Invoke-QuietGate 'release' { cargo build --locked --release --message-format=short }
     Invoke-QuietGate 'smoke' {
         $smoke = Join-Path $env:TEMP "leanget-smoke-verify-$([guid]::NewGuid().ToString('N'))"

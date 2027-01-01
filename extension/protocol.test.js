@@ -4,7 +4,7 @@
 const assert = require("node:assert");
 const fs = require("node:fs");
 const path = require("node:path");
-const { PROTOCOL_VERSION, withVersion, describeHost, protocolTooNew, protocolInvalid, isAmbiguousExchangeTimeout, shouldResumePausedDownload, isWellFormedResponse, fitNativePayload } = require("./protocol.js");
+const { PROTOCOL_VERSION, withVersion, describeHost, protocolTooNew, protocolInvalid, isAmbiguousExchangeTimeout, ambiguousHandoffNotice, shouldResumePausedDownload, isWellFormedResponse, fitNativePayload } = require("./protocol.js");
 
 // The extension and the app must agree on the protocol number.
 const ipc = fs.readFileSync(path.join(__dirname, "..", "src", "io", "ipc.rs"), "utf8");
@@ -164,5 +164,11 @@ assert.strictEqual(isWellFormedResponse({ ok: false, error: "no", added: 0, fail
   const nameHeavy = { cmd: "add_download", url: "https://ex.test/a.zip", filename: "n".repeat(5000) };
   assert.ok(fitNativePayload(nameHeavy).filename.length <= 1024);
 }
+
+// Ambiguous handoff notice: only for ambiguous timeouts, filename sanitized.
+assert.strictEqual(ambiguousHandoffNotice({ ok: false, error: "x" }, "a.zip"), "");
+assert.ok(ambiguousHandoffNotice({ ok: false, ambiguous: true }, "a.zip").includes("a.zip"));
+assert.ok(ambiguousHandoffNotice({ ok: false, exchangeTimeout: true }, null).includes("Check LeanGet"));
+assert.ok(!ambiguousHandoffNotice({ ok: false, ambiguous: true }, "a\u202ezip").includes("\u202e"));
 
 console.log("protocol.test.js: ok");

@@ -8,6 +8,19 @@ shipped in the next published release; they are kept here so the history has
 no gaps. Internal process references are intentionally omitted from new
 entries.
 
+## [Unreleased]
+
+### Security
+- **Update anti-rollback floor:** the signed-feed replay guard now also enforces an embedded floor (the build's own version), so deleting `feed_highest_version.txt` can no longer replay a feed older than the installed build.
+- **Extension store package:** the store zip no longer ships the `browser-e2e.js` Node harness.
+- **Public-repo hygiene:** the verify gate now also rejects tracked `docs/HANDOFF*.md` / `docs/TODO*.md` process files, and the orphaned pre-`website/` `site/index.html` is removed.
+
+### Fixed
+- **Privacy accuracy:** `PRIVACY.md` now states that `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` environment variables are ignored; only an explicitly configured proxy is used.
+- **Smart App Control disclosure:** README, website (EN/DE) and privacy policy now explain that Smart App Control can block the unsigned binaries outright, unlike SmartScreen's "Run anyway".
+- **Ambiguous browser handoff recovery:** when a native-messaging exchange times out ambiguously, the extension popup now shows which download may already be queued in LeanGet and how to resume the paused browser copy manually; nothing is resent blindly.
+- **Channel ledger:** Winget PR #510225 now carries v1.2.1 manifests (schema 1.28.0, PrivacyUrl added) and is pending validation/maintainer review; LeanGet is not installable via Winget until it merges.
+
 ## [1.2.1] - 2026-12-31
 
 ### Security
