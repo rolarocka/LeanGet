@@ -170,8 +170,11 @@ async function initPopup() {
   // user-actionable reason (site paused / RB-35), recorded by the worker.
   try {
     const denyEl = document.getElementById("last-deny-status");
-    const stored = await chrome.storage.session.get({ lastDenyReason: "" });
-    if (denyEl && stored.lastDenyReason) {
+    const stored = await chrome.storage.session.get({ lastDenyReason: "", ambiguousHandoff: "" });
+    if (denyEl && stored.ambiguousHandoff) {
+      denyEl.textContent = stored.ambiguousHandoff;
+      denyEl.style.display = "block";
+    } else if (denyEl && stored.lastDenyReason) {
       denyEl.textContent = `Last download not taken: ${stored.lastDenyReason}`;
       denyEl.style.display = "block";
     }

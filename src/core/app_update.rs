@@ -346,21 +346,53 @@ fn enforce_feed_monotonic(feed: &VelopackAssetFeed) -> Result<(), String> {
 ///
 /// * Invalid asset version (strict parser) -> feed refused.
 /// * Stored file exists but unreadable/corrupt -> fail-closed refuse.
-/// * Stored file missing (first seen) -> accept and persist. Documented
-///   residual (LG-R13-009): a *deleted* stored file is indistinguishable
-///   from first-seen, so a replayed old signed feed is accepted in that
-///   case; closing it needs an embedded floor/version in the binary,
-///   which is out of scope here.
+/// * Stored file missing (first seen) -> accept and persist, but never
+///   below the embedded floor ([`embedded_feed_floor`]): a *deleted*
+///   stored file can no longer replay a feed older than this build.
+
 /// * Prerelease feed versions compare/persist with their prerelease
 ///   (semver precedence) and never lower the floor.
 /// * Persist failure after a new highest was accepted -> refuse this run
 ///   (`Err`, so `get_release_feed` offers/applies nothing) instead of the
 ///   old diag-only continue that offered an update whose floor was never
 ///   recorded.
+/// Embedded anti-rollback floor: this binary never accepts a signed feed
+/// whose newest asset is older than the version it was built as, even if
+/// the stored high-water-mark file was deleted. Deleting local state can
+/// therefore no longer replay a feed older than the installed build.
+fn embedded_feed_floor() -> Option<VersionKey> {
+    parse_version_key(env!("CARGO_PKG_VERSION"))
+}
+
+fn effective_feed_floor(
+    stored: Option<VersionKey>,
+    embedded: Option<VersionKey>,
+) -> Option<VersionKey> {
+    match (stored, embedded) {
+        (Some(stored), Some(embedded)) => {
+            if compare_version_keys(&embedded, &stored) == std::cmp::Ordering::Greater {
+                Some(embedded)
+            } else {
+                Some(stored)
+            }
+        }
+        (stored, embedded) => stored.or(embedded),
+    }
+}
+
 fn enforce_feed_monotonic_at(feed: &VelopackAssetFeed, path: &Path) -> Result<(), String> {
+    enforce_feed_monotonic_with_floor(feed, path, embedded_feed_floor())
+}
+
+fn enforce_feed_monotonic_with_floor(
+    feed: &VelopackAssetFeed,
+    path: &Path,
+    embedded: Option<VersionKey>,
+) -> Result<(), String> {
     let highest = feed_highest_version(feed)?;
     let stored = read_stored_feed_highest(path)?;
-    check_feed_monotonic(highest.as_ref(), stored.as_ref())?;
+    let floor = effective_feed_floor(stored.clone(), embedded);
+    check_feed_monotonic(highest.as_ref(), floor.as_ref())?;
     if let Some(highest) = &highest
         && stored.as_ref().is_none_or(|stored| {
             compare_version_keys(highest, stored) == std::cmp::Ordering::Greater

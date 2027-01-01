@@ -121,6 +121,16 @@
     return true;
   }
 
+  // Recovery notice for an ambiguous handoff: the browser download stays
+  // paused (never blindly resent or resumed), so the popup must tell the
+  // user exactly where to check and how to recover manually.
+  function ambiguousHandoffNotice(resp, filename) {
+    if (!isAmbiguousExchangeTimeout(resp)) return "";
+    const name = sanitizeHostText(typeof filename === "string" ? filename : "");
+    const what = name ? `“${name}”` : "A download";
+    return `${what} may already be queued in LeanGet, so the browser copy stays paused. Check LeanGet first; if it is not there, resume it manually in the browser downloads list.`;
+  }
+
   const NATIVE_MESSAGE_CAP_BYTES = 256 * 1024;
   // Single-message precheck: a payload over the native/pipe cap must be
   // shrunk BEFORE dispatch (dropping cookies first, then referrer/UA, then
@@ -145,7 +155,7 @@
     return null;
   }
 
-  const api = { PROTOCOL_VERSION, withVersion, describeHost, protocolTooNew, protocolInvalid, isAmbiguousExchangeTimeout, shouldResumePausedDownload, isWellFormedResponse, fitNativePayload, NATIVE_MESSAGE_CAP_BYTES };
+  const api = { PROTOCOL_VERSION, withVersion, describeHost, protocolTooNew, protocolInvalid, isAmbiguousExchangeTimeout, ambiguousHandoffNotice, shouldResumePausedDownload, isWellFormedResponse, fitNativePayload, NATIVE_MESSAGE_CAP_BYTES };
   root.LeanGetProtocol = api;
   if (typeof module !== "undefined" && module.exports) {
     module.exports = api;

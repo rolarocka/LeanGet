@@ -60,6 +60,8 @@ Remove-Item $stage -Recurse -Force -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force $stage | Out-Null
 Copy-Item -Recurse 'extension\*' $stage
 Get-ChildItem $stage -Recurse -Filter '*.test.js' | Remove-Item -Force
+# The Node browser harness is test tooling, not extension code: never ship it to a store.
+Remove-Item (Join-Path $stage 'browser-e2e.js') -Force -ErrorAction SilentlyContinue
 
 $stageManifestPath = Join-Path $stage 'manifest.json'
 $stageManifest = Get-Content $stageManifestPath -Raw | ConvertFrom-Json
@@ -79,12 +81,12 @@ $zip = [IO.Compression.ZipFile]::OpenRead($zipPath)
 try {
     $names = @($zip.Entries | ForEach-Object { $_.FullName })
     if ($names -notcontains 'manifest.json') { throw 'manifest.json is not at the zip root' }
-    if ($names | Where-Object { $_ -like '*.test.js' }) { throw 'zip still contains test files' }
+    if ($names | Where-Object { $_ -like '*.test.js' -or $_ -eq 'browser-e2e.js' }) { throw 'zip still contains test files' }
     $entry = $zip.Entries | Where-Object { $_.FullName -eq 'manifest.json' } | Select-Object -First 1
     $reader = [IO.StreamReader]::new($entry.Open())
     try { $entryText = $reader.ReadToEnd() } finally { $reader.Dispose() }
     if ($entryText -match '"key"\s*:') { throw 'zip manifest still carries a key' }
-    Write-Host "Zip OK: $($names.Count) entries, manifest.json at root, no tests, no key."
+    Write-Host "Zip OK: $($names.Count) entries, manifest.json at root, no tests/e2e harness, no key."
 }
 finally {
     $zip.Dispose()
