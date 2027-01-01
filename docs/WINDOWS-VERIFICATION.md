@@ -1,6 +1,6 @@
 # Windows-only verification checklist: update, tray, IPC/DACL
 
-Status: **PARTIALLY VERIFIED on Windows 11 (updated 2026-12-19; covers `9f0549a` host checks, `v0.1.12`/`v0.1.13` Windows Sandbox runs, `v0.1.14` release provenance, and `87a96cf` CI/smoke gates).**
+Status: **PARTIALLY VERIFIED on Windows 11 (updated 2027-01-01; covers `9f0549a` host checks, `v0.1.12`/`v0.1.13` Windows Sandbox runs, `v0.1.14` release provenance, `87a96cf` CI/smoke gates, and `v1.2.1` PC gates in section 13).**
 Sections 0, 1 (most), 3 (apply-on-exit), 5 (ACL/DACL) and 6 (seeded sweep) have observed evidence
 below and in `docs/history/2026.md` (sections 28, 99, 100, 102). The Settings -> Updates click path
 (section 2, newer-version check -> Download -> Restart-to-update offer) is owner-confirmed
@@ -271,3 +271,42 @@ with a `leanget.log` excerpt; never carry a PASS over from unit tests.
       reload: the >1 MB download stays in the browser, nothing hangs paused; note popup site
       row behavior. Re-allow: intercept works again. Disable/enable the extension: no orphaned
       paused downloads remain.
+
+## 13. Run notes - `v1.2.1` PC gates (2027-01-01, redacted)
+
+Recorded against published `v1.2.1` (tag `v1.2.1` -> `926ef94`, `main` at `fd4334c`). No tags,
+releases, or CI runs were triggered.
+
+- **Gate #1 (`1.2.0` -> `1.2.1` update, happy path) - PASS:**
+  - `sq.version` is `1.2.1`; `leanget.log` recorded `velopack: after-update 1.2.1` and
+    `velopack: bridge -> %LOCALAPPDATA%\LeanGet.App\current\leanget-host.exe`.
+  - All three `HKCU\...\NativeMessagingHosts\dev.rolarocka.leanget` keys (Chrome, Edge, Brave)
+    and `%APPDATA%\LeanGet\leanget-host.json` remain pointed at the installed
+    `leanget-host.exe`; live Native Messaging `ping` returned `{"ok":true,"error":null,"protocol":1,"app_version":"1.2.1"}`.
+  - Programmatic 64-character SHA-256 comparison matched both installed binaries against the
+    published `v1.2.1` portable release (`leanget.exe` and `leanget-host.exe` both `MATCH=True`).
+  - `packages\` holds only `LeanGet.App-1.2.1-full.nupkg` (plus Velopack metadata); no unbounded
+    accumulation.
+  - Notes / **UNVERIFIED:** delta vs. full fallback was not distinguishable from the logs;
+    `pending_update.toml` remaining on `1.2.1` after a successful apply is expected current
+    behavior (`src/core/app_update.rs` removes/quarantines it only on failure, mismatch, or
+    corruption). Missing-package and tamper-rejection checks remain **UNVERIFIED** (Windows
+    Sandbox).
+- **Gate #2 - Chrome (`159.0.8154.113`, extension `1.2.1`, app `1.2.1`) - PASS (with manual items noted):**
+  - *Log/file/registry-evidenced:* pinned extension ID `dkkgnfiiopeaacamdenhhjpgglpgohfc` active
+    solely from `%LOCALAPPDATA%\LeanGet.App\current\extension` (duplicate unpacked repo copy
+    disabled); >1 MB / <1 MB intercept, Batch Grabber outputs, and NTFS `:Zone.Identifier`
+    (`ZoneId=3`) verified; auto-launch after full exit (`exit` -> `start v1.2.1` -> `tray mode`);
+    `SameSite=Strict` cookie scoped to `[A]` `127.0.0.1` and omitted on `[B]` `localhost`;
+    `/no-referrer` download request recorded `Referer=(none)`; incognito requests on `[A]`
+    recorded `Cookie=(none)` (no cookie leak).
+  - *Manually confirmed by operator:* `Alt+Click` sub-cases (one-shot consume, >3 s expiry,
+    cross-origin, `no-referrer`, >30 s service-worker idle), context menu ("Download with
+    LeanGet"), and permission revocation ("On click" + re-allow, disable/enable).
+- **Gate #2 - still UNVERIFIED:** Edge (`159.0.4402.78`, deferred), Brave (not installed),
+  host-manifest rename (Windows Sandbox only), and `HTTPS->HTTP` downgrade with a `Secure` cookie
+  (local test server was HTTP-only).
+- **Gate #3 (isolated portable `v1.2.1`, temp `download_dir`) - partial PASS:**
+  - Locked target file (`0` B) -> **PASS**: deduplicated to `locked-test (1).bin` with exact
+    SHA-256; locked `.leanget.meta` (`os error 32`) was cleanly logged and retained.
+  - Separate `.part` lock sub-case, disk-full (NTFS), and exFAT MOTW (VHDX) remain **UNVERIFIED**.
