@@ -269,8 +269,9 @@ fn nonstrict_feed_versions_refuse_the_feed() {
     let dir = temp_dir("replay_nonstrict");
     let path = dir.join(FEED_HIGHEST_VERSION_FILE);
     for bad in ["1.2.3.4", "1.2", "v1.2.3", "1"] {
-        let err = enforce_feed_monotonic_with_floor(&feed_with_versions(&["0.1.8", bad]), &path, None)
-            .expect_err("nonstrict version must refuse the feed");
+        let err =
+            enforce_feed_monotonic_with_floor(&feed_with_versions(&["0.1.8", bad]), &path, None)
+                .expect_err("nonstrict version must refuse the feed");
         assert!(err.contains("strict"), "{bad}: {err}");
     }
     let _ = std::fs::remove_dir_all(&dir);
@@ -283,14 +284,16 @@ fn missing_stored_highest_accepts_and_persists_then_refuses_replay() {
     // the stored-floor behaviour is tested in isolation.
     let dir = temp_dir("replay_first_seen");
     let path = dir.join(FEED_HIGHEST_VERSION_FILE);
-    enforce_feed_monotonic_with_floor(&feed_with_versions(&["0.2.0"]), &path, None).expect("first seen");
+    enforce_feed_monotonic_with_floor(&feed_with_versions(&["0.2.0"]), &path, None)
+        .expect("first seen");
     assert_eq!(std::fs::read_to_string(&path).expect("persisted"), "0.2.0");
     let err = enforce_feed_monotonic_with_floor(&feed_with_versions(&["0.1.7"]), &path, None)
         .expect_err("replay below persisted floor");
     assert!(err.contains("replay refused"), "{err}");
     // A prerelease of the floor release is older than the floor: refused.
     assert!(
-        enforce_feed_monotonic_with_floor(&feed_with_versions(&["0.2.0-beta.1"]), &path, None).is_err(),
+        enforce_feed_monotonic_with_floor(&feed_with_versions(&["0.2.0-beta.1"]), &path, None)
+            .is_err(),
         "prerelease below the release floor must be refused"
     );
     assert_eq!(std::fs::read_to_string(&path).expect("floor"), "0.2.0");
@@ -301,7 +304,8 @@ fn missing_stored_highest_accepts_and_persists_then_refuses_replay() {
 fn prerelease_floor_persists_with_its_prerelease() {
     let dir = temp_dir("replay_prerelease_floor");
     let path = dir.join(FEED_HIGHEST_VERSION_FILE);
-    enforce_feed_monotonic_with_floor(&feed_with_versions(&["0.2.0-beta.1"]), &path, None).expect("first seen");
+    enforce_feed_monotonic_with_floor(&feed_with_versions(&["0.2.0-beta.1"]), &path, None)
+        .expect("first seen");
     assert_eq!(
         std::fs::read_to_string(&path).expect("persisted"),
         "0.2.0-beta.1",
@@ -1063,7 +1067,7 @@ fn embedded_floor_refuses_replay_after_stored_file_deletion() {
     let embedded = parse_version_key("1.2.1");
     let err =
         enforce_feed_monotonic_with_floor(&feed_with_versions(&["1.2.0"]), &path, embedded.clone())
-        .expect_err("feed below embedded floor must be refused");
+            .expect_err("feed below embedded floor must be refused");
     assert!(err.contains("replay refused"), "{err}");
     enforce_feed_monotonic_with_floor(&feed_with_versions(&["1.2.1"]), &path, embedded)
         .expect("feed at the embedded floor is accepted");
