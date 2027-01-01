@@ -360,7 +360,7 @@
       c5: "<b>Updates nur auf Wunsch.</b> Prüfung erst per Klick, verifiziert gegen einen Ed25519-signierten Feed.",
       c6: "<b>Open Source.</b> GPL-3.0-only — lies jede Zeile oder baue es selbst.",
 
-      instTitle: "In unter einer Minute installiert",
+      instTitle: "LeanGet installieren",
       instSub: "Windows 11, x64. Velopack-Installer pro Benutzer oder portable ZIP — beides auf GitHub Releases mit SHA-256-Prüfsummen.",
       s1Title: "Herunterladen",
       s1Text: "Lade <code>LeanGet.App-win-Setup.exe</code> aus dem neuesten Release — oder wähle die portable ZIP.",
