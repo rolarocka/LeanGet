@@ -342,20 +342,6 @@ fn enforce_feed_monotonic(feed: &VelopackAssetFeed) -> Result<(), String> {
     enforce_feed_monotonic_at(feed, &path)
 }
 
-/// Replay guard with an explicit stored-path seam (tests).
-///
-/// * Invalid asset version (strict parser) -> feed refused.
-/// * Stored file exists but unreadable/corrupt -> fail-closed refuse.
-/// * Stored file missing (first seen) -> accept and persist, but never
-///   below the embedded floor ([`embedded_feed_floor`]): a *deleted*
-///   stored file can no longer replay a feed older than this build.
-
-/// * Prerelease feed versions compare/persist with their prerelease
-///   (semver precedence) and never lower the floor.
-/// * Persist failure after a new highest was accepted -> refuse this run
-///   (`Err`, so `get_release_feed` offers/applies nothing) instead of the
-///   old diag-only continue that offered an update whose floor was never
-///   recorded.
 /// Embedded anti-rollback floor: this binary never accepts a signed feed
 /// whose newest asset is older than the version it was built as, even if
 /// the stored high-water-mark file was deleted. Deleting local state can
@@ -380,6 +366,19 @@ fn effective_feed_floor(
     }
 }
 
+/// Replay guard with an explicit stored-path seam (tests).
+///
+/// * Invalid asset version (strict parser) -> feed refused.
+/// * Stored file exists but unreadable/corrupt -> fail-closed refuse.
+/// * Stored file missing (first seen) -> accept and persist, but never
+///   below the embedded floor ([`embedded_feed_floor`]): a *deleted*
+///   stored file can no longer replay a feed older than this build.
+/// * Prerelease feed versions compare/persist with their prerelease
+///   (semver precedence) and never lower the floor.
+/// * Persist failure after a new highest was accepted -> refuse this run
+///   (`Err`, so `get_release_feed` offers/applies nothing) instead of the
+///   old diag-only continue that offered an update whose floor was never
+///   recorded.
 fn enforce_feed_monotonic_at(feed: &VelopackAssetFeed, path: &Path) -> Result<(), String> {
     enforce_feed_monotonic_with_floor(feed, path, embedded_feed_floor())
 }
