@@ -13,7 +13,7 @@ entries.
 ### Security
 - **Update anti-rollback floor:** the signed-feed replay guard now also enforces an embedded floor (the build's own version), so deleting `feed_highest_version.txt` can no longer replay a feed older than the installed build.
 - **Extension store package:** the store zip no longer ships the `browser-e2e.js` Node harness.
-- **Public-repo hygiene:** the verify gate now also rejects tracked `docs/HANDOFF*.md` / `docs/TODO*.md` process files, and the orphaned pre-`website/` `site/` copy is removed.
+- **Public-repo hygiene:** the verify gate now also rejects tracked `docs/HANDOFF*.md` / `docs/TODO*.md` process files, and the orphaned pre-`website/` `site/index.html` is removed.
 
 ### Fixed
 - **Privacy accuracy:** `PRIVACY.md` now states that `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` environment variables are ignored; only an explicitly configured proxy is used.

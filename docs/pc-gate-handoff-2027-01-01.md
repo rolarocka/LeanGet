@@ -11,9 +11,11 @@ pending; do not claim `winget install` works until it merges.
 - Embedded anti-rollback floor in `src/core/app_update.rs` (+ tests).
 - Extension: ambiguous-handoff popup recovery notice; store package strips
   `browser-e2e.js`.
-- Orphaned `site/` removed (`website/` is the live Cloudflare Pages source).
-- Tracked process files removed (`docs/HANDOFF*.md`, `docs/TODO-*.md`,
-  `docs/PC_TODO_*.md`); `scripts/verify.ps1` hygiene regex widened to match.
+- Orphaned `site/index.html` removed (`website/` is the live Cloudflare
+  Pages source; the other `site/` files were local-only, never tracked).
+- `scripts/verify.ps1` hygiene regex widened to `docs/HANDOFF*.md` /
+  `docs/TODO*.md` (preventive: those process files turned out to be
+  local-only extras, not tracked — the audit overstated this).
   Note: `.github/workflows/ci.yml` carries the same regex and could not be
   edited through the connector — update it on the PC to the verify.ps1 form.
 - `scripts/verify.ps1` gains a `chaos-hook-check` compile gate.
