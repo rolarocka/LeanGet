@@ -17,6 +17,11 @@
 # (zvariant) were cleared on 2026-12-30 by the targeted lockfile bumps zbus 5.19.0 ->
 # 5.19.2, zbus_macros 5.19.0 -> 5.19.2, zvariant 5.15.1 -> 5.15.2, zvariant_utils
 # 4.2.0 -> 4.2.1; no ignore remains for either.
+#
+# RUSTSEC-2026-0752 (zbus D-Bus service deadlock, Linux-only via gpui -> oo7/ashpd;
+# LeanGet ships Windows-only and runs no D-Bus service) was cleared on 2027-01-01 by
+# the targeted lockfile bumps zbus 5.19.2 -> 5.19.3 and zbus_macros 5.19.2 -> 5.19.3;
+# no ignore was added.
 [advisories]
 ignore = [
     "RUSTSEC-2026-0367", # zip 8.6.0 via pinned velopack 1.2.161; extract() APIs unused by LeanGet
