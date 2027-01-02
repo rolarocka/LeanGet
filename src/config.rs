@@ -34,6 +34,11 @@ pub const STATE_FORMAT_VERSION: u32 = 1;
 /// the UI raises/caps entered values.
 pub const MIN_GLOBAL_SPEED_LIMIT_BPS: u64 = 10 * 1024;
 pub const MAX_GLOBAL_SPEED_LIMIT_BPS: u64 = 1_000_000 * 1024 * 1024;
+/// Bounds for the optional per-connection slow-drip time budget (D-01).
+/// `None` (or `Some(0)` normalized to `None`) disables the cap so
+/// intentionally slow links and Focus Mode are unaffected.
+pub const MIN_MAX_CONNECTION_SECS: u64 = 60;
+pub const MAX_MAX_CONNECTION_SECS: u64 = 86_400;
 
 /// A corrupt-file recovery staged in the config by a process that has no UI
 /// surface of its own (the `--register-native-host` CLI path, LG-R15-008).
@@ -458,6 +463,12 @@ pub struct Config {
     /// the persisted limit/pre-Focus pair (see `effective_focus_active` in `ui`).
     #[serde(default)]
     pub focus_active: Option<bool>,
+    /// Optional per-connection time budget in seconds (D-01). `None` (default)
+    /// disables the cap so intentionally slow links and Focus Mode stay
+    /// unaffected. `Some(0)` normalizes to `None`; non-zero values are clamped
+    /// to `60..=86_400` (1 min .. 24 h).
+    #[serde(default)]
+    pub max_connection_secs: Option<u64>,
     /// Backup paths (`Path::display()` strings) of corrupt config/state files
     /// whose recovery notice the user dismissed (LG-R15-008). A notice shows
     /// only for backup paths not in this list.
@@ -525,6 +536,7 @@ impl Default for Config {
             schedule: ScheduleConfig::default(),
             pre_focus_limit_bps: None,
             focus_active: None,
+            max_connection_secs: None,
             dismissed_corrupt_backups: Vec::new(),
             pending_corrupt_notices: Vec::new(),
             extra: toml::Table::new(),
@@ -655,6 +667,20 @@ impl Config {
                     self.global_speed_limit_bps
                 ));
                 self.global_speed_limit_bps = clamped;
+            }
+        }
+        if let Some(secs) = self.max_connection_secs {
+            if secs == 0 {
+                crate::io::diag::note("normalized max_connection_secs 0 -> None");
+                self.max_connection_secs = None;
+            } else {
+                let clamped = secs.clamp(MIN_MAX_CONNECTION_SECS, MAX_MAX_CONNECTION_SECS);
+                if clamped != secs {
+                    crate::io::diag::note(&format!(
+                        "clamped max_connection_secs {secs} -> {clamped}"
+                    ));
+                    self.max_connection_secs = Some(clamped);
+                }
             }
         }
         if let Some(size) = self.main_window_size {

@@ -314,6 +314,9 @@ pub struct DownloadEngine {
     pub(in crate::core) proxy_error: RwLock<Option<String>>,
     pub(in crate::core) read_idle_timeout: Duration,
     pub(in crate::core) header_timeout: Duration,
+    /// Optional per-connection slow-drip time budget (D-01), populated from
+    /// `Config::max_connection_secs`. `None` disables the cap.
+    pub(in crate::core) connection_time_budget: Option<Duration>,
     pub(in crate::core) throttle: Arc<GlobalThrottle>,
     pub(in crate::core) host_caps: Arc<Mutex<HashMap<String, (u8, Instant)>>>,
     pub(in crate::core) state: Arc<Mutex<EngineState>>,
@@ -485,6 +488,54 @@ impl DownloadEngine {
         header_timeout: Duration,
         seal_seed: HashMap<String, String>,
     ) -> Result<Arc<Self>, EngineError> {
+        Self::new_inner(
+            runtime,
+            config,
+            persisted,
+            state_path,
+            read_idle_timeout,
+            header_timeout,
+            config
+                .max_connection_secs
+                .filter(|&secs| secs > 0)
+                .map(Duration::from_secs),
+            seal_seed,
+        )
+    }
+
+    #[cfg(test)]
+    pub(in crate::core) fn new_with_timeouts_and_budget(
+        runtime: tokio::runtime::Handle,
+        config: &Config,
+        persisted: PersistedState,
+        state_path: PathBuf,
+        read_idle_timeout: Duration,
+        header_timeout: Duration,
+        connection_time_budget: Option<Duration>,
+    ) -> Result<Arc<Self>, EngineError> {
+        Self::new_inner(
+            runtime,
+            config,
+            persisted,
+            state_path,
+            read_idle_timeout,
+            header_timeout,
+            connection_time_budget,
+            HashMap::new(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_inner(
+        runtime: tokio::runtime::Handle,
+        config: &Config,
+        persisted: PersistedState,
+        state_path: PathBuf,
+        read_idle_timeout: Duration,
+        header_timeout: Duration,
+        connection_time_budget: Option<Duration>,
+        seal_seed: HashMap<String, String>,
+    ) -> Result<Arc<Self>, EngineError> {
         let proxy_url = config.proxy_url.as_deref();
         let (transfer_client, proxy_error) = match build_redirectless_http_client(proxy_url) {
             Ok(client) => (client, None),
@@ -580,6 +631,7 @@ impl DownloadEngine {
             proxy_error: RwLock::new(proxy_error),
             read_idle_timeout,
             header_timeout,
+            connection_time_budget,
             throttle,
             host_caps: Arc::new(Mutex::new(HashMap::new())),
             state,

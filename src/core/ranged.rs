@@ -899,6 +899,7 @@ impl DownloadEngine {
             let host_caps_ref = Arc::clone(&self.host_caps);
             let read_idle_timeout = self.read_idle_timeout;
             let header_timeout = self.header_timeout;
+            let connection_time_budget = self.connection_time_budget;
             let total_live = Arc::clone(&live_bytes);
             let table = Arc::clone(&work_table);
             let counters = ctrl_counters.clone();
@@ -1443,6 +1444,10 @@ impl DownloadEngine {
                             // drains) never trips the idle bound. Semantics unchanged.
                             let mut idle_sleep =
                                 Box::pin(tokio::time::sleep(read_idle_timeout));
+                            // Optional per-connection slow-drip budget (D-01): armed once
+                            // when the response stream starts and never reset on chunks.
+                            let mut budget_sleep = connection_time_budget
+                                .map(|limit| Box::pin(tokio::time::sleep(limit)));
                             // Only real progress re-arms the idle bound: a
                             // server dripping empty chunks forever must
                             // still trip the read-idle timeout.
@@ -1707,6 +1712,24 @@ impl DownloadEngine {
                                             msg: "read idle timeout".to_string(),
                                             delay: None,
                                         });
+                                    }
+                                    _ = async {
+                                        match budget_sleep.as_mut() {
+                                            Some(sleep) => sleep.await,
+                                            None => std::future::pending::<()>().await,
+                                        }
+                                    } => {
+                                        // Commit received bytes cleanly, then fail without
+                                        // retrying the same slow-drip connection in a loop.
+                                        drain_pending_write(&mut pending, &mut spare_buf)
+                                            .await
+                                            .map_err(AttemptFailure::Fatal)?;
+                                        flush_segment_buf(&file, &seg, &mut write_buf, &total_live)
+                                            .await
+                                            .map_err(AttemptFailure::Fatal)?;
+                                        return Err(AttemptFailure::Fatal(SegmentErr::Failed(
+                                            "connection time budget exceeded".to_string(),
+                                        )));
                                     }
                                 }
                             }
@@ -2124,6 +2147,11 @@ impl DownloadEngine {
         // select entry like the old per-iteration timeout, so chunk
         // processing between iterations never trips the idle bound.
         let mut idle_sleep = Box::pin(tokio::time::sleep(self.read_idle_timeout));
+        // Optional per-connection slow-drip budget (D-01): armed once
+        // before the loop and never reset on incoming chunks.
+        let mut budget_sleep = self
+            .connection_time_budget
+            .map(|limit| Box::pin(tokio::time::sleep(limit)));
         // Only real progress re-arms the idle bound (empty-chunk drip).
         let mut progress_since_idle_arm = true;
 
@@ -2308,6 +2336,26 @@ impl DownloadEngine {
                     .await?;
                     item.downloaded_bytes = offset;
                     return Err(TaskAbort::Failed("read idle timeout".to_string()));
+                }
+                _ = async {
+                    match budget_sleep.as_mut() {
+                        Some(sleep) => sleep.await,
+                        None => std::future::pending::<()>().await,
+                    }
+                } => {
+                    drain_and_flush_single_stream(
+                        &file,
+                        &mut pending,
+                        &mut write_buf,
+                        &mut spare_buf,
+                        &mut offset,
+                        live_bytes,
+                    )
+                    .await?;
+                    item.downloaded_bytes = offset;
+                    return Err(TaskAbort::Failed(
+                        "connection time budget exceeded".to_string(),
+                    ));
                 }
             }
         }
