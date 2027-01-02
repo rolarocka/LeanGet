@@ -2609,3 +2609,150 @@ async fn periodic_meta_flush_skips_save_when_sync_fails() {
     drop(shared_file);
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn ranged_dir_swap_skips_meta_save_and_leaves_replacement_empty() {
+    let dir = fresh_dir("ranged_dir_swap");
+    let dir_a = dir.join("dir_a");
+    let dir_b = dir.join("dir_b");
+    fs::create_dir_all(&dir_a).expect("create dir_a");
+    fs::create_dir_all(&dir_b).expect("create dir_b");
+    let work_dir = dir.join("work");
+    std::os::windows::fs::symlink_dir(&dir_a, &work_dir).expect("work -> dir_a");
+
+    // Capture `expected_dir` while `work_dir` resolves to `dir_a`.
+    let expected_dir = crate::io::win32_file::dir_identity(&work_dir).expect("dir_a identity");
+    let body = payload(128);
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("local addr");
+    let url = format!("http://{addr}/ranged.bin");
+
+    let swapped = Arc::new(AtomicBool::new(false));
+    let swapped_srv = Arc::clone(&swapped);
+    let work_dir_srv = work_dir.clone();
+    let dir_b_srv = dir_b.clone();
+    let body_srv = body.clone();
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let mut req_buf = [0u8; 4096];
+            let Ok(n) = socket.read(&mut req_buf).await else {
+                break;
+            };
+            if n == 0 {
+                continue;
+            }
+            if !swapped_srv.swap(true, Ordering::SeqCst) {
+                // Swap `work` from `dir_a` -> `dir_b` on the first range request
+                // while `shared_file` remains open inside `dir_a`.
+                let _ = fs::remove_dir(&work_dir_srv);
+                let _ = std::os::windows::fs::symlink_dir(&dir_b_srv, &work_dir_srv);
+            }
+            let headers = format!(
+                "HTTP/1.1 206 Partial Content\r\n\
+                 Content-Length: {}\r\n\
+                 Content-Range: bytes 0-{}/{}\r\n\
+                 ETag: \"v1\"\r\n\
+                 Connection: close\r\n\r\n",
+                body_srv.len(),
+                body_srv.len() - 1,
+                body_srv.len()
+            );
+            let _ = socket.write_all(headers.as_bytes()).await;
+            let _ = socket.write_all(&body_srv).await;
+            let _ = socket.shutdown().await;
+        }
+    });
+
+    let engine = engine_for(&dir, |_| {});
+    let item = test_download_item(
+        &work_dir,
+        7,
+        url.clone(),
+        "ranged.bin",
+        Some(body.len() as u64),
+        true,
+        Some("\"v1\"".to_string()),
+    );
+    let probe = ProbeResult {
+        final_url: url.clone(),
+        total_bytes: Some(body.len() as u64),
+        supports_ranges: true,
+        etag: Some("\"v1\"".to_string()),
+        last_modified: None,
+        date: None,
+        content_disposition: None,
+        content_type: None,
+    };
+    let mut meta = PartMeta {
+        url,
+        total_bytes: Some(body.len() as u64),
+        supports_ranges: true,
+        etag: Some("\"v1\"".to_string()),
+        last_modified: None,
+        segments: vec![SegmentState {
+            index: 0,
+            start: 0,
+            end: (body.len() - 1) as u64,
+            downloaded: 0,
+        }],
+        integrity: None,
+    };
+    let shared_file = Arc::new(
+        fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&item.part_path)
+            .expect("open part in dir_a"),
+    );
+    let (_tx, cancel_rx) = watch::channel(StopReason::Running);
+    let context = RangedContext {
+        max_segments: 1,
+        shared_file: Arc::clone(&shared_file),
+        cancel_rx,
+        live_bytes: Arc::new(AtomicU64::new(0)),
+        expected_dir,
+    };
+
+    let _ = engine
+        .run_ranged_segments(&item, &probe, &mut meta, context)
+        .await;
+    drop(shared_file);
+    server.abort();
+
+    assert!(
+        swapped.load(Ordering::SeqCst),
+        "directory swap must have fired"
+    );
+    assert_ne!(
+        crate::io::win32_file::dir_identity(&work_dir),
+        Some(expected_dir),
+        "work_dir must now point to dir_b"
+    );
+    assert!(
+        !dir_b.join("ranged.bin.leanget.meta").exists(),
+        "no .leanget.meta may be written into the replacement directory"
+    );
+    assert!(
+        !dir_b.join("ranged.bin").exists(),
+        "nothing may be published into dir_b"
+    );
+    assert_eq!(
+        fs::read_dir(&dir_b).expect("read dir_b").count(),
+        0,
+        "dir_b must remain empty"
+    );
+    assert_eq!(
+        fs::read(dir_a.join("ranged.bin.leanget.part")).expect("dir_a part"),
+        body,
+        "open .part handle must keep writing to dir_a"
+    );
+
+    drop(engine);
+    let _ = fs::remove_dir(&work_dir);
+    let _ = fs::remove_dir_all(&dir);
+}

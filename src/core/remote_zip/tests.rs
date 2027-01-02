@@ -1705,6 +1705,26 @@ fn claim_write_target_dedupes_and_creates_the_placeholder() {
 // LG-R20-001: a symlinked destination-root component below the trusted base
 // refuses the entry before anything is written.
 #[cfg(unix)]
+fn create_dir_symlink(target: &std::path::Path, link: &std::path::Path) -> std::io::Result<()> {
+    std::os::unix::fs::symlink(target, link)
+}
+
+#[cfg(windows)]
+fn create_dir_symlink(target: &std::path::Path, link: &std::path::Path) -> std::io::Result<()> {
+    std::os::windows::fs::symlink_dir(target, link)
+}
+
+#[cfg(unix)]
+fn remove_dir_symlink(link: &std::path::Path) {
+    let _ = std::fs::remove_file(link);
+}
+
+#[cfg(windows)]
+fn remove_dir_symlink(link: &std::path::Path) {
+    let _ = std::fs::remove_dir(link);
+}
+
+#[cfg(any(unix, windows))]
 #[test]
 fn a_symlinked_dest_root_is_refused_before_writing() {
     let dir = temp_zip_dir("ziproot_refuse");
@@ -1712,7 +1732,7 @@ fn a_symlinked_dest_root_is_refused_before_writing() {
     let outside = dir.join("outside");
     std::fs::create_dir_all(&base).expect("base");
     std::fs::create_dir_all(&outside).expect("outside");
-    std::os::unix::fs::symlink(&outside, base.join("stem")).expect("stem link");
+    create_dir_symlink(&outside, &base.join("stem")).expect("stem link");
     let root = base.join("stem");
     let mut crc = flate2::Crc::new();
     crc.update(b"abcd");
@@ -1734,7 +1754,43 @@ fn a_symlinked_dest_root_is_refused_before_writing() {
         0,
         "nothing may be written through a reparse dest root"
     );
-    let _ = std::fs::remove_file(base.join("stem"));
+    remove_dir_symlink(&base.join("stem"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn a_symlinked_dest_subdir_is_refused_before_writing() {
+    let dir = temp_zip_dir("zipsub_refuse");
+    let base = dir.join("base");
+    let root = base.join("stem");
+    let outside = dir.join("outside");
+    std::fs::create_dir_all(&root).expect("root");
+    std::fs::create_dir_all(&outside).expect("outside");
+    let sub = root.join("sub");
+    create_dir_symlink(&outside, &sub).expect("sub link");
+
+    let mut crc = flate2::Crc::new();
+    crc.update(b"abcd");
+    let entry = stored_entry("sub/x.txt", crc.sum());
+    let (tx, rx) = mpsc::channel(2);
+    tx.try_send(Ok(bytes::Bytes::from_static(b"abcd")))
+        .expect("send");
+    drop(tx);
+    let (_cancel_tx, cancel) = watch::channel(());
+    let result =
+        write_entry_from_stream(&entry, &root, &base, sub.join("x.txt"), None, rx, &cancel);
+    assert!(
+        matches!(result, Err(RemoteZipError::Write(..))),
+        "{result:?}"
+    );
+    assert!(!outside.join("x.txt").exists());
+    assert_eq!(
+        std::fs::read_dir(&outside).expect("outside").count(),
+        0,
+        "nothing may be written through a reparse subdirectory"
+    );
+    remove_dir_symlink(&sub);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
