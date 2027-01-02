@@ -314,9 +314,10 @@ pub struct DownloadEngine {
     pub(in crate::core) proxy_error: RwLock<Option<String>>,
     pub(in crate::core) read_idle_timeout: Duration,
     pub(in crate::core) header_timeout: Duration,
-    /// Optional per-connection slow-drip time budget (D-01), populated from
-    /// `Config::max_connection_secs`. `None` disables the cap.
-    pub(in crate::core) connection_time_budget: Option<Duration>,
+    /// Optional per-connection slow-drip time budget (D-01), stored in milliseconds
+    /// (`0` disables the cap). Updated lock-free from Settings via
+    /// `set_connection_time_budget`.
+    pub(in crate::core) connection_time_budget: AtomicU64,
     pub(in crate::core) throttle: Arc<GlobalThrottle>,
     pub(in crate::core) host_caps: Arc<Mutex<HashMap<String, (u8, Instant)>>>,
     pub(in crate::core) state: Arc<Mutex<EngineState>>,
@@ -631,7 +632,10 @@ impl DownloadEngine {
             proxy_error: RwLock::new(proxy_error),
             read_idle_timeout,
             header_timeout,
-            connection_time_budget,
+            connection_time_budget: AtomicU64::new(
+                connection_time_budget
+                    .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX)),
+            ),
             throttle,
             host_caps: Arc::new(Mutex::new(HashMap::new())),
             state,
@@ -1119,6 +1123,26 @@ impl DownloadEngine {
             // postponed rather than firing into possibly-active work.
             Err(_) => true,
         }
+    }
+
+    pub(in crate::core) fn connection_time_budget(&self) -> Option<Duration> {
+        match self.connection_time_budget.load(Ordering::Relaxed) {
+            0 => None,
+            ms => Some(Duration::from_millis(ms)),
+        }
+    }
+
+    pub fn set_connection_time_budget(&self, max_connection_secs: Option<u64>) {
+        let ms = match max_connection_secs {
+            None | Some(0) => 0,
+            Some(secs) => secs
+                .clamp(
+                    crate::config::MIN_MAX_CONNECTION_SECS,
+                    crate::config::MAX_MAX_CONNECTION_SECS,
+                )
+                .saturating_mul(1_000),
+        };
+        self.connection_time_budget.store(ms, Ordering::Relaxed);
     }
 
     pub fn set_speed_limit(&self, bytes_per_sec: u64) {

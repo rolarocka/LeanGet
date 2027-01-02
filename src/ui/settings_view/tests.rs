@@ -187,3 +187,25 @@ fn registration_probe_record_fresh_drops_stale_in_flight_result() {
     ));
     assert_eq!(probe.cached(), Some(&fresh));
 }
+
+#[test]
+fn format_custom_connection_budget_handles_none_presets_and_custom_values() {
+    assert_eq!(cards::format_custom_connection_budget(None), None);
+    assert_eq!(cards::format_custom_connection_budget(Some(0)), None);
+    assert_eq!(cards::format_custom_connection_budget(Some(900)), None);
+    assert_eq!(cards::format_custom_connection_budget(Some(3_600)), None);
+    assert_eq!(cards::format_custom_connection_budget(Some(14_400)), None);
+
+    assert_eq!(
+        cards::format_custom_connection_budget(Some(1_800)).as_deref(),
+        Some("Custom limit from config.toml: 30m (1800s)")
+    );
+    assert_eq!(
+        cards::format_custom_connection_budget(Some(7_200)).as_deref(),
+        Some("Custom limit from config.toml: 2h (7200s)")
+    );
+    assert_eq!(
+        cards::format_custom_connection_budget(Some(75)).as_deref(),
+        Some("Custom limit from config.toml: 75s")
+    );
+}
