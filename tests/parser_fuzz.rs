@@ -90,7 +90,11 @@ fn lossy(bytes: &[u8]) -> String {
 
 fn iterations() -> usize {
     // Enough coverage to catch panics in every mutant shape while keeping the gate fast.
-    2_000
+    std::env::var("LEANGET_FUZZ_ITERS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(2_000)
 }
 
 #[test]
@@ -169,6 +173,19 @@ fn minimal_local_header(name: &[u8], extra: &[u8]) -> Vec<u8> {
 #[test]
 fn remote_zip_parsers_survive_mutated_central_directory_corpus() {
     let cd_entry = minimal_cd_entry(b"a.txt");
+    let mut cd_entry_zip64 = minimal_cd_entry(b"z64.bin");
+    cd_entry_zip64[20..24].copy_from_slice(&u32::MAX.to_le_bytes()); // compressed size sentinel
+    cd_entry_zip64[24..28].copy_from_slice(&u32::MAX.to_le_bytes()); // uncompressed size sentinel
+    cd_entry_zip64[42..46].copy_from_slice(&u32::MAX.to_le_bytes()); // local header offset sentinel
+    let mut zip64_extra = Vec::with_capacity(28);
+    zip64_extra.extend_from_slice(&0x0001u16.to_le_bytes()); // ZIP64 extra field tag
+    zip64_extra.extend_from_slice(&24u16.to_le_bytes()); // 3 * u64 payload
+    zip64_extra.extend_from_slice(&4096u64.to_le_bytes()); // uncompressed size
+    zip64_extra.extend_from_slice(&1024u64.to_le_bytes()); // compressed size
+    zip64_extra.extend_from_slice(&8192u64.to_le_bytes()); // local header offset
+    cd_entry_zip64[30..32].copy_from_slice(&(zip64_extra.len() as u16).to_le_bytes());
+    cd_entry_zip64.extend_from_slice(&zip64_extra);
+    let cd_seeds = [cd_entry.clone(), cd_entry_zip64];
     let eocd_seeds: Vec<Vec<u8>> = vec![
         minimal_eocd(cd_entry.len() as u32, 0, 0),
         minimal_eocd(0, 0, 0),
@@ -193,7 +210,7 @@ fn remote_zip_parsers_survive_mutated_central_directory_corpus() {
         let tail_offset = (i % 5) as u64;
         let _ = parse_central_dir_bounds(&mutant, tail_offset);
 
-        let cd_mutant = mutate(&mut rng, &cd_entry);
+        let cd_mutant = mutate(&mut rng, &cd_seeds[i % cd_seeds.len()]);
         let _ = parse_entries_from_central_dir(&cd_mutant);
 
         let name = lossy(&mutate(&mut rng, b"a.txt"));

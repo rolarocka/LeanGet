@@ -2023,3 +2023,96 @@ async fn remote_zip_rejects_206_without_echoed_validator_on_same_size_swap() {
     server.abort();
     let _ = std::fs::remove_dir_all(&out_dir);
 }
+
+#[test]
+fn remote_zip_decompress_survives_mutated_deflate_corpus() {
+    use std::io::Write;
+
+    struct FuzzRng(u64);
+    impl FuzzRng {
+        fn new(seed: u64) -> Self {
+            Self(seed | 1)
+        }
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n.max(1) as u64) as usize
+        }
+        fn byte(&mut self) -> u8 {
+            (self.next() >> 24) as u8
+        }
+    }
+
+    let plain = b"LeanGet remote ZIP decompress fuzz payload!";
+    let mut encoder =
+        flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder.write_all(plain).expect("deflate write");
+    let valid_deflate = encoder.finish().expect("deflate finish");
+    let seeds: Vec<(u16, Vec<u8>)> = vec![
+        (METHOD_DEFLATE, valid_deflate),
+        (METHOD_STORED, plain.to_vec()),
+        (METHOD_DEFLATE, vec![0xFF, 0x00, 0xAB, 0xCD, 0x12]),
+    ];
+
+    let iters = std::env::var("LEANGET_FUZZ_ITERS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(500);
+    let mut rng = FuzzRng::new(0xD3F1_A7E0);
+    for i in 0..iters {
+        let (method, seed) = &seeds[i % seeds.len()];
+        let mut mutant = seed.clone();
+        if mutant.is_empty() {
+            mutant.push(rng.byte());
+        }
+        let steps = 1 + rng.below(6);
+        for _ in 0..steps {
+            match rng.below(4) {
+                0 => {
+                    let idx = rng.below(mutant.len());
+                    mutant[idx] ^= 1 << rng.below(8);
+                }
+                1 => {
+                    let idx = rng.below(mutant.len());
+                    mutant[idx] = rng.byte();
+                }
+                2 => {
+                    let idx = rng.below(mutant.len() + 1);
+                    mutant.insert(idx, rng.byte());
+                }
+                _ if mutant.len() > 1 => {
+                    let idx = rng.below(mutant.len());
+                    mutant.remove(idx);
+                }
+                _ => {}
+            }
+            if mutant.len() > 512 {
+                mutant.truncate(512);
+            }
+        }
+
+        let uncompressed_budget = 64 + (rng.below(193) as u64);
+        let entry = RemoteZipEntry {
+            name: "fuzz.bin".into(),
+            compressed_size: mutant.len() as u64,
+            uncompressed_size: uncompressed_budget,
+            is_dir: false,
+            is_symlink: false,
+            is_non_file: false,
+            method: *method,
+            local_header_offset: 0,
+            flags: 0,
+            crc32: 0,
+        };
+        if let Ok(out) = decompress_entry(&entry, &mutant) {
+            assert_eq!(out.len() as u64, entry.uncompressed_size);
+        }
+    }
+}

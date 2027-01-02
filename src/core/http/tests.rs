@@ -2612,3 +2612,149 @@ fn guarded_dns_rejects_empty_answers_and_checks_ipv6_special_ranges() {
         std::io::ErrorKind::PermissionDenied
     );
 }
+
+struct FuzzRng(u64);
+
+impl FuzzRng {
+    fn new(seed: u64) -> Self {
+        Self(seed | 1)
+    }
+
+    fn next(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        x
+    }
+
+    fn below(&mut self, n: usize) -> usize {
+        (self.next() % n.max(1) as u64) as usize
+    }
+
+    fn byte(&mut self) -> u8 {
+        (self.next() >> 24) as u8
+    }
+}
+
+fn fuzz_mutate(rng: &mut FuzzRng, seed: &[u8]) -> Vec<u8> {
+    const MAX_BYTES: usize = 512;
+    let mut out = seed.to_vec();
+    if out.is_empty() {
+        out.push(rng.byte());
+    }
+    let steps = 1 + rng.below(6);
+    for _ in 0..steps {
+        match rng.below(6) {
+            0 => {
+                let i = rng.below(out.len());
+                out[i] ^= 1 << rng.below(8);
+            }
+            1 => {
+                let i = rng.below(out.len());
+                out[i] = rng.byte();
+            }
+            2 => {
+                let i = rng.below(out.len() + 1);
+                out.insert(i, rng.byte());
+            }
+            3 if out.len() > 1 => {
+                let i = rng.below(out.len());
+                out.remove(i);
+            }
+            4 => {
+                let n = rng.below(16);
+                for _ in 0..n {
+                    out.push(rng.byte());
+                }
+            }
+            _ if out.len() > 1 => {
+                let i = rng.below(out.len());
+                let j = rng.below(out.len());
+                out.swap(i, j);
+            }
+            _ => {}
+        }
+        if out.len() > MAX_BYTES {
+            out.truncate(MAX_BYTES);
+        }
+    }
+    out
+}
+
+fn fuzz_iterations() -> usize {
+    std::env::var("LEANGET_FUZZ_ITERS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(500)
+}
+
+#[test]
+fn http_header_parsers_survive_mutated_corpus() {
+    let content_range_seeds: &[&[u8]] = &[
+        b"bytes 0-99/100",
+        b"bytes 0-0/*",
+        b"bytes */100",
+        b"bytes 99-0/100",
+        b"bytes 18446744073709551614-18446744073709551615/18446744073709551615",
+    ];
+    let validator_seeds: &[&[u8]] = &[
+        br#""abc""#,
+        br#"W/"weak""#,
+        br#""""#,
+        b"Wed, 21 Oct 2015 07:28:00 GMT",
+    ];
+    let retry_after_seeds: &[&[u8]] = &[
+        b"0",
+        b"120",
+        b"99999999999999999999",
+        b"Wed, 21 Oct 2015 07:28:00 GMT",
+        b"-5",
+    ];
+
+    let mut rng = FuzzRng::new(0x4854_5450);
+    for i in 0..fuzz_iterations() {
+        let cr_bytes = fuzz_mutate(&mut rng, content_range_seeds[i % content_range_seeds.len()]);
+        let cr = String::from_utf8_lossy(&cr_bytes);
+        if let Some((start, end, total)) = parse_content_range(&cr) {
+            assert!(start <= end, "start > end for {cr:?}: ({start}, {end})");
+            if let Some(t) = total {
+                assert!(end < t, "end >= total for {cr:?}: ({end}, {t})");
+            }
+        }
+        let _ = parse_content_range_total(&cr);
+        let _ = parse_content_range_start(&cr);
+
+        let v_bytes = fuzz_mutate(&mut rng, validator_seeds[i % validator_seeds.len()]);
+        let v = String::from_utf8_lossy(&v_bytes);
+        if v.starts_with("W/") {
+            assert!(!is_strong_etag(&v), "weak ETag accepted: {v:?}");
+        }
+        let _ = is_strong_etag(&v);
+        let _ = strong_validator(Some(&v), Some(&v), Some(&v));
+        let meta = PartMeta {
+            url: "https://example.com/file.bin".into(),
+            etag: Some(v.to_string()),
+            last_modified: Some(v.to_string()),
+            total_bytes: Some(100),
+            supports_ranges: true,
+            segments: Vec::new(),
+            integrity: None,
+        };
+        let _ = if_range_validator(&meta, Some(&v));
+
+        let ra_bytes = fuzz_mutate(&mut rng, retry_after_seeds[i % retry_after_seeds.len()]);
+        if let Ok(val) = reqwest::header::HeaderValue::from_bytes(&ra_bytes) {
+            let mut headers = reqwest::header::HeaderMap::new();
+            headers.insert(RETRY_AFTER, val);
+            if let Some(delay) = parse_retry_after(&headers) {
+                assert!(
+                    delay <= Duration::from_secs(RETRY_AFTER_MAX_SECS),
+                    "retry-after exceeded cap: {delay:?}"
+                );
+            }
+        }
+    }
+}

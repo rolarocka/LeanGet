@@ -1369,4 +1369,177 @@ mod tests {
         drop(file);
         let _ = fs::remove_dir_all(&dir);
     }
+
+    struct FuzzRng(u64);
+
+    impl FuzzRng {
+        fn new(seed: u64) -> Self {
+            Self(seed | 1)
+        }
+
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n.max(1) as u64) as usize
+        }
+
+        fn byte(&mut self) -> u8 {
+            (self.next() >> 24) as u8
+        }
+    }
+
+    fn fuzz_mutate(rng: &mut FuzzRng, seed: &[u8]) -> Vec<u8> {
+        const MAX_BYTES: usize = 2048;
+        let mut out = seed.to_vec();
+        if out.is_empty() {
+            out.push(rng.byte());
+        }
+        let steps = 1 + rng.below(6);
+        for _ in 0..steps {
+            match rng.below(6) {
+                0 => {
+                    let i = rng.below(out.len());
+                    out[i] ^= 1 << rng.below(8);
+                }
+                1 => {
+                    let i = rng.below(out.len());
+                    out[i] = rng.byte();
+                }
+                2 => {
+                    let i = rng.below(out.len() + 1);
+                    out.insert(i, rng.byte());
+                }
+                3 if out.len() > 1 => {
+                    let i = rng.below(out.len());
+                    out.remove(i);
+                }
+                4 => {
+                    let n = rng.below(16);
+                    for _ in 0..n {
+                        out.push(rng.byte());
+                    }
+                }
+                _ if out.len() > 1 => {
+                    let i = rng.below(out.len());
+                    let j = rng.below(out.len());
+                    out.swap(i, j);
+                }
+                _ => {}
+            }
+            if out.len() > MAX_BYTES {
+                out.truncate(MAX_BYTES);
+            }
+        }
+        out
+    }
+
+    fn fuzz_iterations() -> usize {
+        std::env::var("LEANGET_FUZZ_ITERS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or(500)
+    }
+
+    #[test]
+    fn part_meta_loader_and_partition_survive_mutated_corpus() {
+        let dir = crate::core::test_support::fresh_dir("part_meta_fuzz");
+        let meta_path = dir.join("payload.leanget.meta");
+
+        let mut anchored = PartMeta {
+            url: "https://example.com/payload.bin".into(),
+            etag: Some("\"v1\"".into()),
+            last_modified: None,
+            total_bytes: Some(100),
+            supports_ranges: true,
+            segments: vec![
+                SegmentState {
+                    index: 0,
+                    start: 0,
+                    end: 49,
+                    downloaded: 25,
+                },
+                SegmentState {
+                    index: 1,
+                    start: 50,
+                    end: 99,
+                    downloaded: 0,
+                },
+            ],
+            integrity: None,
+        };
+        let legacy_json = serde_json::to_vec(&anchored).expect("serialize legacy meta");
+        anchored.integrity = Some(anchored.compute_integrity());
+        let anchored_json = serde_json::to_vec(&anchored).expect("serialize anchored meta");
+        let seeds: Vec<Vec<u8>> = vec![
+            anchored_json,
+            legacy_json,
+            br#"{"url":"https://x","etag":null,"last_modified":null,"total_bytes":10,"supports_ranges":true,"segments":[{"index":0,"start":9,"end":1,"downloaded":99}]}"#.to_vec(),
+            br#"{"url":"https://x","etag":null,"last_modified":null,"total_bytes":18446744073709551615,"supports_ranges":true,"segments":[{"index":0,"start":0,"end":18446744073709551615,"downloaded":18446744073709551615}]}"#.to_vec(),
+            vec![0xFF, 0x00, 0x7B, 0x22, 0xFE, 0x80],
+        ];
+
+        let mut rng = FuzzRng::new(0x5041_5254);
+        let edge_offsets = [0u64, 1, 2, 49, 50, 99, 100, u64::MAX - 1, u64::MAX];
+        for i in 0..fuzz_iterations() {
+            let mutant = fuzz_mutate(&mut rng, &seeds[i % seeds.len()]);
+            fs::write(&meta_path, &mutant).expect("write mutated meta");
+            if let Some(meta) = load_part_meta(&meta_path) {
+                assert!(
+                    meta.segments.len() <= 64,
+                    "load_part_meta exceeded 64-segment cap: {}",
+                    meta.segments.len()
+                );
+                let mut seen = std::collections::HashSet::new();
+                for seg in &meta.segments {
+                    assert!(
+                        seen.insert(seg.index),
+                        "duplicate segment index {}",
+                        seg.index
+                    );
+                    assert!(
+                        seg.start <= seg.end,
+                        "invalid segment bounds {}..={}",
+                        seg.start,
+                        seg.end
+                    );
+                    let len = (seg.end - seg.start).checked_add(1);
+                    assert!(
+                        len.is_some_and(|l| seg.downloaded <= l),
+                        "downloaded {} exceeds segment len {:?}",
+                        seg.downloaded,
+                        len
+                    );
+                }
+            }
+
+            let count = rng.below(5);
+            let mut segs = Vec::with_capacity(count);
+            for idx in 0..count {
+                segs.push(SegmentState {
+                    index: idx as u8,
+                    start: edge_offsets[rng.below(edge_offsets.len())],
+                    end: edge_offsets[rng.below(edge_offsets.len())],
+                    downloaded: edge_offsets[rng.below(edge_offsets.len())],
+                });
+            }
+            if !segs.is_empty() {
+                assert!(
+                    !candidate_forms_partition(&segs, 0),
+                    "non-empty segments must not partition total=0"
+                );
+            }
+            let total = edge_offsets[rng.below(edge_offsets.len())];
+            let _ = candidate_forms_partition(&segs, total);
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
