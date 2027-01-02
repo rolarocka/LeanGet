@@ -217,7 +217,91 @@ impl SettingsView {
                             );
                             cx.notify();
                         },
-                    )),
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_size(px(14.0))
+                                    .text_color(theme.text_primary)
+                                    .child("Connection time budget"),
+                            )
+                            .child(div().flex().child(segmented_group(theme).children(
+                                CONNECTION_BUDGET_PRESETS.into_iter().map(
+                                    |(label, id, secs)| {
+                                        let active =
+                                            cfg.max_connection_secs.filter(|&s| s > 0) == secs;
+                                        let id = SharedString::from(id);
+                                        self.focusable_chip(
+                                            id.clone(),
+                                            segment(theme, id, label, active),
+                                            active,
+                                            theme,
+                                            window,
+                                            cx,
+                                            move |this, _, cx| {
+                                                this.shared
+                                                    .update_config(|c| c.max_connection_secs = secs);
+                                                this.shared
+                                                    .engine
+                                                    .set_connection_time_budget(secs);
+                                                cx.notify();
+                                            },
+                                        )
+                                    },
+                                ),
+                            ))),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(13.0))
+                            .text_color(theme.text_muted)
+                            .child(
+                                "Aborts slow-drip connections after this time; independent of speed limits and Focus mode.",
+                            ),
+                    )
+                    .when_some(
+                        format_custom_connection_budget(cfg.max_connection_secs),
+                        |el, line| {
+                            el.child(
+                                div()
+                                    .text_size(px(13.0))
+                                    .text_color(theme.text_muted)
+                                    .child(line),
+                            )
+                        },
+                    ),
             )
     }
+}
+
+const CONNECTION_BUDGET_PRESETS: [(&str, &str, Option<u64>); 4] = [
+    ("Off", "conn-budget-off", None),
+    ("15m", "conn-budget-900", Some(900)),
+    ("1h", "conn-budget-3600", Some(3_600)),
+    ("4h", "conn-budget-14400", Some(14_400)),
+];
+
+pub(in crate::ui::settings_view) fn format_custom_connection_budget(
+    secs: Option<u64>,
+) -> Option<String> {
+    let s = secs.filter(|&v| v > 0)?;
+    if CONNECTION_BUDGET_PRESETS
+        .iter()
+        .any(|(_, _, preset)| *preset == Some(s))
+    {
+        return None;
+    }
+    let formatted = if s.is_multiple_of(3_600) {
+        format!("{}h ({s}s)", s / 3_600)
+    } else if s.is_multiple_of(60) {
+        format!("{}m ({s}s)", s / 60)
+    } else {
+        format!("{s}s")
+    };
+    Some(format!("Custom limit from config.toml: {formatted}"))
 }

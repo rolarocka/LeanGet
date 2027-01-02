@@ -899,7 +899,7 @@ impl DownloadEngine {
             let host_caps_ref = Arc::clone(&self.host_caps);
             let read_idle_timeout = self.read_idle_timeout;
             let header_timeout = self.header_timeout;
-            let connection_time_budget = self.connection_time_budget;
+            let connection_time_budget = self.connection_time_budget();
             let total_live = Arc::clone(&live_bytes);
             let table = Arc::clone(&work_table);
             let counters = ctrl_counters.clone();
@@ -2150,7 +2150,7 @@ impl DownloadEngine {
         // Optional per-connection slow-drip budget (D-01): armed once
         // before the loop and never reset on incoming chunks.
         let mut budget_sleep = self
-            .connection_time_budget
+            .connection_time_budget()
             .map(|limit| Box::pin(tokio::time::sleep(limit)));
         // Only real progress re-arms the idle bound (empty-chunk drip).
         let mut progress_since_idle_arm = true;

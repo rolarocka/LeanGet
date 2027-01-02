@@ -3586,3 +3586,44 @@ fn proxy_client_init_error_never_exposes_credentials() {
         err.proxy_reason()
     );
 }
+
+#[tokio::test]
+async fn set_connection_time_budget_updates_live_and_clamps() {
+    let dir = fresh_dir("conn-budget-live");
+    let engine = DownloadEngine::new(
+        tokio::runtime::Handle::current(),
+        &test_config(&dir),
+        PersistedState::default(),
+        dir.join("state.toml"),
+    )
+    .expect("engine");
+
+    assert_eq!(engine.connection_time_budget(), None);
+
+    engine.set_connection_time_budget(Some(900));
+    assert_eq!(
+        engine.connection_time_budget(),
+        Some(Duration::from_secs(900))
+    );
+
+    engine.set_connection_time_budget(Some(10));
+    assert_eq!(
+        engine.connection_time_budget(),
+        Some(Duration::from_secs(crate::config::MIN_MAX_CONNECTION_SECS))
+    );
+
+    engine.set_connection_time_budget(Some(100_000));
+    assert_eq!(
+        engine.connection_time_budget(),
+        Some(Duration::from_secs(crate::config::MAX_MAX_CONNECTION_SECS))
+    );
+
+    engine.set_connection_time_budget(Some(0));
+    assert_eq!(engine.connection_time_budget(), None);
+
+    engine.set_connection_time_budget(Some(3_600));
+    engine.set_connection_time_budget(None);
+    assert_eq!(engine.connection_time_budget(), None);
+
+    let _ = fs::remove_dir_all(&dir);
+}
