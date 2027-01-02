@@ -680,9 +680,11 @@ unsafe fn allow_sids_of_dacl(dacl: *const windows::Win32::Security::ACL) -> Opti
             return None;
         }
         let sid_offset = std::mem::offset_of!(ACCESS_ALLOWED_ACE, SidStart);
-        // SAFETY: the fixed ACE header and SID offset are covered by the validated
-        // ACE size. The byte at SID+1 contains SubAuthorityCount.
+        // SAFETY: `ace_size >= size_of::<ACCESS_ALLOWED_ACE>()` (12 bytes) and
+        // `sid_offset == 8`, so `sid_ptr` and `sid_ptr.add(1)` (`SubAuthorityCount`)
+        // both lie strictly inside the validated ACE and ACL bounds.
         let sid_ptr = unsafe { (ace_ptr as *const u8).add(sid_offset) };
+        // SAFETY: `sid_offset + 1 < ace_size <= remaining` (proven above).
         let sub_authority_count = unsafe { sid_ptr.add(1).read() } as usize;
         let sid_len = 8usize.checked_add(sub_authority_count.checked_mul(4)?)?;
         if sid_offset.checked_add(sid_len)? > ace_size {
@@ -746,14 +748,27 @@ pub fn read_discovery_handle_safe(file: &mut std::fs::File, cap: usize) -> Optio
             Some(&mut descriptor),
         )
     };
-    // Everything the decision needs is copied out of the descriptor before it is freed.
+    struct DescriptorGuard(PSECURITY_DESCRIPTOR);
+    impl Drop for DescriptorGuard {
+        fn drop(&mut self) {
+            if !self.0.is_invalid() {
+                // SAFETY: `self.0` was allocated by `GetSecurityInfo` and is owned uniquely
+                // by this guard, so it is freed exactly once (including on unwind).
+                unsafe {
+                    let _ = LocalFree(Some(HLOCAL(self.0.0)));
+                }
+            }
+        }
+    }
+    let _descriptor_guard = DescriptorGuard(descriptor);
+    // Everything the decision needs is copied out of the descriptor before the guard drops.
     let mut owner_sid = None;
     let mut dacl_protected = false;
     let mut allow_sids = None;
     if code == ERROR_SUCCESS && !descriptor.is_invalid() {
         // SAFETY: `descriptor` was allocated by the successful `GetSecurityInfo` above and
-        // is freed only after this block; `owner` and `dacl` point inside it. The DACL is
-        // enumerated while the descriptor is still live.
+        // stays live until `_descriptor_guard` drops; `owner` and `dacl` point inside it.
+        // The DACL is enumerated while the descriptor is still live.
         unsafe {
             let mut control_raw: u16 = 0;
             let mut revision = 0u32;
@@ -769,12 +784,7 @@ pub fn read_discovery_handle_safe(file: &mut std::fs::File, cap: usize) -> Optio
             owner_sid = sid_to_string(owner).ok();
         }
     }
-    if !descriptor.is_invalid() {
-        // SAFETY: `descriptor` was allocated by `GetSecurityInfo`.
-        unsafe {
-            let _ = LocalFree(Some(HLOCAL(descriptor.0)));
-        }
-    }
+    drop(_descriptor_guard);
     let user_sid = current_user_sid_string().ok();
     let token_owner_sid = current_token_owner_sid_string().ok();
     let owner_sid = owner_sid?;

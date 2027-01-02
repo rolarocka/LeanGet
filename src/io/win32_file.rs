@@ -241,18 +241,30 @@ pub(crate) fn rename_via_handle(
     // string in some paths; an exact-fit buffer lets it read heap garbage
     // past FileNameLength and append it to the created name.
     let total = name_offset + (name.len() + 1) * std::mem::size_of::<u16>();
+    let file_name_bytes = u32::try_from(name.len() * std::mem::size_of::<u16>()).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "rename target path exceeds Win32 length limit",
+        )
+    })?;
+    let total_u32 = u32::try_from(total).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "rename info buffer exceeds Win32 length limit",
+        )
+    })?;
     // WHY: Vec<u8> only guarantees byte alignment; FILE_RENAME_INFO contains
     // a HANDLE and therefore needs native-word-aligned backing storage.
     let mut storage = vec![0usize; total.div_ceil(std::mem::size_of::<usize>())];
     let buffer = storage.as_mut_ptr().cast::<u8>();
-    // SAFETY: `storage` is zeroed, native-word aligned, and has at least
-    // `total` bytes. The typed header and trailing UTF-16 name are initialized
-    // before the buffer is passed to Win32, and storage outlives the call.
+    // SAFETY: `storage` is zeroed, aligned to `align_of::<usize>()` (>= `align_of::<FILE_RENAME_INFO>()`),
+    // and holds at least `total` bytes including the trailing NUL UTF-16 code unit.
+    // The header and UTF-16 name are non-overlapping and initialized before Win32 sees `buffer`.
     unsafe {
         let info = buffer.cast::<FILE_RENAME_INFO>();
         (*info).Anonymous.ReplaceIfExists = replace;
         (*info).RootDirectory = HANDLE::default();
-        (*info).FileNameLength = (name.len() * std::mem::size_of::<u16>()) as u32;
+        (*info).FileNameLength = file_name_bytes;
         std::ptr::copy_nonoverlapping(
             name.as_ptr(),
             buffer.add(name_offset).cast::<u16>(),
@@ -261,13 +273,13 @@ pub(crate) fn rename_via_handle(
     }
     // SAFETY: `file` is a valid open handle with DELETE access owned by the
     // caller; `buffer` holds a fully initialized FILE_RENAME_INFO of
-    // `total` bytes for the call duration.
+    // `total_u32` bytes and outlives the call.
     unsafe {
         SetFileInformationByHandle(
             HANDLE(file.as_raw_handle()),
             FileRenameInfo,
             buffer.cast(),
-            total as u32,
+            total_u32,
         )
     }
     .map_err(std::io::Error::from)
