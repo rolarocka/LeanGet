@@ -636,7 +636,8 @@ fn write_hkcu_named_sz(
         .as_ref()
         .map_or(PCWSTR::null(), |s| PCWSTR(s.as_ptr()));
 
-    // SAFETY: `hkey` is an open registry key from `RegCreateKeyExW`.
+    // SAFETY: `hkey` is an open registry key from `RegCreateKeyExW`; there are no early
+    // returns between creation and `RegCloseKey` below, so the handle is always closed.
     let set_status = unsafe { RegSetValueExW(hkey, name_pcwstr, None, REG_SZ, Some(bytes)) };
     // SAFETY: `hkey` must be closed regardless of `RegSetValueExW` outcome.
     unsafe {
@@ -735,7 +736,8 @@ fn read_default_sz(root: HKEY, subkey: &str) -> KeyState {
 
     let mut buf = vec![0u16; (bytes_len as usize).div_ceil(2)];
     let mut actual_bytes = bytes_len;
-    // SAFETY: `buf` is sized to hold at least `bytes_len` bytes of UTF-16 data.
+    // SAFETY: `buf` is allocated with `bytes_len.div_ceil(2)` `u16`s, so its byte capacity
+    // is at least `bytes_len`; `actual_bytes` is clamped to `buf.len()` after the call.
     let status = unsafe {
         RegGetValueW(
             root,

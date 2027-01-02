@@ -92,7 +92,9 @@ pub fn reveal_in_explorer(target: &Path) -> Result<(), ShellError> {
 
     let _com = ComStaGuard::init()?;
     // SAFETY: Uses `IShellFolder::ParseDisplayName` on the desktop root and frees both
-    // allocated `ITEMIDLIST`s via `CoTaskMemGuard` on scope exit.
+    // allocated `ITEMIDLIST`s via `CoTaskMemGuard` on scope exit. On failure each guard
+    // is nulled before returning because the out-param is undefined. `SHOpenFolderAndSelectItems`
+    // only borrows `dir_item` and `selection` for the duration of the call.
     unsafe {
         let desktop = SHGetDesktopFolder()?;
 
@@ -251,7 +253,8 @@ pub fn open_url_in_browser(url: &str) -> Result<(), ShellError> {
     }
     let _com = ComStaGuard::init()?;
     let wide = HSTRING::from(trimmed);
-    // SAFETY: `wide` is an initialized null-terminated HTTP(S) URL string passed to `ShellExecuteW`.
+    // SAFETY: `wide` is an initialized NUL-terminated HTTP(S) URL `HSTRING` passed to
+    // `ShellExecuteW` on an initialized COM STA thread; return values `<= 32` are errors.
     let ret = unsafe { ShellExecuteW(None, w!("open"), &wide, None, None, SW_SHOWDEFAULT) };
     let code = ret.0 as isize;
     if code <= 32 {
@@ -603,7 +606,8 @@ fn open_with_shell(path: &Path) -> Result<(), ShellError> {
     let _com = ComStaGuard::init()?;
     let cleaned = shell_path(path);
     let target = HSTRING::from(cleaned.as_os_str());
-    // SAFETY: `ShellExecuteW` with `"open"` and null-terminated `HSTRING` path.
+    // SAFETY: `target` is an initialized NUL-terminated `HSTRING` path passed to
+    // `ShellExecuteW("open")` on an initialized COM STA thread; return values `<= 32` are errors.
     let ret = unsafe { ShellExecuteW(None, w!("open"), &target, None, None, SW_SHOWDEFAULT) };
     let code = ret.0 as isize;
     if code <= 32 {
