@@ -310,8 +310,10 @@ impl Drop for CrossProcessGuard {
         use windows::Win32::Foundation::CloseHandle;
         use windows::Win32::System::Threading::ReleaseMutex;
         if let Some(handle) = self.handle.take() {
-            // SAFETY: `handle` is a valid mutex this guard acquired for the
-            // calling thread and drops exactly once (taken above).
+            // SAFETY: `handle` is a valid mutex acquired on this thread
+            // (`append_line` keeps the guard strictly on the calling stack,
+            // never sending it across threads) and is released/closed exactly
+            // once via `Option::take`.
             unsafe {
                 let _ = ReleaseMutex(handle);
                 let _ = CloseHandle(handle);

@@ -81,7 +81,8 @@ fn read_long_paths_enabled_from_registry() -> bool {
 
     let mut value: u32 = 0;
     let mut size_bytes: u32 = u32::try_from(std::mem::size_of::<u32>()).unwrap_or(u32::MAX);
-    // SAFETY: `value` and `size_bytes` are valid stack locals sized for `REG_DWORD`.
+    // SAFETY: `w!(...)` yields static NUL-terminated UTF-16 literals; `value` and
+    // `size_bytes` are valid stack locals sized for `REG_DWORD` (4 bytes).
     let status = unsafe {
         RegGetValueW(
             HKEY_LOCAL_MACHINE,

@@ -1136,14 +1136,15 @@ fn write_zone_stream_via_handle(base: &File, content: &str, path: &Path) -> Resu
             0,
         )
     };
-    if status.0 < 0 {
+    if status.0 < 0 || ads_handle.is_invalid() {
         return Err(format!(
             "could not create Mark-of-the-Web stream for {}: NTSTATUS 0x{:08X}",
             path.display(),
             status.0 as u32
         ));
     }
-    // SAFETY: NtCreateFile succeeded and returned a valid owned handle to the stream.
+    // SAFETY: NtCreateFile succeeded and returned a non-null, non-INVALID_HANDLE_VALUE
+    // owned handle to the stream, transferred exclusively into `File`.
     let mut file = unsafe { File::from_raw_handle(ads_handle.0 as _) };
     file.write_all(content.as_bytes()).map_err(|err| {
         format!(

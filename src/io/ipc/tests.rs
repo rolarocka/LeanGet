@@ -412,7 +412,10 @@ fn assert_pipe_dacl_aces(dacl: *mut ACL) {
         unsafe {
             GetAce(dacl, index, &mut ace_ptr).expect("ACE");
         }
-        let ace = unsafe { &*(ace_ptr as *const ACCESS_ALLOWED_ACE) };
+        assert!(!ace_ptr.is_null(), "GetAce returned null");
+        // SAFETY: `GetAce` returned a valid ACE pointer inside the live `dacl`; read the
+        // fixed header defensively without assuming alignment beyond byte bounds.
+        let ace = unsafe { (ace_ptr as *const ACCESS_ALLOWED_ACE).read_unaligned() };
         assert_eq!(ace.Header.AceType, 0, "only ACCESS_ALLOWED ACEs expected");
         // The SDDL's GENERIC_ALL is mapped to the pipe's FILE_ALL_ACCESS when the
         // descriptor is attached to the object (0x001F_01FF).
@@ -421,13 +424,18 @@ fn assert_pipe_dacl_aces(dacl: *mut ACL) {
             "each ACE must grant full pipe access"
         );
 
-        let sid = PSID((&raw const ace.SidStart).cast_mut().cast());
+        let sid_offset = std::mem::offset_of!(ACCESS_ALLOWED_ACE, SidStart);
+        // SAFETY: `SidStart` lies inside the live `ACCESS_ALLOWED_ACE` inside `dacl`.
+        let sid = PSID(unsafe { (ace_ptr as *mut u8).add(sid_offset) }.cast());
+        // SAFETY: both `sid` (inside live `dacl`) and `everyone` (allocated by
+        // `ConvertStringSidToSidW` above) are valid SIDs for the call.
         assert!(
             unsafe { EqualSid(sid, everyone) }.is_err(),
             "Everyone must not have an ACE on the pipe"
         );
         let mut matched = false;
         for (slot, wanted) in expected.iter().enumerate() {
+            // SAFETY: both `sid` and `*wanted` are valid live SIDs for the call.
             if unsafe { EqualSid(sid, *wanted) }.is_ok() {
                 seen[slot] = true;
                 matched = true;
@@ -454,6 +462,8 @@ fn live_pipe_dacl_is_current_user_system_only() {
     let _server = IpcServer::start(pipe.clone(), ok_handler).expect("server");
 
     // READ_CONTROL is part of the GENERIC_ALL the DACL grants the current user.
+    // SAFETY: `HSTRING::from(pipe.as_str())` is a valid NUL-terminated UTF-16 pipe name
+    // for the duration of the call; `CreateFileW` returns `Result` (never an invalid handle on Ok).
     let handle = unsafe {
         CreateFileW(
             &HSTRING::from(pipe.as_str()),
@@ -469,6 +479,8 @@ fn live_pipe_dacl_is_current_user_system_only() {
 
     let mut dacl: *mut ACL = std::ptr::null_mut();
     let mut descriptor = PSECURITY_DESCRIPTOR::default();
+    // SAFETY: `handle` is live for the call; `GetSecurityInfo` allocates `descriptor`
+    // with `LocalAlloc` and returns `dacl` pointing inside it, freed below.
     let code = unsafe {
         GetSecurityInfo(
             handle,

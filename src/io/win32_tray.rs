@@ -12,6 +12,8 @@ use windows::Win32::Foundation::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{CreateEventW, INFINITE, SetEvent};
 
+// SAFETY: `kernel32!GetTickCount64` takes no parameters, returns monotonic milliseconds since
+// boot, and has no failure mode on Windows Vista+.
 #[allow(non_snake_case)]
 unsafe extern "system" {
     fn GetTickCount64() -> u64;
@@ -661,7 +663,10 @@ unsafe extern "system" fn tray_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    // SAFETY: `GWLP_USERDATA` holds a valid `Arc::into_raw` pointer for the window's lifetime.
+    // SAFETY: When non-null, `GWLP_USERDATA` holds the aligned `Arc::into_raw` pointer
+    // stored by `run_tray_loop` and only reclaimed after `DestroyWindow` succeeds or
+    // `clear_tray_window_userdata` verifies the slot is zero. Borrowing it as `&TrayShared`
+    // (never `&mut`) is sound even across re-entrant modal dispatch from `TrackPopupMenu`.
     let shared_opt = unsafe {
         let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const TrayShared;
         (!ptr.is_null()).then(|| &*ptr)

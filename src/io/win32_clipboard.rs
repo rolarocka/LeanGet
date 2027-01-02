@@ -81,8 +81,11 @@ pub fn sequence_number() -> u32 {
 fn try_read_text() -> ReadAttempt {
     // SAFETY: `OpenClipboard(None)` associates the clipboard with this
     // thread; every successful open is paired with `CloseClipboard` before
-    // returning. Global memory is only read while locked and the lock is
-    // released before the handle is used by anything else.
+    // returning. `GlobalLock` returns a live pointer for the duration until
+    // `GlobalUnlock`; before forming a `&[u16]` we verify non-null, `u16`
+    // alignment, `size >= 2`, and cap the element count at
+    // `MAX_CLIPBOARD_UTF16_UNITS` so the slice cannot overflow or outlive the
+    // lock (`decode_clipboard_utf16` copies into an owned `String`).
     unsafe {
         if OpenClipboard(None).is_err() {
             return ReadAttempt::Busy;
@@ -102,6 +105,9 @@ fn try_read_text() -> ReadAttempt {
                         let ptr = GlobalLock(global);
                         if ptr.is_null() {
                             ReadAttempt::Busy
+                        } else if !ptr.cast::<u16>().is_aligned() {
+                            let _ = GlobalUnlock(global);
+                            ReadAttempt::NoText
                         } else {
                             let bounded_units = (size / 2).min(MAX_CLIPBOARD_UTF16_UNITS);
                             let units =

@@ -778,6 +778,9 @@ impl Drop for ComStaGuard {
 }
 
 /// Safe wrapper around Windows `ITaskbarList3` for mirroring aggregate progress on the taskbar icon.
+///
+/// Field declaration order is load-bearing: `list` must drop before `_com` calls
+/// `CoUninitialize()` on the owning STA thread.
 pub struct TaskbarProgress {
     list: ITaskbarList3,
     _com: ComStaGuard,
