@@ -1651,9 +1651,9 @@ fn preview_next_free_skips_taken_runs_and_keeps_gaps_free() {
 // PREVCACHE-001: the pure decision behind the one-byte revalidation probe.
 #[test]
 fn revalidation_unchanged_requires_a_confirming_identity() {
-    // Validator cached: a 206 to If-Range confirms even without probe headers,
-    // but a differing probe validator/total is a changed archive.
-    assert!(revalidation_unchanged(Some("v1"), Some(10), None, None));
+    // Validator cached: the 206 probe must echo the same validator; a missing
+    // or differing validator or differing total is a changed archive.
+    assert!(!revalidation_unchanged(Some("v1"), Some(10), None, None));
     assert!(revalidation_unchanged(
         Some("v1"),
         None,
@@ -1813,4 +1813,157 @@ fn selectable_and_preview_reason_never_disagree_on_mutated_entries() {
             "disagreement for {entry:?}"
         );
     }
+}
+
+fn build_stored_single_file_zip(name: &str, payload: &[u8]) -> Vec<u8> {
+    let mut buf = Cursor::new(Vec::new());
+    {
+        let mut writer = ZipWriter::new(&mut buf);
+        let stored =
+            SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+        writer.start_file(name, stored).unwrap();
+        writer.write_all(payload).unwrap();
+        writer.finish().unwrap();
+    }
+    buf.into_inner()
+}
+
+#[tokio::test]
+async fn remote_zip_rejects_206_without_echoed_validator_on_same_size_swap() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let archive_a = build_stored_single_file_zip("payload.txt", b"AAAAAAAAAAAAAAAA");
+    let archive_b = build_stored_single_file_zip("payload.txt", b"BBBBBBBBBBBBBBBB");
+    assert_eq!(archive_a.len(), archive_b.len());
+
+    let swapped = Arc::new(AtomicBool::new(false));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_swapped = Arc::clone(&swapped);
+    let server_a = archive_a.clone();
+    let server_b = archive_b.clone();
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let mut buf = vec![0u8; 4096];
+            let Ok(n) = stream.read(&mut buf).await else {
+                continue;
+            };
+            if n == 0 {
+                continue;
+            }
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let is_swapped = server_swapped.load(Ordering::SeqCst);
+            let body_src = if is_swapped { &server_b } else { &server_a };
+            let total = body_src.len() as u64;
+            let mut start = 0u64;
+            let mut end = total - 1;
+            let mut has_range = false;
+            for line in req.lines() {
+                if let Some(val) = line
+                    .strip_prefix("Range: bytes=")
+                    .or_else(|| line.strip_prefix("range: bytes="))
+                {
+                    has_range = true;
+                    let val = val.trim();
+                    if let Some(suffix) = val.strip_prefix('-') {
+                        let count: u64 = suffix.parse().unwrap_or(1);
+                        start = total.saturating_sub(count);
+                        end = total - 1;
+                    } else if let Some((s, e)) = val.split_once('-') {
+                        start = s.parse().unwrap_or(0);
+                        end = e.parse().unwrap_or(total - 1).min(total - 1);
+                    }
+                }
+            }
+            let slice = if has_range {
+                &body_src[start as usize..=end as usize]
+            } else {
+                &body_src[..]
+            };
+            // Before swap: echo ETag "v1". After swap: ignore If-Range and omit ETag.
+            let etag_header = if is_swapped { "" } else { "ETag: \"v1\"\r\n" };
+            let response = if has_range {
+                format!(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{total}\r\n{etag_header}Content-Length: {}\r\nConnection: close\r\n\r\n",
+                    slice.len()
+                )
+            } else {
+                format!(
+                    "HTTP/1.1 200 OK\r\nAccept-Ranges: bytes\r\n{etag_header}Content-Length: {}\r\nConnection: close\r\n\r\n",
+                    slice.len()
+                )
+            };
+            let _ = stream.write_all(response.as_bytes()).await;
+            let _ = stream.write_all(slice).await;
+            let _ = stream.shutdown().await;
+        }
+    });
+
+    let url = format!("http://{addr}/archive.zip");
+    let client = reqwest::Client::new();
+    let headers = reqwest::header::HeaderMap::new();
+    let (_tx, cancel) = watch::channel(());
+
+    let index = inspect_remote_zip(&client, &url, &headers, &cancel)
+        .await
+        .expect("initial inspect of archive A");
+    assert_eq!(index.validator.as_deref(), Some("\"v1\""));
+    assert_eq!(index.total_bytes, Some(archive_a.len() as u64));
+
+    // Replace A with same-size B; server ignores If-Range and omits validator on 206.
+    swapped.store(true, Ordering::SeqCst);
+
+    let reval = revalidate_remote_zip(
+        &client,
+        &url,
+        &headers,
+        &cancel,
+        index.validator.as_deref(),
+        index.total_bytes,
+    )
+    .await;
+    assert!(
+        matches!(reval, Err(RemoteZipError::ArchiveChanged)),
+        "revalidate must reject 206 without echoed validator: {reval:?}"
+    );
+
+    let out_dir = std::env::temp_dir().join(format!("leanget_rzip_no_echo_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&out_dir);
+    std::fs::create_dir_all(&out_dir).unwrap();
+    let extract = extract_entry(
+        &client,
+        &url,
+        &headers,
+        &index.entries[0],
+        ExtractDestination {
+            root: &out_dir,
+            trusted_base: out_dir.parent().unwrap(),
+            zone: None,
+        },
+        index.validator.as_deref(),
+        index.total_bytes,
+        &cancel,
+    )
+    .await;
+    assert!(
+        matches!(extract, Err(RemoteZipError::ArchiveChanged)),
+        "extract must reject 206 without echoed validator: {extract:?}"
+    );
+    let remaining: Vec<_> = std::fs::read_dir(&out_dir)
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert!(
+        remaining.is_empty(),
+        "nothing may be published to destination dir: {remaining:?}"
+    );
+
+    server.abort();
+    let _ = std::fs::remove_dir_all(&out_dir);
 }

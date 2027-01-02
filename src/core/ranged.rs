@@ -21,51 +21,6 @@ use crate::core::part_file::*;
 
 pub(in crate::core) const WRITE_BUF_BYTES: usize = 512 * 1024; // 512 KiB write coalescing buffer
 
-/// True when a 206 response carries a validator of the same kind as the
-/// `If-Range` validator we sent, but with a different value: the file
-/// changed under us and splicing its bytes into the old `.part` would
-/// corrupt it. A missing response validator cannot be checked and passes
-/// (the probe/`If-Range` exchange already ran); an ETag validator is only
-/// compared against `ETag`, a date validator only against `Last-Modified`.
-fn response_validator_mismatch(
-    sent_validator: Option<&str>,
-    response_etag: Option<&str>,
-    response_last_modified: Option<&str>,
-) -> bool {
-    let Some(sent) = sent_validator.map(str::trim).filter(|v| !v.is_empty()) else {
-        return false;
-    };
-    let is_etag = sent.starts_with('"') || sent.starts_with("W/\"");
-    let response = if is_etag {
-        response_etag
-    } else {
-        response_last_modified
-    };
-    response
-        .map(str::trim)
-        .is_some_and(|value| !value.is_empty() && value != sent)
-}
-
-/// RB-24: true when a 206 does not repeat the same-kind validator we sent in `If-Range`.
-/// Once any bytes are already on disk, a missing response validator cannot prove the server
-/// kept the representation, so the range must not be spliced into the existing `.part`.
-fn response_validator_missing(
-    sent_validator: Option<&str>,
-    response_etag: Option<&str>,
-    response_last_modified: Option<&str>,
-) -> bool {
-    let Some(sent) = sent_validator.map(str::trim).filter(|v| !v.is_empty()) else {
-        return false;
-    };
-    let is_etag = sent.starts_with('"') || sent.starts_with("W/\"");
-    let response = if is_etag {
-        response_etag
-    } else {
-        response_last_modified
-    };
-    response.is_none_or(|value| value.trim().is_empty())
-}
-
 /// LG-004: without a strong validator (ETag / Last-Modified) no ranged
 /// response can prove the representation stayed the same, so ranged bytes
 /// could splice a changed same-size file. That holds for a single segment
@@ -175,7 +130,7 @@ pub(in crate::core) struct RangedContext {
     pub(in crate::core) live_bytes: Arc<AtomicU64>,
     /// Target-directory identity captured at transfer start; periodic
     /// meta saves refuse to recreate a renamed/deleted/swapped folder.
-    pub(in crate::core) expected_dir: Option<crate::io::win32_file::DirIdentity>,
+    pub(in crate::core) expected_dir: crate::io::win32_file::DirIdentity,
 }
 
 /// LG-R12-004: shared redirect-target cell for one ranged session. Workers observe the final
@@ -1891,22 +1846,18 @@ impl DownloadEngine {
                     // lives in the renamed folder via its open handle).
                     // Skip the save; finalize detects the identity change
                     // and fails loudly with the partial data kept.
-                    let dir_unchanged = match expected_dir {
-                        Some(expected) => {
-                            let parent = item
-                                .target_path
-                                .parent()
-                                .filter(|parent| !parent.as_os_str().is_empty())
-                                .map(std::path::Path::to_path_buf)
-                                .unwrap_or_else(|| std::path::PathBuf::from("."));
-                            tokio::task::spawn_blocking(move || {
-                                crate::io::win32_file::dir_identity(&parent)
-                                    == Some(expected)
-                            })
-                            .await
-                            .unwrap_or(false)
-                        }
-                        None => true,
+                    let dir_unchanged = {
+                        let parent = item
+                            .target_path
+                            .parent()
+                            .filter(|parent| !parent.as_os_str().is_empty())
+                            .map(std::path::Path::to_path_buf)
+                            .unwrap_or_else(|| std::path::PathBuf::from("."));
+                        tokio::task::spawn_blocking(move || {
+                            crate::io::win32_file::dir_identity(&parent) == Some(expected_dir)
+                        })
+                        .await
+                        .unwrap_or(false)
                     };
                     if !dir_unchanged {
                         crate::io::diag::note(&format!(

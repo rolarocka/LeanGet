@@ -353,6 +353,7 @@ async fn finalize_abort_during_rename_backoff_returns_paused_and_keeps_part() {
         std::thread::sleep(Duration::from_millis(1));
     }
     let (_tx, running_rx) = watch::channel(StopReason::Running);
+    let expected_dir = crate::io::win32_file::dir_identity(&dir).expect("dir identity");
     let (_returned, result) = finalize_on_disk(
         &engine.state,
         item,
@@ -362,7 +363,7 @@ async fn finalize_abort_during_rename_backoff_returns_paused_and_keeps_part() {
         &final_flush_done,
         &running_rx,
         &|| {},
-        None,
+        expected_dir,
     );
     release_holder.store(true, Ordering::SeqCst);
     holder.join().expect("holder thread");
@@ -2289,6 +2290,7 @@ async fn finalize_on_disk_keeps_meta_on_metadata_error() {
     let power_firing = Arc::new(AtomicBool::new(false));
     let final_flush_done = Arc::new(AtomicBool::new(false));
     let (_tx, running_rx) = watch::channel(StopReason::Running);
+    let expected_dir = crate::io::win32_file::dir_identity(&dir).expect("dir identity");
     let (_returned, result) = finalize_on_disk(
         &engine.state,
         item,
@@ -2298,7 +2300,7 @@ async fn finalize_on_disk_keeps_meta_on_metadata_error() {
         &final_flush_done,
         &running_rx,
         &|| {},
-        None,
+        expected_dir,
     );
     match result {
         Err(TaskAbort::Failed(msg)) => assert!(
@@ -2423,6 +2425,7 @@ async fn finalize_with_pause_claimed_publishes_nothing_and_keeps_part() {
     let power_firing = Arc::new(AtomicBool::new(false));
     let final_flush_done = Arc::new(AtomicBool::new(false));
     let (_tx, pause_rx) = watch::channel(StopReason::Pause);
+    let expected_dir = crate::io::win32_file::dir_identity(&dir).expect("dir identity");
     let (_returned, result) = finalize_on_disk(
         &engine.state,
         item,
@@ -2432,7 +2435,7 @@ async fn finalize_with_pause_claimed_publishes_nothing_and_keeps_part() {
         &final_flush_done,
         &pause_rx,
         &|| {},
-        None,
+        expected_dir,
     );
     assert!(
         matches!(result, Err(TaskAbort::Paused)),
@@ -2484,6 +2487,7 @@ async fn finalize_pause_claimed_after_claim_publishes_nothing_and_keeps_part() {
     let (pause_tx, pause_rx) = watch::channel(StopReason::Running);
     let state = Arc::clone(&engine.state);
     let state_guard = engine.state.lock().expect("hold state lock");
+    let expected_dir = crate::io::win32_file::dir_identity(&dir).expect("dir identity");
     let finalize = std::thread::spawn(move || {
         finalize_on_disk(
             &state,
@@ -2494,7 +2498,7 @@ async fn finalize_pause_claimed_after_claim_publishes_nothing_and_keeps_part() {
             &final_flush_done,
             &pause_rx,
             &|| {},
-            None,
+            expected_dir,
         )
     });
     // Give the finalize thread ample time to pass the initial checkpoint and
@@ -2593,6 +2597,7 @@ async fn finalize_persists_deduped_target_before_rename() {
     let power_firing = Arc::new(AtomicBool::new(false));
     let final_flush_done = Arc::new(AtomicBool::new(false));
     let (_tx, running_rx) = watch::channel(StopReason::Running);
+    let expected_dir = crate::io::win32_file::dir_identity(&dir).expect("dir identity");
     let (returned, result) = finalize_on_disk(
         &engine.state,
         item,
@@ -2602,7 +2607,7 @@ async fn finalize_persists_deduped_target_before_rename() {
         &final_flush_done,
         &running_rx,
         &hook,
-        None,
+        expected_dir,
     );
     assert!(result.is_ok(), "finalize must succeed");
     assert_eq!(returned.target_path, deduped_path);
@@ -2675,5 +2680,33 @@ async fn recycle_is_skipped_when_cancelled_after_extract_persist() {
         "archive must be kept when the cancel lands before the recycle"
     );
     drop(engine);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn require_expected_dir_fails_cleanly_on_missing_dir_or_join_error() {
+    let dir = fresh_dir("require_expected_dir");
+    let missing = dir.join("does-not-exist");
+    let target = missing.join("payload.bin");
+    let meta = missing.join("payload.bin.leanget.meta");
+
+    let missing_result = require_expected_dir(Ok(crate::io::win32_file::dir_identity(&missing)));
+    assert!(
+        matches!(missing_result, Err(TaskAbort::Failed(_))),
+        "missing target folder identity must abort cleanly"
+    );
+    assert!(!target.exists(), "no target file may be published");
+    assert!(!meta.exists(), "no inconsistent meta file may be written");
+
+    let join_err = tokio::task::spawn_blocking(|| -> Option<crate::io::win32_file::DirIdentity> {
+        panic!("simulated blocking pool failure");
+    })
+    .await;
+    let join_result = require_expected_dir(join_err);
+    assert!(
+        matches!(join_result, Err(TaskAbort::Failed(_))),
+        "join error while capturing dir identity must abort cleanly"
+    );
+
     let _ = fs::remove_dir_all(&dir);
 }

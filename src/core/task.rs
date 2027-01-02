@@ -678,9 +678,10 @@ impl DownloadEngine {
                 .filter(|parent| !parent.as_os_str().is_empty())
                 .map(Path::to_path_buf)
                 .unwrap_or_else(|| PathBuf::from("."));
-            tokio::task::spawn_blocking(move || crate::io::win32_file::dir_identity(&parent))
-                .await
-                .unwrap_or(None)
+            let captured =
+                tokio::task::spawn_blocking(move || crate::io::win32_file::dir_identity(&parent))
+                    .await;
+            require_expected_dir(captured)?
         };
 
         if meta.supports_ranges && !meta.segments.is_empty() {
@@ -1970,6 +1971,20 @@ fn remove_own_claim_marker(item: &DownloadItem, anchor: &crate::io::win32_file::
 /// target. An ancestor junction swap, a folder rename/delete, or a
 /// placeholder/part swap after the claim therefore fails loudly instead
 /// of publishing or deleting a foreign file.
+fn require_expected_dir(
+    captured: Result<Option<crate::io::win32_file::DirIdentity>, tokio::task::JoinError>,
+) -> Result<crate::io::win32_file::DirIdentity, TaskAbort> {
+    match captured {
+        Ok(Some(identity)) => Ok(identity),
+        Ok(None) => Err(TaskAbort::Failed(
+            "could not verify target folder identity before starting download".to_string(),
+        )),
+        Err(err) => Err(TaskAbort::Failed(format!(
+            "could not verify target folder identity before starting download: {err}"
+        ))),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn finalize_on_disk(
     state: &Mutex<EngineState>,
@@ -1980,7 +1995,7 @@ fn finalize_on_disk(
     final_flush_done: &AtomicBool,
     cancel_rx: &watch::Receiver<StopReason>,
     persist_claimed: &(dyn Fn() + Send + Sync),
-    expected_dir: Option<crate::io::win32_file::DirIdentity>,
+    expected_dir: crate::io::win32_file::DirIdentity,
 ) -> (DownloadItem, Result<(), TaskAbort>) {
     let aborted = || {
         shutting_down.load(Ordering::SeqCst)
@@ -2012,7 +2027,7 @@ fn finalize_on_disk(
             );
         }
     };
-    if expected_dir.is_some_and(|expected| expected != anchor.identity()) {
+    if expected_dir != anchor.identity() {
         crate::io::diag::note(&format!(
             "target folder for download {:?} changed identity during the transfer (renamed, deleted or junction swapped); refusing to publish into the new folder, partial data kept",
             item.id
