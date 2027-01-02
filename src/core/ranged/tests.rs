@@ -2756,3 +2756,228 @@ async fn ranged_dir_swap_skips_meta_save_and_leaves_replacement_empty() {
     let _ = fs::remove_dir(&work_dir);
     let _ = fs::remove_dir_all(&dir);
 }
+
+fn slow_drip_steps(total: usize, byte: u8, interval: Duration) -> Vec<Step> {
+    let mut steps = Vec::with_capacity(total * 2);
+    for _ in 0..total {
+        steps.push(Step::Write(vec![byte]));
+        steps.push(Step::Sleep(interval));
+    }
+    steps
+}
+
+#[tokio::test]
+async fn ranged_slow_drip_aborts_at_connection_time_budget() {
+    let dir = fresh_dir("slow_drip_ranged");
+    let total = 100usize;
+    let handler: Handler = Arc::new(move |req: &ParsedReq| {
+        if req.method.eq_ignore_ascii_case("HEAD") {
+            return vec![Step::Write(head_ok(
+                total,
+                "Accept-Ranges: bytes\r\nETag: \"drip-v1\"\r\n",
+            ))];
+        }
+        let (s, e) = req.range().unwrap_or((0, total - 1));
+        let len = e - s + 1;
+        let mut steps = vec![Step::Write(partial_head(
+            s,
+            e,
+            total,
+            "ETag: \"drip-v1\"\r\n",
+        ))];
+        steps.extend(slow_drip_steps(len, 0x41, Duration::from_millis(80)));
+        steps
+    });
+    let (url, _log, server) = spawn_script_server(handler).await;
+    let mut cfg = test_config(&dir);
+    cfg.segments_per_download = 1;
+    let engine = DownloadEngine::new_with_timeouts_and_budget(
+        tokio::runtime::Handle::current(),
+        &cfg,
+        PersistedState::default(),
+        dir.join("state.toml"),
+        Duration::from_secs(2),
+        Duration::from_secs(2),
+        Some(Duration::from_millis(250)),
+    )
+    .expect("engine");
+    let mut rx = engine.subscribe();
+    let id = add_url(&engine, &url);
+    let failed = wait_within(&mut rx, id, is_final, 5)
+        .await
+        .expect("ranged slow-drip download should abort at budget");
+    match &failed.status {
+        DownloadStatus::Failed { error: reason } => {
+            assert!(
+                reason.contains("connection time budget exceeded"),
+                "unexpected failure reason: {reason}"
+            );
+            assert!(
+                !reason.contains("read idle timeout"),
+                "must not misreport as read idle timeout: {reason}"
+            );
+        }
+        other => panic!("expected Failed status, got {other:?}"),
+    }
+    assert!(
+        !failed.target_path.exists(),
+        "incomplete target must not be published"
+    );
+    assert!(
+        failed.downloaded_bytes > 0 && failed.downloaded_bytes < total as u64,
+        "expected partial committed progress, got {}",
+        failed.downloaded_bytes
+    );
+    let part_len = fs::metadata(&failed.part_path)
+        .expect("part file should remain for resume")
+        .len();
+    assert!(
+        part_len >= failed.downloaded_bytes && part_len < total as u64,
+        "part len {part_len} should preserve committed bytes {}",
+        failed.downloaded_bytes
+    );
+    server.abort();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn single_stream_slow_drip_aborts_at_connection_time_budget() {
+    let dir = fresh_dir("slow_drip_single");
+    let total = 100usize;
+    let handler: Handler = Arc::new(move |req: &ParsedReq| {
+        if req.method.eq_ignore_ascii_case("HEAD") {
+            return vec![Step::Write(head_ok(total, ""))];
+        }
+        let mut steps = vec![Step::Write(head_ok(total, ""))];
+        steps.extend(slow_drip_steps(total, 0x42, Duration::from_millis(80)));
+        steps
+    });
+    let (url, _log, server) = spawn_script_server(handler).await;
+    let cfg = test_config(&dir);
+    let engine = DownloadEngine::new_with_timeouts_and_budget(
+        tokio::runtime::Handle::current(),
+        &cfg,
+        PersistedState::default(),
+        dir.join("state.toml"),
+        Duration::from_secs(2),
+        Duration::from_secs(2),
+        Some(Duration::from_millis(250)),
+    )
+    .expect("engine");
+    let mut rx = engine.subscribe();
+    let id = add_url(&engine, &url);
+    let failed = wait_within(&mut rx, id, is_final, 5)
+        .await
+        .expect("single-stream slow-drip download should abort at budget");
+    match &failed.status {
+        DownloadStatus::Failed { error: reason } => {
+            assert!(
+                reason.contains("connection time budget exceeded"),
+                "unexpected failure reason: {reason}"
+            );
+            assert!(
+                !reason.contains("read idle timeout"),
+                "must not misreport as read idle timeout: {reason}"
+            );
+        }
+        other => panic!("expected Failed status, got {other:?}"),
+    }
+    assert!(
+        !failed.target_path.exists(),
+        "incomplete target must not be published"
+    );
+    assert!(
+        failed.downloaded_bytes > 0 && failed.downloaded_bytes < total as u64,
+        "expected partial committed progress, got {}",
+        failed.downloaded_bytes
+    );
+    server.abort();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn disabled_connection_time_budget_allows_slow_drip() {
+    let dir = fresh_dir("slow_drip_disabled");
+    let total = 6usize;
+    let handler: Handler = Arc::new(move |req: &ParsedReq| {
+        if req.method.eq_ignore_ascii_case("HEAD") {
+            return vec![Step::Write(head_ok(total, ""))];
+        }
+        let mut steps = vec![Step::Write(head_ok(total, ""))];
+        steps.extend(slow_drip_steps(total, 0x43, Duration::from_millis(80)));
+        steps
+    });
+    let (url, _log, server) = spawn_script_server(handler).await;
+    let mut cfg = test_config(&dir);
+    cfg.global_speed_limit_bps = 2 * 1024 * 1024;
+    cfg.focus_active = Some(true);
+    let engine = DownloadEngine::new_with_timeouts_and_budget(
+        tokio::runtime::Handle::current(),
+        &cfg,
+        PersistedState::default(),
+        dir.join("state.toml"),
+        Duration::from_secs(2),
+        Duration::from_secs(2),
+        None,
+    )
+    .expect("engine");
+    let mut rx = engine.subscribe();
+    let id = add_url(&engine, &url);
+    let done = wait_within(&mut rx, id, is_final, 5)
+        .await
+        .expect("slow-drip download with disabled budget should finish");
+    assert_eq!(done.status, DownloadStatus::Completed);
+    assert_eq!(
+        fs::read(&done.target_path).expect("read target"),
+        vec![0x43u8; total]
+    );
+    server.abort();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn idle_timeout_still_reports_read_idle_timeout() {
+    let dir = fresh_dir("idle_timeout_distinct");
+    let handler: Handler = Arc::new(|req: &ParsedReq| {
+        if req.method.eq_ignore_ascii_case("HEAD") {
+            return vec![Step::Write(head_ok(5000, ""))];
+        }
+        vec![
+            Step::Write(head_ok(5000, "")),
+            Step::Write(vec![1u8; 100]),
+            Step::Hang,
+        ]
+    });
+    let (url, _log, server) = spawn_script_server(handler).await;
+    let cfg = test_config(&dir);
+    let engine = DownloadEngine::new_with_timeouts_and_budget(
+        tokio::runtime::Handle::current(),
+        &cfg,
+        PersistedState::default(),
+        dir.join("state.toml"),
+        Duration::from_millis(200),
+        Duration::from_secs(2),
+        Some(Duration::from_secs(5)),
+    )
+    .expect("engine");
+    let mut rx = engine.subscribe();
+    let id = add_url(&engine, &url);
+    let failed = wait_within(&mut rx, id, is_final, 5)
+        .await
+        .expect("stalled download should fail on read idle timeout");
+    match &failed.status {
+        DownloadStatus::Failed { error: reason } => {
+            assert!(
+                reason.contains("read idle timeout"),
+                "unexpected failure reason: {reason}"
+            );
+            assert!(
+                !reason.contains("connection time budget exceeded"),
+                "must not misreport as budget error: {reason}"
+            );
+        }
+        other => panic!("expected Failed status, got {other:?}"),
+    }
+    server.abort();
+    let _ = fs::remove_dir_all(&dir);
+}

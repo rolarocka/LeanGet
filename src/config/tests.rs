@@ -1499,6 +1499,10 @@ fn factory_defaults_match_the_intended_first_run_setup() {
         d.focus_active, None,
         "legacy Focus derivation until first toggle"
     );
+    assert_eq!(
+        d.max_connection_secs, None,
+        "per-connection slow-drip budget disabled by default"
+    );
     assert_eq!(d.main_backdrop, MiniBackdrop::Mica);
     assert_eq!(d.density, Density::Comfortable);
     assert_eq!(d.mini_backdrop, MiniBackdrop::Mica);
@@ -2544,4 +2548,38 @@ fn config_toml_mutations_never_panic_and_salvage_keeps_valid_fields() {
             assert!(toml::to_string_pretty(&cfg).is_ok());
         }
     }
+}
+
+#[test]
+fn max_connection_secs_defaults_and_deserializes_legacy_configs() {
+    assert_eq!(Config::default().max_connection_secs, None);
+
+    let dir = fresh_dir("cfg_max_conn_legacy");
+    let path = dir.join("config.toml");
+    fs::write(&path, "max_concurrent_downloads = 2\n").expect("write legacy config");
+    let loaded = Config::load_from(&path);
+    assert_eq!(loaded.max_connection_secs, None);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn max_connection_secs_normalizes_zero_and_clamps_bounds() {
+    let mut cfg = Config {
+        max_connection_secs: Some(0),
+        ..Config::default()
+    };
+    cfg.normalize();
+    assert_eq!(cfg.max_connection_secs, None, "Some(0) disables the cap");
+
+    cfg.max_connection_secs = Some(15);
+    cfg.normalize();
+    assert_eq!(cfg.max_connection_secs, Some(MIN_MAX_CONNECTION_SECS));
+
+    cfg.max_connection_secs = Some(200_000);
+    cfg.normalize();
+    assert_eq!(cfg.max_connection_secs, Some(MAX_MAX_CONNECTION_SECS));
+
+    cfg.max_connection_secs = Some(300);
+    cfg.normalize();
+    assert_eq!(cfg.max_connection_secs, Some(300));
 }
