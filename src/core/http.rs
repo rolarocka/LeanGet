@@ -700,6 +700,52 @@ pub(in crate::core) fn strong_validator(
     Some(lm.to_string())
 }
 
+/// True when a 206 response carries a validator of the same kind as the
+/// `If-Range` validator we sent, but with a different value: the file
+/// changed under us and splicing its bytes into the old `.part` (or cached
+/// remote ZIP) would corrupt it. A missing response validator is checked
+/// separately by [`response_validator_missing`]; an ETag validator is only
+/// compared against `ETag`, a date validator only against `Last-Modified`.
+pub(in crate::core) fn response_validator_mismatch(
+    sent_validator: Option<&str>,
+    response_etag: Option<&str>,
+    response_last_modified: Option<&str>,
+) -> bool {
+    let Some(sent) = sent_validator.map(str::trim).filter(|v| !v.is_empty()) else {
+        return false;
+    };
+    let is_etag = sent.starts_with('"') || sent.starts_with("W/\"");
+    let response = if is_etag {
+        response_etag
+    } else {
+        response_last_modified
+    };
+    response
+        .map(str::trim)
+        .is_some_and(|value| !value.is_empty() && value != sent)
+}
+
+/// RB-24: true when a 206 does not repeat the same-kind validator we sent in `If-Range`.
+/// Once any bytes are already on disk (or a remote ZIP index is cached), a missing
+/// response validator cannot prove the server kept the representation, so the range
+/// must not be accepted.
+pub(in crate::core) fn response_validator_missing(
+    sent_validator: Option<&str>,
+    response_etag: Option<&str>,
+    response_last_modified: Option<&str>,
+) -> bool {
+    let Some(sent) = sent_validator.map(str::trim).filter(|v| !v.is_empty()) else {
+        return false;
+    };
+    let is_etag = sent.starts_with('"') || sent.starts_with("W/\"");
+    let response = if is_etag {
+        response_etag
+    } else {
+        response_last_modified
+    };
+    response.is_none_or(|value| value.trim().is_empty())
+}
+
 pub(in crate::core) fn validators_match(meta: &PartMeta, probe: &ProbeResult) -> bool {
     // Only a validator that can actually be used for If-Range may authorize a resume. A weak
     // ETag is not a strong validator; if there is no strong ETag we fall back to Last-Modified.

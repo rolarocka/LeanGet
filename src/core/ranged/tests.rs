@@ -2290,3 +2290,469 @@ fn poisoned_segment_bounds_fail_instead_of_silently_skipping() {
         Err(SegmentErr::Failed(_))
     ));
 }
+
+fn test_download_item(
+    dir: &std::path::Path,
+    id: u64,
+    url: String,
+    filename: &str,
+    total_bytes: Option<u64>,
+    supports_ranges: bool,
+    etag: Option<String>,
+) -> DownloadItem {
+    DownloadItem {
+        id: DownloadId(id),
+        url,
+        filename: filename.to_string(),
+        target_path: dir.join(filename),
+        part_path: dir.join(format!("{filename}.leanget.part")),
+        meta_path: dir.join(format!("{filename}.leanget.meta")),
+        status: DownloadStatus::Downloading,
+        total_bytes,
+        downloaded_bytes: 0,
+        speed_bps: 0,
+        eta_secs: None,
+        supports_ranges,
+        etag,
+        last_modified: None,
+        referrer: None,
+        user_agent: None,
+        cookies: None,
+        had_cookies: false,
+        url_auth_header: None,
+        had_url_auth: false,
+        post_phase: None,
+        post_started_unix: None,
+        created_at_unix: 0,
+        segment_progress: Vec::new(),
+        expected_sha256: None,
+        sha256_verified: None,
+        sha256_error: None,
+        extract_error: None,
+        post_extract_done: false,
+        extracted_dir: None,
+        extracted_dir_identity: None,
+        recycle_pending: false,
+        recycle_error: None,
+    }
+}
+
+#[tokio::test]
+async fn ranged_segment_flush_disk_full_keeps_committed_progress() {
+    let dir = fresh_dir("ranged_flush_disk_full");
+    let part_path = dir.join("payload.bin.leanget.part");
+    let file = Arc::new(
+        fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&part_path)
+            .expect("open part"),
+    );
+    let seg = Arc::new(ActiveSegment {
+        bounds: Mutex::new(SegmentBounds {
+            start: 0,
+            pos: 0,
+            end: 63,
+        }),
+        downloaded: Arc::new(AtomicU64::new(0)),
+        len: Arc::new(AtomicU64::new(64)),
+    });
+    let total_live = Arc::new(AtomicU64::new(0));
+
+    let mut first_chunk = b"0123456789abcdef".to_vec();
+    let done = match flush_segment_buf(&file, &seg, &mut first_chunk, &total_live).await {
+        Ok(done) => done,
+        Err(_) => panic!("first flush should succeed"),
+    };
+    assert!(!done);
+    assert_eq!(seg.bounds.lock().expect("bounds").pos, 16);
+    assert_eq!(seg.downloaded.load(Ordering::Relaxed), 16);
+    assert_eq!(total_live.load(Ordering::Relaxed), 16);
+
+    let _fault =
+        fault_inject::inject_write_faults(&file, vec![fault_inject::WriteFault::Error(112)], None);
+    let mut second_chunk = b"ghijklmnopqrstuv".to_vec();
+    let err = flush_segment_buf(&file, &seg, &mut second_chunk, &total_live).await;
+    assert!(
+        matches!(err, Err(SegmentErr::Failed(_))),
+        "disk full flush must fail"
+    );
+    assert_eq!(seg.bounds.lock().expect("bounds").pos, 16);
+    assert_eq!(seg.downloaded.load(Ordering::Relaxed), 16);
+    assert_eq!(total_live.load(Ordering::Relaxed), 16);
+    assert_eq!(fs::metadata(&part_path).expect("meta").len(), 16);
+
+    drop(file);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn single_stream_write_disk_full_truncates_to_committed_offset() {
+    let dir = fresh_dir("ss_write_disk_full");
+    let part_path = dir.join("payload.bin.leanget.part");
+    let committed = b"0123456789abcdef";
+    let file = Arc::new(
+        fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&part_path)
+            .expect("open part"),
+    );
+    write_all_at(&file, committed, 0).expect("commit initial bytes");
+
+    let _fault = fault_inject::inject_write_faults(
+        &file,
+        vec![
+            fault_inject::WriteFault::Short(6),
+            fault_inject::WriteFault::Error(112),
+        ],
+        None,
+    );
+    let mut write_buf = b"ghijklmnopqrstuv".to_vec();
+    let mut spare_buf = Vec::new();
+    let mut offset = committed.len() as u64;
+    let live_bytes = Arc::new(AtomicU64::new(offset));
+    let mut pending = Some(PendingSingleStreamWrite {
+        bytes: write_buf.len(),
+        handle: spawn_flush_single_stream_buf(&file, &mut write_buf, offset),
+    });
+
+    let err = drain_pending_single_stream_or_truncate(
+        &file,
+        &mut pending,
+        &mut spare_buf,
+        &mut offset,
+        &live_bytes,
+    )
+    .await;
+    assert!(
+        matches!(err, Err(TaskAbort::Failed(_))),
+        "partial write + disk full must fail"
+    );
+    assert_eq!(offset, committed.len() as u64);
+    assert_eq!(live_bytes.load(Ordering::Relaxed), committed.len() as u64);
+    assert_eq!(
+        fs::read(&part_path).expect("read part after truncate"),
+        committed,
+        "failed single-stream write must truncate .part back to committed offset"
+    );
+
+    drop(file);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn single_stream_final_sync_failure_aborts_without_publishing() {
+    let dir = fresh_dir("ss_final_sync_fail");
+    let body = payload(64);
+    let (url, _log, server) = spawn_script_server(chunked_get_handler(64, body)).await;
+    let engine = engine_for(&dir, |_| {});
+    let mut item = test_download_item(&dir, 1, url.clone(), "payload.bin", Some(64), false, None);
+    let part_handle = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&item.part_path)
+        .expect("pre-create part");
+    let _sync_fault = fault_inject::inject_sync_faults(&part_handle, vec![Some(112)], Some(112));
+
+    let resp = reqwest::Client::new().get(&url).send().await.expect("GET");
+    let (_tx, cancel_rx) = watch::channel(StopReason::Running);
+    let live_bytes = Arc::new(AtomicU64::new(0));
+    let res = engine
+        .run_single_stream_from_response(&mut item, resp, &cancel_rx, &live_bytes)
+        .await;
+    assert!(
+        matches!(res, Err(TaskAbort::Failed(ref msg)) if msg.contains("failed to flush")),
+        "expected final sync failure"
+    );
+    assert!(!item.target_path.exists(), "target must not be published");
+
+    drop(part_handle);
+    server.abort();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn ranged_final_sync_failure_returns_unsynced_abort() {
+    let dir = fresh_dir("ranged_final_sync_fail");
+    let body = payload(128);
+    let (url, server) = spawn_mock_server(MockServerConfig {
+        body: Arc::new(Mutex::new(body)),
+        etag: Arc::new(Mutex::new("\"v1\"".to_string())),
+        accept_ranges: true,
+        chunk_delay: Duration::ZERO,
+        range_requests: Arc::new(AtomicUsize::new(0)),
+    })
+    .await;
+    let engine = engine_for(&dir, |_| {});
+    let item = test_download_item(
+        &dir,
+        2,
+        url.clone(),
+        "ranged.bin",
+        Some(128),
+        true,
+        Some("\"v1\"".to_string()),
+    );
+    let probe = ProbeResult {
+        final_url: url.clone(),
+        total_bytes: Some(128),
+        supports_ranges: true,
+        etag: Some("\"v1\"".to_string()),
+        last_modified: None,
+        date: None,
+        content_disposition: None,
+        content_type: None,
+    };
+    let mut meta = PartMeta {
+        url,
+        total_bytes: Some(128),
+        supports_ranges: true,
+        etag: Some("\"v1\"".to_string()),
+        last_modified: None,
+        segments: vec![SegmentState {
+            index: 0,
+            start: 0,
+            end: 127,
+            downloaded: 0,
+        }],
+        integrity: None,
+    };
+    let shared_file = Arc::new(
+        fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&item.part_path)
+            .expect("open part"),
+    );
+    let _sync_fault = fault_inject::inject_sync_faults(&shared_file, vec![Some(112)], Some(112));
+    let expected_dir = crate::io::win32_file::dir_identity(&dir).expect("dir identity");
+    let (_tx, cancel_rx) = watch::channel(StopReason::Running);
+    let context = RangedContext {
+        max_segments: 1,
+        shared_file: Arc::clone(&shared_file),
+        cancel_rx,
+        live_bytes: Arc::new(AtomicU64::new(0)),
+        expected_dir,
+    };
+
+    let res = engine
+        .run_ranged_segments(&item, &probe, &mut meta, context)
+        .await;
+    assert!(
+        matches!(
+            res,
+            Err(RangedOutcome::Abort {
+                abort: TaskAbort::Failed(_),
+                part_synced: false,
+            })
+        ),
+        "ranged final sync failure must abort with part_synced = false"
+    );
+    assert!(!item.target_path.exists(), "target must not be published");
+
+    drop(shared_file);
+    server.abort();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn periodic_meta_flush_skips_save_when_sync_fails() {
+    let dir = fresh_dir("periodic_sync_fail");
+    let part_path = dir.join("payload.bin.leanget.part");
+    let meta_path = dir.join("payload.bin.leanget.meta");
+    let shared_file = Arc::new(
+        fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&part_path)
+            .expect("open part"),
+    );
+    let meta = PartMeta {
+        url: "https://example.invalid/payload.bin".to_string(),
+        total_bytes: Some(128),
+        supports_ranges: true,
+        etag: Some("\"v1\"".to_string()),
+        last_modified: None,
+        segments: vec![SegmentState {
+            index: 0,
+            start: 0,
+            end: 127,
+            downloaded: 64,
+        }],
+        integrity: None,
+    };
+    let _sync_fault = fault_inject::inject_sync_faults(&shared_file, vec![Some(112)], Some(112));
+    let mut saved = false;
+    if sync_part_file(&shared_file).await {
+        saved = save_part_meta_presealed_async(meta_path.clone(), &meta, None).await;
+    }
+    assert!(
+        !saved,
+        "meta save must be skipped when sync_part_file fails"
+    );
+    assert!(
+        !meta_path.exists(),
+        "no .leanget.meta may be written on sync failure"
+    );
+
+    drop(shared_file);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn ranged_dir_swap_skips_meta_save_and_leaves_replacement_empty() {
+    let dir = fresh_dir("ranged_dir_swap");
+    let dir_a = dir.join("dir_a");
+    let dir_b = dir.join("dir_b");
+    fs::create_dir_all(&dir_a).expect("create dir_a");
+    fs::create_dir_all(&dir_b).expect("create dir_b");
+    let work_dir = dir.join("work");
+    std::os::windows::fs::symlink_dir(&dir_a, &work_dir).expect("work -> dir_a");
+
+    // Capture `expected_dir` while `work_dir` resolves to `dir_a`.
+    let expected_dir = crate::io::win32_file::dir_identity(&work_dir).expect("dir_a identity");
+    let body = payload(128);
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("local addr");
+    let url = format!("http://{addr}/ranged.bin");
+
+    let swapped = Arc::new(AtomicBool::new(false));
+    let swapped_srv = Arc::clone(&swapped);
+    let work_dir_srv = work_dir.clone();
+    let dir_b_srv = dir_b.clone();
+    let body_srv = body.clone();
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let mut req_buf = [0u8; 4096];
+            let Ok(n) = socket.read(&mut req_buf).await else {
+                break;
+            };
+            if n == 0 {
+                continue;
+            }
+            if !swapped_srv.swap(true, Ordering::SeqCst) {
+                // Swap `work` from `dir_a` -> `dir_b` on the first range request
+                // while `shared_file` remains open inside `dir_a`.
+                let _ = fs::remove_dir(&work_dir_srv);
+                let _ = std::os::windows::fs::symlink_dir(&dir_b_srv, &work_dir_srv);
+            }
+            let headers = format!(
+                "HTTP/1.1 206 Partial Content\r\n\
+                 Content-Length: {}\r\n\
+                 Content-Range: bytes 0-{}/{}\r\n\
+                 ETag: \"v1\"\r\n\
+                 Connection: close\r\n\r\n",
+                body_srv.len(),
+                body_srv.len() - 1,
+                body_srv.len()
+            );
+            let _ = socket.write_all(headers.as_bytes()).await;
+            let _ = socket.write_all(&body_srv).await;
+            let _ = socket.shutdown().await;
+        }
+    });
+
+    let engine = engine_for(&dir, |_| {});
+    let item = test_download_item(
+        &work_dir,
+        7,
+        url.clone(),
+        "ranged.bin",
+        Some(body.len() as u64),
+        true,
+        Some("\"v1\"".to_string()),
+    );
+    let probe = ProbeResult {
+        final_url: url.clone(),
+        total_bytes: Some(body.len() as u64),
+        supports_ranges: true,
+        etag: Some("\"v1\"".to_string()),
+        last_modified: None,
+        date: None,
+        content_disposition: None,
+        content_type: None,
+    };
+    let mut meta = PartMeta {
+        url,
+        total_bytes: Some(body.len() as u64),
+        supports_ranges: true,
+        etag: Some("\"v1\"".to_string()),
+        last_modified: None,
+        segments: vec![SegmentState {
+            index: 0,
+            start: 0,
+            end: (body.len() - 1) as u64,
+            downloaded: 0,
+        }],
+        integrity: None,
+    };
+    let shared_file = Arc::new(
+        fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&item.part_path)
+            .expect("open part in dir_a"),
+    );
+    let (_tx, cancel_rx) = watch::channel(StopReason::Running);
+    let context = RangedContext {
+        max_segments: 1,
+        shared_file: Arc::clone(&shared_file),
+        cancel_rx,
+        live_bytes: Arc::new(AtomicU64::new(0)),
+        expected_dir,
+    };
+
+    let _ = engine
+        .run_ranged_segments(&item, &probe, &mut meta, context)
+        .await;
+    drop(shared_file);
+    server.abort();
+
+    assert!(
+        swapped.load(Ordering::SeqCst),
+        "directory swap must have fired"
+    );
+    assert_ne!(
+        crate::io::win32_file::dir_identity(&work_dir),
+        Some(expected_dir),
+        "work_dir must now point to dir_b"
+    );
+    assert!(
+        !dir_b.join("ranged.bin.leanget.meta").exists(),
+        "no .leanget.meta may be written into the replacement directory"
+    );
+    assert!(
+        !dir_b.join("ranged.bin").exists(),
+        "nothing may be published into dir_b"
+    );
+    assert_eq!(
+        fs::read_dir(&dir_b).expect("read dir_b").count(),
+        0,
+        "dir_b must remain empty"
+    );
+    assert_eq!(
+        fs::read(dir_a.join("ranged.bin.leanget.part")).expect("dir_a part"),
+        body,
+        "open .part handle must keep writing to dir_a"
+    );
+
+    drop(engine);
+    let _ = fs::remove_dir(&work_dir);
+    let _ = fs::remove_dir_all(&dir);
+}

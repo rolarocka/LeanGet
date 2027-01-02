@@ -678,9 +678,10 @@ impl DownloadEngine {
                 .filter(|parent| !parent.as_os_str().is_empty())
                 .map(Path::to_path_buf)
                 .unwrap_or_else(|| PathBuf::from("."));
-            tokio::task::spawn_blocking(move || crate::io::win32_file::dir_identity(&parent))
-                .await
-                .unwrap_or(None)
+            let captured =
+                tokio::task::spawn_blocking(move || crate::io::win32_file::dir_identity(&parent))
+                    .await;
+            require_expected_dir(captured)?
         };
 
         if meta.supports_ranges && !meta.segments.is_empty() {
@@ -1970,6 +1971,20 @@ fn remove_own_claim_marker(item: &DownloadItem, anchor: &crate::io::win32_file::
 /// target. An ancestor junction swap, a folder rename/delete, or a
 /// placeholder/part swap after the claim therefore fails loudly instead
 /// of publishing or deleting a foreign file.
+fn require_expected_dir(
+    captured: Result<Option<crate::io::win32_file::DirIdentity>, tokio::task::JoinError>,
+) -> Result<crate::io::win32_file::DirIdentity, TaskAbort> {
+    match captured {
+        Ok(Some(identity)) => Ok(identity),
+        Ok(None) => Err(TaskAbort::Failed(
+            "could not verify target folder identity before starting download".to_string(),
+        )),
+        Err(err) => Err(TaskAbort::Failed(format!(
+            "could not verify target folder identity before starting download: {err}"
+        ))),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn finalize_on_disk(
     state: &Mutex<EngineState>,
@@ -1980,7 +1995,7 @@ fn finalize_on_disk(
     final_flush_done: &AtomicBool,
     cancel_rx: &watch::Receiver<StopReason>,
     persist_claimed: &(dyn Fn() + Send + Sync),
-    expected_dir: Option<crate::io::win32_file::DirIdentity>,
+    expected_dir: crate::io::win32_file::DirIdentity,
 ) -> (DownloadItem, Result<(), TaskAbort>) {
     let aborted = || {
         shutting_down.load(Ordering::SeqCst)
@@ -2012,7 +2027,7 @@ fn finalize_on_disk(
             );
         }
     };
-    if expected_dir.is_some_and(|expected| expected != anchor.identity()) {
+    if expected_dir != anchor.identity() {
         crate::io::diag::note(&format!(
             "target folder for download {:?} changed identity during the transfer (renamed, deleted or junction swapped); refusing to publish into the new folder, partial data kept",
             item.id
@@ -2263,8 +2278,7 @@ fn finalize_on_disk(
         .file_name()
         .map(|name| PathBuf::from(anchor.final_path()).join(name))
         .unwrap_or_else(|| item.target_path.clone());
-    let mut rename_result =
-        crate::io::win32_file::rename_via_handle(&part_file, &publish_path, false);
+    let mut rename_result = publish_part_handle(&part_file, &publish_path);
     for wait_ms in [25u64, 50, 75, 100, 150, 200, 300, 400, 500, 700] {
         match &rename_result {
             Ok(()) => break,
@@ -2281,8 +2295,7 @@ fn finalize_on_disk(
                 if aborted() {
                     break;
                 }
-                rename_result =
-                    crate::io::win32_file::rename_via_handle(&part_file, &publish_path, false);
+                rename_result = publish_part_handle(&part_file, &publish_path);
             }
             Err(_) => break,
         }
@@ -2524,6 +2537,52 @@ fn reserved_target_names_in(state: &Mutex<EngineState>, except: DownloadId) -> H
                 .collect()
         })
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod rename_fault_inject {
+    use std::collections::HashMap;
+    use std::fs::File;
+    use std::sync::{Mutex, OnceLock};
+
+    use crate::io::win32_file::{FileObjectIdentity, file_object_identity_of};
+
+    fn rules() -> &'static Mutex<HashMap<FileObjectIdentity, i32>> {
+        static RULES: OnceLock<Mutex<HashMap<FileObjectIdentity, i32>>> = OnceLock::new();
+        RULES.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    pub(super) struct RenameFaultGuard {
+        id: FileObjectIdentity,
+    }
+
+    impl Drop for RenameFaultGuard {
+        fn drop(&mut self) {
+            let mut guard = rules().lock().unwrap_or_else(|e| e.into_inner());
+            guard.remove(&self.id);
+        }
+    }
+
+    pub(super) fn inject_rename_error(file: &File, raw_os_error: i32) -> RenameFaultGuard {
+        let id = file_object_identity_of(file).expect("file object identity for rename fault");
+        let mut guard = rules().lock().unwrap_or_else(|e| e.into_inner());
+        guard.insert(id, raw_os_error);
+        RenameFaultGuard { id }
+    }
+
+    pub(super) fn take_fault(file: &File) -> Option<i32> {
+        let id = file_object_identity_of(file).ok()?;
+        let guard = rules().lock().unwrap_or_else(|e| e.into_inner());
+        guard.get(&id).copied()
+    }
+}
+
+fn publish_part_handle(part_file: &File, publish_path: &Path) -> std::io::Result<()> {
+    #[cfg(test)]
+    if let Some(code) = rename_fault_inject::take_fault(part_file) {
+        return Err(std::io::Error::from_raw_os_error(code));
+    }
+    crate::io::win32_file::rename_via_handle(part_file, publish_path, false)
 }
 
 #[cfg(test)]

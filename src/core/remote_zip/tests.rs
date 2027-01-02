@@ -1651,9 +1651,9 @@ fn preview_next_free_skips_taken_runs_and_keeps_gaps_free() {
 // PREVCACHE-001: the pure decision behind the one-byte revalidation probe.
 #[test]
 fn revalidation_unchanged_requires_a_confirming_identity() {
-    // Validator cached: a 206 to If-Range confirms even without probe headers,
-    // but a differing probe validator/total is a changed archive.
-    assert!(revalidation_unchanged(Some("v1"), Some(10), None, None));
+    // Validator cached: the 206 probe must echo the same validator; a missing
+    // or differing validator or differing total is a changed archive.
+    assert!(!revalidation_unchanged(Some("v1"), Some(10), None, None));
     assert!(revalidation_unchanged(
         Some("v1"),
         None,
@@ -1705,6 +1705,26 @@ fn claim_write_target_dedupes_and_creates_the_placeholder() {
 // LG-R20-001: a symlinked destination-root component below the trusted base
 // refuses the entry before anything is written.
 #[cfg(unix)]
+fn create_dir_symlink(target: &std::path::Path, link: &std::path::Path) -> std::io::Result<()> {
+    std::os::unix::fs::symlink(target, link)
+}
+
+#[cfg(windows)]
+fn create_dir_symlink(target: &std::path::Path, link: &std::path::Path) -> std::io::Result<()> {
+    std::os::windows::fs::symlink_dir(target, link)
+}
+
+#[cfg(unix)]
+fn remove_dir_symlink(link: &std::path::Path) {
+    let _ = std::fs::remove_file(link);
+}
+
+#[cfg(windows)]
+fn remove_dir_symlink(link: &std::path::Path) {
+    let _ = std::fs::remove_dir(link);
+}
+
+#[cfg(any(unix, windows))]
 #[test]
 fn a_symlinked_dest_root_is_refused_before_writing() {
     let dir = temp_zip_dir("ziproot_refuse");
@@ -1712,7 +1732,7 @@ fn a_symlinked_dest_root_is_refused_before_writing() {
     let outside = dir.join("outside");
     std::fs::create_dir_all(&base).expect("base");
     std::fs::create_dir_all(&outside).expect("outside");
-    std::os::unix::fs::symlink(&outside, base.join("stem")).expect("stem link");
+    create_dir_symlink(&outside, &base.join("stem")).expect("stem link");
     let root = base.join("stem");
     let mut crc = flate2::Crc::new();
     crc.update(b"abcd");
@@ -1734,7 +1754,43 @@ fn a_symlinked_dest_root_is_refused_before_writing() {
         0,
         "nothing may be written through a reparse dest root"
     );
-    let _ = std::fs::remove_file(base.join("stem"));
+    remove_dir_symlink(&base.join("stem"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn a_symlinked_dest_subdir_is_refused_before_writing() {
+    let dir = temp_zip_dir("zipsub_refuse");
+    let base = dir.join("base");
+    let root = base.join("stem");
+    let outside = dir.join("outside");
+    std::fs::create_dir_all(&root).expect("root");
+    std::fs::create_dir_all(&outside).expect("outside");
+    let sub = root.join("sub");
+    create_dir_symlink(&outside, &sub).expect("sub link");
+
+    let mut crc = flate2::Crc::new();
+    crc.update(b"abcd");
+    let entry = stored_entry("sub/x.txt", crc.sum());
+    let (tx, rx) = mpsc::channel(2);
+    tx.try_send(Ok(bytes::Bytes::from_static(b"abcd")))
+        .expect("send");
+    drop(tx);
+    let (_cancel_tx, cancel) = watch::channel(());
+    let result =
+        write_entry_from_stream(&entry, &root, &base, sub.join("x.txt"), None, rx, &cancel);
+    assert!(
+        matches!(result, Err(RemoteZipError::Write(..))),
+        "{result:?}"
+    );
+    assert!(!outside.join("x.txt").exists());
+    assert_eq!(
+        std::fs::read_dir(&outside).expect("outside").count(),
+        0,
+        "nothing may be written through a reparse subdirectory"
+    );
+    remove_dir_symlink(&sub);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1812,5 +1868,251 @@ fn selectable_and_preview_reason_never_disagree_on_mutated_entries() {
             inherent_unselectable_reason(&entry).is_none(),
             "disagreement for {entry:?}"
         );
+    }
+}
+
+fn build_stored_single_file_zip(name: &str, payload: &[u8]) -> Vec<u8> {
+    let mut buf = Cursor::new(Vec::new());
+    {
+        let mut writer = ZipWriter::new(&mut buf);
+        let stored =
+            SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+        writer.start_file(name, stored).unwrap();
+        writer.write_all(payload).unwrap();
+        writer.finish().unwrap();
+    }
+    buf.into_inner()
+}
+
+#[tokio::test]
+async fn remote_zip_rejects_206_without_echoed_validator_on_same_size_swap() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let archive_a = build_stored_single_file_zip("payload.txt", b"AAAAAAAAAAAAAAAA");
+    let archive_b = build_stored_single_file_zip("payload.txt", b"BBBBBBBBBBBBBBBB");
+    assert_eq!(archive_a.len(), archive_b.len());
+
+    let swapped = Arc::new(AtomicBool::new(false));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_swapped = Arc::clone(&swapped);
+    let server_a = archive_a.clone();
+    let server_b = archive_b.clone();
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let mut buf = vec![0u8; 4096];
+            let Ok(n) = stream.read(&mut buf).await else {
+                continue;
+            };
+            if n == 0 {
+                continue;
+            }
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let is_swapped = server_swapped.load(Ordering::SeqCst);
+            let body_src = if is_swapped { &server_b } else { &server_a };
+            let total = body_src.len() as u64;
+            let mut start = 0u64;
+            let mut end = total - 1;
+            let mut has_range = false;
+            for line in req.lines() {
+                if let Some(val) = line
+                    .strip_prefix("Range: bytes=")
+                    .or_else(|| line.strip_prefix("range: bytes="))
+                {
+                    has_range = true;
+                    let val = val.trim();
+                    if let Some(suffix) = val.strip_prefix('-') {
+                        let count: u64 = suffix.parse().unwrap_or(1);
+                        start = total.saturating_sub(count);
+                        end = total - 1;
+                    } else if let Some((s, e)) = val.split_once('-') {
+                        start = s.parse().unwrap_or(0);
+                        end = e.parse().unwrap_or(total - 1).min(total - 1);
+                    }
+                }
+            }
+            let slice = if has_range {
+                &body_src[start as usize..=end as usize]
+            } else {
+                &body_src[..]
+            };
+            // Before swap: echo ETag "v1". After swap: ignore If-Range and omit ETag.
+            let etag_header = if is_swapped { "" } else { "ETag: \"v1\"\r\n" };
+            let response = if has_range {
+                format!(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{total}\r\n{etag_header}Content-Length: {}\r\nConnection: close\r\n\r\n",
+                    slice.len()
+                )
+            } else {
+                format!(
+                    "HTTP/1.1 200 OK\r\nAccept-Ranges: bytes\r\n{etag_header}Content-Length: {}\r\nConnection: close\r\n\r\n",
+                    slice.len()
+                )
+            };
+            let _ = stream.write_all(response.as_bytes()).await;
+            let _ = stream.write_all(slice).await;
+            let _ = stream.shutdown().await;
+        }
+    });
+
+    let url = format!("http://{addr}/archive.zip");
+    let client = reqwest::Client::new();
+    let headers = reqwest::header::HeaderMap::new();
+    let (_tx, cancel) = watch::channel(());
+
+    let index = inspect_remote_zip(&client, &url, &headers, &cancel)
+        .await
+        .expect("initial inspect of archive A");
+    assert_eq!(index.validator.as_deref(), Some("\"v1\""));
+    assert_eq!(index.total_bytes, Some(archive_a.len() as u64));
+
+    // Replace A with same-size B; server ignores If-Range and omits validator on 206.
+    swapped.store(true, Ordering::SeqCst);
+
+    let reval = revalidate_remote_zip(
+        &client,
+        &url,
+        &headers,
+        &cancel,
+        index.validator.as_deref(),
+        index.total_bytes,
+    )
+    .await;
+    assert!(
+        matches!(reval, Err(RemoteZipError::ArchiveChanged)),
+        "revalidate must reject 206 without echoed validator: {reval:?}"
+    );
+
+    let out_dir = std::env::temp_dir().join(format!("leanget_rzip_no_echo_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&out_dir);
+    std::fs::create_dir_all(&out_dir).unwrap();
+    let extract = extract_entry(
+        &client,
+        &url,
+        &headers,
+        &index.entries[0],
+        ExtractDestination {
+            root: &out_dir,
+            trusted_base: out_dir.parent().unwrap(),
+            zone: None,
+        },
+        index.validator.as_deref(),
+        index.total_bytes,
+        &cancel,
+    )
+    .await;
+    assert!(
+        matches!(extract, Err(RemoteZipError::ArchiveChanged)),
+        "extract must reject 206 without echoed validator: {extract:?}"
+    );
+    let remaining: Vec<_> = std::fs::read_dir(&out_dir)
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert!(
+        remaining.is_empty(),
+        "nothing may be published to destination dir: {remaining:?}"
+    );
+
+    server.abort();
+    let _ = std::fs::remove_dir_all(&out_dir);
+}
+
+#[test]
+fn remote_zip_decompress_survives_mutated_deflate_corpus() {
+    use std::io::Write;
+
+    struct FuzzRng(u64);
+    impl FuzzRng {
+        fn new(seed: u64) -> Self {
+            Self(seed | 1)
+        }
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n.max(1) as u64) as usize
+        }
+        fn byte(&mut self) -> u8 {
+            (self.next() >> 24) as u8
+        }
+    }
+
+    let plain = b"LeanGet remote ZIP decompress fuzz payload!";
+    let mut encoder =
+        flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder.write_all(plain).expect("deflate write");
+    let valid_deflate = encoder.finish().expect("deflate finish");
+    let seeds: Vec<(u16, Vec<u8>)> = vec![
+        (METHOD_DEFLATE, valid_deflate),
+        (METHOD_STORED, plain.to_vec()),
+        (METHOD_DEFLATE, vec![0xFF, 0x00, 0xAB, 0xCD, 0x12]),
+    ];
+
+    let iters = std::env::var("LEANGET_FUZZ_ITERS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(500);
+    let mut rng = FuzzRng::new(0xD3F1_A7E0);
+    for i in 0..iters {
+        let (method, seed) = &seeds[i % seeds.len()];
+        let mut mutant = seed.clone();
+        if mutant.is_empty() {
+            mutant.push(rng.byte());
+        }
+        let steps = 1 + rng.below(6);
+        for _ in 0..steps {
+            match rng.below(4) {
+                0 => {
+                    let idx = rng.below(mutant.len());
+                    mutant[idx] ^= 1 << rng.below(8);
+                }
+                1 => {
+                    let idx = rng.below(mutant.len());
+                    mutant[idx] = rng.byte();
+                }
+                2 => {
+                    let idx = rng.below(mutant.len() + 1);
+                    mutant.insert(idx, rng.byte());
+                }
+                _ if mutant.len() > 1 => {
+                    let idx = rng.below(mutant.len());
+                    mutant.remove(idx);
+                }
+                _ => {}
+            }
+            if mutant.len() > 512 {
+                mutant.truncate(512);
+            }
+        }
+
+        let uncompressed_budget = 64 + (rng.below(193) as u64);
+        let entry = RemoteZipEntry {
+            name: "fuzz.bin".into(),
+            compressed_size: mutant.len() as u64,
+            uncompressed_size: uncompressed_budget,
+            is_dir: false,
+            is_symlink: false,
+            is_non_file: false,
+            method: *method,
+            local_header_offset: 0,
+            flags: 0,
+            crc32: 0,
+        };
+        if let Ok(out) = decompress_entry(&entry, &mutant) {
+            assert_eq!(out.len() as u64, entry.uncompressed_size);
+        }
     }
 }

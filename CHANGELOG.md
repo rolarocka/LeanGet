@@ -10,6 +10,21 @@ entries.
 
 ## [Unreleased]
 
+## [1.3.0] - 2027-01-02
+
+### Security
+- **Mandatory directory identity:** `expected_dir` is now a required `DirIdentity` across `RangedContext`, meta saves, and `finalize_on_disk` (`task.rs`/`ranged.rs`); failing to capture it at start aborts cleanly instead of continuing unchecked.
+- **Strict Remote ZIP `206` validator echo:** Remote ZIP now shares the `core::http` validator-echo helpers with `ranged.rs`, rejecting `206` responses that omit or alter the validator sent in `If-Range` with `ArchiveChanged`.
+- **Owned temp-file cleanup namespace:** `atomic_fs.rs` now uses `<file_name>.leanget-tmp.<pid>.<seq>` and restricts stale-temp sweeps strictly to that namespace.
+
+### Testing
+- **Zero-overhead fault injection:** added `#[cfg(test)]` `FileObjectIdentity`-scoped seams with RAII guards covering short writes, `WriteZero`, `ERROR_DISK_FULL` (`112`) on ranged and single-stream writes, periodic/final sync failures, and final rename failures.
+- **Windows FS race tests:** added deterministic tests for directory-symlink swaps, mid-ranged directory swaps, symlinked `.part` files, exclusively locked `.part` files without abort, and Remote ZIP reparse-point root/subdirectory refusal on Windows.
+- **Expanded parser fuzzing:** extended deterministic fuzz corpora (configurable via `LEANGET_FUZZ_ITERS`) for HTTP headers (`Content-Range`, `ETag`/validators, `Retry-After`), `PartMeta`/segment partitions, ZIP64 extra fields, and `decompress_entry`.
+
+### Documentation
+- Corrected write-buffer size to `512 KiB` in `README.md` and `AGENTS.md`, and synced `docs/SECURITY-REVIEW.md` and `docs/WINDOWS-VERIFICATION.md` with the current automated hardening coverage and remaining manual checks.
+
 ## [1.2.2] - 2027-01-01
 
 ### Security

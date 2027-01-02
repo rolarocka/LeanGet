@@ -353,6 +353,7 @@ async fn finalize_abort_during_rename_backoff_returns_paused_and_keeps_part() {
         std::thread::sleep(Duration::from_millis(1));
     }
     let (_tx, running_rx) = watch::channel(StopReason::Running);
+    let expected_dir = crate::io::win32_file::dir_identity(&dir).expect("dir identity");
     let (_returned, result) = finalize_on_disk(
         &engine.state,
         item,
@@ -362,7 +363,7 @@ async fn finalize_abort_during_rename_backoff_returns_paused_and_keeps_part() {
         &final_flush_done,
         &running_rx,
         &|| {},
-        None,
+        expected_dir,
     );
     release_holder.store(true, Ordering::SeqCst);
     holder.join().expect("holder thread");
@@ -2289,6 +2290,7 @@ async fn finalize_on_disk_keeps_meta_on_metadata_error() {
     let power_firing = Arc::new(AtomicBool::new(false));
     let final_flush_done = Arc::new(AtomicBool::new(false));
     let (_tx, running_rx) = watch::channel(StopReason::Running);
+    let expected_dir = crate::io::win32_file::dir_identity(&dir).expect("dir identity");
     let (_returned, result) = finalize_on_disk(
         &engine.state,
         item,
@@ -2298,7 +2300,7 @@ async fn finalize_on_disk_keeps_meta_on_metadata_error() {
         &final_flush_done,
         &running_rx,
         &|| {},
-        None,
+        expected_dir,
     );
     match result {
         Err(TaskAbort::Failed(msg)) => assert!(
@@ -2423,6 +2425,7 @@ async fn finalize_with_pause_claimed_publishes_nothing_and_keeps_part() {
     let power_firing = Arc::new(AtomicBool::new(false));
     let final_flush_done = Arc::new(AtomicBool::new(false));
     let (_tx, pause_rx) = watch::channel(StopReason::Pause);
+    let expected_dir = crate::io::win32_file::dir_identity(&dir).expect("dir identity");
     let (_returned, result) = finalize_on_disk(
         &engine.state,
         item,
@@ -2432,7 +2435,7 @@ async fn finalize_with_pause_claimed_publishes_nothing_and_keeps_part() {
         &final_flush_done,
         &pause_rx,
         &|| {},
-        None,
+        expected_dir,
     );
     assert!(
         matches!(result, Err(TaskAbort::Paused)),
@@ -2484,6 +2487,7 @@ async fn finalize_pause_claimed_after_claim_publishes_nothing_and_keeps_part() {
     let (pause_tx, pause_rx) = watch::channel(StopReason::Running);
     let state = Arc::clone(&engine.state);
     let state_guard = engine.state.lock().expect("hold state lock");
+    let expected_dir = crate::io::win32_file::dir_identity(&dir).expect("dir identity");
     let finalize = std::thread::spawn(move || {
         finalize_on_disk(
             &state,
@@ -2494,7 +2498,7 @@ async fn finalize_pause_claimed_after_claim_publishes_nothing_and_keeps_part() {
             &final_flush_done,
             &pause_rx,
             &|| {},
-            None,
+            expected_dir,
         )
     });
     // Give the finalize thread ample time to pass the initial checkpoint and
@@ -2593,6 +2597,7 @@ async fn finalize_persists_deduped_target_before_rename() {
     let power_firing = Arc::new(AtomicBool::new(false));
     let final_flush_done = Arc::new(AtomicBool::new(false));
     let (_tx, running_rx) = watch::channel(StopReason::Running);
+    let expected_dir = crate::io::win32_file::dir_identity(&dir).expect("dir identity");
     let (returned, result) = finalize_on_disk(
         &engine.state,
         item,
@@ -2602,7 +2607,7 @@ async fn finalize_persists_deduped_target_before_rename() {
         &final_flush_done,
         &running_rx,
         &hook,
-        None,
+        expected_dir,
     );
     assert!(result.is_ok(), "finalize must succeed");
     assert_eq!(returned.target_path, deduped_path);
@@ -2674,6 +2679,287 @@ async fn recycle_is_skipped_when_cancelled_after_extract_persist() {
         dir.join("bundle.zip").exists(),
         "archive must be kept when the cancel lands before the recycle"
     );
+    drop(engine);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn require_expected_dir_fails_cleanly_on_missing_dir_or_join_error() {
+    let dir = fresh_dir("require_expected_dir");
+    let missing = dir.join("does-not-exist");
+    let target = missing.join("payload.bin");
+    let meta = missing.join("payload.bin.leanget.meta");
+
+    let missing_result = require_expected_dir(Ok(crate::io::win32_file::dir_identity(&missing)));
+    assert!(
+        matches!(missing_result, Err(TaskAbort::Failed(_))),
+        "missing target folder identity must abort cleanly"
+    );
+    assert!(!target.exists(), "no target file may be published");
+    assert!(!meta.exists(), "no inconsistent meta file may be written");
+
+    let join_err = tokio::task::spawn_blocking(|| -> Option<crate::io::win32_file::DirIdentity> {
+        panic!("simulated blocking pool failure");
+    })
+    .await;
+    let join_result = require_expected_dir(join_err);
+    assert!(
+        matches!(join_result, Err(TaskAbort::Failed(_))),
+        "join error while capturing dir identity must abort cleanly"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn finalize_on_disk_disk_full_rename_cleans_claim_and_keeps_part() {
+    let dir = fresh_dir("finalize_disk_full_rename");
+    let engine = engine_for(&dir, |_| {});
+    let mut item = item_for_hash("payload.bin");
+    item.target_path = dir.join("payload.bin");
+    item.part_path = dir.join("payload.bin.leanget.part");
+    item.meta_path = dir.join("payload.bin.leanget.meta");
+    item.total_bytes = Some(16);
+    let target_path = item.target_path.clone();
+    let part_path = item.part_path.clone();
+    let meta_path = item.meta_path.clone();
+    let marker = DownloadEngine::claim_marker_for(&target_path);
+
+    let part_bytes = b"complete payload";
+    fs::write(&part_path, part_bytes).expect("write part");
+    fs::write(&meta_path, b"meta").expect("write meta");
+    let part_handle = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&part_path)
+        .expect("open part for fault registration");
+    let _rename_fault = rename_fault_inject::inject_rename_error(&part_handle, 112);
+
+    let shutting_down = Arc::new(AtomicBool::new(false));
+    let power_firing = Arc::new(AtomicBool::new(false));
+    let final_flush_done = Arc::new(AtomicBool::new(false));
+    let (_tx, running_rx) = watch::channel(StopReason::Running);
+    let expected_dir = crate::io::win32_file::dir_identity(&dir).expect("dir identity");
+
+    let (_returned, result) = finalize_on_disk(
+        &engine.state,
+        item,
+        false,
+        &shutting_down,
+        &power_firing,
+        &final_flush_done,
+        &running_rx,
+        &|| {},
+        expected_dir,
+    );
+    assert!(
+        matches!(result, Err(TaskAbort::Failed(_))),
+        "ERROR_DISK_FULL on final rename must return TaskAbort::Failed"
+    );
+    assert!(!target_path.exists(), "target file must not be published");
+    assert!(
+        !marker.exists(),
+        "claim marker must be cleaned up on rename failure"
+    );
+    assert_eq!(
+        fs::read(&part_path).expect("part read"),
+        part_bytes,
+        ".part must stay intact after rename failure"
+    );
+    assert!(
+        meta_path.exists(),
+        ".meta must stay intact after rename failure"
+    );
+
+    drop(part_handle);
+    drop(engine);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn finalize_on_disk_refuses_repointed_dir_symlink() {
+    let dir = fresh_dir("finalize_dir_symlink_swap");
+    let dir_a = dir.join("dir_a");
+    let dir_b = dir.join("dir_b");
+    fs::create_dir_all(&dir_a).expect("create dir_a");
+    fs::create_dir_all(&dir_b).expect("create dir_b");
+    let link = dir.join("link");
+    std::os::windows::fs::symlink_dir(&dir_a, &link).expect("link -> dir_a");
+
+    let engine = engine_for(&dir, |_| {});
+    let mut item = item_for_hash("payload.bin");
+    item.target_path = link.join("payload.bin");
+    item.part_path = link.join("payload.bin.leanget.part");
+    item.meta_path = link.join("payload.bin.leanget.meta");
+    item.total_bytes = Some(16);
+    let part_bytes = b"complete payload";
+    fs::write(&item.part_path, part_bytes).expect("write part");
+    fs::write(&item.meta_path, b"meta").expect("write meta");
+
+    // Capture the expected identity while `link` still resolves to `dir_a`.
+    let expected_dir = crate::io::win32_file::dir_identity(&link).expect("dir_a identity");
+    // Repoint `link` to `dir_b` before finalize runs.
+    fs::remove_dir(&link).expect("remove link");
+    std::os::windows::fs::symlink_dir(&dir_b, &link).expect("repoint link -> dir_b");
+    assert_ne!(
+        crate::io::win32_file::dir_identity(&link),
+        Some(expected_dir),
+        "repointed link must have a distinct directory identity"
+    );
+
+    let shutting_down = Arc::new(AtomicBool::new(false));
+    let power_firing = Arc::new(AtomicBool::new(false));
+    let final_flush_done = Arc::new(AtomicBool::new(false));
+    let (_tx, running_rx) = watch::channel(StopReason::Running);
+
+    let (_returned, result) = finalize_on_disk(
+        &engine.state,
+        item,
+        false,
+        &shutting_down,
+        &power_firing,
+        &final_flush_done,
+        &running_rx,
+        &|| {},
+        expected_dir,
+    );
+    assert!(
+        matches!(result, Err(TaskAbort::Failed(_))),
+        "repointed dir symlink must abort finalize with Failed"
+    );
+    assert!(
+        !dir_b.join("payload.bin").exists(),
+        "nothing may be published into dir_b"
+    );
+    assert_eq!(
+        fs::read_dir(&dir_b).expect("read dir_b").count(),
+        0,
+        "dir_b must stay completely empty"
+    );
+    assert_eq!(
+        fs::read(dir_a.join("payload.bin.leanget.part")).expect("read dir_a part"),
+        part_bytes,
+        "dir_a .part must remain intact"
+    );
+
+    drop(engine);
+    let _ = fs::remove_dir(&link);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn finalize_on_disk_refuses_symlinked_part_file() {
+    let dir = fresh_dir("finalize_part_symlink");
+    let victim_dir = dir.join("victim");
+    fs::create_dir_all(&victim_dir).expect("create victim dir");
+    let victim = victim_dir.join("secret.txt");
+    let victim_bytes = b"do not touch or rename me";
+    fs::write(&victim, victim_bytes).expect("write victim");
+
+    let engine = engine_for(&dir, |_| {});
+    let mut item = item_for_hash("payload.bin");
+    item.target_path = dir.join("payload.bin");
+    item.part_path = dir.join("payload.bin.leanget.part");
+    item.meta_path = dir.join("payload.bin.leanget.meta");
+    item.total_bytes = Some(victim_bytes.len() as u64);
+    let target_path = item.target_path.clone();
+    let part_path = item.part_path.clone();
+    let marker = DownloadEngine::claim_marker_for(&target_path);
+
+    std::os::windows::fs::symlink_file(&victim, &part_path).expect("plant file symlink");
+    let expected_dir = crate::io::win32_file::dir_identity(&dir).expect("dir identity");
+
+    let shutting_down = Arc::new(AtomicBool::new(false));
+    let power_firing = Arc::new(AtomicBool::new(false));
+    let final_flush_done = Arc::new(AtomicBool::new(false));
+    let (_tx, running_rx) = watch::channel(StopReason::Running);
+
+    let (_returned, result) = finalize_on_disk(
+        &engine.state,
+        item,
+        false,
+        &shutting_down,
+        &power_firing,
+        &final_flush_done,
+        &running_rx,
+        &|| {},
+        expected_dir,
+    );
+    assert!(
+        matches!(result, Err(TaskAbort::Failed(_))),
+        "symlinked .part must abort finalize with Failed"
+    );
+    assert_eq!(
+        fs::read(&victim).expect("victim read"),
+        victim_bytes,
+        "victim file must remain untouched and in place"
+    );
+    assert!(!target_path.exists(), "target file must not be published");
+    assert!(!marker.exists(), "claim marker must be cleaned up");
+
+    drop(engine);
+    let _ = fs::remove_file(&part_path);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn finalize_on_disk_exclusively_locked_part_without_abort_fails() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let dir = fresh_dir("finalize_locked_no_abort");
+    let engine = engine_for(&dir, |_| {});
+    let mut item = item_for_hash("payload.bin");
+    item.target_path = dir.join("payload.bin");
+    item.part_path = dir.join("payload.bin.leanget.part");
+    item.meta_path = dir.join("payload.bin.leanget.meta");
+    item.total_bytes = Some(16);
+    let target_path = item.target_path.clone();
+    let part_path = item.part_path.clone();
+    let meta_path = item.meta_path.clone();
+    let marker = DownloadEngine::claim_marker_for(&target_path);
+
+    let part_bytes = b"complete payload";
+    fs::write(&part_path, part_bytes).expect("write part");
+    fs::write(&meta_path, b"meta").expect("write meta");
+
+    // Hold `.part` exclusively with no abort flag set across the full retry backoff.
+    let lock_handle = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(&part_path)
+        .expect("hold part exclusively");
+    let expected_dir = crate::io::win32_file::dir_identity(&dir).expect("dir identity");
+
+    let shutting_down = Arc::new(AtomicBool::new(false));
+    let power_firing = Arc::new(AtomicBool::new(false));
+    let final_flush_done = Arc::new(AtomicBool::new(false));
+    let (_tx, running_rx) = watch::channel(StopReason::Running);
+
+    let (_returned, result) = finalize_on_disk(
+        &engine.state,
+        item,
+        false,
+        &shutting_down,
+        &power_firing,
+        &final_flush_done,
+        &running_rx,
+        &|| {},
+        expected_dir,
+    );
+    drop(lock_handle);
+
+    assert!(
+        matches!(result, Err(TaskAbort::Failed(_))),
+        "exclusively locked .part without abort must return Failed"
+    );
+    assert!(!target_path.exists(), "target file must not be published");
+    assert!(!marker.exists(), "claim marker must be cleaned up");
+    assert_eq!(
+        fs::read(&part_path).expect("part read"),
+        part_bytes,
+        ".part must stay intact"
+    );
+    assert!(meta_path.exists(), ".meta must stay intact");
+
     drop(engine);
     let _ = fs::remove_dir_all(&dir);
 }

@@ -216,7 +216,7 @@ fn is_reparse_metadata(meta: &fs::Metadata) -> bool {
     meta.file_type().is_symlink() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
 }
 
-/// Best-effort, once per target (bounded): removes `<file_name>.tmp.*` siblings that a crashed
+/// Best-effort, once per target (bounded): removes `<file_name>.leanget-tmp.*` siblings that a crashed
 /// earlier run left behind. Only files older than [`STALE_TMP_AGE`] are touched.
 fn sweep_stale_tmp_files(path: &Path, file_name: &str) {
     let swept = SWEPT_TARGETS.get_or_init(|| Mutex::new(HashSet::new()));
@@ -239,7 +239,7 @@ fn sweep_stale_tmp_files(path: &Path, file_name: &str) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
-    let prefix = format!("{file_name}.tmp.");
+    let prefix = format!("{file_name}.leanget-tmp.");
     let now = SystemTime::now();
     for entry in entries.flatten().take(MAX_SWEEP_DIR_ENTRIES) {
         let entry_name = entry.file_name();
@@ -247,8 +247,9 @@ fn sweep_stale_tmp_files(path: &Path, file_name: &str) {
         let Some(suffix) = entry_name.strip_prefix(prefix.as_str()) else {
             continue;
         };
-        // RB-07: only our own `<name>.tmp.<pid>.<seq>` files are candidates. Another
-        // application's `<name>.tmp.<anything>` in the same (possibly shared) folder must
+        // RB-07: only LeanGet's own `<name>.leanget-tmp.<pid>.<seq>` files are
+        // candidates. Another application's `<name>.tmp.<pid>.<seq>` or
+        // `<name>.tmp.<anything>` in the same (possibly shared) folder must
         // never be deleted by LeanGet.
         let mut parts = suffix.split('.');
         let (Some(pid), Some(seq)) = (parts.next(), parts.next()) else {
@@ -768,7 +769,7 @@ where
     // sequence and retry instead of following the link.
     let mut attempt = 0u32;
     let (tmp_path, mut file) = loop {
-        let candidate = path.with_file_name(format!("{file_name}.tmp.{pid}.{seq}"));
+        let candidate = path.with_file_name(format!("{file_name}.leanget-tmp.{pid}.{seq}"));
         match OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -1695,7 +1696,7 @@ mod tests {
             tmp_was_written = fs::read(tmp).is_ok_and(|bytes| bytes == b"payload")
                 && tmp
                     .file_name()
-                    .is_some_and(|name| name.to_string_lossy().contains(".tmp."));
+                    .is_some_and(|name| name.to_string_lossy().contains(".leanget-tmp."));
             Ok(())
         })
         .expect("write");
@@ -1825,24 +1826,30 @@ mod tests {
         fs::create_dir_all(&dir).expect("mkdir");
         let target = dir.join("state.toml");
 
-        let stale = dir.join("state.toml.tmp.99999.1");
-        let fresh = dir.join("state.toml.tmp.99998.2");
+        let stale = dir.join("state.toml.leanget-tmp.99999.1");
+        let fresh = dir.join("state.toml.leanget-tmp.99998.2");
         let foreign_tmp = dir.join("state.toml.tmp.user-backup");
-        let unrelated = dir.join("other.toml.tmp.99999.1");
-        for p in [&stale, &fresh, &foreign_tmp, &unrelated] {
+        let foreign_pid_tmp = dir.join("state.toml.tmp.99999.1");
+        let unrelated = dir.join("other.toml.leanget-tmp.99999.1");
+        for p in [&stale, &fresh, &foreign_tmp, &foreign_pid_tmp, &unrelated] {
             fs::write(p, b"partial").expect("seed tmp");
         }
         set_age(&stale, Duration::from_secs(3 * 3600));
         set_age(&foreign_tmp, Duration::from_secs(3 * 3600));
+        set_age(&foreign_pid_tmp, Duration::from_secs(3 * 3600));
         set_age(&unrelated, Duration::from_secs(3 * 3600));
 
         write_atomic(&target, b"x = 1\n").expect("write");
 
-        assert!(!stale.exists(), "stale tmp should be removed");
+        assert!(!stale.exists(), "stale LeanGet tmp should be removed");
         assert!(fresh.exists(), "a recent tmp may belong to a live writer");
         assert!(
             foreign_tmp.exists(),
-            "a tmp name that is not our <pid>.<seq> shape must never be removed"
+            "a tmp name that is not our .leanget-tmp.<pid>.<seq> shape must never be removed"
+        );
+        assert!(
+            foreign_pid_tmp.exists(),
+            "a foreign .tmp.<pid>.<seq> file from another app must never be removed"
         );
         assert!(
             unrelated.exists(),
@@ -1853,7 +1860,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    // P3-1: a planted symlink under our `<name>.tmp.<pid>.<seq>` shape must
+    // P3-1: a planted symlink under our `<name>.leanget-tmp.<pid>.<seq>` shape must
     // survive the stale-tmp sweep (age judged on the link itself, not its
     // target), while a genuinely stale regular tmp next to it is still swept.
     #[test]
@@ -1867,7 +1874,7 @@ mod tests {
         let victim = dir.join("victim.bin");
         fs::write(&victim, b"victim").expect("seed victim");
         set_age(&victim, Duration::from_secs(3 * 3600));
-        let link = dir.join("state.toml.tmp.99997.3");
+        let link = dir.join("state.toml.leanget-tmp.99997.3");
         std::os::windows::fs::symlink_file(&victim, &link).expect("plant symlink");
         // R12: age the link itself (nofollow — plain `set_age` would follow to
         // the victim), so the link's survival can only be attributed to the
@@ -1888,7 +1895,7 @@ mod tests {
             link_age >= STALE_TMP_AGE,
             "planted link itself must be aged past the sweep threshold (aged {link_age:?})"
         );
-        let stale = dir.join("state.toml.tmp.99996.4");
+        let stale = dir.join("state.toml.leanget-tmp.99996.4");
         fs::write(&stale, b"partial").expect("seed tmp");
         set_age(&stale, Duration::from_secs(3 * 3600));
 

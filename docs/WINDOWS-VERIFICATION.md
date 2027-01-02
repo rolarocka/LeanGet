@@ -1,6 +1,6 @@
 # Windows-only verification checklist: update, tray, IPC/DACL
 
-Status: **PARTIALLY VERIFIED on Windows 11 (updated 2027-01-01; covers `9f0549a` host checks, `v0.1.12`/`v0.1.13` Windows Sandbox runs, `v0.1.14` release provenance, `87a96cf` CI/smoke gates, and `v1.2.1` PC gates in section 13).**
+Status: **PARTIALLY VERIFIED on Windows 11 (updated 2027-01-02; covers `9f0549a` host checks, `v0.1.12`/`v0.1.13` Windows Sandbox runs, `v0.1.14` release provenance, `87a96cf` CI/smoke gates, `v1.2.1` PC gates in section 13, and automated hardening coverage on `fix/hardening-review-findings` in section 14; `v1.2.2` published at `8b0da47`).**
 Sections 0, 1 (most), 3 (apply-on-exit), 5 (ACL/DACL) and 6 (seeded sweep) have observed evidence
 below and in `docs/history/2026.md` (sections 28, 99, 100, 102). The Settings -> Updates click path
 (section 2, newer-version check -> Download -> Restart-to-update offer) is owner-confirmed
@@ -310,3 +310,27 @@ releases, or CI runs were triggered.
   - Locked target file (`0` B) -> **PASS**: deduplicated to `locked-test (1).bin` with exact
     SHA-256; locked `.leanget.meta` (`os error 32`) was cleanly logged and retained.
   - Separate `.part` lock sub-case, disk-full (NTFS), and exFAT MOTW (VHDX) remain **UNVERIFIED**.
+
+## 14. Automated hardening coverage (`fix/hardening-review-findings`, 2027-01-02)
+
+Deterministic unit/integration tests added on `fix/hardening-review-findings` (base `v1.2.2` `8b0da47`)
+cover the following failure paths inside `cargo test`; they do **not** replace the manual
+PC/Windows Sandbox gates checked above:
+
+- **Fault injection (`16661a3`, `#[cfg(test)]` `FileObjectIdentity`-scoped seams):**
+  short writes, `WriteZero`, `ERROR_DISK_FULL` (`112`) on multi-segment ranged and single-stream
+  writes, periodic and final `sync_data` failures, and `ERROR_DISK_FULL` final-rename failure
+  (claim-marker cleanup, `.part`/`.meta` retained, no target published).
+- **Windows NTFS/reparse/lock race tests (`9f22177`):**
+  dir-symlink swap before `finalize_on_disk`, mid-ranged directory swap (no `.leanget.meta` written
+  into replacement directory), symlinked `.part` refusal, exclusively locked `.part`
+  (`share_mode(0)`) without abort, and Remote-ZIP reparse-point root and subdirectory refusal on
+  Windows.
+- **Deterministic parser fuzzing (Slice 4, `LEANGET_FUZZ_ITERS`):**
+  mutated corpora for `Content-Range`, `ETag`/validators, `Retry-After`, `PartMeta` JSON loader
+  and segment partitions, ZIP64 extra-field central-directory entries, and `decompress_entry`
+  (`stored`/`deflate`).
+- **Still UNVERIFIED (manual PC / Windows Sandbox):**
+  Edge and Brave interactive profiles, second-user Named Pipe refusal, host-manifest rename,
+  `HTTPS->HTTP` `Secure`-cookie downgrade, Velopack tamper/missing-package rollback, real NTFS
+  volume-full testing, exFAT VHDX MOTW, and live DNS-rebinding on the exact release commit.

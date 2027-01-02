@@ -24,7 +24,8 @@ use crate::core::archive::{
 use crate::core::filename::deduplicate_path;
 use crate::core::http::{
     RedirectError, header_str, header_value_is_valid, parse_content_range,
-    send_with_origin_guarded_redirects, strong_validator,
+    response_validator_mismatch, response_validator_missing, send_with_origin_guarded_redirects,
+    strong_validator,
 };
 use crate::io::atomic_fs::rename_with_retry;
 
@@ -1216,16 +1217,18 @@ fn ensure_partial_content(response: &Response) -> Result<(), RemoteZipError> {
 
 /// `200` in answer to `If-Range` means the validator no longer matches the remote file.
 /// A `206` is not proof by itself: servers that ignore `If-Range` (Azure
-/// Blob) answer 206 for a replaced archive too, so when the response
-/// carries its own strong validator it must equal the expected one.
+/// Blob) answer 206 for a replaced archive too, so when we sent a validator
+/// the `206` must repeat the exact same validator of the same kind (`ETag` vs
+/// `Last-Modified`), matching `ranged.rs`'s strict rule.
 fn ensure_same_archive(response: &Response, validator: Option<&str>) -> Result<(), RemoteZipError> {
     if validator.is_some() && response.status().as_u16() == 200 {
         return Err(RemoteZipError::ArchiveChanged);
     }
     ensure_partial_content(response)?;
-    if let Some(expected) = validator
-        && let Some(actual) = response_validator(response)
-        && actual != expected
+    let response_etag = header_str(response.headers(), ETAG);
+    let response_lm = header_str(response.headers(), LAST_MODIFIED);
+    if response_validator_mismatch(validator, response_etag.as_deref(), response_lm.as_deref())
+        || response_validator_missing(validator, response_etag.as_deref(), response_lm.as_deref())
     {
         return Err(RemoteZipError::ArchiveChanged);
     }
@@ -1537,30 +1540,36 @@ pub async fn inspect_remote_zip(
     })
 }
 
+fn echoed_validator(response: &Response, expected: &str) -> Option<String> {
+    let expected = expected.trim();
+    let header = if expected.starts_with('"') || expected.starts_with("W/\"") {
+        ETAG
+    } else {
+        LAST_MODIFIED
+    };
+    header_str(response.headers(), header)
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+}
+
 /// Whether a one-byte tail probe still describes the cached archive (PREVCACHE-001).
-/// A differing validator or numeric total means changed. With no cached validator the
-/// probed numeric total must confirm the cached one; a `*` total cannot. With a cached
-/// validator, reaching this check already means the server answered the `If-Range`
-/// request with `206` (`ensure_same_archive` rejects a `200`), which confirms identity
-/// even when the probe response carries no validator/total of its own.
+/// A differing validator or numeric total means changed. With a cached validator, the
+/// probe must echo the same validator (a bare `206` without a matching validator cannot
+/// prove an `If-Range`-ignoring server kept the same archive). With no cached validator,
+/// the probed numeric total must confirm the cached one; a `*` total cannot.
 fn revalidation_unchanged(
     cached_validator: Option<&str>,
     cached_total: Option<u64>,
     probed_validator: Option<&str>,
     probed_total: Option<u64>,
 ) -> bool {
-    if let (Some(cached), Some(probed)) = (cached_validator, probed_validator)
-        && cached != probed
-    {
-        return false;
-    }
     if let (Some(cached), Some(probed)) = (cached_total, probed_total)
         && cached != probed
     {
         return false;
     }
-    if cached_validator.is_some() {
-        return true;
+    if let Some(cached) = cached_validator {
+        return probed_validator == Some(cached);
     }
     cached_total.is_some() && probed_total == cached_total
 }
@@ -1602,7 +1611,10 @@ pub async fn revalidate_remote_zip(
     if total.is_some_and(|total| end.checked_add(1) != Some(total)) {
         return Err(RemoteZipError::InvalidContentRange);
     }
-    let validator = response_validator(&resp);
+    let validator = match cached_validator {
+        Some(expected) => echoed_validator(&resp, expected),
+        None => response_validator(&resp),
+    };
     if !revalidation_unchanged(cached_validator, cached_total, validator.as_deref(), total) {
         return Err(RemoteZipError::ArchiveChanged);
     }
