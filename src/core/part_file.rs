@@ -1,6 +1,7 @@
 //! Crash-safe `.leanget.part` / `.leanget.meta` persistence and positional writes.
 
 use std::fs::{self, File};
+#[cfg(not(test))]
 use std::os::windows::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -10,12 +11,147 @@ use crate::core::model::{PartMeta, SegmentState};
 use crate::core::ranged::WorkTable;
 use crate::io::atomic_fs;
 
+#[cfg(test)]
+pub(in crate::core) mod fault_inject {
+    use std::collections::{HashMap, VecDeque};
+    use std::fs::File;
+    use std::os::windows::fs::FileExt;
+    use std::sync::{Mutex, OnceLock};
+
+    use crate::io::win32_file::{FileObjectIdentity, file_object_identity_of};
+
+    /// Fault action consumed by a single positional `seek_write` call on a matching file object.
+    #[derive(Clone, Copy, Debug)]
+    pub(in crate::core) enum WriteFault {
+        Short(usize),
+        Zero,
+        Error(i32),
+    }
+
+    struct WriteFaultRule {
+        queue: VecDeque<WriteFault>,
+        after_empty: Option<i32>,
+    }
+
+    struct SyncFaultRule {
+        queue: VecDeque<Option<i32>>,
+        after_empty: Option<i32>,
+    }
+
+    fn write_rules() -> &'static Mutex<HashMap<FileObjectIdentity, WriteFaultRule>> {
+        static RULES: OnceLock<Mutex<HashMap<FileObjectIdentity, WriteFaultRule>>> =
+            OnceLock::new();
+        RULES.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    fn sync_rules() -> &'static Mutex<HashMap<FileObjectIdentity, SyncFaultRule>> {
+        static RULES: OnceLock<Mutex<HashMap<FileObjectIdentity, SyncFaultRule>>> = OnceLock::new();
+        RULES.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    pub(in crate::core) struct WriteFaultGuard {
+        id: FileObjectIdentity,
+    }
+
+    impl Drop for WriteFaultGuard {
+        fn drop(&mut self) {
+            let mut guard = write_rules().lock().unwrap_or_else(|e| e.into_inner());
+            guard.remove(&self.id);
+        }
+    }
+
+    pub(in crate::core) struct SyncFaultGuard {
+        id: FileObjectIdentity,
+    }
+
+    impl Drop for SyncFaultGuard {
+        fn drop(&mut self) {
+            let mut guard = sync_rules().lock().unwrap_or_else(|e| e.into_inner());
+            guard.remove(&self.id);
+        }
+    }
+
+    /// Scopes write faults strictly to the open file object identified by `file`.
+    pub(in crate::core) fn inject_write_faults(
+        file: &File,
+        faults: Vec<WriteFault>,
+        after_empty: Option<i32>,
+    ) -> WriteFaultGuard {
+        let id = file_object_identity_of(file).expect("file object identity for write fault");
+        let mut guard = write_rules().lock().unwrap_or_else(|e| e.into_inner());
+        guard.insert(
+            id,
+            WriteFaultRule {
+                queue: faults.into(),
+                after_empty,
+            },
+        );
+        WriteFaultGuard { id }
+    }
+
+    /// Scopes `sync_data` faults strictly to the open file object identified by `file`.
+    /// `None` lets that call pass through; `Some(code)` fails with `from_raw_os_error(code)`.
+    pub(in crate::core) fn inject_sync_faults(
+        file: &File,
+        faults: Vec<Option<i32>>,
+        after_empty: Option<i32>,
+    ) -> SyncFaultGuard {
+        let id = file_object_identity_of(file).expect("file object identity for sync fault");
+        let mut guard = sync_rules().lock().unwrap_or_else(|e| e.into_inner());
+        guard.insert(
+            id,
+            SyncFaultRule {
+                queue: faults.into(),
+                after_empty,
+            },
+        );
+        SyncFaultGuard { id }
+    }
+
+    pub(super) fn seek_write(file: &File, buf: &[u8], offset: u64) -> std::io::Result<usize> {
+        let action = file_object_identity_of(file).ok().and_then(|id| {
+            let mut guard = write_rules().lock().unwrap_or_else(|e| e.into_inner());
+            let rule = guard.get_mut(&id)?;
+            rule.queue
+                .pop_front()
+                .or_else(|| rule.after_empty.map(WriteFault::Error))
+        });
+        match action {
+            None => file.seek_write(buf, offset),
+            Some(WriteFault::Short(max_len)) => {
+                let lim = max_len.min(buf.len());
+                file.seek_write(&buf[..lim], offset)
+            }
+            Some(WriteFault::Zero) => Ok(0),
+            Some(WriteFault::Error(code)) => Err(std::io::Error::from_raw_os_error(code)),
+        }
+    }
+
+    pub(super) fn sync_data(file: &File) -> std::io::Result<()> {
+        let fault = file_object_identity_of(file).ok().and_then(|id| {
+            let mut guard = sync_rules().lock().unwrap_or_else(|e| e.into_inner());
+            let rule = guard.get_mut(&id)?;
+            match rule.queue.pop_front() {
+                Some(entry) => entry,
+                None => rule.after_empty,
+            }
+        });
+        match fault {
+            None => file.sync_data(),
+            Some(code) => Err(std::io::Error::from_raw_os_error(code)),
+        }
+    }
+}
+
 pub(in crate::core) fn write_all_at(
     file: &File,
     mut buf: &[u8],
     mut offset: u64,
 ) -> std::io::Result<()> {
     while !buf.is_empty() {
+        #[cfg(test)]
+        let written = fault_inject::seek_write(file, buf, offset)?;
+        #[cfg(not(test))]
         let written = file.seek_write(buf, offset)?;
         if written == 0 {
             return Err(std::io::Error::new(
@@ -27,6 +163,18 @@ pub(in crate::core) fn write_all_at(
         buf = &buf[written..];
     }
     Ok(())
+}
+
+/// Calls `sync_data` on `file` (routed through the zero-overhead `#[cfg(test)]` fault hook).
+pub(in crate::core) fn sync_file_data(file: &File) -> std::io::Result<()> {
+    #[cfg(test)]
+    {
+        fault_inject::sync_data(file)
+    }
+    #[cfg(not(test))]
+    {
+        file.sync_data()
+    }
 }
 
 pub(in crate::core) fn sync_meta_from_work(table: &Mutex<WorkTable>, meta: &mut PartMeta) {
@@ -139,7 +287,7 @@ pub(in crate::core) async fn sync_meta_from_work_async(
 pub(in crate::core) async fn sync_part_file(file: &Arc<File>) -> bool {
     let file = Arc::clone(file);
     matches!(
-        tokio::task::spawn_blocking(move || file.sync_data()).await,
+        tokio::task::spawn_blocking(move || sync_file_data(&file)).await,
         Ok(Ok(()))
     )
 }
@@ -1151,5 +1299,74 @@ mod tests {
             probe.await.expect("probe task");
             writer.join().expect("writer thread");
         });
+    }
+
+    #[test]
+    fn write_all_at_completes_across_short_writes() {
+        let dir = crate::core::test_support::fresh_dir("short_writes");
+        let path = dir.join("payload.leanget.part");
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&path)
+            .expect("open part");
+        let _fault = fault_inject::inject_write_faults(
+            &file,
+            vec![
+                fault_inject::WriteFault::Short(3),
+                fault_inject::WriteFault::Short(5),
+            ],
+            None,
+        );
+        let payload = b"0123456789abcdefghij";
+        write_all_at(&file, payload, 0).expect("write_all_at should loop across short writes");
+        assert_eq!(fs::read(&path).expect("read part"), payload);
+        drop(file);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_all_at_returns_write_zero_on_zero_byte_write() {
+        let dir = crate::core::test_support::fresh_dir("write_zero");
+        let path = dir.join("payload.leanget.part");
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&path)
+            .expect("open part");
+        let _fault =
+            fault_inject::inject_write_faults(&file, vec![fault_inject::WriteFault::Zero], None);
+        let err = write_all_at(&file, b"hello", 0).expect_err("0-byte write must fail");
+        assert_eq!(err.kind(), std::io::ErrorKind::WriteZero);
+        assert_eq!(fs::metadata(&path).expect("meta").len(), 0);
+        drop(file);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_all_at_returns_disk_full_error_112() {
+        let dir = crate::core::test_support::fresh_dir("disk_full");
+        let path = dir.join("payload.leanget.part");
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&path)
+            .expect("open part");
+        let _fault = fault_inject::inject_write_faults(
+            &file,
+            vec![fault_inject::WriteFault::Error(112)],
+            None,
+        );
+        let err = write_all_at(&file, b"hello", 0).expect_err("disk full must fail");
+        assert_eq!(err.raw_os_error(), Some(112));
+        assert_eq!(fs::metadata(&path).expect("meta").len(), 0);
+        drop(file);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

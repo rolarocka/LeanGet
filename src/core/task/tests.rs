@@ -2710,3 +2710,68 @@ async fn require_expected_dir_fails_cleanly_on_missing_dir_or_join_error() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn finalize_on_disk_disk_full_rename_cleans_claim_and_keeps_part() {
+    let dir = fresh_dir("finalize_disk_full_rename");
+    let engine = engine_for(&dir, |_| {});
+    let mut item = item_for_hash("payload.bin");
+    item.target_path = dir.join("payload.bin");
+    item.part_path = dir.join("payload.bin.leanget.part");
+    item.meta_path = dir.join("payload.bin.leanget.meta");
+    item.total_bytes = Some(16);
+    let target_path = item.target_path.clone();
+    let part_path = item.part_path.clone();
+    let meta_path = item.meta_path.clone();
+    let marker = DownloadEngine::claim_marker_for(&target_path);
+
+    let part_bytes = b"complete payload";
+    fs::write(&part_path, part_bytes).expect("write part");
+    fs::write(&meta_path, b"meta").expect("write meta");
+    let part_handle = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&part_path)
+        .expect("open part for fault registration");
+    let _rename_fault = rename_fault_inject::inject_rename_error(&part_handle, 112);
+
+    let shutting_down = Arc::new(AtomicBool::new(false));
+    let power_firing = Arc::new(AtomicBool::new(false));
+    let final_flush_done = Arc::new(AtomicBool::new(false));
+    let (_tx, running_rx) = watch::channel(StopReason::Running);
+    let expected_dir = crate::io::win32_file::dir_identity(&dir).expect("dir identity");
+
+    let (_returned, result) = finalize_on_disk(
+        &engine.state,
+        item,
+        false,
+        &shutting_down,
+        &power_firing,
+        &final_flush_done,
+        &running_rx,
+        &|| {},
+        expected_dir,
+    );
+    assert!(
+        matches!(result, Err(TaskAbort::Failed(_))),
+        "ERROR_DISK_FULL on final rename must return TaskAbort::Failed"
+    );
+    assert!(!target_path.exists(), "target file must not be published");
+    assert!(
+        !marker.exists(),
+        "claim marker must be cleaned up on rename failure"
+    );
+    assert_eq!(
+        fs::read(&part_path).expect("part read"),
+        part_bytes,
+        ".part must stay intact after rename failure"
+    );
+    assert!(
+        meta_path.exists(),
+        ".meta must stay intact after rename failure"
+    );
+
+    drop(part_handle);
+    drop(engine);
+    let _ = fs::remove_dir_all(&dir);
+}

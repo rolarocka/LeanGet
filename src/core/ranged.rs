@@ -2334,7 +2334,7 @@ impl DownloadEngine {
         }
         // The final rename does not flush file contents. Sync the data first so a crash right
         // after completion cannot publish a truncated target (the ranged path does the same).
-        match tokio::task::spawn_blocking(move || file.sync_data()).await {
+        match tokio::task::spawn_blocking(move || sync_file_data(&file)).await {
             Ok(Ok(())) => {}
             Ok(Err(err)) => {
                 return Err(TaskAbort::Failed(format!(
